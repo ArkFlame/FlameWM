@@ -192,19 +192,16 @@ impl RuntimeDocument {
             bottom: px,
             left: px,
         });
-        let changed = match value {
-            Some(edges) => {
-                let entry = self.style_overrides.entry(index).or_default();
-                set_slot(&mut entry.padding, Some(edges))
-            }
-            None => {
-                let cleared = self
-                    .style_overrides
-                    .get_mut(&index)
-                    .is_some_and(|style| style.padding.take().is_some());
-                self.prune_style_override(index);
-                cleared
-            }
+        let changed = if let Some(edges) = value {
+            let entry = self.style_overrides.entry(index).or_default();
+            set_slot(&mut entry.padding, Some(edges))
+        } else {
+            let cleared = self
+                .style_overrides
+                .get_mut(&index)
+                .is_some_and(|style| style.padding.take().is_some());
+            self.prune_style_override(index);
+            cleared
         };
         if changed {
             self.touch();
@@ -654,10 +651,10 @@ impl RuntimeDocument {
         if self.text_overrides.is_empty() {
             return &self.document.nodes[index as usize].text;
         }
-        self.text_overrides
-            .get(&index)
-            .map(String::as_str)
-            .unwrap_or_else(|| &*self.document.nodes[index as usize].text)
+        self.text_overrides.get(&index).map_or_else(
+            || &*self.document.nodes[index as usize].text,
+            String::as_str,
+        )
     }
 
     pub fn resolve_color(&self, value: ColorValue) -> Color {

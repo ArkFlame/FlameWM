@@ -283,9 +283,8 @@ pub(super) fn sync_blue_light(
             Ok(()) => lut.applied = Some(intensity),
             Err(step) => {
                 eprintln!(
-                    "flamewm-wayland: blue light LUT not applied to crtc {:?} (step {step}); \
+                    "flamewm-wayland: blue light LUT not applied to crtc {crtc:?} (step {step}); \
                      using the veil on this output",
-                    crtc
                 );
                 lut.failed = true;
                 lut.applied = None;

@@ -1318,10 +1318,9 @@ fn shell_rust_projections_have_no_hardcoded_red_fill() {
     }
 }
 
-// REGRESSION: a window-holding idle pager cell gets the occupied tint, an empty idle cell keeps the
-// idle fill, and the active cell keeps the accent fill whatever its occupancy.
+// REGRESSION: inactive cells share their fill and hover color regardless of occupancy.
 #[test]
-fn occupied_pager_cells_are_tinted_and_active_cell_keeps_accent() {
+fn inactive_pager_cells_match_and_active_cell_keeps_accent() {
     let mut doc = RecordingDoc::default();
     let snapshot = flamewm_api::workspace::WorkspaceSnapshot {
         revision: 1,
@@ -1333,8 +1332,11 @@ fn occupied_pager_cells_are_tinted_and_active_cell_keeps_accent() {
     };
     crate::projection::project_pager(&mut doc, Some(&snapshot)).expect("pager projects");
     // Cells: index 0 -> cell 1, index 1 -> cell 3 (empty), index 2 -> cell 2 (active).
-    assert_eq!(doc.backgrounds["workspace-1"].a, 40, "occupied idle cell");
-    assert_eq!(doc.backgrounds["workspace-3"].a, 128, "empty idle cell");
+    assert_eq!(
+        doc.backgrounds["workspace-1"],
+        doc.backgrounds["workspace-3"]
+    );
+    assert_eq!(doc.backgrounds["workspace-3"].a, 128, "idle cell");
     assert_ne!(
         doc.backgrounds["workspace-2"],
         doc.backgrounds["workspace-1"]
@@ -1345,7 +1347,7 @@ fn occupied_pager_cells_are_tinted_and_active_cell_keeps_accent() {
         assert!(hover.r >= base.r && hover.g >= base.g && hover.b >= base.b);
         assert!(hover != base, "{id} must lighten on hover");
     }
-    assert_ne!(
+    assert_eq!(
         doc.hover_backgrounds["workspace-1"],
         doc.hover_backgrounds["workspace-3"]
     );

@@ -257,8 +257,9 @@ fn startup_seeded_scale_sizes_panel_like_live_scale_change() {
     assert_eq!(panel.logical_size, 72);
     assert_eq!(logical_to_physical(72, 125), 90);
     assert_eq!(panel.geometry.height, 90);
-    // The output is logical (1350 wide); the device-px panel is 1350 * 1.25.
-    assert_eq!(panel.geometry.width, 1688);
+    // The default test backend uses native layout coordinates at 100%.
+    // UI scale changes the bar thickness without scaling the output width.
+    assert_eq!(panel.geometry.width, 1350);
 }
 
 #[test]

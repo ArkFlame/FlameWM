@@ -178,6 +178,13 @@ pub struct SettingsApplication<T: ControlTransport> {
     drag_writer: Option<control::DragWriter>,
     /// Latest drag value per key that the writer has not acknowledged yet, in arrival order.
     drag_pending: Vec<(String, SettingValue)>,
+    /// Discrete writes waiting for the drag writer to acknowledge `drag_pending`, in arrival order.
+    /// They are submitted to the control worker, in this order, once no drag write is in flight.
+    deferred_writes:
+        std::collections::VecDeque<(flamewm_settings_core::SettingsJob, settings_jobs::JobFollow)>,
+    /// When the first deferred write started waiting on the drag writer; a silent writer is dropped
+    /// after `DRAG_FLUSH_TIMEOUT` on the next poll.
+    drag_flush_started: Option<Instant>,
     /// Authoritative settings read in flight on its worker; `None` when no read is running.
     settings_refresh: Option<Receiver<Result<flamewm_api::settings::SettingsSnapshot, String>>>,
     /// A settings wake arrived while a read was in flight; one more read runs after it lands.

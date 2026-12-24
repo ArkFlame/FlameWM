@@ -6,13 +6,15 @@ use flamewm_shell_core::popup::work_area_for_panel;
 use flamewm_shell::runtime::panel_ui_scale;
 
 use super::{
-    ShellSnapshot, NOTIFICATION_CENTER_HEIGHT, NOTIFICATION_CENTER_WIDTH, NOTIFICATION_HEIGHT,
-    NOTIFICATION_WIDTH,
+    ShellSnapshot, NOTIFICATION_CENTER_HEIGHT, NOTIFICATION_CENTER_WIDTH,
+    NOTIFICATION_COMPACT_HEIGHT, NOTIFICATION_HEIGHT, NOTIFICATION_WIDTH,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct NotificationPlacement {
     pub toast: Rect,
+    /// The toast at `NOTIFICATION_COMPACT_HEIGHT`, anchored the same way, for notifications without actions.
+    pub toast_compact: Rect,
     pub center: Rect,
     pub scale_percent: u16,
 }
@@ -45,7 +47,13 @@ pub(super) fn for_snapshot(snapshot: &ShellSnapshot) -> Option<NotificationPlace
     })?;
     place_with_visibility(
         output.geometry,
-        panel.map(|panel| (panel.geometry, panel.edge, panel.visible)),
+        panel.map(|panel| {
+            (
+                flamewm_shell::runtime::panel_native_logical_rect(panel.geometry),
+                panel.edge,
+                panel.visible,
+            )
+        }),
         output.shell_scale_percent,
     )
 }
@@ -113,6 +121,7 @@ fn place_with_visibility(
     };
     Some(NotificationPlacement {
         toast: rect(NOTIFICATION_WIDTH, NOTIFICATION_HEIGHT),
+        toast_compact: rect(NOTIFICATION_WIDTH, NOTIFICATION_COMPACT_HEIGHT),
         center: rect(NOTIFICATION_CENTER_WIDTH, NOTIFICATION_CENTER_HEIGHT),
         scale_percent,
     })

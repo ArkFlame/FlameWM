@@ -727,7 +727,19 @@ impl ShellLoop {
             }
             return Some(ControlRequest::SystemAction {
                 action: flamewm_api::system::SystemAction::SetWifiEnabled(
-                    !snapshot.system.network.wifi_enabled,
+                    !snapshot
+                        .system
+                        .network
+                        .wifi_pending
+                        .unwrap_or(snapshot.system.network.wifi_enabled),
+                ),
+                expected_revision: snapshot.system.revision,
+            });
+        }
+        if action == "network.airplane.toggle" {
+            return Some(ControlRequest::SystemAction {
+                action: flamewm_api::system::SystemAction::SetAirplaneMode(
+                    !flamewm_shell::projection::airplane_active(&snapshot.system),
                 ),
                 expected_revision: snapshot.system.revision,
             });

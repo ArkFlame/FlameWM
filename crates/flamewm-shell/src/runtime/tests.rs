@@ -1397,6 +1397,7 @@ fn task_context_menu_uses_clicked_output_and_device_coordinates() {
             device_x as f32 / scale,
             device_y as f32 / scale,
             (scale * 100.0) as u16,
+            1.0,
         );
         assert_eq!(
             pointer,
@@ -1407,6 +1408,13 @@ fn task_context_menu_uses_clicked_output_and_device_coordinates() {
         assert!(menu.x >= work.x && menu.right() <= work.right());
         assert!(menu.y >= work.y && menu.bottom() <= work.bottom());
     }
+}
+
+#[test]
+fn panel_pointer_converts_ui_scale_to_desktop_coordinates() {
+    let origin = flamewm_api::Point::new(1536, 0);
+    let pointer = panels::root_pointer_from_panel(origin, 80.0, 40.0, 150, 1.25);
+    assert_eq!(pointer, flamewm_api::Point::new(1632, 48));
 }
 
 #[test]

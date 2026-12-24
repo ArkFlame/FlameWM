@@ -13,7 +13,10 @@ impl<E: EnginePorts> PlatformHost<E> {
     /// Reconcile per-output panel surfaces/reservations after a display topology refresh.
     pub fn resync_panels_for_displays(&mut self, displays: &DisplaySnapshot) -> FlameResult<bool> {
         let previous_revision = self.panels.revision();
-        self.panels.sync_outputs(displays);
+        self.panels.sync_outputs_with_coordinate_scale(
+            displays,
+            self.engine.panel_coordinate_scale_percent(),
+        );
         // A detached and reattached output creates a fresh OutputPanel. Reapply
         // persisted presentation policy, otherwise the panel silently reverts
         // to bottom/44px/classic after RandR hotplug or monitor rearrangement.
@@ -112,7 +115,10 @@ impl<E: EnginePorts> PlatformHost<E> {
             // Panel thickness is derived from the output scale; resync it the same way
             // apply_settings does so the panel geometry follows the new display scale.
             if let Some(displays) = self.displays.cached().cloned() {
-                self.panels.sync_outputs(&displays);
+                self.panels.sync_outputs_with_coordinate_scale(
+                    &displays,
+                    self.engine.panel_coordinate_scale_percent(),
+                );
             }
         }
         Ok(changed)

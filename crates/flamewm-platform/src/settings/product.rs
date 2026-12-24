@@ -149,6 +149,8 @@ pub struct ProductSettings {
     pub taskbar_show_volume: bool,
     pub taskbar_show_network: bool,
     pub taskbar_show_battery: bool,
+    /// Show the current charge below the taskbar battery glyph.
+    pub taskbar_show_battery_percentage: bool,
     /// Media playback indicator; the entry also needs an available player in a playable state.
     pub taskbar_show_media: bool,
     /// Bluetooth indicator; the entry also needs an authoritative adapter.
@@ -466,6 +468,7 @@ impl Default for ProductSettings {
             taskbar_show_volume: true,
             taskbar_show_network: true,
             taskbar_show_battery: true,
+            taskbar_show_battery_percentage: true,
             taskbar_show_media: true,
             taskbar_show_bluetooth: true,
             taskbar_show_notifications: true,

@@ -1,6 +1,6 @@
 //! Dependency-free software rasterizer for `PixelOp` batches.
 //!
-//! `flamewm-render-x11` paints through XRender and Xft, so a session that is not on X11 had no
+//! `flamewm-render-x11` paints through `XRender` and Xft, so a session that is not on X11 had no
 //! way to turn a `PaintCommand` list into pixels. This backend runs the same normalized ops on
 //! a plain RGBA8 frame, which is exactly what a Wayland shared-memory buffer holds.
 
@@ -116,7 +116,7 @@ fn row_inset(width: u32, height: u32, radius: u32, row: u32) -> u32 {
         // A radius-1 corner is one pixel: notch it (1px inset on the outermost row) so the
         // 3px/4px taskbar indicator reads as rounded instead of square. Boxes under 3px on
         // either axis have no room for a notch that leaves a row behind, so they stay square.
-        return if width >= 3 && height >= 3 { 1 } else { 0 };
+        return u32::from(width >= 3 && height >= 3);
     }
     let r = f64::from(radius);
     let dy = r - (f64::from(corner_row) + 0.5);
@@ -125,6 +125,7 @@ fn row_inset(width: u32, height: u32, radius: u32, row: u32) -> u32 {
 }
 
 /// Device x range `[start, end)` of `rect`'s rounded outline on device row `y`.
+#[must_use]
 pub fn hole_row_span(rect: RoundedRect, y: i32) -> Option<(i32, i32)> {
     // i64 difference: `y - rect.y` can overflow i32 for extreme origins.
     let row = u32::try_from(i64::from(y) - i64::from(rect.y))

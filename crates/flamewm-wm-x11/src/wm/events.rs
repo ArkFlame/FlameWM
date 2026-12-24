@@ -317,9 +317,9 @@ impl<C: Connection> Wm<'_, C> {
             ACTION_OPEN_TERMINAL_SUPER | ACTION_OPEN_TERMINAL_CTRL_ALT => {
                 // The resolver owns the choice: `defaultTerminal` override, else FlameWM Terminal.
                 let program = flamewm_applications::terminal::terminal_program();
-                if let Err(error) =
-                    flamewm_applications::spawn_reaped(&mut std::process::Command::new(&program))
-                {
+                // Announce this explicit user launch so the new window may take focus even
+                // immediately after the shortcut key press.
+                if let Err(error) = flamewm_applications::launch_command(&program, &[], None) {
                     eprintln!("flamewm: terminal shortcut failed: {program}: {error:?}");
                 }
             }

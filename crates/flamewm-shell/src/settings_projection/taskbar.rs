@@ -74,6 +74,11 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
         assistant: bool_setting(snapshot, "assistant.enabled", defaults.assistant)
             && visible("assistant"),
         battery: visible("battery"),
+        battery_percentage: bool_setting(
+            snapshot,
+            "taskbarShowBatteryPercentage",
+            defaults.battery_percentage,
+        ),
         battery_only_when_relevant: bool_setting(
             snapshot,
             "taskbarBatteryOnlyWhenRelevant",

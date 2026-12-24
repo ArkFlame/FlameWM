@@ -284,7 +284,7 @@ impl ShapedCache {
     fn get(&mut self, hash: u64, key: &RunKey, text: &str) -> Option<Arc<ShapedRun>> {
         let set = self.set(hash);
         let base = set * SHAPED_WAYS;
-        let first = if self.way_is_mru(set) { 1 } else { 0 };
+        let first = u64::from(self.way_is_mru(set));
         for way in [first, 1 - first] {
             let slot = base + way;
             let hit = self
@@ -303,7 +303,7 @@ impl ShapedCache {
     fn insert(&mut self, hash: u64, entry: ShapedEntry) {
         let set = self.set(hash);
         let base = set * SHAPED_WAYS;
-        let lru = if self.way_is_mru(set) { 0 } else { 1 };
+        let lru = u64::from(!self.way_is_mru(set));
         let empty = (0..SHAPED_WAYS).find(|way| !self.entries.contains_key(&(base + *way)));
         let way = empty.unwrap_or(lru);
         self.entries.insert(base + way, entry);
@@ -561,7 +561,15 @@ fn evict_for_advance(advances: &mut FastMap<GlyphKey, AdvanceEntry>) {
     let _ = evict_cold_batch(advances, |entry| entry.used);
 }
 
-static FONT: Mutex<Option<Option<FontCache>>> = Mutex::new(None);
+/// The process-wide font: not searched yet, searched with no usable font, or loaded. "Not searched"
+/// is the state after `unload`, so the next call searches again instead of caching "no font".
+enum FontSlot {
+    Unsearched,
+    NoFont,
+    Loaded(Box<FontCache>),
+}
+
+static FONT: Mutex<FontSlot> = Mutex::new(FontSlot::Unsearched);
 
 /// The family the user chose (Settings > Fonts). `None` keeps the built-in candidate order.
 static PREFERRED_FAMILY: Mutex<Option<String>> = Mutex::new(None);
@@ -653,6 +661,7 @@ fn kill_pid(pid: u32) {
 
 /// File of an installed family via `fc-match` with a 3 s bound; `None` when fontconfig is missing, times out or
 /// answers with a different (substituted) family.
+#[must_use]
 pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
     let answer = fc_match_output(&[], "%{family}\n%{file}\n", &fc_pattern_family(family))?;
     parse_fc_match(&answer, family)
@@ -764,7 +773,7 @@ impl FamilyId {
         FAMILY_RESOLVE_CACHE.with(|cache| {
             cache
                 .borrow_mut()
-                .insert(family.to_owned(), resolved.clone())
+                .insert(family.to_owned(), resolved.clone());
         });
         resolved.map(Self)
     }
@@ -807,6 +816,7 @@ pub(crate) fn fc_pattern_family(family: &str) -> String {
 }
 
 /// The one-line report for a chosen family that fontconfig cannot resolve: the candidate list is used instead.
+#[must_use]
 pub fn family_fallback_notice(family: &str) -> String {
     format!(
         "flamewm: font family '{family}' is not installed; using the default interface font; blast_radius=works:ui|degraded:chosen-font"
@@ -859,7 +869,36 @@ fn bundled_font_failure_notice(cause: &str) -> String {
     )
 }
 
+/// Collects every candidate font file under `dir`, at most `depth` levels deep, in readdir
+/// order. One walk serves all candidates instead of re-reading the same directory tree once
+/// per candidate (five system-wide walks on a cold start).
+fn collect(dir: &std::path::Path, depth: u8, found: &mut Vec<(usize, std::path::PathBuf)>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if let Some(priority) = path
+            .file_name()
+            .and_then(|name| CANDIDATES.iter().position(|wanted| name == *wanted))
+        {
+            found.push((priority, path));
+        }
+    }
+    for dir in subdirs {
+        collect(&dir, depth - 1, found);
+    }
+}
+
 fn find_font() -> Option<Font> {
+    static FALLBACK: std::sync::OnceLock<Result<Font, String>> = std::sync::OnceLock::new();
+    static NO_FONT_LOG: std::sync::Once = std::sync::Once::new();
     let preferred = PREFERRED_FAMILY.lock().ok().and_then(|guard| guard.clone());
     if let Some(family) = preferred.as_deref() {
         if let Some(font) = preferred_font_file(family).and_then(|file| load_font_file(&file)) {
@@ -867,33 +906,6 @@ fn find_font() -> Option<Font> {
         }
         log_family_fallback_once(family);
     }
-    /// Collects every candidate font file under `dir`, at most `depth` levels deep, in readdir
-    /// order. One walk serves all candidates instead of re-reading the same directory tree once
-    /// per candidate (five system-wide walks on a cold start).
-    fn collect(dir: &std::path::Path, depth: u8, found: &mut Vec<(usize, std::path::PathBuf)>) {
-        if depth == 0 {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut subdirs = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                subdirs.push(path);
-            } else if let Some(priority) = path
-                .file_name()
-                .and_then(|name| CANDIDATES.iter().position(|wanted| name == *wanted))
-            {
-                found.push((priority, path));
-            }
-        }
-        for dir in subdirs {
-            collect(&dir, depth - 1, found);
-        }
-    }
-
     let user = user_font_dir();
     let mut found = Vec::new();
     // Chain the roots into the walk directly: no temporary Vec of existing roots.
@@ -926,15 +938,13 @@ fn find_font() -> Option<Font> {
     // the include_bytes! here avoids an eagerly used static as well. The parse is cached behind the
     // OnceLock so a font-less machine pays for it once. One report per process names the actual
     // outcome: fallback in use, or text skipped when the bundled font is unreadable too.
-    static FALLBACK: std::sync::OnceLock<Result<Font, String>> = std::sync::OnceLock::new();
     let fallback = FALLBACK.get_or_init(|| {
         Font::from_bytes(
             &include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf")[..],
             FontSettings::default(),
         )
-        .map_err(|error| error.to_string())
+        .map_err(|error| ToString::to_string(&error))
     });
-    static NO_FONT_LOG: std::sync::Once = std::sync::Once::new();
     match fallback {
         Ok(font) => {
             NO_FONT_LOG.call_once(|| {
@@ -1171,11 +1181,15 @@ impl Run<'_> {
 /// Runs `f` with the font at the given style, or returns `None` when no font is usable.
 fn with_run<R>(style: &TextStyle, f: impl FnOnce(&mut Run<'_>) -> R) -> Option<R> {
     let mut guard = FONT.lock().ok()?;
-    if guard.is_none() {
-        let font = find_font();
-        *guard = Some(font.map(FontCache::new));
+    if matches!(*guard, FontSlot::Unsearched) {
+        *guard = match find_font() {
+            Some(font) => FontSlot::Loaded(Box::new(FontCache::new(font))),
+            None => FontSlot::NoFont,
+        };
     }
-    let cache = guard.as_mut()?.as_mut()?;
+    let FontSlot::Loaded(cache) = &mut *guard else {
+        return None;
+    };
     Some(f(&mut Run { cache, style }))
 }
 
@@ -1188,7 +1202,7 @@ pub fn trim_caches() -> bool {
     let Ok(mut guard) = FONT.lock() else {
         return false;
     };
-    let Some(Some(cache)) = guard.as_mut() else {
+    let FontSlot::Loaded(cache) = &mut *guard else {
         return false;
     };
     cache.glyphs.clear();
@@ -1209,9 +1223,9 @@ pub fn unload() -> bool {
     let Ok(mut guard) = FONT.lock() else {
         return false;
     };
-    let had_font = matches!(guard.as_ref(), Some(Some(_)));
-    // `None` (not `Some(None)`) so the next call searches again instead of caching "no font".
-    *guard = None;
+    let had_font = matches!(*guard, FontSlot::Loaded(_));
+    // Back to `Unsearched` so the next call searches again instead of caching "no font".
+    *guard = FontSlot::Unsearched;
     had_font
 }
 
@@ -1221,7 +1235,9 @@ pub fn unload() -> bool {
 #[must_use]
 pub fn cache_stats() -> Option<(usize, usize)> {
     let guard = FONT.lock().ok()?;
-    let cache = guard.as_ref()?.as_ref()?;
+    let FontSlot::Loaded(cache) = &*guard else {
+        return None;
+    };
     Some((cache.glyphs.len(), cache.advances.len()))
 }
 

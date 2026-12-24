@@ -10,6 +10,7 @@
 use crate::presentation::ClientUnits;
 use crate::presentation::{
     AspectPolicy, FullscreenFit, GlobalLogical, Placement, Point, Rect, Size, fit,
+    fit_integer_physical,
 };
 
 /// Per-axis stretch from client size to target size, or `None` when no stretch applies.
@@ -57,11 +58,25 @@ pub fn window_stretch_for(
 /// at a size, and `None` for the 1:1 case (client fills the rect exactly), so that path is untouched.
 /// A fitted client with bars is `Some` even at stretch 1, because its origin moves.
 #[must_use]
+#[cfg(test)]
 pub fn fullscreen_fit_for(
     fullscreen: bool,
     drawn: Option<(i32, i32)>,
     target: (f64, f64, f64, f64),
     policy: AspectPolicy,
+) -> Option<FullscreenFit> {
+    fullscreen_fit_scaled(fullscreen, drawn, target, policy, 1.0)
+}
+
+/// [`fullscreen_fit_for`] on an output whose scale is `output_scale` (`target` is logical). The
+/// integer policy is taken in physical pixels, so a fractional scale never draws at a blurred factor.
+#[must_use]
+pub fn fullscreen_fit_scaled(
+    fullscreen: bool,
+    drawn: Option<(i32, i32)>,
+    target: (f64, f64, f64, f64),
+    policy: AspectPolicy,
+    output_scale: f64,
 ) -> Option<FullscreenFit> {
     if !fullscreen {
         return None;
@@ -74,7 +89,12 @@ pub fn fullscreen_fit_for(
         loc: Point::new(target.0, target.1),
         size: Size::new(target.2, target.3),
     };
-    let fitted = fit(Size::new(f64::from(cw), f64::from(ch)), rect, policy).ok()?;
+    let client = Size::new(f64::from(cw), f64::from(ch));
+    let fitted = match policy {
+        AspectPolicy::Integer => fit_integer_physical(client, rect, output_scale),
+        AspectPolicy::Stretch | AspectPolicy::Fit => fit(client, rect, policy),
+    }
+    .ok()?;
     if fitted.stretch == (1.0, 1.0) && !fitted.letterboxed {
         return None;
     }
@@ -270,6 +290,71 @@ mod tests {
         let big = fullscreen_fit_for(true, Some((1920, 1080)), OUTPUT, AspectPolicy::Integer)
             .expect("fallback");
         assert!((big.stretch.0 - 768.0 / 1080.0).abs() < 1e-9);
+    }
+
+    /// Physical draw scale of a fit: the logical stretch times the output's fractional scale.
+    fn physical_factor(fit: &FullscreenFit, output_scale: f64) -> f64 {
+        fit.stretch.0 * output_scale
+    }
+
+    #[test]
+    fn integer_at_125_percent_draws_at_a_whole_physical_factor() {
+        // 1536x864 logical is 1920x1080 physical at 125%. 800x600 is 1.8x physical, floored to 1x.
+        let target = (0.0, 0.0, 1536.0, 864.0);
+        let f = fullscreen_fit_scaled(true, Some((800, 600)), target, AspectPolicy::Integer, 1.25)
+            .expect("integer");
+        assert!((physical_factor(&f, 1.25) - 1.0).abs() < 1e-9, "{f:?}");
+        assert!(f.letterboxed);
+        // The old logical floor drew this at 1.25x physical, the blurred case.
+        let old =
+            fullscreen_fit_for(true, Some((800, 600)), target, AspectPolicy::Integer).expect("old");
+        assert!((physical_factor(&old, 1.25) - 1.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn integer_at_125_percent_720p_mode_is_one_physical_pixel_per_pixel() {
+        // 1280x720 on 1920x1080 physical: physical factor 1.5 floors to 1, centred with bars.
+        let target = (0.0, 0.0, 1536.0, 864.0);
+        let f = fullscreen_fit_scaled(true, Some((1280, 720)), target, AspectPolicy::Integer, 1.25)
+            .expect("integer");
+        assert!((physical_factor(&f, 1.25) - 1.0).abs() < 1e-9);
+        assert!((f.rect.size.w - 1024.0).abs() < 1e-9 && (f.rect.size.h - 576.0).abs() < 1e-9);
+        assert!((f.rect.loc.x - 256.0).abs() < 1e-9 && (f.rect.loc.y - 144.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn integer_at_150_percent_draws_at_a_whole_physical_factor() {
+        // 1280x720 logical is 1920x1080 physical at 150%. 800x600 floors 1.8 to 1 physical.
+        let target = (0.0, 0.0, 1280.0, 720.0);
+        let f = fullscreen_fit_scaled(true, Some((800, 600)), target, AspectPolicy::Integer, 1.5)
+            .expect("integer");
+        assert!((physical_factor(&f, 1.5) - 1.0).abs() < 1e-9, "{f:?}");
+    }
+
+    #[test]
+    fn integer_larger_than_output_falls_back_to_the_physical_fit_factor() {
+        // 3840x2160 on 1920x1080 physical: factor 0.5, drawn at half physical size, not an integer.
+        let target = (0.0, 0.0, 1536.0, 864.0);
+        let f = fullscreen_fit_scaled(
+            true,
+            Some((3840, 2160)),
+            target,
+            AspectPolicy::Integer,
+            1.25,
+        )
+        .expect("fallback");
+        assert!((physical_factor(&f, 1.25) - 0.5).abs() < 1e-9, "{f:?}");
+    }
+
+    #[test]
+    fn scale_one_integer_matches_the_unscaled_policy() {
+        let target = (0.0, 0.0, 1366.0, 768.0);
+        for drawn in [(800, 600), (1920, 1080), (1366, 768)] {
+            assert_eq!(
+                fullscreen_fit_scaled(true, Some(drawn), target, AspectPolicy::Integer, 1.0),
+                fullscreen_fit_for(true, Some(drawn), target, AspectPolicy::Integer),
+            );
+        }
     }
 
     #[test]

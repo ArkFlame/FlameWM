@@ -97,6 +97,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             drag_preview: None,
             drag_writer: None,
             drag_pending: Vec::new(),
+            deferred_writes: std::collections::VecDeque::new(),
+            drag_flush_started: None,
             settings_refresh: None,
             settings_refresh_stale: false,
             settled_settings: None,
@@ -582,10 +584,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
     ) -> Result<bool, String> {
         // A discrete write still queued on the control worker lands first: this sample follows it on
         // the worker's queue instead of racing it on the writer's own connection.
+        // A deferred discrete write also goes first: this sample queues behind it, never ahead.
         let writer = self
             .drag_writer
             .as_ref()
-            .filter(|_| self.queued_settings.is_empty());
+            .filter(|_| self.queued_settings.is_empty() && self.deferred_writes.is_empty());
         let Some(writer) = writer else {
             self.submit_job(
                 SettingsJob::SetSetting {
@@ -648,48 +651,31 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 }
             }
         }
+        // A writer that stays silent past the flush window is dropped, so the writes waiting on it
+        // are not held forever. Checked here, on each poll: the UI thread never blocks on it.
+        let silent = self
+            .drag_flush_started
+            .is_some_and(|since| since.elapsed() >= crate::control::DRAG_FLUSH_TIMEOUT);
+        if silent && self.drag_writer.is_some() && !self.drag_pending.is_empty() {
+            changed = true;
+            if let Err(error) = self.fall_back_to_sync_drag_writes() {
+                errors.push(error);
+            }
+        }
+        errors.extend(self.release_deferred_writes());
         (changed, errors)
     }
 
-    /// Blocks until the writer reports `Idle` after every write this client queued has been
-    /// acknowledged, so a synchronous write that follows never carries a stale revision. The
-    /// writer publishes `Idle` when its command queue drains, so one from before the last queued
-    /// command can arrive first: it ends the flush only once `drag_pending` is empty. A writer
-    /// that stays silent for `DRAG_FLUSH_TIMEOUT` is finished here. Refused writes land in
-    /// `self.error`; they never abort the unrelated caller.
+    /// Never waits on the writer. Replies that have already landed are absorbed now, so the
+    /// acknowledgements a following write depends on are applied. A write still in flight is not
+    /// waited for: a discrete write submitted after this call is deferred by `submit_job` until the
+    /// writer acknowledges, and released by `poll_drag_writes`. This keeps the UI thread free while
+    /// a writer is slow or silent, and keeps each write behind the drag writes queued before it.
+    /// Refused writes land in `self.error`; they never abort the unrelated caller.
     pub(crate) fn flush_drag_writes(&mut self) -> Result<(), String> {
-        // `drag_pending` is filled before a write is sent and emptied on acknowledgement, so an
-        // empty queue means nothing is in flight. Without this a first click on an idle writer
-        // (which publishes nothing until a batch) waited the full timeout and then disabled it.
-        if self.drag_pending.is_empty() {
-            return Ok(());
-        }
-        loop {
-            let reply = {
-                let Some(writer) = self.drag_writer.as_ref() else {
-                    break;
-                };
-                writer.recv_timeout(crate::control::DRAG_FLUSH_TIMEOUT)
-            };
-            let Some(reply) = reply else {
-                if let Err(error) = self.fall_back_to_sync_drag_writes() {
-                    self.error = Some(error);
-                }
-                break;
-            };
-            if matches!(reply, crate::control::DragWriteReply::Idle) {
-                if self.drag_pending.is_empty() {
-                    break;
-                }
-                // This `Idle` predates the last queued command: wait for its outcome first.
-                continue;
-            }
-            let mut changed = false;
-            let mut errors = Vec::new();
-            self.absorb_drag_reply(reply, &mut changed, &mut errors);
-            if let Some(error) = errors.into_iter().next() {
-                self.error = Some(error);
-            }
+        let (_, errors) = self.poll_drag_writes();
+        if let Some(error) = errors.into_iter().next() {
+            self.error = Some(error);
         }
         Ok(())
     }
@@ -870,11 +856,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.client.refresh_settings().map_err(control_error)?;
         }
         let mut first_error = None;
+        // These are older than any write deferred behind them, so they go straight to the worker,
+        // then the deferred writes follow in their original order.
         for (key, value) in pending {
             let job = SettingsJob::SetSetting { key, value };
-            if let Err(error) = self.submit_job(job, JobFollow::None) {
+            if let Err(error) = self.submit_job_now(job, JobFollow::None) {
                 first_error.get_or_insert(error);
             }
+        }
+        for error in self.release_deferred_writes() {
+            first_error.get_or_insert(error);
         }
         first_error.map_or(Ok(()), Err)
     }

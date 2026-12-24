@@ -157,11 +157,20 @@ impl DragWriter {
     pub fn try_recv(&self) -> Result<DragWriteReply, TryRecvError> {
         self.replies.try_recv()
     }
+}
 
-    /// Blocks for the next reply up to `timeout`. `None` on timeout or once the writer has exited.
-    #[must_use]
-    pub fn recv_timeout(&self, timeout: Duration) -> Option<DragWriteReply> {
-        self.replies.recv_timeout(timeout).ok()
+#[cfg(test)]
+impl DragWriter {
+    /// A writer whose thread never replies. The channel ends are returned so the test keeps them
+    /// alive: a dropped reply sender would read as a writer that exited, not one that is silent.
+    pub(crate) fn silent_for_test() -> (
+        Self,
+        Sender<DragWriteReply>,
+        Receiver<(String, SettingValue)>,
+    ) {
+        let (commands, command_rx) = mpsc::channel();
+        let (reply_tx, replies) = mpsc::channel();
+        (Self { commands, replies }, reply_tx, command_rx)
     }
 }
 

@@ -1,7 +1,10 @@
 //! libinput events: pointer motion, pointer acceleration, keyboard routing and the VT switch chord.
 
+use super::input_owned::Ev;
+use super::input_thread::Command;
 use super::*;
 use flamewm_api::pointer_controls::PointerControls;
+use smithay::backend::input::InputBackend;
 use smithay::reexports::input::{
     AccelProfile, Device, DeviceCapability, DeviceConfigResult, ScrollMethod,
 };
@@ -84,7 +87,7 @@ pub(super) fn must_flush_before(event_is_motion: bool) -> bool {
 
 /// Whether a relative report must schedule the end-of-dispatch flush. Only the first report of a batch
 /// does: the idle callback it queues runs after the libinput dispatch that delivered the batch, so one
-/// idle serves every report of that dispatch (KWin applies pointer motion per dispatch, not per paint).
+/// idle serves every report of that dispatch (`KWin` applies pointer motion per dispatch, not per paint).
 pub(super) fn schedules_dispatch_flush(batch_was_pending: bool) -> bool {
     !batch_was_pending
 }
@@ -140,11 +143,54 @@ pub(super) fn apply_motion(state: &mut State, motion: Motion) {
     state.on_motion_resolved(target, motion.time, constrained);
 }
 
+/// One libinput event on the main thread (the in-loop path). The libinput device lists that LEDs and
+/// pointer controls write to are kept here; the thread path keeps its own on the thread.
 pub(super) fn handle_input(
     state: &mut State,
     drm: &Rc<RefCell<Drm>>,
     event: InputEvent<LibinputInputBackend>,
 ) {
+    let event = match event {
+        InputEvent::DeviceAdded { mut device } => {
+            if device.has_capability(DeviceCapability::Keyboard) {
+                let mut d = drm.borrow_mut();
+                device.led_update(d.leds.into());
+                d.keyboards.push(device.clone());
+            }
+            // Every pointer is configured before the seat sees it, and a device that rejects a setting
+            // still registers: each failure is a diagnostic.
+            if device.has_capability(DeviceCapability::Pointer) {
+                apply_pointer_controls(&mut device, &state.pointer_controls);
+                drm.borrow_mut().pointers.push(device.clone());
+            }
+            InputEvent::DeviceAdded { device }
+        }
+        InputEvent::DeviceRemoved { device } => {
+            {
+                let mut d = drm.borrow_mut();
+                d.keyboards.retain(|known| *known != device);
+                d.pointers.retain(|known| *known != device);
+            }
+            InputEvent::DeviceRemoved { device }
+        }
+        other => other,
+    };
+    dispatch_event(state, drm, event);
+}
+
+/// One owned event from the libinput thread. The thread already kept the device lists and applied
+/// the pointer controls, so only the seat's handling runs here.
+pub(super) fn handle_owned(state: &mut State, drm: &Rc<RefCell<Drm>>, event: Ev) {
+    dispatch_event(state, drm, event.into_input_event());
+}
+
+/// Handles one event from either backend. Everything that changes the seat, the pointer or the VT
+/// runs here, so both paths behave the same.
+fn dispatch_event<B: InputBackend>(state: &mut State, drm: &Rc<RefCell<Drm>>, event: InputEvent<B>)
+where
+    B::KeyboardKeyEvent: KeyboardKeyEvent<B>,
+    B::PointerMotionEvent: PointerMotionEvent<B>,
+{
     let is_motion = matches!(event, InputEvent::PointerMotion { .. });
     // Classified on the whole event, before the match moves it, through the shared activity rule.
     let counts_activity = crate::input::activity::counts_as_activity_event(&event);
@@ -216,31 +262,15 @@ pub(super) fn handle_input(
                     eprintln!("flamewm-wayland: VT switch to {vt} failed: {error}");
                 }
             } else {
-                state.process_input::<LibinputInputBackend>(InputEvent::Keyboard { event });
+                state.process_input::<B>(InputEvent::Keyboard { event });
                 sync_leds(state, drm);
             }
         }
-        InputEvent::DeviceAdded { mut device } => {
-            if device.has_capability(DeviceCapability::Keyboard) {
-                let mut d = drm.borrow_mut();
-                device.led_update(d.leds.into());
-                d.keyboards.push(device.clone());
-            }
-            // Every pointer is configured before the seat sees it, and a device that rejects a setting
-            // still registers: each failure is a diagnostic.
-            if device.has_capability(DeviceCapability::Pointer) {
-                apply_pointer_controls(&mut device, &state.pointer_controls);
-                drm.borrow_mut().pointers.push(device.clone());
-            }
-            state.process_input::<LibinputInputBackend>(InputEvent::DeviceAdded { device });
-        }
         InputEvent::DeviceRemoved { device } => {
-            let was_keyboard = device.has_capability(DeviceCapability::Keyboard);
-            {
-                let mut d = drm.borrow_mut();
-                d.keyboards.retain(|known| *known != device);
-                d.pointers.retain(|known| *known != device);
-            }
+            let was_keyboard = smithay::backend::input::Device::has_capability(
+                &device,
+                smithay::backend::input::DeviceCapability::Keyboard,
+            );
             if was_keyboard {
                 // Smithay's pressed-key set is seat-wide, not per device, so the unplugged board's
                 // held keys stay latched while another keyboard is attached. Release them all now,
@@ -248,7 +278,7 @@ pub(super) fn handle_input(
                 // held on a remaining board only loses its repeat.
                 state.release_all_pressed_keys();
             }
-            state.process_input::<LibinputInputBackend>(InputEvent::DeviceRemoved { device });
+            state.process_input::<B>(InputEvent::DeviceRemoved { device });
         }
         other => state.process_input(other),
     }
@@ -261,28 +291,40 @@ fn sync_leds(state: &State, drm: &Rc<RefCell<Drm>>) {
         return;
     };
     let leds = keyboard.led_state();
-    let mut d = drm.borrow_mut();
+    let mut guard = drm.borrow_mut();
+    let d = &mut *guard;
     if d.leds == leds {
         return;
     }
     d.leds = leds;
-    for device in &mut d.keyboards {
-        device.led_update(leds.into());
+    match d.input_thread.as_ref() {
+        Some(thread) => thread.send(Command::Leds(leds)),
+        None => {
+            for device in &mut d.keyboards {
+                device.led_update(leds.into());
+            }
+        }
     }
 }
 
 /// Pushes the live pointer controls (set by the settings sync) to every attached libinput pointer
 /// when they changed. A pointer attached later gets them at `DeviceAdded`.
 fn sync_pointer_controls(state: &State, drm: &Rc<RefCell<Drm>>) {
-    let Ok(mut d) = drm.try_borrow_mut() else {
+    let Ok(mut guard) = drm.try_borrow_mut() else {
         return;
     };
+    let d = &mut *guard;
     if d.pointer_controls == Some(state.pointer_controls) {
         return;
     }
     d.pointer_controls = Some(state.pointer_controls);
-    for device in &mut d.pointers {
-        apply_pointer_controls(device, &state.pointer_controls);
+    match d.input_thread.as_ref() {
+        Some(thread) => thread.send(Command::Pointer(state.pointer_controls)),
+        None => {
+            for device in &mut d.pointers {
+                apply_pointer_controls(device, &state.pointer_controls);
+            }
+        }
     }
 }
 
@@ -341,7 +383,7 @@ fn accel_profile(raw_input: bool) -> AccelProfile {
 /// than failing. Failures are logged and never propagated: a device that rejects its configuration
 /// must still be handed to `process_input`, and this runs inside event delivery, where a panic would
 /// take the session down with it.
-fn apply_pointer_controls(device: &mut Device, controls: &PointerControls) {
+pub(super) fn apply_pointer_controls(device: &mut Device, controls: &PointerControls) {
     if device.config_accel_is_available() {
         let profile = accel_profile(controls.raw_input);
         if device.config_accel_profiles().contains(&profile) {
@@ -426,7 +468,7 @@ fn log_config(what: &str, result: DeviceConfigResult) {
 }
 
 /// Ctrl+Alt+F1..F12 (evdev `KEY_F1..KEY_F12`) select virtual terminals 1..12.
-fn vt_for_key(state: &State, event: &impl KeyboardKeyEvent<LibinputInputBackend>) -> Option<i32> {
+fn vt_for_key<B: InputBackend>(state: &State, event: &impl KeyboardKeyEvent<B>) -> Option<i32> {
     if event.state() != KeyState::Pressed {
         return None;
     }
@@ -477,11 +519,11 @@ mod motion_batch_tests {
                     batch.push(dx, 0.0, dx, 0.0, 1);
                 }
                 Ev::Button => {
-                    if must_flush_before(false) {
-                        if let Some(motion) = batch.take() {
-                            total += motion.dx;
-                            delivered.push("motion");
-                        }
+                    if must_flush_before(false)
+                        && let Some(motion) = batch.take()
+                    {
+                        total += motion.dx;
+                        delivered.push("motion");
                     }
                     delivered.push("button");
                 }
@@ -579,6 +621,109 @@ mod motion_batch_tests {
                 Some((0.0, 0.0, 0)),
                 Some((1.0, 0.0, 3)),
             ]
+        );
+    }
+
+    /// One thing the loop receives: a flushed motion total or one discrete event.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Delivered {
+        Motion(Motion),
+        Discrete(u32),
+    }
+
+    /// A main-loop stall loses no input. Reports keep arriving while nothing flushes, and a discrete
+    /// event closes every 97th report. The oracle is the segment each discrete event closes: the
+    /// motion summed since the previous one, delivered before it. The batch must reproduce those
+    /// segments exactly, on the accelerated and the unaccelerated path, and the totals must equal the
+    /// sum of every injected report.
+    #[test]
+    fn stalled_loop_keeps_total_displacement_and_discrete_order() {
+        const REPORTS: u32 = 5000;
+        const EVERY: u32 = 97;
+        let mut batch = MotionBatch::default();
+        let mut delivered = Vec::new();
+        let mut oracle = Vec::new();
+        let mut segment = Motion {
+            dx: 0.0,
+            dy: 0.0,
+            udx: 0.0,
+            udy: 0.0,
+            time: 0,
+        };
+        let mut segment_reports = 0u32;
+        for step in 0..REPORTS {
+            // Integer deltas in -3..=3: every sum below is exact in f64.
+            let d = f64::from(step % 7) - 3.0;
+            batch.push(d, -d, 2.0 * d, -2.0 * d, step);
+            segment.dx += d;
+            segment.dy -= d;
+            segment.udx += 2.0 * d;
+            segment.udy -= 2.0 * d;
+            segment.time = step;
+            segment_reports += 1;
+            if step % EVERY == EVERY - 1 {
+                // A discrete event flushes the motion before it, as `handle_input` does.
+                if must_flush_before(false)
+                    && let Some(motion) = batch.take()
+                {
+                    delivered.push(Delivered::Motion(motion));
+                }
+                delivered.push(Delivered::Discrete(step));
+                oracle.push(Delivered::Motion(segment));
+                oracle.push(Delivered::Discrete(step));
+                segment_reports = 0;
+                segment.dx = 0.0;
+                segment.dy = 0.0;
+                segment.udx = 0.0;
+                segment.udy = 0.0;
+            }
+        }
+        if let Some(motion) = batch.take() {
+            delivered.push(Delivered::Motion(motion));
+        }
+        if segment_reports > 0 {
+            oracle.push(Delivered::Motion(segment));
+        }
+
+        assert_eq!(
+            delivered, oracle,
+            "every segment and discrete event, in order"
+        );
+        let discrete = delivered
+            .iter()
+            .filter(|item| matches!(item, Delivered::Discrete(_)))
+            .count();
+        assert_eq!(
+            discrete,
+            (REPORTS / EVERY) as usize,
+            "no discrete event lost"
+        );
+        let motions = delivered.len() - discrete;
+        assert_eq!(
+            motions,
+            discrete + 1,
+            "the stall coalesces: one motion per discrete event plus the trailing batch"
+        );
+
+        let (mut dx, mut dy, mut udx, mut udy) = (0.0, 0.0, 0.0, 0.0);
+        for item in &delivered {
+            if let Delivered::Motion(motion) = item {
+                dx += motion.dx;
+                dy += motion.dy;
+                udx += motion.udx;
+                udy += motion.udy;
+            }
+        }
+        let expected_dx: f64 = (0..REPORTS).map(|step| f64::from(step % 7) - 3.0).sum();
+        assert_eq!(
+            (dx, dy, udx, udy),
+            (
+                expected_dx,
+                -expected_dx,
+                2.0 * expected_dx,
+                -2.0 * expected_dx
+            ),
+            "total displacement equals the sum of every injected report"
         );
     }
 }

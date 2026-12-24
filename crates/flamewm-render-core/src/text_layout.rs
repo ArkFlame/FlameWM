@@ -299,7 +299,7 @@ impl std::hash::Hasher for BucketHasher {
 /// [`std::hash::BuildHasher`] for [`LayoutCache::entries`].
 ///
 /// The map key is already a 64-bit hash produced by [`hash_key`], so it is uniform over the whole
-/// word before the map sees it. Running SipHash over it again would only add cost: hashbrown takes
+/// word before the map sees it. Running `SipHash` over it again would only add cost: hashbrown takes
 /// the high bits for its control byte and the low bits for the bucket index, and both are already
 /// well mixed. One multiply-xor finalizer preserves that (a multiply by an odd constant is a
 /// bijection) at a couple of instructions per lookup.
@@ -363,7 +363,7 @@ struct CacheEntry {
 #[derive(Default)]
 struct LayoutCache {
     /// Entries bucketed by key hash, so a lookup compares only same-hash stored keys. The keys
-    /// are already hashes, so [`BucketBuildHasher`] replaces SipHash with one multiply-xor.
+    /// are already hashes, so [`BucketBuildHasher`] replaces `SipHash` with one multiply-xor.
     entries: std::collections::HashMap<u64, Vec<CacheEntry>, BucketBuildHasher>,
     /// Least-recently-used order as `stamp -> hash`. The clock is strictly increasing and one touch
     /// updates one entry, so a stamp names exactly one cached entry: a hit re-files its token under
@@ -705,7 +705,7 @@ fn push_ellipsized(
     let (mut lo, mut hi) = (0usize, cuts.len());
     let mut best_cut: Option<usize> = None;
     while lo < hi {
-        let mid = (lo + hi) / 2;
+        let mid = lo.midpoint(hi);
         let cut = cuts[mid];
         probe.clear();
         probe.push_str(text[..cut].trim_end_matches(' '));

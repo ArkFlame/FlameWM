@@ -24,13 +24,8 @@ static ADDRESS_FIELD: std::sync::LazyLock<FieldSpanIds> =
 static SEARCH_FIELD: std::sync::LazyLock<FieldSpanIds> =
     std::sync::LazyLock::new(|| FieldSpanIds::new("search"));
 
-/// Rubber-band edge strips in ui/explorer/explorer.html: top, right, bottom, left.
-const EDGE_IDS: [&str; 4] = [
-    "selection-top",
-    "selection-right",
-    "selection-bottom",
-    "selection-left",
-];
+/// Rubber-band node in ui/explorer/explorer.html: the desktop's rect style (`.selection-rectangle`).
+const BAND_ID: &str = "selection-rect";
 
 // Projection revision: incremented by every wake, action or key that can change chrome, rows or
 // their inputs. A scroll wheel or a window move advances nothing, so a projection triggered only by
@@ -590,13 +585,10 @@ impl ExplorerApp {
         Ok(())
     }
 
-    /// The rubber-band overlay is the only thing a rubber drag changes before release. It is four
-    /// 2px edge strips (no fill) rather than one bordered box: the render layer damages the old and
-    /// new box of every node that moved, so a single box repaints its whole area on each motion,
-    /// while the strips repaint only their own thin edges.
+    /// The rubber-band overlay is one rect node, the same shape and style as the desktop band
+    /// (`desktop-selection`, `.selection-rectangle`). A step moves and resizes that node only; the
+    /// render layer damages its old and new box, which is the union the band covers.
     pub(crate) fn project_rubber(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        // Same 2px stroke as the desktop band (PREVIEW_OUTLINE_WIDTH_PX); the strips sit inside the rect.
-        const STROKE: f32 = 2.0;
         let band = self.rubber.and_then(|((x0, y0), (x1, y1))| {
             let width = (x1 - x0).abs();
             let height = (y1 - y0).abs();
@@ -604,35 +596,12 @@ impl ExplorerApp {
                 .then(|| (x0.min(x1), y0.min(y1), width.max(1.0), height.max(1.0)))
         });
         let Some((left, top, width, height)) = band else {
-            for id in EDGE_IDS {
-                doc.visible(id, false)?;
-            }
+            doc.visible(BAND_ID, false)?;
             return Ok(());
         };
-        // Top and bottom span the full width; the sides fill the gap between them, so no two strips
-        // overlap (the outline colour is translucent, so an overlap would double its alpha). A band
-        // thinner than two strokes on one axis clamps that axis's stroke to half its extent, which keeps
-        // the opposite strips apart.
-        let stroke_x = STROKE.min(width / 2.0);
-        let stroke_y = STROKE.min(height / 2.0);
-        let inner = (height - 2.0 * stroke_y).max(0.0);
-        let strips = [
-            (EDGE_IDS[0], left, top, width, stroke_y),
-            (
-                EDGE_IDS[1],
-                left + width - stroke_x,
-                top + stroke_y,
-                stroke_x,
-                inner,
-            ),
-            (EDGE_IDS[2], left, top + height - stroke_y, width, stroke_y),
-            (EDGE_IDS[3], left, top + stroke_y, stroke_x, inner),
-        ];
-        for (id, x, y, w, h) in strips {
-            doc.visible(id, true)?;
-            doc.position(id, x, y)?;
-            doc.size(id, w, h)?;
-        }
+        doc.visible(BAND_ID, true)?;
+        doc.position(BAND_ID, left, top)?;
+        doc.size(BAND_ID, width, height)?;
         Ok(())
     }
 

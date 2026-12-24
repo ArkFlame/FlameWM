@@ -308,11 +308,11 @@ impl ShellLoop {
             .outputs
             .iter()
             .any(|output| output.connected && output.geometry.contains(point))
-            || snapshot
-                .panels
-                .panels
-                .iter()
-                .any(|panel| panel.visible && panel.geometry.contains(point))
+            || snapshot.panels.panels.iter().any(|panel| {
+                panel.visible
+                    && flamewm_shell::runtime::panel_native_logical_rect(panel.geometry)
+                        .contains(point)
+            })
         {
             return false;
         }

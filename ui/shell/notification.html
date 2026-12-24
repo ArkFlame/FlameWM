@@ -7,8 +7,12 @@
   <link rel="stylesheet" href="flamewm.css">
 </head>
 <body class="notification-body">
-  <div id="notification-card" class="notification-card" role="status" data-action="notification.dismiss">
-    <img id="notification-icon" class="notification-icon" src="assets/breeze/applications-utilities.svg" width="40" height="40">
+  <div id="notification-card" class="notification-card" role="status">
+    <img id="notification-icon" class="notification-icon" src="assets/breeze/applications-utilities.svg" width="32" height="32">
+    <span id="notification-controls" class="notification-controls">
+      <button id="notification-mute" class="notification-control notification-mute" data-action="notification.mute" aria-label="Mute notifications from this application">Mute</button>
+      <button id="notification-close" class="notification-control notification-close" data-action="notification.close" aria-label="Close notification">&#215;</button>
+    </span>
     <span id="notification-app" class="notification-app">&#8203;</span>
     <span id="notification-summary" class="notification-summary">&#8203;</span>
     <span id="notification-body" class="notification-copy">&#8203;</span>

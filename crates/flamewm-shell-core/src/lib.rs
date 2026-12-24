@@ -82,16 +82,18 @@ impl StatusViews {
 
 /// Audio popup: 459x460 logical px (matches ui/shell/audio.html root).
 pub const AUDIO_POPOVER_SIZE: Size = Size::new(459, 460);
-pub const MEDIA_POPOVER_SIZE: Size = Size::new(276, 80);
+/// Media popup: 276x112 logical px. The 32 px shared popup header sits above the 80 px body.
+pub const MEDIA_POPOVER_SIZE: Size = Size::new(276, 112);
 /// Network popup: 461x470 logical px (matches ui/shell/network.html root).
 pub const NETWORK_POPOVER_SIZE: Size = Size::new(461, 470);
 /// Bluetooth shares the Wi-Fi popup surface dimensions.
 pub const BLUETOOTH_POPOVER_SIZE: Size = NETWORK_POPOVER_SIZE;
-/// Battery popup: 300x184 logical px (matches ui/shell/battery.html:10 root).
+/// Battery popup: 300x216 logical px (matches the ui/shell/battery.html root): the 32 px shared
+/// popup header above the 184 px card.
 ///
 /// The runtime sizes the battery surface from the decoded document, so this
 /// value is an oracle only; it still tracks the CSS declaration.
-pub const BATTERY_POPOVER_SIZE: Size = Size::new(300, 184);
+pub const BATTERY_POPOVER_SIZE: Size = Size::new(300, 216);
 /// Weather popup: 244x300 logical px (matches `ui/shell/weather.html` root).
 pub const WEATHER_POPOVER_SIZE: Size = Size::new(244, 300);
 /// AI usage card: two provider rows with a percent bar, reset text and last-updated line.
@@ -747,8 +749,8 @@ mod tests {
 
     #[test]
     fn battery_popover_matches_html_root() {
-        // Matches ui/shell/battery.html:10 (width:300px height:184px).
-        assert_eq!(BATTERY_POPOVER_SIZE, Size::new(300, 184));
+        // Matches ui/shell/battery.html:10 (width:300px height:216px).
+        assert_eq!(BATTERY_POPOVER_SIZE, Size::new(300, 216));
     }
 
     #[test]

@@ -434,6 +434,22 @@ mod tests {
     }
 
     #[test]
+    fn configured_default_margin_survives_an_offset_work_area() {
+        // Issue #552: a 1600x856 work area at +1360+0 (44 px panel below). The default
+        // windowMargin of 2 must stay on every outer edge, maximized and snapped.
+        let work = Rect::new(1360, 0, 1600, 856);
+        assert_eq!(
+            apply_window_margin(work, work, 2),
+            Rect::new(1362, 2, 1596, 852)
+        );
+        let left = snap_geometry(SnapTarget::LeftHalf, work, Size::new(800, 600));
+        assert_eq!(
+            apply_window_margin(left, work, 2),
+            Rect::new(1362, 2, 797, 852)
+        );
+    }
+
+    #[test]
     fn window_margin_of_odd_width_keeps_the_exact_gap_between_tiles() {
         let work = Rect::new(0, 0, 1000, 800);
         let current = Size::new(800, 600);

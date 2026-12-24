@@ -221,21 +221,15 @@ impl<'a> Reader<'a> {
             } else {
                 TextWrap::NoWrap
             },
-            break_anywhere: if version >= FORMAT_VERSION_TEXT_WRAP_LEGACY {
-                self.flag("break anywhere")?
-            } else {
-                false
-            },
+            break_anywhere: version >= FORMAT_VERSION_TEXT_WRAP_LEGACY
+                && self.flag("break anywhere")?,
             text_overflow: if version > FORMAT_VERSION_OVERFLOW_LEGACY {
                 self.tag()?
             } else {
                 TextOverflow::Clip
             },
-            hide_scrollbars: if version > FORMAT_VERSION_BLUR_LEGACY {
-                self.flag("hide scrollbars")?
-            } else {
-                false
-            },
+            hide_scrollbars: version > FORMAT_VERSION_BLUR_LEGACY
+                && self.flag("hide scrollbars")?,
             pointer_events: if version > FORMAT_VERSION_POINTER_EVENTS_LEGACY {
                 self.tag()?
             } else {

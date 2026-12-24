@@ -6,6 +6,7 @@
 //! did before the worker existed.
 
 use std::sync::mpsc::TryRecvError;
+use std::time::Instant;
 
 use flamewm_api::OutputId;
 use flamewm_api::display::Rotation;
@@ -62,6 +63,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 pending.follow = JobFollow::None;
             }
         }
+        for (_, follow) in &mut self.deferred_writes {
+            if matches!(follow, JobFollow::ArmHotkey) {
+                *follow = JobFollow::None;
+            }
+        }
     }
 
     /// Starts the control worker for a live window. Fixture runs keep every write on the UI-side
@@ -75,11 +81,47 @@ impl<T: ControlTransport> SettingsApplication<T> {
     }
 
     /// Queues one job. Without a worker the job runs on this thread and its result is returned now.
+    ///
+    /// While a drag write is unacknowledged, or an earlier job is still waiting behind one, the job
+    /// waits in `deferred_writes` rather than racing the drag writer's own connection. It is
+    /// submitted by [`Self::release_deferred_writes`] once the drag writer has acknowledged. The UI
+    /// thread never waits for the writer.
     pub(crate) fn submit_job(&mut self, job: SettingsJob, follow: JobFollow) -> Result<(), String> {
         if matches!(job, SettingsJob::CancelHotkeyCapture) {
             self.disarm_pending_hotkey_arms();
         }
         self.show_planned(&follow);
+        if !self.deferred_writes.is_empty() || !self.drag_pending.is_empty() {
+            self.drag_flush_started.get_or_insert_with(Instant::now);
+            self.deferred_writes.push_back((job, follow));
+            return Ok(());
+        }
+        self.submit_job_now(job, follow)
+    }
+
+    /// Submits deferred writes, in arrival order, once no drag write is unacknowledged. Each one
+    /// goes straight to the control worker. A failed submit is returned; the rest still go.
+    pub(crate) fn release_deferred_writes(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if !self.drag_pending.is_empty() {
+            return errors;
+        }
+        self.drag_flush_started = None;
+        while let Some((job, follow)) = self.deferred_writes.pop_front() {
+            if let Err(error) = self.submit_job_now(job, follow) {
+                errors.push(error);
+            }
+        }
+        errors
+    }
+
+    /// Queues one job now, without the drag-write ordering check. `show_planned` ran when the job was
+    /// first submitted, so it is not repeated here.
+    pub(crate) fn submit_job_now(
+        &mut self,
+        job: SettingsJob,
+        follow: JobFollow,
+    ) -> Result<(), String> {
         if self.settings_worker.is_none() && self.settings_worker_enabled {
             self.settings_worker = SettingsWorker::start().ok();
         }

@@ -130,7 +130,7 @@ pub enum PixelOp<'a> {
         color: [u8; 4],
     },
     /// Source-over of premultiplied RGBA8 `rgba` (`width` x `height`, row-major) at device pixel
-    /// (`x`, `y`), as XRender `PictOpOver` composites a premultiplied ARGB32 image. Pixels outside
+    /// (`x`, `y`), as `XRender` `PictOpOver` composites a premultiplied ARGB32 image. Pixels outside
     /// the frame are skipped.
     BlendImage {
         x: i32,
@@ -835,7 +835,7 @@ fn batch_bounds(width: u32, height: u32, ops: &[PixelOp<'_>]) -> Option<(i32, i3
 }
 
 /// `op` moved so that the device point `(dx, dy)` becomes the origin of a sub-frame.
-fn shift_op<'a>(op: PixelOp<'a>, dx: i32, dy: i32) -> PixelOp<'a> {
+fn shift_op(op: PixelOp<'_>, dx: i32, dy: i32) -> PixelOp<'_> {
     let shift_rect = |r: RoundedRect| RoundedRect {
         x: r.x.saturating_sub(dx),
         y: r.y.saturating_sub(dy),

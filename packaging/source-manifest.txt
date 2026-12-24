@@ -27,6 +27,7 @@ ui/
 @exec scripts/version
 @exec scripts/build-deb
 @exec scripts/check-package-matrix
+@exec scripts/ci-local
 @exec scripts/perf/scoped-scenarios
 @exec scripts/perf/e2e-bench
 @exec scripts/perf/build-input-helper

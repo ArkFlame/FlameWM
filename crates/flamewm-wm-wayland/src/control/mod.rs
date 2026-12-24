@@ -91,6 +91,8 @@ pub struct Mirror {
     pub outputs: Vec<OutputSnapshot>,
     /// Native DRM outputs use connector IDs, while the nested output retains its slot ID.
     pub connector_output_ids: bool,
+    /// Native X pixels per compositor layout coordinate.
+    pub panel_coordinate_scale_percent: u16,
     /// Work area of each output in `outputs`, index-aligned by output id.
     pub work_areas: Vec<(OutputId, Rect)>,
     /// Advances exactly when `outputs` changes; the platform announces the new topology on it.
@@ -239,7 +241,7 @@ pub struct Service {
 
 /// The product settings file. The precedence rule is shared with the X11 window manager in
 /// `flamewm_api::paths::settings_path`, so the two sessions cannot resolve different files.
-/// The saved scale of the primary output, read from disk now. XWayland clients spawned at `Ready`
+/// The saved scale of the primary output, read from disk now. `XWayland` clients spawned at `Ready`
 /// must see it before the settings poll runs (issue #501). `None` when no settings file is saved.
 pub(crate) fn saved_primary_scale_percent(
     drm_layout_initialized: bool,

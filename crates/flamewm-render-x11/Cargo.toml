@@ -13,6 +13,7 @@ flamewm-render-core = { path = "../flamewm-render-core" }
 flamewm-reactor = { path = "../flamewm-reactor" }
 flamewm-profiler = { path = "../flamewm-profiler" }
 flamewm-image-core = { path = "../flamewm-image-core" }
+flamewm-session-core = { path = "../flamewm-session-core" }
 calloop.workspace = true
 
 [lib]

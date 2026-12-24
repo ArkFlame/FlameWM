@@ -390,11 +390,12 @@ impl PanelPlacementContext {
         display_generation: u64,
         panels_revision: u64,
     ) -> Self {
-        let work_area = work_area_for_panel(output.geometry, panel.geometry, panel.edge);
+        let layout_panel = panel_native_logical_rect(panel.geometry);
+        let work_area = work_area_for_panel(output.geometry, layout_panel, panel.edge);
         let start_layout = start_surface_layout(
             panel.output.clone(),
             output.geometry,
-            panel.geometry,
+            layout_panel,
             panel.edge,
             ShellMetrics::default(),
         );
@@ -757,18 +758,19 @@ fn create_panel_surface(
     } else {
         PANEL_VERTICAL_ARTIFACT
     };
+    let window = panel_native_logical_rect(panel_snapshot.window);
     let panel = create_drop_hover_surface(
         runtime,
         artifact,
         SurfaceConfig {
-            width: checked_size(panel_snapshot.window.width)?,
-            height: checked_size(panel_snapshot.window.height)?,
+            width: checked_size(window.width)?,
+            height: checked_size(window.height)?,
             title: "FlameWM panel".to_owned(),
             role: SurfaceRole::Dock,
             input: SurfaceInputMode::Interactive,
             initially_visible: panel_snapshot.visible,
-            x: panel_snapshot.window.x,
-            y: panel_snapshot.window.y,
+            x: window.x,
+            y: window.y,
         },
     )?;
     // The window is `logical * scale` device pixels tall while the bar is
@@ -799,6 +801,15 @@ fn create_panel_surface(
         Some(cleanup) => format!("{error}; {cleanup}"),
         None => error,
     })
+}
+
+/// SurfaceController accepts desktop-layout coordinates and converts them to X
+/// pixels using its device scale. Panel snapshots already contain native pixels.
+pub fn panel_native_logical_rect(rect: flamewm_api::Rect) -> flamewm_api::Rect {
+    flamewm_api::panels::logical_rect(
+        rect,
+        (flamewm_ui_x11::device_scale() * 100.0).round() as u16,
+    )
 }
 
 /// Native dock surface at `rect` (device px), hidden until projected. Mirrors `create_panel_surface`.

@@ -1,6 +1,6 @@
 //! Hardware gamma LUT for the blue-light filter (V16-121 stages 2 and 3).
 //!
-//! On by default, as KWin's night light is: an output takes the path when its CRTC has
+//! On by default, as `KWin`'s night light is: an output takes the path when its CRTC has
 //! `GAMMA_LUT`, and any failed commit drops that output back to the software veil. Set
 //! `FLAMEWM_GAMMA_LUT=0` to keep the veil everywhere. The kernel reads the table as an array of
 //! `struct drm_color_lut { __u16 red, green, blue, reserved; }`, eight bytes per entry, one

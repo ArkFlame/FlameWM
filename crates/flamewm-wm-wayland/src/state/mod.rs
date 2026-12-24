@@ -878,6 +878,8 @@ pub struct State {
     pub retired_xwm: Option<X11Wm>,
     /// Managed X11 windows, keyed by the model identifier.
     pub x11: Vec<(WindowId, X11Surface)>,
+    /// Model revision at the last `sync_x11_minimized` pass; a pass runs only when it moved.
+    pub x11_minimized_revision: u64,
     /// Titles cached on map; never roundtrip to `XWayland` in the renderer hot path.
     pub titles: HashMap<WindowId, String>,
     /// Override-redirect windows, docks and the desktop; the last entry is the topmost.
@@ -888,7 +890,7 @@ pub struct State {
     /// DISPLAY number of the running `XWayland` server.
     pub display_number: Option<u32>,
     pub props: Option<Props>,
-    /// The XWayland client, kept so the client scale can follow output scale changes (issue #501).
+    /// The `XWayland` client, kept so the client scale can follow output scale changes (issue #501).
     pub xwayland_client: Option<Client>,
     /// Programs started once `XWayland` is ready (`FLAMEWM_WAYLAND_AUTOSTART`, colon separated).
     pub autostart: Vec<String>,
@@ -1122,6 +1124,7 @@ impl State {
             xwm: None,
             retired_xwm: None,
             x11: Vec::new(),
+            x11_minimized_revision: 0,
             titles: HashMap::new(),
             unmanaged: Vec::new(),
             cover_owners: RefCell::new(Vec::new()),

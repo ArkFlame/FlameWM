@@ -29,6 +29,7 @@ pub struct Viewport {
 }
 
 impl Viewport {
+    #[must_use]
     pub const fn new(width: f32, height: f32, scale: f32) -> Self {
         Self {
             width,
@@ -38,6 +39,7 @@ impl Viewport {
     }
 
     /// Retained device extent -> logical viewport at `scale`.
+    #[must_use]
     pub fn from_device(device_width: f32, device_height: f32, scale: f32) -> Self {
         Self {
             width: device_width / scale,
@@ -46,11 +48,13 @@ impl Viewport {
         }
     }
 
+    #[must_use]
     pub fn extent(self) -> (f32, f32) {
         (self.width, self.height)
     }
 
     /// Exact bits for a layout validity key: `((width, height), scale)`.
+    #[must_use]
     pub fn key_bits(self) -> ((u32, u32), u32) {
         (
             (self.width.to_bits(), self.height.to_bits()),
@@ -82,6 +86,7 @@ pub struct LayoutResult {
 }
 
 impl LayoutResult {
+    #[must_use]
     pub fn content_extent(&self, index: u32) -> Rect {
         self.contents
             .get(index as usize)
@@ -91,6 +96,7 @@ impl LayoutResult {
 
     /// Pure viewport/content/offset -> metrics (thumb geometry included).
     /// Thumb minimum is 12px; no thumb when content fits.
+    #[must_use]
     pub fn scroll_metrics(viewport: Rect, content: Rect, offset: ScrollState) -> ScrollMetrics {
         let max_x = (content.width - viewport.width).max(0.0);
         let max_y = (content.height - viewport.height).max(0.0);
@@ -117,6 +123,7 @@ impl LayoutResult {
         }
     }
 
+    #[must_use]
     pub fn metrics_for(&self, index: u32, offset: ScrollState) -> ScrollMetrics {
         let viewport = self
             .boxes

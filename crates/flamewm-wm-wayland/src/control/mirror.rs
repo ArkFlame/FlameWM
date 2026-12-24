@@ -94,7 +94,9 @@ pub(super) fn mirror_matches(
 ) -> bool {
     let full = scope == MirrorScope::Full;
     let pointer = (state.pointer.x as i32, state.pointer.y as i32);
-    let scalars = displays_match(&prev.outputs, state)
+    let scalars = prev.panel_coordinate_scale_percent
+        == (state.xwayland_client_scale() * 100.0).round() as u16
+        && displays_match(&prev.outputs, state)
         && work_areas_match(state, &prev.outputs, &prev.work_areas)
         && prev.workspace_count == state.model.workspace_count()
         && prev.active_workspace == state.model.current_workspace()
@@ -241,6 +243,7 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
     Mirror {
         windows,
         connector_output_ids: state.drm_layout_initialized,
+        panel_coordinate_scale_percent: (state.xwayland_client_scale() * 100.0).round() as u16,
         outputs,
         work_areas,
         display_revision: 1,
@@ -280,7 +283,9 @@ impl Service {
         let mut next = build_mirror(state, self.workspace_revision.get());
         {
             let previous = self.mirror.borrow();
-            next.display_revision = if previous.outputs == next.outputs {
+            next.display_revision = if previous.outputs == next.outputs
+                && previous.panel_coordinate_scale_percent == next.panel_coordinate_scale_percent
+            {
                 previous.display_revision
             } else {
                 previous.display_revision.wrapping_add(1).max(1)

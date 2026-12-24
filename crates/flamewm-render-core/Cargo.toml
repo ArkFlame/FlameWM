@@ -17,6 +17,10 @@ flamewm-image-core = { path = "../flamewm-image-core" }
 fontdue.workspace = true
 unicode-segmentation = "1.13.3"
 
+[lints.rust]
+# The one `transmute` in `text_layout::install_measure` needs `unsafe`; the workspace forbids it.
+unsafe_code = "allow"
+
 [dev-dependencies]
 # Integration tests only (tests/): compiles the shipped ui/ pages. The compiler depends on this crate.
 flamewm-render-compiler = { path = "../flamewm-render-compiler" }

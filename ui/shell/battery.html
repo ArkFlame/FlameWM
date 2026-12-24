@@ -7,7 +7,10 @@
   <link rel="stylesheet" href="flamewm.css">
   <style>
     body { margin:0px; }
-    .tray-popup.battery-popup { position:absolute; left:0px; top:0px; width:300px; height:184px; box-sizing:border-box; padding:0px; gap:0px; display:flex; flex-direction:column; border-radius:var(--r-md); background:transparent; }
+    .tray-popup.battery-popup { position:absolute; left:0px; top:0px; width:300px; height:216px; box-sizing:border-box; padding:0px; gap:0px; display:flex; flex-direction:column; border-radius:var(--r-md); background:transparent; }
+    .battery-popup .popup-header { height:32px; }
+    /* The 184 px card below the shared 32 px header; its rows keep their own coordinates. */
+    .battery-body { position:absolute; left:0px; top:32px; width:300px; height:184px; }
     .battery-icon { position:absolute; left:20px; top:20px; width:32px; height:32px; }
     .battery-percent { position:absolute; left:64px; top:6px; height:52px; font-size:44px; font-weight:400; color:var(--text); }
     .battery-track { position:absolute; left:20px; top:76px; width:260px; height:8px; border-radius:var(--r-sm); background:#3a3d40; }
@@ -26,6 +29,8 @@
 </head>
 <body class="popup-body">
   <section id="battery-popup" class="tray-popup battery-popup" data-action="popup.surface">
+    <div class="popup-header"><div class="popup-header-title">Battery</div></div>
+    <div class="battery-body">
     <img class="symbolic-icon battery-icon" id="battery-icon-caution" src="assets/breeze/battery-caution.svg">
     <img class="symbolic-icon battery-icon" id="battery-icon-caution-charging" src="assets/breeze/battery-caution-charging.svg">
     <img class="symbolic-icon battery-icon" id="battery-icon-020" src="assets/breeze/battery-020.svg">
@@ -62,6 +67,7 @@
       <span id="battery-brightness-down" class="power-stop battery-brightness-step" data-action="brightness.down" title="Dim">&#8722;</span>
       <span id="battery-brightness-value" class="battery-brightness-value">&#8203;</span>
       <span id="battery-brightness-up" class="power-stop battery-brightness-step" data-action="brightness.up" title="Brighten">+</span>
+    </div>
     </div>
   </section>
 </body>

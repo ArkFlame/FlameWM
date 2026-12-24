@@ -33,6 +33,7 @@ fn finite_size(value: f32) -> f32 {
 }
 
 impl Length {
+    #[must_use]
     pub fn resolve(self, available: f32) -> Option<f32> {
         match self {
             Self::Auto => None,
@@ -43,6 +44,7 @@ impl Length {
 
     /// Resolves `left`/`right`/`top`/`bottom` offsets, which CSS allows to be negative
     /// (an absolute child may sit outside its containing block). Sizes use `resolve`.
+    #[must_use]
     pub fn resolve_offset(self, available: f32) -> Option<f32> {
         match self {
             Self::Auto => None,
@@ -68,10 +70,12 @@ impl Edges {
         left: 0.0,
     };
 
+    #[must_use]
     pub fn horizontal(self) -> f32 {
         self.left + self.right
     }
 
+    #[must_use]
     pub fn vertical(self) -> f32 {
         self.top + self.bottom
     }

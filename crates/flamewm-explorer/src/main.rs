@@ -640,6 +640,8 @@ enum WorkerResult {
     },
     /// Trailing-edge timer for held resize sizes.
     ResizeFlush,
+    /// Trailing-edge timer for a rubber band motion held by the frame gate.
+    RubberFlush,
     /// The hidden-window grace elapsed: drop this window's decoded thumbnails and queued decodes.
     HiddenCacheDue,
     /// A spring-loaded folder timer fired; stale generations are ignored by the app.
@@ -937,6 +939,11 @@ struct ExplorerApp {
     /// Resize coalescing (one relayout per interval) and whether its trailing-edge timer is already queued.
     resize_gate: ResizeGate,
     resize_flush_scheduled: bool,
+    /// Rubber band frame gate (shared with the desktop band). A motion inside its interval stays
+    /// deferred in `rubber` and the trailing `RubberFlush` wake applies the newest point.
+    rubber_gate: flamewm_desktop_core::rubber_gate::RubberGate,
+    rubber_deferred: bool,
+    rubber_flush_scheduled: bool,
     /// Header columns: fixed widths for Modified, Size and Type, and whether the Type column is shown.
     widths: Widths,
     show_type: bool,
@@ -1402,6 +1409,10 @@ fn run() -> Result<(), String> {
                             || app.col_drag.is_some()
                             || app.scroll_drag.is_some(),
                     ) {
+                        // A motion held by the band frame gate paints nothing; the trailing RubberFlush wake does.
+                        if app.rubber_deferred {
+                            return Ok(());
+                        }
                         // Sub-pixel pointer moves clamp to the same rubber corners: the overlay is already right.
                         let band_changed = app.model.tab().band_epoch != band_before;
                         if app.rubber == rubber_before && !band_changed {
@@ -1481,8 +1492,10 @@ fn run() -> Result<(), String> {
             // Every X wake (a pure window move included) lands here. Project only when something this
             // closure owns changed: a worker message, a settings snapshot, the list origin, or a running glide.
             let mut changed = snapshot_changed;
+            let mut rubber_flush = false;
             loop {
                 match results.try_recv() {
+                    Ok(WorkerResult::RubberFlush) => rubber_flush = true,
                     Ok(message) => {
                         // Clear before the app reads search results, so a tick claimed after this point is sent again.
                         if matches!(message, WorkerResult::SearchTick) {
@@ -1534,6 +1547,20 @@ fn run() -> Result<(), String> {
             // A batch or operation that just finished (even one that completed nothing) releases its deferred relist.
             app.relist_deferred_if_idle();
             changed |= std::mem::take(&mut app.list_dirty);
+            // Trailing edge of the band gate: apply the held point. Only the band's rows and overlay repaint
+            // (a full projection would relayout the window at frame rate); a same-wake change projects in full.
+            if rubber_flush {
+                let before = app.marquee_selected_slots();
+                let count_before = app.model.tab().selected_paths.len();
+                let epoch_before = app.model.tab().band_epoch;
+                if app.flush_rubber_band(Instant::now()) && !changed && !app.hidden.is_hidden() {
+                    return if app.model.tab().band_epoch == epoch_before {
+                        app.project_rubber(document)
+                    } else {
+                        app.project_rubber_step(document, &before, count_before)
+                    };
+                }
+            }
             // A covered window paints nothing: worker results stay in the model, and the uncover
             // projection (`UiControllerEvent::Visibility`) paints them once. Thumbnail completions and
             // glide ticks would otherwise re-project a hidden window on every decode.
