@@ -48,7 +48,7 @@ button.powered:hover { color:var(--accent); }
 .model-label { min-width:0; overflow:hidden; white-space:nowrap; }
 .clear-confirm { display:flex; flex-direction:column; align-items:center; gap:var(--space-lg); padding:10px 12px; margin-bottom:6px; border-radius:12px; background-color:var(--soft); }
 .empty { flex-grow:1; min-height:0; display:flex; flex-direction:column; align-items:center; justify-content:center; }
-.greeting { font-size:20px; font-weight:600; color:var(--text); text-align:center; }
+.greeting { font-size:20px; font-weight:600; color:var(--text); }
 
 .model-menu { height:0; flex-grow:1; display:flex; flex-direction:column; gap:var(--space-xs); padding:8px; border-radius:18px; background-color:var(--card); }
 .model-head { display:flex; flex-direction:row; align-items:center; justify-content:space-between; padding:0 2px; }

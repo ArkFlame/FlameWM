@@ -345,7 +345,10 @@ pub fn route_helper_event(
         return true;
     }
     if action == "scroll"
-        && matches!(surfaces.open, Some(QuickControlKind::Network | QuickControlKind::Bluetooth))
+        && matches!(
+            surfaces.open,
+            Some(QuickControlKind::Network | QuickControlKind::Bluetooth)
+        )
     {
         if let Some(dy) = event
             .action
@@ -355,7 +358,10 @@ pub fn route_helper_event(
             .and_then(|(_, dy)| dy.parse::<f32>().ok())
         {
             if surfaces.open == Some(QuickControlKind::Bluetooth) {
-                if snapshot.bluetooth_page.scroll(&snapshot.system.bluetooth, dy) {
+                if snapshot
+                    .bluetooth_page
+                    .scroll(&snapshot.system.bluetooth, dy)
+                {
                     snapshot.bluetooth_forget_confirmation = None;
                     *reprojection = true;
                 }
@@ -546,10 +552,14 @@ pub fn route_helper_event(
                 return true;
             }
             value if value.starts_with("bluetooth.device.forget.") => {
-                let slot = value["bluetooth.device.forget.".len()..].parse::<usize>().ok();
+                let slot = value["bluetooth.device.forget.".len()..]
+                    .parse::<usize>()
+                    .ok();
                 if let Some(device) = slot
                     .and_then(|slot| {
-                        snapshot.bluetooth_page.device(&snapshot.system.bluetooth, slot)
+                        snapshot
+                            .bluetooth_page
+                            .device(&snapshot.system.bluetooth, slot)
                     })
                     .filter(|device| device.paired)
                 {

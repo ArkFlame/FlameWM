@@ -417,14 +417,10 @@ impl SystemService {
                             "Bluetooth adapter is unavailable or powered off",
                         ));
                     }
-                    let Some(device) = bluetooth
-                        .devices
-                        .iter()
-                        .find(|device| {
-                            device.address.eq_ignore_ascii_case(&action.address)
-                                && (action.adapter.is_empty() || device.adapter == action.adapter)
-                        })
-                    else {
+                    let Some(device) = bluetooth.devices.iter().find(|device| {
+                        device.address.eq_ignore_ascii_case(&action.address)
+                            && (action.adapter.is_empty() || device.adapter == action.adapter)
+                    }) else {
                         return Err(FlameError::new(
                             ErrorCode::NotFound,
                             "Bluetooth device is not present",

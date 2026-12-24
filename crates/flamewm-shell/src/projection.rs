@@ -90,14 +90,13 @@ pub use clock::{
 };
 pub use context_menu::project_context_menu;
 pub use media::{project_media, project_media_focus, MEDIA_STOP_IDS};
-pub use network::{
-    airplane_active, bluetooth_row_status, bluetooth_trust_action,
-    project_bluetooth_devices, project_bluetooth_popup, project_bluetooth_power,
-    project_bluetooth_row, project_network, project_network_details, project_network_focus,
-    project_network_full, project_network_status, project_vpn_rows, vpn_toggle_action,
-    BluetoothPage,
-};
 pub(crate) use network::bluetooth_link_action;
+pub use network::{
+    airplane_active, bluetooth_row_status, bluetooth_trust_action, project_bluetooth_devices,
+    project_bluetooth_popup, project_bluetooth_power, project_bluetooth_row, project_network,
+    project_network_details, project_network_focus, project_network_full, project_network_status,
+    project_vpn_rows, vpn_toggle_action, BluetoothPage,
+};
 pub(crate) use panel::pager_active_fill;
 pub(crate) use panel::set_start_header_ink;
 pub(crate) use panel::{apply_tray_state, tray_state, TrayState};

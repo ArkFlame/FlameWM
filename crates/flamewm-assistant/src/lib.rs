@@ -17,8 +17,8 @@ mod voice_setup;
 mod voice_setup_ui;
 
 use host::{
-    Bus, Msg, api_key_setting, drain, fallback_models, flag, nonblocking_pair, state_dir,
-    turn_job, window_backdrop,
+    Bus, Msg, api_key_setting, drain, fallback_models, flag, nonblocking_pair, state_dir, turn_job,
+    window_backdrop,
 };
 use voice_setup::{apply_defaults, default_voice_dir, ready_model};
 
@@ -816,7 +816,8 @@ pub fn run_popover(anchor: popover::Anchor) -> Result<(), String> {
 }
 
 fn default_geometry(area: Rect) -> Rect {
-    let dimension = |span: i32, minimum, maximum| (span - span / 8).clamp(minimum, maximum).min(span);
+    let dimension =
+        |span: i32, minimum, maximum| (span - span / 8).clamp(minimum, maximum).min(span);
     let width = dimension(area.width, 400, 880);
     let height = dimension(area.height, 360, 840);
     Rect::new(
@@ -847,7 +848,9 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
     let root_size = flamewm_ui_x11::root_geometry().unwrap_or((1280, 800));
     let window_width = WIDTH.min(root_size.0);
     let window_height = anchor.map_or(HEIGHT, |anchor| {
-        HEIGHT.min(popover::max_height(root_size, anchor) as u32).min(root_size.1)
+        HEIGHT
+            .min(popover::max_height(root_size, anchor) as u32)
+            .min(root_size.1)
     });
     let (mut wake_reader, wake_writer) = nonblocking_pair()?;
     let (tx, rx) = mpsc::channel::<Msg>();
@@ -898,7 +901,15 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
         }
     };
     let popover_rects = anchor.map(|anchor| {
-        [[config.x, config.y, config.width as i32, config.height as i32], anchor]
+        [
+            [
+                config.x,
+                config.y,
+                config.width as i32,
+                config.height as i32,
+            ],
+            anchor,
+        ]
     });
     let popover_open = anchor.is_some();
     let initial_viewport = (config.width as f32, config.height as f32);
@@ -1029,12 +1040,19 @@ mod tests {
     #[test]
     fn conversation_and_composer_share_the_centred_column() {
         let mut doc = decode_document(UI).unwrap();
-        for id in ["model-menu", "clear-confirm", "empty", "working", "speaking"] {
+        for id in [
+            "model-menu",
+            "clear-confirm",
+            "empty",
+            "working",
+            "speaking",
+        ] {
             doc.visible(id, false).unwrap();
         }
         for (viewport, expected_width) in [((320.0, 450.0), 292.0), ((1440.0, 900.0), 740.0)] {
             let (x, y, width, height) = doc.layout_box("composer", viewport).unwrap();
-            let (list_x, list_y, list_width, list_height) = doc.layout_box("list", viewport).unwrap();
+            let (list_x, list_y, list_width, list_height) =
+                doc.layout_box("list", viewport).unwrap();
             assert!((width - expected_width).abs() < 0.1);
             assert!((x * 2.0 + width - viewport.0).abs() < 0.1);
             assert!((list_x - x).abs() < 0.1);

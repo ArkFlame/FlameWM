@@ -3,7 +3,7 @@
 //! Providers implement [`WeatherProvider`]. The Open-Meteo provider lives in
 //! flamewm-shell (`weather_provider.rs`). LICENSING: Open-Meteo's free API is for noncommercial use
 //! only and its data requires attribution ([`OPEN_METEO_ATTRIBUTION`]). Check
-//! the current terms before shipping commercially. FlameWM shows attribution in Settings.
+//! the current terms before shipping commercially. `FlameWM` shows attribution in Settings.
 //!
 //! Network access is isolated behind [`HttpGet`]; no network code lives here.
 //!

@@ -304,7 +304,6 @@ impl ShellLoop {
         self.usage_probe_inflight = None;
         self.usage_probed_at = None;
         self.usage_projected_at = None;
-        self.usage_focus = None;
         self.usage_close_pending |= self.surfaces.is_usage_open();
     }
 

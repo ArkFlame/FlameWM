@@ -5,7 +5,7 @@ use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
-/// Work area in root pixels of the monitor under the pointer: the monitor's RandR rectangle,
+/// Work area in root pixels of the monitor under the pointer: the monitor's `RandR` rectangle,
 /// clipped to the current desktop's `_NET_WORKAREA` (so panels and docks are excluded).
 /// `None` when the X server cannot be reached; callers fall back to the root window.
 #[must_use]
@@ -30,7 +30,7 @@ pub fn pointer_work_area() -> Option<Rect> {
     )
 }
 
-/// The RandR monitor that contains `point`, if RandR answers.
+/// The `RandR` monitor that contains `point`, if `RandR` answers.
 fn monitor_at(conn: &RustConnection, root: Window, point: Point) -> Option<Rect> {
     let reply = conn.randr_get_monitors(root, true).ok()?.reply().ok()?;
     reply

@@ -286,7 +286,8 @@ pub fn reduce_owned(
                 return (state, vec![FrameEffect::Noop]);
             }
             state.placement.current = rect;
-            (state, full_configure(rect, state.extents))
+            let effects = full_configure(rect, state.extents);
+            (state, effects)
         }
         FrameEvent::ToggleMax => toggle_max(state),
         FrameEvent::ToggleFullscreen => toggle_fullscreen(state),

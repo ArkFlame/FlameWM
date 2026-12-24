@@ -483,7 +483,10 @@ pub struct BluetoothPage {
 
 impl Default for BluetoothPage {
     fn default() -> Self {
-        Self { first: 0, rows: BLUETOOTH_SLOTS }
+        Self {
+            first: 0,
+            rows: BLUETOOTH_SLOTS,
+        }
     }
 }
 
@@ -501,7 +504,11 @@ impl BluetoothPage {
         let count = if bluetooth.powered {
             bluetooth.devices.len()
         } else {
-            bluetooth.devices.iter().filter(|device| device.paired).count()
+            bluetooth
+                .devices
+                .iter()
+                .filter(|device| device.paired)
+                .count()
         };
         count.saturating_sub(self.rows)
     }
@@ -543,9 +550,7 @@ impl BluetoothPage {
     }
 }
 
-pub(crate) fn bluetooth_link_action(
-    device: &BluetoothDevice,
-) -> (&'static str, BluetoothDeviceOp) {
+pub(crate) fn bluetooth_link_action(device: &BluetoothDevice) -> (&'static str, BluetoothDeviceOp) {
     if device.connected {
         ("Disconnect", BluetoothDeviceOp::Disconnect)
     } else if device.paired {
@@ -684,8 +689,8 @@ pub fn project_bluetooth_devices(
 ) -> Result<(), String> {
     let multiple_adapters = bluetooth.devices.first().is_some_and(|first| {
         bluetooth
-        .devices
-        .iter()
+            .devices
+            .iter()
             .any(|device| device.adapter != first.adapter)
     });
     let mut devices = page.devices(bluetooth);
@@ -711,7 +716,11 @@ pub fn project_bluetooth_devices(
         }
         id.clear();
         let _ = write!(id, "{row_id}-name");
-        let name = if device.name.is_empty() { &device.address } else { &device.name };
+        let name = if device.name.is_empty() {
+            &device.address
+        } else {
+            &device.name
+        };
         document.text_ref(&id, name)?;
         let status = if device.connected {
             "Connected"
@@ -732,14 +741,26 @@ pub fn project_bluetooth_devices(
         });
         for (action, label, visible) in [
             ("link", bluetooth_link_action(device).0, true),
-            ("trust", if device.trusted { "Untrust" } else { "Trust" }, device.paired),
-            ("forget", if confirmed { "Confirm" } else { "Forget" }, device.paired),
+            (
+                "trust",
+                if device.trusted { "Untrust" } else { "Trust" },
+                device.paired,
+            ),
+            (
+                "forget",
+                if confirmed { "Confirm" } else { "Forget" },
+                device.paired,
+            ),
         ] {
             id.clear();
             let _ = write!(id, "{row_id}-{action}");
             document.visible(&id, visible)?;
             document.text_ref(&id, label)?;
-            document.attribute(&id, "disabled", if bluetooth.powered { "false" } else { "true" })?;
+            document.attribute(
+                &id,
+                "disabled",
+                if bluetooth.powered { "false" } else { "true" },
+            )?;
         }
     }
     Ok(())
@@ -1124,7 +1145,10 @@ mod network_template_tests {
         assert_eq!(recorder.texts["network-bluetooth-device-1-name"], "Headset");
         assert!(recorder.visible["network-bluetooth-device-1-audio"]);
         assert!(!recorder.visible["network-bluetooth-device-1-generic"]);
-        assert_eq!(recorder.texts["network-bluetooth-device-1-link"], "Disconnect");
+        assert_eq!(
+            recorder.texts["network-bluetooth-device-1-link"],
+            "Disconnect"
+        );
         assert_eq!(
             recorder.texts["network-bluetooth-device-1-forget"],
             "Forget"
@@ -1158,7 +1182,8 @@ mod network_template_tests {
             ..flamewm_api::system::BluetoothSnapshot::default()
         };
         let name = |page: BluetoothPage, slot: usize| {
-            page.device(&bluetooth, slot).map(|device| device.name.clone())
+            page.device(&bluetooth, slot)
+                .map(|device| device.name.clone())
         };
         let mut page = BluetoothPage::default();
         // Three rows occupy 3 * 48 px plus two 2 px gaps.
