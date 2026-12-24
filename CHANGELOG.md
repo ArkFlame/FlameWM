@@ -1,3 +1,7 @@
+## Unreleased
+
+- Wayland DRM: pointer motion on hardware cursor planes moves the plane without a scene repaint by default. `FLAMEWM_CURSOR_PLANE_MOVE=0` turns it off; a failed plane commit falls back to the render path for that output.
+
 ## 0.2.64 — issues #500, #502–#508
 
 - Saved logins: every launched app gets the same KWallet identity Plasma gives it; browser-specific workarounds removed (#508).

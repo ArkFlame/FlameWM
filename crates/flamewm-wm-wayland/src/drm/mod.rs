@@ -1605,6 +1605,9 @@ struct OutputSurface {
     /// The probe verdict for this CRTC's cursor plane (`outputs.rs`, device cursor size included).
     /// The cursor-only plan site applies `verdict_for_image` to it per frame.
     cursor_verdict: cursor_plane::CursorPlaneVerdict,
+    /// Set by the first failed `move_cursor_plane` commit on this output. The render path then owns
+    /// this output's pointer for the rest of the session (see `PlaneMoveGates::failed`).
+    plane_move_failed: bool,
     /// The primary-plane rung that succeeded at init, reused after resume to rebuild feedback.
     scanout_rung: Option<ScanoutRung>,
     /// Earliest vblank this output may present; late reschedules never push it out.
@@ -2766,6 +2769,10 @@ impl Drm {
             out.vrr_candidate = false;
             out.vrr_exit_left = 0;
             out.cursor_change = CursorChange::None;
+            // The snapshot describes the plane as the last owner left it. Resume re-evaluates the planes,
+            // so the next pointer pass must not diff against it (a plan of Idle would leave the pointer
+            // off this output until the next motion). `None` makes that pass paint through the render path.
+            out.cursor_snapshot = None;
             out.last_present = None;
             out.frame_target = None;
             out.retry_attempts = 0;
@@ -3306,6 +3313,7 @@ impl Drm {
                 && !snap_drawn_any()
                 && marquee_now.is_empty()
                 && MARQUEE_OUTPUTS.with(|cell| cell.borrow().is_empty());
+            let paused = self.paused;
             for (index, out) in self.surfaces.iter_mut().enumerate() {
                 // The pointer as this output shows it: hidden unless it overlaps this output, so an output
                 // the pointer never touches plans Idle and is not repainted for this motion.
@@ -3355,30 +3363,34 @@ impl Drm {
                     continue;
                 };
                 let plan = cursor_plane::plan_update(out_path, &previous, &here);
-                // Opt-in (`FLAMEWM_CURSOR_PLANE_MOVE=1`): a hardware plane move is written with one atomic
-                // commit and needs no repaint. `false` or `Err` keeps the render path and the dirty flag.
+                // Default on (`FLAMEWM_CURSOR_PLANE_MOVE=0` disables): a hardware plane move is written with one
+                // atomic commit and needs no repaint. `false` keeps the render path and the dirty flag. `Err`
+                // also keeps it, and disables plane moves on this output for the rest of the session.
                 let mut plane_moved = false;
                 if let cursor_plane::CursorPlan::PlaneMove { origin } = plan {
                     let identity = out.output.current_transform() == Transform::Normal;
                     // A pending VRR transition (wanted and accepted state differ) is a guard, not a fact to ignore.
                     let vrr_changing = out.vrr_candidate != out.vrr_enabled;
+                    // The plane takes output-local physical pixels: the global origin less this output's
+                    // logical origin, at this output's own scale (see `cursor_plane::output_local_origin`).
+                    let out_name = out.output.name();
+                    let effective_scale = crate::output_layout::scale_for_output(
+                        &state.output_scales,
+                        Some(out_name.as_str()),
+                        output_scale,
+                    );
                     // Any flip in flight blocks a plane move at every depth: a cursor commit beside a queued flip is unproven.
-                    if cursor_plane::plane_move_may_bypass(
-                        cursor_plane::plane_move_opt_in(),
-                        path,
-                        &plan,
-                        identity,
-                        out.frames.queued,
+                    let gates = cursor_plane::PlaneMoveGates {
+                        enabled: cursor_plane::plane_move_enabled(),
+                        identity_transform: identity,
+                        frame_in_flight: out.frames.queued,
                         vrr_changing,
-                    ) {
-                        // The plane takes output-local physical pixels: the global origin less this output's
-                        // logical origin, at this output's own scale (see `cursor_plane::output_local_origin`).
-                        let out_name = out.output.name();
-                        let effective_scale = crate::output_layout::scale_for_output(
-                            &state.output_scales,
-                            Some(out_name.as_str()),
-                            output_scale,
-                        );
+                        paused,
+                        screencopy_pending: !state.screencopy_pending.is_empty(),
+                        scale_matches: effective_scale == output_scale,
+                        failed: out.plane_move_failed,
+                    };
+                    if cursor_plane::plane_move_may_bypass(gates, path, &plan) {
                         let local = cursor_plane::output_local_origin(
                             origin,
                             output_scale,
@@ -3394,7 +3406,8 @@ impl Drm {
                         match out.compositor.move_cursor_plane(location) {
                             Ok(moved) => plane_moved = moved,
                             Err(error) => {
-                                cursor_plane::log_plane_move_error_once(&out.output.name(), &error);
+                                out.plane_move_failed = true;
+                                cursor_plane::log_plane_move_error_once(&out_name, &error);
                             }
                         }
                     }
