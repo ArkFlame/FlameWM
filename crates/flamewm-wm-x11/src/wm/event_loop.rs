@@ -219,6 +219,7 @@ where
         // another input arrives. The usual bus callback also checks below.
         if flamewm_x11_desktop::take_session_logout_request() {
             wm.window_config.borrow_mut().flush_now();
+            flamewm_applications::session_teardown::stop_launched_apps();
             return Ok(());
         }
         // Blocking wait: woken by X, provider, audio, or profiler sources.
@@ -229,6 +230,7 @@ where
         // already recorded the deliberate-logout marker for the session wrapper.
         if flamewm_x11_desktop::take_session_logout_request() {
             wm.window_config.borrow_mut().flush_now();
+            flamewm_applications::session_teardown::stop_launched_apps();
             return Ok(());
         }
         wm.drain_catalog_icon_results();

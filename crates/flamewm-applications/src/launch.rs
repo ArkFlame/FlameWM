@@ -283,7 +283,7 @@ pub(super) fn spawn_reaped_with_id(
 ) -> FlameResult<u32> {
     // Read before the spawn: a window opened during the spawn still belongs to this launch.
     let watch = window_watch.map(|name| (name.to_owned(), launch_watch::OPENED_WINDOWS.count()));
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = session_teardown::spawn_in_own_group(command).map_err(|error| {
         FlameError::new(ErrorCode::IoFailure, format!("launch application: {error}"))
     })?;
     let pid = child.id();

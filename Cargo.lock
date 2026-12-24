@@ -687,6 +687,7 @@ dependencies = [
  "flamewm-api",
  "flamewm-dbus-reactor",
  "flamewm-session-core",
+ "rustix 1.1.6",
  "x11rb 0.14.0",
 ]
 

@@ -256,7 +256,7 @@ impl State {
         // Read before the spawn: a window opened during the spawn still belongs to this launch.
         let window_baseline =
             expects_window.then(|| flamewm_applications::launch_watch::OPENED_WINDOWS.count());
-        match command.spawn() {
+        match flamewm_applications::session_teardown::spawn_in_own_group(command) {
             Ok(child) => {
                 // Children inherit the shell's nice value and OOM shield; the reset is queued to the
                 // priority worker so the `/proc` I/O never delays the shortcut that spawned it.
