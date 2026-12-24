@@ -22,6 +22,8 @@ pub use appearance::{
     kde_platform_theme_installed, materialize_owned_files, owned_appearance_root, plan_appearance,
     resolve_startup_appearance,
 };
+mod app_identity;
+pub use app_identity::apply_app_identity;
 pub use browser_switch::{BrowserPasswordStore, browser_password_store, explicit_desktop_identity};
 pub use exec_line::{tokenize_exec, unescape_string_value};
 

@@ -215,6 +215,8 @@ impl State {
                     .env("WAYLAND_DISPLAY", &self.socket_name);
             }
         }
+        // After the display overrides: the app sees the identity a Plasma session would give it.
+        flamewm_session_core::apply_app_identity(command);
         match command.spawn() {
             Ok(child) => {
                 // Children inherit the shell's nice value and OOM shield; the reset is queued to the

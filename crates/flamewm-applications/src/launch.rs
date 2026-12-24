@@ -249,6 +249,7 @@ pub(super) fn spawn_with_startup(
     enabled: bool,
 ) -> FlameResult<()> {
     let startup_id = begin_startup_feedback(name, icon, wm_class, enabled);
+    flamewm_session_core::apply_app_identity(command);
     // Never pass a stale launch ID from the parent shell to an unrelated child.
     command.env_remove("DESKTOP_STARTUP_ID");
     if let Some(id) = &startup_id {
