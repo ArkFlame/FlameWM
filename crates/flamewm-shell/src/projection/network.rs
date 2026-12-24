@@ -504,11 +504,7 @@ impl BluetoothPage {
         let count = if bluetooth.powered {
             bluetooth.devices.len()
         } else {
-            bluetooth
-                .devices
-                .iter()
-                .filter(|device| device.paired)
-                .count()
+            0
         };
         count.saturating_sub(self.rows)
     }
@@ -532,8 +528,9 @@ impl BluetoothPage {
         let devices = bluetooth.devices.iter();
         devices
             .clone()
-            .filter(|device| device.paired)
-            .chain(devices.filter(move |device| powered && !device.paired))
+            .filter(move |device| powered && device.connected)
+            .chain(devices.clone().filter(move |device| powered && device.paired && !device.connected))
+            .chain(devices.filter(move |device| powered && !device.paired && !device.connected))
             .skip(first)
             .take(self.rows)
     }
@@ -671,11 +668,25 @@ pub fn project_bluetooth_row(
     document: &mut impl UiDocumentAccess,
     bluetooth: &flamewm_api::system::BluetoothSnapshot,
 ) -> Result<(), String> {
-    let status = bluetooth_row_status(bluetooth);
+    // Device rows already show connection state. Reserve this line for
+    // discovery, power and empty states instead of repeating device names.
+    let status = if bluetooth.blocked {
+        Some("Blocked by radio switch")
+    } else if !bluetooth.available {
+        Some("Bluetooth unavailable")
+    } else if !bluetooth.powered {
+        Some("Bluetooth is off")
+    } else if bluetooth.discovering {
+        Some("Searching for devices…")
+    } else if bluetooth.devices.is_empty() {
+        Some("No devices found")
+    } else {
+        None
+    };
     document.visible("network-bluetooth-row", status.is_some())?;
     document.text_ref(
         "network-bluetooth-status",
-        status.as_deref().unwrap_or_default(),
+        status.unwrap_or_default(),
     )
 }
 
@@ -702,6 +713,9 @@ pub fn project_bluetooth_devices(
         let _ = write!(row_id, "network-bluetooth-device-{slot}");
         document.visible(&row_id, device.is_some())?;
         let Some(device) = device else { continue };
+        id.clear();
+        let _ = write!(id, "{row_id}-connected");
+        document.visible(&id, device.connected)?;
         let icon = match device.icon.as_str() {
             "audio-card" | "audio-headphones" | "audio-headset" | "audio-speakers"
             | "multimedia-player" => "audio",
@@ -718,6 +732,14 @@ pub fn project_bluetooth_devices(
             id.clear();
             let _ = write!(id, "{row_id}-{variant}");
             document.visible(&id, icon == variant)?;
+            if icon == variant {
+                let fill = if device.connected {
+                    crate::projection::task_accent()
+                } else {
+                    flamewm_ui_x11::UiColor { r: 255, g: 255, b: 255, a: 36 }
+                };
+                document.background(&id, fill)?;
+            }
         }
         id.clear();
         let _ = write!(id, "{row_id}-name");
@@ -745,7 +767,6 @@ pub fn project_bluetooth_devices(
             path == &device.path && *confirmed_revision == revision
         });
         for (action, label, visible) in [
-            ("link", bluetooth_link_action(device).0, true),
             (
                 "trust",
                 if device.trusted { "Untrust" } else { "Trust" },
@@ -756,6 +777,7 @@ pub fn project_bluetooth_devices(
                 if confirmed { "Confirm" } else { "Forget" },
                 device.paired,
             ),
+            ("link", bluetooth_link_action(device).0, true),
         ] {
             id.clear();
             let _ = write!(id, "{row_id}-{action}");
@@ -783,16 +805,6 @@ pub fn project_bluetooth_popup(
 ) -> Result<(), String> {
     project_bluetooth_power(document, bluetooth)?;
     project_bluetooth_row(document, bluetooth)?;
-    // Discovery state comes only from the confirmed snapshot: while the adapter is
-    // searching, the status line says so instead of the no-paired-devices fallback.
-    // A connected device still leads.
-    if bluetooth.discovering
-        && bluetooth.available
-        && !bluetooth.devices.iter().any(|device| device.connected)
-    {
-        document.visible("network-bluetooth-row", true)?;
-        document.text_ref("network-bluetooth-status", "Searching for devices…")?;
-    }
     project_bluetooth_devices(document, bluetooth, page, forget_confirmation, revision)
 }
 
@@ -1148,6 +1160,8 @@ mod network_template_tests {
         project_bluetooth_popup(&mut recorder, &bluetooth, BluetoothPage::default(), None, 7)
             .expect("bluetooth popup projects");
         assert_eq!(recorder.texts["network-bluetooth-device-1-name"], "Headset");
+        assert!(recorder.visible["network-bluetooth-device-1-connected"]);
+        assert!(!recorder.visible["network-bluetooth-row"]);
         assert!(recorder.visible["network-bluetooth-device-1-audio"]);
         assert!(!recorder.visible["network-bluetooth-device-1-generic"]);
         assert_eq!(
@@ -1231,6 +1245,50 @@ mod network_template_tests {
         }
         assert_eq!(name(page, 3).as_deref(), Some("Device 7"));
         assert!(name(page, 4).is_none());
+    }
+
+    #[test]
+    fn bluetooth_connected_devices_lead_and_empty_states_are_clear() {
+        let device = |name: &str, paired, connected| BluetoothDevice {
+            path: format!("/org/bluez/{name}"),
+            adapter: "hci0".into(),
+            address: name.into(),
+            name: name.into(),
+            icon: "input-mouse".into(),
+            paired,
+            trusted: false,
+            connected,
+        };
+        let mut bluetooth = BluetoothSnapshot {
+            available: true,
+            powered: true,
+            devices: vec![
+                device("New", false, false),
+                device("Paired", true, false),
+                device("Connected", true, true),
+            ],
+            ..BluetoothSnapshot::default()
+        };
+        let page = BluetoothPage::default();
+        assert_eq!(page.device(&bluetooth, 1).unwrap().name, "Connected");
+        assert_eq!(page.device(&bluetooth, 2).unwrap().name, "Paired");
+        assert_eq!(page.device(&bluetooth, 3).unwrap().name, "New");
+        let mut document = flamewm_ui_x11::decode_document(BLUETOOTH_POPUP_ARTIFACT).unwrap();
+        let mut recorder = NetworkRecorder::new(&mut document);
+        project_bluetooth_popup(&mut recorder, &bluetooth, page, None, 1).unwrap();
+        assert!(recorder.visible["network-bluetooth-device-1-connected"]);
+        assert!(!recorder.visible["network-bluetooth-device-2-connected"]);
+        assert_eq!(recorder.texts["network-bluetooth-device-2-link"], "Connect");
+        assert_eq!(recorder.texts["network-bluetooth-device-3-link"], "Pair");
+        bluetooth.powered = false;
+        project_bluetooth_popup(&mut recorder, &bluetooth, page, None, 2).unwrap();
+        assert!(!recorder.visible["network-bluetooth-device-1"]);
+        assert_eq!(recorder.texts["network-bluetooth-status"], "Bluetooth is off");
+        bluetooth.powered = true;
+        bluetooth.devices.clear();
+        bluetooth.discovering = true;
+        project_bluetooth_popup(&mut recorder, &bluetooth, page, None, 3).unwrap();
+        assert_eq!(recorder.texts["network-bluetooth-status"], "Searching for devices…");
     }
 
     // Forwards every write to the real decoded template while recording the
