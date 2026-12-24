@@ -561,7 +561,6 @@ fn callback_primary(
     (!limited).then(|| on.clone())
 }
 
-
 /// Whether a layer surface on an output gets its callback this pass: the output must be powered on
 /// and its rect must be one the pass answers (`answer`: `None` answers every output).
 /// Test-only: the send paths inline the same rule so they can skip the rect lookup.

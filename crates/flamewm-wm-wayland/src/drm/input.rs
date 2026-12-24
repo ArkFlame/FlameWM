@@ -492,7 +492,10 @@ mod motion_batch_tests {
             total += motion.dx;
             delivered.push("motion");
         }
-        assert_eq!(scheduled, 2, "one schedule per batch: the first report and the one after the button");
+        assert_eq!(
+            scheduled, 2,
+            "one schedule per batch: the first report and the one after the button"
+        );
         assert_eq!(delivered, ["motion", "button", "motion"]);
         assert_eq!(total, 15.0, "no delta is dropped, only merged");
     }

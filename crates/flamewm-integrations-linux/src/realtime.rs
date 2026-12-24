@@ -31,9 +31,21 @@ pub const SHELL_NICE: i32 = -10;
 /// `oom_score_adj` of the shell: the OOM killer picks launched programs before the desktop.
 pub const SHELL_OOM_SCORE_ADJ: i32 = -900;
 /// `RLIMIT_RTTIME` ceiling, in microseconds, for a real-time shell. The kernel counts real-time CPU
-/// time since the last blocking call; past this the shell gets `SIGXCPU` and is stopped instead of
-/// hanging the machine. 200 ms is `RealtimeKit`'s own default watchdog.
+/// time since the last blocking call. The limit is soft and hard at once, so reaching it delivers
+/// `SIGKILL` (not a stop): a real-time main thread that runs this long without sleeping, for example
+/// a slow startup burst, takes the whole compositor down. The watchdog is therefore opt-in.
 pub const RTTIME_LIMIT_US: u64 = 200_000;
+
+/// Pure form of the `FLAMEWM_RTTIME_WATCHDOG` switch: only `1` installs the watchdog.
+#[must_use]
+pub fn rttime_watchdog_from_env(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether `FLAMEWM_RTTIME_WATCHDOG=1` asked for the `RLIMIT_RTTIME` watchdog. Off by default.
+fn rttime_watchdog_enabled() -> bool {
+    rttime_watchdog_from_env(std::env::var("FLAMEWM_RTTIME_WATCHDOG").ok().as_deref())
+}
 
 /// The rung that was granted. Ordered from strongest to none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +199,8 @@ pub fn boost_shell_thread() -> Boost {
         // A refused direct call is the `Denied` rung, reported by the line; nothing else to do.
         let _ = setpriority_process(Some(gettid()), SHELL_NICE);
     }
-    let rttime_guard = rung == Rung::Realtime && install_rttime_guard();
+    let rttime_guard =
+        rung == Rung::Realtime && rttime_watchdog_enabled() && install_rttime_guard();
     let oom_shield = write_oom_score_adj(SHELL_OOM_SCORE_ADJ).is_ok();
     Boost {
         rung,
@@ -436,6 +449,16 @@ mod tests {
         assert_eq!(rttime_guard_limit(Some(u64::MAX)), RTTIME_LIMIT_US);
         assert_eq!(rttime_guard_limit(Some(5_000_000)), RTTIME_LIMIT_US);
         assert_eq!(rttime_guard_limit(Some(50_000)), 50_000);
+    }
+
+    /// The watchdog is opt-in: unset, empty and any value but `1` leave the kernel limit alone.
+    #[test]
+    fn rttime_watchdog_is_opt_in() {
+        assert!(!rttime_watchdog_from_env(None));
+        assert!(!rttime_watchdog_from_env(Some("")));
+        assert!(!rttime_watchdog_from_env(Some("0")));
+        assert!(!rttime_watchdog_from_env(Some("true")));
+        assert!(rttime_watchdog_from_env(Some("1")));
     }
 
     /// The kernel encodes `RLIMIT_NICE` as `20 - nice`: an unlimited or 40-soft limit reaches -20,
