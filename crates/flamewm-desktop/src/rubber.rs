@@ -446,45 +446,10 @@ fn repaint_outlines(
     Ok(())
 }
 
-/// Minimum spacing between two outgoing band updates: one compositor frame. Only the wire is
-/// coalesced; input handling still runs on every event.
-pub(crate) const MARQUEE_UPDATE_INTERVAL: std::time::Duration =
-    std::time::Duration::from_millis(16);
-
-/// Leading-edge gate for the band apply (hit diff, tile outlines, document overlay). An apply runs
-/// at most once per [`MARQUEE_UPDATE_INTERVAL`]. A motion inside the interval stays in
-/// `rubber_pending`, and the loop wakes at `next_due` to apply the newest point (trailing edge).
-/// Release and cancel never wait on this gate: release applies its exact final rect directly.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct RubberGate {
-    last_applied: Option<std::time::Instant>,
-}
-
-impl RubberGate {
-    fn due(&self, now: std::time::Instant) -> bool {
-        self.last_applied
-            .is_none_or(|last| now.saturating_duration_since(last) >= MARQUEE_UPDATE_INTERVAL)
-    }
-
-    fn next_due(&self) -> Option<std::time::Instant> {
-        self.last_applied.map(|last| last + MARQUEE_UPDATE_INTERVAL)
-    }
-}
-
-/// Takes the deferred point when the gate is due and records the apply. Otherwise the point stays
-/// pending for the trailing flush. Nothing pending means nothing to take.
-pub(crate) fn take_due_point<T>(
-    pending: &mut Option<T>,
-    gate: &mut RubberGate,
-    now: std::time::Instant,
-) -> Option<T> {
-    if pending.is_none() || !gate.due(now) {
-        return None;
-    }
-    let point = pending.take()?;
-    gate.last_applied = Some(now);
-    Some(point)
-}
+// The band frame gate is owned by `flamewm-desktop-core` and shared with the explorer.
+pub(crate) use flamewm_desktop_core::rubber_gate::{
+    MARQUEE_UPDATE_INTERVAL, RubberGate, take_due_point,
+};
 
 /// One request the band link must send.
 #[derive(Clone, Copy)]

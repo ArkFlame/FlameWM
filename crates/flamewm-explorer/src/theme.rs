@@ -327,8 +327,9 @@ mod tests {
         assert!(include_str!("../../../ui/explorer/explorer.css").contains(
             ".selection-rectangle { position:absolute; background:transparent; border:2px solid var(--preview-outline); border-radius:3px; }"
         ));
-        assert!(include_str!("../../../ui/explorer/explorer.css")
-            .contains(".selection-edge { position:absolute; background:var(--preview-outline); pointer-events:none; }"));
+        // The band is one node with the desktop's rect style, not four edge strips.
+        assert!(include_str!("../../../ui/explorer/explorer.html")
+            .contains(r#"id="selection-rect" class="selection-rectangle""#));
     }
 
     #[test]
