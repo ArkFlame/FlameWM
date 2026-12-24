@@ -12,6 +12,8 @@ lightdm
 lightdm-gtk-greeter
 # Xwayland: X11 client compatibility under the Wayland session.
 xwayland
+# X11 clipboard reader: Claude Code and other X11 clients read pasted screenshots with xclip.
+xclip
 # Session-scoped D-Bus activation for FlameWM and GTK apps.
 dbus-user-session
 # polkit daemon: privilege checks for udisks, NetworkManager and GUI admin actions.
