@@ -8,6 +8,8 @@ mod startup_protocol;
 pub use startup_protocol::{StartupX11Event, StartupX11Observer};
 mod popup;
 mod surface_runtime;
+mod work_area;
+pub use work_area::pointer_work_area;
 pub use flamewm_ui_document::surface_style;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

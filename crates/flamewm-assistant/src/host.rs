@@ -54,12 +54,6 @@ impl Bus {
     }
 }
 
-/// Offset that centres a window of `size` on the root span `root` (`axis` 0 = x, 1 = y).
-pub(crate) fn centred(root: (u32, u32), size: u32, axis: usize) -> i32 {
-    let span = if axis == 0 { root.0 } else { root.1 };
-    (i64::from(span).saturating_sub(i64::from(size)) / 2).clamp(0, i64::from(i32::MAX)) as i32
-}
-
 pub(crate) fn flag(theme: &SettingsSnapshot, key: &str) -> bool {
     matches!(theme.values.get(key), Some(SettingValue::Boolean(true)))
 }

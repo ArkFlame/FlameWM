@@ -17,7 +17,7 @@ mod voice_setup;
 mod voice_setup_ui;
 
 use host::{
-    Bus, Msg, api_key_setting, centred, drain, fallback_models, flag, nonblocking_pair, state_dir,
+    Bus, Msg, api_key_setting, drain, fallback_models, flag, nonblocking_pair, state_dir,
     turn_job, window_backdrop,
 };
 use voice_setup::{apply_defaults, default_voice_dir, ready_model};
@@ -37,6 +37,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use flamewm_api::Rect;
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_assistant_core::{
     AssistantError, CancelToken, ChatStore, CommandSpeech, CommandTranscriber, FALLBACK_MODELS,
@@ -53,7 +54,7 @@ use flamewm_ui_x11::{
     X11WindowIdentity, decode_document, run_with_controller_events_role_two_readable_and_presses,
 };
 
-use model::{History, KeyCmd, MenuRow, Row, SLOTS};
+use model::{History, KeyCmd, MenuRow, SLOTS};
 
 /// Rows in the model picker; longer lists page with prev and next.
 const MODEL_ROWS: usize = 8;
@@ -663,7 +664,7 @@ impl Assistant {
 
     fn action(&mut self, event: &UiActionEvent) {
         if event.action == "scroll" {
-            if event.inside {
+            if event.inside && !self.model_menu {
                 let dy = event
                     .text
                     .as_deref()
@@ -726,6 +727,19 @@ impl Assistant {
     fn key(&mut self, key: &UiKeyEvent) {
         if key.phase != UiKeyPhase::Press {
             return;
+        }
+        if !self.model_menu {
+            match key.key.as_str() {
+                "Page_Up" => {
+                    self.wheel(-1.0);
+                    return;
+                }
+                "Page_Down" => {
+                    self.wheel(1.0);
+                    return;
+                }
+                _ => {}
+            }
         }
         let has = |name: &str| key.modifiers.iter().any(|m| m.eq_ignore_ascii_case(name));
         let shift = has("shift");
@@ -801,6 +815,18 @@ pub fn run_popover(anchor: popover::Anchor) -> Result<(), String> {
     }
 }
 
+fn default_geometry(area: Rect) -> Rect {
+    let dimension = |span: i32, minimum, maximum| (span - span / 8).clamp(minimum, maximum).min(span);
+    let width = dimension(area.width, 400, 880);
+    let height = dimension(area.height, 360, 840);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
+}
+
 fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), String> {
     let theme = initial_settings();
     // Speech on but voice not set up (first run, a restart, or an earlier failure): resume the
@@ -819,48 +845,47 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
     let store = ChatStore::open(&state_dir).map_err(|error| error.to_string())?;
 
     let root_size = flamewm_ui_x11::root_geometry().unwrap_or((1280, 800));
+    let window_width = WIDTH.min(root_size.0);
     let window_height = anchor.map_or(HEIGHT, |anchor| {
-        HEIGHT.min(popover::max_height(root_size, anchor) as u32)
+        HEIGHT.min(popover::max_height(root_size, anchor) as u32).min(root_size.1)
     });
-    model::set_window_height(window_height as usize);
     let (mut wake_reader, wake_writer) = nonblocking_pair()?;
     let (tx, rx) = mpsc::channel::<Msg>();
     let bus = Bus {
         tx,
         wake: Arc::new(wake_writer),
     };
-    let app = Assistant::new(state_dir, bus, theme, store)?;
-    app.paint(&mut document)?;
-
-    let fd = wake_reader.as_raw_fd();
-    let app = Rc::new(RefCell::new(app));
-    let event_app = Rc::clone(&app);
-    let wake_app = Rc::clone(&app);
+    let mut app = Assistant::new(state_dir, bus, theme, store)?;
     let identity = X11WindowIdentity {
         instance: "flamewm-assistant".into(),
         class: "flamewm-assistant".into(),
     };
     let (config, role, press_watch) = match anchor {
-        None => (
-            UiWindowConfig {
-                width: WIDTH,
-                height: HEIGHT,
-                x: centred(root_size, WIDTH, 0),
-                y: centred(root_size, HEIGHT, 1),
-                title: "ARK AI".into(),
-                identity: Some(identity),
-            },
-            UiWindowRole::Normal,
-            RawPressWatch::default(),
-        ),
+        None => {
+            let area = flamewm_ui_x11::pointer_work_area()
+                .unwrap_or_else(|| Rect::new(0, 0, root_size.0 as i32, root_size.1 as i32));
+            let geometry = default_geometry(area);
+            (
+                UiWindowConfig {
+                    width: geometry.width as u32,
+                    height: geometry.height as u32,
+                    x: geometry.x,
+                    y: geometry.y,
+                    title: "ARK AI".into(),
+                    identity: Some(identity),
+                },
+                UiWindowRole::Normal,
+                RawPressWatch::default(),
+            )
+        }
         Some(anchor) => {
-            let size = (WIDTH as i32, window_height as i32);
+            let size = (window_width as i32, window_height as i32);
             let (x, y) = popover::origin(root_size, size, anchor);
             let watch = RawPressWatch::default();
             watch.set(true);
             (
                 UiWindowConfig {
-                    width: WIDTH,
+                    width: window_width,
                     height: window_height,
                     x,
                     y,
@@ -873,10 +898,16 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
         }
     };
     let popover_rects = anchor.map(|anchor| {
-        let (x, y) = popover::origin(root_size, (WIDTH as i32, window_height as i32), anchor);
-        [[x, y, WIDTH as i32, window_height as i32], anchor]
+        [[config.x, config.y, config.width as i32, config.height as i32], anchor]
     });
     let popover_open = anchor.is_some();
+    let initial_viewport = (config.width as f32, config.height as f32);
+    flamewm_ui_x11::install_default_layout_measure();
+    app.paint(&mut document, initial_viewport)?;
+    let fd = wake_reader.as_raw_fd();
+    let app = Rc::new(RefCell::new(app));
+    let event_app = Rc::clone(&app);
+    let wake_app = Rc::clone(&app);
     run_with_controller_events_role_two_readable_and_presses(
         document,
         config,
@@ -893,7 +924,10 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
             let mut app = event_app.borrow_mut();
             match event {
                 UiControllerEvent::Key(key)
-                    if popover_open && key.phase == UiKeyPhase::Press && key.key == "Escape" =>
+                    if popover_open
+                        && !app.model_menu
+                        && key.phase == UiKeyPhase::Press
+                        && key.key == "Escape" =>
                 {
                     return Err(popover::DISMISSED.to_owned());
                 }
@@ -911,7 +945,8 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
                 | UiControllerEvent::FocusLost
                 | UiControllerEvent::FocusGained => {}
             }
-            app.paint(doc)
+            let viewport = doc.live_viewport().unwrap_or(initial_viewport);
+            app.paint(doc, viewport)
         },
         move |doc| {
             let mut app = wake_app.borrow_mut();
@@ -944,7 +979,8 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
             }
             // A covered window keeps the changes; the uncover event paints them.
             if changed && !app.obscured {
-                app.paint(doc)?;
+                let viewport = doc.live_viewport().unwrap_or(initial_viewport);
+                app.paint(doc, viewport)?;
             }
             Ok(())
         },
@@ -977,6 +1013,36 @@ fn chat_turns(messages: &[Message]) -> Vec<Turn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_geometry_centres_on_offset_work_areas_and_fits_small_outputs() {
+        assert_eq!(
+            default_geometry(Rect::new(1920, 48, 1280, 800)),
+            Rect::new(2120, 98, 880, 700)
+        );
+        assert_eq!(
+            default_geometry(Rect::new(-320, 40, 320, 320)),
+            Rect::new(-320, 40, 320, 320)
+        );
+    }
+
+    #[test]
+    fn conversation_and_composer_share_the_centred_column() {
+        let mut doc = decode_document(UI).unwrap();
+        for id in ["model-menu", "clear-confirm", "empty", "working", "speaking"] {
+            doc.visible(id, false).unwrap();
+        }
+        for (viewport, expected_width) in [((320.0, 450.0), 292.0), ((1440.0, 900.0), 740.0)] {
+            let (x, y, width, height) = doc.layout_box("composer", viewport).unwrap();
+            let (list_x, list_y, list_width, list_height) = doc.layout_box("list", viewport).unwrap();
+            assert!((width - expected_width).abs() < 0.1);
+            assert!((x * 2.0 + width - viewport.0).abs() < 0.1);
+            assert!((list_x - x).abs() < 0.1);
+            assert!((list_width - width).abs() < 0.1);
+            assert!(list_height > 0.0 && list_y + list_height <= y);
+            assert!((y + height - viewport.1).abs() < 0.1);
+        }
+    }
 
     fn stored(seq: u64, role: Role, text: &str) -> Message {
         Message {

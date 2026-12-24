@@ -48,6 +48,12 @@ impl UiDocument {
 }
 
 impl<'a> UiDocumentView<'a> {
+    /// The current client viewport in logical pixels, once the host has laid it out.
+    #[must_use]
+    pub fn live_viewport(&self) -> Option<(f32, f32)> {
+        self.document.live_viewport()
+    }
+
     /// Requests a window backdrop change after the window exists (`None` removes it). The X11 loop
     /// applies it in the same reactor turn, and an unchanged spec repaints nothing.
     pub fn request_window_backdrop(

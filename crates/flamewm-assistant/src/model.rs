@@ -15,37 +15,34 @@ pub const PAGE: usize = 40;
 pub const MAX_LOADED: usize = 96;
 /// Fetch older messages when the viewport is this close to the top.
 const NEAR_TOP: usize = 3;
-/// Pixels the bubble list may use. The window is 780 px tall; the composer, notice and working
-/// row take the rest. Bubble heights are estimates, so the budget leaves room for error.
-const LIST_BUDGET: usize = 500;
-/// Height of the window around the list: header, composer, notice and paddings.
-pub const CHROME_PX: usize = 280;
-static LIST_BUDGET_PX: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(LIST_BUDGET);
-
-/// Sets the list budget for a window of `height` pixels (a popover can be shorter than `HEIGHT`).
-pub fn set_window_height(height: usize) {
-    let budget = height.saturating_sub(CHROME_PX).clamp(120, LIST_BUDGET);
-    LIST_BUDGET_PX.store(budget, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn list_budget() -> usize {
-    LIST_BUDGET_PX.load(std::sync::atomic::Ordering::Relaxed)
-}
-/// Body font size and the text width inside a bubble (`.bubble` max-width 340 px, border-box, less
-/// 13 px padding a side). Heights come from the renderer's own text layout, so the budget matches
-/// what is drawn.
+/// Body font size and padding match `.bubble` in the assistant stylesheet.
 const BODY_PX: f32 = 14.0;
-const BUBBLE_TEXT_PX: f32 = 314.0;
+const BUBBLE_SIDE_PADDING: f32 = 26.0;
 /// Bubble vertical padding plus the row gap.
-const BUBBLE_PAD_PX: usize = 26;
+const BUBBLE_PAD_PX: usize = 28;
+
+#[derive(Debug, Clone, Copy)]
+struct ListExtent {
+    budget: usize,
+    text_width: f32,
+}
+
+impl Default for ListExtent {
+    fn default() -> Self {
+        Self {
+            budget: 500,
+            text_width: 314.0,
+        }
+    }
+}
+
 /// Bubble height in pixels for a message text, measured by the renderer's text layout. The whole
 /// text is measured: a long reply is taller than the budget and is clipped by the list, not cut.
-fn bubble_px(text: impl AsRef<str>) -> usize {
+fn bubble_px(text: &str, text_width: f32) -> usize {
     let layout = flamewm_render_core::layout_text(
-        text.as_ref(),
+        text,
         BODY_PX,
-        BUBBLE_TEXT_PX,
+        text_width,
         flamewm_render_core::TextWrap::Wrap,
         false,
     );
@@ -55,8 +52,6 @@ fn bubble_px(text: impl AsRef<str>) -> usize {
 /// Composer input font size, and the one-line input box height the pill is designed around.
 const INPUT_PX: f32 = 14.0;
 const INPUT_BOX_PX: f32 = 38.0;
-/// Composer pill height around a one-line input box.
-const PILL_PX: f32 = 50.0;
 /// Horizontal inset of the input text inside the input area.
 const INPUT_PAD_PX: f32 = 8.0;
 /// Input lines shown before the box stops growing and scrolls to the tail.
@@ -70,8 +65,6 @@ const CARET_PX: f32 = 16.0;
 pub struct Composer {
     /// Input box height: one line, plus each further shown line.
     pub box_h: f32,
-    /// Pill height that holds the box with the same margins as a one-line pill.
-    pub pill_h: f32,
     /// Text block width (the area's content width).
     pub text_w: f32,
     /// Laid-out text height.
@@ -107,7 +100,6 @@ pub fn composer(text: &str, area_w: f32) -> Composer {
     let caret_y = (lines - 1) as f32 * line_h + (line_h - CARET_PX) / 2.0;
     Composer {
         box_h,
-        pill_h: PILL_PX + (box_h - INPUT_BOX_PX),
         text_w,
         text_h,
         text_top,
@@ -121,6 +113,7 @@ fn fitting<'a>(
     msgs: impl Iterator<Item = &'a Message>,
     base: usize,
     slots: usize,
+    extent: ListExtent,
     cache: &RefCell<HashMap<u64, (usize, usize)>>,
 ) -> usize {
     let mut total = base;
@@ -137,7 +130,7 @@ fn fitting<'a>(
             .filter(|(l, _)| *l == len)
             .map(|(_, h)| *h);
         let height = cached.unwrap_or_else(|| {
-            let h = bubble_px(&msg.text);
+            let h = bubble_px(&msg.text, extent.text_width);
             let mut cache = cache.borrow_mut();
             if cache.len() > 4 * MAX_LOADED {
                 cache.clear();
@@ -146,7 +139,7 @@ fn fitting<'a>(
             h
         });
         // The first message always gets a row, so a single reply taller than the budget still shows.
-        if count > 0 && total + height > list_budget() {
+        if count > 0 && total + height > extent.budget {
             break;
         }
         total += height;
@@ -191,6 +184,7 @@ pub struct History {
     follow: bool,
     /// Streaming assistant text for the turn in flight.
     pending: Option<String>,
+    extent: ListExtent,
     /// Bubble heights by seq: `(text length, pixels)`.
     heights: RefCell<HashMap<u64, (usize, usize)>>,
     /// Line count of the finished paragraphs of `pending`; reset whenever `pending` is replaced.
@@ -210,11 +204,31 @@ impl History {
             top: 0,
             follow: true,
             pending: None,
-            heights: RefCell::default(),
-            stream: RefCell::default(),
+            ..Self::default()
         };
         history.top = history.max_top();
         Ok(history)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.msgs.is_empty() && !self.pending_visible()
+    }
+
+    /// Reflow fitted rows while preserving the latest message or the current top row.
+    pub fn resize(&mut self, width: f32, height: f32) {
+        let text_width = (width - BUBBLE_SIDE_PADDING).floor().max(1.0);
+        let budget = height.max(0.0) as usize;
+        if (text_width - self.extent.text_width).abs() >= 1.0 {
+            self.extent.text_width = text_width;
+            self.heights.get_mut().clear();
+            *self.stream.get_mut() = StreamLayout::default();
+        } else if budget == self.extent.budget {
+            return;
+        }
+        self.extent.budget = budget;
+        if self.follow {
+            self.top = self.max_top();
+        }
     }
 
     /// Bubbles the document can show: slots minus the streaming bubble when it has text.
@@ -230,11 +244,17 @@ impl History {
     /// counted from the newest message. Keeps the newest message and the composer on screen.
     fn max_top(&self) -> usize {
         let base = self.pending_height();
-        let count = fitting(self.msgs.iter().rev(), base, self.capacity(), &self.heights);
+        let count = fitting(
+            self.msgs.iter().rev(),
+            base,
+            self.capacity(),
+            self.extent,
+            &self.heights,
+        );
         self.msgs.len().saturating_sub(count)
     }
 
-    /// Height of the streaming bubble. Equal to `bubble_px(text)`, but the finished paragraphs are
+    /// Height of the streaming bubble: `bubble_px(text, width)`, but the finished paragraphs are
     /// counted once: a delta lays out only the text after the last line break, not the whole reply.
     fn pending_height(&self) -> usize {
         let Some(text) = self.pending.as_deref().filter(|text| !text.is_empty()) else {
@@ -259,7 +279,7 @@ impl History {
                         flamewm_render_core::layout_text(
                             paragraph,
                             BODY_PX,
-                            BUBBLE_TEXT_PX,
+                            self.extent.text_width,
                             flamewm_render_core::TextWrap::Wrap,
                             false,
                         )
@@ -272,12 +292,12 @@ impl History {
         }
         // A carriage return changes where paragraphs break, so text holding one is measured whole.
         if text[end..].contains('\r') {
-            return bubble_px(text);
+            return bubble_px(text, self.extent.text_width);
         }
         let tail = flamewm_render_core::layout_text(
             &text[end..],
             BODY_PX,
-            BUBBLE_TEXT_PX,
+            self.extent.text_width,
             flamewm_render_core::TextWrap::Wrap,
             false,
         );
@@ -306,6 +326,7 @@ impl History {
     pub fn clear(&mut self) {
         *self = Self {
             follow: true,
+            extent: self.extent,
             ..Self::default()
         };
     }
@@ -404,6 +425,7 @@ impl History {
             self.msgs.iter().skip(self.top),
             self.pending_height(),
             self.capacity(),
+            self.extent,
             &self.heights,
         );
         let mut rows: Vec<Row<'_>> = self
@@ -529,7 +551,7 @@ mod tests {
             whole.push_str(delta);
             assert_eq!(
                 history.pending_height(),
-                bubble_px(&whole),
+                bubble_px(&whole, history.extent.text_width),
                 "after {whole:?}"
             );
         }
@@ -674,12 +696,28 @@ mod tests {
     fn budget_limits_rows_when_bubbles_are_tall() {
         let mut store = Fake::new(40);
         let history = History::open(&mut store, 40).unwrap();
-        let heights: usize = history.rows().iter().map(|row| bubble_px(row.text)).sum();
-        assert!(heights <= LIST_BUDGET);
+        let heights: usize = history
+            .rows()
+            .iter()
+            .map(|row| bubble_px(row.text, history.extent.text_width))
+            .sum();
+        assert!(heights <= history.extent.budget);
         assert!(
             history.rows().len() < SLOTS,
             "rows must stop at the height budget"
         );
+    }
+
+    #[test]
+    fn resizing_refits_history_and_keeps_the_latest_message() {
+        let mut store = Fake::new(40);
+        let mut history = History::open(&mut store, 40).unwrap();
+        history.resize(290.0, 180.0);
+        let narrow = history.rows().len();
+        history.resize(740.0, 640.0);
+        let wide = history.rows();
+        assert!(wide.len() > narrow);
+        assert_eq!(wide.last().unwrap().text, msg(39).text.as_str());
     }
 }
 
@@ -889,7 +927,6 @@ mod model_filter_tests {
         let text = "word ".repeat(40);
         let many = composer(&text, BOX_W);
         assert!(many.box_h > one.box_h, "box grows as text wraps");
-        assert!((many.pill_h - (one.pill_h + many.box_h - one.box_h)).abs() < 0.01);
         assert!(many.box_h <= INPUT_BOX_PX + (INPUT_MAX_LINES - 1) as f32 * line_h() + 0.01);
         let lines = (many.text_h / line_h()).round() as usize;
         assert!(lines > 1);

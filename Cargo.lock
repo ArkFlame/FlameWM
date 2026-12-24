@@ -1259,6 +1259,7 @@ dependencies = [
  "flamewm-ui",
  "flamewm-ui-core",
  "flamewm-ui-document",
+ "flamewm-x11-desktop",
  "x11rb 0.14.0",
 ]
 

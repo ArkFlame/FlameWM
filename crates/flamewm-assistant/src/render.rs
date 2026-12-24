@@ -46,16 +46,21 @@ static MODEL_IDS: std::sync::LazyLock<Vec<ModelIds>> = std::sync::LazyLock::new(
 });
 
 impl Assistant {
-    pub(crate) fn paint(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
+    pub(crate) fn paint(
+        &mut self,
+        doc: &mut impl UiDocumentAccess,
+        viewport: (f32, f32),
+    ) -> Result<(), String> {
         let surface = surface_fill(&self.theme);
         doc.background("assistant", UiColor::from_rgb(surface.rgb, surface.alpha))?;
         flamewm_ui_x11::surface_style::project_surface_outline(doc, "assistant", &self.theme)?;
         doc.color_variable("--accent", UiColor::from_rgb(accent(&self.theme), 255))?;
-        self.paint_chat(doc)
+        self.paint_chat(doc, viewport)
     }
 
     fn paint_models(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        doc.text("model", model_label(&pretty_model(&self.selection.model)))?;
+        let model = model_label(&pretty_model(&self.selection.model));
+        doc.text("model", format!("Model: {model}"))?;
         let open = self.model_menu;
         doc.visible("model-menu", open)?;
         // Listing the picker filters and allocates every model id, so it is skipped while the
@@ -95,29 +100,16 @@ impl Assistant {
         Ok(())
     }
 
-    fn paint_chat(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let rows: Vec<Row<'_>> = self.history.rows();
-        let ids = &*CHAT_IDS;
-        for (slot, id) in ids.iter().enumerate() {
-            let row = rows.get(slot);
-            let user = row.filter(|row| row.role == Role::User);
-            let other = row.filter(|row| row.role != Role::User);
-            // Every bubble shrink-wraps to its text (max-width in CSS). Greedy wrap inside a box as
-            // wide as its longest line yields the same lines the height estimate measured.
-            doc.visible(&id.user, user.is_some())?;
-            doc.visible(&id.assistant, other.is_some())?;
-            if let Some(row) = user {
-                doc.text_ref(&id.user_text, row.text)?;
-            }
-            if let Some(row) = other {
-                doc.text_ref(&id.assistant_text, row.text)?;
-            }
-        }
+    fn paint_chat(
+        &mut self,
+        doc: &mut impl UiDocumentAccess,
+        viewport: (f32, f32),
+    ) -> Result<(), String> {
         let empty = self.input.is_empty();
-        let no_rows = rows.is_empty();
-        doc.visible("list", !no_rows && !self.model_menu)?;
-        doc.visible("menu-fill", self.model_menu)?;
-        doc.visible("empty", no_rows)?;
+        let no_rows = self.history.is_empty();
+        let show_list = !no_rows && !self.model_menu;
+        doc.visible("list", show_list)?;
+        doc.visible("empty", no_rows && !self.model_menu)?;
         let working = self.working.then_some(self.phase);
         doc.text("subtitle", chat_header::subtitle(working))?;
         doc.text("working-text", chat_header::working_text(self.phase))?;
@@ -146,24 +138,43 @@ impl Assistant {
             UiColor::from_rgb(KEY_TINT, 36)
         };
         doc.background("tts", tts)?;
-        self.paint_composer(doc)?;
         // Borrowed: a streaming repaint cloned the whole notice string only to hand it back.
-        doc.text_ref("notice", or_blank(&self.notice))
+        doc.text_ref("notice", or_blank(&self.notice))?;
+        self.paint_composer(doc, viewport)?;
+        if show_list {
+            if let Some((_, _, width, height)) = doc.layout_box("list", viewport) {
+                self.history.resize(width, height);
+            }
+            let rows = self.history.rows();
+            for (slot, id) in CHAT_IDS.iter().enumerate() {
+                let row = rows.get(slot);
+                let user = row.filter(|row| row.role == Role::User);
+                let other = row.filter(|row| row.role != Role::User);
+                doc.visible(&id.user, user.is_some())?;
+                doc.visible(&id.assistant, other.is_some())?;
+                if let Some(row) = user {
+                    doc.text_ref(&id.user_text, row.text)?;
+                }
+                if let Some(row) = other {
+                    doc.text_ref(&id.assistant_text, row.text)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Sizes the composer box to its wrapped text and places the text and caret on the last line.
     /// Runs last so the box width reflects every button visibility change made above.
-    fn paint_composer(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let viewport = (WIDTH as f32, HEIGHT as f32);
+    fn paint_composer(
+        &self,
+        doc: &mut impl UiDocumentAccess,
+        viewport: (f32, f32),
+    ) -> Result<(), String> {
         let Some((_, _, box_w, _)) = doc.layout_box("input-area", viewport) else {
             return Ok(());
         };
-        let Some((_, _, pill_w, _)) = doc.layout_box("pill", viewport) else {
-            return Ok(());
-        };
         let c = model::composer(&self.input, box_w);
-        doc.size("pill", pill_w, c.pill_h)?;
-        doc.size("input-area", box_w, c.box_h)?;
+        doc.size("input-height", 0.0, c.box_h)?;
         doc.size("input", c.text_w, c.text_h)?;
         doc.size("input-text", c.text_w, c.text_h)?;
         doc.position("input", 0.0, c.text_top)?;
