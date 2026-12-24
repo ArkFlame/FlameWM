@@ -3972,7 +3972,7 @@ impl Drm {
                 let interval_ns = out.frame_clock.interval_ns().max(1);
                 let input = pacing::PacingInput {
                     now_ns: flip_now,
-                    refresh_hz: u32::try_from(1_000_000_000 / interval_ns).unwrap_or(u32::MAX),
+                    vblank_ns: interval_ns,
                     mode: pacing::PresentationMode::VSync,
                     present_not_before_ns: None,
                     last_target_ns: out.frame_target.map_or(0, |t| {
