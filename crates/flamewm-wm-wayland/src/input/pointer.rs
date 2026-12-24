@@ -508,6 +508,7 @@ impl State {
     }
 
     pub(crate) fn on_motion(&mut self, location: Point<f64, Logical>, time: u32) -> Option<Hit> {
+        eprintln!("DBG motion {:.0},{:.0} grab={}", location.x, location.y, self.grab.is_some());
         self.settle_lock_hint();
         // One constraint lookup answers both lock and confine: both are recorded on the focused
         // surface and never apply together, so a second query would only repeat the same data.

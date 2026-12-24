@@ -59,6 +59,7 @@ impl State {
         let y = self.pointer.y.floor() as i32;
         let current = self.model.current_workspace();
         let count = self.model.workspace_count();
+        eprintln!("DBG edge-sample x={x} y={y} area={:?} edge={:?} cur={current} count={count}", self.desktop_edge_area(), edge_at(x, y, self.desktop_edge_area()));
         let Some(side) = edge_at(x, y, self.desktop_edge_area())
             .filter(|side| grid_target(current, count, *side).is_some())
         else {
@@ -67,6 +68,7 @@ impl State {
         };
         let now = Instant::now();
         let (pending, ready) = drag_edge_ready(self.desktop_edge.pending, id, side, now);
+        eprintln!("DBG edge-ready side={side:?} ready={ready}");
         self.desktop_edge.pending = pending;
         let mut arrival = None;
         if ready
@@ -109,21 +111,10 @@ impl State {
     /// and never count as an edge (KWin creates edges only where no other screen continues).
     fn desktop_edge_area(&self) -> Area {
         let primary = [self.output_rect()];
-        let outputs = crate::output_layout::pointer_layout(&self.pointer_layout, &primary);
-        let mut left = i32::MAX;
-        let mut top = i32::MAX;
-        let mut right = i32::MIN;
-        let mut bottom = i32::MIN;
-        for output in outputs {
-            left = left.min(output.x);
-            top = top.min(output.y);
-            right = right.max(output.x.saturating_add(output.w));
-            bottom = bottom.max(output.y.saturating_add(output.h));
-        }
-        if left > right || top > bottom {
-            return Area::new(0, 0, 0, 0);
-        }
-        Area::new(left, top, right - left, bottom - top)
+        layout_area(crate::output_layout::pointer_layout(
+            &self.pointer_layout,
+            &primary,
+        ))
     }
 
     /// Moves the grabbed window across `side` to `target` and places it where the pointer arrives.
@@ -220,6 +211,84 @@ impl State {
     fn desktop_edge_disarm(&mut self) {
         self.desktop_edge.pending = None;
         self.desktop_edge_arm();
+    }
+}
+
+/// Bounding box of the outputs in the pointer layout. Edges are its outer sides only, so a seam
+/// between two monitors is never an edge (KWin creates edges only where no other screen continues).
+pub(crate) fn layout_area(outputs: &[Rect]) -> Area {
+    let Some(first) = outputs.first() else {
+        return Area::new(0, 0, 0, 0);
+    };
+    let (mut left, mut top) = (first.x, first.y);
+    let (mut right, mut bottom) = (first.x.saturating_add(first.w), first.y.saturating_add(first.h));
+    for output in &outputs[1..] {
+        left = left.min(output.x);
+        top = top.min(output.y);
+        right = right.max(output.x.saturating_add(output.w));
+        bottom = bottom.max(output.y.saturating_add(output.h));
+    }
+    Area::new(left, top, right - left, bottom - top)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn empty_layout_has_no_edges() {
+        let area = layout_area(&[]);
+        assert_eq!(edge_at(0, 0, area), None);
+    }
+
+    #[test]
+    fn single_output_edges_are_its_sides() {
+        let area = layout_area(&[rect(0, 0, 1280, 800)]);
+        assert_eq!(edge_at(0, 400, area), Some(DragEdge::Left));
+        assert_eq!(edge_at(1279, 400, area), Some(DragEdge::Right));
+        assert_eq!(edge_at(640, 0, area), Some(DragEdge::Top));
+        assert_eq!(edge_at(640, 799, area), Some(DragEdge::Bottom));
+    }
+
+    #[test]
+    fn inner_seam_between_side_by_side_monitors_is_not_an_edge() {
+        // Primary 0..1280 and a second monitor 1280..2560 to its right.
+        let area = layout_area(&[rect(0, 0, 1280, 800), rect(1280, 0, 1280, 800)]);
+        assert_eq!(edge_at(1279, 400, area), None);
+        assert_eq!(edge_at(1280, 400, area), None);
+        assert_eq!(edge_at(2559, 400, area), Some(DragEdge::Right));
+        assert_eq!(edge_at(0, 400, area), Some(DragEdge::Left));
+    }
+
+    #[test]
+    fn seam_with_a_shorter_neighbour_stays_inside_the_layout() {
+        // The second monitor is shorter; the bottom of the first one below y=600 borders nothing,
+        // so only the bounding box edge counts, which is the layout's real outer boundary.
+        let area = layout_area(&[rect(0, 0, 1280, 1000), rect(1280, 0, 1280, 600)]);
+        assert_eq!(edge_at(1279, 800, area), None);
+        assert_eq!(edge_at(2559, 300, area), Some(DragEdge::Right));
+    }
+
+    #[test]
+    fn secondary_monitor_left_of_primary_has_negative_origin() {
+        let area = layout_area(&[rect(0, 0, 1280, 800), rect(-1920, 0, 1920, 1080)]);
+        assert_eq!(edge_at(-1920, 500, area), Some(DragEdge::Left));
+        assert_eq!(edge_at(-1921, 500, area), None);
+        assert_eq!(edge_at(-1900, 500, area), None);
+        assert_eq!(edge_at(1279, 400, area), Some(DragEdge::Right));
+    }
+
+    #[test]
+    fn vertical_stack_has_inner_horizontal_seam_but_outer_top_and_bottom() {
+        let area = layout_area(&[rect(0, 0, 1280, 800), rect(0, 800, 1280, 800)]);
+        assert_eq!(edge_at(640, 799, area), None);
+        assert_eq!(edge_at(640, 800, area), None);
+        assert_eq!(edge_at(640, 0, area), Some(DragEdge::Top));
+        assert_eq!(edge_at(640, 1599, area), Some(DragEdge::Bottom));
     }
 }
 

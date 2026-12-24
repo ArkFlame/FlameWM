@@ -135,6 +135,13 @@ impl<C: Connection> Wm<'_, C> {
         );
         // The pure effect plan is kept intact except for the separate-X11-
         // connection repaint; reject newly introduced effects at this boundary.
+        // The drag outline draws on its own connection, so it waits for the ungrab like the paint.
+        let mut commit = commit;
+        let (outline, rest): (Vec<FrameEffect>, Vec<FrameEffect>) = commit
+            .effects
+            .drain(..)
+            .partition(|effect| matches!(effect, FrameEffect::DragOutline { .. }));
+        commit.effects = rest;
         let Some((commit, repaint)) = defer_drag_arrival_paint(commit) else {
             return Ok(());
         };
@@ -180,6 +187,9 @@ impl<C: Connection> Wm<'_, C> {
         result?;
         if repaint {
             self.paint_chrome(client)?;
+        }
+        if !outline.is_empty() {
+            self.execute_effects(client, &interaction::PointerCommit::plan(outline))?;
         }
         self.finish_dragged_transfer(client, old, target)
     }

@@ -86,6 +86,7 @@ impl State {
     /// Pointer button core shared by libinput and the virtual pointer. `button` is an evdev code,
     /// `time` is in milliseconds.
     pub(crate) fn on_button_raw(&mut self, button: u32, pressed: bool, time: u32) {
+        eprintln!("DBG button={button} pressed={pressed} mods={:?}", self.seat.get_keyboard().map(|k| (k.modifier_state().logo, k.modifier_state().ctrl)));
         self.end_keyboard_move();
         let Some(pointer) = self.seat.get_pointer() else {
             return;
