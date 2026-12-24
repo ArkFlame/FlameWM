@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use super::process::export_wayland_socket;
 use flamewm_session_core::component_reload::{ControlServer, Operation, Readiness, Request};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::OwnedFd;
@@ -58,7 +59,7 @@ fn wait_fd(fd: &OwnedFd, timeout: Duration) -> Result<bool, String> {
 }
 
 impl Component {
-    fn launch(&mut self, display: u32, ready: &Readiness) -> Result<(), String> {
+    fn launch(&mut self, display: u32, socket: &str, ready: &Readiness) -> Result<(), String> {
         let mut command = Command::new(&self.program);
         command
             .stdin(Stdio::null())
@@ -70,6 +71,8 @@ impl Component {
             .env("QT_QPA_PLATFORM", "xcb")
             .env("SDL_VIDEODRIVER", "x11")
             .env("MOZ_ENABLE_WAYLAND", "0");
+        // The shell inherits this, so its shortcut and button launches still find the Wayland socket.
+        export_wayland_socket(&mut command, socket);
         ready.configure(&mut command);
         let mut child = flamewm_integrations_linux::realtime::spawn_user_program(&mut command)
             .map_err(|error| format!("start {}: {error}", self.program))?;
@@ -156,17 +159,18 @@ fn check(components: &mut [Component]) -> Result<(), String> {
     Ok(())
 }
 
-fn launch_all(components: &mut [Component], display: u32) -> Result<(), String> {
+fn launch_all(components: &mut [Component], display: u32, socket: &str) -> Result<(), String> {
     let endpoints = components
         .iter()
         .map(|_| Readiness::new())
         .collect::<Result<Vec<_>, _>>()?;
-    launch_with_endpoints(components, display, &endpoints)
+    launch_with_endpoints(components, display, socket, &endpoints)
 }
 
 fn launch_with_endpoints(
     components: &mut [Component],
     display: u32,
+    socket: &str,
     endpoints: &[Readiness],
 ) -> Result<(), String> {
     // Dependency order, as the X11 supervisor: each component is confirmed ready before the next
@@ -179,7 +183,7 @@ fn launch_with_endpoints(
                 "{} is still running; not replaced",
                 component.program
             ));
-        } else if let Err(error) = component.launch(display, endpoint) {
+        } else if let Err(error) = component.launch(display, socket, endpoint) {
             errors.push(error);
         } else if let Err(error) = component.confirm(endpoint) {
             errors.push(format!("{}: {error}", component.program));
@@ -192,7 +196,7 @@ fn launch_with_endpoints(
     }
 }
 
-fn reload(components: &mut [Component], display: u32) -> Result<(), String> {
+fn reload(components: &mut [Component], display: u32, socket: &str) -> Result<(), String> {
     check(components)?;
     // Allocate the actual endpoints before stopping either UI component.
     let endpoints = components
@@ -207,7 +211,7 @@ fn reload(components: &mut [Component], display: u32) -> Result<(), String> {
         }
     }
     // Stopped slots are replaced even when another stop failed; the failed slot is skipped.
-    if let Err(error) = launch_with_endpoints(components, display, &endpoints) {
+    if let Err(error) = launch_with_endpoints(components, display, socket, &endpoints) {
         errors.push(error);
     }
     if errors.is_empty() {
@@ -219,11 +223,12 @@ fn reload(components: &mut [Component], display: u32) -> Result<(), String> {
 
 fn run(
     display: u32,
+    socket: &str,
     mut components: Vec<Component>,
     requests: mpsc::Receiver<Request>,
     mut wake: UnixStream,
 ) {
-    if let Err(error) = launch_all(&mut components, display) {
+    if let Err(error) = launch_all(&mut components, display, socket) {
         eprintln!("flamewm-wayland: component startup: {error}");
     }
     loop {
@@ -267,7 +272,7 @@ fn run(
             if let Ok(request) = requests.try_recv() {
                 let result = match request.operation {
                     Operation::Check => check(&mut components),
-                    Operation::Reload => reload(&mut components, display),
+                    Operation::Reload => reload(&mut components, display, socket),
                 };
                 let _ = request.reply.send(result);
             }
@@ -284,7 +289,11 @@ pub(crate) struct ComponentOwner {
 }
 
 impl ComponentOwner {
-    pub(crate) fn start(display: u32, autostart: &[String]) -> Result<(Self, Vec<String>), String> {
+    pub(crate) fn start(
+        display: u32,
+        socket: &str,
+        autostart: &[String],
+    ) -> Result<(Self, Vec<String>), String> {
         let mut desktop = None;
         let mut shell = None;
         let mut other = Vec::new();
@@ -314,9 +323,10 @@ impl ComponentOwner {
             .collect();
         let (wake, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
         let (server, requests) = ControlServer::start_waking(&format!(":{display}"), Some(writer))?;
+        let socket = socket.to_owned();
         let worker = std::thread::Builder::new()
             .name("flamewm-components".into())
-            .spawn(move || run(display, components, requests, wake))
+            .spawn(move || run(display, &socket, components, requests, wake))
             .map_err(|error| error.to_string())?;
         Ok((
             Self {
@@ -361,7 +371,7 @@ mod tests {
     #[test]
     fn failed_readiness_reaps_the_unready_child() {
         let mut components = [stopped_component("/bin/false")];
-        assert!(launch_all(&mut components, 0).is_err());
+        assert!(launch_all(&mut components, 0, "wayland-test").is_err());
         assert!(components[0].child.is_none());
         assert!(components[0].pidfd.is_none());
         assert!(check(&mut components).is_ok());
@@ -372,9 +382,14 @@ mod tests {
         assert_eq!(role("/usr/bin/flamewm-desktop"), Some("desktop"));
         assert_eq!(role("flamewm-shell"), Some("shell"));
         assert_eq!(role("/usr/bin/firefox"), None);
-        assert!(ComponentOwner::start(0, &["flamewm-shell".into()]).is_err());
+        assert!(ComponentOwner::start(0, "wayland-test", &["flamewm-shell".into()]).is_err());
         assert!(
-            ComponentOwner::start(0, &["flamewm-shell".into(), "flamewm-shell".into()]).is_err()
+            ComponentOwner::start(
+                0,
+                "wayland-test",
+                &["flamewm-shell".into(), "flamewm-shell".into()]
+            )
+            .is_err()
         );
     }
 }

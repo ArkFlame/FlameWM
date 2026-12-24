@@ -6,10 +6,12 @@
 //! the file after `ready`, so no `unsafe` mapping is needed.
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::Path;
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -282,10 +284,76 @@ fn wayland_socket_missing_from_env() -> bool {
     wayland_socket_missing(Path::new(&name), runtime_dir.as_deref().map(Path::new))
 }
 
-/// Whether a native Wayland connection is configured. A stale socket is
-/// resolved by the capture connection path.
-pub(crate) fn configured() -> bool {
+/// Whether the environment names a Wayland connection directly (`WAYLAND_DISPLAY` or
+/// `WAYLAND_SOCKET`). A stale socket is resolved by the capture connection path.
+pub(crate) fn native_configured() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
+}
+
+/// Whether a screencopy connection is configured: a native one, or the compositor's hinted socket.
+pub(crate) fn configured() -> bool {
+    native_configured() || hinted_socket_from_env().is_some()
+}
+
+/// The compositor's socket named by `FLAMEWM_WAYLAND_DISPLAY`, when that socket is live. The
+/// compositor sets it for children on `XWayland`, which have no `WAYLAND_DISPLAY`. A stale name, a
+/// missing socket or a non-socket file yields `None`, so an X11 session never reaches this path.
+fn hinted_socket(hint: Option<&OsStr>, runtime_dir: Option<&OsStr>) -> Option<PathBuf> {
+    let name = Path::new(hint?);
+    if name.as_os_str().is_empty() {
+        return None;
+    }
+    let path = match runtime_dir.map(Path::new).filter(|dir| dir.is_absolute()) {
+        // `join` keeps an absolute `name` as it is.
+        Some(dir) => dir.join(name),
+        None if name.is_absolute() => name.to_path_buf(),
+        None => return None,
+    };
+    let metadata = std::fs::metadata(&path).ok()?;
+    metadata.file_type().is_socket().then_some(path)
+}
+
+fn hinted_socket_from_env() -> Option<PathBuf> {
+    hinted_socket(
+        std::env::var_os(flamewm_session_core::WAYLAND_SOCKET_HINT_ENV).as_deref(),
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+    )
+}
+
+/// Opens the Wayland connection the environment names, shared by the capture and the Region
+/// overlay. `WAYLAND_DISPLAY` or `WAYLAND_SOCKET` wins; without either, a live compositor socket
+/// from `FLAMEWM_WAYLAND_DISPLAY` is used. `Ok(None)` means no live compositor, so X11 captures.
+pub(crate) fn connect_display() -> Result<Option<Connection>, String> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
+    {
+        return match Connection::connect_to_env() {
+            Ok(conn) => Ok(Some(conn)),
+            // An X11 session can inherit a WAYLAND_DISPLAY whose socket no compositor serves. Nothing
+            // is hidden behind a compositor that is not running, so the X11 path takes the capture.
+            // A socket that exists but refuses the connection stays an error.
+            Err(_) if wayland_socket_missing_from_env() => {
+                eprintln!("flamewm-screenshot: WAYLAND_DISPLAY has no socket; capturing on X11");
+                Ok(None)
+            }
+            Err(e) => Err(format!("wayland connection: {e}")),
+        };
+    }
+    let Some(path) = hinted_socket_from_env() else {
+        return Ok(None);
+    };
+    match UnixStream::connect(&path) {
+        Ok(stream) => Connection::from_socket(stream)
+            .map(Some)
+            .map_err(|e| format!("wayland connection: {e}")),
+        // A leftover socket file that no compositor serves must not hide the X11 root.
+        Err(error) => {
+            eprintln!(
+                "flamewm-screenshot: {} refused ({error}); capturing on X11",
+                path.display()
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// A relative socket name lives in the runtime directory; without one only an absolute name can
@@ -309,16 +377,8 @@ impl Screencopy {
         if !configured() {
             return Ok(None);
         }
-        let conn = match Connection::connect_to_env() {
-            Ok(conn) => conn,
-            // An X11 session can inherit a WAYLAND_DISPLAY whose socket no compositor serves. Nothing
-            // is hidden behind a compositor that is not running, so the X11 path takes the capture.
-            // A socket that exists but refuses the connection stays an error.
-            Err(_) if wayland_socket_missing_from_env() => {
-                eprintln!("flamewm-screenshot: WAYLAND_DISPLAY has no socket; capturing on X11");
-                return Ok(None);
-            }
-            Err(e) => return Err(format!("wayland connection: {e}")),
+        let Some(conn) = connect_display()? else {
+            return Ok(None);
         };
         let (globals, mut queue) =
             registry_queue_init::<Client>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
@@ -1247,6 +1307,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
 
     #[test]
     fn stale_wayland_display_has_no_socket_to_connect_to() {
@@ -1259,6 +1320,41 @@ mod tests {
         assert!(!wayland_socket_missing(Path::new("wayland-0"), runtime));
         assert!(!wayland_socket_missing(&dir.join("wayland-0"), None));
         assert!(wayland_socket_missing(Path::new("wayland-0"), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compositor_hint_is_used_only_for_a_live_socket() {
+        let dir = std::env::temp_dir().join(format!("flamewm-shot-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("runtime dir");
+        let runtime = Some(dir.as_os_str());
+        let hint = |name: &'static str| Some(OsStr::new(name));
+
+        // No hint (an X11 session) never selects Wayland.
+        assert_eq!(hinted_socket(None, runtime), None);
+        assert_eq!(hinted_socket(hint(""), runtime), None);
+        // A hint whose socket is missing is stale.
+        assert_eq!(hinted_socket(hint("wayland-flame"), runtime), None);
+        // A plain file of that name is not a socket.
+        std::fs::write(dir.join("wayland-file"), b"").expect("file stand-in");
+        assert_eq!(hinted_socket(hint("wayland-file"), runtime), None);
+        // A live socket resolves to its path, both relative and absolute.
+        let _listener = UnixListener::bind(dir.join("wayland-flame")).expect("listener");
+        assert_eq!(
+            hinted_socket(hint("wayland-flame"), runtime),
+            Some(dir.join("wayland-flame"))
+        );
+        assert_eq!(
+            hinted_socket(Some(dir.join("wayland-flame").as_os_str()), None),
+            Some(dir.join("wayland-flame"))
+        );
+        // A relative name without a usable runtime directory cannot be located.
+        assert_eq!(hinted_socket(hint("wayland-flame"), None), None);
+        assert_eq!(
+            hinted_socket(hint("wayland-flame"), Some(OsStr::new("relative"))),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

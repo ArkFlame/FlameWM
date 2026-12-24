@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Child-route screenshot check (#504). A winit FlameWM compositor on XWayland starts this script as
+# an autostart program, so the child gets exactly the environment the compositor gives launched
+# apps: DISPLAY set, WAYLAND_DISPLAY removed, FLAMEWM_WAYLAND_DISPLAY=<socket>. The child dumps that
+# environment, then runs flamewm-screenshot --full. Passing needs the child env to carry the socket
+# hint and no WAYLAND_DISPLAY, the screenshot to report no X11 fallback, a non-black screencopy
+# readback, and a stale hint to fall back to X11 without error. Runs inside bwrap with private PID,
+# network and /tmp namespaces under a private D-Bus. Only PIDs this script starts are killed.
+# Usage: scripts/screencopy-child-env-check BIN_DIR WORK_DIR
+#   BIN_DIR   debug output dir holding flamewm-wayland, flamewm-screenshot and examples/test_client
+#   WORK_DIR  existing or new directory for logs and PNGs (bound into the sandbox)
+set -uo pipefail
+
+if [[ -n ${SCREENCOPY_CHILD_CHECK:-} ]]; then
+    # Child mode: the compositor's launched app. Record its environment first.
+    env >"$OUT/child-env.txt"
+    timeout 30 bash -c "until grep -q mapped \"$OUT/client.log\"; do :; done" || exit 3
+    timeout 40 "$BIN/flamewm-screenshot" --full --no-save --output "$OUT/full.png" \
+        >"$OUT/shot.log" 2>&1 || exit $?
+    # Region opens the Wayland selection overlay and waits for input; the timeout ends it. Status
+    # 124 means it stayed in the overlay, while an early error would exit at once.
+    timeout 25 "$BIN/flamewm-screenshot" --region --no-save --output "$OUT/region.png" \
+        >"$OUT/region.log" 2>&1
+    echo $? >"$OUT/region.status"
+    exit 0
+fi
+
+[[ $# -eq 2 ]] || { sed -n '2,10p' "$0" >&2; exit 2; }
+bin=$(realpath -e "$1") || exit 2
+out=$(realpath -m "$2"); mkdir -p "$out" || exit 2
+self=$(realpath -e "$0") || exit 2
+command -v bwrap >/dev/null || { echo 'screencopy-child-env-check: bwrap is required' >&2; exit 2; }
+
+bwrap --dev-bind / / --tmpfs /tmp --bind "$out" "$out" --proc /proc \
+    --unshare-pid --unshare-net --die-with-parent \
+    /usr/bin/env -i PATH="$bin:/usr/bin:/bin" LANG=C.UTF-8 BIN="$bin" OUT="$out" SELF="$self" \
+    timeout 150 dbus-run-session -- bash -c '
+    R="$OUT/rt"; mkdir -p "$R/home" "$R/run"; chmod 700 "$R/run"
+    export HOME="$R/home" XDG_RUNTIME_DIR="$R/run"
+    Xvfb :97 -screen 0 2560x1440x24 -nolisten tcp >"$OUT/xvfb.log" 2>&1 & xvfb=$!
+    timeout 20 bash -c "until [ -S /tmp/.X11-unix/X97 ]; do :; done" || { kill "$xvfb"; exit 3; }
+    export DISPLAY=:97
+    SCREENCOPY_CHILD_CHECK=1 FLAMEWM_WAYLAND_AUTOSTART="$SELF" FLAMEWM_WAYLAND_BACKEND=winit \
+        FLAMEWM_SCREENCOPY_DIAG=1 "$BIN/flamewm-wayland" >"$OUT/comp.log" 2>&1 & comp=$!
+    timeout 40 bash -c "until [ -S \$XDG_RUNTIME_DIR/wayland-flame ]; do :; done" || { kill "$comp" "$xvfb"; exit 3; }
+    env -u DISPLAY WAYLAND_DISPLAY=wayland-flame FLAMEWM_TEST_COLOR=FF8800 FLAMEWM_TEST_SIZE=640x400 \
+        FLAMEWM_TEST_HOLD_MS=90000 "$BIN/examples/test_client" >"$OUT/client.log" 2>&1 & client=$!
+    # Wait for the child full capture and for its Region overlay to be mapped (its ready line).
+    timeout 90 bash -c "until [ -s \"$OUT/full.png\" ] && grep -aq overlay.ready \"$OUT/region.log\"; do :; done"
+    # While the child overlay is open, a readback from outside shows the dimmed overlay.
+    env -u WAYLAND_DISPLAY FLAMEWM_WAYLAND_DISPLAY=wayland-flame "$BIN/flamewm-screenshot" \
+        --full --no-save --output "$OUT/overlay.png" >"$OUT/overlay.log" 2>&1
+    echo $? >"$OUT/overlay.status"
+    # The child Region timeout ends its overlay; wait for that status before teardown.
+    timeout 60 bash -c "until [ -s \"$OUT/region.status\" ]; do :; done"
+    # The stale-hint negative case runs with no compositor: the socket name is not live.
+    env -u WAYLAND_DISPLAY FLAMEWM_WAYLAND_DISPLAY=wayland-stale "$BIN/flamewm-screenshot" \
+        --full --no-save --output "$OUT/stale.png" >"$OUT/stale.log" 2>&1
+    echo $? >"$OUT/stale.status"
+    kill "$client" "$comp" "$xvfb" 2>/dev/null
+    wait 2>/dev/null
+' 2>/dev/null
+status=$?
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+[[ -s "$out/child-env.txt" ]] || fail "the launched child never ran (sandbox exit $status)"
+grep -qx 'FLAMEWM_WAYLAND_DISPLAY=wayland-flame' "$out/child-env.txt" \
+    || fail "child env lacks FLAMEWM_WAYLAND_DISPLAY=wayland-flame"
+grep -q '^WAYLAND_DISPLAY=' "$out/child-env.txt" && fail "child env still has WAYLAND_DISPLAY"
+grep -q '^DISPLAY=:' "$out/child-env.txt" || fail "child env lacks DISPLAY"
+grep -aq 'capturing on X11' "$out/shot.log" && fail "child screenshot fell back to X11: $(cat "$out/shot.log")"
+[[ "$(cat "$out/region.status" 2>/dev/null)" == 124 ]] \
+    || fail "child Region did not stay in the overlay: status $(cat "$out/region.status" 2>/dev/null) $(cat "$out/region.log" 2>/dev/null)"
+[[ "$(cat "$out/overlay.status" 2>/dev/null)" == 0 && -s "$out/overlay.png" ]] \
+    || fail "no readback while the Region overlay was open: $(cat "$out/overlay.log" 2>/dev/null)"
+[[ -s "$out/full.png" ]] || fail "no screenshot written by the child"
+# The screenshot takes the last readback served, so that line decides. A black readback reports
+# lit=0.0000 whatever its element list.
+diag=$(grep -a 'flamewm-screencopy-diag:' "$out/comp.log" | tail -n 1)
+echo "diag: ${diag:-none}"
+if [[ -z "$diag" ]] || grep -aq 'lit=0.0000$' <<<"$diag"; then
+    fail "screencopy readback is black or missing"
+fi
+[[ "$(cat "$out/stale.status" 2>/dev/null)" == 0 && -s "$out/stale.png" ]] \
+    || fail "a stale hint did not fall back to X11: $(cat "$out/stale.log" 2>/dev/null)"
+echo "PASS: child env carries the socket hint, the screenshot used screencopy, and a stale hint falls back ($out/full.png)"

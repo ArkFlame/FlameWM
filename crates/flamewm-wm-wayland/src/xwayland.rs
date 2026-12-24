@@ -1577,7 +1577,11 @@ impl State {
         // A restarted XWayland server must not leave the old component owner
         // or its socket attached to the previous display.
         self.component_owner.take();
-        match crate::state::component_reload::ComponentOwner::start(display, &self.autostart) {
+        match crate::state::component_reload::ComponentOwner::start(
+            display,
+            &self.socket_name,
+            &self.autostart,
+        ) {
             Ok((owner, other)) => {
                 self.component_owner = Some(owner);
                 for program in other {

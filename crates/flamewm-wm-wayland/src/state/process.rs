@@ -16,6 +16,13 @@ struct SignalRequest {
     socket: String,
 }
 
+/// Names the compositor's Wayland socket for every child, even one that runs on `XWayland` and so
+/// has `WAYLAND_DISPLAY` removed. `flamewm-screenshot` reads it to capture through screencopy
+/// instead of the black `XWayland` root; it checks the socket is live before use.
+pub(crate) fn export_wayland_socket(command: &mut Command, socket: &str) {
+    command.env(flamewm_session_core::WAYLAND_SOCKET_HINT_ENV, socket);
+}
+
 /// One lazily started worker drains signals sequentially, so a key never pays for fork/exec or
 /// the child's `/proc` priority reset. No per-signal thread is created.
 fn signal_worker() -> &'static SyncSender<SignalRequest> {
@@ -47,6 +54,7 @@ fn signal_worker() -> &'static SyncSender<SignalRequest> {
                                 .env("WAYLAND_DISPLAY", &request.socket);
                         }
                     }
+                    export_wayland_socket(&mut command, &request.socket);
                     match flamewm_integrations_linux::realtime::spawn_user_program(&mut command) {
                         Ok(mut child) => {
                             match wait_bounded(&mut child, SIGNAL_DEADLINE) {
@@ -217,6 +225,7 @@ impl State {
         }
         // After the display overrides: the app sees the identity a Plasma session would give it.
         flamewm_session_core::apply_app_identity(command);
+        export_wayland_socket(command, &self.socket_name);
         match command.spawn() {
             Ok(child) => {
                 // Children inherit the shell's nice value and OOM shield; the reset is queued to the
@@ -285,5 +294,29 @@ impl State {
                 eprintln!("flamewm-wayland: signal queue unavailable");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_child_on_xwayland_still_learns_the_wayland_socket() {
+        // XWayland children have WAYLAND_DISPLAY removed; the hint is what carries the socket.
+        let mut command = Command::new("true");
+        command.env_remove("WAYLAND_DISPLAY");
+        export_wayland_socket(&mut command, "wayland-flame");
+        let hint = command
+            .get_envs()
+            .find(|(key, _)| *key == OsStr::new(flamewm_session_core::WAYLAND_SOCKET_HINT_ENV))
+            .and_then(|(_, value)| value);
+        assert_eq!(hint, Some(OsStr::new("wayland-flame")));
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == OsStr::new("WAYLAND_DISPLAY") && value.is_none())
+        );
     }
 }

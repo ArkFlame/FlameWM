@@ -247,8 +247,9 @@ fn render(
 /// Opens fullscreen surfaces after the screenshot has been captured. Returns a crop in the
 /// screenshot's pixel coordinates. Cancellation returns `None`.
 pub fn select(image: &Image, grid: Grid) -> Result<Option<Rect>, String> {
-    let conn =
-        Connection::connect_to_env().map_err(|e| format!("Wayland selection connection: {e}"))?;
+    // The same connection the capture used: WAYLAND_DISPLAY, or the compositor's hinted socket.
+    let conn = crate::wayland::connect_display()?
+        .ok_or_else(|| "Wayland selection: no live compositor socket".to_owned())?;
     let (globals, mut queue) = registry_queue_init::<Picker>(&conn)
         .map_err(|e| format!("Wayland selection registry: {e}"))?;
     let qh = queue.handle();
