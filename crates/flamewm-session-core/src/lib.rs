@@ -16,6 +16,7 @@ pub mod diagnostics;
 pub mod display_layout;
 pub mod display_order;
 mod exec_line;
+pub mod session_scope;
 pub mod unit_identity;
 pub use appearance::{
     AppearancePlan, AppearanceProbe, Toolkit, ToolkitStatus, gtk3_theme_name,
