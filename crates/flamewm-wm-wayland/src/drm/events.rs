@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::occlusion;
 use crate::model::{FullscreenPhase, Mode, Rect, WindowId};
+use crate::render::{output_millihertz, throttle_for_millihertz};
 use crate::startup::{
     MAX_PAGEFLIP_RECOVERIES, PAGEFLIP_STALL, PAGEFLIP_STALL_WINDOW, StallAction, stall_action,
     stall_detail,
@@ -532,18 +533,9 @@ fn on_kept_fd_retry(state: &mut State, drm: &Rc<RefCell<Drm>>, failed: u32) {
 /// Callback interval for a window fully covered by one above it (see `send_frame_callbacks`).
 const OCCLUDED_FRAME_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Frame-callback throttle for `output`'s own current refresh: nine tenths of one vblank period.
-/// smithay sends when the last callback is strictly more than the throttle old, and timestamps have
-/// millisecond precision, so a full period could skip a vblank; the slack keeps one per vblank.
+/// Frame-callback throttle for `output`'s own current refresh (see `render::throttle_for_millihertz`).
 fn refresh_throttle(output: &smithay::output::Output) -> Duration {
     throttle_for_millihertz(output_millihertz(output))
-}
-
-/// The current refresh of `output` in millihertz, 60 Hz when no mode is set.
-fn output_millihertz(output: &smithay::output::Output) -> i32 {
-    output
-        .current_mode()
-        .map_or(60_000, |mode| mode.refresh.max(1))
 }
 
 /// Frame-callback throttle for one toplevel: its occluded interval when covered, else its output's
@@ -569,11 +561,6 @@ fn callback_primary(
     (!limited).then(|| on.clone())
 }
 
-/// The throttle for a refresh in millihertz (`60_000` is 60 Hz). Split out so the arithmetic is testable.
-fn throttle_for_millihertz(millihertz: i32) -> Duration {
-    let period_ns = 1_000_000_000_000 / u64::try_from(millihertz.max(1)).unwrap_or(60_000);
-    Duration::from_nanos(period_ns * 9 / 10)
-}
 
 /// Whether a layer surface on an output gets its callback this pass: the output must be powered on
 /// and its rect must be one the pass answers (`answer`: `None` answers every output).
