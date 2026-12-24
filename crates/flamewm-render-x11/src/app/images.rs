@@ -844,6 +844,38 @@ mod tests {
     }
 
     #[test]
+    fn ximage_argb_roundtrip_on_test_display() {
+        use crate::xlib::{XCloseDisplay, XCreatePixmap, XDefaultScreen, XFreePixmap, XGetImage,
+            XOpenDisplay, XRootWindow};
+        let Some(name) = std::env::var_os("FLAMEWM_TEST_DISPLAY") else { return };
+        let name = std::ffi::CString::new(name.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: all resources are created and released on this test-only display.
+        unsafe {
+            let display = XOpenDisplay(name.as_ptr());
+            assert!(!display.is_null());
+            let screen = XDefaultScreen(display);
+            let mut info: XVisualInfo = std::mem::zeroed();
+            assert_ne!(XMatchVisualInfo(display, screen, 32, TRUE_COLOR_CLASS, &mut info), 0);
+            let pixmap = XCreatePixmap(display, XRootWindow(display, screen), 3, 1, 32);
+            let colors = [0x8011_2233, 0xffe0_1005, 0xff04_80e1];
+            upload_argb32_image(display, pixmap, info.visual, &colors, 3, 1, "test").unwrap();
+            let image = XGetImage(display, pixmap, 0, 0, 3, 1, !0, 2);
+            assert!(!image.is_null());
+            let head = &*(image as *const XImageHead);
+            assert_eq!(head.bits_per_pixel, 32);
+            let bytes = std::slice::from_raw_parts(head.data.cast::<u8>(), 12);
+            let actual: Vec<u32> = bytes.chunks_exact(4).map(|p| {
+                let p: [u8; 4] = p.try_into().unwrap();
+                if head.byte_order == 0 { u32::from_le_bytes(p) } else { u32::from_be_bytes(p) }
+            }).collect();
+            assert_eq!(actual, colors);
+            XDestroyImage(image);
+            XFreePixmap(display, pixmap);
+            XCloseDisplay(display);
+        }
+    }
+
+    #[test]
     fn argb32_uploader_keeps_caller_error_context() {
         let error = unsafe {
             upload_argb32_image(
