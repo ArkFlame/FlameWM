@@ -10,6 +10,7 @@ pub(crate) mod decoration;
 pub mod dependencies;
 mod display;
 mod display_off;
+mod display_topology;
 pub mod event_pump;
 mod frame;
 mod geometry;
@@ -95,6 +96,7 @@ pub struct X11Desktop {
     atoms: BTreeMap<String, Atom>,
     next_transaction: u64,
     pending_mode: Option<PendingMode>,
+    pending_topology: Option<display_topology::PendingTopology>,
     /// Outputs the user changed through `DisplayPort::apply_mode`; drained by the WM each turn.
     user_mode_outputs: Vec<String>,
     generations: RefCell<BTreeMap<Window, u64>>,
@@ -172,6 +174,7 @@ impl X11Desktop {
             atoms,
             next_transaction: 0,
             pending_mode: None,
+            pending_topology: None,
             user_mode_outputs: Vec::new(),
             generations: RefCell::new(BTreeMap::new()),
             next_generation: Cell::new(1),
