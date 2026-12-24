@@ -256,7 +256,7 @@ pub enum FrameEvent {
         target: SnapTarget,
         work_area: RootRect,
     },
-    /// Place the frame maximized on the selected output, without toggling it back to floating.
+    /// After cancelling a drag, maximize on the selected output without toggling.
     Maximize {
         work_area: RootRect,
     },

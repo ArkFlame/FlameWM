@@ -6,23 +6,62 @@ use flamewm_window_core::{SnapTarget as CoreSnapTarget, snap_geometry};
 
 #[test]
 fn maximize_release_keeps_maximized_window_and_moves_it_to_selected_output() {
-    let state = maximized_state();
-    let (same_output, _) = reduce(
-        &state,
-        FrameEvent::Maximize {
-            work_area: state.work_area,
-        },
-    );
-    assert_eq!(same_output.placement.mode, PlacementMode::Maximized);
-    assert_eq!(same_output.placement.current, state.placement.current);
-
     let other_output = RootRect::new(1920, 0, 1920, 1040);
-    let (moved, _) = reduce(&state, FrameEvent::Maximize { work_area: other_output });
-    assert_eq!(moved.placement.mode, PlacementMode::Maximized);
-    assert_eq!(moved.placement.current.x, other_output.x);
-    assert_eq!(moved.placement.current.y, other_output.y);
-    assert_eq!(moved.placement.current.w, other_output.w);
-    assert_eq!(moved.placement.current.h, other_output.h);
+    let tiled = snapped_state();
+    let (maximized_from_tile, _) = reduce(&tiled, FrameEvent::ToggleMax);
+    for (state, restore_mode, same_restore, other_restore) in [
+        (
+            maximized_state(),
+            PlacementMode::Floating,
+            START,
+            RootRect::new(other_output.x, START.y, START.w, START.h),
+        ),
+        (
+            floating_state(),
+            PlacementMode::Floating,
+            START,
+            RootRect::new(other_output.x, START.y, START.w, START.h),
+        ),
+        (
+            maximized_from_tile,
+            tiled.placement.mode,
+            tiled.placement.current,
+            tiled.placement.current,
+        ),
+        (
+            tiled.clone(),
+            tiled.placement.mode,
+            tiled.placement.current,
+            tiled.placement.current,
+        ),
+    ] {
+        let pressed = pressed(&state, 1, 150, 120);
+        let (dragging, _) = reduce(&pressed, motion(200, 170));
+        assert_eq!(dragging.placement.mode, PlacementMode::Floating);
+        let (cancelled, _) = reduce(&dragging, FrameEvent::Cancel);
+        assert_eq!(cancelled.placement, state.placement);
+        for (work_area, restore) in [(WA, same_restore), (other_output, other_restore)] {
+            let (maximized, _) = reduce(&cancelled, FrameEvent::Maximize { work_area });
+            assert_eq!(maximized.placement.mode, PlacementMode::Maximized);
+            assert_eq!(maximized.placement.current, work_area);
+            assert_eq!(maximized.placement.floating_restore, START);
+            let (restored, _) = reduce(&maximized, FrameEvent::ToggleMax);
+            assert_eq!(restored.placement.mode, restore_mode);
+            assert_eq!(restored.placement.current, restore);
+        }
+    }
+}
+
+#[test]
+fn maximize_release_does_not_leave_fullscreen() {
+    let (state, _) = reduce(&floating_state(), FrameEvent::ToggleFullscreen);
+    let pressed = pressed(&state, 1, 150, 120);
+    let (dragging, _) = reduce(&pressed, motion(200, 170));
+    assert_eq!(dragging.placement.mode, PlacementMode::Floating);
+    let (cancelled, _) = reduce(&dragging, FrameEvent::Cancel);
+    let (released, effects) = reduce(&cancelled, FrameEvent::Maximize { work_area: WA });
+    assert_eq!(released.placement, state.placement);
+    assert_eq!(effects, [FrameEffect::Noop]);
 }
 
 #[test]

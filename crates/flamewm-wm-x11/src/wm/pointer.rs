@@ -309,7 +309,11 @@ impl<C: Connection> Wm<'_, C> {
                 match action {
                     ReleaseAction::None => {}
                     ReleaseAction::Maximize => {
-                        move_counters().record_toggle_max();
+                        if self.clients.get(&client_id).is_some_and(|state| {
+                            state.is_floating() && self.work_area_for_rect(state.outer) == zone_work
+                        }) {
+                            return self.toggle_maximize(client_id);
+                        }
                         self.reduce_and_execute(
                             client_id,
                             FrameEvent::Maximize {

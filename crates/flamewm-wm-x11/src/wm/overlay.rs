@@ -41,6 +41,10 @@ impl<C: Connection> Wm<'_, C> {
                     .get(&client)
                     .and_then(|state| unmaximize_target(&state.placement))
                     .ok_or("transition: no restored rect")?;
+                let restored = crate::frame::geometry::fit_restore_rect(
+                    restored,
+                    to_root_rect(self.work_area_for_rect(outer)),
+                );
                 (
                     capture,
                     false,
