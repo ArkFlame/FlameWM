@@ -218,7 +218,9 @@ impl<'a, 'b> Engine<'a, 'b> {
                             child_style.max_width,
                             inner_w,
                         );
-                        height = self.measure_at_width(child, &child_style, final_w, inner_h).1;
+                        height = self
+                            .measure_at_width(child, &child_style, final_w, inner_h)
+                            .1;
                         // A zero-basis item (`width: 0; flex-grow`) takes the row's free space, so
                         // the row reports that width. An auto-basis item reports only its content
                         // width, or a wrapper around a grow input would inflate to the full row.
@@ -559,7 +561,8 @@ impl<'a, 'b> Engine<'a, 'b> {
                 if *flex_grow > 0.0 {
                     let final_w =
                         clamp_length(main, child_style.min_width, child_style.max_width, width);
-                    self.measure_at_width(*child, child_style, final_w, height).1
+                    self.measure_at_width(*child, child_style, final_w, height)
+                        .1
                 } else {
                     measured.1
                 }

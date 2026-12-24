@@ -307,7 +307,9 @@ pub(crate) static INTEGER_SLIDERS: [IntegerSlider; 2] = [
 ];
 
 pub(crate) fn integer_slider(action: &str) -> Option<&'static IntegerSlider> {
-    INTEGER_SLIDERS.iter().find(|slider| slider.action == action)
+    INTEGER_SLIDERS
+        .iter()
+        .find(|slider| slider.action == action)
 }
 
 /// Maps a native track percent (0..=100) onto the slider's stepped grid, snapped to the nearest step.

@@ -530,7 +530,10 @@ fn acceleration_profile_segments_write_their_own_boolean() {
     ] {
         match parse_action(action) {
             Ok(SettingsAction::BooleanSelect { key, value }) => {
-                assert_eq!(key, "pointerRawInput", "{action} must target pointerRawInput");
+                assert_eq!(
+                    key, "pointerRawInput",
+                    "{action} must target pointerRawInput"
+                );
                 assert_eq!(value, expected, "{action} must write {expected}");
             }
             Ok(_) | Err(_) => panic!("{action} must parse to pointerRawInput"),

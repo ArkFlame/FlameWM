@@ -925,19 +925,40 @@ mod tests {
                 .find(&marker)
                 .unwrap_or_else(|| panic!("{track} must sit on the mouse page"));
             let tag = &mouse[start..start + mouse[start..].find('>').expect("track tag")];
-            assert!(tag.contains(&format!("data-action=\"{action}\"")), "{track}: {tag}");
-            assert!(tag.contains("role=\"slider\""), "{track} must be a slider");
-            assert!(tag.contains(&format!("aria-label=\"{label}\"")), "{track}: {tag}");
-            assert!(tag.contains(&format!("aria-valuemin=\"{min}\"")), "{track}: {tag}");
-            assert!(tag.contains(&format!("aria-valuemax=\"{max}\"")), "{track}: {tag}");
             assert!(
-                matches!(crate::parse_action(action), Ok(crate::SettingsAction::IntegerSlider)),
+                tag.contains(&format!("data-action=\"{action}\"")),
+                "{track}: {tag}"
+            );
+            assert!(tag.contains("role=\"slider\""), "{track} must be a slider");
+            assert!(
+                tag.contains(&format!("aria-label=\"{label}\"")),
+                "{track}: {tag}"
+            );
+            assert!(
+                tag.contains(&format!("aria-valuemin=\"{min}\"")),
+                "{track}: {tag}"
+            );
+            assert!(
+                tag.contains(&format!("aria-valuemax=\"{max}\"")),
+                "{track}: {tag}"
+            );
+            assert!(
+                matches!(
+                    crate::parse_action(action),
+                    Ok(crate::SettingsAction::IntegerSlider)
+                ),
                 "{action} must parse to the integer slider"
             );
         }
         // The old segment markup is gone: no pointer-speed or pointer-scroll segment buttons.
-        assert!(!HTML.contains("settings.pointer.speed."), "speed segments were replaced");
-        assert!(!HTML.contains("settings.pointer.scroll."), "scroll segments were replaced");
+        assert!(
+            !HTML.contains("settings.pointer.speed."),
+            "speed segments were replaced"
+        );
+        assert!(
+            !HTML.contains("settings.pointer.scroll."),
+            "scroll segments were replaced"
+        );
     }
 
     /// Double-click segments: each offered value has its markup in the mouse card and parses to
@@ -977,7 +998,10 @@ mod tests {
         let mouse = page_between(HTML, "page-mouse", "page-fonts");
         for (id, action) in [
             ("pointer-accel-flat", "settings.pointer.profile.flat"),
-            ("pointer-accel-adaptive", "settings.pointer.profile.adaptive"),
+            (
+                "pointer-accel-adaptive",
+                "settings.pointer.profile.adaptive",
+            ),
         ] {
             assert!(
                 mouse.contains(&format!("id=\"{id}\" data-action=\"{action}\"")),
