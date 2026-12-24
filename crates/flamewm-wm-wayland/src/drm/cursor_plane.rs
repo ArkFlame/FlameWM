@@ -260,13 +260,13 @@ pub fn plan_update(path: CursorPath, prev: &CursorSnapshot, next: &CursorSnapsho
         static PLAN: crate::cursor::DebugSlot = crate::cursor::DebugSlot::new();
         PLAN.emit(format!(
             "plane path={} plan={plan:?} next_origin_physical={:?} next_image_wh_scale_milli={:?} \
-             next_visible={} plane_move_opt_in={}",
+             next_visible={} plane_move_enabled={}",
             path.label(),
             next.origin,
             next.image
                 .map(|image| (image.width, image.height, image.scale_milli)),
             next.visible,
-            plane_move_opt_in(),
+            plane_move_enabled(),
         ));
     }
     plan
@@ -291,28 +291,59 @@ fn plan_path_switch(prev: &CursorSnapshot, next: &CursorSnapshot) -> CursorPlan 
     }
 }
 
-/// Opt-in switch for render-free hardware cursor moves. Off unless `FLAMEWM_CURSOR_PLANE_MOVE=1`.
-pub fn plane_move_opt_in() -> bool {
+/// Render-free hardware cursor moves are on by default. `FLAMEWM_CURSOR_PLANE_MOVE=0` (or `off`,
+/// `false`) is the kill switch; any other value, or unset, keeps them on.
+pub fn plane_move_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FLAMEWM_CURSOR_PLANE_MOVE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        plane_move_default_on(std::env::var("FLAMEWM_CURSOR_PLANE_MOVE").ok().as_deref())
+    })
+}
+
+/// Pure form of [`plane_move_enabled`]: only the explicit off values disable the move.
+pub fn plane_move_default_on(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+/// Everything besides the plan that must hold before a plane move may skip the scene render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaneMoveGates {
+    /// `plane_move_enabled()`: the env kill switch.
+    pub enabled: bool,
+    /// The output is not rotated or flipped (`Transform::Normal`).
+    pub identity_transform: bool,
+    /// A flip is queued on this output. A cursor commit beside it is not proven.
+    pub frame_in_flight: bool,
+    /// A VRR transition is pending (wanted and accepted state differ).
+    pub vrr_changing: bool,
+    /// The session is paused (VT away): this process holds no DRM master, so no commit may be made.
+    pub paused: bool,
+    /// A screencopy waits for a paint. Clearing the dirty flag on a plane move would starve it.
+    pub screencopy_pending: bool,
+    /// This output's pointer scale is the global scale the image was rendered at. A mixed-scale
+    /// layout places the plane per output and the image per global scale, so it renders instead.
+    pub scale_matches: bool,
+    /// An earlier plane commit failed on this output. The render path owns the pointer from then on.
+    pub failed: bool,
 }
 
 /// Pure decision: may this plan skip the scene render and write only the cursor plane position?
 /// `false` always means the normal render path runs (and the dirty flag is left alone).
-pub fn plane_move_may_bypass(
-    opt_in: bool,
-    path: CursorPath,
-    plan: &CursorPlan,
-    identity_transform: bool,
-    frame_in_flight: bool,
-    vrr_changing: bool,
-) -> bool {
-    opt_in
+pub fn plane_move_may_bypass(gates: PlaneMoveGates, path: CursorPath, plan: &CursorPlan) -> bool {
+    gates.enabled
         && matches!(path, CursorPath::Hardware)
         && matches!(plan, CursorPlan::PlaneMove { .. })
-        && identity_transform
-        && !frame_in_flight
-        && !vrr_changing
+        && gates.identity_transform
+        && !gates.frame_in_flight
+        && !gates.vrr_changing
+        && !gates.paused
+        && !gates.screencopy_pending
+        && gates.scale_matches
+        && !gates.failed
 }
 
 #[cfg(test)]
@@ -323,89 +354,74 @@ mod plane_move_bypass_tests {
         CursorPlan::PlaneMove { origin: (5, 6) }
     }
 
-    #[test]
-    fn bypass_only_when_every_guard_holds() {
-        assert!(plane_move_may_bypass(
-            true,
-            CursorPath::Hardware,
-            &mv(),
-            true,
-            false,
-            false
-        ));
+    fn open() -> PlaneMoveGates {
+        PlaneMoveGates {
+            enabled: true,
+            identity_transform: true,
+            frame_in_flight: false,
+            vrr_changing: false,
+            paused: false,
+            screencopy_pending: false,
+            scale_matches: true,
+            failed: false,
+        }
     }
 
     #[test]
-    fn default_off_never_bypasses() {
-        assert!(!plane_move_may_bypass(
-            false,
-            CursorPath::Hardware,
-            &mv(),
-            true,
-            false,
-            false
-        ));
+    fn bypass_only_when_every_guard_holds() {
+        assert!(plane_move_may_bypass(open(), CursorPath::Hardware, &mv()));
+    }
+
+    #[test]
+    fn env_kill_switch_disables_and_default_is_on() {
+        assert!(plane_move_default_on(None));
+        assert!(plane_move_default_on(Some("1")));
+        assert!(plane_move_default_on(Some("anything")));
+        for off in ["0", " 0 ", "off", "FALSE"] {
+            assert!(!plane_move_default_on(Some(off)), "{off:?} must disable");
+        }
+        let gates = PlaneMoveGates {
+            enabled: false,
+            ..open()
+        };
+        assert!(!plane_move_may_bypass(gates, CursorPath::Hardware, &mv()));
     }
 
     #[test]
     fn software_path_never_bypasses() {
-        assert!(!plane_move_may_bypass(
-            true,
-            CursorPath::Software,
-            &mv(),
-            true,
-            false,
-            false
-        ));
+        assert!(!plane_move_may_bypass(open(), CursorPath::Software, &mv()));
     }
 
     #[test]
     fn only_plane_move_bypasses() {
-        let reload = CursorPlan::PlaneHide;
         assert!(!plane_move_may_bypass(
-            true,
+            open(),
             CursorPath::Hardware,
-            &reload,
-            true,
-            false,
-            false
+            &CursorPlan::PlaneHide
         ));
         assert!(!plane_move_may_bypass(
-            true,
+            open(),
             CursorPath::Hardware,
-            &CursorPlan::Idle,
-            true,
-            false,
-            false
+            &CursorPlan::Idle
         ));
     }
 
     #[test]
-    fn transform_inflight_and_vrr_block() {
-        assert!(!plane_move_may_bypass(
-            true,
-            CursorPath::Hardware,
-            &mv(),
-            false,
-            false,
-            false
-        ));
-        assert!(!plane_move_may_bypass(
-            true,
-            CursorPath::Hardware,
-            &mv(),
-            true,
-            true,
-            false
-        ));
-        assert!(!plane_move_may_bypass(
-            true,
-            CursorPath::Hardware,
-            &mv(),
-            true,
-            false,
-            true
-        ));
+    fn each_gate_falls_back_to_the_render_path() {
+        let blockers: [fn(&mut PlaneMoveGates); 7] = [
+            |g| g.identity_transform = false,
+            |g| g.frame_in_flight = true,
+            |g| g.vrr_changing = true,
+            |g| g.paused = true,
+            |g| g.screencopy_pending = true,
+            |g| g.scale_matches = false,
+            |g| g.failed = true,
+        ];
+        for block in blockers {
+            let mut gates = open();
+            block(&mut gates);
+            assert!(!plane_move_may_bypass(gates, CursorPath::Hardware, &mv()));
+        }
     }
 }
 

@@ -1192,6 +1192,7 @@ pub(super) fn build_output(
         offload_copy_logged: false,
         cursor_snapshot: None,
         cursor_verdict,
+        plane_move_failed: false,
         scanout_rung: Some(rung),
         scanout_hold: ScanoutHysteresis::default(),
         frame_target: None,

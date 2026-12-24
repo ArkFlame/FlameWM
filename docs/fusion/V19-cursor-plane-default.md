@@ -3,6 +3,12 @@
 Scope: source reading only. No build, test or cargo run. Nothing is flipped. The default stays
 exactly as it is today: `FLAMEWM_CURSOR_PLANE_MOVE` is off unless set to `1`.
 
+> **Superseded (bugs65t):** the default is now ON. `FLAMEWM_CURSOR_PLANE_MOVE=0` (or `off`,
+> `false`) disables it. Gates P1 to P5 below are implemented as `PlaneMoveGates` in
+> `drm/cursor_plane.rs`, plus `!paused`. A failed commit sets `OutputSurface::plane_move_failed`
+> and logs once. Unit tests pass in `flamewm-deb-baseline:jammy` (2063 bin tests with `--features drm`).
+> No tty or KMS run was done, so R1 to R6 are still open. See "Applied in bugs65t" at the end.
+
 ## Answer
 
 Yes, the render-free plane move already exists and is correct in code. It is gated only by an
@@ -125,3 +131,43 @@ decision is one line plus the P4 and P5 guards in `drm/mod.rs`.
 
 - `drm/mod.rs`, `render/**`: read only.
 - Default of `FLAMEWM_CURSOR_PLANE_MOVE`: unchanged (off).
+
+## Applied in bugs65t
+
+Why it was off: the gate came with the V14 wiring (`23dbc99f4`, `d7e4d80b0`), committed UNBUILT and
+UNTESTED on hardware. The docs made the opt-in a decision for the user (this file). Nothing
+measured the bypass on a real CRTC.
+
+Audit against `.vendor/kwin-master` and smithay `move_cursor_plane`:
+- KWin also refuses to commit while a page flip is pending (`drm_commit_thread.cpp`: "the commit would
+  fail with EBUSY, wait until the pageflip is done"). Our `frame_in_flight` gate matches that.
+- Smithay updates `current_frame` dst.loc on success, so the next full commit keeps the moved position.
+  Smithay returns `Ok(false)` for every "not taken" case (transform, no plane config, equal location,
+  `TestFailed`). `Err` is a real commit failure.
+- Hotspot is inside `cursor::cursor_origin`, so the plane origin is the image top-left. Oversize images
+  are software by `verdict_for_image` and never plan a move.
+
+Defects fixed:
+1. Screencopy: a pending copy waits for a render. A plane move cleared `dirty` and starved it. Now
+   `screencopy_pending` blocks the bypass.
+2. VT away: `paused` blocks the bypass, so no commit runs without DRM master.
+3. Mixed scale: the plane takes the output scale, the image takes the global scale. A mismatch now
+   renders instead (`scale_matches`).
+4. Commit error: `Err` now sets `plane_move_failed` for that output (sticky, render path after that).
+   It logs once process-wide (`log_plane_move_error_once`).
+5. Resume: `cursor_snapshot` is reset when planes are re-evaluated. Without this, a plan of `Idle`
+   could leave the pointer off the output until the next motion.
+
+Checked, no change needed:
+- Pointer motion alone does not rebuild the scene: `motion_needs_scene` is hover-button change only.
+  Plain motion takes `MotionPaint::Pointer` (`input/pointer.rs`).
+- Client cursor and shape changes are `PlaneReload`, which renders. Hide is `PlaneHide`, which renders.
+- Rotation and flip (non-identity) render. Pointer lock hides the plane.
+
+Open (not changed):
+- Input latency: `state.motion` is applied only inside `Drm::paint` (`drm/input.rs`
+  `apply_motion`). A pass that defers every output (a flip in flight) leaves the pointer position and
+  `wl_pointer.motion` waiting for the vblank that clears it. Fixing this changes client event
+  cadence and needs a measured A/B first.
+- Untested: no tty, KMS or virtual-KMS run. Plane-move frame time and visual identity are still to be
+  measured with the capture lock (R6).
