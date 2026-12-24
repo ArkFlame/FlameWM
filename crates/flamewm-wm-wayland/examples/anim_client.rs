@@ -16,9 +16,12 @@ use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 #[derive(Default)]
@@ -26,10 +29,38 @@ struct App {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    frac_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+    output_scale: Option<i32>,
+    preferred_120: Option<u32>,
     configured: bool,
     closed: bool,
     frame_done: bool,
 }
+
+impl Dispatch<wl_output::WlOutput, ()> for App {
+    fn event(s: &mut Self, _: &wl_output::WlOutput, e: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_output::Event::Scale { factor } = e {
+            s.output_scale = Some(factor);
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
+    fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, e: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = e {
+            s.preferred_120 = Some(scale);
+        }
+    }
+}
+
+macro_rules! ignore_proto {
+    ($($t:ty),*) => {$(
+        impl Dispatch<$t, ()> for App {
+            fn event(_: &mut Self, _: &$t, _: <$t as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        }
+    )*};
+}
+ignore_proto!(wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
     fn event(
@@ -45,6 +76,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 "wl_compositor" => s.compositor = Some(r.bind(name, version.min(4), q, ())),
                 "wl_shm" => s.shm = Some(r.bind(name, 1, q, ())),
                 "xdg_wm_base" => s.wm_base = Some(r.bind(name, 1, q, ())),
+                "wp_fractional_scale_manager_v1" => s.frac_mgr = Some(r.bind(name, 1, q, ())),
+                "wl_output" => {
+                    let _output: wl_output::WlOutput = r.bind(name, version.min(2), q, ());
+                }
                 _ => {}
             }
         }
@@ -139,9 +174,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     top.set_title(title.clone());
     top.set_app_id("FlameWM-Anim-Client".into());
     surface.commit();
+    let _fractional = app.frac_mgr.clone().map(|m| m.get_fractional_scale(&surface, &qh, ()));
     while !app.configured {
         queue.blocking_dispatch(&mut app)?;
     }
+    // One extra roundtrip so the output's `scale` and the fractional `preferred_scale` arrive.
+    queue.roundtrip(&mut app)?;
+    println!(
+        "SCALE wl_output={} preferred_120={}",
+        app.output_scale.map_or_else(|| "none".to_owned(), |s| s.to_string()),
+        app.preferred_120.map_or_else(|| "none".to_owned(), |s| s.to_string())
+    );
 
     let slot_bytes = w * h * 4;
     let runtime = std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?);

@@ -49,20 +49,49 @@ export DISPLAY=":$(<"$W/display")"
 
 SOCK=wayland-anim-$$
 T_BIN="$T/release"
+COMPOSITOR_BIN=${COMPOSITOR_BIN:-$T_BIN/flamewm-wayland}
 FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_SOCKET=$SOCK FLAMEWM_WAYLAND_AUTOSTART='' \
-  FLAMEWM_PROFILE_COMPOSE=1 timeout --kill-after=2s "$((SECS + 15))s" "$T_BIN/flamewm-wayland" \
+  FLAMEWM_PROFILE_COMPOSE=1 timeout --kill-after=2s "$((SECS + 15))s" "$COMPOSITOR_BIN" \
   >"$W/compositor.log" 2>&1 &
 CPID=$!
 pause 3
 WAYLAND_DISPLAY=$SOCK FLAMEWM_ANIM_SECS=$SECS FLAMEWM_ANIM_SIZE=${ANIM_SIZE:-640x480} \
   "$T_BIN/examples/anim_client" >"$W/anim.out" 2>&1 &
 APID=$!
+XPID2=
+if [[ -n ${XCLIENT:-} ]]; then
+  # Wait (bounded) for the compositor to report its XWayland display, then run the X11 client on it.
+  XD=
+  for _ in 1 2 3 4 5 6; do
+    XD=$(grep -o 'XWayland ready on DISPLAY=:[0-9]*' "$W/compositor.log" 2>/dev/null | tail -n 1 | grep -o ':[0-9]*$' || true)
+    [[ -n $XD ]] && break
+    pause 1
+  done
+  if [[ -n $XD ]]; then
+    DISPLAY=$XD timeout "$((SECS + 2))s" $XCLIENT >"$W/xclient.out" 2>&1 &
+    XPID2=$!
+  else
+    echo "anim-frame-bench: XWayland never reported ready; see $W/compositor.log" >&2
+  fi
+fi
+# CPU share per thread for the compositor and XWayland during the run (one 2 s window, mid-run).
+if [[ -n ${PROFILE_SHARE:-} ]]; then
+  pause 2
+  SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+  # The compositor is the child of its `timeout` wrapper (its comm follows the binary name, not a fixed one).
+  for pid in $(pgrep -P "$CPID") $(pgrep -x Xwayland); do
+    echo "CPU share pid=$pid comm=$(<"/proc/$pid/comm")"
+    "$SCRIPT_DIR/perf-compose" "$pid" 2 2>/dev/null | head -n 6 | sed 's/^/  /'
+  done
+fi
 wait "$APID" || true
+[[ -n $XPID2 ]] && { wait "$XPID2" 2>/dev/null || true; grep -h -E 'FPS|frames' "$W/xclient.out" | tail -n 2 | sed 's/^/xclient: /'; }
 kill "$CPID" "$XPID" 2>/dev/null || true
 wait "$CPID" 2>/dev/null || true
 wait "$XPID" 2>/dev/null || true
 
 echo "scale=$SCALE backend=$BACKEND accel=$ACCEL secs=$SECS"
 grep -h '^ANIM' "$W/anim.out" || { echo 'anim-frame-bench: no ANIM line'; cat "$W/anim.out"; }
-grep -h -i 'scale' "$W/compositor.log" | head -n 3 | sed 's/^/compositor scale line: /'
+grep -h '^SCALE' "$W/anim.out" || echo 'anim-frame-bench: no SCALE line from the client'
 grep -h 'FLAMEWM-WAYLAND-FRAMES' "$W/compositor.log" || echo 'anim-frame-bench: no FRAMES stage report in compositor output'
+exit 0
