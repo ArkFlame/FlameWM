@@ -137,7 +137,7 @@ fn set_shell_scale_accepts_unit_after_authoritative_success() {
 }
 
 #[test]
-fn wayland_scale_uses_quarter_steps_and_rejects_off_step_writes() {
+fn wayland_scale_uses_five_percent_steps_and_rejects_off_step_writes() {
     let mut initial = display_snapshot();
     initial.outputs[0].id = OutputId::new("wayland-0");
     initial.outputs[0].connector = "wayland-0".to_owned();
@@ -164,10 +164,14 @@ fn wayland_scale_uses_quarter_steps_and_rejects_off_step_writes() {
             _ => None,
         })
         .collect();
-    assert_eq!(writes, vec![100, 125, 150, 175, 200]);
+    let expected: Vec<u16> = (DISPLAY_SCALE_MIN..=DISPLAY_SCALE_MAX)
+        .step_by(DISPLAY_SCALE_STEP.into())
+        .collect();
+    assert_eq!(writes, expected);
+    assert_eq!(writes.len(), 21);
 
     let request_count = client.transport.requests.len();
-    for percent in [99, 110, 201] {
+    for percent in [99, 103, 201] {
         let error = client
             .set_shell_scale(percent)
             .expect_err("unsupported scale");

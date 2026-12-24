@@ -124,10 +124,10 @@ impl HotkeyCapture {
 
 /// Number of display-mode slots the Displays page exposes.
 pub const DISPLAY_MODE_SLOTS: usize = 4;
-/// Display scale is limited to 1.0x–2.0x in 0.25x steps.
+/// Display scale is limited to 100%–200% in 5% steps (the range every applier accepts).
 pub const DISPLAY_SCALE_MIN: u16 = 100;
 pub const DISPLAY_SCALE_MAX: u16 = 200;
-pub const DISPLAY_SCALE_STEP: u16 = 25;
+pub const DISPLAY_SCALE_STEP: u16 = 5;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SettingsUiState {
