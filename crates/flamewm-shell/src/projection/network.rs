@@ -707,9 +707,12 @@ pub fn project_bluetooth_devices(
             | "multimedia-player" => "audio",
             "input-keyboard" => "keyboard",
             "computer" | "computer-laptop" => "computer",
+            "phone" => "phone",
+            "input-mouse" => "mouse",
+            "input-gaming" => "gamepad",
             _ => "generic",
         };
-        for variant in ["generic", "audio", "keyboard", "computer"] {
+        for variant in ["generic", "audio", "keyboard", "computer", "phone", "mouse", "gamepad"] {
             id.clear();
             let _ = write!(id, "{row_id}-{variant}");
             document.visible(&id, icon == variant)?;
@@ -1161,6 +1164,33 @@ mod network_template_tests {
             "Bluetooth card wrote a Wi-Fi target: {:?}",
             recorder.texts.keys().collect::<Vec<_>>()
         );
+
+        // Each BlueZ Icon name shows only its own glyph and no other variant.
+        for (icon, variant) in [
+            ("phone", "phone"),
+            ("input-mouse", "mouse"),
+            ("input-gaming", "gamepad"),
+            ("input-keyboard", "keyboard"),
+            ("audio-headset", "audio"),
+        ] {
+            let mut document = flamewm_ui_x11::decode_document(BLUETOOTH_POPUP_ARTIFACT)
+                .expect("bluetooth popup artifact must decode");
+            let mut bluetooth = bluetooth.clone();
+            bluetooth.devices[0].icon = icon.to_owned();
+            let mut recorder = NetworkRecorder::new(&mut document);
+            project_bluetooth_popup(&mut recorder, &bluetooth, BluetoothPage::default(), None, 7)
+                .expect("bluetooth popup projects");
+            for candidate in [
+                "generic", "audio", "keyboard", "computer", "phone", "mouse", "gamepad",
+            ] {
+                let id = format!("network-bluetooth-device-1-{candidate}");
+                assert_eq!(
+                    recorder.visible[&id],
+                    candidate == variant,
+                    "icon {icon:?} must show only the {variant} glyph, not {candidate}"
+                );
+            }
+        }
     }
 
     #[test]
