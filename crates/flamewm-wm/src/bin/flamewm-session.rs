@@ -667,6 +667,7 @@ fn execute() -> Result<(), String> {
     let cleanup = stop_all(&mut running);
     let activation_restore_result =
         activation_restore.map_or(Ok(()), |mut snapshot| snapshot.restore());
+    withdraw_unit_identity();
     let session_result = match (result, cleanup) {
         (Err(error), Ok(())) if error == SHUTDOWN_SIGNAL => Ok(()),
         (Err(error), Err(cleanup)) => Err(format!("{error}; cleanup failed: {cleanup}")),

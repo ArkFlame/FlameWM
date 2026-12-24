@@ -16,13 +16,14 @@ pub mod diagnostics;
 pub mod display_layout;
 pub mod display_order;
 mod exec_line;
+pub mod unit_identity;
 pub use appearance::{
     AppearancePlan, AppearanceProbe, Toolkit, ToolkitStatus, gtk3_theme_name,
     kde_platform_theme_installed, materialize_owned_files, owned_appearance_root, plan_appearance,
     resolve_startup_appearance,
 };
 mod app_identity;
-pub use app_identity::apply_app_identity;
+pub use app_identity::{apply_app_identity, identity_variables};
 pub use exec_line::{tokenize_exec, unescape_string_value};
 
 /// Default cursor: the bundled Breeze theme (LGPL-3.0, `assets/cursors`).
