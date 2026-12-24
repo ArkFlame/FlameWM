@@ -261,33 +261,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
         slider: &GlassSlider,
         value: i64,
     ) -> Result<(), String> {
-        // Equal or inverted bounds have no travel: show the thumb at the start instead of 0/0 NaN.
-        let span = slider.maximum.saturating_sub(slider.minimum) as f64;
-        let ratio = if span > 0.0 {
-            value.saturating_sub(slider.minimum) as f64 / span
-        } else {
-            0.0
-        };
-        let fill = ratio.clamp(0.0, 1.0) * GLASS_SLIDER_TRAVEL;
-        let fill_width = (fill + GLASS_SLIDER_THUMB / 2.0).min(GLASS_SLIDER_TRACK_WIDTH);
-        let label = slider.unit.label(value);
-        // One reused id buffer for the four nodes of this slider instead of four `format!`s per
-        // pointer sample (a drag projects this slider on every motion event).
-        let mut id = String::new();
-        let _ = write!(id, "{}-value", slider.slug);
-        document.text_ref(&id, &label)?;
-        id.clear();
-        let _ = write!(id, "{}-track", slider.slug);
-        document.attribute(&id, "aria-valuemin", &slider.minimum.to_string())?;
-        document.attribute(&id, "aria-valuemax", &slider.maximum.to_string())?;
-        document.attribute(&id, "aria-valuenow", &value.to_string())?;
-        document.attribute(&id, "aria-valuetext", &label)?;
-        id.clear();
-        let _ = write!(id, "{}-fill", slider.slug);
-        document.size(&id, fill_width as f32, GLASS_SLIDER_TRACK_HEIGHT as f32)?;
-        id.clear();
-        let _ = write!(id, "{}-thumb", slider.slug);
-        document.position(&id, fill as f32, GLASS_SLIDER_THUMB_TOP as f32)
+        project_slider(
+            document,
+            slider.slug,
+            slider.minimum,
+            slider.maximum,
+            slider.unit,
+            value,
+        )
     }
 
     /// Projects setting sliders, taskbar material segments and the twins that show
@@ -305,6 +286,21 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 continue;
             };
             self.sync_glass_slider(document, slider, value)?;
+        }
+        for slider in &INTEGER_SLIDERS {
+            if let Some(value) = self
+                .drag_value(slider.key)
+                .or_else(|| self.number_setting(slider.key))
+            {
+                project_slider(
+                    document,
+                    slider.slug,
+                    slider.minimum,
+                    slider.maximum,
+                    slider.unit,
+                    value,
+                )?;
+            }
         }
         let mode = self
             .text_setting("taskbarMaterialMode")
@@ -604,24 +600,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 accent,
             )?;
         }
-        let speed = self.integer_setting("pointerSpeed").ok();
-        for value in flamewm_api::settings::POINTER_SPEED_CHOICES {
-            highlight_segment(
-                document,
-                &flamewm_api::settings::pointer_speed_node(value),
-                speed == Some(value),
-                accent,
-            )?;
-        }
-        let scroll = self.integer_setting("pointerScrollSpeed").ok();
-        for value in flamewm_api::settings::POINTER_SCROLL_SPEED_CHOICES {
-            highlight_segment(
-                document,
-                &format!("pointer-scroll-{value}"),
-                scroll == Some(i64::from(value)),
-                accent,
-            )?;
-        }
+        // Flat and Adaptive are two explicit segments; `pointerRawInput` true is Flat.
+        let flat = self.bool_setting("pointerRawInput");
+        highlight_segment(document, "pointer-accel-flat", flat, accent)?;
+        highlight_segment(document, "pointer-accel-adaptive", !flat, accent)?;
         // libinput scales wheel scrolling only in the Wayland compositor; X11 has no equivalent
         // property, so the row is hidden there rather than offering a value that does nothing.
         document.visible(
@@ -1057,15 +1039,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 if let Some(value) = integer("fontSizeOffset") {
                     document.text("font-size-value", font_size_label(value))?;
                 }
-                document.text(
-                    "pointer-acceleration-value",
-                    if self.bool_setting("pointerRawInput") {
-                        "Flat"
-                    } else {
-                        "Adaptive"
-                    }
-                    .to_owned(),
-                )
+                Ok(())
             },
         )?;
         for kind in [

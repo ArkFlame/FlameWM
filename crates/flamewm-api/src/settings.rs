@@ -612,24 +612,6 @@ pub const POINTER_SPEED_MIN: i8 = -100;
 /// Inclusive upper bound of `pointerSpeed`; see [`POINTER_SPEED_MIN`].
 pub const POINTER_SPEED_MAX: i8 = 100;
 
-/// The `pointerSpeed` values Settings offers as one-click segments.
-///
-/// A subset of the accepted range, like [`KEYBOARD_LAYOUT_CHOICES`]: five steps are coarse but they
-/// are exactly the granularity a user can tell apart, and libinput itself snaps a requested speed to
-/// the closest step it implements. Any value inside [`POINTER_SPEED_MIN`]`..=`[`POINTER_SPEED_MAX`]
-/// still validates, so a hand-edited profile is never rejected for being finer than the panel.
-pub const POINTER_SPEED_CHOICES: [i64; 5] = [-100, -20, 0, 50, 100];
-
-/// Node id of one `pointerSpeed` segment, the single source for the markup and its projection.
-#[must_use]
-pub fn pointer_speed_node(value: i64) -> String {
-    if value < 0 {
-        format!("pointer-speed-minus-{}", value.unsigned_abs())
-    } else {
-        format!("pointer-speed-{value}")
-    }
-}
-
 /// Default `pointerSpeed`: -20 (libinput -0.200). The reference Plasma session that issue #506 compares
 /// against runs this value on its mice (`PointerAcceleration=-0.200` in `kcminputrc`). Plasma's stock
 /// KCM default is 0 with the adaptive profile, so this default is deliberately not Plasma's stock one.
@@ -648,12 +630,8 @@ pub const POINTER_SCROLL_SPEED_MAX: u16 = 2000;
 /// Default `pointerScrollSpeed`: 1x, Plasma's default.
 pub const DEFAULT_POINTER_SCROLL_SPEED: u16 = 100;
 
-/// The `pointerScrollSpeed` values Settings offers as one-click segments, a subset of the accepted
-/// range like [`POINTER_SPEED_CHOICES`]. Any value inside the bounds still validates.
-pub const POINTER_SCROLL_SPEED_CHOICES: [u16; 5] = [50, 100, 150, 200, 300];
-
-/// The `pointerDoubleClickMs` values Settings offers as one-click segments; see
-/// [`POINTER_SCROLL_SPEED_CHOICES`].
+/// The `pointerDoubleClickMs` values Settings offers as one-click segments. Any value inside the
+/// bounds still validates.
 pub const DOUBLE_CLICK_MS_CHOICES: [u16; 5] = [250, 400, 600, 800, 1000];
 
 /// Inclusive bounds of `pointerDoubleClickMs`, in milliseconds. Plasma's `DoubleClickInterval`.

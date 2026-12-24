@@ -1,7 +1,10 @@
 //! Split from `lib.rs` (`sliders`); see crate docs.
 
+use std::fmt::Write as _;
+
 use crate::tables::ValueUnit;
 use flamewm_settings_core::{DISPLAY_SCALE_MIN, DISPLAY_SCALE_STEP};
+use flamewm_ui_x11::UiDocumentAccess;
 
 pub(crate) const ANIMATION_SPEED_SLIDER: &str = "slider.animation-speed";
 
@@ -205,6 +208,45 @@ pub(crate) fn stepped_slider_key_target(
     Some(target.clamp(minimum_wide, maximum_wide) as i64)
 }
 
+/// Projects one slider's value pill, fill, thumb and accessibility value. Shared by the glass and
+/// integer sliders: both lay out the same track, so the geometry lives in one place.
+pub(crate) fn project_slider(
+    document: &mut impl UiDocumentAccess,
+    slug: &str,
+    minimum: i64,
+    maximum: i64,
+    unit: ValueUnit,
+    value: i64,
+) -> Result<(), String> {
+    // Equal or inverted bounds have no travel: show the thumb at the start instead of 0/0 NaN.
+    let span = maximum.saturating_sub(minimum) as f64;
+    let ratio = if span > 0.0 {
+        value.saturating_sub(minimum) as f64 / span
+    } else {
+        0.0
+    };
+    let fill = ratio.clamp(0.0, 1.0) * GLASS_SLIDER_TRAVEL;
+    let fill_width = (fill + GLASS_SLIDER_THUMB / 2.0).min(GLASS_SLIDER_TRACK_WIDTH);
+    let label = unit.label(value);
+    // One reused id buffer for the four nodes of this slider instead of four `format!`s per
+    // pointer sample (a drag projects this slider on every motion event).
+    let mut id = String::new();
+    let _ = write!(id, "{slug}-value");
+    document.text_ref(&id, &label)?;
+    id.clear();
+    let _ = write!(id, "{slug}-track");
+    document.attribute(&id, "aria-valuemin", &minimum.to_string())?;
+    document.attribute(&id, "aria-valuemax", &maximum.to_string())?;
+    document.attribute(&id, "aria-valuenow", &value.to_string())?;
+    document.attribute(&id, "aria-valuetext", &label)?;
+    id.clear();
+    let _ = write!(id, "{slug}-fill");
+    document.size(&id, fill_width as f32, GLASS_SLIDER_TRACK_HEIGHT as f32)?;
+    id.clear();
+    let _ = write!(id, "{slug}-thumb");
+    document.position(&id, fill as f32, GLASS_SLIDER_THUMB_TOP as f32)
+}
+
 pub(crate) fn glass_slider(action: &str) -> Option<&'static GlassSlider> {
     GLASS_SLIDERS.iter().find(|slider| slider.action == action)
 }
@@ -229,6 +271,60 @@ pub(crate) fn glass_slider_value(text: &str, slider: &GlassSlider) -> Result<i64
     let raw = i128::from(slider.minimum) + offset as i128;
     Ok(raw.clamp(i128::from(slider.minimum), i128::from(slider.maximum)) as i64)
 }
+/// A slider whose value is a whole setting on a stepped grid anchored at `minimum`, written as an
+/// integer (the glass table writes percent bytes and cannot carry negative or wide ranges).
+pub(crate) struct IntegerSlider {
+    pub(crate) action: &'static str,
+    pub(crate) key: &'static str,
+    pub(crate) unit: ValueUnit,
+    pub(crate) minimum: i64,
+    pub(crate) maximum: i64,
+    pub(crate) step: i64,
+    pub(crate) slug: &'static str,
+}
+
+/// Mouse & Touchpad sliders: pointer speed `-100..100` in steps of 5, scroll speed `10%..1000%` in
+/// steps of 10. Plasma's own scroll range runs to 2000%; the setting still accepts that.
+pub(crate) static INTEGER_SLIDERS: [IntegerSlider; 2] = [
+    IntegerSlider {
+        action: "slider.pointer-speed",
+        key: "pointerSpeed",
+        unit: ValueUnit::Count,
+        minimum: -100,
+        maximum: 100,
+        step: 5,
+        slug: "pointer-speed",
+    },
+    IntegerSlider {
+        action: "slider.pointer-scroll",
+        key: "pointerScrollSpeed",
+        unit: ValueUnit::Percent,
+        minimum: 10,
+        maximum: 1000,
+        step: 10,
+        slug: "pointer-scroll",
+    },
+];
+
+pub(crate) fn integer_slider(action: &str) -> Option<&'static IntegerSlider> {
+    INTEGER_SLIDERS.iter().find(|slider| slider.action == action)
+}
+
+/// Maps a native track percent (0..=100) onto the slider's stepped grid, snapped to the nearest step.
+pub(crate) fn integer_slider_from_text(text: &str, slider: &IntegerSlider) -> Result<i64, String> {
+    let percent: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {} slider value '{text}'", slider.key))?;
+    if !percent.is_finite() {
+        return Err(format!("invalid {} slider value '{text}'", slider.key));
+    }
+    let span = (slider.maximum - slider.minimum) as f64;
+    let steps = (percent.clamp(0.0, 100.0) / 100.0 * span / slider.step as f64).round() as i64;
+    let raw = slider.minimum + steps * slider.step;
+    Ok(raw.clamp(slider.minimum, slider.maximum))
+}
+
 pub(crate) const DISPLAY_SCALE_SLIDER: &str = "slider.display-scale";
 /// Thumb top for the taller scale track, from `#display-scale-thumb` in ui/settings.css.
 pub(crate) const DISPLAY_SCALE_THUMB_TOP: f32 = 9.0;

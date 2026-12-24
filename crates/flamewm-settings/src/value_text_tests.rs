@@ -504,38 +504,56 @@ fn taskbar_and_screensaver_actions_parse_to_their_exact_typed_targets() {
 /// a segment that parsed outside `-100..=100` would be accepted by the panel and then rejected by
 /// `ProductSettings::validate`, which is a dead control.
 #[test]
-fn pointer_speed_actions_accept_the_whole_range_and_nothing_outside_it() {
-    for speed in -100..=100 {
-        // Destructured and compared rather than matched as a binding: a pattern here would name
-        // the field instead of checking it, so the test would pass for any parsed value.
-        match parse_action(&format!("settings.pointer.speed.{speed}")) {
-            Ok(SettingsAction::IntegerSelect { key, value }) => {
-                assert_eq!(
-                    key, "pointerSpeed",
-                    "speed {speed} must target pointerSpeed"
-                );
-                assert_eq!(value, speed, "speed {speed} must round-trip its own value");
-            }
-            Ok(_) | Err(_) => panic!("settings.pointer.speed.{speed} must parse to pointerSpeed"),
-        }
-    }
-    for rejected in ["settings.pointer.speed.-101", "settings.pointer.speed.101"] {
+fn pointer_speed_and_scroll_are_integer_sliders_not_segments() {
+    for slider in ["slider.pointer-speed", "slider.pointer-scroll"] {
         assert!(
-            parse_action(rejected).is_err(),
-            "{rejected} is outside the accepted range"
+            matches!(parse_action(slider), Ok(SettingsAction::IntegerSlider)),
+            "{slider} must parse to the integer slider drag"
         );
     }
-    for rejected in [
-        "settings.pointer.speed.",
-        "settings.pointer.speed.fast",
-        "settings.pointer.speed.1.5",
+    // The segment paths they replaced no longer exist, so a stale id cannot write a value.
+    for removed in [
+        "settings.pointer.speed.0",
+        "settings.pointer.scroll.100",
         "settings.pointer.raw",
     ] {
-        assert!(
-            parse_action(rejected).is_err(),
-            "{rejected} must be rejected"
-        );
+        assert!(parse_action(removed).is_err(), "{removed} must be rejected");
     }
+}
+
+/// Flat and Adaptive are two explicit choices on `pointerRawInput`, not a toggle.
+#[test]
+fn acceleration_profile_segments_write_their_own_boolean() {
+    for (action, expected) in [
+        ("settings.pointer.profile.flat", true),
+        ("settings.pointer.profile.adaptive", false),
+    ] {
+        match parse_action(action) {
+            Ok(SettingsAction::BooleanSelect { key, value }) => {
+                assert_eq!(key, "pointerRawInput", "{action} must target pointerRawInput");
+                assert_eq!(value, expected, "{action} must write {expected}");
+            }
+            Ok(_) | Err(_) => panic!("{action} must parse to pointerRawInput"),
+        }
+    }
+}
+
+/// Slider drags snap to the step grid, stay in range, and reach both ends and zero.
+#[test]
+fn integer_slider_maps_text_to_snapped_in_range_values() {
+    // The drag text is the pointer's position on the track, 0..=100 percent of its length.
+    let speed = integer_slider("slider.pointer-speed").expect("pointer speed slider");
+    assert_eq!(integer_slider_from_text("0", speed), Ok(-100));
+    assert_eq!(integer_slider_from_text("50", speed), Ok(0));
+    assert_eq!(integer_slider_from_text("100", speed), Ok(100));
+    assert_eq!(integer_slider_from_text("-30", speed), Ok(-100));
+    assert_eq!(integer_slider_from_text("300", speed), Ok(100));
+    assert!(integer_slider_from_text("fast", speed).is_err());
+
+    let scroll = integer_slider("slider.pointer-scroll").expect("pointer scroll slider");
+    assert_eq!(integer_slider_from_text("0", scroll), Ok(10));
+    assert_eq!(integer_slider_from_text("100", scroll), Ok(1000));
+    assert_eq!(integer_slider_from_text("5000", scroll), Ok(1000));
 }
 
 /// `pointerRawInput` is a plain toggle: the same key as the schema field, nothing else.
@@ -567,18 +585,9 @@ fn pointer_touchpad_toggles_are_toggles_on_their_stable_keys() {
     assert!(parse_action("settings.toggle.pointerScrollSpeed").is_err());
 }
 
-/// The scroll and double-click segments write their own key, and only the offered values.
+/// The double-click segments write their own key, and only the offered values.
 #[test]
-fn pointer_scroll_and_double_click_segments_write_only_offered_values() {
-    for percent in flamewm_api::settings::POINTER_SCROLL_SPEED_CHOICES {
-        match parse_action(&format!("settings.pointer.scroll.{percent}")) {
-            Ok(SettingsAction::IntegerSelect { key, value }) => {
-                assert_eq!(key, "pointerScrollSpeed");
-                assert_eq!(value, i64::from(percent));
-            }
-            Ok(_) | Err(_) => panic!("scroll {percent} must parse to pointerScrollSpeed"),
-        }
-    }
+fn pointer_double_click_segments_write_only_offered_values() {
     for ms in flamewm_api::settings::DOUBLE_CLICK_MS_CHOICES {
         match parse_action(&format!("settings.pointer.doubleClick.{ms}")) {
             Ok(SettingsAction::IntegerSelect { key, value }) => {

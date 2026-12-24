@@ -110,6 +110,13 @@ pub(crate) enum SettingsAction {
         key: &'static str,
         value: i64,
     },
+    /// Writes one fixed boolean to a setting, from an explicit option button (not a flip).
+    BooleanSelect {
+        key: &'static str,
+        value: bool,
+    },
+    /// Drag-only stepped integer slider in `INTEGER_SLIDERS`; the value arrives as event text.
+    IntegerSlider,
     Toggle(&'static str),
     SelectionOpacity(i8),
     SnapOpacity(i8),
@@ -630,6 +637,9 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
     if glass_slider(action).is_some() {
         return Ok(SettingsAction::GlassSlider);
     }
+    if integer_slider(action).is_some() {
+        return Ok(SettingsAction::IntegerSlider);
+    }
     if action == DISPLAY_SCALE_SLIDER {
         return Ok(SettingsAction::DisplayScaleSlider);
     }
@@ -745,30 +755,18 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
     if let Some(size) = action.strip_prefix("settings.cursor.size.") {
         return integer_choice_action("cursorSize", &CURSOR_SIZE_CHOICES, size, "cursor size");
     }
-    if let Some(speed) = action.strip_prefix("settings.pointer.speed.") {
-        // The accepted range is the platform schema's, so the panel can never emit a value that
-        // `pointerSpeed` validation would later reject.
-        return speed
-            .parse::<i64>()
-            .ok()
-            .filter(|value| {
-                (i64::from(flamewm_api::settings::POINTER_SPEED_MIN)
-                    ..=i64::from(flamewm_api::settings::POINTER_SPEED_MAX))
-                    .contains(value)
-            })
-            .map(|value| SettingsAction::IntegerSelect {
-                key: "pointerSpeed",
-                value,
-            })
-            .ok_or_else(|| format!("unknown pointer speed '{speed}'"));
+    // Explicit choices, not a flip: a click on the active profile leaves it as it is.
+    if action == "settings.pointer.profile.flat" {
+        return Ok(SettingsAction::BooleanSelect {
+            key: "pointerRawInput",
+            value: true,
+        });
     }
-    if let Some(percent) = action.strip_prefix("settings.pointer.scroll.") {
-        return integer_choice_action(
-            "pointerScrollSpeed",
-            &flamewm_api::settings::POINTER_SCROLL_SPEED_CHOICES.map(i64::from),
-            percent,
-            "pointer scroll speed",
-        );
+    if action == "settings.pointer.profile.adaptive" {
+        return Ok(SettingsAction::BooleanSelect {
+            key: "pointerRawInput",
+            value: false,
+        });
     }
     if let Some(ms) = action.strip_prefix("settings.pointer.doubleClick.") {
         return integer_choice_action(
