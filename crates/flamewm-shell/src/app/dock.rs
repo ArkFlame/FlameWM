@@ -772,6 +772,11 @@ impl ShellLoop {
             None => {
                 match flamewm_shell::runtime::create_dock_surface(runtime, reveal_rect, scale) {
                     Ok(reveal) => {
+                        // The reveal target is invisible. Never paint the dock document
+                        // into this input surface, even on its first map.
+                        let _ = runtime.with_document(reveal, |document| {
+                            document.visible("dock", false)
+                        });
                         self.dock_stage.reveal = Some(reveal);
                         reveal
                     }
@@ -1426,9 +1431,9 @@ impl ShellLoop {
             self.dock_stage.strut = Some((placed, reserved, corner_radius));
         }
         let hidden = model.is_hidden();
-        // The strip stays mapped under a shown auto-hide dock: unmapping it under the pointer
-        // sends a Leave that ends the hold and hides the dock again.
-        let mapped = (shown && !hidden, shown && (hidden || auto_hide));
+        // The visible dock owns input once revealed. Do not leave a second window
+        // over its icons or over the taskbar.
+        let mapped = (shown && !hidden, shown && hidden);
         if self.dock_stage.mapped != Some(mapped) {
             let reveal_was_mapped = self.dock_stage.mapped.is_some_and(|(_, reveal)| reveal);
             let _ = if mapped.0 {
@@ -1437,6 +1442,9 @@ impl ShellLoop {
                 runtime.hide(surface)
             };
             let _ = if mapped.1 {
+                // X11 surfaces are opaque. Copy the scene behind the invisible
+                // input target before mapping, avoiding a visible edge line.
+                Self::apply_label_backdrop(runtime, reveal, reveal_rect);
                 runtime.show(reveal)
             } else {
                 runtime.hide(reveal)

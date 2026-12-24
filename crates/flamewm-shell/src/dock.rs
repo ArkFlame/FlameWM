@@ -398,8 +398,6 @@ const PAD: f32 = 6.0;
 const GAP: f32 = 3.0;
 /// Gap between the bar and the screen edge it floats above, in CSS px.
 pub const DOCK_MARGIN: f32 = 8.0;
-/// Thickness of the reveal strip left on the edge while the dock is hidden, in CSS px.
-pub const REVEAL_PX: f32 = 3.0;
 /// Hover label size and its gap above (bottom) or below (top) the bar, in CSS px. The label is
 /// its own popup surface, so the dock window is exactly the bar.
 pub const LABEL_W: f32 = 160.0;
@@ -875,8 +873,8 @@ pub fn slide_rect(placed: (i32, i32, u32, u32), edge: Edge, offset: i32) -> (i32
     }
 }
 
-/// Thin strip on `edge` of `output` spanning the dock's shown extent. It is the only
-/// pointer target while the dock is unmapped.
+/// The resting dock and its outer margin form the reveal target. When a taskbar shares
+/// the edge, the target stops at the taskbar instead of covering its input region.
 #[must_use]
 pub fn reveal_rect(
     placed: (i32, i32, u32, u32),
@@ -886,12 +884,24 @@ pub fn reveal_rect(
 ) -> (i32, i32, u32, u32) {
     let (x, y, w, h) = placed;
     let (ox, oy, ow, oh) = output;
-    let px = device_px(REVEAL_PX, scale).max(1);
+    let margin = device_px(DOCK_MARGIN, scale).max(0);
     match edge {
-        Edge::Bottom => (x, oy + oh - px, w, px as u32),
-        Edge::Top => (x, oy, w, px as u32),
-        Edge::Left => (ox, y, px as u32, h),
-        Edge::Right => (ox + ow - px, y, px as u32, h),
+        Edge::Bottom => {
+            let extra = (oy + oh - (y + h as i32)).clamp(0, margin);
+            (x, y, w, h + extra as u32)
+        }
+        Edge::Top => {
+            let extra = (y - oy).clamp(0, margin);
+            (x, y - extra, w, h + extra as u32)
+        }
+        Edge::Left => {
+            let extra = (x - ox).clamp(0, margin);
+            (x - extra, y, w + extra as u32, h)
+        }
+        Edge::Right => {
+            let extra = (ox + ow - (x + w as i32)).clamp(0, margin);
+            (x, y, w + extra as u32, h)
+        }
     }
 }
 
@@ -899,26 +909,6 @@ fn rect_to_css(rect: Rect) -> (f32, f32, f32, f32) {
     (rect.x, rect.y, rect.w, rect.h)
 }
 
-/// Inner highlight of the pill: a 1 px line just inside the bar's top edge (its left edge when the
-/// bar is vertical), inset by the rounded ends so it follows the curve.
-fn highlight_css(bar: Rect) -> (f32, f32, f32, f32) {
-    let radius = bar.w.min(bar.h) / 2.0;
-    if bar.w >= bar.h {
-        (
-            bar.x + radius,
-            bar.y + 1.0,
-            (bar.w - 2.0 * radius).max(0.0),
-            1.0,
-        )
-    } else {
-        (
-            bar.x + 1.0,
-            bar.y + radius,
-            1.0,
-            (bar.h - 2.0 * radius).max(0.0),
-        )
-    }
-}
 
 /// Stable document node ids for the fixed dock slot count, built once. A
 /// projection then borrows `&'static str` instead of allocating strings per slot.
@@ -1050,9 +1040,6 @@ pub fn project_dock(
     document.size("dock-bar", bw, bh)?;
     let radius = dock_bar_radius(frame.bar.w, frame.bar.h, squared);
     document.corner_radius("dock-bar", radius)?;
-    let (hx, hy, hw, hh) = highlight_css(frame.bar);
-    document.position("dock-highlight", hx, hy)?;
-    document.size("dock-highlight", hw, hh)?;
     for (id, sep) in [
         ("dock-separator", frame.separators.first()),
         ("dock-separator-2", frame.separators.get(1)),
@@ -1652,20 +1639,25 @@ mod tests {
     fn reveal_strip_hugs_the_edge_across_the_shown_extent() {
         let output = (0, 0, 1000, 800);
         assert_eq!(
-            reveal_rect((100, 700, 500, 90), output, Edge::Bottom, 1.0),
-            (100, 797, 500, 3)
+            reveal_rect((100, 702, 500, 90), output, Edge::Bottom, 1.0),
+            (100, 702, 500, 98)
         );
         assert_eq!(
             reveal_rect((0, 300, 62, 200), output, Edge::Left, 2.0),
-            (0, 300, 6, 200)
+            (0, 300, 62, 200)
         );
         assert_eq!(
             reveal_rect((938, 300, 62, 200), output, Edge::Right, 1.0),
-            (997, 300, 3, 200)
+            (938, 300, 62, 200)
         );
         assert_eq!(
             reveal_rect((100, 8, 500, 90), output, Edge::Top, 1.0),
-            (100, 0, 500, 3)
+            (100, 0, 500, 98)
+        );
+        // A shared taskbar is outside the reveal target.
+        assert_eq!(
+            reveal_rect((100, 652, 500, 90), output, Edge::Bottom, 1.0),
+            (100, 652, 500, 98)
         );
     }
 }
