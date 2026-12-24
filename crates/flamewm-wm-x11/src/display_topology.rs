@@ -1,4 +1,4 @@
-//! Revertible RandR arrangements. Keep the full CRTC state until Settings confirms.
+//! Revertible `RandR` arrangements. Keep the full CRTC state until Settings confirms.
 use super::*;
 use flamewm_api::TransactionId;
 use flamewm_api::display::TopologyChange;
