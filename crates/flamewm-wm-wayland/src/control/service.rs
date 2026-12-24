@@ -325,6 +325,7 @@ impl Service {
             Some(crate::presentation_scale::output_scale(percent)),
             None,
         );
+        state.sync_xwayland_client_scale();
         let (w, h) =
             crate::presentation_scale::logical_output_size((mode.size.w, mode.size.h), percent);
         state.output_size = (w, h).into();

@@ -872,6 +872,8 @@ pub struct State {
     /// DISPLAY number of the running `XWayland` server.
     pub display_number: Option<u32>,
     pub props: Option<Props>,
+    /// The XWayland client, kept so the client scale can follow output scale changes (issue #501).
+    pub xwayland_client: Option<Client>,
     /// Programs started once `XWayland` is ready (`FLAMEWM_WAYLAND_AUTOSTART`, colon separated).
     pub autostart: Vec<String>,
     pub(crate) component_owner: Option<component_reload::ComponentOwner>,
@@ -1108,6 +1110,7 @@ impl State {
             cover_owners: RefCell::new(Vec::new()),
             display_number: None,
             props: None,
+            xwayland_client: None,
             autostart: std::env::var("FLAMEWM_WAYLAND_AUTOSTART")
                 .map(|value| {
                     value
