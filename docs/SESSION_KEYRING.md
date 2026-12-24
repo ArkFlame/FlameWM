@@ -1,72 +1,39 @@
-# Session keyring and browser cookies
+# Session keyring
 
-Chromium's Linux encryption backend can depend on the desktop identity,
-browser features and explicit password-store switches. Changing the backend
-can make existing cookies unreadable even when profile files remain present.
+Chromium-family and other applications choose their secret-store backend from
+the desktop identity they see and from their own settings. Changing that
+identity can make existing cookies and saved logins unreadable even when the
+profile files remain present.
 
 ## FlameWM behavior
 
 FlameWM keeps its own session identity (`XDG_CURRENT_DESKTOP=FlameWM`) and does
-not add a KDE or GNOME token session-wide. Chromium iterates the
-colon-separated `XDG_CURRENT_DESKTOP` tokens and recognizes a secondary `KDE`
-or `GNOME` token, so advertising one changes the default encryption backend of
-existing profiles that were created under `FlameWM` (previously `basic_text`
-or `gnome-libsecret`). It would also activate desktop-only autostart entries,
-portal backends and Qt/GTK platform themes in a session that is not Plasma or
-GNOME. The Brave launcher scopes the Plasma wallet environment to the browser
-process when KWallet is installed.
+not add a KDE or GNOME token session-wide. Session-wide tokens would activate
+desktop-only autostart entries, portal backends and Qt/GTK platform themes in a
+session that is not Plasma or GNOME.
 
-FlameWM launches Brave directly with the scoped wallet environment, so a
-missing or stale `flamewm-browser-guard` cannot block that path. Session
-compatibility entries for external launchers use the guard in a separate
-process. Recognized Chrome, Chromium, Microsoft Edge, Vivaldi and Opera
-launchers also use the guard. The shared
-per-browser table maps each executable and desktop ID to its own default
-user-data directory, while `--user-data-dir` overrides it. Brave receives the
-Plasma wallet environment when KWallet is installed. Chromium 157 selects
-KWallet from this environment and opens the network wallet using its own
-application identity. If no KWallet daemon is installed, Brave starts with the original
-environment. The launcher never requires profile metadata or an unlocked wallet
-to start the browser. It does not read or modify Brave profile files.
-The presence of `ksecretd` alone does not establish that the KWallet D-Bus
-compatibility service is installed.
+Every application FlameWM launches gets the same Plasma identity, applied by
+`flamewm_session_core::apply_app_identity`: `XDG_CURRENT_DESKTOP=KDE`,
+`KDE_FULL_SESSION=true` and `KDE_SESSION_VERSION`. This is the same identity
+KDE Plasma gives its applications. It is skipped for FlameWM's own binaries,
+when the launch already sets `XDG_CURRENT_DESKTOP`, when no KWallet is
+installed, and when `FLAMEWM_WALLET=off`. Applications therefore use the wallet
+and cookies they already have. FlameWM does not special-case any application,
+does not read or write browser profiles, and does not clear or rewrite cookies.
 
-For the other Chromium-family browsers, the guard checks directory metadata
-and, when it is a regular file inside the resolved profile directory, only the
-backend label in `Local State`. That label selects the recorded KWallet
-generation or libsecret backend. If the recorded wallet is unavailable, the
-browser starts without an added switch. When no recorded label
-is available, the profile is left unchanged instead of newly blocking a
-non-Brave launch. The guard never reads cookie databases, keys or wallet
-secrets, and it cannot identify the encryption backend from installed daemons
-or portal initialization. Installed KWallet or GNOME keyring daemons are
-therefore never treated as proof of an existing profile's backend.
+KWallet is selected from the installed daemon generation (`installed_kwallet_generations`),
+not from per-application settings. The PAM KWallet handoff (`finalize_pam_kwallet_login`)
+is unchanged. Installed KWallet or GNOME keyring daemons are not proof of an
+existing profile's backend. If an application's profile was created under a
+different backend, the wallet it expects may not match the one now selected.
+Verify the backend the profile was created with before changing the setup, and
+keep profile and wallet backups.
 
-A single explicit `--password-store` switch is preserved and wins for every
-browser. Ambiguous or repeated switches are forwarded unchanged. If the
-original backend is verified, select it with its original switch, such as
-`--password-store=kwallet6`. Alternatively, set
-`FLAMEWM_BRAVE_PASSWORD_STORE` to `kwallet5`, `kwallet6`,
-`gnome-libsecret`, `basic`, or `none` for unqualified Brave launches.
-An explicit switch takes precedence. The selected backend must match the
-existing profile. A different selection can make existing cookies unreadable.
-The Plasma environment selects the desktop default for Brave and cannot prove
-which backend encrypted an older profile. Chromium may create a new entry if
-the selected wallet lacks its expected entry. Preserve existing wallet and
-profile backups and use an explicit verified backend for non-Plasma profiles.
-
-Chromium may also use a Secret Portal provider. In Chromium 157 the portal
-provider is registered with higher priority than the Freedesktop provider when
-enabled. Its encryption feature is disabled by default in that version and
-can be enabled by configuration. In that case a password-store switch alone
-does not guarantee which provider encrypts new data. Portal initialization
-success does not establish the provider used for encryption. Verify the
-browser version and feature configuration before changing a working setup.
-
-Helium is left unchanged unless `FLAMEWM_HELIUM_PASSWORD_STORE` explicitly
-opts into a KWallet generation. User-owned desktop entries, terminal launches
-and external launchers can bypass the guard. Existing browser processes retain
-the environment with which they started.
+Older FlameWM releases wrote per-browser desktop overlays under
+`$XDG_CONFIG_HOME/flamewm/session-compat/data/applications/`. The session
+removes only overlay files that carry FlameWM's own marker header (or the
+pre-marker `Exec=env XDG_CURRENT_DESKTOP=KDE` form) and only for the retired
+browser IDs. Regular user files, symlinks, profiles and wallets are never touched.
 
 ## Unlock and recovery
 

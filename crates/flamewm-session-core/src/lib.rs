@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use flamewm_api::settings::AppearanceMode;
 
 pub mod appearance;
-mod browser_switch;
 pub mod component_reload;
 pub mod diagnostics;
 pub mod display_layout;
@@ -24,7 +23,6 @@ pub use appearance::{
 };
 mod app_identity;
 pub use app_identity::apply_app_identity;
-pub use browser_switch::{BrowserPasswordStore, browser_password_store, explicit_desktop_identity};
 pub use exec_line::{tokenize_exec, unescape_string_value};
 
 /// Default cursor: the bundled Breeze theme (LGPL-3.0, `assets/cursors`).
@@ -423,105 +421,15 @@ pub fn build_launch_plan_with_cursor_library_path(
     }
 }
 
-/// Desktop IDs whose Chromium-based browser launches may need the Plasma
-/// wallet context. Keep catalog launches and session overlays in agreement.
-pub const CHROMIUM_DESKTOP_IDS: &[&str] = &[
-    "brave-browser.desktop",
-    "brave-browser-stable.desktop",
-    "com.brave.Browser.desktop",
-    "chromium.desktop",
-    "chromium-browser.desktop",
-    "org.chromium.Chromium.desktop",
-    "google-chrome.desktop",
-    "google-chrome-stable.desktop",
-    "com.google.Chrome.desktop",
-    "vivaldi-stable.desktop",
-    "microsoft-edge.desktop",
-    "opera.desktop",
-];
-
-/// Only Brave profiles are covered by `FLAMEWM_BRAVE_PASSWORD_STORE`.
-#[must_use]
-pub fn is_brave_desktop_id(id: &str) -> bool {
-    matches!(
-        id,
-        "brave-browser.desktop" | "brave-browser-stable.desktop" | "com.brave.Browser.desktop"
-    )
-}
-
-/// Resolve Brave's backend only from an explicit selection. Session identity
-/// and installed daemons do not establish a profile's encryption key.
-#[must_use]
-pub fn resolve_browser_kwallet_version(
-    environment: &BTreeMap<String, String>,
-) -> Option<&'static str> {
-    match environment
-        .get("FLAMEWM_BRAVE_PASSWORD_STORE")
-        .map(String::as_str)
-    {
-        Some("kwallet5") => Some("5"),
-        Some("kwallet6") => Some("6"),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod browser_provenance_tests {
-    use super::*;
-
-    #[test]
-    fn brave_setting_applies_only_to_brave_desktop_ids() {
-        for id in [
-            "brave-browser.desktop",
-            "brave-browser-stable.desktop",
-            "com.brave.Browser.desktop",
-        ] {
-            assert!(is_brave_desktop_id(id));
-        }
-        assert!(!is_brave_desktop_id("chromium.desktop"));
-        assert!(!is_brave_desktop_id("google-chrome.desktop"));
-    }
-
-    #[test]
-    fn browser_wallet_requires_explicit_profile_selection() {
-        let mut env = BTreeMap::from([
-            ("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM".to_owned()),
-            ("KDE_SESSION_VERSION".to_owned(), "6".to_owned()),
-        ]);
-        assert_eq!(resolve_browser_kwallet_version(&env), None);
-        env.insert("XDG_CURRENT_DESKTOP".to_owned(), "KDE".to_owned());
-        assert_eq!(resolve_browser_kwallet_version(&env), None);
-        env.insert(
-            "FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(),
-            "kwallet5".to_owned(),
-        );
-        assert_eq!(resolve_browser_kwallet_version(&env), Some("5"));
-        env.insert(
-            "FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(),
-            "gnome-libsecret".to_owned(),
-        );
-        assert_eq!(resolve_browser_kwallet_version(&env), None);
-    }
-}
-
-/// Select a KDE-generation hint without inspecting browser profiles or wallet secrets.
-/// Explicit provenance wins. If both daemon generations exist, availability
-/// alone is ambiguous and cannot determine the browser's previous backend.
+/// Select the KWallet generation for the session's keyring daemon without inspecting wallet
+/// secrets. An inherited Plasma identity wins, then the installed daemons. If both generations
+/// exist, KWallet6 is chosen.
 #[must_use]
 pub fn resolve_kwallet_version(
     existing_env: &BTreeMap<String, String>,
     installed5: bool,
     installed6: bool,
 ) -> Option<&'static str> {
-    match existing_env
-        .get("FLAMEWM_BRAVE_PASSWORD_STORE")
-        .map(String::as_str)
-    {
-        Some("kwallet5") => return Some("5"),
-        Some("kwallet6") => return Some("6"),
-        Some("gnome-libsecret" | "basic" | "none") => return None,
-        _ => {}
-    }
     // A leftover KDE_SESSION_VERSION from a different desktop is not
     // trustworthy. Treat it as provenance only when inherited with a real
     // KDE desktop identity (or via the explicit FlameWM override above).
@@ -539,9 +447,7 @@ pub fn resolve_kwallet_version(
         (true, false) => Some("5"),
         (false, true) => Some("6"),
         // Both generations can be present on a Plasma 6 system (the KWallet5 D-Bus
-        // service is often an alias whose Exec is kwalletd6). Plasma 6's browser
-        // backend is KWallet6; the explicit FLAMEWM_BRAVE_PASSWORD_STORE=kwallet5
-        // override above still wins for an older profile.
+        // service is often an alias whose Exec is kwalletd6), so the newer one wins.
         (true, true) => Some("6"),
         (false, false) => None,
     }
@@ -604,7 +510,7 @@ pub fn service_text_runs(text: &str, daemon: &str) -> bool {
     })
 }
 
-/// The secret store a FlameWM session shares with the browsers it launches.
+/// The secret store a FlameWM session shares with the applications it launches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keyring {
     KWallet(&'static str),
@@ -659,10 +565,9 @@ pub fn parse_gnome_keyring_environment(output: &str) -> Option<BTreeMap<String, 
     Some(environment)
 }
 
-/// Pick the keyring whose backend a Plasma login would have used, so Chromium
-/// derivatives decrypt the same cookies in both sessions. KWallet wins over
-/// gnome-keyring when both exist, matching `resolve_kwallet_version`. An explicit
-/// `FLAMEWM_BRAVE_PASSWORD_STORE` of `basic` or `none` opts out entirely.
+/// Pick the keyring whose backend a Plasma login would have used, so applications that encrypt
+/// with the desktop's secret store read the same data in both sessions. KWallet wins over
+/// gnome-keyring when both exist, matching `resolve_kwallet_version`.
 #[must_use]
 pub fn select_keyring(
     existing_env: &BTreeMap<String, String>,
@@ -670,12 +575,6 @@ pub fn select_keyring(
     installed6: bool,
     gnome_keyring: bool,
 ) -> Keyring {
-    let preset = existing_env
-        .get("FLAMEWM_BRAVE_PASSWORD_STORE")
-        .map(String::as_str);
-    if matches!(preset, Some("basic" | "none")) {
-        return Keyring::Absent;
-    }
     if let Some(version) = resolve_kwallet_version(existing_env, installed5, installed6) {
         return Keyring::KWallet(version);
     }
@@ -725,14 +624,12 @@ fn flame_environment(
     // FlameWM is its own desktop. Advertising KDE here causes KDE-only
     // autostarts (notably KScreen) to compete for RandR ownership when an
     // application activates KDE services such as Dolphin's Open With dialog.
-    // Desktop-specific KDE MIME defaults and Brave's KWallet backend are
-    // bridged individually by flamewm-session, not through global impersonation.
+    // Desktop-specific KDE MIME defaults are bridged individually by flamewm-session, not through
+    // global impersonation. Applications get the Plasma identity per launch (`apply_app_identity`).
     environment.insert("XDG_CURRENT_DESKTOP".to_owned(), "FlameWM".to_owned());
     environment.insert("XDG_SESSION_DESKTOP".to_owned(), "flamewm".to_owned());
     // KService reads ${XDG_MENU_PREFIX}applications.menu when building KSycoca.
     environment.insert("XDG_MENU_PREFIX".to_owned(), "flamewm-".to_owned());
-    // KDE wallet-generation metadata is introduced only around the explicit
-    // Brave overlay/PAM handoff, not exported to generic clients.
     environment
 }
 
@@ -1009,16 +906,12 @@ mod tests {
             ("XDG_CURRENT_DESKTOP".into(), "FlameWM".into()),
         ]);
         assert_eq!(resolve_kwallet_version(&stale, true, true), Some("6"));
-        let selected = BTreeMap::from([
-            ("KDE_SESSION_VERSION".into(), "5".into()),
-            ("FLAMEWM_BRAVE_PASSWORD_STORE".into(), "kwallet6".into()),
-        ]);
-        assert_eq!(resolve_kwallet_version(&selected, true, true), Some("6"));
-        let libsecret = BTreeMap::from([(
+        // The retired Brave variable is ignored: only installed daemons and Plasma identity count.
+        let retired = BTreeMap::from([(
             "FLAMEWM_BRAVE_PASSWORD_STORE".into(),
             "gnome-libsecret".into(),
         )]);
-        assert_eq!(resolve_kwallet_version(&libsecret, true, false), None);
+        assert_eq!(resolve_kwallet_version(&retired, true, false), Some("5"));
     }
 
     #[test]
@@ -1039,34 +932,13 @@ mod tests {
     }
 
     #[test]
-    fn keyring_falls_back_to_gnome_and_honors_opt_out() {
+    fn keyring_falls_back_to_gnome_or_absent() {
         let empty = BTreeMap::new();
         assert_eq!(
             select_keyring(&empty, false, false, true),
             Keyring::GnomeKeyring
         );
         assert_eq!(select_keyring(&empty, false, false, false), Keyring::Absent);
-        let basic = BTreeMap::from([(
-            "FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(),
-            "basic".to_owned(),
-        )]);
-        assert_eq!(select_keyring(&basic, true, true, true), Keyring::Absent);
-        let libsecret = BTreeMap::from([(
-            "FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(),
-            "gnome-libsecret".to_owned(),
-        )]);
-        assert_eq!(
-            select_keyring(&libsecret, true, true, true),
-            Keyring::GnomeKeyring
-        );
-        let pinned = BTreeMap::from([(
-            "FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(),
-            "kwallet5".to_owned(),
-        )]);
-        assert_eq!(
-            select_keyring(&pinned, true, true, true),
-            Keyring::KWallet("5")
-        );
     }
 
     #[test]

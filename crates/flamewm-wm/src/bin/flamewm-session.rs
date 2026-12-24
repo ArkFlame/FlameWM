@@ -570,9 +570,8 @@ fn execute() -> Result<(), String> {
         .collect::<BTreeMap<String, String>>();
     let args = env::args().skip(1).collect::<Vec<_>>();
     let mut plan = build_launch_plan(&paths, &args, &existing);
-    add_app_compatibility_environment(&mut plan.processes, &existing);
-    // Generate only FlameWM-owned XDG overlays; never mutate existing Brave
-    // profiles, wallet contents, Plasma configuration, or desktop identities.
+    // Generate only FlameWM-owned XDG overlays (MIME defaults, menus); never mutate user profiles,
+    // wallet contents, Plasma configuration, or desktop identities.
     if let Err(error) = session_app_compat::configure(&home, &mut plan.processes) {
         let cause = format!("KDE app compatibility degraded: {error}");
         record_startup_failure(

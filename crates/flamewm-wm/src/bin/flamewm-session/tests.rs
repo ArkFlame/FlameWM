@@ -189,55 +189,6 @@ fn session_child_environment_removes_inherited_kde_markers_but_keeps_explicit_ap
 }
 
 #[test]
-fn explicit_brave_wallet_selection_survives_until_compatibility_setup() {
-    let existing = BTreeMap::from([(
-        "FLAMEWM_BRAVE_PASSWORD_STORE".to_owned(),
-        "kwallet5".to_owned(),
-    )]);
-    let mut processes = [ProcessPlan {
-        role: SessionRole::WindowManager,
-        program: "/bin/true".into(),
-        arguments: Vec::new(),
-        environment: BTreeMap::new(),
-        required: true,
-    }];
-
-    add_app_compatibility_environment(&mut processes, &existing);
-    assert_eq!(
-        processes[0]
-            .environment
-            .get("FLAMEWM_BRAVE_PASSWORD_STORE")
-            .map(String::as_str),
-        Some("kwallet5")
-    );
-    assert!(!processes[0].environment.contains_key("KDE_SESSION_VERSION"));
-    clear_kde_session_identity(&mut processes[0].environment);
-    assert!(!processes[0].environment.contains_key("KDE_SESSION_VERSION"));
-}
-
-#[test]
-fn inherited_kde_identity_does_not_select_a_brave_backend() {
-    let existing = BTreeMap::from([
-        ("XDG_CURRENT_DESKTOP".to_owned(), "KDE".to_owned()),
-        ("KDE_SESSION_VERSION".to_owned(), "6".to_owned()),
-    ]);
-    let mut processes = [ProcessPlan {
-        role: SessionRole::WindowManager,
-        program: "/bin/true".into(),
-        arguments: Vec::new(),
-        environment: BTreeMap::new(),
-        required: true,
-    }];
-    add_app_compatibility_environment(&mut processes, &existing);
-    assert!(
-        !processes[0]
-            .environment
-            .contains_key("FLAMEWM_BRAVE_PASSWORD_STORE")
-    );
-    assert!(!processes[0].environment.contains_key("KDE_SESSION_VERSION"));
-}
-
-#[test]
 fn activation_snapshot_restores_only_touched_systemd_keys() {
     let keys = vec![
         "DISPLAY".to_owned(),

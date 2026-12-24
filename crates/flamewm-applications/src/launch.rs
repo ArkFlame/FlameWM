@@ -78,33 +78,11 @@ fn user_manager_present() -> bool {
         && std::path::Path::new(&runtime).join("systemd").is_dir()
 }
 
-/// Select a desktop's native MIME opener once, without depending on `FlameWM`
-/// pretending to be another desktop or modifying the user's MIME database.
-#[must_use]
-pub(super) fn is_brave_program(program: &str) -> bool {
-    crate::browser_secrets::browser_for_program(program)
-        .is_some_and(|spec| spec.policy == crate::browser_secrets::BrowserPolicy::Brave)
-}
-
-pub(super) fn is_helium_program(program: &str) -> bool {
-    crate::browser_secrets::browser_for_program(program)
-        .is_some_and(|spec| spec.policy == crate::browser_secrets::BrowserPolicy::Helium)
-}
-
 pub fn launch_argv(argv: &[String], options: &ApplicationLaunchOptions) -> FlameResult<()> {
     let program = argv
         .first()
         .ok_or_else(|| FlameError::invalid("empty application argv"))?;
-    // Include the caller's extra flags in the policy decision, in their actual order.
-    let mut browser_argv = argv.to_vec();
-    browser_argv.extend(options.extra_args.iter().cloned());
-    browser_argv.extend(
-        options
-            .uris
-            .iter()
-            .map(|uri| guard_uri_arg(uri).into_owned()),
-    );
-    let mut command = browser_launch_command(program, &browser_argv, None)?;
+    let mut command = Command::new(program);
     configure_kde_theme(&mut command, program, None);
     command.args(&argv[1..]).args(&options.extra_args).args(
         options
@@ -138,7 +116,7 @@ pub(super) fn launch_argv_for_app(
     let program = argv
         .first()
         .ok_or_else(|| FlameError::invalid("empty application argv"))?;
-    let mut command = browser_launch_command(program, argv, Some(&app.id))?;
+    let mut command = Command::new(program);
     configure_kde_theme(&mut command, program, Some(&app.id));
     command.args(&argv[1..]);
     // Same rule as `launch_command`: honor `Path=` when present; an invalid
@@ -226,10 +204,7 @@ pub(super) fn is_dolphin_application(program: &str, app_id: Option<&DesktopAppId
 
 /// Preserve the command intent working directory while reporting desktop utility launches.
 pub fn launch_command(program: &str, args: &[String], cwd: Option<&Path>) -> FlameResult<()> {
-    let mut browser_argv = Vec::with_capacity(args.len() + 1);
-    browser_argv.push(program.to_owned());
-    browser_argv.extend_from_slice(args);
-    let mut command = browser_launch_command(program, &browser_argv, None)?;
+    let mut command = Command::new(program);
     command.args(args);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
@@ -275,8 +250,11 @@ pub(super) fn spawn_with_startup(
 }
 
 /// Spawns `command` for a caller that keeps no `Child` handle, reaping it when it exits.
-/// Use this for every WM-side spawn; a dropped `Child` otherwise stays a zombie until the WM exits.
+/// Use this for every WM-side and explorer spawn; a dropped `Child` otherwise stays a zombie until
+/// the WM exits. Applications started here get the Plasma identity like every other launch; the
+/// identity is a no-op for `FlameWM`'s own binaries.
 pub fn spawn_reaped(command: &mut Command) -> FlameResult<u32> {
+    flamewm_session_core::apply_app_identity(command);
     spawn_reaped_with_id(command, None)
 }
 

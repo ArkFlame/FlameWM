@@ -29,7 +29,7 @@ fn apply(command: &mut Command, (kwallet5, kwallet6): (bool, bool)) {
     let own = Path::new(command.get_program())
         .file_name()
         .and_then(OsStr::to_str)
-        .is_some_and(|name| name.starts_with("flamewm") && name != "flamewm-browser-guard");
+        .is_some_and(|name| name.starts_with("flamewm"));
     let named = command
         .get_envs()
         .any(|(key, value)| key == "XDG_CURRENT_DESKTOP" && value.is_some());
@@ -60,7 +60,7 @@ mod tests {
 
     #[test]
     fn every_application_gets_the_plasma_identity_however_it_is_wrapped() {
-        for program in ["helium", "nice", "code", "/bin/bash", "flamewm-browser-guard"] {
+        for program in ["helium", "nice", "code", "/bin/bash"] {
             let mut command = Command::new(program);
             apply(&mut command, (true, true));
             assert_eq!(
