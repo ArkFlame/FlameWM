@@ -5,6 +5,7 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,6 +38,29 @@ pub const DEFAULT_PROVIDERS: [UsageProvider; 3] = [
 ];
 
 type UsageResult = Vec<ProviderSnapshot>;
+
+/// Cancellation shared by workers from one enabled session.
+#[derive(Clone, Default)]
+pub struct UsageCancellation(Arc<AtomicBool>);
+
+impl UsageCancellation {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn run<T: Default>(&self, work: impl FnOnce() -> T) -> T {
+        if self.is_cancelled() {
+            T::default()
+        } else {
+            work()
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct UsageHost {
@@ -73,6 +97,13 @@ impl UsageHost {
     /// Marks whether the usage popup currently needs data. Fetches start only while needed.
     pub fn set_needed(&mut self, needed: bool) {
         self.needed = needed;
+    }
+
+    /// Discards data and replies from the previous enabled session.
+    pub fn disable(&mut self) {
+        self.set_needed(false);
+        self.configure(Vec::new(), self.interval);
+        self.snapshots.clear();
     }
 
     /// True when at least one provider is enabled, the popup needs data, no fetch is running,
@@ -200,15 +231,21 @@ fn same_provider_states(a: &[ProviderSnapshot], b: &[ProviderSnapshot]) -> bool 
 pub fn spawn_usage_fetch(
     providers: Vec<UsageProvider>,
     waker: Option<Arc<UnixStream>>,
+    cancellation: UsageCancellation,
 ) -> mpsc::Receiver<UsageResult> {
     spawn_worker("flamewm-usage", waker, move || {
+        if cancellation.is_cancelled() {
+            return Vec::new();
+        }
         // Proof seam: a fixture file replaces the network and credential reads entirely.
         if let Some(path) = std::env::var_os("FLAMEWM_USAGE_FIXTURE") {
             let now = chrono::Utc::now().timestamp();
-            return std::fs::read_to_string(path)
-                .ok()
-                .and_then(|body| flamewm_usage::parse_fixture(&body, now).ok())
-                .unwrap_or_default();
+            return cancellation.run(|| {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|body| flamewm_usage::parse_fixture(&body, now).ok())
+                    .unwrap_or_default()
+            });
         }
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
@@ -216,7 +253,8 @@ pub fn spawn_usage_fetch(
         let now = chrono::Utc::now().timestamp();
         providers
             .into_iter()
-            .map(|provider| {
+            .take_while(|_| !cancellation.is_cancelled())
+            .map_while(|provider| {
                 let (token, account, base) = match provider {
                     UsageProvider::Codex => {
                         let (token, account) = codex_credentials(&home, codex_home.as_deref())
@@ -235,7 +273,15 @@ pub fn spawn_usage_fetch(
                     ),
                     _ => (None, None, ""),
                 };
-                fetch_snapshot(provider, token.as_deref(), account.as_deref(), base, now)
+                cancellation.run(|| {
+                    Some(fetch_snapshot(
+                        provider,
+                        token.as_deref(),
+                        account.as_deref(),
+                        base,
+                        now,
+                    ))
+                })
             })
             .collect()
     })
@@ -245,29 +291,32 @@ pub fn spawn_usage_fetch(
 /// fetch, so it runs on the shell loop without the popup open. Only `providers` (the enabled ones)
 /// count. The fixture seam reads the same fixture file as the fetch, so the widget is provable.
 #[must_use]
-pub fn probe_widget_visible(providers: &[UsageProvider]) -> bool {
+pub fn probe_widget_visible(providers: &[UsageProvider], cancellation: &UsageCancellation) -> bool {
     let now = chrono::Utc::now();
     if let Some(path) = std::env::var_os("FLAMEWM_USAGE_FIXTURE") {
-        return std::fs::read_to_string(path)
-            .ok()
-            .and_then(|body| flamewm_usage::parse_fixture(&body, now.timestamp()).ok())
-            .is_some_and(|snapshots| {
-                let states: Vec<CredentialState> = snapshots
-                    .iter()
-                    .filter(|s| providers.contains(&s.provider))
-                    .map(|s| match s.state {
-                        ProviderState::NotConfigured => CredentialState::Missing,
-                        _ => CredentialState::Present,
-                    })
-                    .collect();
-                widget_visible(&states)
-            });
+        return cancellation.run(|| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|body| flamewm_usage::parse_fixture(&body, now.timestamp()).ok())
+                .is_some_and(|snapshots| {
+                    let states: Vec<CredentialState> = snapshots
+                        .iter()
+                        .filter(|s| providers.contains(&s.provider))
+                        .map(|s| match s.state {
+                            ProviderState::NotConfigured => CredentialState::Missing,
+                            _ => CredentialState::Present,
+                        })
+                        .collect();
+                    widget_visible(&states)
+                })
+        });
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
     let codex_home = std::env::var("CODEX_HOME").ok();
     let states: Vec<CredentialState> = providers
         .iter()
+        .take_while(|_| !cancellation.is_cancelled())
         .map(|provider| match provider {
             UsageProvider::Codex => {
                 if codex_credentials(&home, codex_home.as_deref()).is_some() {
@@ -381,10 +430,25 @@ mod tests {
     fn disabled_usage_never_fetches_or_arms_a_wake() {
         let mut host = UsageHost::default();
         let start = Instant::now();
-        host.configure(Vec::new(), Duration::from_secs(1));
+        let (tx, rx) = mpsc::channel();
+        host.tick(start, |_| rx);
+        host.snapshots.push(snapshot(UsageProvider::Codex));
+        host.disable();
+        assert!(tx.send(Vec::new()).is_err());
+        assert_eq!(host.snapshots.len(), 0);
         assert!(!host.due(start));
         assert_eq!(host.next_deadline(), None);
         assert!(!host.tick(start, |_| panic!("disabled usage must not spawn a worker")));
+    }
+
+    #[test]
+    fn disabled_session_skips_worker_io_even_after_reenable() {
+        let cancellation = UsageCancellation::default();
+        let queued = cancellation.clone();
+        cancellation.cancel();
+        let reenabled = UsageCancellation::default();
+        assert!(!queued.run(|| -> bool { panic!("disabled worker must not read credentials") }));
+        assert!(reenabled.run(|| true));
     }
 
     #[test]

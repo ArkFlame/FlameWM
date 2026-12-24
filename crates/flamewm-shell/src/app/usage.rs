@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use flamewm_shell::usage_host::UsageCancellation;
 use flamewm_usage::{commandcode_token, ProviderSnapshot, ProviderState, UsageProvider};
 
 use super::*;
@@ -113,9 +114,11 @@ fn probe_key(
     providers: &[UsageProvider],
     files: Vec<PathBuf>,
     command_code_token: bool,
+    cancellation: &UsageCancellation,
 ) -> ProbeKey {
     let files = files
         .into_iter()
+        .take_while(|_| !cancellation.is_cancelled())
         .map(|path| {
             let stamp = std::fs::metadata(&path).ok().map(|meta| FileStamp {
                 mtime: stamp_time(&meta).unwrap_or_else(|| {
@@ -138,7 +141,15 @@ fn probe_key(
 /// Widget visibility, re-probed when the key changed, the backstop expired, or `force` is set (a
 /// settings change). A hit reads no credential contents; a miss runs the same probe as before and
 /// stores its result. The first call has no cache entry, so it always probes.
-fn probe_widget_visible_cached(providers: &[UsageProvider], now: Instant, force: bool) -> bool {
+fn probe_widget_visible_cached(
+    providers: &[UsageProvider],
+    now: Instant,
+    force: bool,
+    cancellation: &UsageCancellation,
+) -> bool {
+    if cancellation.is_cancelled() {
+        return false;
+    }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
     let codex_home = std::env::var("CODEX_HOME").ok();
@@ -155,19 +166,21 @@ fn probe_widget_visible_cached(providers: &[UsageProvider], now: Instant, force:
     );
     let command_code_token =
         commandcode_token(std::env::var("COMMAND_CODE_API_KEY").ok().as_deref()).is_some();
-    let key = probe_key(providers, files, command_code_token);
+    let key = probe_key(providers, files, command_code_token, cancellation);
     let mut slot = PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if !force {
         if let Some(visible) = cached_visibility(slot.as_ref(), &key, now) {
             return visible;
         }
     }
-    let visible = flamewm_shell::usage_host::probe_widget_visible(providers);
-    *slot = Some(ProbeCache {
-        key,
-        at: now,
-        visible,
-    });
+    let visible = flamewm_shell::usage_host::probe_widget_visible(providers, cancellation);
+    if !cancellation.is_cancelled() {
+        *slot = Some(ProbeCache {
+            key,
+            at: now,
+            visible,
+        });
+    }
     visible
 }
 
@@ -282,7 +295,30 @@ fn reproject_due(projected_at: Option<Instant>, now: Instant) -> bool {
 impl ShellLoop {
     /// Usage tick: applies settings, polls the fetch worker, starts a due fetch, and reprojects the
     /// open card on fresh snapshots or once a minute.
-    pub(super) fn tick_usage(&mut self, runtime: &mut SurfaceRuntime, now: Instant) {
+    pub(super) fn tick_usage(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        now: Instant,
+    ) -> Result<(), UiBackendError> {
+        if !crate::entry::settings_projection::usage::usage_enabled(self.settings_cache.as_ref()) {
+            if let Some(cancellation) = self.usage_cancellation.take() {
+                cancellation.cancel();
+                self.apply_usage_widget_visible(runtime, false);
+            }
+            self.usage.disable();
+            self.usage_settings_key = None;
+            self.usage_probe_inflight = None;
+            self.usage_probed_at = None;
+            self.usage_projected_at = None;
+            self.usage_focus = None;
+            if self.surfaces.is_usage_open() {
+                self.close_transients(runtime)?;
+            }
+            return Ok(());
+        }
+        if self.game_mode.active() {
+            return Ok(());
+        }
         // The provider list and interval change only with a settings snapshot; rebuilding the
         // provider Vec on every pointer-motion wake is wasted work.
         let settings_key = (self.settings_revision, self.settings_cache.is_some());
@@ -324,13 +360,20 @@ impl ShellLoop {
             crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
         self.usage
             .set_needed(self.surfaces.is_usage_open() && item_visible);
+        let cancellation = &mut self.usage_cancellation;
         let changed = self.usage.tick(now, |providers| {
-            flamewm_shell::usage_host::spawn_usage_fetch(providers, wake.waker())
+            flamewm_shell::usage_host::spawn_usage_fetch(
+                providers,
+                wake.waker(),
+                cancellation
+                    .get_or_insert_with(UsageCancellation::default)
+                    .clone(),
+            )
         });
         if !self.surfaces.is_usage_open() {
             self.usage_projected_at = None;
             self.usage_focus = None;
-            return;
+            return Ok(());
         }
         // The minute cadence exists for reset captions. A minute with unchanged rendered text only
         // advances the cadence; the card is written on a fetch change, on the first projection
@@ -353,6 +396,7 @@ impl ShellLoop {
         } else if minute_due {
             self.usage_projected_at = Some(now);
         }
+        Ok(())
     }
 
     /// Wake for the next credentials probe, or `None` while the usage widget is hidden (no timer,
@@ -453,14 +497,17 @@ impl ShellLoop {
             return;
         }
         self.usage_probed_at = Some(now);
-        let (providers, _) =
-            crate::entry::settings_projection::usage::usage_settings(self.settings_cache.as_ref());
+        let providers = self.usage.enabled.clone();
         // Credential stats and reads run on a worker; the UI thread only applies the answer.
         let waker = self.result_wake.waker();
+        let cancellation = self
+            .usage_cancellation
+            .get_or_insert_with(UsageCancellation::default)
+            .clone();
         self.usage_probe_inflight = Some(flamewm_shell::weather_host::spawn_worker(
             "flamewm-usage-probe",
             waker,
-            move || probe_widget_visible_cached(&providers, now, forced),
+            move || probe_widget_visible_cached(&providers, now, forced, &cancellation),
         ));
     }
 
@@ -558,6 +605,35 @@ mod tests {
         assert!(item_enabled);
         assert!(usage_probe_should_start(item_enabled, false, true, false));
         assert!(usage_probe_should_start(item_enabled, false, false, true));
+    }
+
+    #[test]
+    fn master_off_overrides_the_taskbar_setting_and_cancelled_probe_skips_stats() {
+        use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+
+        let mut snapshot = SettingsSnapshot::new(1);
+        snapshot
+            .values
+            .insert("taskbarShowUsage".to_owned(), SettingValue::Boolean(true));
+        snapshot
+            .values
+            .insert("usage.enabled".to_owned(), SettingValue::Boolean(false));
+        let projection = crate::entry::settings_projection::usage_item_enabled;
+        assert!(!projection(Some(&snapshot)));
+        snapshot
+            .values
+            .insert("usage.enabled".to_owned(), SettingValue::Boolean(true));
+        assert!(projection(Some(&snapshot)));
+
+        let cancellation = UsageCancellation::default();
+        cancellation.cancel();
+        let key = probe_key(
+            &[UsageProvider::Codex],
+            vec![PathBuf::from("auth.json")],
+            false,
+            &cancellation,
+        );
+        assert_eq!(key.files.len(), 0);
     }
 
     #[test]

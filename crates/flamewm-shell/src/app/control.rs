@@ -388,6 +388,13 @@ impl ShellLoop {
                     output,
                     interaction,
                 } => {
+                    if name == "usage"
+                        && !crate::entry::settings_projection::usage::usage_enabled(
+                            self.settings_cache.as_ref(),
+                        )
+                    {
+                        continue;
+                    }
                     let Some(target) = self.select_control_target(output, interaction.as_ref())
                     else {
                         continue;

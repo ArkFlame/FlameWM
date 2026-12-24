@@ -34,12 +34,12 @@ pub fn set_usage_widget_visible(visible: bool) -> bool {
     USAGE_WIDGET_VISIBLE.swap(visible, std::sync::atomic::Ordering::Relaxed) != visible
 }
 
-/// The taskbar usage setting alone. It gates the credentials probe: `taskbar_items().usage` also
-/// needs the probe's own result, which stays `false` until a probe runs, so gating on it never starts one.
+/// The usage settings gate the credentials probe independently of the last probe result.
 #[must_use]
 pub fn usage_item_enabled(snapshot: Option<&SettingsSnapshot>) -> bool {
     snapshot.is_some_and(|snapshot| {
-        crate::taskbar::status::indicator_visible(&snapshot.values, "usage")
+        super::usage::usage_enabled(Some(snapshot))
+            && crate::taskbar::status::indicator_visible(&snapshot.values, "usage")
     })
 }
 
@@ -58,7 +58,7 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
     let visible =
         |indicator: &str| crate::taskbar::status::indicator_visible(&snapshot.values, indicator);
     TaskbarItems {
-        usage: usage && visible("usage"),
+        usage: usage && usage_item_enabled(Some(snapshot)),
         weather: visible("weather"),
         volume: visible("volume"),
         network: visible("network"),

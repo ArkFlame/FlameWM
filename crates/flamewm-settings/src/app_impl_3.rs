@@ -894,9 +894,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         Ok(())
     }
 
-    /// Highlights the saved units and shows the saved weather city (or the unset hint).
-    /// Highlights the saved AI usage refresh interval.
+    /// Shows provider settings only while AI usage is enabled and highlights the refresh interval.
     pub(crate) fn sync_usage(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
+        let enabled = !matches!(
+            self.setting_value("usage.enabled"),
+            Some(SettingValue::Boolean(false))
+        );
+        document.visible("usage-provider-settings", enabled)?;
         let accent = self.accent()?;
         let seconds = self
             .client
@@ -919,6 +923,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         )
     }
 
+    /// Highlights the saved units and shows the saved weather city (or the unset hint).
     pub(crate) fn sync_weather(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         self.sync_usage(document)?;
         let units = self

@@ -189,6 +189,8 @@ pub struct ProductSettings {
     pub weather_units: String,
     /// `weatherRefreshMinutes`: periodic weather refresh in minutes, 1..=60 (default 15).
     pub weather_refresh_minutes: u16,
+    /// `usage.enabled`: enable AI usage monitoring (default on).
+    pub usage_enabled: bool,
     /// `usage.claude`: fetch Claude usage on the AI usage card (default on).
     pub usage_claude: bool,
     /// `usage.commandCode`: fetch Command Code usage on the AI usage card (default on).
@@ -468,6 +470,7 @@ impl Default for ProductSettings {
             weather_location: String::new(),
             weather_units: "celsius".to_owned(),
             weather_refresh_minutes: 15,
+            usage_enabled: true,
             usage_claude: true,
             usage_command_code: true,
             usage_codex: true,

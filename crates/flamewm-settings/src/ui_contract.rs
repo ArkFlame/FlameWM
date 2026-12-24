@@ -524,6 +524,25 @@ fn progressive_bodies_follow_their_switch_on_every_fixture() {
 }
 
 #[test]
+fn usage_master_switch_controls_provider_settings() {
+    for enabled in [false, true] {
+        let mut snapshot = settings_fixture("#D32F2F", "dark");
+        snapshot
+            .values
+            .insert("usage.enabled".to_owned(), SettingValue::Boolean(enabled));
+        let app = application(snapshot, display_fixtures().remove(0));
+        let mut document = StrictDocument::new();
+        app.sync(&mut document).expect("sync on strict markup");
+        assert_eq!(document.visible.get("usage-enabled-on"), Some(&enabled));
+        assert_eq!(document.visible.get("usage-enabled-off"), Some(&!enabled));
+        assert_eq!(
+            document.visible.get("usage-provider-settings"),
+            Some(&enabled)
+        );
+    }
+}
+
+#[test]
 fn toggling_a_switch_sends_only_the_switch_and_keeps_member_values() {
     let mut snapshot = settings_fixture("#D32F2F", "dark");
     snapshot

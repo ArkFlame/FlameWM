@@ -598,14 +598,11 @@ impl ShellLoop {
         let changed = self.refresh_dynamic(runtime, now_instant);
         self.project_settings(runtime)?;
         self.sync_dock(runtime, changed, false);
-        // Game mode suspends the weather and usage schedulers; the first tick after exit runs
-        // them once, which is the coalesced catch-up.
-        // Both schedulers compare stored deadlines against this tick's entry sample, so they
-        // receive it instead of sampling the clock again in the same turn.
+        // Game mode suspends weather. Usage also suspends, but still applies the master switch.
         if !self.game_mode.active() {
             self.tick_weather(runtime, now_instant);
-            self.tick_usage(runtime, now_instant);
         }
+        self.tick_usage(runtime, now_instant)?;
         // Signal-queued controls (StartMenuToggleRequested -> ToggleStart) arrive
         // on the control-signal fd, not an X event, so no event route drains
         // them. Drain through the same apply_controls the click path uses, then
