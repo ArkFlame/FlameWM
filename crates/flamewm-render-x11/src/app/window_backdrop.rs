@@ -300,6 +300,18 @@ impl WindowBackdropState {
 }
 
 impl X11App {
+    /// A backdrop captured before mapping may have had no position in the
+    /// root stack. Recompose once the window is actually visible.
+    pub(crate) fn mapped_window_backdrop(&mut self) {
+        let Some(state) = self.window_backdrop.as_mut() else {
+            return;
+        };
+        if let Some(Some(scene)) = state.live.as_ref() {
+            scene.invalidate_stack();
+        }
+        self.request_window_backdrop_refresh();
+    }
+
     /// Applies a backdrop the UI requested after window creation (see `RuntimeDocument::request_window_backdrop`).
     /// A different spec drops the snapshot, canvas and live scene, then repaints once; the next paint
     /// recaptures before the scene is cleared. An equal spec changes nothing and repaints nothing.

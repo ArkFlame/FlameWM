@@ -10,6 +10,8 @@ pub struct Decorations {
     pub(super) desktop: Option<DesktopBackdrop>,
     /// True while a one-shot wake timer is armed to recapture the desktop after the throttle window.
     pub(super) desktop_wake_armed: bool,
+    /// True while a one-shot wake timer is armed to refresh a Dock capture once its cost budget reopens.
+    pub(super) dock_wake_armed: bool,
     /// Output-sized GL texture the desktop capture renders into, kept between captures and replaced
     /// only when the output size changes. Resident while the decorations exist, about 4 bytes per output pixel.
     pub(super) scratch: Option<((usize, usize), GlesTexture)>,
@@ -495,10 +497,6 @@ impl Decorations {
         );
         self.surfaces.clear();
         let generation = self.desktop.as_ref().map_or(1, |d| d.generation + 1);
-        // The replaced capture's storage becomes the next capture's scratch (see `read_reduced_gpu`).
-        if let Some(old) = self.desktop.take() {
-            super::backdrop::recycle_capture(old.pixels);
-        }
         self.desktop = Some(DesktopBackdrop {
             width: size.0,
             height: size.1,
@@ -507,17 +505,18 @@ impl Decorations {
             generation,
             pixels,
             captured_at: Instant::now(),
+            capture_cost: Duration::ZERO,
         });
     }
 
     /// Time left before the cached capture may be replaced, or `None` when a recapture may run
-    /// now (no capture, output resized, or the capture is at least [`DESKTOP_RECAPTURE_INTERVAL`] old).
+    /// now (no capture, output resized, or the capture is at least [`recapture_interval`] old).
     pub(super) fn recapture_wait(&self, size: (usize, usize), now: Instant) -> Option<Duration> {
         let desktop = self.desktop.as_ref()?;
         if (desktop.width, desktop.height) != size {
             return None;
         }
-        DESKTOP_RECAPTURE_INTERVAL
+        recapture_interval(desktop.capture_cost)
             .checked_sub(now.duration_since(desktop.captured_at))
             .filter(|wait| !wait.is_zero())
     }
@@ -763,10 +762,12 @@ impl Decorations {
         ))
     }
 
-    /// Blurred desktop under an override-redirect surface at `rect`. Placed beneath the surface,
-    /// so only its translucent pixels show it; opaque pixels cover it. `radius` (device px) is the
-    /// popup's published corner radius: the tile is masked to that silhouette, so its corners are
-    /// transparent and the live scene beneath (windows included) shows through. Radius 0 is opaque.
+    /// Blurred desktop under an override-redirect surface at `rect` (logical). Placed beneath the
+    /// surface, so only its translucent pixels show it; opaque pixels cover it. `radius` is the
+    /// popup's published corner radius in device px, the same unit as the scaled popup. The tile is
+    /// built, masked and drawn at the popup's device rect (`client_backdrop_rect`): a logical-size
+    /// tile covered only 1/scale of a scaled popup and sampled the capture at the wrong size.
+    /// Radius 0 is opaque.
     pub(super) fn surface_backdrop(
         &mut self,
         renderer: &mut GlowRenderer,
@@ -774,24 +775,31 @@ impl Decorations {
         scale: f64,
         radius: u32,
     ) -> Option<Elem> {
-        if rect.w <= 0 || rect.h <= 0 || rect.w > 32_767 || rect.h > 32_767 {
+        let device = super::client_backdrop_rect(rect, scale);
+        if device.size.w <= 0
+            || device.size.h <= 0
+            || device.size.w > 32_767
+            || device.size.h > 32_767
+        {
             return None;
         }
-        let key = (rect.x, rect.y, rect.w, rect.h, radius);
+        let key = (
+            device.loc.x,
+            device.loc.y,
+            device.size.w,
+            device.size.h,
+            radius,
+        );
         if !self.surfaces.contains_key(&key) {
             // Bounded: a menu moved around leaves stale rects behind, so start over when full.
             if self.surfaces.len() >= 32 {
                 self.surfaces.clear();
             }
-            let mut pixels =
-                self.crop((rect.x, rect.y), rect.w as usize, rect.h as usize, scale)?;
+            // The capture is physical, so the device rect is sampled 1:1 (scale 1).
+            let (w, h) = (device.size.w as usize, device.size.h as usize);
+            let mut pixels = self.crop((device.loc.x, device.loc.y), w, h, 1.0)?;
             let bytes = if radius > 0 {
-                super::backdrop::round_popup_rgba(
-                    &mut pixels,
-                    rect.w as usize,
-                    rect.h as usize,
-                    radius,
-                );
+                super::backdrop::round_popup_rgba(&mut pixels, w, h, radius);
                 premultiplied_argb_bytes(&pixels)
             } else {
                 opaque_argb_bytes(&pixels)
@@ -799,7 +807,7 @@ impl Decorations {
             let buffer = MemoryRenderBuffer::from_slice(
                 &bytes,
                 Fourcc::Argb8888,
-                (rect.w, rect.h),
+                (device.size.w, device.size.h),
                 1,
                 Transform::Normal,
                 None,
@@ -808,7 +816,7 @@ impl Decorations {
         }
         MemoryRenderBufferRenderElement::from_buffer(
             renderer,
-            Point::from((f64::from(rect.x) * scale, f64::from(rect.y) * scale)),
+            Point::from((f64::from(device.loc.x), f64::from(device.loc.y))),
             self.surfaces.get(&key)?,
             None,
             None,

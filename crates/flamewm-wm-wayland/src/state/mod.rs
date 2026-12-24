@@ -24,7 +24,10 @@ pub(crate) use frame_pacing::{SYNC_WAIT_BUDGET, present_not_before};
 mod outputs;
 mod process;
 mod redraw;
-pub(crate) use redraw::{Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget};
+pub(crate) use redraw::{
+    CommitDamage, Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget,
+    note_commit_damage, take_commit_damage,
+};
 mod resize_pacing;
 
 /// The facts `ext-foreign-toplevel-list` may show for a window: blank while the session is locked,
@@ -1571,6 +1574,9 @@ impl State {
                 Some((rect, strut))
             })
             .collect();
+        // EWMH struts are measured from the layout's edges; the work area of `name` needs its own.
+        let output = self.output_rect_on(name);
+        let layout = crate::output_layout::layout_bounds(&self.pointer_layout).unwrap_or(output);
         crate::output_layout::struts_on_output(
             &self.pointer_layout,
             &self.layout_outputs,
@@ -1579,6 +1585,7 @@ impl State {
             name,
         )
         .into_iter()
+        .map(|strut| crate::output_layout::strut_to_output_edges(strut, layout, output))
         .filter_map(|strut| flamewm_window_core::strut::sanitize_strut(strut, None, size))
         .collect()
     }

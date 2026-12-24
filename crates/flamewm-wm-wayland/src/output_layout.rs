@@ -394,6 +394,26 @@ pub(crate) fn struts_on_output(
         .collect()
 }
 
+/// Converts an EWMH strut `[left, right, top, bottom]`, measured from the edges of the whole layout
+/// (the X root), into the edges of `output`, the output that owns it. A bar on a second output that
+/// does not reach the layout's bottom publishes `root_bottom - bar_top`; the work area of that output
+/// must lose only the bar itself, so the layout-to-output distance of each edge is subtracted. Values
+/// that fall inside the output's own edge clamp to zero. Identity when `output` shares the layout edge.
+pub(crate) fn strut_to_output_edges(strut: [i32; 4], layout: Rect, output: Rect) -> [i32; 4] {
+    let layout_right = i64::from(layout.x) + i64::from(layout.w);
+    let layout_bottom = i64::from(layout.y) + i64::from(layout.h);
+    let output_right = i64::from(output.x) + i64::from(output.w);
+    let output_bottom = i64::from(output.y) + i64::from(output.h);
+    let [left, right, top, bottom] = strut.map(i64::from);
+    let to_output = |value: i64, gap: i64| (value - gap).clamp(0, i64::from(i32::MAX)) as i32;
+    [
+        to_output(left, i64::from(output.x) - i64::from(layout.x)),
+        to_output(right, layout_right - output_right),
+        to_output(top, i64::from(output.y) - i64::from(layout.y)),
+        to_output(bottom, layout_bottom - output_bottom),
+    ]
+}
+
 #[cfg(test)]
 mod strut_owner_tests {
     use super::*;
@@ -404,6 +424,101 @@ mod strut_owner_tests {
             [Rect::new(0, 0, 1280, 800), Rect::new(1280, 0, 1920, 1080)],
             ["DP-1".to_owned(), "DP-2".to_owned()],
         )
+    }
+
+    /// Side-by-side outputs with different heights and scales: the taller `HDMI-1` sits at
+    /// `x = 1536` (logical), the scaled 1536x864 panel `eDP-1` at the origin. Both have a bottom taskbar.
+    fn mixed_outputs() -> ([Rect; 2], [String; 2]) {
+        (
+            [Rect::new(0, 0, 1536, 864), Rect::new(1536, 0, 1920, 1080)],
+            ["eDP-1".to_owned(), "HDMI-1".to_owned()],
+        )
+    }
+
+    #[test]
+    fn bottom_bar_on_a_shorter_output_reserves_only_its_own_height() {
+        // Root bottom is 1080 (HDMI). A 44 px bar on eDP-1 (bottom 864) publishes 1080 - 820 = 260.
+        let layout = Rect::new(0, 0, 3456, 1080);
+        let edp = Rect::new(0, 0, 1536, 864);
+        assert_eq!(
+            strut_to_output_edges([0, 0, 0, 260], layout, edp),
+            [0, 0, 0, 44]
+        );
+        // A bar flush with HDMI's own bottom publishes 44 and keeps it.
+        let hdmi = Rect::new(1536, 0, 1920, 1080);
+        assert_eq!(
+            strut_to_output_edges([0, 0, 0, 44], layout, hdmi),
+            [0, 0, 0, 44]
+        );
+    }
+
+    #[test]
+    fn bottom_bar_on_a_taller_secondary_is_measured_from_its_own_edge() {
+        // HDMI-1 is 1440 tall and the root bottom follows it: a 44 px bar at y 1396 publishes 44.
+        // eDP-1 (bottom 864) publishes 1440 - 820 = 620 for its own 44 px bar.
+        let layout = Rect::new(0, 0, 3456, 1440);
+        let edp = Rect::new(0, 0, 1536, 864);
+        assert_eq!(
+            strut_to_output_edges([0, 0, 0, 620], layout, edp),
+            [0, 0, 0, 44]
+        );
+        let hdmi = Rect::new(1536, 0, 1920, 1440);
+        assert_eq!(
+            strut_to_output_edges([0, 0, 0, 44], layout, hdmi),
+            [0, 0, 0, 44]
+        );
+    }
+
+    #[test]
+    fn top_and_side_struts_convert_from_their_own_output_offsets() {
+        let layout = Rect::new(-1920, 0, 5376, 1440);
+        // A left bar on the output at x = 0 publishes its right edge measured from the root left (1920 + 44).
+        let output = Rect::new(0, 0, 1920, 1080);
+        assert_eq!(
+            strut_to_output_edges([1964, 0, 0, 0], layout, output),
+            [44, 0, 0, 0]
+        );
+        // A top bar on the output at y = 0 keeps its thickness: the root top is that output's top.
+        assert_eq!(
+            strut_to_output_edges([0, 0, 44, 0], layout, output),
+            [0, 0, 44, 0]
+        );
+    }
+
+    #[test]
+    fn struts_with_identity_layout_are_unchanged() {
+        let output = Rect::new(0, 0, 1280, 800);
+        assert_eq!(
+            strut_to_output_edges([0, 0, 0, 40], output, output),
+            [0, 0, 0, 40]
+        );
+    }
+
+    #[test]
+    fn mixed_scale_outputs_each_reserve_their_own_bar_once() {
+        let (outputs, names) = mixed_outputs();
+        let layout = layout_bounds(&outputs).expect("layout");
+        assert_eq!(layout, Rect::new(0, 0, 3456, 1080));
+        // eDP-1's bar: its window sits at y 820..864 and publishes the root distance 1080 - 820.
+        // HDMI-1's bar: y 1036..1080, root distance 44.
+        let owned = [
+            (Rect::new(0, 820, 1536, 44), [0, 0, 0, 260]),
+            (Rect::new(1536, 1036, 1920, 44), [0, 0, 0, 44]),
+        ];
+        for (index, name) in names.iter().enumerate() {
+            let struts: Vec<[i32; 4]> = struts_on_output(&outputs, &names, "eDP-1", &owned, name)
+                .into_iter()
+                .map(|strut| strut_to_output_edges(strut, layout, outputs[index]))
+                .collect();
+            assert_eq!(struts, vec![[0, 0, 0, 44]], "{name}");
+            let zone = Rect::new(0, 0, outputs[index].w, outputs[index].h);
+            let work = zone_in_layout(outputs[index], reserve_struts(zone, struts.into_iter()));
+            assert_eq!(
+                work.y + work.h,
+                outputs[index].y + outputs[index].h - 44,
+                "{name}"
+            );
+        }
     }
 
     #[test]

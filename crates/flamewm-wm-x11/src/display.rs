@@ -238,6 +238,12 @@ impl DisplayPort for X11Desktop {
         })
     }
     fn apply_mode(&mut self, output_name: &OutputId, mode: ModeId) -> FlameResult<TransactionId> {
+        if self.pending_topology.is_some() {
+            return Err(FlameError::new(
+                ErrorCode::Busy,
+                "display topology transaction pending",
+            ));
+        }
         // The platform service only calls this with no live transaction (it reverts a superseded one
         // first and retires before it reverts). A record left here by a refused rollback or an unplugged
         // output is stale and would make every later apply `Busy` until the WM restarts.
@@ -255,6 +261,14 @@ impl DisplayPort for X11Desktop {
         Ok(transaction)
     }
     fn keep_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
+        if self
+            .pending_topology
+            .as_ref()
+            .is_some_and(|p| p.transaction == transaction)
+        {
+            self.pending_topology = None;
+            return Ok(());
+        }
         if self.pending_mode.map(|p| p.transaction) != Some(transaction) {
             return Err(FlameError::not_found("RandR mode transaction not found"));
         }
@@ -262,6 +276,13 @@ impl DisplayPort for X11Desktop {
         Ok(())
     }
     fn revert_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
+        if self
+            .pending_topology
+            .as_ref()
+            .is_some_and(|p| p.transaction == transaction)
+        {
+            return self.revert_topology(transaction);
+        }
         let pending = self
             .pending_mode
             .ok_or_else(|| FlameError::not_found("RandR mode transaction not found"))?;
@@ -298,5 +319,12 @@ impl DisplayPort for X11Desktop {
         }
         self.pending_mode = None;
         self.flush()
+    }
+
+    fn apply_topology(
+        &mut self,
+        change: &flamewm_api::display::TopologyChange,
+    ) -> FlameResult<TransactionId> {
+        self.begin_topology(change)
     }
 }

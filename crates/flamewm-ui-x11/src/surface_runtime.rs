@@ -234,9 +234,12 @@ impl SurfaceRuntime {
     /// output scale changes. Invalid scales fall back to 1.0; the document
     /// owns scale state and invalidates retained layout/paint on change.
     ///
-    /// The document rasterises at `scale * device scale` (issue #501): `XWayland` renders X pixels at
-    /// the device scale, so the same logical size stays sharp. The returned value is the logical
-    /// (UI) scale, which callers use for their logical layout.
+    /// One device factor, applied once (issue #501 double-scale fix). `scale` is the output scale, so
+    /// the document rasterises CSS px at `scale` X px. In sharp mode `XWayland`'s device scale equals
+    /// `scale`, so each logical px maps to `scale` device px and the window is not scaled twice.
+    /// Logical layout is `scale / device`: 1.0 in sharp mode, `scale` when the device scale is 1.0
+    /// (non-sharp `XWayland` and plain X11 sessions, where the result is unchanged). The returned
+    /// value is that logical factor.
     pub fn apply_output_scale(
         &mut self,
         surface: SurfaceHandle,
@@ -244,11 +247,11 @@ impl SurfaceRuntime {
     ) -> Result<f32, UiBackendError> {
         let scale = effective_output_scale(scale);
         self.controller.refresh_device_scale();
-        let raster = scale * flamewm_render_x11::device_scale() as f32;
+        let device = flamewm_render_x11::device_scale() as f32;
         self.document_mut(surface)?
-            .set_ui_scale(raster)
+            .set_ui_scale(scale)
             .map_err(UiBackendError::Document)?;
-        Ok(scale)
+        Ok(scale / device)
     }
 
     /// Alpha-silhouette bounding mask for the cursor-adjacent launch overlay.

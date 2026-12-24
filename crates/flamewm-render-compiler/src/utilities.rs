@@ -707,11 +707,12 @@ mod tests {
     // Re-pinned 288_574 -> 288_618 for the inset taskbar hover pill in flamewm.css (#441).
     // Re-pinned `288_618` -> `304_071` for the dock window-state pills (#453).
     // Re-pinned `304_071` -> `304_111` for the two network popup tone tokens in flamewm.css (#494).
+    // Re-pinned `304_111` -> `303_904` for PR #527: the dock inner highlight element and its rule are removed.
     fn dock_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("shell/dock.html");
         assert_eq!(
             compiled_page_digest(&page, Some(r#"<img class="symbolic-icon""#)),
-            (304_111, 56_671_135_712_921_750)
+            (303_904, 2_927_792_907_340_368_961)
         );
     }
 

@@ -32,7 +32,9 @@ fn groups() -> MutexGuard<'static, Vec<Pid>> {
 /// Spawns `command` as the leader of a new process group and tracks that group for logout.
 pub fn spawn_in_own_group(command: &mut Command) -> std::io::Result<Child> {
     command.process_group(0);
-    let child = command.spawn()?;
+    // The X11 WM runs boosted (nice and OOM shield), and children inherit both: reset them here so
+    // every launched program starts at default priority, as the Wayland compositor already does.
+    let child = flamewm_integrations_linux::realtime::spawn_user_program(command)?;
     track_group(child.id());
     Ok(child)
 }

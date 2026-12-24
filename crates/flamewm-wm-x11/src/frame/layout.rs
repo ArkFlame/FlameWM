@@ -15,9 +15,9 @@
 //! the controls band; controls follow the skin formula (`x = W - cw + i*38`, `w = 38`,
 //! `h = titlebar_h`) clipped below the top strip when touching it.
 //!
-//! The top corner grips deliberately overlap the title-drag body and the control column: the wm
-//! raises the 8 resize children above the other input children, so the corner wins inside its
-//! square (Wayland resolves the same overlap by checking the corner first).
+//! The top corner grips overlap the title-drag body and the control column. Stacking resolves the
+//! overlap the same way `frame_region_at` does: the 8 resize children sit above the title-drag,
+//! and the 3 controls sit above everything, so a button is never shadowed by a corner.
 
 use super::coords::FrameRect;
 #[cfg(test)]
@@ -35,9 +35,6 @@ pub const BUTTON_WIDTH: i32 = 38;
 pub const RESIZE_T: i32 = 4;
 /// Corner zone length in logical px at 100 %: `2 * gridUnit`, matching `flamewm-wm-wayland`'s `CORNER_GRIP`.
 const CORNER_GRIP: i32 = 20;
-/// Deepest a right or bottom handle reaches into the client. Mirrors `RESIZE_EDGE_RB` in
-/// `flamewm-wm-wayland`, so client scrollbars keep their clicks in both sessions.
-pub const RESIZE_EDGE_RB: i32 = 2;
 
 /// Convert authoritative logical control width to the physical titlebar size.
 /// The titlebar height is supplied by the frame-extents authority, so hit,
@@ -156,10 +153,8 @@ pub fn layout_frame_children(
     let grip = corner_grip_for_titlebar(titlebar_h).min(w / 2).min(h / 2);
     let strip_w = (w - 2 * grip).max(0);
     let drag_w = (w - cw - t).max(0);
-    // Right and bottom handles reach at most `RESIZE_EDGE_RB` into the client: its scrollbars sit
-    // in the last client pixels and must keep their clicks. The frame has no outside band to
-    // extend into, so these handles stay inside the frame at that depth.
-    let rb = t.min(RESIZE_EDGE_RB);
+    // Right and bottom handles are the same 4 px band as the other edges, inside the frame.
+    let rb = t;
     // Both bottom corners are full grip squares, so the side strips stop at the corner tops.
     let side_h = (h - 2 * grip).max(0);
 
@@ -225,9 +220,9 @@ mod tests {
         assert_eq!(l.bottom_left, FrameRect::new(0, 280, 20, 20));
         assert_eq!(l.bottom_right, FrameRect::new(380, 280, 20, 20));
         assert_eq!(l.top, FrameRect::new(20, 0, 360, 4));
-        assert_eq!(l.bottom, FrameRect::new(20, 298, 360, 2));
+        assert_eq!(l.bottom, FrameRect::new(20, 296, 360, 4));
         assert_eq!(l.left, FrameRect::new(0, 20, 4, 260));
-        assert_eq!(l.right, FrameRect::new(398, 20, 2, 260));
+        assert_eq!(l.right, FrameRect::new(396, 20, 4, 260));
         assert_eq!(l.title_drag, FrameRect::new(4, 4, 282, 27));
         assert_eq!(
             l.controls,
@@ -333,7 +328,7 @@ mod tests {
             // (a) No dead zones: every chrome pixel belongs to at least one input child.
             for y in 0..h {
                 for x in 0..w {
-                    if !in_chrome(x, y, w, h, tb, t, RESIZE_EDGE_RB.min(t)) {
+                    if !in_chrome(x, y, w, h, tb, t, t) {
                         continue;
                     }
                     let hit = all
@@ -357,7 +352,7 @@ mod tests {
                 }
             }
             // (c) All four corner grips are grip x grip squares at the outer frame corners. Only
-            // the right and bottom edge strips are RESIZE_EDGE_RB deep, so scrollbar clicks stay.
+            // the right and bottom edge strips are the full resize band deep.
             let grip = corner_grip_for_titlebar(titlebar).min(w / 2).min(h / 2);
             let expected = [
                 FrameRect::new(0, 0, grip, grip),
@@ -368,9 +363,9 @@ mod tests {
             for (rect, want) in l.resize_rects().into_iter().take(4).zip(expected) {
                 assert_eq!(rect, want);
             }
-            // (d) Right and bottom handles sit within RESIZE_EDGE_RB of the frame's far edges.
-            assert!(l.right.x >= w - RESIZE_EDGE_RB && l.right.x + l.right.w == w);
-            assert!(l.bottom.y >= h - RESIZE_EDGE_RB && l.bottom.y + l.bottom.h == h);
+            // (d) Right and bottom handles sit within the band `t` of the frame's far edges.
+            assert!(l.right.x >= w - t && l.right.x + l.right.w == w);
+            assert!(l.bottom.y >= h - t && l.bottom.y + l.bottom.h == h);
         }
     }
 
@@ -387,11 +382,11 @@ mod tests {
         assert!(!overlaps(l.bottom_left, l.bottom));
         assert!(!overlaps(l.bottom_right, l.right));
         assert!(!overlaps(l.bottom_right, l.bottom));
-        // The side strips end at the corner tops; the right and bottom strips stay 2 px deep.
+        // The side strips end at the corner tops; the right and bottom strips stay the 4 px band deep.
         assert_eq!(l.left.y + l.left.h, H - g);
         assert_eq!(l.right.y + l.right.h, H - g);
-        assert_eq!(l.right.w, RESIZE_EDGE_RB);
-        assert_eq!(l.bottom.h, RESIZE_EDGE_RB);
+        assert_eq!(l.right.w, RESIZE_T);
+        assert_eq!(l.bottom.h, RESIZE_T);
     }
 
     #[test]

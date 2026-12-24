@@ -180,21 +180,12 @@ pub fn project(
             apply_surface_glass(document, snapshot, root)?;
         }
         SurfaceKind::Dock => {
-            // Pill fill is the taskbar material; the outline comes from project_surface_outline above.
-            // The top highlight is the same outline colour at half alpha, so it never drifts from it.
+            // The pill fill is the taskbar material; the outline is projected separately.
             let mut fill = taskbar_fill(snapshot);
             if let Some(alpha) = dock_pill_alpha(snapshot) {
                 fill.a = alpha;
             }
             document.background(root, fill)?;
-            let outline = flamewm_ui_x11::surface_style::surface_outline(snapshot);
-            document.background(
-                "dock-highlight",
-                UiColor {
-                    a: outline.a / 2,
-                    ..outline
-                },
-            )?;
         }
     }
     Ok(())

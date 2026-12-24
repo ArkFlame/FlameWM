@@ -24,6 +24,12 @@ fn main() {
 }
 
 fn execute() -> Result<(), String> {
+    // Paint and input latency: the renderer's thread runs boosted like the WM's. Launched programs
+    // are reset to default priority by the WM's spawn path, so the boost stops at this process.
+    eprintln!(
+        "{}",
+        flamewm_integrations_linux::realtime::boost_shell_thread().line()
+    );
     let mut args = env::args().skip(1);
     let mut path = None;
     let mut config = X11Config::default();

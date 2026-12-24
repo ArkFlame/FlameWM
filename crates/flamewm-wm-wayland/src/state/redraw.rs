@@ -354,10 +354,32 @@ impl State {
         // content+children/state commit reaches `SurfaceLocalPixels` too, and subsurface positions or
         // buffer offsets can move pixels arbitrarily far past `visible_rect` plus 64px (tooltip/popover
         // overflow). With no managed window the rect stays `None` and the damage is `Full`.
-        let rect = window
-            .and_then(|id| self.model.get(id))
-            .map(|managed| managed.rect)
-            .map(|rect| (rect.x, rect.y, rect.w, rect.h));
+        let commit_rect = SCENE_COMMIT_RECT.with(std::cell::Cell::get);
+        let rect = match window.and_then(|id| self.model.get(id)) {
+            Some(managed) => {
+                let window_rect = (
+                    managed.rect.x,
+                    managed.rect.y,
+                    managed.rect.w,
+                    managed.rect.h,
+                );
+                // A pixel commit scopes to its own damage; any other window-scoped paint uses the rect.
+                match (kind, commit_rect) {
+                    (InvalidationKind::SurfaceLocalPixels, Some(rect)) => Some(rect),
+                    (InvalidationKind::SurfaceLocalPixels, None) => {
+                        log_scoped_fallback_once(ScopedFallback::WindowRect);
+                        Some(window_rect)
+                    }
+                    _ => Some(window_rect),
+                }
+            }
+            None => {
+                if kind == InvalidationKind::SurfaceLocalPixels {
+                    log_scoped_fallback_once(ScopedFallback::Unmanaged);
+                }
+                None
+            }
+        };
         scoped_pixel_damage(true, kind, rect, self.output_scale())
     }
 
@@ -1150,9 +1172,72 @@ pub(crate) fn overflow_wake_bounds(rect: (i32, i32, i32, i32)) -> (i32, i32, i32
     )
 }
 
-/// Env gate for scoped pixel and decoration paints. Opt-in: only `FLAMEWM_SCOPED_PIXEL_PAINT=1` enables it.
+/// Env gate for scoped pixel and decoration paints. On by default; `FLAMEWM_SCOPED_PIXEL_PAINT=0`
+/// restores the full scene paint for every client commit.
 pub(crate) fn scoped_pixel_paint_from_env(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+/// Maps one plain surface damage rect onto global logical space. The surface origin sits at the window
+/// rect origin minus the xdg geometry offset (`managed_client_elements`). `None` for `Empty`/`Unknown`.
+pub(crate) fn window_damage_rect(
+    window_origin: (i32, i32),
+    geometry_offset: (i32, i32),
+    damage: CommitDamage,
+) -> Option<SceneRect> {
+    let CommitDamage::Rect((dx, dy, dw, dh)) = damage else {
+        return None;
+    };
+    Some((
+        window_origin.0 - geometry_offset.0 + dx,
+        window_origin.1 - geometry_offset.1 + dy,
+        dw,
+        dh,
+    ))
+}
+
+/// The marquee fast-path exemption (a visible marquee whose ring is unchanged does not block the game
+/// fast path). It was written alongside the scoped paint but has no frame comparison behind it, so it
+/// stays opt-in: only `FLAMEWM_SCOPED_PIXEL_PAINT=1` enables it. The default keeps the marquee blocking.
+pub(crate) fn marquee_exemption_from_env(value: Option<&str>) -> bool {
     value == Some("1")
+}
+
+/// Process-wide read of [`marquee_exemption_from_env`], cached on first use.
+pub(crate) fn marquee_exemption_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        marquee_exemption_from_env(std::env::var("FLAMEWM_SCOPED_PIXEL_PAINT").ok().as_deref())
+    })
+}
+
+/// Scoped pixel paints that fell back to a wider scope, each logged once per process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScopedFallback {
+    /// A managed window's pixel commit without a plain surface damage rect: the whole window rect.
+    WindowRect,
+    /// A pixel commit with no managed window (popup, layer, dock): the full scene.
+    Unmanaged,
+}
+
+/// Logs a scoped-paint fallback the first time it happens in this process.
+pub(crate) fn log_scoped_fallback_once(reason: ScopedFallback) {
+    static LOGGED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let bit = match reason {
+        ScopedFallback::WindowRect => 1,
+        ScopedFallback::Unmanaged => 2,
+    };
+    if LOGGED.fetch_or(bit, std::sync::atomic::Ordering::Relaxed) & bit == 0 {
+        let text = match reason {
+            ScopedFallback::WindowRect => {
+                "scoped pixel paint: no plain surface damage (or stretched window); using the window rect"
+            }
+            ScopedFallback::Unmanaged => {
+                "scoped pixel paint: unmanaged surface commit; full scene paint"
+            }
+        };
+        eprintln!("flamewm-wayland: {text}");
+    }
 }
 
 /// Process-wide read of [`scoped_pixel_paint_from_env`], cached on first use.
@@ -1284,11 +1369,49 @@ mod scoped_pixel_paint_tests {
     const WINDOW: (i32, i32, i32, i32) = (100, 100, 200, 100);
 
     #[test]
-    fn env_gate_is_on_only_for_an_explicit_one() {
-        assert!(!scoped_pixel_paint_from_env(None));
-        assert!(!scoped_pixel_paint_from_env(Some("0")));
-        assert!(!scoped_pixel_paint_from_env(Some("true")));
+    fn env_gate_is_on_by_default_and_off_only_for_zero() {
+        assert!(scoped_pixel_paint_from_env(None));
         assert!(scoped_pixel_paint_from_env(Some("1")));
+        assert!(!scoped_pixel_paint_from_env(Some("0")));
+    }
+
+    #[test]
+    fn commit_damage_maps_to_window_space_through_the_geometry_offset() {
+        use super::{CommitDamage, window_damage_rect};
+        // Window at (100,100); CSD geometry offset (20,30): surface (0,0) sits at (80,70).
+        let rect = CommitDamage::Rect((5, 6, 10, 12));
+        assert_eq!(
+            window_damage_rect((100, 100), (20, 30), rect),
+            Some((85, 76, 10, 12))
+        );
+        assert_eq!(
+            window_damage_rect((100, 100), (0, 0), CommitDamage::Empty),
+            None
+        );
+        assert_eq!(
+            window_damage_rect((100, 100), (0, 0), CommitDamage::Unknown),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pixel_commit_scopes_to_its_damage_plus_the_halo_not_the_window() {
+        // Damage (85,76,10,12) inside the window; the scoped rect is that plus the 64px margin.
+        let rect = scoped_pixel_damage(
+            true,
+            InvalidationKind::SurfaceLocalPixels,
+            Some((85, 76, 10, 12)),
+            1.0,
+        );
+        assert_eq!(
+            rect,
+            SceneDamage::Rect((
+                85 - CLIENT_OVERFLOW_MARGIN,
+                76 - CLIENT_OVERFLOW_MARGIN,
+                10 + 2 * CLIENT_OVERFLOW_MARGIN,
+                12 + 2 * CLIENT_OVERFLOW_MARGIN,
+            ))
+        );
     }
 
     #[test]
@@ -1440,6 +1563,10 @@ thread_local! {
     static SCENE_LOG: std::cell::Cell<PixelScene> = const { std::cell::Cell::new(PixelScene::Clean) };
     /// The window whose pixel commit is being invalidated right now. Set only inside `invalidate_commit`.
     static SCENE_CONTEXT: std::cell::Cell<Option<WindowId>> = const { std::cell::Cell::new(None) };
+    /// Global logical rect the pixel commit in `invalidate_commit` changed (its surface damage mapped
+    /// onto the window). `None` means the whole managed window rect is the changed region.
+    static SCENE_COMMIT_RECT: std::cell::Cell<Option<(i32, i32, i32, i32)>> =
+        const { std::cell::Cell::new(None) };
     /// Full-build clock of the game fast path.
     static SCRUB: RefCell<ScrubClock> = RefCell::new(ScrubClock::default());
     /// Damage accumulated since the scene flag was last taken. `None` means no caller scoped it yet.
@@ -1448,6 +1575,44 @@ thread_local! {
     static PAINT_DAMAGE: std::cell::Cell<Option<SceneDamage>> = const { std::cell::Cell::new(None) };
     /// Marquee ring rect drawn by the last scene take. The fast path keeps the ring only while it matches.
     static MARQUEE_PAINTED: std::cell::Cell<Option<(i32, i32, i32, i32)>> = const { std::cell::Cell::new(None) };
+    /// Root-surface damage of the pixel commits since the last paint read it (see [`CommitDamage`]).
+    static COMMIT_DAMAGE: std::cell::Cell<CommitDamage> = const { std::cell::Cell::new(CommitDamage::Empty) };
+}
+
+/// Surface-local damage a pixel commit names, merged over the commits since the last paint. The game
+/// fast path only trusts `Rect`: anything else (no damage, a buffer-space rect under scale or viewport,
+/// or a commit that took no pixel path) makes the window's whole rect the changed region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CommitDamage {
+    /// No damage rect was named.
+    #[default]
+    Empty,
+    /// Bounding box of every damage rect, `(x, y, w, h)` in surface-local logical pixels.
+    Rect(SceneRect),
+    /// Some commit's damage cannot be mapped to surface pixels.
+    Unknown,
+}
+
+impl CommitDamage {
+    /// Merges one commit's damage into the accumulated one. `Unknown` absorbs everything.
+    pub(crate) fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Empty, x) | (x, Self::Empty) => x,
+            (Self::Rect(a), Self::Rect(b)) => Self::Rect(rect_union(a, b)),
+        }
+    }
+}
+
+/// Merges `damage` into the pending commit damage. Called once per pixel-commit invalidation.
+pub(crate) fn note_commit_damage(damage: CommitDamage) {
+    COMMIT_DAMAGE.with(|slot| slot.set(slot.get().union(damage)));
+}
+
+/// Takes the commit damage accumulated since the last paint, leaving it empty. Read once per paint,
+/// right where the pixel-window verdict is read, so it always describes the scene the paint builds.
+pub(crate) fn take_commit_damage() -> CommitDamage {
+    COMMIT_DAMAGE.with(|slot| slot.replace(CommitDamage::Empty))
 }
 
 fn note_scene_damage(damage: SceneDamage) {
@@ -1500,12 +1665,44 @@ impl State {
     pub(crate) fn invalidate_commit(
         &self,
         window: Option<WindowId>,
+        changed: Option<(i32, i32, i32, i32)>,
         invalidation: Invalidation,
     ) -> bool {
         SCENE_CONTEXT.with(|context| context.set(window));
+        SCENE_COMMIT_RECT.with(|rect| rect.set(changed));
         let scheduled = self.invalidate(invalidation);
         SCENE_CONTEXT.with(|context| context.set(None));
+        SCENE_COMMIT_RECT.with(|rect| rect.set(None));
         scheduled
+    }
+
+    /// The global logical rect a managed window's pixel commit changed, from its surface damage. `None`
+    /// unless the damage is one plain rect and the window is not stretched: only then do surface
+    /// coordinates map 1:1 onto the window rect. The client elements place the surface at
+    /// `rect - geometry offset` (`managed_client_elements`), and that offset is subtracted here.
+    pub(crate) fn commit_damage_window_rect(
+        &self,
+        id: WindowId,
+        surface: &WlSurface,
+        damage: CommitDamage,
+    ) -> Option<(i32, i32, i32, i32)> {
+        // Surface coordinates are logical only at client scale 1. A scaled client (HiDPI Wayland, or
+        // XWayland at a fractional output scale, whose X pixels are device pixels) names damage in
+        // another unit, so its commit scopes to the whole window rect instead.
+        let client_scale = surface.client().map_or(1.0, |client| {
+            State::client_compositor_state(&client).client_scale()
+        });
+        if (client_scale - 1.0).abs() > f64::EPSILON
+            || (self.is_x11_surface(surface) && self.xwayland_client_scale() != 1.0)
+        {
+            return None;
+        }
+        if self.window_stretch(id).is_some() {
+            return None;
+        }
+        let managed = self.model.get(id)?;
+        let (gx, gy) = crate::handlers::xdg_window_geometry_offset(surface);
+        window_damage_rect((managed.rect.x, managed.rect.y), (gx, gy), damage)
     }
 
     /// The window whose pixel commits are the only pending scene request, if any. Read before the
@@ -1534,7 +1731,7 @@ impl State {
             && !marquee_blocks_fast_path(
                 self.desktop_marquee.is_visible(),
                 self.marquee_ring_unchanged(),
-                scoped_pixel_paint_enabled(),
+                marquee_exemption_enabled(),
             )
             && !self.snap_preview.scrub_owed()
     }
@@ -2053,5 +2250,33 @@ mod ping_gate_tests {
         assert_eq!(sim.writes, 1);
         assert!(!sim.lost_wake());
         assert_eq!(sim.painted, 3);
+    }
+}
+
+#[cfg(test)]
+mod commit_damage_tests {
+    use super::{CommitDamage, SceneRect};
+
+    #[test]
+    fn empty_is_the_identity_and_unknown_absorbs() {
+        let rect = CommitDamage::Rect((1, 2, 3, 4));
+        assert_eq!(CommitDamage::Empty.union(rect), rect);
+        assert_eq!(rect.union(CommitDamage::Empty), rect);
+        assert_eq!(CommitDamage::Unknown.union(rect), CommitDamage::Unknown);
+        assert_eq!(rect.union(CommitDamage::Unknown), CommitDamage::Unknown);
+        assert_eq!(
+            CommitDamage::Empty.union(CommitDamage::Empty),
+            CommitDamage::Empty
+        );
+    }
+
+    #[test]
+    fn two_rects_merge_to_their_bounding_box() {
+        let a: SceneRect = (0, 0, 10, 10);
+        let b: SceneRect = (20, 5, 10, 10);
+        assert_eq!(
+            CommitDamage::Rect(a).union(CommitDamage::Rect(b)),
+            CommitDamage::Rect((0, 0, 30, 15))
+        );
     }
 }

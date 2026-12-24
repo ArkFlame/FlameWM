@@ -146,6 +146,9 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .lock-stacked { flex-direction:column; align-items:stretch; }
 .lock-path { flex-grow:1; min-width:0; overflow:hidden; white-space:nowrap; }
 /* No 80px floor: the floor made the key row's actions wider than the block, so "Use default key" overhung the content edge (#512). */
+/* The key row's actions take an equal share of the block beside the label (the label copy is also
+   width:0 + grow:1), so the key field is bounded by its own box and cannot overlap the label. */
+#assistant-api-key-actions { flex-grow:1; width:0; min-width:0; }
 #assistant-api-key-field { flex-grow:1; width:0; min-width:0; }
 
 /* Colour presets: one row per colour target, same circle pattern as the accent row. */

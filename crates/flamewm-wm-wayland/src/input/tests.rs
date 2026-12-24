@@ -468,12 +468,12 @@ fn chord_lookup_tries_the_unshifted_symbol_then_the_level_symbol() {
 /// one, or one on another window is two separate clicks.
 #[test]
 fn double_click_needs_the_same_window_spot_and_time() {
+    const WINDOW_MS: u32 = 500;
     let first = TitleClick {
         id: 4,
         time_ms: 1_000,
         pointer: (100.0, 50.0),
     };
-    const WINDOW_MS: u32 = 500;
     assert!(completes_double_click(
         Some(first),
         4,

@@ -137,7 +137,13 @@ fn spawn_with_readiness(
     plan: ProcessPlan,
     readiness: Option<&flamewm_session_core::component_reload::Readiness>,
 ) -> Result<Running, String> {
-    let mut command = Command::new(&plan.program);
+    // The compositor keeps its login session scope: logind finds its session by cgroup before it
+    // takes the DRM device. Desktop and shell join `session.slice` (see `session_scope`).
+    let mut command = if plan.role == SessionRole::WindowManager {
+        Command::new(&plan.program)
+    } else {
+        flamewm_session_core::session_scope::component_command(plan.program.as_os_str())
+    };
     let (stdout, stderr) = session_diagnostics::child_stdio();
     command
         .args(&plan.arguments)

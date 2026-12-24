@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+# Scoped normal-use hot-spot ranking for the nested FlameWM Wayland compositor.
+#
+# One scenario = one component flow, one busy second of simulated use. Each scenario starts a private
+# Xvfb, the release `flamewm-wayland` compositor on the winit backend (Glow over the Xvfb window, no
+# host display, no DRM master), one workload client, and injects input with the repo's XTest helper.
+# The compositor's own `FLAMEWM_PROFILE_COMPOSE=1` once-per-second dump supplies the shares; the busiest
+# non-parked second is the sample. Output is COMPOSITION (share per subsystem), frame-stage shares,
+# per-frame ms against the 6.9 ms / 16.6 ms budgets, and per-event ms (active wall / injected events).
+#
+# Scenarios: xwayland-scroll xwayland-pointer xwayland-drag xwayland-menu xwayland-typing
+#            xwayland-video60 native-scroll native-video60
+# `native-*` report UNMEASURED: flamewm-terminal and every shipped client are X11 (see compose-scenario),
+# and no native Wayland test client is in the repo yet. They are listed so the gap stays visible.
+#
+# Usage: scripts/bench-wayland-hotspots [--scenario NAME|all] [--out DIR] [--dry-run] [--help]
+# Env:   CARGO_TARGET_DIR (default $ROOT/.target), FLAMEWM_WAYLAND_BIN (default $TARGET/release/flamewm-wayland),
+#        XINJECT_BIN (default scripts/perf/.build/xinject_drag; built by scripts/perf/build-input-helper),
+#        XTERM_BIN, GLXGEARS_BIN, XVFB_BIN (defaults from PATH).
+# Needs: Xvfb, xterm, glxgears, xwininfo, timeout. No python, no sudo, no perf (perf_event_paranoid blocks
+#        unprivileged sampling), no sleep binary (waits use a FIFO held open with `read -rt`), no pkill.
+set -Eeuo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd -P)"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.target}"
+[[ "$TARGET_DIR" == /* ]] || TARGET_DIR="$ROOT/$TARGET_DIR"
+BIN="${FLAMEWM_WAYLAND_BIN:-$TARGET_DIR/release/flamewm-wayland}"
+XINJECT="${XINJECT_BIN:-$ROOT/scripts/perf/.build/xinject_drag}"
+XTERM_BIN="${XTERM_BIN:-$(command -v xterm || true)}"
+GLX_BIN="${GLXGEARS_BIN:-$(command -v glxgears || true)}"
+XVFB_BIN="${XVFB_BIN:-$(command -v Xvfb || true)}"
+ALL_SCENARIOS=(xwayland-scroll xwayland-pointer xwayland-drag xwayland-menu xwayland-typing xwayland-video60 native-scroll native-video60)
+SCENARIOS=()
+OUT=''
+DRY_RUN=0
+
+usage() {
+  sed -n '2,20p' "$SELF" | sed 's/^# \{0,1\}//'
+}
+
+while (( $# )); do
+  case "$1" in
+    --scenario) SCENARIOS+=("$2"); shift ;;
+    --out) OUT="$2"; shift ;;
+    --dry-run) DRY_RUN=1 ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "bench-wayland-hotspots: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+if (( ${#SCENARIOS[@]} == 0 )) || [[ "${SCENARIOS[*]}" == all ]]; then
+  SCENARIOS=("${ALL_SCENARIOS[@]}")
+fi
+[[ -n "$OUT" ]] || OUT="${XDG_CACHE_HOME:-$HOME/.cache}/flamewm/bench-wayland-$(date +%Y%m%d-%H%M%S)"
+
+# Preflight: every tool and the release binary must be present before any scenario starts.
+preflight() {
+  local missing=()
+  [[ -x "$BIN" ]] || missing+=("compositor (build: CARGO_TARGET_DIR=$TARGET_DIR cargo build --release -p flamewm-wm-wayland --bin flamewm-wayland -j3)")
+  [[ "$BIN" == */release/* ]] || missing+=("compositor is not a release build: $BIN")
+  [[ -x "$XINJECT" ]] || missing+=("XTest helper (run scripts/perf/build-input-helper)")
+  [[ -n "$XVFB_BIN" ]] || missing+=("Xvfb")
+  [[ -n "$XTERM_BIN" ]] || missing+=("xterm")
+  [[ -n "$GLX_BIN" ]] || missing+=("glxgears")
+  command -v xwininfo >/dev/null || missing+=("xwininfo")
+  command -v timeout >/dev/null || missing+=("timeout")
+  if (( ${#missing[@]} )); then
+    printf 'BENCH-WAYLAND: missing: %s\n' "${missing[@]}" >&2
+    return 2
+  fi
+}
+
+if (( DRY_RUN )); then
+  printf 'BENCH-WAYLAND: dry-run out=%s compositor=%s xinject=%s scenarios=%s\n' \
+    "$OUT" "$BIN" "$XINJECT" "${SCENARIOS[*]}"
+  preflight || true
+  exit 0
+fi
+preflight
+
+mkdir -p "$OUT"
+CACHE_WAIT="$(mktemp -d "${TMPDIR:-/tmp}/flamewm-bench-wait-XXXXXXXX")"
+mkfifo "$CACHE_WAIT/fifo"
+exec 9<>"$CACHE_WAIT/fifo"
+# Sleep-free pause: the FIFO is held open read-write, so `read -rt` blocks for exactly the timeout.
+pause() { read -rt "${1:-0.1}" -u 9 || true; }
+trap 'exec 9>&- 2>/dev/null || true; rm -rf "$CACHE_WAIT"' EXIT
+
+# Per-scenario state, reset by run_scenario and read by its cleanup.
+XVFB_PID=''; COMP_PID=''; CLIENT_PID=''; RUN_DIR=''
+
+stop_pid() {
+  local pid="$1"
+  [[ -n "$pid" ]] || return 0
+  kill -TERM "$pid" 2>/dev/null || true
+  local i
+  for i in {1..40}; do
+    kill -0 "$pid" 2>/dev/null || break
+    pause 0.05
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
+cleanup_run() {
+  stop_pid "$CLIENT_PID"; CLIENT_PID=''
+  stop_pid "$COMP_PID"; COMP_PID=''
+  stop_pid "$XVFB_PID"; XVFB_PID=''
+}
+
+# Starts a private Xvfb; sets XDISP. Uses -displayfd so no display number is hard-coded.
+start_xvfb() {
+  local fd_file="$RUN_DIR/display"
+  "$XVFB_BIN" -displayfd 3 -screen 0 1600x900x24 -nolisten tcp -noreset \
+    >"$RUN_DIR/xvfb.log" 2>&1 3>"$fd_file" &
+  XVFB_PID=$!
+  XDISP=''
+  local i
+  for i in {1..200}; do
+    XDISP="$(tr -d '[:space:]' <"$fd_file" 2>/dev/null || true)"
+    [[ -n "$XDISP" ]] && break
+    kill -0 "$XVFB_PID" 2>/dev/null || break
+    pause 0.05
+  done
+  [[ -n "$XDISP" ]] || { echo "BENCH-WAYLAND: Xvfb did not start" >&2; return 1; }
+  XDISP=":$XDISP"
+}
+
+# Launches the compositor on the private Xvfb and waits for its socket and XWayland display.
+start_compositor() {
+  local socket="wayland-bench-$$"
+  SOCK_PATH="$XDG_RUNTIME_DIR/$socket"
+  COMP_LOG="$RUN_DIR/compositor.log"
+  env -u WAYLAND_DISPLAY DISPLAY="$XDISP" HOME="$RUN_DIR/home" XDG_CONFIG_HOME="$RUN_DIR/home/.config" \
+    XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+    FLAMEWM_WAYLAND_BACKEND=winit FLAMEWM_WAYLAND_SOCKET="$socket" FLAMEWM_WAYLAND_AUTOSTART='' \
+    FLAMEWM_PROFILE_COMPOSE=1 \
+    timeout --signal=TERM --kill-after=2s 70s "$BIN" >"$COMP_LOG" 2>&1 &
+  COMP_PID=$!
+  local i
+  for i in {1..200}; do
+    [[ -S "$SOCK_PATH" ]] && break
+    kill -0 "$COMP_PID" 2>/dev/null || break
+    pause 0.05
+  done
+  [[ -S "$SOCK_PATH" ]] || { echo "BENCH-WAYLAND: compositor socket never appeared" >&2; return 1; }
+  CLIENT_DISPLAY=''
+  for i in {1..200}; do
+    CLIENT_DISPLAY="$(sed -n 's/.*XWayland ready on DISPLAY=\(:[0-9][0-9]*\).*/\1/p' "$COMP_LOG" | tail -n 1)"
+    [[ -n "$CLIENT_DISPLAY" ]] && break
+    kill -0 "$COMP_PID" 2>/dev/null || break
+    pause 0.05
+  done
+  [[ -n "$CLIENT_DISPLAY" ]] || { echo "BENCH-WAYLAND: XWayland never became ready" >&2; return 1; }
+}
+
+# Host-space origin of the nested compositor window on the private Xvfb (no WM, so exact).
+host_origin() {
+  local win ox oy
+  win="$(DISPLAY="$XDISP" xwininfo -root -children | awk '/0x/ && /"/ {print $1; exit}')"
+  [[ -n "$win" ]] || { echo "0 0"; return; }
+  ox="$(DISPLAY="$XDISP" xwininfo -id "$win" | awk -F': ' '/Absolute upper-left X/ {print $2}')"
+  oy="$(DISPLAY="$XDISP" xwininfo -id "$win" | awk -F': ' '/Absolute upper-left Y/ {print $2}')"
+  echo "${ox:-0} ${oy:-0}"
+}
+
+# Geometry of the client window on the XWayland display (compositor space), as "x y w h".
+client_geom() {
+  DISPLAY="$CLIENT_DISPLAY" xwininfo -name "$1" 2>/dev/null | awk -F': ' '
+    /Absolute upper-left X/ {x=$2} /Absolute upper-left Y/ {y=$2}
+    /Width:/ {w=$2} /Height:/ {h=$2}
+    END {printf "%d %d %d %d\n", x, y, w, h}'
+}
+
+# Waits until a named X client window is mapped on the XWayland display.
+wait_client_window() {
+  local i
+  for i in {1..100}; do
+    if DISPLAY="$CLIENT_DISPLAY" xwininfo -name "$1" >/dev/null 2>&1; then return 0; fi
+    kill -0 "$CLIENT_PID" 2>/dev/null || return 1
+    pause 0.05
+  done
+  return 1
+}
+
+# Injects one scenario's input for ~1 s. Prints the injected event count on stdout.
+inject() {
+  local scenario="$1" ox oy gx gy gw gh cx cy events=0 i
+  read -r ox oy < <(host_origin)
+  case "$scenario" in
+    xwayland-scroll|xwayland-typing|xwayland-menu|xwayland-pointer|xwayland-drag)
+      read -r gx gy gw gh < <(client_geom xterm)
+      cx=$((ox + gx + gw / 2)); cy=$((oy + gy + gh / 2))
+      ;;
+    *) cx=$((ox + 400)); cy=$((oy + 300)) ;;
+  esac
+  case "$scenario" in
+    xwayland-scroll)
+      "$XINJECT" click "$cx" "$cy" 1 >/dev/null 2>&1 || true
+      for i in $(seq 1 20); do
+        "$XINJECT" click "$cx" "$cy" 5 >/dev/null 2>&1 || true
+        events=$((events + 1))
+      done ;;
+    xwayland-typing)
+      "$XINJECT" click "$cx" "$cy" 1 >/dev/null 2>&1 || true
+      for k in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
+        "$XINJECT" key "$k" >/dev/null 2>&1 || true
+        events=$((events + 1))
+      done ;;
+    xwayland-menu)
+      "$XINJECT" click "$((ox + 1000))" "$((oy + 600))" 3 >/dev/null 2>&1 || true
+      events=1 ;;
+    xwayland-pointer)
+      # The helper reports its own injected motion count on stderr: `... motions=N ...`.
+      "$XINJECT" marquee "$((cx - 200))" "$((cy - 150))" "$((cx + 200))" "$((cy + 150))" 1000 8 40 \
+        >/dev/null 2>"$RUN_DIR/inject.err" || true
+      events="$(sed -n 's/.*motions=\([0-9][0-9]*\).*/\1/p' "$RUN_DIR/inject.err" | tail -n 1)"
+      events="${events:-0}" ;;
+    xwayland-drag)
+      "$XINJECT" drag "$cx" "$((oy + gy + 4))" "$((cx + 260))" "$((oy + gy + 120))" 50 20 >/dev/null 2>&1 || true
+      events=50 ;;
+    xwayland-video60|native-video60|native-scroll)
+      events=0 ;;
+  esac
+  echo "$events"
+}
+
+# Parses the compositor log: busiest non-parked one-second COMPOSITION tick, its FRAMES line and the
+# pointer line of the same tick. Writes $RUN_DIR/tick.txt with lines: tick, wait_wall_ms, rows, frames.
+extract_tick() {
+  awk '
+    function flushtick() {
+      if (cur != "" && (sum[cur] + 0 > best_sum + 0.0001)) { best_sum = sum[cur]; best = cur }
+    }
+    /^FLAMEWM-WAYLAND-COMPOSE tick=/ {
+      flushtick(); cur = $2; sub(/^tick=/, "", cur); incomp = 0; next
+    }
+    /^FLAMEWM-WAYLAND-FRAMES tick=/ {
+      t = $2; sub(/^tick=/, "", t); frames[t] = $0; next
+    }
+    /^FLAMEWM-WAYLAND-POINTER tick=/ {
+      t = $2; sub(/^tick=/, "", t); pointer[t] = $0; next
+    }
+    /^COMPOSITION:$/ { incomp = 1; next }
+    incomp && /^ / {
+      label = $1; share = $2; sub(/^share=/, "", share); sub(/%$/, "", share)
+      if (label == "wait") {
+        wall = $3; sub(/^wall=/, "", wall); sub(/ms$/, "", wall)
+        waitwall[cur] = wall + 0; incomp = 0
+      } else {
+        sum[cur] += share; rows[cur] = rows[cur] "ROW " label " " share "\n"
+      }
+      next
+    }
+    incomp && NF { incomp = 0 }
+    END {
+      flushtick()
+      if (best == "") { print "NO_TICK"; exit }
+      printf "TICK %s\nWAIT %s\n", best, waitwall[best] + 0
+      printf "%s", rows[best]
+      print "FRAMES " frames[best]
+      print "POINTER " pointer[best]
+    }
+  ' "$COMP_LOG" >"$RUN_DIR/tick.txt"
+}
+
+run_scenario() {
+  local scenario="$1"
+  RUN_DIR="$OUT/$scenario"
+  rm -rf "$RUN_DIR"; mkdir -p "$RUN_DIR/home/.config" "$RUN_DIR/run"
+  chmod 700 "$RUN_DIR/run"
+  XDG_RUNTIME_DIR="$RUN_DIR/run"
+  trap cleanup_run RETURN
+
+  case "$scenario" in
+    native-*)
+      printf 'BENCH-WAYLAND: %s UNMEASURED no native Wayland test client in the repo (all shipped clients are X11)\n' "$scenario" \
+        | tee "$RUN_DIR/result.txt"
+      return 0 ;;
+  esac
+
+  start_xvfb || return 1
+  start_compositor || return 1
+
+  case "$scenario" in
+    xwayland-video60)
+      DISPLAY="$CLIENT_DISPLAY" timeout --signal=TERM --kill-after=1s 12s "$GLX_BIN" \
+        >/dev/null 2>"$RUN_DIR/client.log" &
+      CLIENT_PID=$!
+      wait_client_window glxgears || true ;;
+    xwayland-typing)
+      DISPLAY="$CLIENT_DISPLAY" timeout --signal=TERM --kill-after=1s 12s "$XTERM_BIN" -title xterm \
+        -geometry 100x30+60+60 -e bash -c 'cat' >/dev/null 2>"$RUN_DIR/client.log" &
+      CLIENT_PID=$!
+      wait_client_window xterm || true ;;
+    *)
+      # Scroll and pointer/drag/menu use a streaming xterm: 400-line bursts keep scrollback and damage live.
+      DISPLAY="$CLIENT_DISPLAY" timeout --signal=TERM --kill-after=1s 12s "$XTERM_BIN" -title xterm \
+        -geometry 100x30+60+60 -e bash -c 'while :; do seq 1 400; done' >/dev/null 2>"$RUN_DIR/client.log" &
+      CLIENT_PID=$!
+      wait_client_window xterm || true ;;
+  esac
+
+  # Warm-up: let the window map and paint once outside the measured seconds.
+  pause 1.5
+  local events
+  events="$(inject "$scenario")"
+  printf '%s\n' "$events" >"$RUN_DIR/events.txt"
+  # Let the one-second dump that covers the injection land, then stop the compositor cleanly.
+  pause 1.3
+  stop_pid "$CLIENT_PID"; CLIENT_PID=''
+  pause 1.2
+  stop_pid "$COMP_PID"; COMP_PID=''
+
+  extract_tick
+  if grep -q '^NO_TICK' "$RUN_DIR/tick.txt"; then
+    printf 'BENCH-WAYLAND: %s LOAD-NOT-REACHED no COMPOSITION tick (see %s)\n' "$scenario" "$COMP_LOG" \
+      | tee "$RUN_DIR/result.txt"
+    return 0
+  fi
+  cp "$COMP_LOG" "$RUN_DIR/compositor.log"
+  report_scenario "$scenario" | tee "$RUN_DIR/result.txt"
+}
+
+# Writes one scenario's composition block: active wall, top shares, frame cost and per-event cost.
+report_scenario() {
+  local scenario="$1" events
+  events="$(cat "$RUN_DIR/events.txt")"
+  awk -v scn="$scenario" -v events="$events" '
+    /^TICK / { tick = $2 }
+    /^WAIT / { wait = $2 }
+    /^FRAMES / {
+      line = $0
+      if (match(line, /frames=[0-9]+/)) frames = substr(line, RSTART + 7, RLENGTH - 7) + 0
+      if (match(line, /total_ms=[0-9.]+/)) total = substr(line, RSTART + 9, RLENGTH - 9) + 0
+      stages = line; sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", stages); sub(/ \| .*/, "", stages)
+    }
+    /^POINTER / {
+      pointer = substr($0, 9)
+      if (match($0, /motion_events_s=[0-9]+/)) motion = substr($0, RSTART + 16, RLENGTH - 16) + 0
+    }
+    /^ROW / { nrows++; top[nrows] = $2; val[nrows] = $3 }
+    END {
+      active = 1000 - wait
+      if (active < 0) active = 0
+      printf "BENCH-WAYLAND: %s tick=%s active_ms=%.1f\n", scn, tick, active
+      printf "  shares(of the sampled second):"
+      for (i = 1; i <= nrows && i <= 4; i++) printf " %s=%s%%", top[i], val[i]
+      printf "\n"
+      if (frames > 0) printf "  frames=%d per_frame_ms=%.2f budget_6.9ms=%s budget_16.6ms=%s\n", frames, total / frames, (total / frames <= 6.9 ? "ok" : "over"), (total / frames <= 16.6 ? "ok" : "over")
+      else printf "  frames=0 (no frame painted in the sampled second)\n"
+      if (events + 0 > 0) printf "  events=%d per_event_ms=%.3f\n", events, active / events
+      printf "  frame_stages: %s\n", stages
+      if (scn ~ /pointer|drag|menu|typing/ && motion + 0 == 0) printf "  INPUT-NOT-DELIVERED: no compositor pointer motion in the sampled second; this row does not measure input cost\n"
+      printf "  pointer: %s\n", pointer
+    }' "$RUN_DIR/tick.txt"
+}
+
+for scenario in "${SCENARIOS[@]}"; do
+  run_scenario "$scenario" || printf 'BENCH-WAYLAND: %s FAILED (see %s)\n' "$scenario" "$OUT/$scenario"
+done
+printf 'BENCH-WAYLAND: out=%s\n' "$OUT"
