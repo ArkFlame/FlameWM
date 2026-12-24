@@ -558,6 +558,15 @@ pub struct FocusRevision {
     pub resolved: (u64, u64),
 }
 
+/// A program the compositor started and still tracks. Kept until it exits so that its exit status
+/// can be logged under the program's name, and its startup feedback withdrawn when it failed.
+pub struct LiveChild {
+    pub child: Child,
+    pub program: String,
+    pub startup_id: Option<String>,
+    pub started: Instant,
+}
+
 pub struct State {
     pub display: DisplayHandle,
     pub loop_signal: LoopSignal,
@@ -875,9 +884,9 @@ pub struct State {
     /// Programs started once `XWayland` is ready (`FLAMEWM_WAYLAND_AUTOSTART`, colon separated).
     pub autostart: Vec<String>,
     pub(crate) component_owner: Option<component_reload::ComponentOwner>,
-    /// Children started by the compositor, with the startup-feedback ID each was launched under;
+    /// Children started by the compositor, each with its program name and startup-feedback ID;
     /// reaped by `reap_children` when one exits (its pidfd wakes the loop), so they never linger.
-    pub children: RefCell<Vec<(Child, Option<String>)>>,
+    pub children: RefCell<Vec<LiveChild>>,
     /// `com.arkflame.FlameWM1` service; installed after the loop exists (see `control::install`).
     pub control: Option<std::rc::Rc<crate::control::Service>>,
     /// `wp_linux_drm_syncobj_v1` global, owned by the live scanout device. `None` in the nested
@@ -1136,18 +1145,33 @@ impl State {
     pub fn reap_children(&self) {
         self.children
             .borrow_mut()
-            .retain_mut(|(child, startup_id)| match child.try_wait() {
+            .retain_mut(|live| match live.child.try_wait() {
                 Ok(None) => true,
-                // A launch that exits non-zero withdraws its feedback now, as X11 does.
                 Ok(Some(status)) => {
+                    // A failed launch otherwise leaves no trace; log it under the program's name.
+                    let lived = live.started.elapsed();
+                    if let Some(report) = process::exit_report(&live.program, status, lived) {
+                        eprintln!("flamewm-wayland: {report}");
+                        // Dying within the early window means the launch itself failed: show it.
+                        if lived < process::EARLY_EXIT_WINDOW {
+                            self.notify_launch_failure(&live.program, &report);
+                        }
+                    }
+                    // A launch that exits non-zero withdraws its feedback now, as X11 does.
                     if !status.success()
-                        && let Some(id) = startup_id.take()
+                        && let Some(id) = live.startup_id.take()
                     {
                         flamewm_applications::cancel_startup_feedback(&id);
                     }
                     false
                 }
-                Err(_) => false,
+                Err(error) => {
+                    eprintln!(
+                        "flamewm-wayland: {} exit status unknown: {error}",
+                        live.program
+                    );
+                    false
+                }
             });
     }
 
@@ -2257,10 +2281,10 @@ pub fn next_serial() -> Serial {
 /// clients can otherwise survive and keep old DISPLAY/socket resources alive across tests.
 impl Drop for State {
     fn drop(&mut self) {
-        for (mut child, _) in self.children.get_mut().drain(..) {
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-                let _ = child.wait();
+        for mut live in self.children.get_mut().drain(..) {
+            if matches!(live.child.try_wait(), Ok(None)) {
+                let _ = live.child.kill();
+                let _ = live.child.wait();
             }
         }
     }

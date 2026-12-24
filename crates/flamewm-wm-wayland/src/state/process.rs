@@ -1,5 +1,6 @@
 use super::*;
 use flamewm_platform::subprocess::{KILL_REAP_LIMIT, reap_after_kill, wait_bounded};
+use std::process::ExitStatus;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 
@@ -143,6 +144,21 @@ fn queue_priority_reset(program: &str, pid: u32) {
 /// swept on each spawn.
 const MAX_LIVE_CHILDREN: usize = 512;
 
+/// A child that exits non-zero within this long of its launch is a failed launch, shown to the user.
+pub(super) const EARLY_EXIT_WINDOW: Duration = Duration::from_secs(5);
+
+/// The log line for a child the compositor reaped, or `None` for a clean exit. A failed launch
+/// otherwise leaves no trace, so the line names the program and how long it lived.
+pub(super) fn exit_report(program: &str, status: ExitStatus, lived: Duration) -> Option<String> {
+    if status.success() {
+        return None;
+    }
+    Some(format!(
+        "{program} exited {status} after {}ms",
+        lived.as_millis()
+    ))
+}
+
 /// Withdraws a startup-feedback launch whose child never started; a plain spawn has none.
 fn cancel_feedback(startup_id: Option<&str>) {
     if let Some(id) = startup_id {
@@ -186,9 +202,9 @@ impl State {
         // A loop of control-API launches must not become a process flood: refuse past a generous
         // bound of live children (every one costs a pidfd watch and an entry swept on each spawn).
         if self.children.borrow().len() >= MAX_LIVE_CHILDREN {
-            eprintln!(
-                "flamewm-wayland: spawn {program} refused: {MAX_LIVE_CHILDREN} children are live"
-            );
+            let detail = format!("{MAX_LIVE_CHILDREN} programs are already running");
+            eprintln!("flamewm-wayland: spawn {program} refused: {detail}");
+            self.notify_launch_failure(program, &detail);
             cancel_feedback(startup_id);
             return;
         }
@@ -232,12 +248,16 @@ impl State {
                 // priority worker so the `/proc` I/O never delays the shortcut that spawned it.
                 queue_priority_reset(program, child.id());
                 self.watch_exit(&child);
-                self.children
-                    .borrow_mut()
-                    .push((child, startup_id.map(str::to_owned)));
+                self.children.borrow_mut().push(LiveChild {
+                    child,
+                    program: program.to_owned(),
+                    startup_id: startup_id.map(str::to_owned),
+                    started: Instant::now(),
+                });
             }
             Err(error) => {
                 eprintln!("flamewm-wayland: spawn {program} failed: {error}");
+                self.notify_launch_failure(program, &error.to_string());
                 cancel_feedback(startup_id);
             }
         }
@@ -264,6 +284,35 @@ impl State {
             // No pidfd wake-up will fire for this child; reap the ones already gone now, and
             // the next spawn sweeps the rest.
             self.reap_children();
+        }
+    }
+
+    /// Shows a launch that failed as a desktop notification. The shell hosts
+    /// `org.freedesktop.Notifications`; the call goes to the signal worker so the loop never waits
+    /// on the bus. Arguments are separate argv entries, so no shell parses the program or detail.
+    pub(super) fn notify_launch_failure(&self, program: &str, detail: &str) {
+        let request = SignalRequest {
+            program: "dbus-send".to_owned(),
+            args: vec![
+                "--session".to_owned(),
+                "--dest=org.freedesktop.Notifications".to_owned(),
+                "--type=method_call".to_owned(),
+                "/org/freedesktop/Notifications".to_owned(),
+                "org.freedesktop.Notifications.Notify".to_owned(),
+                "string:FlameWM".to_owned(),
+                "uint32:0".to_owned(),
+                "string:dialog-error".to_owned(),
+                format!("string:Could not start {program}"),
+                format!("string:{detail}"),
+                "array:string:".to_owned(),
+                "dict:string:variant:".to_owned(),
+                "int32:-1".to_owned(),
+            ],
+            display: self.display_number,
+            socket: self.socket_name.clone(),
+        };
+        if let Err(error) = signal_worker().try_send(request) {
+            eprintln!("flamewm-wayland: launch failure for {program} not shown: {error}");
         }
     }
 
@@ -301,6 +350,7 @@ impl State {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+    use std::os::unix::process::ExitStatusExt;
 
     #[test]
     fn a_child_on_xwayland_still_learns_the_wayland_socket() {
@@ -318,5 +368,24 @@ mod tests {
                 .get_envs()
                 .any(|(key, value)| key == OsStr::new("WAYLAND_DISPLAY") && value.is_none())
         );
+    }
+
+    #[test]
+    fn clean_exit_is_not_reported() {
+        let status = ExitStatus::from_raw(0);
+        assert_eq!(
+            exit_report("helium", status, Duration::from_millis(40)),
+            None
+        );
+    }
+
+    #[test]
+    fn failed_exit_names_the_program_and_how_long_it_lived() {
+        // A wait status of `1 << 8` is exit code 1: `nice` refusing a priority, for example.
+        let status = ExitStatus::from_raw(1 << 8);
+        let report = exit_report("nice", status, Duration::from_millis(40))
+            .expect("a failed exit is reported");
+        assert!(report.starts_with("nice exited"), "{report}");
+        assert!(report.ends_with("after 40ms"), "{report}");
     }
 }
