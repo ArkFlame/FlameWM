@@ -22,6 +22,7 @@
 use super::coords::FrameRect;
 #[cfg(test)]
 use super::model::ResizeEdges;
+use flamewm_window_core::resize_chrome::{ResizeChrome, resize_chrome, scale_pct_from_titlebar};
 
 /// Frozen defaults (J06).
 pub const TITLEBAR_H: i32 = 31;
@@ -30,10 +31,10 @@ pub const TITLEBAR_H: i32 = 31;
 pub const CONTROLS_WIDTH: i32 = 114;
 /// Single button width.
 pub const BUTTON_WIDTH: i32 = 38;
-/// Resize hit thickness.
-pub const RESIZE_T: i32 = 6;
-/// Corner grip side in logical pixels: `flamewm-wm-wayland`'s unclipped `CORNER_GRIP` square.
-const CORNER_GRIP: i32 = 16;
+/// Resize band in logical px at 100 %: Breeze `Normal` (see `flamewm_window_core::resize_chrome`).
+pub const RESIZE_T: i32 = 4;
+/// Corner zone length in logical px at 100 %: `2 * gridUnit`, matching `flamewm-wm-wayland`'s `CORNER_GRIP`.
+const CORNER_GRIP: i32 = 20;
 /// Deepest a right or bottom handle reaches into the client. Mirrors `RESIZE_EDGE_RB` in
 /// `flamewm-wm-wayland`, so client scrollbars keep their clicks in both sessions.
 pub const RESIZE_EDGE_RB: i32 = 2;
@@ -59,7 +60,14 @@ pub fn resize_thickness_for_titlebar(titlebar_h: i32) -> i32 {
     if titlebar_h <= 0 {
         return RESIZE_T;
     }
-    (RESIZE_T * titlebar_h.max(1) + TITLEBAR_H / 2) / TITLEBAR_H
+    resize_chrome_for_titlebar(titlebar_h).band_device
+}
+
+/// KDE resize chrome for a physical titlebar height. The titlebar ratio is the output scale, so
+/// the result is already in device pixels and is never scaled again.
+#[must_use]
+fn resize_chrome_for_titlebar(titlebar_h: i32) -> ResizeChrome {
+    resize_chrome(scale_pct_from_titlebar(titlebar_h, TITLEBAR_H))
 }
 
 #[must_use]
@@ -67,23 +75,17 @@ pub fn controls_width_for_titlebar(titlebar_h: i32) -> i32 {
     button_width_for_titlebar(titlebar_h).saturating_mul(3)
 }
 
-/// Corner resize grip side for the physical titlebar height.
+/// Corner zone length for the physical titlebar height: KDE's `2 * gridUnit`, in device pixels.
 ///
-/// Measured on Xvfb with `XTest`: a parent's Shape Bounding region clips a child's input region, so
-/// an `InputOnly` grip only receives presses where the rounded mask still covers the pixel. A
-/// 16 px square at a radius-24 corner still covers the visible arc triangle (~133 px² of grab area
-/// over rows 2..15), so it feels like Wayland's unclipped 16 px `CORNER_GRIP` square.
-///
-/// 16 is also the largest size that keeps the Close button usable: its glyph is 16 px centred in
-/// the 38 px button, so its centre sits at `w - 19`, which a 24 px grip (`w - 24 .. w`) would
-/// swallow. Only the logical 16 is scaled, never the radius.
+/// The zone is the side band meeting the top or bottom band, so its width is the resize band, not
+/// this length. The frame's titlebar buttons are hit-tested before this zone
+/// (`frame_region_at`), so the Close button keeps its centre at any scale.
 #[must_use]
 pub fn corner_grip_for_titlebar(titlebar_h: i32) -> i32 {
     if titlebar_h <= 0 {
         return CORNER_GRIP;
     }
-    let scaled = (CORNER_GRIP * titlebar_h.max(1) + TITLEBAR_H / 2) / TITLEBAR_H;
-    scaled.max(8)
+    resize_chrome_for_titlebar(titlebar_h).corner_device
 }
 
 /// Twelve frame children: 8 resize + 1 title-drag + 3 controls.
@@ -215,29 +217,30 @@ mod tests {
     #[test]
     fn j06_zone_pins_400x300() {
         let l = layout();
-        // 31 px titlebar: the scaled logical 16 px square, never the 24 px skin radius.
-        assert_eq!(corner_grip_for_titlebar(TITLEBAR_H), 16);
-        assert_eq!(l.top_left, FrameRect::new(0, 0, 16, 16));
-        assert_eq!(l.top_right, FrameRect::new(384, 0, 16, 16));
-        assert_eq!(l.bottom_left, FrameRect::new(0, 284, 16, 16));
-        assert_eq!(l.bottom_right, FrameRect::new(384, 284, 16, 16));
-        assert_eq!(l.top, FrameRect::new(16, 0, 368, 6));
-        assert_eq!(l.bottom, FrameRect::new(16, 298, 368, 2));
-        assert_eq!(l.left, FrameRect::new(0, 16, 6, 268));
-        assert_eq!(l.right, FrameRect::new(398, 16, 2, 268));
-        assert_eq!(l.title_drag, FrameRect::new(6, 6, 280, 25));
+        // 31 px titlebar at 100 %: KDE corner 2 * gridUnit (20 px), band 4 px (Breeze Normal).
+        assert_eq!(corner_grip_for_titlebar(TITLEBAR_H), 20);
+        assert_eq!(resize_thickness_for_titlebar(TITLEBAR_H), 4);
+        assert_eq!(l.top_left, FrameRect::new(0, 0, 20, 20));
+        assert_eq!(l.top_right, FrameRect::new(380, 0, 20, 20));
+        assert_eq!(l.bottom_left, FrameRect::new(0, 280, 20, 20));
+        assert_eq!(l.bottom_right, FrameRect::new(380, 280, 20, 20));
+        assert_eq!(l.top, FrameRect::new(20, 0, 360, 4));
+        assert_eq!(l.bottom, FrameRect::new(20, 298, 360, 2));
+        assert_eq!(l.left, FrameRect::new(0, 20, 4, 260));
+        assert_eq!(l.right, FrameRect::new(398, 20, 2, 260));
+        assert_eq!(l.title_drag, FrameRect::new(4, 4, 282, 27));
         assert_eq!(
             l.controls,
             [
-                FrameRect::new(286, 6, 38, 25),
-                FrameRect::new(324, 6, 38, 25),
-                FrameRect::new(362, 6, 38, 25),
+                FrameRect::new(286, 4, 38, 27),
+                FrameRect::new(324, 4, 38, 27),
+                FrameRect::new(362, 4, 38, 27),
             ]
         );
     }
 
     #[test]
-    fn sixteen_px_grip_keeps_the_arc_grabbable_and_the_close_glyph_clickable() {
+    fn twenty_px_corner_is_clipped_by_the_rounded_mask_and_close_wins_the_overlap() {
         // The parent's rounded mask clips the child's input: only the arc triangle is clickable.
         let (w, h, radius) = (W as u32, H as u32, 24_u32);
         let grip = layout().top_right;
@@ -251,10 +254,9 @@ mod tests {
                 ((end as i32).min(grip.x + grip.w) - (start as i32).max(grip.x)).max(0)
             })
             .sum();
-        // Measured 133 px² over rows 2..15: still a full corner handle inside radius 24.
-        assert_eq!(clickable, 133);
-        // Close glyph centre of the 38 px button stays outside the grip, so it closes.
-        assert!(W - 19 < grip.x, "grip must not swallow the Close glyph");
+        // Measured 271 px² over the rows of a 20 px corner inside radius 24 (133 px² at the old 16 px).
+        // The Close control wins its overlap in `frame_region_at`, so the square need not clear the glyph.
+        assert_eq!(clickable, 271);
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod hot_corner;
 pub mod keyboard_move_resize;
 pub mod keyboard_tile;
 pub mod monitor;
+pub mod resize_chrome;
 pub mod rules;
 pub mod strut;
 pub mod tiling;

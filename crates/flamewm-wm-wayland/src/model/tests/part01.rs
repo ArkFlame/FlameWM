@@ -352,9 +352,11 @@ fn frame_corners_resize_with_and_without_titlebars() {
     let right = f64::from(frame.x + frame.w - 2);
     let top = f64::from(frame.y + 2);
     let bottom = f64::from(frame.y + frame.h - 2);
-    for (px, py) in [(left, top), (right, top), (left, bottom), (right, bottom)] {
+    for (px, py) in [(left, top), (left, bottom), (right, bottom)] {
         assert_eq!(model.hit(px, py), Some(Hit::Resize(1)), "frame corner");
     }
+    // The top-right square is the Close button's: the button wins there.
+    assert_eq!(model.hit(right, top), Some(Hit::Button(1, Button::Close)));
 
     model.configure(false, 0);
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(100, 100, 300, 300));
@@ -428,10 +430,10 @@ fn top_corner_resize_moves_the_frame_top_from_the_client_rect() {
     assert_eq!(resized.frame().y, frame.y + 10, "frame top tracks the drag");
 }
 
-/// The top-right handle and the close button share one 16 px square; the handle wins only
-/// there, so the button centre still closes and the rest of the titlebar still drags.
+/// The top-right corner zone overlaps the Close button; the button wins there, so the button
+/// centre still closes and the rest of the titlebar still drags.
 #[test]
-fn corner_grip_shares_only_its_square_with_the_close_button() {
+fn corner_grip_never_takes_the_close_button() {
     let mut model = WindowModel::new(1);
     model.add(1, Rect::new(100, 100, 300, 300), 0);
     let frame = model.get(1).unwrap().frame();
@@ -444,10 +446,19 @@ fn corner_grip_shares_only_its_square_with_the_close_button() {
         model.hit(centre.0, centre.1),
         Some(Hit::Button(1, Button::Close))
     );
+    // The corner square overlaps the Close button; the button wins at every scale.
     assert_eq!(
         model.hit(f64::from(frame.x + frame.w - 2), f64::from(frame.y + 2)),
-        Some(Hit::Resize(1)),
-        "the shared square belongs to the handle"
+        Some(Hit::Button(1, Button::Close)),
+        "titlebar buttons win over the corner square"
+    );
+    // The top band left of all three buttons still resizes (KDE: 4 px above the titlebar).
+    assert_eq!(
+        model.hit(
+            f64::from(frame.x + frame.w - 120),
+            f64::from(frame.y + RESIZE_GRIP - 1)
+        ),
+        Some(Hit::Resize(1))
     );
     // One full grip below the frame top, at its middle, is a titlebar drag.
     assert_eq!(
@@ -458,6 +469,45 @@ fn corner_grip_shares_only_its_square_with_the_close_button() {
         Some(Hit::Titlebar(1))
     );
     assert_eq!(model.hit(200.0, 200.0), Some(Hit::Client(1)));
+}
+
+/// Every point of the Close button that lies inside the KDE corner zone at each supported scale
+/// stays a button press, and the resize band just outside it stays a resize.
+#[test]
+fn close_button_corner_wins_at_every_scale() {
+    use flamewm_window_core::resize_chrome::{SCALE_MAX_PCT, SCALE_MIN_PCT, resize_chrome};
+    let mut model = WindowModel::new(1);
+    model.add(1, Rect::new(100, 100, 300, 300), 0);
+    let frame = model.get(1).unwrap().frame();
+    let close = button_rect(frame, Button::Close);
+    for pct in (SCALE_MIN_PCT..=SCALE_MAX_PCT).step_by(5) {
+        let chrome = resize_chrome(pct);
+        let corner = chrome.corner_logical();
+        let band = chrome.band_logical();
+        for dx in (0..corner.min(close.w)).step_by(2) {
+            for dy in (0..corner.min(close.h)).step_by(2) {
+                let (px, py) = (
+                    f64::from(frame.x + frame.w - 1 - dx),
+                    f64::from(frame.y + dy),
+                );
+                assert_eq!(
+                    model.hit(px, py),
+                    Some(Hit::Button(1, Button::Close)),
+                    "{pct}%: ({dx},{dy}) inside the corner {corner}px must press Close"
+                );
+            }
+        }
+        // Top band left of all three buttons. The live Wayland model is still at the 100 % constants
+        // (`RESIZE_GRIP`), so this checks only that band; the per-scale band is not wired yet.
+        assert_eq!(
+            model.hit(
+                f64::from(frame.x + frame.w - 120),
+                f64::from(frame.y + RESIZE_GRIP - 1)
+            ),
+            Some(Hit::Resize(1)),
+            "{pct}%: top band {band}px"
+        );
+    }
 }
 
 #[test]

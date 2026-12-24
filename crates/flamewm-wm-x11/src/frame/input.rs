@@ -50,6 +50,12 @@ pub fn frame_region_at(
     let hits = |rect: crate::frame::coords::FrameRect| {
         x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h
     };
+    // Titlebar buttons win over every resize zone, as in KWin (`decoration.cpp:209-212`).
+    for (rect, control) in layout.controls.into_iter().zip(CONTROL_ORDER) {
+        if hits(rect) {
+            return FrameRegion::Control(control);
+        }
+    }
     for (rect, edges) in layout.resize_rects().into_iter().zip(RESIZE_ORDER) {
         if hits(rect) {
             return FrameRegion::Resize(edges);
@@ -57,11 +63,6 @@ pub fn frame_region_at(
     }
     if hits(layout.title_drag) {
         return FrameRegion::TitleDrag;
-    }
-    for (rect, control) in layout.controls.into_iter().zip(CONTROL_ORDER) {
-        if hits(rect) {
-            return FrameRegion::Control(control);
-        }
     }
     FrameRegion::Client
 }
@@ -234,6 +235,30 @@ mod tests {
         );
     }
 
+    /// At every 5 % scale the Close centre presses Close and the top-right pixel resizes.
+    #[test]
+    fn close_button_wins_its_corner_at_every_scale() {
+        use crate::frame::layout::{TITLEBAR_H, button_width_for_titlebar};
+        for pct in (100..=200).step_by(5) {
+            let tb = (TITLEBAR_H * pct + 50) / 100;
+            let w = W * pct / 100;
+            let h = H * pct / 100;
+            let outer = RootRect::new(100, 100, w, h);
+            let at = |x: i32, y: i32| RootPoint::new(100 + x, 100 + y);
+            let close_centre_x = w - button_width_for_titlebar(tb) / 2;
+            assert_eq!(
+                frame_region_at(outer, 0, tb, at(close_centre_x, tb / 2)),
+                FrameRegion::Control(FrameControl::Close),
+                "{pct}%: Close centre"
+            );
+            assert_eq!(
+                frame_region_at(outer, 0, tb, at(w - 1, 0)),
+                FrameRegion::Resize(ResizeEdges::top_right()),
+                "{pct}%: top-right pixel above the controls"
+            );
+        }
+    }
+
     #[test]
     fn root_point_hits_controls_and_titlebar_against_current_geometry() {
         let outer = RootRect::new(100, 100, W, H);
@@ -252,9 +277,14 @@ mod tests {
             frame_region_at(outer, 0, 31, at(100, 20)),
             FrameRegion::TitleDrag
         );
-        // The corner grip stacks above the control column and owns its square.
+        // The Close button keeps its corner: the top-right resize zone never takes its centre.
         assert_eq!(
             frame_region_at(outer, 0, 31, at(392, 8)),
+            FrameRegion::Control(FrameControl::Close)
+        );
+        // Outside the button, the same corner still resizes.
+        assert_eq!(
+            frame_region_at(outer, 0, 31, at(W - 1, 0)),
             FrameRegion::Resize(ResizeEdges::top_right())
         );
         assert_eq!(
