@@ -215,7 +215,7 @@ pub(super) fn init_backend(
         seat,
         keyboards: Vec::new(),
         pointers: Vec::new(),
-        pointer_controls: (0, false),
+        pointer_controls: None,
         leds: smithay::input::keyboard::LedState::default(),
         gpu_name,
         primary_dev,

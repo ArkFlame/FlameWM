@@ -4,7 +4,7 @@
 /// labels and keywords of the controls that page actually shows. The page list only matches page
 /// titles, so this lets a query like "dock opacity" or "night shift" find the page that owns the
 /// control. Every word of the query must appear on the page, so terms do not need whole phrases.
-const FIELD_SEARCH: [(&str, &[&str]); 19] = [
+const FIELD_SEARCH: [(&str, &[&str]); 20] = [
     (
         "theme",
         &[
@@ -197,6 +197,22 @@ const FIELD_SEARCH: [(&str, &[&str]); 19] = [
             "schedule",
             "starts at",
             "ends at",
+        ],
+    ),
+    (
+        "mouse",
+        &[
+            "pointer speed",
+            "acceleration profile",
+            "cursor size",
+            "scroll speed",
+            "natural scrolling",
+            "left-handed mode",
+            "middle-click emulation",
+            "double-click time",
+            "tap to click",
+            "two-finger scrolling",
+            "disable while typing",
         ],
     ),
     (

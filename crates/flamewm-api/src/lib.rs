@@ -27,6 +27,7 @@ pub mod keysym;
 pub mod motion;
 pub mod panels;
 pub mod paths;
+pub mod pointer_controls;
 pub mod ports;
 pub mod render_backend;
 pub mod repeat_log;

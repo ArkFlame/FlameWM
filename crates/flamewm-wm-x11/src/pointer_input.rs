@@ -1,24 +1,25 @@
-//! `pointerSpeed` and `pointerRawInput` on X11.
+//! Mouse and touchpad settings on X11.
 //!
-//! The DRM Wayland backend applies both through libinput when a device is added. On X11 the WM
-//! writes the same libinput driver properties on every slave pointer: `libinput Accel Speed` (one
-//! float, `percent / 100`) and `libinput Accel Profile Enabled` (adaptive, then flat).
+//! The DRM Wayland backend applies `PointerControls` through libinput when a device is added. On X11
+//! the WM writes the same settings as libinput driver properties on every slave pointer, using the
+//! names that xf86-input-libinput exports: `libinput Accel Speed` (one float, `percent / 100`),
+//! `libinput Accel Profile Enabled` (adaptive, then flat), and one 8-bit property each for natural
+//! scrolling, left-handed, middle emulation, tapping, disable-while-typing and scroll method.
 //!
 //! The `XInput2` requests are written by hand, as in `wm/raw_keys.rs`. The x11rb `xinput` feature
 //! would also turn the raw key and motion records, which the WM reads as unknown events, into typed
 //! variants, and that would stop the raw key feed.
 //!
-//! A write happens on the WM turn after a change. Default values never write to a device, so a
-//! user's own `xinput` tuning survives startup. A pointer attached while a non-default value is live
-//! is configured on the next turn.
+//! The settings are authoritative, as they are on Wayland: every settings change and every device
+//! attach writes all the properties the device exposes. A property the device lacks is skipped.
 
 use std::error::Error;
 use std::io::IoSlice;
-use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
-use flamewm_api::settings::{
-    POINTER_SPEED_MAX, POINTER_SPEED_MIN, SettingsSnapshot, setting_bool, setting_integer,
-};
+use flamewm_api::pointer_controls::PointerControls;
+use flamewm_api::settings::SettingsSnapshot;
 use x11rb::connection::RequestConnection;
 use x11rb::errors::{ParseError, ReplyError};
 use x11rb::protocol::xproto::ConnectionExt as _;
@@ -37,33 +38,40 @@ const ALL_DEVICES: u16 = 0;
 const SLAVE_POINTER: u16 = 3;
 /// `PropModeReplace`.
 const PROP_MODE_REPLACE: u8 = 0;
-const SPEED_PROPERTY: &[u8] = b"libinput Accel Speed";
-const PROFILE_PROPERTY: &[u8] = b"libinput Accel Profile Enabled";
 
-static SPEED: AtomicI8 = AtomicI8::new(0);
-static RAW_INPUT: AtomicBool = AtomicBool::new(false);
-/// A write is queued for the next turn: a live value changed, or a device arrived while one is set.
+/// The live settings. `None` until the first snapshot, which reads as the defaults.
+static LIVE: Mutex<Option<PointerControls>> = Mutex::new(None);
+/// A write is queued for the next turn: a live value changed, or a device arrived.
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
-/// Publishes `pointerSpeed` and `pointerRawInput` from the settings snapshot. A changed value
-/// queues a write for the next turn.
+/// The live settings, or the defaults before the first snapshot.
+fn live() -> PointerControls {
+    LIVE.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .unwrap_or_default()
+}
+
+/// Publishes the pointer and touchpad settings from the settings snapshot. A changed value queues a
+/// write for the next turn.
 pub(crate) fn set_live(snapshot: &SettingsSnapshot) {
-    let speed = setting_integer(snapshot, "pointerSpeed", 0)
-        .clamp(i64::from(POINTER_SPEED_MIN), i64::from(POINTER_SPEED_MAX));
-    let speed = i8::try_from(speed).unwrap_or(0);
-    let raw_input = setting_bool(snapshot, "pointerRawInput", false);
-    let old_speed = SPEED.swap(speed, Ordering::Relaxed);
-    let old_raw_input = RAW_INPUT.swap(raw_input, Ordering::Relaxed);
-    if old_speed != speed || old_raw_input != raw_input {
+    let next = PointerControls::from_snapshot(snapshot);
+    let mut guard = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    if *guard != Some(next) {
+        *guard = Some(next);
         DIRTY.store(true, Ordering::Relaxed);
     }
 }
 
-/// A device was attached or removed. Only a non-default value needs writing to the new device.
+/// A device was attached or removed. The settings are written to every pointer, so a new device
+/// is configured on the next turn.
 pub(crate) fn note_devices_changed() {
-    if SPEED.load(Ordering::Relaxed) != 0 || RAW_INPUT.load(Ordering::Relaxed) {
-        DIRTY.store(true, Ordering::Relaxed);
-    }
+    DIRTY.store(true, Ordering::Relaxed);
+}
+
+/// The live double-click window in milliseconds, for the title-bar double-click check.
+#[must_use]
+pub(crate) fn double_click_ms() -> u32 {
+    u32::from(live().double_click_ms)
 }
 
 /// True for an `XI_HierarchyChanged` generic event from the `XInput` `opcode`.
@@ -92,7 +100,7 @@ pub(crate) fn select_device_changes(
         .check()
 }
 
-/// Writes the live values to every slave pointer when a write is queued. Free when nothing changed.
+/// Writes the live settings to every slave pointer when a write is queued. Free when nothing changed.
 pub(crate) fn turn(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> {
     if !DIRTY.swap(false, Ordering::Relaxed) {
         return Ok(());
@@ -100,14 +108,13 @@ pub(crate) fn turn(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> 
     let Some(opcode) = xinput_opcode(conn)? else {
         return Ok(());
     };
-    let speed = libinput_speed(SPEED.load(Ordering::Relaxed))
-        .to_bits()
-        .to_ne_bytes();
-    let profile = profile_values(RAW_INPUT.load(Ordering::Relaxed));
-    let speed_atom = intern(conn, SPEED_PROPERTY)?;
-    let profile_atom = intern(conn, PROFILE_PROPERTY)?;
+    let properties = property_writes(&live());
     let float_atom = intern(conn, b"FLOAT")?;
     let integer_atom = intern(conn, b"INTEGER")?;
+    let mut atoms = Vec::with_capacity(properties.len());
+    for property in &properties {
+        atoms.push(intern(conn, property.name)?);
+    }
     let devices = slave_pointers(&xi_reply(
         conn,
         &xi_request(opcode, XI_QUERY_DEVICE, &[0; 4]),
@@ -116,22 +123,27 @@ pub(crate) fn turn(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> 
         // A device can be unplugged between the query and these requests. Its error is logged here,
         // so the remaining pointers still get their values.
         let written = (|| -> Result<(), ReplyError> {
-            let atoms = property_atoms(&xi_reply(
+            let present = property_atoms(&xi_reply(
                 conn,
                 &xi_request(opcode, XI_LIST_PROPERTIES, &device_body(device)),
             )?);
-            if atoms.contains(&speed_atom) {
-                change_property(conn, opcode, device, speed_atom, float_atom, 32, &speed)?;
-            }
-            if atoms.contains(&profile_atom) {
+            for (property, atom) in properties.iter().zip(&atoms) {
+                if !present.contains(atom) {
+                    continue;
+                }
+                let type_ = if property.float {
+                    float_atom
+                } else {
+                    integer_atom
+                };
                 change_property(
                     conn,
                     opcode,
                     device,
-                    profile_atom,
-                    integer_atom,
-                    8,
-                    &profile,
+                    *atom,
+                    type_,
+                    property.format(),
+                    &property.data,
                 )?;
             }
             Ok(())
@@ -143,8 +155,69 @@ pub(crate) fn turn(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-/// libinput's normalized acceleration speed for a `pointerSpeed` percent: `[-1.0, 1.0]`, with `0.0`
-/// the device default.
+/// One libinput driver property and its encoded value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Property {
+    pub name: &'static [u8],
+    /// `true` for the float `Accel Speed` property (format 32), `false` for the 8-bit integers.
+    pub float: bool,
+    pub data: Vec<u8>,
+}
+
+impl Property {
+    fn format(&self) -> u8 {
+        if self.float { 32 } else { 8 }
+    }
+
+    fn byte(name: &'static [u8], value: bool) -> Self {
+        Self {
+            name,
+            float: false,
+            data: vec![u8::from(value)],
+        }
+    }
+}
+
+/// Every property the WM writes for `controls`, in a fixed order.
+#[must_use]
+pub(crate) fn property_writes(controls: &PointerControls) -> Vec<Property> {
+    vec![
+        Property {
+            name: b"libinput Accel Speed",
+            float: true,
+            data: libinput_speed(controls.speed)
+                .to_bits()
+                .to_ne_bytes()
+                .to_vec(),
+        },
+        Property {
+            name: b"libinput Accel Profile Enabled",
+            float: false,
+            data: profile_values(controls.raw_input).to_vec(),
+        },
+        Property::byte(
+            b"libinput Natural Scrolling Enabled",
+            controls.natural_scroll,
+        ),
+        Property::byte(b"libinput Left Handed Enabled", controls.left_handed),
+        Property::byte(
+            b"libinput Middle Emulation Enabled",
+            controls.middle_emulation,
+        ),
+        Property::byte(b"libinput Tapping Enabled", controls.tap_to_click),
+        Property {
+            name: b"libinput Scroll Method Enabled",
+            float: false,
+            data: scroll_method_values(controls.two_finger_scroll).to_vec(),
+        },
+        Property::byte(
+            b"libinput Disable While Typing Enabled",
+            controls.disable_while_typing,
+        ),
+    ]
+}
+
+/// libinput's normalized acceleration speed for a `pointerSpeed` percent: `[-1.0, 1.0]`.
 #[must_use]
 pub(crate) fn libinput_speed(percent: i8) -> f32 {
     (f32::from(percent) / 100.0).clamp(-1.0, 1.0)
@@ -155,6 +228,14 @@ pub(crate) fn libinput_speed(percent: i8) -> f32 {
 #[must_use]
 pub(crate) fn profile_values(raw_input: bool) -> [u8; 2] {
     if raw_input { [0, 1] } else { [1, 0] }
+}
+
+/// `libinput Scroll Method Enabled` values: two-finger, edge, on-button. Two-finger scrolling
+/// selects the two-finger method; turning it off selects edge scrolling, the same fallback the
+/// Wayland path uses.
+#[must_use]
+pub(crate) fn scroll_method_values(two_finger: bool) -> [u8; 3] {
+    if two_finger { [1, 0, 0] } else { [0, 1, 0] }
 }
 
 /// Slave pointer ids in an `XIQueryDevice` reply. The device count is at byte 8 and the device list
@@ -325,6 +406,13 @@ mod tests {
         bytes
     }
 
+    fn find<'a>(writes: &'a [Property], name: &[u8]) -> &'a Property {
+        writes
+            .iter()
+            .find(|property| property.name == name)
+            .expect("property is written")
+    }
+
     #[test]
     fn speed_percent_maps_to_normalized_range() {
         assert_eq!(libinput_speed(0), 0.0);
@@ -337,6 +425,59 @@ mod tests {
     fn raw_input_selects_flat_profile() {
         assert_eq!(profile_values(false), [1, 0]);
         assert_eq!(profile_values(true), [0, 1]);
+    }
+
+    #[test]
+    fn two_finger_scroll_selects_the_scroll_method() {
+        assert_eq!(scroll_method_values(true), [1, 0, 0]);
+        assert_eq!(scroll_method_values(false), [0, 1, 0]);
+    }
+
+    #[test]
+    fn speed_is_written_as_a_float_and_the_flags_as_bytes() {
+        let writes = property_writes(&PointerControls {
+            speed: -20,
+            natural_scroll: true,
+            ..PointerControls::default()
+        });
+        let speed = find(&writes, b"libinput Accel Speed");
+        assert!(speed.float);
+        assert_eq!(speed.format(), 32);
+        assert_eq!(speed.data, (-0.2f32).to_bits().to_ne_bytes());
+        let natural = find(&writes, b"libinput Natural Scrolling Enabled");
+        assert!(!natural.float);
+        assert_eq!(natural.format(), 8);
+        assert_eq!(natural.data, [1]);
+    }
+
+    #[test]
+    fn shipped_defaults_write_every_property_the_settings_name() {
+        let writes = property_writes(&PointerControls::default());
+        let names: Vec<&[u8]> = writes.iter().map(|property| property.name).collect();
+        let expected: [&[u8]; 8] = [
+            b"libinput Accel Speed",
+            b"libinput Accel Profile Enabled",
+            b"libinput Natural Scrolling Enabled",
+            b"libinput Left Handed Enabled",
+            b"libinput Middle Emulation Enabled",
+            b"libinput Tapping Enabled",
+            b"libinput Scroll Method Enabled",
+            b"libinput Disable While Typing Enabled",
+        ];
+        assert_eq!(names, expected);
+        assert_eq!(find(&writes, b"libinput Tapping Enabled").data, [1]);
+        assert_eq!(
+            find(&writes, b"libinput Accel Profile Enabled").data,
+            [0, 1]
+        );
+        assert_eq!(
+            find(&writes, b"libinput Scroll Method Enabled").data,
+            [1, 0, 0]
+        );
+        assert_eq!(
+            find(&writes, b"libinput Disable While Typing Enabled").data,
+            [0]
+        );
     }
 
     #[test]

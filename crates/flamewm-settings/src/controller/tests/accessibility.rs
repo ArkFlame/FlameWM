@@ -44,7 +44,7 @@ fn sidebar_row_opens_the_accessibility_page_only() {
     assert!(document.visible["page-accessibility"]);
     assert!(!document.visible["page-fonts"]);
     assert!(!document.visible["page-hotkeys"]);
-    assert_eq!(application.nav_index(), 11);
+    assert_eq!(application.nav_index(), 12);
 }
 
 #[test]

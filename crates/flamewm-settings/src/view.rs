@@ -121,7 +121,6 @@ mod tests {
         "taskbar-edge-value",
         "font-family-value",
         "font-size-value",
-        "pointer-acceleration-value",
         "settings-error",
         "about-version",
         "taskbar-output-title",
@@ -150,6 +149,7 @@ mod tests {
         "taskbar",
         "dock",
         "displays",
+        "mouse",
         "fonts",
         "accessibility",
         "hotkeys",
@@ -899,76 +899,110 @@ mod tests {
         }
     }
 
-    /// Every pointer-speed segment the panel offers must have a parsed action, and its value must
-    /// be one the platform schema accepts: a segment outside `-100..=100` is dead on arrival.
+    /// Pointer speed and scroll speed are real range sliders on the Mouse page, with the Plasma
+    /// ranges as their accessible bounds, and their drag actions parse to the integer slider.
     #[test]
-    fn pointer_speed_segments_exist_and_parse_to_their_percent() {
-        let theme = page_between(HTML, "page-theme", "page-start-menu");
-        // One prefix branch serves every segment, so it is asserted once rather than per value.
-        assert!(
-            DISPATCH.contains("settings.pointer.speed."),
-            "pointer speed actions must have a dispatch branch in lib.rs"
-        );
-        for value in flamewm_api::settings::POINTER_SPEED_CHOICES {
-            let id = flamewm_api::settings::pointer_speed_node(value);
-            let action = format!("settings.pointer.speed.{value}");
+    fn pointer_speed_and_scroll_are_range_sliders_on_the_mouse_page() {
+        let mouse = page_between(HTML, "page-mouse", "page-fonts");
+        for (track, label, min, max, action) in [
+            (
+                "pointer-speed-track",
+                "Pointer speed",
+                "-100",
+                "100",
+                "slider.pointer-speed",
+            ),
+            (
+                "pointer-scroll-track",
+                "Scroll speed",
+                "10",
+                "1000",
+                "slider.pointer-scroll",
+            ),
+        ] {
+            let marker = format!("id=\"{track}\"");
+            let start = mouse
+                .find(&marker)
+                .unwrap_or_else(|| panic!("{track} must sit on the mouse page"));
+            let tag = &mouse[start..start + mouse[start..].find('>').expect("track tag")];
+            assert!(tag.contains(&format!("data-action=\"{action}\"")), "{track}: {tag}");
+            assert!(tag.contains("role=\"slider\""), "{track} must be a slider");
+            assert!(tag.contains(&format!("aria-label=\"{label}\"")), "{track}: {tag}");
+            assert!(tag.contains(&format!("aria-valuemin=\"{min}\"")), "{track}: {tag}");
+            assert!(tag.contains(&format!("aria-valuemax=\"{max}\"")), "{track}: {tag}");
             assert!(
-                theme.contains(&format!("id=\"{id}\" data-action=\"{action}\"")),
-                "pointer speed segment {id} must sit in the mouse/cursor card"
+                matches!(crate::parse_action(action), Ok(crate::SettingsAction::IntegerSlider)),
+                "{action} must parse to the integer slider"
+            );
+        }
+        // The old segment markup is gone: no pointer-speed or pointer-scroll segment buttons.
+        assert!(!HTML.contains("settings.pointer.speed."), "speed segments were replaced");
+        assert!(!HTML.contains("settings.pointer.scroll."), "scroll segments were replaced");
+    }
+
+    /// Double-click segments: each offered value has its markup in the mouse card and parses to
+    /// its own key, and the markup offers nothing else.
+    #[test]
+    fn pointer_double_click_segments_exist_and_parse() {
+        let mouse = page_between(HTML, "page-mouse", "page-fonts");
+        let mut offered = 0;
+        for value in flamewm_api::settings::DOUBLE_CLICK_MS_CHOICES {
+            let id = format!("pointer-double-click-{value}");
+            let action = format!("settings.pointer.doubleClick.{value}");
+            assert!(
+                mouse.contains(&format!("id=\"{id}\" data-action=\"{action}\"")),
+                "segment {id} must sit in the mouse card"
             );
             match crate::parse_action(&action) {
                 Ok(crate::SettingsAction::IntegerSelect { key, value: parsed }) => {
-                    assert_eq!(key, "pointerSpeed");
-                    assert_eq!(parsed, value);
+                    assert_eq!(key, "pointerDoubleClickMs");
+                    assert_eq!(parsed, i64::from(value));
                 }
-                Ok(_) => panic!("{action} must select pointerSpeed, not another action"),
+                Ok(_) => panic!("{action} must select pointerDoubleClickMs"),
                 Err(error) => panic!("{action} must parse: {error}"),
             }
+            offered += 1;
         }
-        // No stray segment outside the offered set, so the panel cannot emit an unfiltered value.
         assert_eq!(
-            HTML.matches("data-action=\"settings.pointer.speed.")
+            HTML.matches("data-action=\"settings.pointer.doubleClick.")
                 .count(),
-            flamewm_api::settings::POINTER_SPEED_CHOICES.len()
+            offered
         );
-        for rejected in ["pointer-speed-minus-101", "pointer-speed-101"] {
-            assert!(
-                !HTML.contains(&format!("id=\"{rejected}\"")),
-                "{rejected} is outside the accepted range and must not be offered"
-            );
-        }
     }
 
-    /// The raw-input switch is one toggle row bound to `pointerRawInput`; its projected label is a
-    /// text target so the running window can name the profile actually in use.
+    /// Acceleration is a two-choice segment control (Flat / Adaptive), labels only, and the
+    /// segments are not a toggle or a select box.
     #[test]
-    fn pointer_acceleration_row_is_a_toggle_with_a_projected_label() {
+    fn acceleration_profile_is_a_flat_adaptive_segment_pair() {
+        let mouse = page_between(HTML, "page-mouse", "page-fonts");
+        for (id, action) in [
+            ("pointer-accel-flat", "settings.pointer.profile.flat"),
+            ("pointer-accel-adaptive", "settings.pointer.profile.adaptive"),
+        ] {
+            assert!(
+                mouse.contains(&format!("id=\"{id}\" data-action=\"{action}\"")),
+                "{id} must be a segment that writes its profile"
+            );
+        }
         assert!(
-            HTML.contains(
-                "id=\"pointer-acceleration-value\" data-action=\"settings.toggle.pointerRawInput\""
-            ),
-            "the pointer acceleration row must toggle pointerRawInput"
+            !HTML.contains("id=\"pointer-acceleration-value\""),
+            "the acceleration select box was replaced by the segment pair"
         );
         assert!(
-            PROJECTED_TEXT_IDS.contains(&"pointer-acceleration-value"),
-            "the acceleration row label must be a projected text target"
+            !PROJECTED_TEXT_IDS.contains(&"pointer-acceleration-value"),
+            "the acceleration row is no longer a projected text target"
         );
+        // Labels only, as on Plasma's pointer page: the row carries no explanatory note.
+        let start = HTML
+            .find("data-setting=\"pointerRawInput\"")
+            .expect("acceleration row");
+        let end = start
+            + HTML[start..]
+                .find("data-setting=\"pointerLeftHanded\"")
+                .expect("next row");
         assert!(
-            matches!(
-                crate::parse_action("settings.toggle.pointerRawInput"),
-                Ok(crate::SettingsAction::Toggle("pointerRawInput"))
-            ),
-            "the toggle must flip pointerRawInput"
-        );
-        // It is not a raw-device mode: the note must not claim acceleration is off.
-        assert!(
-            HTML.contains("Flat uses libinput's flat profile"),
-            "the row must document what Flat means"
-        );
-        assert!(
-            HTML.contains("does not switch acceleration off")
-                && HTML.contains("does not read the device raw"),
-            "the row must not overclaim a true raw device mode"
+            !HTML[start..end].contains("setting-note"),
+            "the acceleration row must not carry an explanatory caption"
         );
     }
 }

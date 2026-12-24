@@ -194,6 +194,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
         if let Some(slider) = glass_slider(&event.action) {
             return self.handle_glass_slider_drag(slider, event, document);
         }
+        if let Some(slider) = integer_slider(&event.action) {
+            return self.handle_integer_slider_drag(slider, event, document);
+        }
         if let Some(raw_index) = event.action.strip_prefix("settings.display.canvas.")
             && let Ok(index) = raw_index.parse::<usize>()
         {
@@ -397,6 +400,55 @@ impl<T: ControlTransport> SettingsApplication<T> {
             snapshot.generation,
             output.shell_scale_percent,
         ))
+    }
+
+    /// Drag of a stepped integer slider (`INTEGER_SLIDERS`): the same contract as the animation
+    /// speed. The pill, fill and thumb follow each motion from the preview, the write is coalesced,
+    /// and the release settles once.
+    pub(crate) fn handle_integer_slider_drag(
+        &mut self,
+        slider: &'static IntegerSlider,
+        event: &UiActionEvent,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        if !matches!(event.phase, UiActionPhase::Motion | UiActionPhase::Release) {
+            return Ok(());
+        }
+        let Some(text) = event.text.as_deref() else {
+            return Ok(());
+        };
+        let value = match integer_slider_from_text(text, slider) {
+            Ok(value) => value,
+            Err(error) if event.phase == UiActionPhase::Release => {
+                self.drag_preview = None;
+                return self.settle_slider_release(Err(error), document);
+            }
+            Err(error) => return Err(error),
+        };
+        let changed = self.desired_number(slider.key) != Some(value);
+        if event.phase == UiActionPhase::Motion {
+            self.error = None;
+            self.drag_preview = Some((slider.key, value));
+            if changed && self.drag_write_due(slider.key) {
+                self.write_drag_value(slider.key, SettingValue::Integer(value))?;
+            }
+            return project_slider(
+                document,
+                slider.slug,
+                slider.minimum,
+                slider.maximum,
+                slider.unit,
+                value,
+            );
+        }
+        self.drag_preview = None;
+        let sent = self.drag_write.take().is_some();
+        let write = if drag_release_writes(changed, sent) {
+            self.release_drag_write(slider.key, value, SettingValue::Integer(value))
+        } else {
+            Ok(())
+        };
+        self.settle_slider_release(write, document)
     }
 
     /// The native range drag reports the pointer as `text` (0..=100) on every
@@ -948,8 +1000,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // it, but another slider that Tab focused owns the arrow keys instead.
         let animation_focused = focused == Some(ANIMATION_SPEED_SLIDER);
         let glass_focused = focused.and_then(glass_slider);
+        let integer_focused = focused.and_then(integer_slider);
         let scale_focused = focused == Some(DISPLAY_SCALE_SLIDER)
-            || (self.scale_slider_focused && glass_focused.is_none() && !animation_focused);
+            || (self.scale_slider_focused
+                && glass_focused.is_none()
+                && integer_focused.is_none()
+                && !animation_focused);
         if event.phase == UiKeyPhase::Release
             && !self.hotkey_armed
             && !self.keyboard_captured()
@@ -1015,6 +1071,33 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     }
                     Err(_) => Err("settings slider value out of range".to_owned()),
                 }
+            };
+            return self.settle_slider_release(write, document);
+        }
+        if let Some(slider) = integer_focused
+            && event.phase == UiKeyPhase::Release
+            && !self.hotkey_armed
+            && event.modifiers.is_empty()
+            && let Ok(current) = self.integer_setting(slider.key)
+            && let Some(target) = stepped_slider_key_target(
+                &event.key,
+                current,
+                slider.minimum,
+                slider.maximum,
+                slider.step,
+            )
+        {
+            let write = if target == current {
+                Ok(())
+            } else {
+                self.flush_drag_writes()?;
+                self.submit_job(
+                    SettingsJob::SetSetting {
+                        key: slider.key.to_owned(),
+                        value: SettingValue::Integer(target),
+                    },
+                    JobFollow::None,
+                )
             };
             return self.settle_slider_release(write, document);
         }
@@ -2019,6 +2102,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     JobFollow::None,
                 )?;
             }
+            SettingsAction::BooleanSelect { key, value } => {
+                self.submit_job(
+                    SettingsJob::SetSetting {
+                        key: key.to_owned(),
+                        value: SettingValue::Boolean(value),
+                    },
+                    JobFollow::None,
+                )?;
+            }
             SettingsAction::Toggle(key) => {
                 let enabled = self
                     .setting_value(key)
@@ -2100,7 +2192,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             // Value is applied from the drag text in `handle_animation_speed_drag`.
             SettingsAction::AnimationSpeedSlider
             | SettingsAction::DisplayScaleSlider
-            | SettingsAction::GlassSlider => {}
+            | SettingsAction::GlassSlider
+            | SettingsAction::IntegerSlider => {}
             SettingsAction::SearchFocus => {
                 self.nav_search_focused = true;
                 self.font_search_focused = false;

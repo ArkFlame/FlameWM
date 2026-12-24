@@ -38,6 +38,12 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "sticky-toggle-on",
     "downloads-organize-on",
     "focus-mouse-on",
+    "pointer-natural-on",
+    "pointer-left-on",
+    "pointer-middle-on",
+    "pointer-tap-on",
+    "pointer-two-finger-on",
+    "pointer-dwt-on",
     "shadows-on",
     "adaptive-priority-on",
     "adaptive-priority-off",
@@ -105,6 +111,42 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
 ];
 /// Boolean ON/OFF twins: (setting key, ON id, OFF id, default when the key is absent).
 pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
+    (
+        "pointerNaturalScroll",
+        "pointer-natural-on",
+        "pointer-natural-off",
+        false,
+    ),
+    (
+        "pointerLeftHanded",
+        "pointer-left-on",
+        "pointer-left-off",
+        false,
+    ),
+    (
+        "pointerMiddleEmulation",
+        "pointer-middle-on",
+        "pointer-middle-off",
+        false,
+    ),
+    (
+        "pointerTapToClick",
+        "pointer-tap-on",
+        "pointer-tap-off",
+        true,
+    ),
+    (
+        "pointerTwoFingerScroll",
+        "pointer-two-finger-on",
+        "pointer-two-finger-off",
+        true,
+    ),
+    (
+        "pointerDisableWhileTyping",
+        "pointer-dwt-on",
+        "pointer-dwt-off",
+        false,
+    ),
     (
         "highContrast",
         "a11y-high-contrast-on",

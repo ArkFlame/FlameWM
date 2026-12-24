@@ -11,7 +11,7 @@ COMMANDS for each scale. Use separate runs for scale-specific coordinates.
 Commands (root pixels, as shown in the PNG):
   click X Y [1|4|5] move X Y          key KEYSYM
   drag X Y TO_X TO_Y                  wait SECONDS
-  open fonts|usage|taskbar|ark|window  close
+  open mouse|fonts|usage|taskbar|ark|window  close
   shot NAME                           next
 Each shot saves a PNG and active-window EWMH state. Start from desktop.png;
 after opening a window, take another shot to locate its controls.
@@ -193,9 +193,9 @@ while read -r -a words || [[ -n ${words[0]:-} ]]; do
             [[ $# == 2 && $2 =~ ^[0-9]+([.][0-9]+)?$ ]] || die 'wait SECONDS'
             sleep "$2" ;;
         open)
-            (( $# == 2 )) || die 'open fonts|usage|taskbar|ark|window'
+            (( $# == 2 )) || die 'open mouse|fonts|usage|taskbar|ark|window'
             case $2 in
-                fonts|usage|taskbar) launch flamewm-settings --page "$2" ;;
+                mouse|fonts|usage|taskbar) launch flamewm-settings --page "$2" ;;
                 ark) launch flamewm-assistant ;;
                 window) launch xmessage -title 'Scenario Window' -geometry 600x360+160+180 \
                     'Backdrop fixture: maximize this window, then reopen the calendar.' ;;

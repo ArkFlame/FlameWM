@@ -146,6 +146,20 @@ impl ProductSettings {
                 flamewm_api::settings::POINTER_SPEED_MAX,
             )
         );
+        clamp!(
+            pointer_scroll_speed,
+            self.pointer_scroll_speed.clamp(
+                flamewm_api::settings::POINTER_SCROLL_SPEED_MIN,
+                flamewm_api::settings::POINTER_SCROLL_SPEED_MAX,
+            )
+        );
+        clamp!(
+            pointer_double_click_ms,
+            self.pointer_double_click_ms.clamp(
+                flamewm_api::settings::DOUBLE_CLICK_MS_MIN,
+                flamewm_api::settings::DOUBLE_CLICK_MS_MAX,
+            )
+        );
         clamp!(accent_opacity, self.accent_opacity.min(100));
         clamp!(
             corner_radius_px,
@@ -384,6 +398,18 @@ impl ProductSettings {
             .contains(&self.pointer_speed)
         {
             return invalid("pointerSpeed must be -100..100");
+        }
+        if !(flamewm_api::settings::POINTER_SCROLL_SPEED_MIN
+            ..=flamewm_api::settings::POINTER_SCROLL_SPEED_MAX)
+            .contains(&self.pointer_scroll_speed)
+        {
+            return invalid("pointerScrollSpeed must be 10..2000 percent");
+        }
+        if !(flamewm_api::settings::DOUBLE_CLICK_MS_MIN
+            ..=flamewm_api::settings::DOUBLE_CLICK_MS_MAX)
+            .contains(&self.pointer_double_click_ms)
+        {
+            return invalid("pointerDoubleClickMs must be 100..2000");
         }
         if !flamewm_api::settings::KEYBOARD_LAYOUTS.contains(&self.keyboard_layout.as_str()) {
             return invalid("keyboardLayout must be a supported xkb layout");

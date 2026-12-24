@@ -358,7 +358,7 @@ fn title_double_click_completes(state: &ControllerState, pointer: RootPoint, tim
     state.last_title_click.is_some_and(|prev| {
         let elapsed = time_ms.wrapping_sub(prev.time_ms);
         prev.client == state.client
-            && elapsed <= TITLE_DOUBLE_CLICK_TIMEOUT_MS
+            && elapsed <= crate::pointer_input::double_click_ms()
             && within_title_click_slop(prev.pointer, pointer)
     })
 }

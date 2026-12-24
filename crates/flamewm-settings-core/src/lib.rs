@@ -30,6 +30,7 @@ pub enum SettingsPage {
     Taskbar,
     Dock,
     Displays,
+    Mouse,
     Fonts,
     Accessibility,
     Hotkeys,

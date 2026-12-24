@@ -342,10 +342,12 @@ fn title_double_click_on_maximized_restores() {
 fn title_second_click_after_timeout_does_not_toggle() {
     let s0 = floating_state();
     let (s1, _) = title_click(&s0, 150, 120, 1000);
-    let (slow, _) = title_click(&s1, 150, 120, 1501);
+    // The window is the live `pointerDoubleClickMs`, which is the shipped default before any snapshot.
+    let window = u32::from(flamewm_api::settings::DEFAULT_DOUBLE_CLICK_MS);
+    let (slow, _) = title_click(&s1, 150, 120, 1000 + window + 1);
     assert_eq!(slow.placement.mode, PlacementMode::Floating);
     assert!(slow.last_title_click.is_some());
-    let (edge, _) = title_click(&s1, 150, 120, 1500);
+    let (edge, _) = title_click(&s1, 150, 120, 1000 + window);
     assert_eq!(edge.placement.mode, PlacementMode::Maximized);
 }
 

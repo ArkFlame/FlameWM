@@ -86,12 +86,9 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
     SwitchGroup {
         name: "cursor",
         switch: "cursorCustom",
-        members: &[
-            ("cursorTheme", T("")),
-            ("cursorSize", I(24)),
-            ("pointerSpeed", I(0)),
-            ("pointerRawInput", B(false)),
-        ],
+        // Only the theme is gated. Cursor size and every pointer key are plain settings, so the
+        // Mouse & Touchpad page always applies them whatever the theme switch says.
+        members: &[("cursorTheme", T(""))],
     },
     SwitchGroup {
         name: "minimizeMaximize",

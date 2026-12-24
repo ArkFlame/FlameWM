@@ -749,8 +749,8 @@ pub struct State {
     pub snap_preview_enabled: bool,
     /// `stickyKeys`: modifier latch that steers shortcut lookup, as on X11.
     pub(crate) sticky: flamewm_platform::sticky_keys::StickyKeys,
-    /// `pointerSpeed` and `pointerRawInput` as last synced; libinput pointers are configured from it.
-    pub(crate) pointer_controls: (i8, bool),
+    /// Mouse and touchpad settings as last synced; libinput pointers and click handling read it.
+    pub(crate) pointer_controls: flamewm_api::pointer_controls::PointerControls,
     /// `workspaceWrap`: directional workspace shortcuts wrap at the grid edges, as on X11.
     pub(crate) workspace_wrap: bool,
     /// `shakeToLocate`: enlarges the cursor on a shake and restores it when the window ends.

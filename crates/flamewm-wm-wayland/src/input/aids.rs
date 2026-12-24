@@ -2,10 +2,8 @@
 //! restores, and the `hotCorner.*` actions. One reader serves the startup settings file and the live
 //! bus snapshot, so both read the same keys with the same defaults.
 
-use flamewm_api::settings::{
-    POINTER_SPEED_MAX, POINTER_SPEED_MIN, SettingValue, SettingsSnapshot, setting_bool,
-};
-use flamewm_api::settings_groups::effective_value;
+use flamewm_api::pointer_controls::PointerControls;
+use flamewm_api::settings::{SettingsSnapshot, setting_bool};
 use flamewm_platform::settings::{HotCornerAction, ProductSettings};
 use flamewm_window_core::hot_corner::hot_corners_from_snapshot;
 
@@ -19,29 +17,35 @@ pub(crate) struct Aids {
     pub workspace_wrap: bool,
     /// `hotCorner.*` in top-left, top-right, bottom-left, bottom-right order.
     pub hot_corners: [HotCornerAction; 4],
-    /// `pointerSpeed` (percent) and `pointerRawInput`, applied to every libinput pointer.
-    pub pointer: (i8, bool),
+    /// Pointer device and click behaviour, applied to every libinput pointer and the click logic.
+    pub pointer: PointerControls,
+}
+
+/// The pointer controls of a parsed settings file. The effective view already resolves each group
+/// member through its switch, so this matches [`PointerControls::from_snapshot`].
+pub(crate) fn pointer_from_settings(settings: &ProductSettings) -> PointerControls {
+    PointerControls {
+        speed: settings.pointer_speed,
+        raw_input: settings.pointer_raw_input,
+        natural_scroll: settings.pointer_natural_scroll,
+        left_handed: settings.pointer_left_handed,
+        middle_emulation: settings.pointer_middle_emulation,
+        tap_to_click: settings.pointer_tap_to_click,
+        two_finger_scroll: settings.pointer_two_finger_scroll,
+        disable_while_typing: settings.pointer_disable_while_typing,
+        scroll_speed: settings.pointer_scroll_speed,
+        double_click_ms: settings.pointer_double_click_ms,
+    }
 }
 
 impl Aids {
     pub(crate) fn from_snapshot(snapshot: &SettingsSnapshot) -> Self {
-        // Group members resolve through their switch (`cursorCustom`), as the startup read does
-        // through `ProductSettings::effective()`. A raw read here would disagree with startup.
-        let speed = match effective_value(snapshot, "pointerSpeed") {
-            Some(SettingValue::Integer(value)) => value,
-            _ => 0,
-        }
-        .clamp(i64::from(POINTER_SPEED_MIN), i64::from(POINTER_SPEED_MAX));
-        let raw_input = matches!(
-            effective_value(snapshot, "pointerRawInput"),
-            Some(SettingValue::Boolean(true))
-        );
         Self {
             sticky_keys: setting_bool(snapshot, "stickyKeys", false),
             shake_to_locate: setting_bool(snapshot, "shakeToLocate", false),
             workspace_wrap: setting_bool(snapshot, "workspaceWrap", true),
             hot_corners: hot_corners_from_snapshot(snapshot),
-            pointer: (i8::try_from(speed).unwrap_or(0), raw_input),
+            pointer: PointerControls::from_snapshot(snapshot),
         }
     }
 
@@ -56,7 +60,7 @@ impl Aids {
                 settings.hot_corner_bottom_left,
                 settings.hot_corner_bottom_right,
             ],
-            pointer: (settings.pointer_speed, settings.pointer_raw_input),
+            pointer: pointer_from_settings(settings),
         }
     }
 
