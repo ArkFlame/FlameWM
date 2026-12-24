@@ -22,6 +22,40 @@ struct PendingScroll {
     scheduled: bool,
 }
 
+/// Continuous `wl_pointer.axis` value for one axis. Backends that report a wheel step only as
+/// v120 (the winit path: `amount` is `None`) would otherwise send `axis_discrete` alone, and a
+/// client that reads `axis` never scrolls. A v120 step maps to 15 px, the convention sway and niri
+/// use for wheel mice. Backends that give a pixel amount keep it unchanged.
+fn continuous_axis_value(amount: Option<f64>, v120_steps: Option<f64>) -> Option<f64> {
+    match (amount, v120_steps) {
+        (Some(amount), _) => Some(amount),
+        (None, Some(steps)) => Some(steps / 120.0 * 15.0),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod continuous_axis_tests {
+    use super::continuous_axis_value;
+
+    #[test]
+    fn pixel_amount_is_kept_over_v120() {
+        assert_eq!(continuous_axis_value(Some(7.5), Some(120.0)), Some(7.5));
+        assert_eq!(continuous_axis_value(Some(-3.0), None), Some(-3.0));
+    }
+
+    #[test]
+    fn wheel_step_without_amount_becomes_fifteen_px_per_notch() {
+        assert_eq!(continuous_axis_value(None, Some(120.0)), Some(15.0));
+        assert_eq!(continuous_axis_value(None, Some(-240.0)), Some(-30.0));
+    }
+
+    #[test]
+    fn no_amount_and_no_steps_is_no_axis_value() {
+        assert_eq!(continuous_axis_value(None, None), None);
+    }
+}
+
 impl PendingScroll {
     fn push(&mut self, frame: AxisFrame) {
         let Some(pending) = self.frame.as_mut() else {
@@ -1772,12 +1806,13 @@ impl State {
         let scale = f64::from(self.pointer_controls.scroll_speed) / 100.0;
         let mut frame = AxisFrame::new(time).source(source);
         for axis in [Axis::Horizontal, Axis::Vertical] {
-            if let Some(amount) = event.amount(axis) {
-                frame = frame.value(axis, amount * scale);
+            let steps = (source == AxisSource::Wheel)
+                .then(|| event.amount_v120(axis))
+                .flatten();
+            if let Some(value) = continuous_axis_value(event.amount(axis), steps) {
+                frame = frame.value(axis, value * scale);
             }
-            if source == AxisSource::Wheel
-                && let Some(steps) = event.amount_v120(axis)
-            {
+            if let Some(steps) = steps {
                 frame = frame.v120(axis, (f64::from(steps as i32) * scale).round() as i32);
             }
         }
