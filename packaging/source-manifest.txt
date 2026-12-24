@@ -28,6 +28,7 @@ ui/
 @exec scripts/build-deb
 @exec scripts/check-package-matrix
 @exec scripts/perf/scoped-scenarios
+@exec scripts/perf/e2e-bench
 @exec scripts/perf/build-input-helper
 @exec scripts/perf/matched-latency
 @exec scripts/perf/matched-marquee
