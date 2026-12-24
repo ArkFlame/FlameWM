@@ -612,14 +612,11 @@ pub const POINTER_SPEED_MIN: i8 = -100;
 /// Inclusive upper bound of `pointerSpeed`; see [`POINTER_SPEED_MIN`].
 pub const POINTER_SPEED_MAX: i8 = 100;
 
-/// Default `pointerSpeed`: -20 (libinput -0.200). The reference Plasma session that issue #506 compares
-/// against runs this value on its mice (`PointerAcceleration=-0.200` in `kcminputrc`). Plasma's stock
-/// KCM default is 0 with the adaptive profile, so this default is deliberately not Plasma's stock one.
-pub const DEFAULT_POINTER_SPEED: i8 = -20;
+/// Default `pointerSpeed`: neutral libinput speed.
+pub const DEFAULT_POINTER_SPEED: i8 = 0;
 
-/// Default `pointerRawInput`: `true`, the flat acceleration profile of the same reference session
-/// (`PointerAccelerationProfile=1`). Plasma's stock default is adaptive.
-pub const DEFAULT_POINTER_RAW_INPUT: bool = true;
+/// Default `pointerRawInput`: false selects adaptive acceleration.
+pub const DEFAULT_POINTER_RAW_INPUT: bool = false;
 
 /// Inclusive bounds of `pointerScrollSpeed`, in percent. Plasma's `Scrolling speed` runs 0.1x to 20x.
 pub const POINTER_SCROLL_SPEED_MIN: u16 = 10;
