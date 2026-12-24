@@ -663,10 +663,10 @@ mod motion_batch_tests {
             segment_reports += 1;
             if step % EVERY == EVERY - 1 {
                 // A discrete event flushes the motion before it, as `handle_input` does.
-                if must_flush_before(false) {
-                    if let Some(motion) = batch.take() {
-                        delivered.push(Delivered::Motion(motion));
-                    }
+                if must_flush_before(false)
+                    && let Some(motion) = batch.take()
+                {
+                    delivered.push(Delivered::Motion(motion));
                 }
                 delivered.push(Delivered::Discrete(step));
                 oracle.push(Delivered::Motion(segment));

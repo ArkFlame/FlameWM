@@ -2042,7 +2042,7 @@ impl State {
     /// Publishes the minimized state of managed X11 windows: EWMH `_NET_WM_STATE_HIDDEN` and ICCCM
     /// `WM_STATE`. Every minimize path (titlebar, taskbar, show desktop, shortcut, client request) ends
     /// in the model, so one pass keyed on the model revision covers them all. A minimized window stays
-    /// mapped under XWayland (the scene skips it), so this never unmaps: an unmap would reach smithay's
+    /// mapped under `XWayland` (the scene skips it), so this never unmaps: an unmap would reach smithay's
     /// `unmapped_window`, which unmanages the window.
     pub(crate) fn sync_x11_minimized(&mut self) {
         let revision = self.model.revision();

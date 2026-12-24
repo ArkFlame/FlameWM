@@ -58,6 +58,7 @@ pub fn window_stretch_for(
 /// at a size, and `None` for the 1:1 case (client fills the rect exactly), so that path is untouched.
 /// A fitted client with bars is `Some` even at stretch 1, because its origin moves.
 #[must_use]
+#[cfg(test)]
 pub fn fullscreen_fit_for(
     fullscreen: bool,
     drawn: Option<(i32, i32)>,

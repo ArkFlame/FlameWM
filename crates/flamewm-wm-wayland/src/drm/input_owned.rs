@@ -72,6 +72,7 @@ impl Dev {
         Self(Arc::new(info))
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn info(&self) -> &DeviceInfo {
         &self.0
@@ -771,6 +772,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     #[test]
     fn every_payload_maps_to_its_own_variant() {
         let d = dev("d", &[DeviceCapability::Pointer]);

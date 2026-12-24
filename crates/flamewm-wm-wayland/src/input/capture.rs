@@ -101,7 +101,7 @@ pub(crate) const fn constraint_must_release(active: bool, allowed: bool) -> bool
 }
 
 /// Whether a pointer constraint may be active for a surface. `managed` is `Some(focused)` for a managed
-/// window, `None` for an unmanaged or layer surface. Every surface needs the keyboard, as in KWin
+/// window, `None` for an unmanaged or layer surface. Every surface needs the keyboard, as in `KWin`
 /// (`pointer_input.cpp:706-715`: constraints need the active window and its pointer surface).
 pub(crate) const fn constraint_allowed_for(managed: Option<bool>, keyboard_on: bool) -> bool {
     match managed {
@@ -230,7 +230,7 @@ impl State {
     /// Whether a constraint on `surface` may be active now. Every surface needs the keyboard: a managed
     /// window must also be the focused window, and layers, popups and unmanaged surfaces need the
     /// keyboard themselves. A constraint is never active on a surface that is not the active window,
-    /// as KWin rules (`pointer_input.cpp:706-715`).
+    /// as `KWin` rules (`pointer_input.cpp:706-715`).
     /// Kill switch off restores the pre-0118aaa62 rule: constraints are not focus-gated.
     pub(crate) fn constraint_focus_allowed(&self, surface: &WlSurface) -> bool {
         self.constraint_focus_allowed_for(surface, self.window_for_surface_cached(surface))

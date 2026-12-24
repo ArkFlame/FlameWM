@@ -1,6 +1,6 @@
 //! The libinput thread.
 //!
-//! KWin runs its libinput connection on a dedicated thread (`.vendor/kwin-master/src/backends/libinput/
+//! `KWin` runs its libinput connection on a dedicated thread (`.vendor/kwin-master/src/backends/libinput/
 //! libinputbackend.cpp:17-21`), drains every pending event in one loop (`connection.cpp:183-198`) and
 //! wakes the main thread only when the queue turns non-empty (`connection.cpp:195-197`).
 //!
@@ -8,7 +8,7 @@
 //! events are copied into owned [`Ev`]s and sent as one batch, in order, over an unbounded calloop
 //! channel that wakes the main loop. Device opens and closes cannot run on this thread: the logind
 //! session is `Rc`-based, so libinput's `open_restricted` and `close_restricted` become requests the
-//! main thread answers (KWin calls its session directly from the connection thread, `context.cpp:115`).
+//! main thread answers (`KWin` calls its session directly from the connection thread, `context.cpp:115`).
 //! Suspend, resume, pointer controls, LEDs and shutdown arrive as commands on a second channel.
 //!
 //! The thread is opt-in (`FLAMEWM_INPUT_THREAD=1`). Any failure to start it falls back to the in-loop
@@ -348,7 +348,7 @@ fn run(
 }
 
 impl Worker {
-    /// Drains every pending libinput event into one batch, then sends it. KWin's loop works the same
+    /// Drains every pending libinput event into one batch, then sends it. `KWin`'s loop works the same
     /// way: `dispatch` until `event` returns nothing, then one notification (`connection.cpp:183-198`).
     fn dispatch(&mut self) {
         if self.libinput.dispatch().is_err() {
@@ -414,6 +414,7 @@ impl Worker {
     /// Converts one libinput event. Device add and remove also do the configuration and bookkeeping
     /// that the in-loop path does, on this thread: pointer settings and LED state are applied before
     /// the seat sees the device.
+    #[allow(clippy::collapsible_match)]
     fn convert(&mut self, event: libinput::Event) -> Option<Ev> {
         match event {
             libinput::Event::Device(device_event) => match device_event {

@@ -1554,10 +1554,10 @@ fn run() -> Result<(), String> {
                 let count_before = app.model.tab().selected_paths.len();
                 let epoch_before = app.model.tab().band_epoch;
                 if app.flush_rubber_band(Instant::now()) && !changed && !app.hidden.is_hidden() {
-                    return if app.model.tab().band_epoch != epoch_before {
-                        app.project_rubber_step(document, &before, count_before)
-                    } else {
+                    return if app.model.tab().band_epoch == epoch_before {
                         app.project_rubber(document)
+                    } else {
+                        app.project_rubber_step(document, &before, count_before)
                     };
                 }
             }

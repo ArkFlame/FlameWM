@@ -1,3 +1,4 @@
+#![allow(clippy::type_complexity, clippy::assert_is_empty)]
 use std::time::{Duration, Instant};
 
 use super::*;
