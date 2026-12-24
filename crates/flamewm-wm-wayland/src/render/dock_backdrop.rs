@@ -11,6 +11,10 @@
 //! render, readback or blur. When the cheap stamp has no source (window chrome, a fitted client)
 //! the element stamp remains the authority. Opaque material captures nothing.
 
+use super::backdrop::{
+    BlurOutcome, ReducedReadback, issue_reduced_gpu, read_back_reduced, schedule_fence_poll,
+    start_blur,
+};
 use super::backing_element::RoundedMemoryElement;
 use super::*;
 use crate::state::Grab;
@@ -784,20 +788,67 @@ pub(crate) fn backdrop_captures() -> u64 {
     CAPTURES.load(Ordering::Relaxed)
 }
 
-/// Renders the overlapping scene into a Dock-sized target, reduces and blurs it, and builds the
-/// reduced blurred buffer the GPU later upscales beneath the Dock (see `backing_element`).
-fn capture_dock(
+/// A dock capture from the moment its scene is queued until its blurred result is installed.
+struct DockCapture {
+    site: BackdropSite,
+    key: BackdropKey,
+    dims: (usize, usize),
+    /// Cheap stamp recorded with the capture, so later frames can skip the element build.
+    cheap: Option<Vec<CheapEntry>>,
+    /// Render-thread time spent issuing the capture. Sets the next recapture cadence, as the desktop does.
+    cost: std::time::Duration,
+}
+
+/// Where a dock capture is. A queued readback waits for its fence; a blur runs on the worker.
+enum DockStage {
+    Readback(ReducedReadback),
+    Blur(std::sync::mpsc::Receiver<Vec<u8>>),
+}
+
+/// The one dock capture in flight. Only one runs at a time: the scratch texture and the damage tracker
+/// are shared, so a second site waits for this one to land and keeps its stale backdrop meanwhile.
+struct DockPending {
+    capture: DockCapture,
+    stage: DockStage,
+}
+
+thread_local! {
+    static DOCK_PENDING: RefCell<Option<DockPending>> = const { RefCell::new(None) };
+}
+
+/// Whether a dock capture is queued or blurring. Another site then builds no scene and waits.
+fn dock_capture_in_flight() -> bool {
+    DOCK_PENDING.with_borrow(Option::is_some)
+}
+
+/// Fence state of a queued dock readback as `(queued, ready)`, read by the shared fence-poll timer.
+pub(super) fn dock_readback_state() -> (bool, bool) {
+    DOCK_PENDING.with_borrow(|slot| match slot {
+        Some(DockPending {
+            stage: DockStage::Readback(readback),
+            ..
+        }) => (true, readback.ready()),
+        _ => (false, false),
+    })
+}
+
+/// Whether a dock capture may be taken and shown right now: the gate the refresh applies.
+fn dock_capture_permitted(state: &State) -> bool {
+    !dock_backdrop_blocked(state.session_locked, glass_flat())
+        && !crate::scene::backdrop_hidden_by_cover(state)
+}
+
+/// Renders the scene beneath a Dock into a Dock-sized target and queues its reduced readback. The render
+/// thread does not wait: the readback's fence covers the render, and [`advance_dock_readback`] maps the
+/// result once that fence has signalled.
+fn issue_dock_capture(
     renderer: &mut GlowRenderer,
     decorations: &mut Decorations,
     mut elements: Vec<Elem>,
-    key: BackdropKey,
     region: Rectangle<i32, Physical>,
-    spare: Option<(MemoryRenderBuffer, (usize, usize))>,
-) -> Result<DockBacking, Box<dyn Error>> {
+    dims: (usize, usize),
+) -> Result<ReducedReadback, Box<dyn Error>> {
     CAPTURES.fetch_add(1, Ordering::Relaxed);
-    let started = Instant::now();
-    let mut clock = PhaseClock::start();
-    let dims = (region.size.w.max(1) as usize, region.size.h.max(1) as usize);
     let target_size = Size::<i32, Physical>::from((dims.0 as i32, dims.1 as i32));
     let texture = match take_scratch(&mut decorations.dock_scratch, dims) {
         Some(texture) => texture,
@@ -813,7 +864,6 @@ fn capture_dock(
         },
     };
     let mut texture: GlesTexture = texture;
-    clock.split("texture");
     // The scene is positioned in output space; shift it so the Dock region starts at the origin.
     let mut shifted = RELOCATED.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
     shifted.extend(elements.drain(..).map(|element| {
@@ -831,16 +881,12 @@ fn capture_dock(
             Some((tracked, tracker)) if same_size(tracked, dims) => tracker,
             _ => OutputDamageTracker::new(target_size, 1.0, Transform::Normal),
         };
-        // The render result borrows the tracker, so the wait happens before the tracker is stored.
-        let waited = match tracker.render_output(renderer, &mut target, 0, &shifted, CLEAR) {
-            Ok(rendered) => {
-                clock.gpu_wait(&rendered.sync);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        };
+        // The render result borrows the tracker, so it is dropped before the tracker is stored.
+        let queued = tracker
+            .render_output(renderer, &mut target, 0, &shifted, CLEAR)
+            .map(drop);
         DOCK_TRACKER.with(|slot| *slot.borrow_mut() = Some((dims, tracker)));
-        waited?;
+        queued?;
         Ok(())
     })();
     shifted.clear();
@@ -852,28 +898,26 @@ fn capture_dock(
             }
         });
     }
-    rendered?;
-    clock.split("render");
-    let stored = read_reduced(renderer, &mut texture, dims, &mut clock)?;
+    let readback = rendered.and_then(|()| issue_reduced_gpu(renderer, &mut texture, dims));
+    // The queued copies read the texture's pixels at issue, so it is free for the next capture now.
     decorations.dock_scratch = Some((dims, texture));
-    let blurred = blur_reduced(stored, stored_size(dims), key.material.blur);
-    clock.split("blur");
+    readback
+}
 
-    // The blurred capture stays at its reduced size: the GPU upscales it to the element size and the
-    // `clip` program rounds the silhouette (see `backing_element`), so no full-size copy is written.
-    let (sw, sh) = stored_size(dims);
-    // Recolour in place: the blur output is already exactly the reduced image, so a second
-    // same-size buffer plus a full copy was pure waste.
-    let mut reduced = blurred;
+/// Builds a Dock's render buffer from its blurred reduced image, recoloured in place. Reuses the site's
+/// previous buffer (GL texture included) when the reduced size matches, with the whole image as damage.
+fn dock_buffer(
+    mut reduced: Vec<u8>,
+    (sw, sh): (usize, usize),
+    spare: Option<(MemoryRenderBuffer, (usize, usize))>,
+) -> MemoryRenderBuffer {
+    // Straight RGBA in, little-endian BGRA with an opaque alpha out.
     for px in reduced.as_chunks_mut::<4>().0 {
-        // Straight RGBA in, little-endian BGRA with an opaque alpha out.
         *px = [px[2], px[1], px[0], 255];
     }
-    let buffer = match spare {
-        // The previous backing of this site had the same reduced size: rewrite its buffer in place
-        // with the whole image as damage, keeping its GL texture.
-        // The length guard keeps `copy_from_slice` from panicking if the blur output ever
-        // disagrees with the reduced size; such a frame allocates a fresh buffer instead.
+    match spare {
+        // The length guard keeps `copy_from_slice` from panicking if the blur output ever disagrees with the
+        // reduced size; such a frame allocates a fresh buffer instead.
         Some((mut buffer, previous))
             if same_size(previous, (sw, sh)) && reduced.len() == sw * sh * 4 =>
         {
@@ -894,18 +938,100 @@ fn capture_dock(
             Transform::Normal,
             None,
         ),
-    };
-    clock.split("store");
-    clock.report(dims.1);
-    Ok(DockBacking {
+    }
+}
+
+/// Stores a finished dock capture for its site. The old backing stays on screen until this runs.
+fn install_dock(state: &State, capture: DockCapture, blurred: Vec<u8>) {
+    let DockCapture {
+        site,
         key,
-        cheap: None,
-        buffer,
-        reduced: (sw, sh),
-        captured_at: Instant::now(),
-        cost: started.elapsed(),
-        reused: std::cell::Cell::new(0),
-    })
+        dims,
+        cheap,
+        cost,
+    } = capture;
+    // The blurred capture stays at its reduced size: the GPU upscales it to the element size and the
+    // `clip` program rounds the silhouette (see `backing_element`), so no full-size copy is written.
+    let reduced = stored_size(dims);
+    let mut decorations = state.decorations.borrow_mut();
+    let spare = decorations
+        .docks
+        .remove(&site)
+        .map(|old| (old.buffer, old.reduced));
+    let buffer = dock_buffer(blurred, reduced, spare);
+    decorations.docks.insert(
+        site,
+        DockBacking {
+            key,
+            cheap,
+            buffer,
+            reduced,
+            captured_at: Instant::now(),
+            cost,
+            reused: std::cell::Cell::new(0),
+        },
+    );
+}
+
+/// Maps a dock readback whose fence has signalled and hands its bytes to the blur. Runs on the render
+/// thread at the start of every dock refresh.
+fn advance_dock_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(), Box<dyn Error>> {
+    let taken = DOCK_PENDING.with_borrow_mut(|slot| match slot {
+        Some(DockPending {
+            stage: DockStage::Readback(readback),
+            ..
+        }) if readback.ready() => slot.take(),
+        _ => None,
+    });
+    let Some(DockPending {
+        capture,
+        stage: DockStage::Readback(readback),
+    }) = taken
+    else {
+        return Ok(());
+    };
+    let parts = read_back_reduced(renderer, &readback)?;
+    drop(readback);
+    let (dims, blur_percent) = (capture.dims, capture.key.material.blur);
+    match start_blur(state, dims, blur_percent, parts)? {
+        BlurOutcome::Done(blurred) => install_dock(state, capture, blurred),
+        BlurOutcome::Queued(result) => DOCK_PENDING.with_borrow_mut(|slot| {
+            *slot = Some(DockPending {
+                capture,
+                stage: DockStage::Blur(result),
+            })
+        }),
+    }
+    Ok(())
+}
+
+/// Installs a dock blur the worker has finished. Runs on the render loop from the calloop ping. A result
+/// that the lock, flat glass or an opaque cover no longer allows is dropped, so a locked session never
+/// shows the old Dock backdrop. A job that failed drops its reply and only triggers a redraw here.
+pub(super) fn finish_pending_dock(state: &mut State) {
+    let received = DOCK_PENDING.with_borrow_mut(|slot| {
+        let received = match slot.as_ref() {
+            Some(DockPending {
+                stage: DockStage::Blur(result),
+                ..
+            }) => result.try_recv(),
+            _ => return None,
+        };
+        match received {
+            Ok(pixels) => slot.take().map(|pending| (pending.capture, pixels)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *slot = None;
+                None
+            }
+        }
+    });
+    if let Some((capture, pixels)) = received
+        && dock_capture_permitted(state)
+    {
+        install_dock(state, capture, pixels);
+    }
+    state.request_redraw();
 }
 
 /// Corner radii and material a site is captured under: a Dock uses the shared Dock material, a
@@ -987,6 +1113,8 @@ pub(crate) fn refresh_dock_backdrops(
         state.decorations.borrow_mut().drop_docks();
         return Ok(());
     }
+    // A readback whose fence has signalled since the last frame is mapped now, before any site is judged.
+    advance_dock_readback(renderer, state)?;
     let material = current_dock_material();
     let mut decorations = state.decorations.borrow_mut();
     let mut sites = if material.needs_backdrop() && !glass_flat() {
@@ -1194,6 +1322,13 @@ pub(crate) fn refresh_dock_backdrops(
             live.push(site.site);
             continue;
         }
+        // One dock capture at a time: while another is in flight this site keeps its stale backdrop and
+        // builds no scene. The in-flight capture's completion wakes the loop, which then runs this site.
+        if dock_capture_in_flight() {
+            CHEAP_STAMP.with(|slot| *slot.borrow_mut() = probes);
+            live.push(site.site);
+            continue;
+        }
         let elements = scene_beneath(state, renderer, &mut decorations, below, region, scale);
         let mut reused = false;
         if let Some(backing) = decorations.docks.get_mut(&site.site) {
@@ -1239,22 +1374,37 @@ pub(crate) fn refresh_dock_backdrops(
                 .get(&site.site)
                 .map(|backing| &backing.key),
         ) {
-            // The site's previous buffer is handed to the capture for reuse; a failed capture drops
-            // it, and the next frame recaptures the site.
-            let spare = decorations
-                .docks
-                .remove(&site.site)
-                .map(|old| (old.buffer, old.reduced));
-            let mut backing =
-                match capture_dock(renderer, &mut decorations, elements, key, region, spare) {
-                    Ok(backing) => backing,
-                    Err(error) => {
-                        give_scene_order(scene_order);
-                        return Err(error);
-                    }
-                };
-            backing.cheap = cheap_known.then(|| probes.iter().map(CheapProbe::entry).collect());
-            decorations.docks.insert(site.site, backing);
+            // The render is queued now and blurred once its fence signals; the site's previous backing
+            // stays on screen until that result is installed.
+            let dims = (region.size.w.max(1) as usize, region.size.h.max(1) as usize);
+            let started = Instant::now();
+            let readback = match issue_dock_capture(
+                renderer,
+                &mut decorations,
+                elements,
+                region,
+                dims,
+            ) {
+                Ok(readback) => readback,
+                Err(error) => {
+                    give_scene_order(scene_order);
+                    return Err(error);
+                }
+            };
+            let capture = DockCapture {
+                site: site.site,
+                key,
+                dims,
+                cheap: cheap_known.then(|| probes.iter().map(CheapProbe::entry).collect()),
+                cost: started.elapsed(),
+            };
+            DOCK_PENDING.with_borrow_mut(|slot| {
+                *slot = Some(DockPending {
+                    capture,
+                    stage: DockStage::Readback(readback),
+                })
+            });
+            schedule_fence_poll(state);
         } else {
             give_scene_buffer(elements);
         }
@@ -1271,6 +1421,8 @@ impl Decorations {
     pub(super) fn drop_docks(&mut self) {
         self.docks.clear();
         self.dock_scratch = None;
+        // A capture in flight belongs to a backing that is now gone; its result is discarded when it lands.
+        DOCK_PENDING.with_borrow_mut(|slot| *slot = None);
     }
 
     /// The cached backdrop of the Dock at `rect`, placed beneath the Dock surface. `None` when no

@@ -817,7 +817,7 @@ fn halve(
 /// The reduced capture still on the GPU: asynchronous readbacks of its quarter-size image and of the
 /// remainder rows and columns, plus a fence that signals once every one of them has been copied out.
 /// Mapping before `sync` has signalled would block the render thread on the whole queued scene.
-struct ReducedReadback {
+pub(super) struct ReducedReadback {
     sync: SyncPoint,
     quarter: GlesMapping,
     /// Full-width rows left below the last whole 4-row block (output height not divisible by 4).
@@ -828,13 +828,13 @@ struct ReducedReadback {
 
 impl ReducedReadback {
     /// Whether every queued copy has landed, so [`read_back_reduced`] returns without waiting.
-    fn ready(&self) -> bool {
+    pub(super) fn ready(&self) -> bool {
         self.sync.is_reached()
     }
 }
 
 /// CPU copies of the readbacks, in the layout [`assemble_reduced`] reads.
-struct ReducedBytes {
+pub(super) struct ReducedBytes {
     quarter: Vec<u8>,
     bottom: Vec<u8>,
     right: Vec<u8>,
@@ -844,7 +844,7 @@ struct ReducedBytes {
 /// then one asynchronous pixel-buffer readback per region, then a fence after the last of them.
 /// GL executes commands in order, so the readbacks see the rendered scene and `texture` may be reused
 /// as soon as this returns.
-fn issue_reduced_gpu(
+pub(super) fn issue_reduced_gpu(
     renderer: &mut GlowRenderer,
     texture: &mut GlesTexture,
     dims: (usize, usize),
@@ -938,7 +938,7 @@ fn issue_reduced_gpu(
 
 /// Copies a ready [`ReducedReadback`] into CPU memory. Call only once `ready()` holds: each mapping then
 /// returns at once instead of waiting for the GPU.
-fn read_back_reduced(
+pub(super) fn read_back_reduced(
     renderer: &mut GlowRenderer,
     readback: &ReducedReadback,
 ) -> Result<ReducedBytes, Box<dyn Error>> {
@@ -1131,7 +1131,10 @@ fn capture_ping(state: &State) -> Option<smithay::reexports::calloop::ping::Ping
             let (ping, source) = smithay::reexports::calloop::ping::make_ping().ok()?;
             state
                 .loop_handle
-                .insert_source(source, |(), (), state| finish_pending_capture(state))
+                .insert_source(source, |(), (), state| {
+                    finish_pending_capture(state);
+                    super::dock_backdrop::finish_pending_dock(state);
+                })
                 .ok()?;
             *slot = Some(ping);
         }
@@ -1169,7 +1172,7 @@ fn finish_pending_capture(state: &mut State) {
 
 /// Arms the fence-poll timer while a readback is queued. It wakes the render loop once the fence has
 /// signalled, so the readback is mapped even on an idle desktop with no other frames.
-fn schedule_fence_poll(state: &State) {
+pub(super) fn schedule_fence_poll(state: &State) {
     if FENCE_POLL_ARMED.get() {
         return;
     }
@@ -1177,10 +1180,13 @@ fn schedule_fence_poll(state: &State) {
     let armed = state.loop_handle.insert_source(
         smithay::reexports::calloop::timer::Timer::from_duration(FENCE_POLL_INTERVAL),
         |_, (), state| {
-            let (queued, ready) = PENDING_CAPTURE.with_borrow(|slot| match slot {
+            let (desktop_queued, desktop_ready) = PENDING_CAPTURE.with_borrow(|slot| match slot {
                 Some(PendingCapture::Readback { readback, .. }) => (true, readback.ready()),
                 _ => (false, false),
             });
+            let (dock_queued, dock_ready) = super::dock_backdrop::dock_readback_state();
+            let queued = desktop_queued || dock_queued;
+            let ready = (!desktop_queued || desktop_ready) && (!dock_queued || dock_ready);
             if queued && !ready {
                 return smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
                     FENCE_POLL_INTERVAL,
@@ -1211,54 +1217,58 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(), Bo
     let started = Instant::now();
     let parts = read_back_reduced(renderer, &readback)?;
     drop(readback);
+    match start_blur(state, meta.dims, meta.blur_percent, parts)? {
+        BlurOutcome::Done(pixels) => {
+            meta.cost += started.elapsed();
+            install_capture(state, meta, pixels);
+        }
+        BlurOutcome::Queued(result) => {
+            meta.cost += started.elapsed();
+            PENDING_CAPTURE
+                .with_borrow_mut(|slot| *slot = Some(PendingCapture::Blur { result, meta }));
+        }
+    }
+    Ok(())
+}
+
+/// Where a readback's blur runs: on the worker, whose result arrives on the receiver, or inline when no
+/// worker thread exists.
+pub(super) enum BlurOutcome {
+    Done(Vec<u8>),
+    Queued(std::sync::mpsc::Receiver<Vec<u8>>),
+}
+
+/// Hands mapped readback bytes to the blur worker. The worker pings the render loop when the result is
+/// ready, and both pending captures (desktop and dock) check their own slot on that ping.
+pub(super) fn start_blur(
+    state: &State,
+    dims: (usize, usize),
+    blur_percent: u8,
+    parts: ReducedBytes,
+) -> Result<BlurOutcome, Box<dyn Error>> {
     let Some(worker) = blur_worker() else {
-        // No worker thread: blur inline, as the capture did before the readback was asynchronous.
-        let stored = assemble_reduced(meta.dims, &parts)?;
-        let pixels = blur_reduced(stored, stored_size(meta.dims), meta.blur_percent);
-        meta.cost += started.elapsed();
-        install_capture(state, meta, pixels);
-        return Ok(());
+        let stored = assemble_reduced(dims, &parts)?;
+        return Ok(BlurOutcome::Done(blur_reduced(
+            stored,
+            stored_size(dims),
+            blur_percent,
+        )));
     };
     let Some(ping) = capture_ping(state) else {
         return Err("could not register the blur result ping".into());
     };
     let (reply, result) = std::sync::mpsc::channel();
     let job = BlurJob {
-        dims: meta.dims,
-        blur_percent: meta.blur_percent,
+        dims,
+        blur_percent,
         parts,
         reply,
         ping,
     };
-    meta.cost += started.elapsed();
     if worker.send(job).is_err() {
         return Err("blur worker stopped".into());
     }
-    PENDING_CAPTURE.with_borrow_mut(|slot| *slot = Some(PendingCapture::Blur { result, meta }));
-    Ok(())
-}
-
-/// Reduced copy of `texture` for a caller that needs the pixels now (the dock capture). Blocks on the
-/// GPU; the desktop capture uses [`issue_reduced_gpu`] and never waits. Falls back to the CPU strip
-/// path on any GPU error.
-pub(super) fn read_reduced(
-    renderer: &mut GlowRenderer,
-    texture: &mut GlesTexture,
-    dims: (usize, usize),
-    clock: &mut PhaseClock,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    // Measured against the CPU path on 55 live captures (1180x641 and 1350x641): at most 1 level per byte
-    // apart, from rounding twice, and no byte off by more than 2.
-    match issue_reduced_gpu(renderer, texture, dims) {
-        Ok(readback) => {
-            let _ = readback.sync.wait();
-            clock.split("gpu_downscale");
-            let parts = read_back_reduced(renderer, &readback)?;
-            clock.split("map");
-            assemble_reduced(dims, &parts)
-        }
-        Err(_) => read_reduced_cpu(renderer, texture, dims, clock),
-    }
+    Ok(BlurOutcome::Queued(result))
 }
 
 /// CPU fallback: reads the `dims` region of `texture` back in [`DESKTOP_STRIP_ROWS`] strips and box-averages
