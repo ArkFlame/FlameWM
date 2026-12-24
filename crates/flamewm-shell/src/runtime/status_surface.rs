@@ -25,6 +25,14 @@ pub fn edge_for_panel_edge(edge: PanelEdge) -> PopoverEdge {
     }
 }
 
+pub(super) fn role_edge(role: PopupRole, edge: PanelEdge) -> PopoverEdge {
+    match (role, edge) {
+        (PopupRole::Usage, PanelEdge::Left) => PopoverEdge::Right,
+        (PopupRole::Usage, PanelEdge::Right) => PopoverEdge::Left,
+        _ => edge_for_panel_edge(edge),
+    }
+}
+
 /// Full open transaction for the Media popup: anchor -> measure -> fit -> prepare ->
 /// present -> grab. Maps `PopupError` to the legacy `String` contract at this boundary.
 pub fn open(
@@ -59,7 +67,7 @@ pub fn open_role(
         popup,
         PopupSpec::from_role(role, PopoverAlign::End),
         work_area,
-        edge_for_panel_edge(panel_edge),
+        role_edge(role, panel_edge),
         panel_edge,
         POPUP_GAP,
     )

@@ -278,7 +278,12 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         true,
     ),
     ("weatherTint", "weather-tint-on", "weather-tint-off", true),
-    ("usage.enabled", "usage-enabled-on", "usage-enabled-off", true),
+    (
+        "usage.enabled",
+        "usage-enabled-on",
+        "usage-enabled-off",
+        true,
+    ),
     ("usage.claude", "usage-claude-on", "usage-claude-off", true),
     ("usage.codex", "usage-codex-on", "usage-codex-off", true),
     (

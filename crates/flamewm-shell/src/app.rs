@@ -292,8 +292,6 @@ pub(crate) struct ShellLoop {
     /// Settings revision and whether a snapshot was present when the usage providers were last
     /// configured; only a settings snapshot can change them, so idle turns skip the rebuild.
     pub(crate) usage_settings_key: Option<(u64, bool)>,
-    /// Focused stop of the open usage card (`None` when unfocused); cleared when the card closes.
-    pub(crate) usage_focus: Option<usize>,
     /// Focused transport stop of the open media card (`None` when unfocused); cleared when it closes.
     pub(crate) media_focus: Option<usize>,
     /// Automatic location lookup cadence (opt-in via `autoLocationEnabled`).
@@ -447,7 +445,6 @@ impl ShellLoop {
             usage_probed_at: None,
             usage_probe_inflight: None,
             usage_settings_key: None,
-            usage_focus: None,
             media_focus: None,
             auto_lookup: flamewm_shell::weather_auto::AutoLookup::default(),
             auto_location_key: None,

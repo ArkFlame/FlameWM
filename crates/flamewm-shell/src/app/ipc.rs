@@ -236,10 +236,10 @@ impl ShellLoop {
     ) -> Result<(), UiBackendError> {
         // Project-first: the measured open reads intrinsic size from the
         // already-projected document, so content must land before measure.
-        // J07: only media projects in-process; helper kinds are unreachable
+        // Only media and usage project in-process; helper kinds are unreachable
         // here (routed to the supervisor before this call).
         if name == "usage" {
-            return self.project_usage_card(runtime);
+            return self.project_usage_card(runtime, false);
         }
         let snapshot = self.shell.snapshot();
         if name == "media" {

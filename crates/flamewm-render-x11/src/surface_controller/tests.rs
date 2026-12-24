@@ -1028,7 +1028,10 @@ mod popup_backdrop_selection_tests {
     fn reopening_samples_after_restack_and_before_map() {
         let controller = include_str!("../surface_controller.rs");
         let show = controller.split_once("pub fn show(").unwrap().1;
-        let before_capture = show.split_once("self.install_popup_backdrop(id)").unwrap().0;
+        let before_capture = show
+            .split_once("self.install_popup_backdrop(id)")
+            .unwrap()
+            .0;
         assert!(
             before_capture
                 .split_once("else if captures_backdrop")

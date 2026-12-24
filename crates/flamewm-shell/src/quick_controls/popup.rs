@@ -202,12 +202,7 @@ mod tests {
         // 125% scale on a secondary output left of the primary.
         let output = Rect::new(-2500, 0, 2400, 1456);
         let anchor = Rect::new(-500, 1456, 40, 44);
-        let req = request(
-            QuickControlKind::Weather,
-            anchor,
-            output,
-            PanelEdge::Bottom,
-        );
+        let req = request(QuickControlKind::Weather, anchor, output, PanelEdge::Bottom);
         let size = flamewm_shell_core::WEATHER_POPOVER_SIZE;
         let scaled = Size::new(size.width * 5 / 4, size.height * 5 / 4);
         let rect = fit_helper(&req, scaled).expect("fit");

@@ -379,7 +379,6 @@ impl ShellLoop {
         });
         if !self.surfaces.is_usage_open() {
             self.usage_projected_at = None;
-            self.usage_focus = None;
             return Ok(());
         }
         // The minute cadence exists for reset captions. A minute with unchanged rendered text only
@@ -390,7 +389,7 @@ impl ShellLoop {
         let text_changed = minute_due
             && !card_text_unchanged(&self.usage.snapshots, chrono::Utc::now().timestamp());
         if changed || first || text_changed {
-            if let Err(error) = self.project_usage_card(runtime) {
+            if let Err(error) = self.project_usage_card(runtime, true) {
                 // project_usage_card returns before its own stamp on error. Stamp the attempt here:
                 // timers.rs arms `usage_projected_at + USAGE_REPROJECT_INTERVAL`, so a stale stamp
                 // would leave a past deadline that spins the loop. The stamp also means the retry waits
@@ -539,16 +538,18 @@ impl ShellLoop {
     pub(crate) fn project_usage_card(
         &mut self,
         runtime: &mut SurfaceRuntime,
+        live: bool,
     ) -> Result<(), UiBackendError> {
         let now = chrono::Utc::now().timestamp();
         let snapshots = &self.usage.snapshots;
-        let focused = self.usage_focus.is_some();
         let key = card_text_key(snapshots, now);
         runtime.with_document(self.surfaces.usage, |document| {
-            projection::project_usage(document, snapshots, now)?;
-            projection::project_usage_focus(document, focused)
+            projection::project_usage(document, snapshots, now)
         })?;
-        runtime.redraw(self.surfaces.usage)?;
+        if live {
+            self.surfaces.resize_usage(runtime)?;
+            runtime.redraw(self.surfaces.usage)?;
+        }
         *CARD_TEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
         // Fresh sample on purpose: the next reproject interval is measured from when the
         // projection completed, not from the tick entry.

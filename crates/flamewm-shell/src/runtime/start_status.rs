@@ -1,5 +1,7 @@
 use super::*;
+use crate::popup_controller::{self, PopupSpec};
 use crate::popup_role::PopupRole;
+use flamewm_ui_core::popover::PopoverAlign;
 
 pub(super) fn should_close_transients_for_context_menu(kind: &ContextMenuKind) -> bool {
     !matches!(kind, ContextMenuKind::StartApp(_))
@@ -181,6 +183,30 @@ impl ShellSurfaces {
     #[must_use]
     pub fn is_usage_open(&self) -> bool {
         self.transient == Some(Transient::Usage)
+    }
+
+    pub fn resize_usage(&self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
+        if !self.is_usage_open() {
+            return Ok(());
+        }
+        let panel = self
+            .transient_output
+            .as_ref()
+            .and_then(|output| self.for_output(output))
+            .ok_or_else(|| "usage popup output is unavailable".to_owned())?;
+        let edge = panel.placement.panel.edge;
+        popup_controller::prepare_popup(
+            runtime,
+            panel.panel,
+            self.usage,
+            PopupSpec::from_role(PopupRole::Usage, PopoverAlign::End),
+            panel.placement.work_area,
+            status_surface::role_edge(PopupRole::Usage, edge),
+            edge,
+            POPUP_GAP,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     #[must_use]

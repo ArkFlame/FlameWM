@@ -126,7 +126,7 @@ pub use start::{
     start_scroll_step, start_selectable_window, start_visible_categories, start_visible_results,
     view_after_back, ProgramRow, START_SEARCH_RESULTS_NODE, START_STATUS_NODE, START_WHEEL_ROWS,
 };
-pub use usage::{project_usage, project_usage_focus, row_values};
+pub use usage::{project_usage, row_values};
 pub use weather::{project_weather_popup, project_weather_tray};
 
 /// Paint the popup focus ring on one control: the live accent border when focused, cleared

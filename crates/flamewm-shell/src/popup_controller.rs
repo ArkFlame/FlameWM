@@ -216,11 +216,26 @@ fn enclosing_device_size(measured: (f32, f32)) -> Result<Size, PopupError> {
     ))
 }
 
-/// Shared open transaction: resolve anchor -> measure node -> fit ->
-/// prepare (`move_resize`) -> present (`show`) -> grab. Start roles use
-/// the fitted engine; other roles use the aligned engine.
+fn usage_measure_area(anchor: Rect, work_area: Rect, edge: PopoverEdge, gap: i32) -> Rect {
+    let available = match edge {
+        PopoverEdge::Above => anchor.y - gap - work_area.y,
+        PopoverEdge::Below => work_area.bottom() - anchor.bottom() - gap,
+        PopoverEdge::Left => anchor.x - gap - work_area.x,
+        PopoverEdge::Right => work_area.right() - anchor.right() - gap,
+    };
+    let mut area = work_area;
+    if available > 0 {
+        match edge {
+            PopoverEdge::Above | PopoverEdge::Below => area.height = area.height.min(available),
+            PopoverEdge::Left | PopoverEdge::Right => area.width = area.width.min(available),
+        }
+    }
+    area
+}
+
+/// Measure and apply anchored geometry without changing mapping or grabs.
 #[allow(clippy::too_many_arguments)]
-pub fn open_popup(
+pub(crate) fn prepare_popup(
     runtime: &mut SurfaceRuntime,
     panel: SurfaceHandle,
     popup: SurfaceHandle,
@@ -231,7 +246,12 @@ pub fn open_popup(
     gap: i32,
 ) -> Result<Rect, PopupError> {
     let anchor = resolve_source_rect(runtime, panel, spec.source_node_id)?;
-    let intrinsic = measure_node(runtime, popup, spec.node_id, work_area)?;
+    let limits = if spec.role == PopupRole::Usage {
+        usage_measure_area(anchor, work_area, edge, gap)
+    } else {
+        work_area
+    };
+    let intrinsic = measure_node(runtime, popup, spec.node_id, limits)?;
     let rect = if spec.role == PopupRole::Start {
         let placement = fit_start(anchor, intrinsic, panel_edge, work_area, gap)?;
         // A12-2: consume the capped flag instead of discarding it.
@@ -245,6 +265,24 @@ pub fn open_popup(
     runtime
         .move_resize(popup, rect.x, rect.y, width, height)
         .map_err(|error| PopupError::Surface(format!("{error:?}")))?;
+    Ok(rect)
+}
+
+/// Prepare geometry, present the popup, and take the pointer grab.
+#[allow(clippy::too_many_arguments)]
+pub fn open_popup(
+    runtime: &mut SurfaceRuntime,
+    panel: SurfaceHandle,
+    popup: SurfaceHandle,
+    spec: PopupSpec,
+    work_area: Rect,
+    edge: PopoverEdge,
+    panel_edge: PanelEdge,
+    gap: i32,
+) -> Result<Rect, PopupError> {
+    let rect = prepare_popup(
+        runtime, panel, popup, spec, work_area, edge, panel_edge, gap,
+    )?;
     // Reopen must paint every pixel: a popup closed through `hide` can keep a same-size retained
     // backbuffer (the close releases only an oversized one), and the document is clean, so `show`
     // would map the stale frame.
@@ -292,7 +330,62 @@ mod tests {
         }
         assert_eq!(enclosing_device_size((0.0, 0.5)), Ok(Size::new(1, 1)));
         for measured in [(f32::NAN, 1.0), (1.0, f32::INFINITY)] {
-            assert_eq!(enclosing_device_size(measured), Err(PopupError::PendingLayout));
+            assert_eq!(
+                enclosing_device_size(measured),
+                Err(PopupError::PendingLayout)
+            );
+        }
+    }
+
+    #[test]
+    fn usage_projection_grows_caps_scroll_and_shrinks_on_its_output() {
+        use flamewm_usage::{ProviderSnapshot, ProviderState, UsageProvider};
+
+        let mut document = flamewm_ui_x11::decode_document(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/flamewm-usage.rwr"
+        )))
+        .unwrap();
+        let providers = UsageProvider::ALL.map(|provider| ProviderSnapshot {
+            provider,
+            state: ProviderState::Failed("Fixture"),
+            updated_at: None,
+        });
+        let work_area = Rect::new(-800, 40, 800, 160);
+        let anchor = Rect::new(-40, work_area.bottom(), 30, 30);
+        let edge = PopoverEdge::Above;
+        let limits = usage_measure_area(anchor, work_area, edge, POPUP_GAP);
+        let node = PopupRole::Usage.intrinsic_node_id();
+
+        for scale in [1.0, 1.25, 1.5] {
+            let viewport = (limits.width as f32 / scale, limits.height as f32 / scale);
+            let [short, tall, short_again] = [0, providers.len(), 0].map(|count| {
+                crate::projection::project_usage(&mut document, &providers[..count], 0).unwrap();
+                let (_, _, width, height) = document.layout_box_by_id(node, viewport).unwrap();
+                let size = Size::new(
+                    (width * scale).ceil() as i32,
+                    (height * scale).ceil() as i32,
+                );
+                let rect =
+                    fit_popup(anchor, size, edge, PopoverAlign::End, work_area, POPUP_GAP).unwrap();
+                assert_eq!(rect.bottom(), anchor.y - POPUP_GAP);
+                assert_eq!(rect.right(), anchor.right());
+                rect.height
+            });
+            assert!(short < tall);
+            assert_eq!(tall, limits.height);
+            assert_eq!(short, short_again);
+        }
+        assert!(!document.has_node("usage-close"));
+        crate::projection::project_usage(&mut document, &providers, 0).unwrap();
+        let (document, ..) = document.into_parts();
+        let index = document.node_by_id(node).unwrap();
+        for (height, scrolls) in [(400.0, false), (152.0, true)] {
+            let layout = document.cached_layout((300.0, height));
+            assert_eq!(
+                layout.content_extent(index).height > layout.boxes[index as usize].rect.height,
+                scrolls
+            );
         }
     }
 

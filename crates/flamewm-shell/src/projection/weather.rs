@@ -409,10 +409,9 @@ mod tests {
         )
         .unwrap();
         assert!(!doc.visible["weather-day-1-name"]);
-        assert!(
-            !doc.foreground_variables
-                .contains_key("weather-day-1-icon-showers")
-        );
+        assert!(!doc
+            .foreground_variables
+            .contains_key("weather-day-1-icon-showers"));
         assert_eq!(doc.texts["weather-result-1"], "Berlin, Germany");
         assert!(doc.visible["weather-result-1"]);
         assert!(!doc.visible["weather-result-2"]);
