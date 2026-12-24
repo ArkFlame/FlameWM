@@ -10,6 +10,7 @@ repository.workspace = true
 flamewm-api = { path = "../flamewm-api" }
 flamewm-session-core = { path = "../flamewm-session-core" }
 flamewm-dbus-reactor = { path = "../flamewm-dbus-reactor" }
+flamewm-integrations-linux = { path = "../flamewm-integrations-linux" }
 rustix = { workspace = true, features = ["process"] }
 x11rb.workspace = true
 

@@ -41,6 +41,12 @@ pub fn main() {
         eprintln!("flamewm: cannot start the update helper: {error}");
         std::process::exit(1);
     }
+    // Boost the WM thread for input latency. Launched programs are reset to default priority by
+    // `flamewm_applications::spawn_in_own_group`, so the boost is not inherited by apps.
+    eprintln!(
+        "{}",
+        flamewm_integrations_linux::realtime::boost_shell_thread().line()
+    );
     // `env::vars` panics on a non-UTF-8 entry (a latin-1 `PWD`, say); such entries are skipped.
     let inherited: BTreeMap<String, String> = env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
