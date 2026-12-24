@@ -8,8 +8,8 @@ use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_api::window::{WindowSnapshot, WindowState};
 use flamewm_control_core::ControlRequest;
 use flamewm_shell_core::dock::{
-    merge_dock, DockEntry, DockEntryState, DockIndicator, DockLayout, DockMenuAction, Edge,
-    MAX_PREVIEW_CARDS, MAX_VISIBLE_PINS, OVERFLOW_SLOT_ID, TRASH_SLOT_ID,
+    DockEntry, DockEntryState, DockIndicator, DockLayout, DockMenuAction, Edge, MAX_PREVIEW_CARDS,
+    MAX_VISIBLE_PINS, OVERFLOW_SLOT_ID, TRASH_SLOT_ID, merge_dock,
 };
 use flamewm_ui_document::UiDocumentAccess;
 
@@ -909,7 +909,6 @@ fn rect_to_css(rect: Rect) -> (f32, f32, f32, f32) {
     (rect.x, rect.y, rect.w, rect.h)
 }
 
-
 /// Stable document node ids for the fixed dock slot count, built once. A
 /// projection then borrows `&'static str` instead of allocating strings per slot.
 pub(crate) struct DockNodeIds {
@@ -1080,11 +1079,7 @@ pub fn pill_corner_radius(bar_css: f32, scale: f32) -> u32 {
 /// CSS radius (px) of the `dock-bar` pill, the layout twin of [`dock_corner_radius`].
 #[must_use]
 pub fn dock_bar_radius(bar_w: f32, bar_h: f32, squared: bool) -> f32 {
-    if squared {
-        0.0
-    } else {
-        bar_w.min(bar_h) / 2.0
-    }
+    if squared { 0.0 } else { bar_w.min(bar_h) / 2.0 }
 }
 
 /// Window corner radius (device px) of the dock: `dock.cornerStyle=squared` is zero, otherwise the pill.
@@ -1505,7 +1500,7 @@ mod tests {
     #[test]
     fn dock_css_takes_no_hardcoded_colour() {
         const CSS: &str = include_str!("../../../ui/shell/flamewm.css");
-        for selector in [".dock-bar {", ".dock-highlight {"] {
+        for selector in [".dock-bar {"] {
             let start = CSS
                 .find(selector)
                 .unwrap_or_else(|| panic!("{selector} rule"));
@@ -1522,22 +1517,11 @@ mod tests {
     }
 
     #[test]
-    fn highlight_follows_the_pill_top_edge_inside_the_rim() {
-        let horizontal = super::Rect {
-            x: 100.0,
-            y: 700.0,
-            w: 300.0,
-            h: 60.0,
-        };
-        // Top line, 1 px inside the rim, inset by the 30 px rounded ends.
-        assert_eq!(highlight_css(horizontal), (130.0, 701.0, 240.0, 1.0));
-        let vertical = super::Rect {
-            x: 8.0,
-            y: 100.0,
-            w: 60.0,
-            h: 300.0,
-        };
-        assert_eq!(highlight_css(vertical), (9.0, 130.0, 1.0, 240.0));
+    fn dock_uses_the_outline_without_an_inner_highlight() {
+        let template = include_str!("../../../ui/shell/dock.html");
+        let label = include_str!("../../../ui/shell/dock-label.html");
+        assert!(!template.contains("dock-highlight"));
+        assert!(label.contains("text-shadow:"));
     }
 
     #[test]
@@ -1546,12 +1530,16 @@ mod tests {
         let split = dock_frame(&[true, true, false], Some(1), None, 44.0, Edge::Bottom);
         let sep = split.separators.first().copied().expect("separator");
         assert!((sep.x - (PAD + 2.0 * 50.0 - 0.5)).abs() < 1e-3);
-        assert!(dock_frame(&[true], None, None, 44.0, Edge::Bottom)
-            .separators
-            .is_empty());
-        assert!(dock_frame(&[true], Some(0), None, 44.0, Edge::Bottom)
-            .separators
-            .is_empty());
+        assert!(
+            dock_frame(&[true], None, None, 44.0, Edge::Bottom)
+                .separators
+                .is_empty()
+        );
+        assert!(
+            dock_frame(&[true], Some(0), None, 44.0, Edge::Bottom)
+                .separators
+                .is_empty()
+        );
     }
 
     #[test]
