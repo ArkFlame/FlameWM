@@ -77,6 +77,7 @@ mod clip;
 // Matrix model: settings -> State -> colour_pass composite pass.
 mod colour_filter;
 mod colour_pass;
+mod commit_gate;
 mod control;
 mod cursor;
 mod cursor_warp;
