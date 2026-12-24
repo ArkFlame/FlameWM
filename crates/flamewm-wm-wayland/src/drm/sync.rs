@@ -370,11 +370,30 @@ pub(super) const fn held_frame_action(readiness: Readiness, must_wait: bool) -> 
     }
 }
 
-/// Opt-in switch for the loop-watched render fence (`FLAMEWM_ASYNC_FENCE=1`). Off by default.
+/// Switch for the loop-watched render fence. On by default; `FLAMEWM_ASYNC_FENCE=0` disables it and
+/// restores the bounded legacy wait. Any other value keeps it on. Read once.
 pub(super) fn async_fence_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("FLAMEWM_ASYNC_FENCE").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| async_fence_from_env(std::env::var("FLAMEWM_ASYNC_FENCE").ok().as_deref()))
 }
+
+/// Pure parse of the async-fence flag: only the exact value `0` disables it.
+pub(super) fn async_fence_from_env(value: Option<&str>) -> bool {
+    value != Some("0")
+}
+
+/// Logs a fallback to the legacy fence wait once per process, so a driver that cannot export its
+/// render fence does not spam stderr on every frame. Returns whether this call emitted the line.
+pub(super) fn log_fallback_once(logged: &AtomicBool, message: &str) -> bool {
+    if logged.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    eprintln!("flamewm-wayland: {message}");
+    true
+}
+
+/// Set once the first render-fence export failure has been reported.
+static FENCE_EXPORT_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Opt-in switch for the vblank-planner render hold (`FLAMEWM_PACING=1`). Off by default: a held frame
 /// waits for a computed deadline, and until that is proven on real hardware a dirty output renders at once.
@@ -404,9 +423,9 @@ where
     if commit_errno::fence_state().must_wait() {
         return FenceGate::Legacy;
     }
-    // The loop-watched fence repaints instead of queuing the rendered frame, so a GPU slower than the
-    // deadline can keep re-watching and present seconds apart (user report: pointer updating every ~4 s).
-    // The bounded legacy wait is the default until the watch is proven on real hardware.
+    // Default on. An unsignaled fence is held and queued the moment it signals (`resolve_held_frame`),
+    // so a slow GPU no longer costs a blocking wait on the loop. `FLAMEWM_ASYNC_FENCE=0` restores the
+    // bounded legacy wait.
     if !async_fence_enabled() {
         return FenceGate::Legacy;
     }
@@ -421,8 +440,12 @@ where
     match fence.export() {
         Ok(fd) => FenceGate::Watch(fd),
         Err(error) => {
-            eprintln!(
-                "flamewm-wayland: render fence export failed, legacy wait this frame: {error}"
+            log_fallback_once(
+                &FENCE_EXPORT_FALLBACK_LOGGED,
+                &format!(
+                    "render fence export failed, falling back to the legacy fence wait: {error} \
+                     (logged once; FLAMEWM_ASYNC_FENCE=0 selects the legacy wait explicitly)"
+                ),
             );
             FenceGate::Legacy
         }
@@ -707,6 +730,27 @@ mod tests {
             flip_capped_budget(base, vblank, Some(Duration::from_millis(1))),
             Duration::from_millis(2)
         );
+    }
+
+    /// Async fence is default on: only the exact `0` turns it off, unset or any other value keeps it on.
+    #[test]
+    fn async_fence_is_default_on_and_zero_disables_it() {
+        use super::async_fence_from_env;
+        assert!(async_fence_from_env(None));
+        assert!(async_fence_from_env(Some("1")));
+        assert!(async_fence_from_env(Some("")));
+        assert!(!async_fence_from_env(Some("0")));
+    }
+
+    /// The fallback line is emitted once per flag, then suppressed for every later failure.
+    #[test]
+    fn fallback_is_logged_once() {
+        use super::log_fallback_once;
+        use std::sync::atomic::AtomicBool;
+        let logged = AtomicBool::new(false);
+        assert!(log_fallback_once(&logged, "first"));
+        assert!(!log_fallback_once(&logged, "second"));
+        assert!(!log_fallback_once(&logged, "third"));
     }
 
     #[test]
