@@ -10,7 +10,7 @@
 # private pid/net/ipc namespaces, private HOME/XDG_*/DBUS). The host display and the
 # host session bus are unreachable. Release binaries only; nothing is built here.
 #
-# Usage: CARGO_TARGET_DIR=/home/linsaftw/.cache/cargo-target-bs scripts/perf/shell-bench \
+# Usage: CARGO_TARGET_DIR=$HOME/.cache/cargo-target-bs scripts/perf/shell-bench \
 #          [--scenario NAME]... [--out DIR] [--list]
 # Env:   BIN_DIR        release bin dir (default $CARGO_TARGET_DIR/release)
 #        XTEST_BIN      prebuilt XTest helper (default: scripts/perf/build-input-helper)

@@ -7,7 +7,7 @@ test, a scripted XTest input action, then ONE 1 s sample. Shares come from the e
 context-switch deltas, and profiler dumps from `FLAMEWM_PROFILE=1`. The whole run executes
 inside `bwrap` (read-only root, tmpfs `/tmp`, private pid/net/ipc namespaces, private
 HOME/XDG_*, no DBUS, no host DISPLAY). Release binaries from this branch
-(`CARGO_TARGET_DIR=/home/linsaftw/.cache/cargo-target-bs`); nothing is built by the bench.
+(`CARGO_TARGET_DIR=$HOME/.cache/cargo-target-bs`); nothing is built by the bench.
 
 Evidence: `docs/perf/evidence/shell-bench-final/` (`summary.txt`, `<scenario>.txt`,
 `profiles/`, `logs/`). One full run of all nine scenarios, with the reviewed script.
@@ -73,10 +73,10 @@ compare medians before acting on a share below about 20%.
 ## How to run
 
 ```
-CARGO_TARGET_DIR=/home/linsaftw/.cache/cargo-target-bs nice -n 19 cargo build --release -j3 \
+CARGO_TARGET_DIR=$HOME/.cache/cargo-target-bs nice -n 19 cargo build --release -j3 \
   -p flamewm-wm-wayland -p flamewm-shell -p flamewm-desktop -p flamewm-explorer \
   -p flamewm-terminal -p flamewm-task-manager
-CARGO_TARGET_DIR=/home/linsaftw/.cache/cargo-target-bs scripts/perf/shell-bench \
+CARGO_TARGET_DIR=$HOME/.cache/cargo-target-bs scripts/perf/shell-bench \
   [--scenario explorer-scroll]... [--out DIR]
 ```
 
