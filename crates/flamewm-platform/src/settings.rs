@@ -321,10 +321,10 @@ mod pointer_tests {
     }
 
     #[test]
-    fn defaults_follow_the_plasma_reference_session() {
+    fn defaults_use_neutral_speed_and_adaptive_acceleration() {
         let defaults = ProductSettings::default();
-        assert_eq!(defaults.pointer_speed, -20);
-        assert!(defaults.pointer_raw_input);
+        assert_eq!(defaults.pointer_speed, 0);
+        assert!(!defaults.pointer_raw_input);
         assert!(defaults.pointer_tap_to_click);
         assert!(defaults.pointer_two_finger_scroll);
         assert!(!defaults.pointer_disable_while_typing);
@@ -341,15 +341,15 @@ mod pointer_tests {
     fn a_file_without_pointer_keys_takes_the_new_defaults() {
         // The existing user's file has no pointer keys, so it reads the shipped defaults.
         let parsed = load("revision=1170\ncursorCustom=true\n");
-        assert_eq!(parsed.pointer_speed, -20);
-        assert!(parsed.pointer_raw_input);
+        assert_eq!(parsed.pointer_speed, 0);
+        assert!(!parsed.pointer_raw_input);
     }
 
     #[test]
     fn explicit_values_survive_the_new_defaults() {
-        let parsed = load("revision=2\npointerSpeed=0\npointerRawInput=false\n");
-        assert_eq!(parsed.pointer_speed, 0);
-        assert!(!parsed.pointer_raw_input);
+        let parsed = load("revision=2\npointerSpeed=-20\npointerRawInput=true\n");
+        assert_eq!(parsed.pointer_speed, -20);
+        assert!(parsed.pointer_raw_input);
     }
 
     #[test]
@@ -399,10 +399,10 @@ mod pointer_tests {
 
     #[test]
     fn both_keys_round_trip_and_write_only_when_set() {
-        let parsed = load("revision=2\npointerSpeed=-50\npointerRawInput=false\n");
+        let parsed = load("revision=2\npointerSpeed=-50\npointerRawInput=true\n");
         let text = ConfigStore::serialize(&parsed);
         assert!(text.contains("pointerSpeed=-50\n"), "{text}");
-        assert!(text.contains("pointerRawInput=false\n"), "{text}");
+        assert!(text.contains("pointerRawInput=true\n"), "{text}");
         assert_eq!(load(&text), parsed);
     }
 

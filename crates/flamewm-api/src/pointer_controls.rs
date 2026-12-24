@@ -132,3 +132,19 @@ fn clamp_u16(value: i64, min: u16, max: u16) -> u16 {
     // The bounds are `u16` constants, so the clamped value always fits.
     value.clamp(i64::from(min), i64::from(max)) as u16
 }
+
+#[cfg(test)]
+mod default_tests {
+    use super::*;
+
+    #[test]
+    fn pointer_defaults_are_neutral_and_adaptive() {
+        let defaults = PointerControls::default();
+        assert_eq!(defaults.speed, 0);
+        assert!(!defaults.raw_input);
+        assert_eq!(
+            PointerControls::from_snapshot(&SettingsSnapshot::new(1)),
+            defaults
+        );
+    }
+}

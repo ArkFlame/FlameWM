@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(find(&writes, b"libinput Tapping Enabled").data, [1]);
         assert_eq!(
             find(&writes, b"libinput Accel Profile Enabled").data,
-            [0, 1]
+            [1, 0]
         );
         assert_eq!(
             find(&writes, b"libinput Scroll Method Enabled").data,
