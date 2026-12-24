@@ -23,6 +23,7 @@ mod display_canvas;
 mod display_modes;
 mod display_paging;
 mod dock_page;
+mod drag_write_deferral;
 mod hotkey_seams;
 mod hotkeys;
 mod keyboard_capture;
