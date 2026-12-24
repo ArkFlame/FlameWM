@@ -764,12 +764,13 @@ mod tests {
     /// Re-pinned `1_052_024` / `0x9bbe_1631_925d_d397` -> `1_055_418` / `0x5050_7899_ae8f_d689`
     /// for the Settings weather attribution (#496), font rescan refresh icon (#498) and AI usage
     /// master switch (#497) rows in settings.html.
+    /// Re-pinned for 0.2.64: captions removed and 5% scale slider (#500), Mouse & Touchpad page (#506).
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_055_418, 0x5050_7899_ae8f_d689)
+            (1_002_819, 0x9dc9_a1ec_de1c_834a)
         );
     }
 

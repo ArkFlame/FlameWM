@@ -1,3 +1,14 @@
+## 0.2.64 — issues #500, #502–#508
+
+- Saved logins: every launched app gets the same KWallet identity Plasma gives it; browser-specific workarounds removed (#508).
+- Screenshot shows the desktop instead of a black screen on Wayland (#504).
+- Mouse & Touchpad settings page with Plasma-matching defaults (speed -20, flat) and sliders (#506).
+- Display scale moves in 5% steps; Settings fits narrow windows; redundant captions removed (#500).
+- Explorer lists drives only, without per-drive Trash rows (#503).
+- `xclip` is a dependency so CLI tools can read pasted screenshots (#505).
+- The GPU helper is packaged; the per-frame log flood is gone (#507, partial).
+- A failed program launch shows a notification (#502, partial).
+
 ## 0.2.63 — issues #489–#499
 
 - ARK AI has a ChatGPT-style conversation and composer layout; long replies scroll and wrap at words (#499).
