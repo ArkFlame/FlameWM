@@ -470,7 +470,7 @@ mod audio_template_tests {
 
     // Two outputs (default speakers at 120%, muted headphones at 40%), one
     // input at 70%, and two app streams at 80% and 25%.
-    fn fixture(tab: AudioTab, raise_maximum: bool) -> Recorded {
+    fn fixture_snapshot() -> crate::ShellSnapshot {
         let mut snapshot = crate::ShellSnapshot::default();
         std::rc::Rc::make_mut(&mut snapshot.system)
             .audio
@@ -523,7 +523,11 @@ mod audio_template_tests {
                 ..Default::default()
             },
         ];
-        project(&snapshot, tab, AudioSettings { raise_maximum })
+        snapshot
+    }
+
+    fn fixture(tab: AudioTab, raise_maximum: bool) -> Recorded {
+        project(&fixture_snapshot(), tab, AudioSettings { raise_maximum })
     }
 
     fn project(
@@ -616,6 +620,40 @@ mod audio_template_tests {
         assert_eq!(recorded.visible.get("audio-slot-3-icon-in"), Some(&true));
         assert_eq!(recorded.visible.get("audio-empty"), Some(&false));
         assert_eq!(recorded.toggles.get("audio-raise-track"), Some(&false));
+    }
+
+    /// Live-list regression: the open popup reprojects the same model after a USB output is
+    /// connected. The new default output must appear, and the previous default must lose its
+    /// marker, without reopening the popup.
+    #[test]
+    fn output_connected_while_open_is_listed_on_the_next_projection() {
+        let settings = AudioSettings {
+            raise_maximum: false,
+        };
+        let mut snapshot = fixture_snapshot();
+        let _ = project_keeping_cache(&snapshot, AudioTab::Devices, settings);
+
+        let audio = &mut std::rc::Rc::make_mut(&mut snapshot.system).audio;
+        for endpoint in &mut audio.endpoints {
+            endpoint.is_default = false;
+        }
+        audio.endpoints.push(AudioEndpointSnapshot {
+            id: 4,
+            kind: AudioEndpointKind::Sink,
+            name: "alsa_output.usb-dac".to_owned(),
+            description: "USB Audio DAC".to_owned(),
+            volume_percent: 60,
+            muted: false,
+            is_default: true,
+        });
+
+        let recorded = project_keeping_cache(&snapshot, AudioTab::Devices, settings);
+        assert_eq!(text(&recorded, "audio-slot-1-label"), "USB Audio DAC");
+        assert_eq!(recorded.visible.get("audio-slot-1-default"), Some(&true));
+        assert_eq!(text(&recorded, "audio-slot-2-label"), "Built-in Speakers");
+        assert_eq!(recorded.visible.get("audio-slot-2-default"), Some(&false));
+        assert_eq!(text(&recorded, "audio-slot-3-label"), "Headphones");
+        assert_eq!(text(&recorded, "audio-slot-4-label"), "Microphone");
     }
 
     #[test]

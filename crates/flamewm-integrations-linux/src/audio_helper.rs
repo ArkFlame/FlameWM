@@ -2,8 +2,9 @@
 //!
 //! The helper owns libpulse. This client spawns it on the first audio command, keeps its stdin
 //! for requests, and forwards decoded snapshot events from a reader thread. The helper remains
-//! subscribed while idle and exits when stdin closes. The reader thread reaps the child when its stdout closes, and every send reaps
-//! an already-exited child before deciding whether to respawn, so no zombie outlives its helper.
+//! subscribed while idle and exits when stdin closes. The reader thread reaps the child when its
+//! stdout closes, and every send reaps an already-exited child before deciding whether to respawn,
+//! so no zombie outlives its helper.
 //!
 //! The window manager also sends one `get` at startup, so the helper is started once before the
 //! first user action; that is the only eager spawn.
