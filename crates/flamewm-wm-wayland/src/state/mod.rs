@@ -565,6 +565,9 @@ pub struct LiveChild {
     pub program: String,
     pub startup_id: Option<String>,
     pub started: Instant,
+    /// For a GUI launch: the adopted-window count read just before the spawn. A clean exit with no
+    /// window opened after it is a launch that failed as far as the user can tell.
+    pub window_baseline: Option<u64>,
 }
 
 pub struct State {
@@ -1158,10 +1161,13 @@ impl State {
                         }
                     }
                     // A launch that exits non-zero withdraws its feedback now, as X11 does.
-                    if !status.success()
-                        && let Some(id) = live.startup_id.take()
-                    {
-                        flamewm_applications::cancel_startup_feedback(&id);
+                    if !status.success() {
+                        if let Some(id) = live.startup_id.take() {
+                            flamewm_applications::cancel_startup_feedback(&id);
+                        }
+                    } else if let Some(baseline) = live.window_baseline.take() {
+                        // A clean exit of a GUI launch is judged by the window that must follow it.
+                        self.await_launch_window(&live.program, baseline, live.startup_id.take());
                     }
                     false
                 }

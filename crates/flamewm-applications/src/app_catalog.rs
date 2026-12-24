@@ -294,6 +294,7 @@ impl ApplicationCatalog {
             &entry.application,
             entry.startup_notify,
             entry.working_dir.as_deref(),
+            entry.expects_window(),
         )
     }
 }
@@ -1274,6 +1275,7 @@ pub fn launch_application_resolved(
                 &entry.application,
                 entry.startup_notify,
                 entry.working_dir.as_deref(),
+                entry.expects_window(),
             )
         })
     };
@@ -1298,15 +1300,17 @@ pub fn prepare_application_launch(
     options: &ApplicationLaunchOptions,
 ) -> FlameResult<Option<impl FnOnce() -> FlameResult<()> + Send + 'static>> {
     let shared = shared_application_catalog();
-    let (argv, application, startup_notify, working_dir) = with_application_entry(app, |entry| {
-        let argv = entry.argv(options)?;
-        Ok((
-            argv,
-            entry.application.clone(),
-            entry.startup_notify,
-            entry.working_dir.clone(),
-        ))
-    })?;
+    let (argv, application, startup_notify, working_dir, expects_window) =
+        with_application_entry(app, |entry| {
+            let argv = entry.argv(options)?;
+            Ok((
+                argv,
+                entry.application.clone(),
+                entry.startup_notify,
+                entry.working_dir.clone(),
+                entry.expects_window(),
+            ))
+        })?;
     // Same keying as `launch_application_resolved`, using the resolved canonical id so
     // a stored pin alias and the desktop id coalesce as one activation.
     let canonical = &application.id;
@@ -1319,7 +1323,13 @@ pub fn prepare_application_launch(
     };
     Ok(Some(move || {
         let _permit = permit;
-        launch_argv_for_app(&argv, &application, startup_notify, working_dir.as_deref())
+        launch_argv_for_app(
+            &argv,
+            &application,
+            startup_notify,
+            working_dir.as_deref(),
+            expects_window,
+        )
     }))
 }
 

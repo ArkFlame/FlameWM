@@ -352,6 +352,7 @@ impl DirectorySpawner for SystemSpawner {
             "system-file-manager",
             "flamewm-explorer",
             true,
+            false,
         )
     }
 
@@ -399,6 +400,7 @@ pub fn open_properties(path: &Path) -> FlameResult<()> {
         "system-file-manager",
         "flamewm-explorer",
         true,
+        false,
     )
 }
 

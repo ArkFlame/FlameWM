@@ -279,7 +279,7 @@ fn strict_exec_argv_keeps_nested_display_literal() {
 #[cfg(target_os = "linux")]
 #[test]
 fn spawned_application_is_reaped_after_exit() {
-    let pid = spawn_reaped_with_id(&mut Command::new("true"), None).unwrap();
+    let pid = spawn_reaped_with_id(&mut Command::new("true"), None, None).unwrap();
     let proc_entry = PathBuf::from(format!("/proc/{pid}"));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     // A zombie keeps /proc/<pid> alive; reaping removes it.
@@ -706,6 +706,7 @@ fn identity_catalog() -> ApplicationCatalog {
             exec: exec.into(),
             startup_notify: None,
             terminal: false,
+            no_display: false,
         }
     }
     let mut catalog = ApplicationCatalog {
@@ -931,6 +932,7 @@ fn identity_rejects_ambiguous_reverse_dns_last_segment() {
             exec: "foo".into(),
             startup_notify: None,
             terminal: false,
+            no_display: false,
         });
     }
     catalog.rebuild_indexes();
@@ -982,6 +984,7 @@ fn identity_matches_snap_and_flatpak_ids_and_resolves_launch_aliases() {
             exec: String::new(),
             startup_notify: None,
             terminal: false,
+            no_display: false,
         });
     }
     catalog.rebuild_indexes();

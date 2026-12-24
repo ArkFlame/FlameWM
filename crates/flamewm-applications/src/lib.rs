@@ -1,6 +1,7 @@
 mod background_launch;
 mod directory_open;
 pub mod launch_feedback;
+pub mod launch_watch;
 mod opener;
 pub mod terminal;
 pub use background_launch::run_launch_in_background;

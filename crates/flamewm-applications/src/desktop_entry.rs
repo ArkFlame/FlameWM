@@ -16,6 +16,8 @@ pub struct DesktopEntry {
     pub(super) startup_notify: Option<bool>,
     /// `Terminal=true`: the argv runs inside the resolved terminal.
     pub(super) terminal: bool,
+    /// `NoDisplay=true`: a menu-hidden helper, unless it declares `StartupNotify`.
+    pub(super) no_display: bool,
 }
 
 /// Display label for a desktop launcher. Unlike catalog eligibility, the visible
@@ -247,6 +249,13 @@ impl DesktopEntry {
         }
     }
 
+    /// Whether a launch of this entry must open a window to count as started. See
+    /// [`launch_watch::expects_window`].
+    #[must_use]
+    pub(super) fn expects_window(&self) -> bool {
+        launch_watch::expects_window(self.terminal, self.no_display, self.startup_notify)
+    }
+
     pub fn launch(&self, options: &ApplicationLaunchOptions) -> FlameResult<()> {
         let argv = self.argv(options)?;
         launch_argv_for_app(
@@ -254,6 +263,7 @@ impl DesktopEntry {
             &self.application,
             self.startup_notify,
             self.working_dir.as_deref(),
+            self.expects_window(),
         )
     }
 
@@ -281,6 +291,7 @@ impl DesktopEntry {
             env: kde_theme_env(program, Some(&app.id)).to_vec(),
             working_dir: self.working_dir.clone(),
             startup_id,
+            expects_window: self.expects_window(),
             argv,
         })
     }
@@ -767,11 +778,12 @@ pub(super) fn parse_parsed_desktop_entry(
     {
         return Ok(None);
     }
-    let visibility = ["NoDisplay", "OnlyShowIn", "NotShowIn", "TryExec"]
+    let visibility: BTreeMap<String, String> = ["NoDisplay", "OnlyShowIn", "NotShowIn", "TryExec"]
         .into_iter()
         .filter_map(|key| values.remove_entry(key))
         .collect();
-    let entry = build_desktop_entry(path, id, values);
+    let no_display = is_true(visibility.get("NoDisplay"));
+    let entry = build_desktop_entry(path, id, values, no_display);
     Ok(Some(ParsedDesktopEntry {
         visibility,
         entry,
@@ -783,6 +795,7 @@ fn build_desktop_entry(
     path: &Path,
     id: DesktopAppId,
     mut values: BTreeMap<String, String>,
+    no_display: bool,
 ) -> FlameResult<Option<DesktopEntry>> {
     // Move the parsed values into the entry instead of cloning them. `values` is
     // dropped at the end of this function, so a clone would keep two heap copies
@@ -819,6 +832,7 @@ fn build_desktop_entry(
         startup_notify: values
             .get("StartupNotify")
             .map(|value| is_true(Some(value))),
+        no_display,
     }))
 }
 

@@ -94,7 +94,7 @@ pub fn launch_argv(argv: &[String], options: &ApplicationLaunchOptions) -> Flame
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or(program);
-    spawn_with_startup(&mut command, program, icon, "", true)
+    spawn_with_startup(&mut command, program, icon, "", true, false)
 }
 
 /// A plain path starting with `-` would be parsed as an option by the target app;
@@ -112,6 +112,7 @@ pub(super) fn launch_argv_for_app(
     app: &DesktopApplication,
     startup_notify: Option<bool>,
     working_dir: Option<&Path>,
+    expects_window: bool,
 ) -> FlameResult<()> {
     let program = argv
         .first()
@@ -135,6 +136,7 @@ pub(super) fn launch_argv_for_app(
         icon,
         &app.startup_wm_class,
         startup_notify != Some(false),
+        expects_window,
     )
 }
 
@@ -174,6 +176,8 @@ pub struct ApplicationSpawn {
     pub working_dir: Option<PathBuf>,
     pub env: Vec<(&'static str, &'static str)>,
     pub startup_id: Option<String>,
+    /// A GUI launch: a clean exit without an adopted window is reported as a failed launch.
+    pub expects_window: bool,
 }
 
 /// Announces a launch to the startup-feedback service. Returns the ID the child must carry in
@@ -213,7 +217,7 @@ pub fn launch_command(program: &str, args: &[String], cwd: Option<&Path>) -> Fla
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or(program);
-    spawn_with_startup(&mut command, program, icon, "", true)
+    spawn_with_startup(&mut command, program, icon, "", true, false)
 }
 
 pub(super) fn spawn_with_startup(
@@ -222,6 +226,7 @@ pub(super) fn spawn_with_startup(
     icon: &str,
     wm_class: &str,
     enabled: bool,
+    expects_window: bool,
 ) -> FlameResult<()> {
     let startup_id = begin_startup_feedback(name, icon, wm_class, enabled);
     flamewm_session_core::apply_app_identity(command);
@@ -230,13 +235,14 @@ pub(super) fn spawn_with_startup(
     if let Some(id) = &startup_id {
         command.env("DESKTOP_STARTUP_ID", id);
     }
+    let window_watch = expects_window.then_some(name);
     // Fallback only when the systemd-run wrapper itself fails to spawn (binary missing); the
     // application is then launched unscoped. A systemd-run that starts and exits non-zero (scope
     // refused) is not retried, so the probe in `set_app_scopes` is what keeps that case rare.
     let spawned = match scoped_command(command) {
-        Some(mut scoped) => spawn_reaped_with_id(&mut scoped, startup_id.clone())
-            .or_else(|_| spawn_reaped_with_id(command, startup_id.clone())),
-        None => spawn_reaped_with_id(command, startup_id.clone()),
+        Some(mut scoped) => spawn_reaped_with_id(&mut scoped, startup_id.clone(), window_watch)
+            .or_else(|_| spawn_reaped_with_id(command, startup_id.clone(), window_watch)),
+        None => spawn_reaped_with_id(command, startup_id.clone(), window_watch),
     };
     match spawned {
         Ok(_) => Ok(()),
@@ -255,7 +261,7 @@ pub(super) fn spawn_with_startup(
 /// identity is a no-op for `FlameWM`'s own binaries.
 pub fn spawn_reaped(command: &mut Command) -> FlameResult<u32> {
     flamewm_session_core::apply_app_identity(command);
-    spawn_reaped_with_id(command, None)
+    spawn_reaped_with_id(command, None, None)
 }
 
 /// Spawns `command` and gives the child to a detached waiter thread that calls
@@ -266,10 +272,17 @@ pub fn spawn_reaped(command: &mut Command) -> FlameResult<u32> {
 /// handle does not help because callers discard it. `SIGCHLD = SIG_IGN` would
 /// reap globally and disturb the WM's own children. One blocked-in-`waitpid`
 /// thread per launched application exits as soon as that application exits.
+///
+/// `window_watch` names a GUI launch: when the child exits cleanly and no window is adopted within
+/// [`launch_watch::WINDOW_GRACE`], the launch failed as far as the user can tell. A single-instance
+/// application that forwards to a copy running elsewhere does exactly that.
 pub(super) fn spawn_reaped_with_id(
     command: &mut Command,
     startup_id: Option<String>,
+    window_watch: Option<&str>,
 ) -> FlameResult<u32> {
+    // Read before the spawn: a window opened during the spawn still belongs to this launch.
+    let watch = window_watch.map(|name| (name.to_owned(), launch_watch::OPENED_WINDOWS.count()));
     let mut child = command.spawn().map_err(|error| {
         FlameError::new(ErrorCode::IoFailure, format!("launch application: {error}"))
     })?;
@@ -280,23 +293,46 @@ pub(super) fn spawn_reaped_with_id(
     let _ = std::thread::Builder::new()
         .name(format!("flamewm-reap-{pid}"))
         .spawn(move || {
-            if let Ok(status) = child.wait()
-                && !status.success()
-            {
+            let Ok(status) = child.wait() else {
+                return;
+            };
+            let windowless = if status.success() {
+                // Only a GUI launch is judged by its window; a clean exit otherwise means nothing.
+                match watch {
+                    Some((name, baseline))
+                        if !launch_watch::OPENED_WINDOWS
+                            .opened_since(baseline, launch_watch::WINDOW_GRACE) =>
+                    {
+                        eprintln!("flamewm: {name} exited without opening a window");
+                        launch_watch::notify_launch_failure(&name, launch_watch::WINDOWLESS_DETAIL);
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
                 // An application that dies within seconds of launch (missing library, broken
                 // script) otherwise vanishes without a trace when it has no startup id.
                 if started.elapsed() < EARLY_EXIT_WINDOW {
                     eprintln!("flamewm: launched application {pid} exited early: {status}");
+                    // A GUI launch that dies at once is a failed launch the user should hear about.
+                    if let Some((name, _)) = &watch {
+                        let detail = match status.code() {
+                            Some(code) => format!("It exited with status {code}."),
+                            None => "It was stopped by a signal.".to_owned(),
+                        };
+                        launch_watch::notify_launch_failure(name, &detail);
+                    }
                 }
-                if let Some(id) = startup_id {
-                    let _ = launch_feedback::broadcast(
-                        launch_feedback::MessageKind::Remove,
-                        &id,
-                        "",
-                        "",
-                        "",
-                    );
-                }
+                true
+            };
+            if windowless && let Some(id) = startup_id {
+                let _ = launch_feedback::broadcast(
+                    launch_feedback::MessageKind::Remove,
+                    &id,
+                    "",
+                    "",
+                    "",
+                );
             }
         });
     Ok(pid)

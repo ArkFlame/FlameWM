@@ -158,7 +158,7 @@ pub fn open_target(target: &std::ffi::OsStr) -> FlameResult<()> {
     // only labels our startup sequence; it never replaces the user's handler.
     let (name, icon, wm_class) = startup_identity_for_target(target)
         .unwrap_or_else(|| ("Opening file".into(), "document-open".into(), String::new()));
-    spawn_with_startup(&mut command, &name, &icon, &wm_class, true)
+    spawn_with_startup(&mut command, &name, &icon, &wm_class, true, false)
 }
 
 pub(super) fn short_command_output(program: &str, args: &[&std::ffi::OsStr]) -> Option<String> {
