@@ -72,6 +72,7 @@ pub struct CompiledDocument {
 
 impl CompiledDocument {
     pub fn validate(&self) -> Result<(), String> {
+        const UNKNOWN: u32 = u32::MAX;
         if self.nodes.is_empty() {
             return Err("compiled document has no nodes".to_string());
         }
@@ -132,7 +133,6 @@ impl CompiledDocument {
         // indexes and decoded without consistency checks, so walk each parent
         // chain with a node-count step bound; a repeated node overruns it.
         // Depths are memoized so every node is walked at most once.
-        const UNKNOWN: u32 = u32::MAX;
         let mut depths = vec![UNKNOWN; self.nodes.len()];
         for start in 0..self.nodes.len() {
             if depths[start] != UNKNOWN {
@@ -409,6 +409,15 @@ struct FontLayoutState {
 /// cannot invalidate or rewrite the source. The only shared allocations are the immutable
 /// `Arc<Style>`s in `document` and the `Arc<Vec<u8>>`/`Arc<[u8]>` image overrides, none of
 /// which is mutated through the `Arc` here, so sharing them cannot diverge document state.
+/// A window backdrop change requested by the UI and not yet taken by the render loop.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WindowBackdropRequest {
+    /// Remove the installed backdrop.
+    Remove,
+    /// Install or replace the backdrop with this spec.
+    Install(crate::backdrop::WindowBackdrop),
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeDocument {
     pub document: CompiledDocument,
@@ -421,7 +430,7 @@ pub struct RuntimeDocument {
     live_viewport: std::cell::Cell<Option<(f32, f32)>>,
     /// Window backdrop change requested by the UI after window creation: `Some(None)` removes it,
     /// `Some(Some(spec))` installs or replaces it. The X11 loop takes it after the same reactor turn.
-    pub(super) pending_window_backdrop: Option<Option<crate::backdrop::WindowBackdrop>>,
+    pub(super) pending_window_backdrop: Option<WindowBackdropRequest>,
     /// Set by the UI to close its own window, as the WM close request does. Taken by the X11 loop.
     pub(super) pending_close: bool,
     pub(super) image_revision: FastMap<u16, u64>,
@@ -645,10 +654,13 @@ impl RuntimeDocument {
     /// Requests a window backdrop change (`None` removes it). The render path compares it with the
     /// installed spec, so a request for the same spec repaints nothing.
     pub fn request_window_backdrop(&mut self, spec: Option<crate::backdrop::WindowBackdrop>) {
-        self.pending_window_backdrop = Some(spec);
+        self.pending_window_backdrop = Some(match spec {
+            Some(spec) => WindowBackdropRequest::Install(spec),
+            None => WindowBackdropRequest::Remove,
+        });
     }
 
-    /// Asks the window loop to close this window, through the same path as WM_DELETE_WINDOW.
+    /// Asks the window loop to close this window, through the same path as `WM_DELETE_WINDOW`.
     pub fn request_close(&mut self) {
         self.pending_close = true;
     }
@@ -658,8 +670,8 @@ impl RuntimeDocument {
         std::mem::take(&mut self.pending_close)
     }
 
-    /// Takes the pending backdrop request, if any. `Some(None)` means remove the backdrop.
-    pub fn take_window_backdrop(&mut self) -> Option<Option<crate::backdrop::WindowBackdrop>> {
+    /// Takes the pending backdrop request, if any.
+    pub fn take_window_backdrop(&mut self) -> Option<WindowBackdropRequest> {
         self.pending_window_backdrop.take()
     }
 
@@ -779,11 +791,6 @@ impl RuntimeDocument {
     /// snapshot checks still run whenever the key misses.
     #[must_use]
     pub fn font_layout_stamp(&self) -> u64 {
-        if let Some((cached_revision, stamp)) = self.font_stamp_cache.get()
-            && cached_revision == self.font_revision
-        {
-            return stamp;
-        }
         fn mix(hash: &mut u64, bytes: &[u8]) {
             for byte in bytes {
                 *hash ^= u64::from(*byte);
@@ -793,6 +800,11 @@ impl RuntimeDocument {
         fn mix_str(hash: &mut u64, value: &str) {
             mix(hash, &(value.len() as u64).to_le_bytes());
             mix(hash, value.as_bytes());
+        }
+        if let Some((cached_revision, stamp)) = self.font_stamp_cache.get()
+            && cached_revision == self.font_revision
+        {
+            return stamp;
         }
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         mix_str(&mut hash, &self.ui_font_family);

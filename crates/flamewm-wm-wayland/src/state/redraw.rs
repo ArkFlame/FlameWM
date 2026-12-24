@@ -355,30 +355,27 @@ impl State {
         // buffer offsets can move pixels arbitrarily far past `visible_rect` plus 64px (tooltip/popover
         // overflow). With no managed window the rect stays `None` and the damage is `Full`.
         let commit_rect = SCENE_COMMIT_RECT.with(std::cell::Cell::get);
-        let rect = match window.and_then(|id| self.model.get(id)) {
-            Some(managed) => {
-                let window_rect = (
-                    managed.rect.x,
-                    managed.rect.y,
-                    managed.rect.w,
-                    managed.rect.h,
-                );
-                // A pixel commit scopes to its own damage; any other window-scoped paint uses the rect.
-                match (kind, commit_rect) {
-                    (InvalidationKind::SurfaceLocalPixels, Some(rect)) => Some(rect),
-                    (InvalidationKind::SurfaceLocalPixels, None) => {
-                        log_scoped_fallback_once(ScopedFallback::WindowRect);
-                        Some(window_rect)
-                    }
-                    _ => Some(window_rect),
+        let rect = if let Some(managed) = window.and_then(|id| self.model.get(id)) {
+            let window_rect = (
+                managed.rect.x,
+                managed.rect.y,
+                managed.rect.w,
+                managed.rect.h,
+            );
+            // A pixel commit scopes to its own damage; any other window-scoped paint uses the rect.
+            match (kind, commit_rect) {
+                (InvalidationKind::SurfaceLocalPixels, Some(rect)) => Some(rect),
+                (InvalidationKind::SurfaceLocalPixels, None) => {
+                    log_scoped_fallback_once(ScopedFallback::WindowRect);
+                    Some(window_rect)
                 }
+                _ => Some(window_rect),
             }
-            None => {
-                if kind == InvalidationKind::SurfaceLocalPixels {
-                    log_scoped_fallback_once(ScopedFallback::Unmanaged);
-                }
-                None
+        } else {
+            if kind == InvalidationKind::SurfaceLocalPixels {
+                log_scoped_fallback_once(ScopedFallback::Unmanaged);
             }
+            None
         };
         scoped_pixel_damage(true, kind, rect, self.output_scale())
     }

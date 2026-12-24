@@ -491,7 +491,7 @@ impl<'a, 'b> Engine<'a, 'b> {
         let deficit = content_total - main_available;
         if deficit > 0.0 && shrinkable > 0.0 {
             let take = deficit.min(shrinkable);
-            for base in bases.iter_mut() {
+            for base in &mut bases {
                 if base.4 {
                     base.1 -= take * base.1 / shrinkable;
                 }
@@ -675,10 +675,10 @@ impl<'a, 'b> Engine<'a, 'b> {
                 style.max_height,
                 height,
             );
-            let child_x = x + left
-                .unwrap_or_else(|| right.map(|value| width - value - child_w).unwrap_or(0.0));
-            let child_y = y + top
-                .unwrap_or_else(|| bottom.map(|value| height - value - child_h).unwrap_or(0.0));
+            let child_x =
+                x + left.unwrap_or_else(|| right.map_or(0.0, |value| width - value - child_w));
+            let child_y =
+                y + top.unwrap_or_else(|| bottom.map_or(0.0, |value| height - value - child_h));
             self.layout_node_styled(
                 NodePlace {
                     index: child,

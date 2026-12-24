@@ -341,6 +341,7 @@ pub struct InteractionState {
 }
 
 impl InteractionState {
+    #[must_use]
     pub fn style_for<'a>(&self, index: u32, node: &'a CompiledNode) -> &'a Style {
         node.active_style
             .as_deref()

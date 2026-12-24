@@ -15,7 +15,7 @@ use super::live_backdrop::{LIVE_INTERVAL, LiveFrame, LiveScene};
 use crate::backdrop::{BlurredCanvas, WindowBackdrop, recapture_due};
 use crate::xlib::*;
 use crate::xlib_ext::XTranslateCoordinates;
-use flamewm_render_core::RuntimeDocument;
+use flamewm_render_core::{RuntimeDocument, WindowBackdropRequest};
 
 /// An output rect in root coordinates (`x, y, width, height`).
 type OutputRect = (i32, i32, u32, u32);
@@ -320,6 +320,10 @@ impl X11App {
             return;
         };
         let installed = self.window_backdrop.as_ref().map(|state| &state.spec);
+        let requested = match requested {
+            WindowBackdropRequest::Remove => None,
+            WindowBackdropRequest::Install(spec) => Some(spec),
+        };
         let requested = requested.filter(WindowBackdrop::is_translucent);
         let material = requested.as_ref().and_then(|spec| {
             super::window_material::material_words(spec.opacity_percent, spec.blur_percent)

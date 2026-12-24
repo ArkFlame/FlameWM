@@ -40,7 +40,7 @@ fn clamp_into_output_handles_one_pixel_and_odd_outputs() {
 }
 
 /// Right and bottom handles never take the client's last pixels: a press 3 px inside either edge
-/// stays a client press (scrollbar). KWin's Normal border has no resize-only borders, so nothing
+/// stays a client press (scrollbar). `KWin`'s Normal border has no resize-only borders, so nothing
 /// reaches outside the frame.
 #[test]
 fn right_and_bottom_handles_leave_the_scrollbar_clickable() {

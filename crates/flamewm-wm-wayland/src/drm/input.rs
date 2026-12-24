@@ -87,7 +87,7 @@ pub(super) fn must_flush_before(event_is_motion: bool) -> bool {
 
 /// Whether a relative report must schedule the end-of-dispatch flush. Only the first report of a batch
 /// does: the idle callback it queues runs after the libinput dispatch that delivered the batch, so one
-/// idle serves every report of that dispatch (KWin applies pointer motion per dispatch, not per paint).
+/// idle serves every report of that dispatch (`KWin` applies pointer motion per dispatch, not per paint).
 pub(super) fn schedules_dispatch_flush(batch_was_pending: bool) -> bool {
     !batch_was_pending
 }
@@ -519,11 +519,11 @@ mod motion_batch_tests {
                     batch.push(dx, 0.0, dx, 0.0, 1);
                 }
                 Ev::Button => {
-                    if must_flush_before(false) {
-                        if let Some(motion) = batch.take() {
-                            total += motion.dx;
-                            delivered.push("motion");
-                        }
+                    if must_flush_before(false)
+                        && let Some(motion) = batch.take()
+                    {
+                        total += motion.dx;
+                        delivered.push("motion");
                     }
                     delivered.push("button");
                 }

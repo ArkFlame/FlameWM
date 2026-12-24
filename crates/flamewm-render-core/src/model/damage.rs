@@ -190,7 +190,7 @@ pub struct DamageCostEstimate {
 
 #[must_use]
 fn saturating_cost(value: u128) -> u64 {
-    value.min(u64::MAX as u128) as u64
+    value.min(u128::from(u64::MAX)) as u64
 }
 
 /// Estimates all four repaint alternatives from measured metrics. Pure and allocation-free so it

@@ -34,7 +34,7 @@ pub const RESIZE_GRIP: i32 = 4;
 /// Client pixels a right or bottom handle may take. Scrollbars occupy the last client pixels, so
 /// these handles reach only this far inside the client and the rest of their reach lies outside.
 pub const RESIZE_EDGE_RB: i32 = 2;
-/// Outside reach of the right and bottom handles past the client rect. KWin's `Normal` border has
+/// Outside reach of the right and bottom handles past the client rect. `KWin`'s `Normal` border has
 /// no resize-only borders (`.vendor/breeze-main/kdecoration/breezedecoration.cpp:429-441`), so
 /// the handles stay inside the frame.
 pub const RESIZE_OUTSIDE: i32 = 0;

@@ -28,6 +28,7 @@ impl Color {
         a: 255,
     };
 
+    #[must_use]
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
@@ -42,6 +43,7 @@ pub struct Rect {
 }
 
 impl Rect {
+    #[must_use]
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self {
             x,
@@ -51,6 +53,7 @@ impl Rect {
         }
     }
 
+    #[must_use]
     pub fn contains(self, x: f32, y: f32) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
     }
@@ -104,6 +107,7 @@ impl RuntimeDocument {
 
 /// Offset change that brings `node` inside `view` along one axis: 0 when it is already visible.
 /// A node taller than the view aligns its start edge, as browsers do for `scrollIntoView`.
+#[must_use]
 pub fn reveal_delta_axis(view_start: f32, view_len: f32, node_start: f32, node_len: f32) -> f32 {
     let view_end = view_start + view_len;
     if node_len > view_len || node_start < view_start {
@@ -117,6 +121,7 @@ pub fn reveal_delta_axis(view_start: f32, view_len: f32, node_start: f32, node_l
 
 /// Scroll delta `(dx, dy)` that moves `node` into `view`, both in the same coordinate space.
 /// Scrolling by the delta moves the node's on-screen rectangle by `-delta`.
+#[must_use]
 pub fn reveal_delta(view: Rect, node: Rect) -> (f32, f32) {
     (
         reveal_delta_axis(view.x, view.width, node.x, node.width),

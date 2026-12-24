@@ -70,6 +70,7 @@ pub enum PaintCommand {
 }
 
 /// Viewport clip for a scrollable element: Some(rect) when either axis clips.
+#[must_use]
 pub fn scroll_clip(style: &Style, viewport: Rect) -> Option<Rect> {
     let clips_x = matches!(
         style.overflow_x,
@@ -84,6 +85,7 @@ pub fn scroll_clip(style: &Style, viewport: Rect) -> Option<Rect> {
 
 /// Scrollbar visibility for one axis: Scroll forces track, Auto shows only
 /// when content overflows, Visible/Hidden never paint scrollbars.
+#[must_use]
 pub fn scrollbar_visible(mode: Overflow, viewport_len: f32, content_len: f32) -> bool {
     match mode {
         Overflow::Scroll => true,
@@ -363,7 +365,7 @@ pub fn emit_scroll_chrome(
 
 fn apply_opacity(mut color: Color, opacity: f32) -> Color {
     let opacity = opacity.clamp(0.0, 1.0);
-    color.a = ((color.a as f32) * opacity).round() as u8;
+    color.a = ((f32::from(color.a)) * opacity).round() as u8;
     color
 }
 
@@ -382,12 +384,14 @@ pub fn root_corner_radius(document: &RuntimeDocument, interaction: InteractionSt
 }
 
 /// Corner radius in px clamped so it never exceeds half of either side.
+#[must_use]
 pub fn clamp_radius_px(width: u32, height: u32, radius: u32) -> u32 {
     radius.min(width / 2).min(height / 2)
 }
 
 /// Surface-shape pixels for an X Shape bounding mask: (width, height, radius)
 /// clamped so the radius never exceeds half the smallest side.
+#[must_use]
 pub fn surface_shape_pixels(width: u32, height: u32, radius: f32) -> (u32, u32, u32) {
     let clamped = clamp_radius_px(width, height, radius.round().max(0.0) as u32);
     (width.max(1), height.max(1), clamped)

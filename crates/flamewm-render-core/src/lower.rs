@@ -78,6 +78,7 @@ pub enum Visible {
 /// rounding after device scaling. Treating that as a partial cut would drop its corner radius.
 const EDGE_EPSILON: f32 = 0.01;
 
+#[must_use]
 pub fn same_rect(a: Rect, b: Rect) -> bool {
     (a.x - b.x).abs() <= EDGE_EPSILON
         && (a.y - b.y).abs() <= EDGE_EPSILON
@@ -86,6 +87,7 @@ pub fn same_rect(a: Rect, b: Rect) -> bool {
 }
 
 /// Overlap of two rects, or `None` when they do not share area.
+#[must_use]
 pub fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let x1 = a.x.max(b.x);
     let y1 = a.y.max(b.y);
@@ -107,6 +109,7 @@ pub fn stack_bounds(stack: &[Rect]) -> Option<Rect> {
 }
 
 /// Classifies `rect` against the clip stack. An empty stack leaves it whole.
+#[must_use]
 pub fn visible_under(rect: Rect, stack: &[Rect]) -> Visible {
     visible_under_bounds(rect, stack.is_empty(), stack_bounds(stack))
 }
@@ -224,6 +227,7 @@ fn stroke_op(
 }
 
 /// Device rect of a node backdrop, clipped to the scene.
+#[must_use]
 pub fn node_backdrop_clip(
     rect: (i32, i32, u32, u32),
     scene: (u32, u32),

@@ -290,8 +290,23 @@ pub(super) enum StampDamage {
 /// Outcome of a stamp that still matches.
 pub(super) struct StampMatch {
     /// Damage that missed every region and was therefore ignored. A later consumer covering it
-    /// must recapture.
+    /// must recapture. Only the tests read it; the renderer needs the match alone.
+    #[cfg(test)]
     pub(super) ignored: Vec<Rectangle<i32, Physical>>,
+}
+
+impl StampMatch {
+    #[cfg(test)]
+    fn from_matched(matched: SampledMatch) -> Self {
+        Self {
+            ignored: matched.ignored.into_iter().map(|(rect, _)| rect).collect(),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn from_matched(_: SampledMatch) -> Self {
+        Self {}
+    }
 }
 
 /// The rectangle described by a [`StampRect`].
@@ -333,9 +348,7 @@ pub(super) fn stamp_matches_damage(
         current.map(|(rect, commit)| (rect, commit, 0)),
         damage_since,
     )?;
-    Some(StampMatch {
-        ignored: matched.ignored.into_iter().map(|(rect, _)| rect).collect(),
-    })
+    Some(StampMatch::from_matched(matched))
 }
 
 /// A region the desktop capture is read in, and the scene position of the surface that reads it.
@@ -461,6 +474,7 @@ pub(super) struct PendingDamage {
 
 impl PendingDamage {
     /// Adds ignored damage at scene position 0, which every sampler reaches.
+    #[cfg(test)]
     pub(super) fn add(&mut self, damage: Rectangle<i32, Physical>) {
         self.add_at(damage, 0);
     }
@@ -527,11 +541,13 @@ impl PendingDamage {
     }
 
     /// Whether any pending damage intersects `region`, as a plain region (every position reaches).
+    #[cfg(test)]
     pub(super) fn overlaps(&self, region: Rectangle<i32, Physical>) -> bool {
         self.overlaps_at(region, 0)
     }
 
     /// Whether any pending damage intersects any of `regions`, as plain regions.
+    #[cfg(test)]
     pub(super) fn overlaps_any(&self, regions: &[Rectangle<i32, Physical>]) -> bool {
         regions.iter().any(|region| self.overlaps(*region))
     }
@@ -1791,9 +1807,7 @@ fn desktop_consumer_regions(state: &State, size: Size<i32, Physical>, regions: &
         z += 1;
         match item {
             SceneItem::Managed(id) if titlebars_read_desktop => {
-                let Some(managed) = state.model.get(id) else {
-                    return None;
-                };
+                let managed = state.model.get(id)?;
                 if managed.decorated() {
                     let frame = managed.frame();
                     push_sampled(
@@ -1804,9 +1818,7 @@ fn desktop_consumer_regions(state: &State, size: Size<i32, Physical>, regions: &
                 }
             }
             SceneItem::Unmanaged(index) => {
-                let Some(entry) = state.unmanaged.get(index) else {
-                    return None;
-                };
+                let entry = state.unmanaged.get(index)?;
                 if unmanaged_reads_desktop(
                     entry.below,
                     entry.strut.is_some(),
@@ -1931,7 +1943,7 @@ pub(crate) fn refresh_desktop_backdrop(
         return Ok(());
     }
     // A capture is already in flight. The stale desktop stays on screen until it lands.
-    if PENDING_CAPTURE.with_borrow(|slot| slot.is_some()) {
+    if PENDING_CAPTURE.with_borrow(Option::is_some) {
         return Ok(());
     }
     // Throttled: keep the stale capture and wake once the window reopens, so the final state lands.
@@ -2009,29 +2021,26 @@ fn start_capture(
         commits,
         cost: Duration::ZERO,
     };
-    match issue_reduced_gpu(renderer, &mut texture, dims) {
-        Ok(readback) => {
-            // GL keeps the queued readbacks ordered ahead of any later render into `texture`.
-            state.decorations.borrow_mut().scratch = Some((dims, texture));
-            meta.cost = started.elapsed();
-            let ready = readback.ready();
-            PENDING_CAPTURE.with_borrow_mut(|slot| {
-                *slot = Some(PendingCapture::Readback { readback, meta });
-            });
-            if ready {
-                advance_readback(renderer, state)?;
-            } else {
-                schedule_fence_poll(state);
-            }
+    if let Ok(readback) = issue_reduced_gpu(renderer, &mut texture, dims) {
+        // GL keeps the queued readbacks ordered ahead of any later render into `texture`.
+        state.decorations.borrow_mut().scratch = Some((dims, texture));
+        meta.cost = started.elapsed();
+        let ready = readback.ready();
+        PENDING_CAPTURE.with_borrow_mut(|slot| {
+            *slot = Some(PendingCapture::Readback { readback, meta });
+        });
+        if ready {
+            advance_readback(renderer, state)?;
+        } else {
+            schedule_fence_poll(state);
         }
-        Err(_) => {
-            // No GPU readback here: blur on this thread, as the capture did before.
-            let stored = read_reduced_cpu(renderer, &mut texture, dims, clock)?;
-            state.decorations.borrow_mut().scratch = Some((dims, texture));
-            let pixels = blur_reduced(stored, stored_size(dims), blur_percent);
-            meta.cost = started.elapsed();
-            install_capture(state, meta, pixels);
-        }
+    } else {
+        // No GPU readback here: blur on this thread, as the capture did before.
+        let stored = read_reduced_cpu(renderer, &mut texture, dims, clock)?;
+        state.decorations.borrow_mut().scratch = Some((dims, texture));
+        let pixels = blur_reduced(stored, stored_size(dims), blur_percent);
+        meta.cost = started.elapsed();
+        install_capture(state, meta, pixels);
     }
     clock.split("store");
     Ok(())
@@ -2151,7 +2160,7 @@ mod pending_damage_tests {
         assert_eq!(pending.bounds, None, "still exact at the bound");
         pending.add(rect(1000, 0, 5, 5));
         assert_eq!(pending.bounds, Some(rect(0, 0, 1005, 5)));
-        assert!(pending.rects.is_empty());
+        assert_eq!(pending.rects.len(), 0);
         // The box covers the gap, so this recaptures although no exact rect is hit: it can only
         // over-approximate, never miss the new damage.
         assert!(pending.overlaps(rect(500, 0, 1, 1)));
