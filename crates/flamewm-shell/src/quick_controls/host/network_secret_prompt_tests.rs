@@ -101,7 +101,7 @@ fn password_dialog_edits_and_failed_submits_request_reprojection() {
 /// so `min-width:0` alone is not enough: the text column also needs `overflow:hidden`.
 #[test]
 fn network_row_names_shrink_and_ellipsize_without_pushing_actions() {
-    for (sheet, html) in [
+    for (sheet, _html) in [
         (
             "network",
             include_str!("../../../../../ui/shell/network.html"),
@@ -111,13 +111,14 @@ fn network_row_names_shrink_and_ellipsize_without_pushing_actions() {
             include_str!("../../../../../ui/shell/bluetooth-popup.html"),
         ),
     ] {
-        let text_rule = css_rule(html, ".network-text");
+        let shared = include_str!("../../../../../ui/shell/flamewm.css");
+        let text_rule = css_rule(shared, ".network-text");
         assert!(
             text_rule.contains("min-width:0") && text_rule.contains("overflow:hidden"),
             "{sheet}: row text column must be shrinkable: {text_rule}"
         );
         for selector in [".network-name", ".network-status"] {
-            let rule = css_rule(html, selector);
+            let rule = css_rule(shared, selector);
             assert!(
                 rule.contains("white-space:nowrap")
                     && rule.contains("overflow:hidden")

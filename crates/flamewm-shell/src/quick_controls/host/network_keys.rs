@@ -125,7 +125,7 @@ mod tests {
                 "slot {slot}"
             );
         }
-        assert!(html.contains(
+        assert!(include_str!("../../../../../ui/shell/flamewm.css").contains(
             ".network-row { width:100%; height:48px; box-sizing:border-box; display:flex; align-items:center; gap:10px; padding:0px var(--sp-3); background:transparent; border:1px solid transparent;"
         ));
     }

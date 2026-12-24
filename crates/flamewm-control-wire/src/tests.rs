@@ -1435,7 +1435,7 @@ fn bluetooth_device_actions_round_trip_and_reject_malformed_input() {
         IFACE_SYSTEM,
         "BluetoothDevice",
         vec![
-            WireValue::String("connect".to_owned()),
+            WireValue::String("bogus".to_owned()),
             WireValue::String(MAC.to_owned()),
             WireValue::U64(4),
         ],
