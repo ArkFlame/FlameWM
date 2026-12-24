@@ -1,9 +1,10 @@
 //! WM-side client for the `flamewm-audio-helper` process.
 //!
 //! The helper owns libpulse. This client spawns it on the first audio command, keeps its stdin
-//! for requests, and forwards decoded snapshot events from a reader thread. The helper exits after
-//! an idle period. The reader thread reaps the child when its stdout closes, and every send reaps
-//! an already-exited child before deciding whether to respawn, so no zombie outlives its helper.
+//! for requests, and forwards decoded snapshot events from a reader thread. The helper remains
+//! subscribed while idle and exits when stdin closes. The reader thread reaps the child when its
+//! stdout closes, and every send reaps an already-exited child before deciding whether to respawn,
+//! so no zombie outlives its helper.
 //!
 //! The window manager also sends one `get` at startup, so the helper is started once before the
 //! first user action; that is the only eager spawn.
@@ -531,7 +532,7 @@ fn read_events(
             Err(_) => decoder = SnapshotDecoder::default(),
         }
     }
-    // stdout closed: the helper exited (idle timeout or crash), or closed its own stdout. This
+    // stdout closed: the helper exited or closed its own stdout. This
     // reader thread takes the child of its own session only (a newer session has a different id
     // and is left alone), kills it so the wait is bounded, and collects the status here. The
     // status is always known, so a crash always arms the retry window; no detached reaper thread
@@ -555,7 +556,7 @@ fn read_events(
     let Ok(status) = child.wait() else {
         return;
     };
-    // An idle exit is a normal success and hides nothing.
+    // A successful exit hides nothing.
     if status.success() {
         return;
     }
