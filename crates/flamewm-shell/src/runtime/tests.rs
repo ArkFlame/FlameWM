@@ -824,13 +824,45 @@ fn task_menu_move_row_sends_the_window_to_the_next_screen() {
             output: flamewm_api::OutputId::new("B"),
         })
     );
-    // A stale menu revision is refused like every other task row.
-    let stale = ContextMenuState {
+    // A moved panels revision (another window opened while the menu was up) still acts on
+    // the live target, with the current revision for the fenced requests.
+    let moved = ContextMenuState {
         revision: 6,
         ..menu
     };
     assert_eq!(
-        runtime.context_menu_request_for_action("task.menu.move-output", Some(&stale)),
+        runtime.context_menu_request_for_action("task.menu.move-output", Some(&moved)),
+        Some(ControlRequest::MoveWindowToOutput {
+            window: win_ref(1),
+            output: flamewm_api::OutputId::new("B"),
+        })
+    );
+}
+
+#[test]
+fn task_close_survives_a_moved_panels_revision_and_drops_a_gone_window() {
+    let mut runtime = ShellRuntime::new(task_slot_snapshot(&["A"]));
+    runtime.select_panel_output(flamewm_api::OutputId::new("A"));
+    let target = runtime.task_target_for_slot(0).unwrap();
+    let menu = ContextMenuState {
+        kind: ContextMenuKind::Task(target.id.clone()),
+        revision: 6,
+        output: Some(target.output.clone()),
+        interaction: None,
+        anchor: None,
+    };
+    // Revision 7 is the snapshot's; the menu opened at 6. Close still reaches the window.
+    assert_eq!(
+        runtime.context_menu_request_for_action("task.menu.close", Some(&menu)),
+        Some(ControlRequest::CloseWindow(win_ref(1)))
+    );
+
+    // Once the window itself is gone the entry no longer resolves, so Close is a no-op.
+    let mut gone = task_slot_snapshot(&["A"]);
+    gone.windows.clear();
+    let runtime = ShellRuntime::new(gone);
+    assert_eq!(
+        runtime.context_menu_request_for_action("task.menu.close", Some(&menu)),
         None
     );
 }

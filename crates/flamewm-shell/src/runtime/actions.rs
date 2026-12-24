@@ -28,9 +28,10 @@ impl ShellRuntime {
         let menu = menu?;
         match &menu.kind {
             ContextMenuKind::Task(id) => {
-                if self.snapshot.panels.revision != menu.revision {
-                    return None;
-                }
+                // Resolve the entry against the current snapshot, not the revision the menu
+                // opened at: any window opening or closing (qmmp's playlist or EQ window)
+                // moves the panels revision, and a row must still act while its target lives.
+                // `TaskEntryId` carries the window generation, so a recycled window never matches.
                 let row = action.strip_prefix("task.menu.")?;
                 let entry = self
                     .snapshot
@@ -89,14 +90,15 @@ impl ShellRuntime {
                 }
             }
             ContextMenuKind::TaskOverflow { entries } => {
-                if self.snapshot.panels.revision != menu.revision {
-                    return None;
-                }
+                // Same rule as the task rows: the window must still be live, the panels revision
+                // may have moved since the menu opened.
                 let index: usize = action.strip_prefix("task.overflow.")?.parse().ok()?;
-                entries
-                    .get(index)?
-                    .window
-                    .map(ControlRequest::ActivateWindow)
+                let window = entries.get(index)?.window?;
+                self.snapshot
+                    .windows
+                    .iter()
+                    .any(|snapshot| snapshot.reference == window)
+                    .then_some(ControlRequest::ActivateWindow(window))
             }
             ContextMenuKind::Taskbar
             | ContextMenuKind::StatusIndicator { .. }
