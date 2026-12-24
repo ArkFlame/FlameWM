@@ -1,3 +1,13 @@
+## 0.2.63 — issues #489–#499
+
+- ARK AI has a ChatGPT-style conversation and composer layout; long replies scroll and wrap at words (#499).
+- New AI Usage switch turns the feature off completely (#497); the usage popup resizes after content refreshes (#493).
+- Weather popup fits its content, uses coloured icons and shows attribution in Settings (#496).
+- Bluetooth popup matches the Wi-Fi list and shows device icons (#494); the Wi-Fi popup drops its empty bottom space (#492).
+- Liberation Sans is the default interface font (#495).
+- X11: fresh calendar backdrop, maximised windows stay maximised when dropped at the top, Start menu outline at 125% (#489–#491).
+- Refresh icon for the Installed Fonts rescan (#498).
+
 ## 0.2.62 — issues #469–#488
 
 - Wayland: pointer reaches secondary monitors, screencopy is no longer mirrored, minimize repaints at once (#471, #472, #488).
