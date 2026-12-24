@@ -1610,8 +1610,18 @@ mod tests {
         assert!(!cache.invalidated());
         cache.invalidate_stack();
         assert!(cache.invalidated());
-        let clean = CleanKey { rect: (0, 0, 100, 80), size: (25, 20), blur_percent: 40 };
-        assert!(!no_op_refresh(Some(clean), clean.rect, clean.size, clean.blur_percent, cache.invalidated()));
+        let clean = CleanKey {
+            rect: (0, 0, 100, 80),
+            size: (25, 20),
+            blur_percent: 40,
+        };
+        assert!(!no_op_refresh(
+            Some(clean),
+            clean.rect,
+            clean.size,
+            clean.blur_percent,
+            cache.invalidated()
+        ));
     }
 
     #[test]

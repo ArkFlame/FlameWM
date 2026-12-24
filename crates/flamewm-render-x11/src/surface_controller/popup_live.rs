@@ -110,7 +110,11 @@ impl SurfaceController {
                 }
                 if let Some(popup) = self.popup_live.get_mut(&id) {
                     popup.scene.invalidate_stack();
-                    if self.surfaces.get(&id).is_some_and(|surface| surface.popup_backdrop.is_some()) {
+                    if self
+                        .surfaces
+                        .get(&id)
+                        .is_some_and(|surface| surface.popup_backdrop.is_some())
+                    {
                         popup.refresh.invalidate(Instant::now());
                     }
                 }
