@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Set by the compositor from the Performance pref `adaptive_priority`. Off means launches are unchanged.
@@ -7,45 +6,21 @@ static APP_SCOPES: AtomicBool = AtomicBool::new(false);
 /// Per-process sequence for scope names; the name is unique for this WM process lifetime.
 static SCOPE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Result of the one-time `systemd-run --user --scope` probe, cached for the process lifetime.
-static SCOPE_PROBE: OnceLock<bool> = OnceLock::new();
-
 /// Enables or disables launching applications inside FlameWM-owned transient scopes.
-/// Enabling runs a one-time probe; scopes stay off when the user manager cannot create one.
+/// Enabling runs a one-time probe (shared with the session components); scopes stay off when the
+/// user manager cannot create one.
 pub fn set_app_scopes(enabled: bool) {
-    let usable = enabled && *SCOPE_PROBE.get_or_init(probe_scopes);
+    let usable = enabled && flamewm_session_core::session_scope::user_scopes_usable();
     APP_SCOPES.store(usable, Ordering::Release);
-}
-
-/// `systemd-run --user --scope -- /bin/true` exits 0 only when a transient scope can be created.
-/// The caller is the compositor, so a user manager that never answers must not hang it: the wait is
-/// bounded and a timeout counts as "not usable" (scopes stay off for this process).
-fn probe_scopes() -> bool {
-    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    let Ok(mut child) = std::process::Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--", "/bin/true"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let (verdict, answer) = std::sync::mpsc::channel();
-    // The waiter owns and reaps the child; after a timeout it simply finishes whenever systemd-run does.
-    let waiter = std::thread::Builder::new()
-        .name("flamewm-scope-probe".into())
-        .spawn(move || {
-            let _ = verdict.send(child.wait().is_ok_and(|status| status.success()));
-        });
-    waiter.is_ok() && answer.recv_timeout(PROBE_TIMEOUT).unwrap_or(false)
 }
 
 /// Builds `systemd-run --user --scope` around `command`, so the application is exec'd inside a new
 /// `flamewm-app-<pid>-<seq>.scope`. The compositor never moves a PID; systemd-run creates the scope
 /// before exec. Returns `None` (launch unchanged) when the pref is off or no user manager is present.
 fn scoped_command(command: &Command) -> Option<Command> {
-    if !APP_SCOPES.load(Ordering::Acquire) || !user_manager_present() {
+    if !APP_SCOPES.load(Ordering::Acquire)
+        || !flamewm_session_core::session_scope::user_manager_present()
+    {
         return None;
     }
     let seq = SCOPE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -67,15 +42,6 @@ fn scoped_command(command: &Command) -> Option<Command> {
         wrapped.current_dir(dir);
     }
     Some(wrapped)
-}
-
-/// True when systemd is the init and a user manager socket directory exists for this session.
-fn user_manager_present() -> bool {
-    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
-        return false;
-    };
-    std::path::Path::new("/run/systemd/system").is_dir()
-        && std::path::Path::new(&runtime).join("systemd").is_dir()
 }
 
 pub fn launch_argv(argv: &[String], options: &ApplicationLaunchOptions) -> FlameResult<()> {
