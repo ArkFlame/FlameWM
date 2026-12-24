@@ -30,6 +30,15 @@ pub struct Motion {
     pub time: u32,
 }
 
+/// Relative device motion is in global logical coordinates. The shared motion
+/// path constrains the result to the complete output layout and any capture.
+fn relative_motion_target(
+    base: smithay::utils::Point<f64, smithay::utils::Logical>,
+    motion: Motion,
+) -> smithay::utils::Point<f64, smithay::utils::Logical> {
+    (base.x + motion.dx, base.y + motion.dy).into()
+}
+
 impl MotionBatch {
     /// Adds one relative report; `time` is the newest timestamp in the batch.
     pub fn push(&mut self, dx: f64, dy: f64, udx: f64, udy: f64, time: u32) {
@@ -115,14 +124,10 @@ pub(super) fn apply_motion(state: &mut State, motion: Motion) {
     state.settle_lock_hint();
     // A captured-cursor owner that changed inside smithay's pointer dispatch re-syncs here.
     state.drain_capture_resync();
-    // Same absolute path as before batching: relative to the last applied position, clamped to the
-    // output. No lock is active here (checked above), so the cursor is the relative base; asking
-    // `relative_base` again repeated the constraint lookup on every motion.
-    let size = state.output_size;
-    let base = state.pointer;
-    let x = (base.x + motion.dx).clamp(0.0, f64::from((size.w - 1).max(0)));
-    let y = (base.y + motion.dy).clamp(0.0, f64::from((size.h - 1).max(0)));
-    state.on_motion_resolved((x, y).into(), motion.time, constrained);
+    // The primary output size is not the desktop bounds. Let on_motion_resolved
+    // constrain this point against the full layout, including negative origins.
+    let target = relative_motion_target(state.pointer, motion);
+    state.on_motion_resolved(target, motion.time, constrained);
 }
 
 pub(super) fn handle_input(
@@ -454,8 +459,35 @@ mod motion_batch_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{accel_profile, libinput_speed, pointer_input_at};
+    use super::{Motion, accel_profile, libinput_speed, pointer_input_at, relative_motion_target};
     use smithay::reexports::input::AccelProfile;
+
+    #[test]
+    fn relative_motion_crosses_primary_edges_into_other_outputs() {
+        use crate::{model::Rect, output_layout::clamp_point_to_layout};
+        let layout = [
+            Rect::new(0, 0, 100, 100),
+            Rect::new(100, 0, 80, 100),
+            Rect::new(-80, 0, 80, 100),
+        ];
+        for (base, dx, expected) in [
+            ((99.0, 40.0), 8.0, (107.0, 40.0)),
+            ((1.0, 40.0), -8.0, (-7.0, 40.0)),
+            ((107.0, 40.0), -12.0, (95.0, 40.0)),
+        ] {
+            let target = relative_motion_target(
+                base.into(),
+                Motion {
+                    dx,
+                    dy: 0.0,
+                    udx: dx,
+                    udy: 0.0,
+                    time: 0,
+                },
+            );
+            assert_eq!(clamp_point_to_layout(target.x, target.y, &layout), expected);
+        }
+    }
 
     /// The percent setting maps onto libinput's normalized range, with 0 as the device default.
     #[test]
