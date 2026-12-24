@@ -662,6 +662,9 @@ fn spawn_child(launch: &Launch, slave: &File) -> io::Result<Child> {
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("TERM_PROGRAM", "FlameWM")
+            // Startup notification belongs to the terminal window, not programs launched
+            // later from its shell.
+            .env_remove("DESKTOP_STARTUP_ID")
             // Session-supervisor bookkeeping belongs to the desktop child only; a user shell and
             // everything it launches must not inherit logout ownership (the WM strips these too).
             .env_remove("FLAMEWM_SESSION_SUPERVISOR_PID")

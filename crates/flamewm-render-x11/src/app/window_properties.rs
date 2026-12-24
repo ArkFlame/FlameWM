@@ -5,6 +5,35 @@
 
 use super::*;
 
+/// Forward the launcher's startup notification to the first normal window before mapping.
+/// Later windows in the same process must not reuse the original launch request.
+pub(super) fn set_startup_id(display: *mut Display, window: Window) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static USED: AtomicBool = AtomicBool::new(false);
+    let Ok(id) = std::env::var("DESKTOP_STARTUP_ID") else {
+        return;
+    };
+    if id.is_empty() || USED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let property = intern_atom(display, "_NET_STARTUP_ID");
+    let utf8 = intern_atom(display, "UTF8_STRING");
+    if property != 0 && utf8 != 0 {
+        unsafe {
+            replace_property(
+                display,
+                window,
+                property,
+                utf8,
+                8,
+                id.as_ptr(),
+                id.len() as c_int,
+            )
+        };
+    }
+}
+
 /// Dock strut owner: sets `_NET_WM_STRUT_PARTIAL` (authority) +
 /// `_NET_WM_STRUT` for dock windows from a root-space panel rect, or
 /// deletes both when the rect touches no root edge. Must run before the

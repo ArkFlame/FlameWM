@@ -68,7 +68,7 @@ pub(crate) use input::{pointer_button_from_raw, slider_value_from_pointer, wheel
 pub(crate) use window_properties::{
     apply_dock_strut, apply_pager_cells, apply_window_icon_geometry,
 };
-use window_properties::{set_window_identity, set_window_role};
+use window_properties::{set_startup_id, set_window_identity, set_window_role};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ImageCacheKey {
@@ -715,6 +715,9 @@ impl X11App {
             config.title.as_str(),
             config.identity.as_ref(),
         );
+        if config.role == X11WindowRole::Normal {
+            set_startup_id(display, window);
+        }
         set_window_role(display, window, config.role);
         if config.role == X11WindowRole::Dock {
             let (root_w, root_h) = display_extent(display, screen);
