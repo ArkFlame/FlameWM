@@ -326,8 +326,9 @@ impl SurfaceController {
                 .then(|| unsafe { window_title(display, child_return) })
                 .flatten();
             self.raw_press_observations.push(RawPressObservation {
-                x_root,
-                y_root,
+                // Root coordinates leave this crate in logical pixels (issue #501).
+                x_root: crate::device_scale::from_x(x_root),
+                y_root: crate::device_scale::from_x(y_root),
                 button: raw.detail as u32,
                 time_ms: raw.time as u64,
                 child_window_title: title,
@@ -341,9 +342,15 @@ impl SurfaceController {
                     && !slide_out_swallows_press(self.slides.kind(id.get()))
             })
             .map(|(id, instance)| {
+                // The press is raw X pixels and the scale is the document's (ui * device), so the
+                // popup rect is taken in X pixels too (issue #501).
+                let origin = (
+                    crate::device_scale::to_x(instance.origin.0),
+                    crate::device_scale::to_x(instance.origin.1),
+                );
                 (
                     *id,
-                    instance.origin,
+                    origin,
                     (instance.app.width, instance.app.height),
                     instance.document.ui_scale(),
                 )

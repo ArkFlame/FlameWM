@@ -218,6 +218,30 @@ pub fn text_from_bytes(bytes: &[u8]) -> String {
         .to_owned()
 }
 
+/// The XWayland device scale the compositor publishes as `_FLAMEWM_DEVICE_SCALE` (thousandths) on the
+/// root (issue #501). Absent or malformed means 1.0, so a plain X11 session is unchanged.
+fn root_device_scale(conn: &RustConnection, root: Window) -> f64 {
+    let read = || -> Option<f64> {
+        let atom = conn
+            .intern_atom(true, b"_FLAMEWM_DEVICE_SCALE")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        if atom == 0 {
+            return None;
+        }
+        let reply = conn
+            .get_property(false, root, atom, xproto::AtomEnum::CARDINAL, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        let thousandths = reply.value32()?.next()?;
+        (thousandths > 0).then(|| f64::from(thousandths) / 1000.0)
+    };
+    read().unwrap_or(1.0)
+}
+
 pub fn root_pointer(
     conn: &RustConnection,
     root: Window,
@@ -228,7 +252,12 @@ pub fn root_pointer(
         .map_err(FlameError::io)?
         .reply()
         .map_err(FlameError::io)?;
-    let point = Point::new(i32::from(reply.root_x), i32::from(reply.root_y));
+    // Root pointer in logical pixels, like the outputs it is matched against (issue #501).
+    let scale = root_device_scale(conn, root);
+    let point = Point::new(
+        (f64::from(reply.root_x) / scale).round() as i32,
+        (f64::from(reply.root_y) / scale).round() as i32,
+    );
     Ok(PointerPosition {
         root: point,
         output: outputs()?

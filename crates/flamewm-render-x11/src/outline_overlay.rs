@@ -89,7 +89,11 @@ impl OutlineOverlay {
         if parent == 0 {
             return Err("outline overlay requires a live parent window".to_string());
         }
-        let (width, height) = (size.0.max(1), size.1.max(1));
+        // Logical frame geometry; the window and its strips are device pixels (issue #501).
+        let (width, height) = (
+            crate::device_scale::to_x_u(size.0).max(1),
+            crate::device_scale::to_x_u(size.1).max(1),
+        );
         // SAFETY: the display is live per the caller contract; screen/visual come from it.
         let screen = unsafe { XDefaultScreen(display) };
         let visual = cached_argb32_visual(display, screen)
@@ -112,8 +116,8 @@ impl OutlineOverlay {
             XCreateWindow(
                 display,
                 parent,
-                origin.0,
-                origin.1,
+                crate::device_scale::to_x(origin.0),
+                crate::device_scale::to_x(origin.1),
                 width,
                 height,
                 0,
@@ -170,11 +174,21 @@ impl OutlineOverlay {
         if self.display.is_null() {
             return Err("outline overlay has no display".to_string());
         }
-        let (width, height) = (size.0.max(1), size.1.max(1));
+        let (width, height) = (
+            crate::device_scale::to_x_u(size.0).max(1),
+            crate::device_scale::to_x_u(size.1).max(1),
+        );
         if (width, height) != self.size || origin != self.origin {
             // SAFETY: the display is live (checked above) and both windows belong to it.
             unsafe {
-                XMoveResizeWindow(self.display, self.window, origin.0, origin.1, width, height)
+                XMoveResizeWindow(
+                    self.display,
+                    self.window,
+                    crate::device_scale::to_x(origin.0),
+                    crate::device_scale::to_x(origin.1),
+                    width,
+                    height,
+                )
             };
         }
         self.origin = origin;

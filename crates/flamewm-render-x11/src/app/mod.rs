@@ -32,6 +32,7 @@ use super::xshape::XShapeBridge;
 use super::*;
 use crate::external_drawable::match_argb32_visual;
 use crate::ffi::dynamic_library::DynamicLibrary;
+use crate::device_scale::{to_x, to_x_u};
 use crate::surface_controller::{RawPressSelection, xi_raw_press_opcode};
 use cursor::cursor_shape;
 use cursor_theme::{SurfaceCursor, share_surface_cursor};
@@ -574,9 +575,10 @@ impl X11App {
             .map_err(|_| "window title contains NUL".to_string())?;
         // A requested size larger than the screen (a small or scaled display) would only fail the
         // root-bounded backbuffer below, so the window starts at most screen-sized.
+        // Config sizes are logical; the window and the root clamp are device pixels (issue #501).
         let (root_w, root_h) = display_extent(display, screen);
-        let width = config.width.clamp(1, root_w.max(1));
-        let height = config.height.clamp(1, root_h.max(1));
+        let width = to_x_u(config.width).clamp(1, root_w.max(1));
+        let height = to_x_u(config.height).clamp(1, root_h.max(1));
         // Canonical scene creation: prefer a depth-32 TrueColor ARGB visual
         // validated by native/surface_format; fall back to the default visual
         // (opaque or shape-backed) only when no real alpha channel exists.
@@ -676,8 +678,8 @@ impl X11App {
             XCreateWindow(
                 display,
                 root,
-                x,
-                y,
+                to_x(x),
+                to_x(y),
                 width,
                 height,
                 0,
@@ -717,7 +719,16 @@ impl X11App {
         if config.role == X11WindowRole::Dock {
             let (root_w, root_h) = display_extent(display, screen);
             apply_dock_strut(
-                display, window, root_w, root_h, None, None, x, y, width, height,
+                display,
+                window,
+                root_w,
+                root_h,
+                None,
+                None,
+                to_x(x),
+                to_x(y),
+                width,
+                height,
             );
         }
         let gc = unsafe { XCreateGC(display, window, 0, ptr::null_mut()) };

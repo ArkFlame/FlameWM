@@ -2,6 +2,7 @@ use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::time::Instant;
 
 use super::*;
+use crate::device_scale::{from_x_u, to_x, to_x_u};
 use crate::native::cursor::DeferredNativeLibraryHandles;
 use crate::xinput::*;
 use crate::xlib::*;
@@ -353,7 +354,16 @@ impl SurfaceController {
             {
                 // Place off-edge before mapping so the first visible frame is the start frame.
                 let (x, y) = slide_origin(origin, size, config.edge, 0.0);
-                let status = unsafe { XMoveResizeWindow(display, window, x, y, size.0, size.1) };
+                let status = unsafe {
+                    XMoveResizeWindow(
+                        display,
+                        window,
+                        to_x(x),
+                        to_x(y),
+                        to_x_u(size.0),
+                        to_x_u(size.1),
+                    )
+                };
                 x_request_checked(status, "XMoveResizeWindow")?;
                 self.instance_mut(id)?.slide_drawn = Some((x, y));
                 emerging = Some(config.edge);
@@ -511,9 +521,11 @@ impl SurfaceController {
         // the transactional geometry commit (retained size -> backbuffer ->
         // window resize -> repaint); pure moves keep the retained size with
         // one XMoveResizeWindow.
+        // Caller sizes are logical; the window, backbuffer and strut are device pixels (issue #501).
+        let (device_width, device_height) = (to_x_u(width).max(1), to_x_u(height).max(1));
         let size_changed = {
             let instance = self.instance_ref(id)?;
-            width.max(1) != instance.app.width || height.max(1) != instance.app.height
+            device_width != instance.app.width || device_height != instance.app.height
         };
         let role_label = surface_role_label(self.surface_role(id)?);
         let span_trace = trace
@@ -530,15 +542,18 @@ impl SurfaceController {
             unsafe {
                 instance
                     .app
-                    .commit_geometry(&instance.document, width, height)
+                    .commit_geometry(&instance.document, device_width, device_height)
                     .map_err(mark_x_error)?
             };
         }
         let (w, h) = (instance.app.width, instance.app.height);
-        let status = unsafe { XMoveResizeWindow(display, instance.app.window, x, y, w, h) };
+        let (device_x, device_y) = (to_x(x), to_x(y));
+        let status = unsafe {
+            XMoveResizeWindow(display, instance.app.window, device_x, device_y, w, h)
+        };
         x_request_checked(status, "XMoveResizeWindow")?;
         if instance.role == SurfaceRole::Dock {
-            sync_dock_geometry(display, instance, x, y, w, h);
+            sync_dock_geometry(display, instance, device_x, device_y, w, h);
         }
         flush_checked(display)?;
         let origin_changed = instance.origin != (x, y);
@@ -559,18 +574,20 @@ impl SurfaceController {
         document: &RuntimeDocument,
         request: crate::WindowGeometry,
     ) -> Result<(), String> {
+        // The request is logical; the window and backbuffer are device pixels (issue #501).
+        let (width, height) = (to_x_u(request.width), to_x_u(request.height));
         let status = unsafe {
             XMoveResizeWindow(
                 app.display,
                 app.window,
-                request.x,
-                request.y,
-                request.width,
-                request.height,
+                to_x(request.x),
+                to_x(request.y),
+                width,
+                height,
             )
         };
         x_request_checked(status, "XMoveResizeWindow")?;
-        unsafe { app.commit_geometry(document, request.width, request.height) }
+        unsafe { app.commit_geometry(document, width, height) }
     }
 
     /// Moves every active slide to `now`: one native move per changed pixel, the exact anchored
@@ -683,10 +700,20 @@ impl SurfaceController {
                 continue;
             }
             let window = instance.app.window;
-            let size = (instance.app.width, instance.app.height);
+            // Slide offsets are logical; the window keeps its device-pixel size (issue #501).
+            let size = (from_x_u(instance.app.width), from_x_u(instance.app.height));
             let (x, y) = landing_frame_origin(instance.origin, size, active.edge, progress);
             if instance.slide_drawn != Some((x, y)) {
-                let status = unsafe { XMoveResizeWindow(display, window, x, y, size.0, size.1) };
+                let status = unsafe {
+                    XMoveResizeWindow(
+                        display,
+                        window,
+                        to_x(x),
+                        to_x(y),
+                        instance.app.width,
+                        instance.app.height,
+                    )
+                };
                 if let Err(error) = x_request_checked(status, "XMoveResizeWindow") {
                     // A finished entry is dropped (not retried) so a persistent failure cannot
                     // leave `motion_frame_timeout` returning zero; unfinished ones keep animating.

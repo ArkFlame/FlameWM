@@ -539,9 +539,10 @@ impl Session {
                 &raw mut mask,
             )
         };
+        // Logical like every surface the lock hit-tests (issue #501).
         (same_screen != 0).then_some(PointerState {
-            x: root_x,
-            y: root_y,
+            x: flamewm_ui_x11::from_x(root_x),
+            y: flamewm_ui_x11::from_x(root_y),
             mask,
         })
     }
