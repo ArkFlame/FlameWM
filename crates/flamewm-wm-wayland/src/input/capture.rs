@@ -1198,10 +1198,22 @@ mod tests {
     #[test]
     fn hidden_cursor_needs_the_pointer_and_the_keyboard_on_the_same_surface() {
         assert_eq!(owner(true, Some(GAME), Some(GAME)), Some(GAME));
-        assert_eq!(owner(true, Some(GAME), Some(DESKTOP)), None, "game unfocused");
+        assert_eq!(
+            owner(true, Some(GAME), Some(DESKTOP)),
+            None,
+            "game unfocused"
+        );
         assert_eq!(owner(true, Some(GAME), None), None, "no keyboard focus");
-        assert_eq!(owner(true, None, Some(GAME)), None, "pointer off every surface");
-        assert_eq!(owner(false, Some(GAME), Some(GAME)), None, "no hidden request");
+        assert_eq!(
+            owner(true, None, Some(GAME)),
+            None,
+            "pointer off every surface"
+        );
+        assert_eq!(
+            owner(false, Some(GAME), Some(GAME)),
+            None,
+            "no hidden request"
+        );
     }
 
     #[test]
@@ -1239,15 +1251,24 @@ mod tests {
     #[test]
     fn hidden_image_shows_only_with_an_owner_unless_the_kill_switch_is_off() {
         assert!(shows_hidden_cursor(true, true), "owner present, clamp on");
-        assert!(!shows_hidden_cursor(false, true), "no owner, clamp on: desktop cursor");
-        assert!(shows_hidden_cursor(false, false), "kill switch off: old behaviour");
+        assert!(
+            !shows_hidden_cursor(false, true),
+            "no owner, clamp on: desktop cursor"
+        );
+        assert!(
+            shows_hidden_cursor(false, false),
+            "kill switch off: old behaviour"
+        );
         assert!(shows_hidden_cursor(true, false));
     }
 
     #[test]
     fn constraint_is_released_only_when_active_and_no_longer_allowed() {
         assert!(constraint_must_release(true, false), "active, focus lost");
-        assert!(!constraint_must_release(true, true), "active, still allowed");
+        assert!(
+            !constraint_must_release(true, true),
+            "active, still allowed"
+        );
         assert!(!constraint_must_release(false, false), "nothing to release");
         assert!(!constraint_must_release(false, true));
     }
@@ -1256,8 +1277,14 @@ mod tests {
     fn every_surface_needs_the_keyboard_for_a_constraint() {
         // Managed window: focused window and keyboard.
         assert!(constraint_allowed_for(Some(true), true));
-        assert!(!constraint_allowed_for(Some(true), false), "focused but no keyboard");
-        assert!(!constraint_allowed_for(Some(false), true), "keyboard on a non-focused window");
+        assert!(
+            !constraint_allowed_for(Some(true), false),
+            "focused but no keyboard"
+        );
+        assert!(
+            !constraint_allowed_for(Some(false), true),
+            "keyboard on a non-focused window"
+        );
         // Unmanaged or layer surface: the keyboard alone decides. Before this fix it was always allowed.
         assert!(constraint_allowed_for(None, true));
         assert!(!constraint_allowed_for(None, false));
@@ -1267,10 +1294,13 @@ mod tests {
     fn switcher_or_lock_on_the_game_releases_its_constraint() {
         // Switcher open: `constraint_blocked_by_switcher` denies every surface, so an active lock must go.
         assert!(constraint_blocked_by_switcher(true, true));
-        let allowed_with_switcher = !constraint_blocked_by_switcher(true, true)
-            && constraint_allowed_for(Some(true), true);
+        let allowed_with_switcher =
+            !constraint_blocked_by_switcher(true, true) && constraint_allowed_for(Some(true), true);
         assert!(constraint_must_release(true, allowed_with_switcher));
         // Lock screen takes the keyboard: the game is no longer the focused window, so it is not allowed.
-        assert!(constraint_must_release(true, constraint_allowed_for(Some(false), false)));
+        assert!(constraint_must_release(
+            true,
+            constraint_allowed_for(Some(false), false)
+        ));
     }
 }
