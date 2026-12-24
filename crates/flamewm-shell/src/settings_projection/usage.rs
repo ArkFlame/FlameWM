@@ -81,4 +81,17 @@ mod tests {
         assert_eq!(providers.len(), 5);
         assert_eq!(interval, Duration::from_secs(300));
     }
+
+    #[test]
+    fn usage_requires_an_explicit_opt_in() {
+        use flamewm_api::settings::SettingValue;
+
+        let mut snapshot = SettingsSnapshot::new(1);
+        assert!(!usage_enabled(None));
+        assert!(!usage_enabled(Some(&snapshot)));
+        snapshot.values.insert("usage.enabled".into(), SettingValue::Boolean(true));
+        assert!(usage_enabled(Some(&snapshot)));
+        snapshot.values.insert("usage.enabled".into(), SettingValue::Boolean(false));
+        assert!(!usage_enabled(Some(&snapshot)));
+    }
 }
