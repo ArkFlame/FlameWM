@@ -91,6 +91,8 @@ pub struct Mirror {
     pub outputs: Vec<OutputSnapshot>,
     /// Native DRM outputs use connector IDs, while the nested output retains its slot ID.
     pub connector_output_ids: bool,
+    /// Native X pixels per compositor layout coordinate.
+    pub panel_coordinate_scale_percent: u16,
     /// Work area of each output in `outputs`, index-aligned by output id.
     pub work_areas: Vec<(OutputId, Rect)>,
     /// Advances exactly when `outputs` changes; the platform announces the new topology on it.

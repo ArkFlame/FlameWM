@@ -173,6 +173,9 @@ impl WorkspacePort for WaylandDesktop {
 }
 
 impl DisplayPort for WaylandDesktop {
+    fn panel_coordinate_scale_percent(&self) -> u16 {
+        self.mirror.borrow().panel_coordinate_scale_percent.max(100)
+    }
     fn display_snapshot(&self) -> FlameResult<DisplaySnapshot> {
         let mirror = self.mirror.borrow();
         Ok(DisplaySnapshot {

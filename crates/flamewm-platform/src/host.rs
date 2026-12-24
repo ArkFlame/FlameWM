@@ -162,7 +162,10 @@ impl<E: EnginePorts> PlatformHost<E> {
         let displays = self.displays.cached().cloned().ok_or_else(|| {
             FlameError::new(ErrorCode::InternalFailure, "display snapshot missing")
         })?;
-        self.panels.sync_outputs(&displays);
+        self.panels.sync_outputs_with_coordinate_scale(
+            &displays,
+            self.engine.panel_coordinate_scale_percent(),
+        );
         self.seed_persisted_panel_edges();
         self.panels
             .reconcile_taskbar_height(self.settings.current().effective().taskbar_height);
@@ -569,7 +572,10 @@ impl<E: EnginePorts> PlatformHost<E> {
             // Panel thickness is derived from the display scale at sync time, so re-run the
             // startup reconcile for outputs once scales have moved.
             if let Some(displays) = self.displays.cached().cloned() {
-                self.panels.sync_outputs(&displays);
+                self.panels.sync_outputs_with_coordinate_scale(
+                    &displays,
+                    self.engine.panel_coordinate_scale_percent(),
+                );
             }
         }
         if effects.taskbar_height

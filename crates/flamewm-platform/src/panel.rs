@@ -49,6 +49,8 @@ pub struct OutputPanel {
     pub output_rect: Rect,
     pub edge: PanelEdge,
     pub scale_percent: u16,
+    /// Native pixels per desktop-layout coordinate. Independent of UI scale.
+    pub coordinate_scale_percent: u16,
     pub logical_size: u16,
     pub frame: TaskbarFrame,
     /// `taskbar.enabled`. False: the bar reserves no strut or work area.
@@ -63,6 +65,7 @@ impl OutputPanel {
             output_rect,
             edge,
             scale_percent: effective_scale(scale_percent),
+            coordinate_scale_percent: 100,
             logical_size: DEFAULT_PANEL_LOGICAL_SIZE,
             frame: TaskbarFrame::default(),
             taskbar_enabled: true,

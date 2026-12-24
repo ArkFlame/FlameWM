@@ -10,6 +10,7 @@ pub mod start_surface;
 pub mod status_surface;
 use crate::popup_controller::POPUP_GAP;
 use crate::start::{self, StartCategory};
+use flamewm_api::PanelEdge;
 use flamewm_api::applications::{ApplicationLaunchOptions, DesktopApplication};
 use flamewm_api::display::DisplaySnapshot;
 use flamewm_api::panels::PanelsSnapshot;
@@ -18,21 +19,20 @@ use flamewm_api::shell_bootstrap::ShellBootstrapSnapshot;
 use flamewm_api::system::{SystemAction, SystemSnapshot};
 use flamewm_api::window::WindowSnapshot;
 use flamewm_api::workspace::WorkspaceSnapshot;
-use flamewm_api::PanelEdge;
 use flamewm_control_core::{ControlRequest, ControlResponse};
 use flamewm_control_dbus::ControlClient;
 use flamewm_control_wire::ControlSignal;
 use flamewm_platform::panel::{OutputPanel, TaskbarFrame};
 use flamewm_shell_core::popup::{
-    anchor_popover_rect, context_menu_rect, context_menu_size, panel_anchor, work_area_for_panel,
-    PopupRefusal,
+    PopupRefusal, anchor_popover_rect, context_menu_rect, context_menu_size, panel_anchor,
+    work_area_for_panel,
 };
 use flamewm_shell_core::start_surface_layout;
 use flamewm_ui_core::style::ShellMetrics;
 use flamewm_ui_x11::backdrop::DesktopSource;
 use flamewm_ui_x11::{
-    decode_document, DockEdge, GeometryTrace, SlideConfig, SurfaceConfig, SurfaceHandle,
-    SurfaceInputMode, SurfaceRole, SurfaceRuntime, UiBackendError, UiDocumentAccess, UiTemplate,
+    DockEdge, GeometryTrace, SlideConfig, SurfaceConfig, SurfaceHandle, SurfaceInputMode,
+    SurfaceRole, SurfaceRuntime, UiBackendError, UiDocumentAccess, UiTemplate, decode_document,
 };
 
 const PANEL_ARTIFACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-panel.rwr"));
@@ -390,11 +390,12 @@ impl PanelPlacementContext {
         display_generation: u64,
         panels_revision: u64,
     ) -> Self {
-        let work_area = work_area_for_panel(output.geometry, panel.geometry, panel.edge);
+        let layout_panel = panel_native_logical_rect(panel.geometry);
+        let work_area = work_area_for_panel(output.geometry, layout_panel, panel.edge);
         let start_layout = start_surface_layout(
             panel.output.clone(),
             output.geometry,
-            panel.geometry,
+            layout_panel,
             panel.edge,
             ShellMetrics::default(),
         );
@@ -733,11 +734,7 @@ struct PanelBackdrop {
 /// Start follows the Start motion; the task menu and media follow the popup slide.
 #[must_use]
 pub fn dismiss_animates(is_start: bool, start_motion: bool, popup_slide: bool) -> bool {
-    if is_start {
-        start_motion
-    } else {
-        popup_slide
-    }
+    if is_start { start_motion } else { popup_slide }
 }
 
 /// Whether a Start toggle-close animates out through `hide` (a configured motion). Without one,
@@ -757,18 +754,19 @@ fn create_panel_surface(
     } else {
         PANEL_VERTICAL_ARTIFACT
     };
+    let window = panel_native_logical_rect(panel_snapshot.window);
     let panel = create_drop_hover_surface(
         runtime,
         artifact,
         SurfaceConfig {
-            width: checked_size(panel_snapshot.window.width)?,
-            height: checked_size(panel_snapshot.window.height)?,
+            width: checked_size(window.width)?,
+            height: checked_size(window.height)?,
             title: "FlameWM panel".to_owned(),
             role: SurfaceRole::Dock,
             input: SurfaceInputMode::Interactive,
             initially_visible: panel_snapshot.visible,
-            x: panel_snapshot.window.x,
-            y: panel_snapshot.window.y,
+            x: window.x,
+            y: window.y,
         },
     )?;
     // The window is `logical * scale` device pixels tall while the bar is
@@ -799,6 +797,15 @@ fn create_panel_surface(
         Some(cleanup) => format!("{error}; {cleanup}"),
         None => error,
     })
+}
+
+/// SurfaceController accepts desktop-layout coordinates and converts them to X
+/// pixels using its device scale. Panel snapshots already contain native pixels.
+pub fn panel_native_logical_rect(rect: flamewm_api::Rect) -> flamewm_api::Rect {
+    flamewm_api::panels::logical_rect(
+        rect,
+        (flamewm_ui_x11::device_scale() * 100.0).round() as u16,
+    )
 }
 
 /// Native dock surface at `rect` (device px), hidden until projected. Mirrors `create_panel_surface`.

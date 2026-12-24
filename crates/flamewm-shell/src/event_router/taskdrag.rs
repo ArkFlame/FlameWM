@@ -49,7 +49,7 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         event_output: &flamewm_api::OutputId,
     ) -> bool {
-        use flamewm_shell::taskbar::tasks::drag::{along_strip, TaskDrag, TaskDragRelease};
+        use flamewm_shell::taskbar::tasks::drag::{TaskDrag, TaskDragRelease, along_strip};
         let action = event.action.action.as_str();
         if self.task_drag.is_some()
             && action == "keyboard.input"
@@ -308,11 +308,11 @@ impl ShellLoop {
             .outputs
             .iter()
             .any(|output| output.connected && output.geometry.contains(point))
-            || snapshot
-                .panels
-                .panels
-                .iter()
-                .any(|panel| panel.visible && panel.geometry.contains(point))
+            || snapshot.panels.panels.iter().any(|panel| {
+                panel.visible
+                    && flamewm_shell::runtime::panel_native_logical_rect(panel.geometry)
+                        .contains(point)
+            })
         {
             return false;
         }

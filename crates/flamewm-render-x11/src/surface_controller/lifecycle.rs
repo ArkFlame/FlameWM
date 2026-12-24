@@ -8,6 +8,9 @@ impl SurfaceController {
             if display.is_null() {
                 return Err("XOpenDisplay failed; DISPLAY is unset or unreachable".to_string());
             }
+            // Read the compositor's native scale before any caller converts
+            // panel geometry or creates its first surface.
+            crate::device_scale::refresh(display);
             install_x_io_error_handler();
             install_x_protocol_error_handler();
             crate::xlib::return_large_frees_to_system();
