@@ -215,6 +215,12 @@ where
         };
         // Flush once per reactor turn.
         conn.flush()?;
+        // A request handled earlier in this turn must not park the loop until
+        // another input arrives. The usual bus callback also checks below.
+        if flamewm_x11_desktop::take_session_logout_request() {
+            wm.window_config.borrow_mut().flush_now();
+            return Ok(());
+        }
         // Blocking wait: woken by X, provider, audio, or profiler sources.
         reactor.borrow_mut().dispatch(wait)?;
         // The control reply is sent by the reactor callback before it returns.

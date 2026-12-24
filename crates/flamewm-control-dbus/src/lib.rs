@@ -113,6 +113,17 @@ impl ControlServer {
         self.pump.is_connected()
     }
 
+    /// Flush the final method reply before the session owner exits. A stalled
+    /// bus must never prevent logout.
+    pub fn flush_before_logout(&self) {
+        const DEADLINE: Duration = Duration::from_millis(100);
+        match self.pump.flush_outgoing(DEADLINE) {
+            Ok(true) => {}
+            Ok(false) => eprintln!("flamewm: logout reply flush timed out"),
+            Err(error) => eprintln!("flamewm: logout reply flush failed: {error}"),
+        }
+    }
+
     /// Attaches the WM's resource status publisher for `ResourceScheduler.Status`.
     #[must_use]
     pub fn with_resource_status(mut self, publisher: StatusPublisher) -> Self {
