@@ -1,7 +1,8 @@
 //! Audio helper: owns the `PulseAudio` connection for the window manager.
 //!
-//! Reads requests on stdin and writes snapshot blocks on stdout. It exits when stdin closes or
-//! when no request arrives for `IDLE_EXIT`; the window manager respawns it on the next request.
+//! Reads requests on stdin and writes snapshot blocks on stdout. It exits when
+//! its owner closes stdin. The connection stays subscribed while idle so
+//! device hotplug updates reach the window manager without a user action.
 
 mod session;
 
@@ -22,8 +23,6 @@ use flamewm_integrations_linux::audio_protocol::{AudioRequest, encode_snapshot, 
 use flamewm_integrations_linux::pulse::PulseAdapter;
 
 use session::{Backend, READY_WAIT, Requests, serve};
-
-const IDLE_EXIT: Duration = Duration::from_secs(60);
 
 /// Stdout plus the last block actually written. Every publish path (subscription callback,
 /// request reconcile, absence record) goes through [`publish`], so comparing against `last` never
@@ -148,6 +147,23 @@ impl RequestQueue {
 }
 
 impl Requests for RequestQueue {
+    fn recv(&self) -> Result<String, RecvTimeoutError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(line) = state.lines.pop_front() {
+                self.changed.notify_one();
+                return Ok(line);
+            }
+            if state.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError> {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -282,7 +298,7 @@ fn main() -> ExitCode {
         &adapter,
         &*requests,
         &|snapshot| publish(&stdout, snapshot),
-        IDLE_EXIT,
+        None,
         READY_WAIT,
     );
     requests.close(true);
