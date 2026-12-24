@@ -8,7 +8,7 @@
 use super::{START_MENU_FAVORITE_ACTION, START_MENU_PROPERTIES_ACTION};
 use crate::runtime::{ContextMenuKind, ContextMenuState, ShellSnapshot};
 use crate::taskbar::context_menu::{
-    TASK_OVERFLOW_MENU_ROWS, task_menu_for_entry, taskbar_menu, workspace_menu,
+    task_menu_for_entry, taskbar_menu, workspace_menu, TASK_OVERFLOW_MENU_ROWS,
 };
 use crate::tray_host::{TRAY_MENU_ACTION_PREFIX, TRAY_MENU_ROWS};
 

@@ -245,7 +245,7 @@ pub(super) fn mark_menu_row(
 
 #[cfg(test)]
 mod tests {
-    use super::{DISABLED_ROW_OPACITY, project_context_menu};
+    use super::{project_context_menu, DISABLED_ROW_OPACITY};
     use crate::runtime::{ContextMenuKind, ContextMenuState, ShellSnapshot};
     use crate::test_recorder::{NullDocument, Recording};
     use flamewm_api::settings::SettingsSnapshot;
