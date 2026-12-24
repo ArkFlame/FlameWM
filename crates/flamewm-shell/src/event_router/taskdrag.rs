@@ -49,7 +49,7 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         event_output: &flamewm_api::OutputId,
     ) -> bool {
-        use flamewm_shell::taskbar::tasks::drag::{TaskDrag, TaskDragRelease, along_strip};
+        use flamewm_shell::taskbar::tasks::drag::{along_strip, TaskDrag, TaskDragRelease};
         let action = event.action.action.as_str();
         if self.task_drag.is_some()
             && action == "keyboard.input"

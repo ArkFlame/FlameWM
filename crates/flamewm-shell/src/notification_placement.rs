@@ -6,8 +6,8 @@ use flamewm_shell_core::popup::work_area_for_panel;
 use flamewm_shell::runtime::panel_ui_scale;
 
 use super::{
-    NOTIFICATION_CENTER_HEIGHT, NOTIFICATION_CENTER_WIDTH, NOTIFICATION_COMPACT_HEIGHT,
-    NOTIFICATION_HEIGHT, NOTIFICATION_WIDTH, ShellSnapshot,
+    ShellSnapshot, NOTIFICATION_CENTER_HEIGHT, NOTIFICATION_CENTER_WIDTH,
+    NOTIFICATION_COMPACT_HEIGHT, NOTIFICATION_HEIGHT, NOTIFICATION_WIDTH,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
