@@ -1210,7 +1210,30 @@ pub fn resolve_with_refresh<T>(
     // Refresh failure keeps the snapshot; the retry below reports the miss.
     let _ = shared.refresh_if_dirs_changed(dirs);
     let refreshed = shared.current();
-    resolve(refreshed.find(app)?)
+    match refreshed.find(app) {
+        Ok(entry) => resolve(entry),
+        Err(error) if app.as_str() == "flamewm-settings.desktop" => {
+            // Start always offers the built-in Settings row, including when its installed
+            // desktop file is absent or filtered from the catalog. Keep that row launchable
+            // through the same compositor launch path as installed entries.
+            // The installed entry's TryExec filters menu visibility. For this built-in
+            // fallback let the actual spawn report a missing executable.
+            let desktop = include_str!("../../../packaging/flamewm-settings.desktop")
+                .lines()
+                .filter(|line| !line.starts_with("TryExec="))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let entry = DesktopEntry::from_text(
+                std::path::Path::new("flamewm-settings.desktop"),
+                &desktop,
+            )?;
+            match entry {
+                Some(entry) => resolve(&entry),
+                None => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Same launch-time lookup with explicit inputs, so tests can exercise the public path
@@ -1702,6 +1725,32 @@ mod discovery_cache_tests {
         })
         .expect("nested install must be visible to launch-time lookup");
         assert_eq!(after, "Fresh");
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn builtin_settings_row_resolves_without_an_installed_desktop_file() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_dir();
+        let dirs = vec![root.clone()];
+        let shared = SharedApplicationCatalog::new(ApplicationCatalog::from_dirs(&dirs).unwrap());
+        let id = DesktopAppId::new("flamewm-settings.desktop");
+        let argv = with_application_entry_in(&shared, &dirs, &id, |entry| {
+            entry.argv(&ApplicationLaunchOptions::default())
+        })
+        .expect("built-in Settings remains launchable");
+        assert_eq!(argv, vec!["flamewm-settings".to_owned()]);
+        assert!(
+            with_application_entry_in(
+                &shared,
+                &dirs,
+                &DesktopAppId::new("missing.desktop"),
+                |_| Ok(())
+            )
+            .is_err()
+        );
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
