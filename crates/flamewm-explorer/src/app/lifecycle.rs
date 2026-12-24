@@ -3,6 +3,12 @@ use super::scroll::spawn_hidden_grace;
 use flamewm_explorer::{places, places_quick};
 
 impl ExplorerApp {
+    /// Reads the Mouse double-click window from the snapshot; the same reader the desktop and finder use.
+    pub(crate) fn apply_double_click(&mut self, snapshot: &SettingsSnapshot) {
+        self.double_click =
+            Duration::from_millis(flamewm_api::pointer_controls::double_click_ms(snapshot));
+    }
+
     /// Applies the snapshot's icon theme, resolved from `iconTheme` and `appearance` exactly as the
     /// shell and desktop do, so a dark appearance loads the dark Breeze set. The generation advances
     /// only when the effective theme name changes, so unrelated settings never purge caches or
@@ -72,6 +78,9 @@ impl ExplorerApp {
             icon_theme_generation: 0,
             window: (WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32),
             last_click: None,
+            double_click: Duration::from_millis(u64::from(
+                flamewm_api::settings::DEFAULT_DOUBLE_CLICK_MS,
+            )),
             progress: None,
             job_view: None,
             job_view_tried: false,

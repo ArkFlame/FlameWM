@@ -508,14 +508,25 @@ pub(crate) fn handle_item(
     Ok(())
 }
 
-/// Single click selects only. A second press on the same item within
-/// 500ms and 4px opens; any drag cancels the chain. No single-click timer.
+/// Single click selects only. A second press on the same item within the
+/// Mouse double-click time and 4px opens; any drag cancels the chain. No single-click timer.
 pub(crate) fn double_click_pressed(state: &DesktopState, id: &str, x: f32, y: f32) -> bool {
     let Some(previous) = state.last_click.as_ref() else {
         return false;
     };
     let delta_ms = previous.at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-    double_click_opens(&previous.id, previous.x, previous.y, 0, id, x, y, delta_ms)
+    let timeout_ms = flamewm_api::pointer_controls::double_click_ms(&state.settings);
+    double_click_opens(
+        &previous.id,
+        previous.x,
+        previous.y,
+        0,
+        id,
+        x,
+        y,
+        delta_ms,
+        timeout_ms,
+    )
 }
 
 pub(crate) fn open_item(state: &DesktopState, index: usize) -> Result<(), String> {

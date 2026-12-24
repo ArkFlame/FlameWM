@@ -66,7 +66,6 @@ const GRID_COLUMNS: usize = 4;
 /// Duplicate groups shown by the duplicates dialog.
 const DUPLICATE_SLOTS: usize = 6;
 const QUERY_LIMIT: usize = 256;
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const PLACEHOLDER_INTERVAL: Duration = Duration::from_secs(5);
 const PLACEHOLDERS: [&str; 4] = [
     "Search everything",
