@@ -255,7 +255,7 @@ pub(crate) mod wlr_output_power {
 use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    BufferAssignment, CompositorHandler, CompositorState, RectangleKind, RegionAttributes,
+    BufferAssignment, CompositorHandler, CompositorState, Damage, RectangleKind, RegionAttributes,
     SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_children,
     get_parent, get_role, with_states, with_surface_tree_upward,
 };
@@ -285,11 +285,13 @@ use smithay::wayland::shell::xdg::{
     XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
+use smithay::wayland::viewporter::ViewportCachedState;
 use std::os::fd::OwnedFd;
 
 use crate::model::{Mode, ResizeEdge};
 use crate::state::{
-    Grab, Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget, State,
+    CommitDamage, Grab, Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget,
+    State, note_commit_damage,
 };
 
 /// Bound on popups tracked under one root surface. Smithay's `PopupManager::find_popup`
@@ -522,6 +524,13 @@ impl CompositorHandler for State {
                     self.window_wl_surface(id)
                         .is_some_and(|root| root.id() == surface.id())
                 });
+            // Only a pixel-window commit can be scoped by its damage; any other commit makes the next
+            // paint's fast-path check fall back to the whole rect (it refuses on a non-pixel scene anyway).
+            note_commit_damage(if pixel_window.is_some() {
+                work.damage
+            } else {
+                CommitDamage::Unknown
+            });
             self.invalidate_commit(
                 pixel_window,
                 Invalidation {
@@ -767,6 +776,22 @@ struct CommitPixels {
     children: bool,
     /// Opaque/input region, transform, scale or buffer offset changed with no damage.
     state: bool,
+    /// The root surface's own damage, in surface-local pixels (subsurface damage is excluded).
+    damage: CommitDamage,
+}
+
+/// One damage entry as surface-local pixels. A buffer-space rect maps to the surface only with unit
+/// buffer scale, normal transform and no viewport; otherwise it is `Unknown`, which is conservative.
+fn damage_as_surface(damage: &Damage, unscaled: bool) -> CommitDamage {
+    let (x, y, w, h) = match damage {
+        Damage::Surface(rect) => (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
+        Damage::Buffer(rect) if unscaled => (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h),
+        Damage::Buffer(_) => return CommitDamage::Unknown,
+    };
+    if w <= 0 || h <= 0 {
+        return CommitDamage::Unknown;
+    }
+    CommitDamage::Rect((x, y, w, h))
 }
 
 impl CommitPixels {
@@ -815,6 +840,19 @@ fn commit_changes_pixels(surface: &WlSurface) -> CommitPixels {
             let mut seen = found.get();
             seen.content |= attrs.buffer.is_some() || !attrs.damage.is_empty();
             seen.frame |= !attrs.frame_callbacks.is_empty();
+            if _child.id() == surface.id() {
+                // The root's own damage is the only pixel rect the fast path can scope. The walk visits the
+                // root first, so this runs before the early stop below.
+                let mut viewport = states.cached_state.get::<ViewportCachedState>();
+                let vp = viewport.current();
+                let unscaled = attrs.buffer_scale == 1
+                    && attrs.buffer_transform == WlTransform::Normal
+                    && vp.src.is_none()
+                    && vp.dst.is_none();
+                seen.damage = attrs.damage.iter().fold(seen.damage, |acc, damage| {
+                    acc.union(damage_as_surface(damage, unscaled))
+                });
+            }
             drop(guard);
 
             let now = surface_facts(states);
@@ -2878,6 +2916,7 @@ mod tests {
             frame: true,
             children: true,
             state: true,
+            damage: CommitDamage::Empty,
         };
         assert_eq!(
             classify_commit(content, false, true, true),
@@ -2886,7 +2925,8 @@ mod tests {
     }
 
     use super::{
-        layer_popup_target_bounds, nested_popup_target_bounds, popup_geometry, popup_target_bounds,
+        CommitDamage, layer_popup_target_bounds, nested_popup_target_bounds, popup_geometry,
+        popup_target_bounds,
     };
     use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::{
         Anchor, ConstraintAdjustment, Gravity,
@@ -2990,5 +3030,39 @@ mod tests {
             geometry,
             Rectangle::new((1000, 1000).into(), (100, 100).into())
         );
+    }
+}
+
+#[cfg(test)]
+mod commit_damage_mapping_tests {
+    use super::{CommitDamage, Damage, damage_as_surface};
+    use smithay::utils::{Buffer, Logical, Rectangle};
+
+    #[test]
+    fn surface_damage_maps_directly() {
+        let damage = Damage::Surface(Rectangle::<i32, Logical>::new(
+            (4, 6).into(),
+            (10, 12).into(),
+        ));
+        assert_eq!(
+            damage_as_surface(&damage, false),
+            CommitDamage::Rect((4, 6, 10, 12))
+        );
+    }
+
+    #[test]
+    fn buffer_damage_maps_only_when_unscaled() {
+        let damage = Damage::Buffer(Rectangle::<i32, Buffer>::new((2, 3).into(), (8, 9).into()));
+        assert_eq!(
+            damage_as_surface(&damage, true),
+            CommitDamage::Rect((2, 3, 8, 9))
+        );
+        assert_eq!(damage_as_surface(&damage, false), CommitDamage::Unknown);
+    }
+
+    #[test]
+    fn empty_rect_is_unknown_not_a_zero_area_skip() {
+        let damage = Damage::Surface(Rectangle::<i32, Logical>::new((0, 0).into(), (0, 5).into()));
+        assert_eq!(damage_as_surface(&damage, true), CommitDamage::Unknown);
     }
 }

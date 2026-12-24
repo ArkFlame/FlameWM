@@ -1448,6 +1448,44 @@ thread_local! {
     static PAINT_DAMAGE: std::cell::Cell<Option<SceneDamage>> = const { std::cell::Cell::new(None) };
     /// Marquee ring rect drawn by the last scene take. The fast path keeps the ring only while it matches.
     static MARQUEE_PAINTED: std::cell::Cell<Option<(i32, i32, i32, i32)>> = const { std::cell::Cell::new(None) };
+    /// Root-surface damage of the pixel commits since the last paint read it (see [`CommitDamage`]).
+    static COMMIT_DAMAGE: std::cell::Cell<CommitDamage> = const { std::cell::Cell::new(CommitDamage::Empty) };
+}
+
+/// Surface-local damage a pixel commit names, merged over the commits since the last paint. The game
+/// fast path only trusts `Rect`: anything else (no damage, a buffer-space rect under scale or viewport,
+/// or a commit that took no pixel path) makes the window's whole rect the changed region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CommitDamage {
+    /// No damage rect was named.
+    #[default]
+    Empty,
+    /// Bounding box of every damage rect, `(x, y, w, h)` in surface-local logical pixels.
+    Rect(SceneRect),
+    /// Some commit's damage cannot be mapped to surface pixels.
+    Unknown,
+}
+
+impl CommitDamage {
+    /// Merges one commit's damage into the accumulated one. `Unknown` absorbs everything.
+    pub(crate) fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Empty, x) | (x, Self::Empty) => x,
+            (Self::Rect(a), Self::Rect(b)) => Self::Rect(rect_union(a, b)),
+        }
+    }
+}
+
+/// Merges `damage` into the pending commit damage. Called once per pixel-commit invalidation.
+pub(crate) fn note_commit_damage(damage: CommitDamage) {
+    COMMIT_DAMAGE.with(|slot| slot.set(slot.get().union(damage)));
+}
+
+/// Takes the commit damage accumulated since the last paint, leaving it empty. Read once per paint,
+/// right where the pixel-window verdict is read, so it always describes the scene the paint builds.
+pub(crate) fn take_commit_damage() -> CommitDamage {
+    COMMIT_DAMAGE.with(|slot| slot.replace(CommitDamage::Empty))
 }
 
 fn note_scene_damage(damage: SceneDamage) {
@@ -2053,5 +2091,33 @@ mod ping_gate_tests {
         assert_eq!(sim.writes, 1);
         assert!(!sim.lost_wake());
         assert_eq!(sim.painted, 3);
+    }
+}
+
+#[cfg(test)]
+mod commit_damage_tests {
+    use super::{CommitDamage, SceneRect};
+
+    #[test]
+    fn empty_is_the_identity_and_unknown_absorbs() {
+        let rect = CommitDamage::Rect((1, 2, 3, 4));
+        assert_eq!(CommitDamage::Empty.union(rect), rect);
+        assert_eq!(rect.union(CommitDamage::Empty), rect);
+        assert_eq!(CommitDamage::Unknown.union(rect), CommitDamage::Unknown);
+        assert_eq!(rect.union(CommitDamage::Unknown), CommitDamage::Unknown);
+        assert_eq!(
+            CommitDamage::Empty.union(CommitDamage::Empty),
+            CommitDamage::Empty
+        );
+    }
+
+    #[test]
+    fn two_rects_merge_to_their_bounding_box() {
+        let a: SceneRect = (0, 0, 10, 10);
+        let b: SceneRect = (20, 5, 10, 10);
+        assert_eq!(
+            CommitDamage::Rect(a).union(CommitDamage::Rect(b)),
+            CommitDamage::Rect((0, 0, 30, 15))
+        );
     }
 }

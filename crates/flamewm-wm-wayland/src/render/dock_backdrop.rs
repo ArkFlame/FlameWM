@@ -293,12 +293,44 @@ const CONTENT_REFRESH_FACTOR: u32 = 2;
 /// Longest wait however slow a capture was.
 const CONTENT_REFRESH_CAP: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Whether a content-only refresh is due now. The paths use `refresh_wait`; this names the test contract.
+#[cfg(test)]
 fn refresh_due(captured_at: Instant, cost: std::time::Duration, now: Instant) -> bool {
+    refresh_wait(captured_at, cost, now).is_zero()
+}
+
+/// Time left before a content-only refresh of a capture is due; zero when it is due now.
+fn refresh_wait(
+    captured_at: Instant,
+    cost: std::time::Duration,
+    now: Instant,
+) -> std::time::Duration {
     // `Duration * u32` panics on overflow, which aborts the compositor (panic = "abort").
     let wait = cost
         .saturating_mul(CONTENT_REFRESH_FACTOR)
         .min(CONTENT_REFRESH_CAP);
-    now.saturating_duration_since(captured_at) >= wait
+    wait.saturating_sub(now.saturating_duration_since(captured_at))
+}
+
+/// Arms one timer that paints again when a Dock capture's refresh budget reopens, so the trailing
+/// refresh lands without a redraw every frame while the scene beneath keeps changing. The paint is a full
+/// scene build, which is what runs the refresh path. Idempotent while armed.
+fn schedule_dock_refresh(state: &State, decorations: &mut Decorations, wait: std::time::Duration) {
+    if decorations.dock_wake_armed {
+        return;
+    }
+    decorations.dock_wake_armed = true;
+    let armed = state.loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(wait),
+        |_, (), state| {
+            state.decorations.borrow_mut().dock_wake_armed = false;
+            state.request_redraw();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    );
+    if armed.is_err() {
+        decorations.dock_wake_armed = false;
+    }
 }
 
 /// A mapped strut surface that may be a translucent Dock.
@@ -1148,6 +1180,20 @@ pub(crate) fn refresh_dock_backdrops(
             live.push(site.site);
             continue;
         }
+        // The scene beneath changed, the window is unchanged and the capture is inside its cost budget: keep
+        // the stale capture without building the scene beneath. The trailing refresh is a timer, so the
+        // element build runs only on the paint that refreshes.
+        let stale_wait = decorations
+            .docks
+            .get(&site.site)
+            .filter(|backing| same_visual_fields(&backing.key, &wanted))
+            .map(|backing| refresh_wait(backing.captured_at, backing.cost, Instant::now()));
+        if let Some(wait) = stale_wait.filter(|wait| !wait.is_zero()) {
+            schedule_dock_refresh(state, &mut decorations, wait);
+            CHEAP_STAMP.with(|slot| *slot.borrow_mut() = probes);
+            live.push(site.site);
+            continue;
+        }
         let elements = scene_beneath(state, renderer, &mut decorations, below, region, scale);
         let mut reused = false;
         if let Some(backing) = decorations.docks.get_mut(&site.site) {
@@ -1173,14 +1219,6 @@ pub(crate) fn refresh_dock_backdrops(
                 if reused && cheap_known {
                     backing.cheap = Some(probes.iter().map(CheapProbe::entry).collect());
                 }
-            }
-            // Same window, only the scene beneath changed: refresh within the capture-cost budget.
-            if !reused
-                && same_fields
-                && !refresh_due(backing.captured_at, backing.cost, Instant::now())
-            {
-                state.request_redraw();
-                reused = true;
             }
         }
         if reused {
@@ -1592,6 +1630,12 @@ mod tests {
             cost,
             at
         ));
+        // The remaining wait counts down to zero at the same point the due check flips.
+        assert_eq!(
+            refresh_wait(at, cost, at + std::time::Duration::from_millis(20)),
+            std::time::Duration::from_millis(40)
+        );
+        assert!(refresh_wait(at, cost, at + std::time::Duration::from_millis(60)).is_zero());
     }
 
     #[test]

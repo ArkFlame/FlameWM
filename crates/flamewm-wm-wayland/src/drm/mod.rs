@@ -208,11 +208,11 @@ use crate::render::{self, Elem};
 use crate::stage_line;
 use crate::startup::{FIRST_FRAME_DEADLINE, FirstFrameGate, NO_FAILURE, PAGEFLIP_STALL_WINDOW};
 use crate::state::{
-    FlipFifo, FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SceneBuild, State,
-    SyncWait, VblankDisposition, VblankSubmission, apply_vblank, callback_before_wait_due,
+    CommitDamage, FlipFifo, FrameDecision, GpuProbe, OutputFrames, RenderTimeJournal, SceneBuild,
+    State, SyncWait, VblankDisposition, VblankSubmission, apply_vblank, callback_before_wait_due,
     callback_before_wait_enabled, next_generation, pick_gpu, plan_frame_not_before,
     retry_owed_not_before, scan_failed, scene_build, sync_wait_budget,
-    sync_wait_decision_with_budget, timer_generation_matches,
+    sync_wait_decision_with_budget, take_commit_damage, timer_generation_matches,
 };
 
 /// The feedback of the frame a flip carries, handed back by `frame_submitted` on its vblank.
@@ -2965,6 +2965,8 @@ impl Drm {
         let dirty = state.take_redraw();
         // The window whose pixel commits are the only scene request. Read before the scene flag is taken.
         let pixel_window = state.pixel_scene_window();
+        // The root surface damage of the same pixel commits; taken here so each paint sees only its own.
+        let pixel_damage = take_commit_damage();
         // A fast ring that ended or was deferred owes one full scrub paint (taken by the build below).
         // A veil path flip changes the scene element list, so the cached cursor-only scene must be rebuilt.
         let mut scene_dirty = state.take_scene_dirty()
@@ -3020,10 +3022,29 @@ impl Drm {
                             || pixel_window.and_then(|id| state.model.get(id)).map_or(
                                 scene.sampled,
                                 |managed| {
-                                    let changed = render::client_backdrop_rect(
-                                        managed.rect,
-                                        state.output_scale(),
-                                    );
+                                    // The commit's own damage bounds the pixels that changed, so a sampler the
+                                    // client's damage cannot reach no longer refuses the fast path. Without a
+                                    // rect (empty, unknown, or a resized buffer) the whole client rect is the
+                                    // changed region, as before.
+                                    let changed = match pixel_damage {
+                                        CommitDamage::Rect((dx, dy, dw, dh)) => {
+                                            render::client_backdrop_rect(
+                                                crate::model::Rect::new(
+                                                    managed.rect.x + dx,
+                                                    managed.rect.y + dy,
+                                                    dw,
+                                                    dh,
+                                                ),
+                                                state.output_scale(),
+                                            )
+                                        }
+                                        CommitDamage::Empty | CommitDamage::Unknown => {
+                                            render::client_backdrop_rect(
+                                                managed.rect,
+                                                state.output_scale(),
+                                            )
+                                        }
+                                    };
                                     render::sampled_blocks(
                                         scene.sampled,
                                         &scene.samplers,

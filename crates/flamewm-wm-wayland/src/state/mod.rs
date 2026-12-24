@@ -24,7 +24,10 @@ pub(crate) use frame_pacing::{SYNC_WAIT_BUDGET, present_not_before};
 mod outputs;
 mod process;
 mod redraw;
-pub(crate) use redraw::{Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget};
+pub(crate) use redraw::{
+    CommitDamage, Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget,
+    note_commit_damage, take_commit_damage,
+};
 mod resize_pacing;
 
 /// The facts `ext-foreign-toplevel-list` may show for a window: blank while the session is locked,

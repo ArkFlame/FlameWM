@@ -1386,7 +1386,7 @@ pub(crate) fn refresh_desktop_backdrop(
     // menus open) must not recapture on every desktop commit: drop the capture instead. Only a
     // window that the scene actually paints consumes it: a minimized window or one on another
     // workspace has no titlebar on screen.
-    // Flat (`reduceTransparency`, the default) no material is translucent: nothing reads the blur,
+    // Flat (`reduceTransparency`, off by default, so this is the opt-in case) no material is translucent: nothing reads the blur,
     // so the capture, its readback and the blur are skipped entirely. The lock client owns the
     // screen, so nothing behind it reads the capture either.
     // An opaque fullscreen window covers this output: nothing beneath it is painted, so the capture
