@@ -75,6 +75,15 @@ pub fn is_escape_key(action: &str, text: Option<&str>) -> bool {
 }
 /// Fixed template slots. Extra groups and items are counted, not shown.
 pub const MAX_GROUP_SLOTS: usize = 5;
+/// Rows of the muted-applications list the template provides (ids `nc-muted-1` to `-4`).
+pub const MAX_MUTED_SLOTS: usize = 4;
+/// `(row, name)` element ids of each muted-applications row, in slot order.
+const MUTED_ROWS: [(&str, &str); MAX_MUTED_SLOTS] = [
+    ("nc-muted-1", "nc-muted-1-name"),
+    ("nc-muted-2", "nc-muted-2-name"),
+    ("nc-muted-3", "nc-muted-3-name"),
+    ("nc-muted-4", "nc-muted-4-name"),
+];
 pub const MAX_ITEM_SLOTS: usize = 3;
 /// Action buttons per item row. Clients may send more; the extra actions are not offered here.
 pub const MAX_ITEM_ACTION_SLOTS: usize = 2;
@@ -86,6 +95,8 @@ pub enum Command {
     Clear,
     ToggleDnd,
     ToggleGroupMute(usize),
+    /// Unmutes the muted-applications row at this zero-based slot.
+    UnmuteApp(usize),
     DismissItem {
         group: usize,
         item: usize,
@@ -116,6 +127,11 @@ impl Command {
         }
         let mut parts = action.strip_prefix("notification.center.")?.split('.');
         match parts.next()? {
+            "muted" => {
+                let app = slot(parts.next()?, MAX_MUTED_SLOTS)?;
+                (parts.next()? == "unmute" && parts.next().is_none())
+                    .then_some(Self::UnmuteApp(app))
+            }
             "group" => {
                 let group = slot(parts.next()?, MAX_GROUP_SLOTS)?;
                 (parts.next()? == "mute" && parts.next().is_none())
@@ -166,6 +182,8 @@ pub struct CenterItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CenterGroup {
     pub app_name: String,
+    /// Stable identity; `None` for an unidentified source, which can be closed but not muted.
+    pub app_key: Option<String>,
     pub muted: bool,
     pub count: usize,
     /// Newest first, at most [`MAX_ITEM_SLOTS`].
@@ -178,6 +196,16 @@ pub struct CenterView {
     pub dnd: bool,
     /// Groups beyond [`MAX_GROUP_SLOTS`] are dropped from view.
     pub groups: Vec<CenterGroup>,
+    /// Muted sources, sorted by identity; beyond [`MAX_MUTED_SLOTS`] they are not shown.
+    pub muted_apps: Vec<MutedApp>,
+}
+
+/// One muted source in the centre's muted-applications list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutedApp {
+    pub app_key: String,
+    /// The most recent display name seen for this source, or the identity when none is retained.
+    pub app_name: String,
 }
 
 #[must_use]
@@ -187,12 +215,18 @@ pub fn view(history: &NotificationHistory) -> CenterView {
     let mut groups: Vec<CenterGroup> = Vec::new();
     for entry in history.entries() {
         let app_name = entry.view.app_name.as_str();
-        let slot = match groups.iter().position(|group| group.app_name == app_name) {
+        let key = entry.view.app_key.as_deref();
+        // Identified sources group by identity; unidentified ones by name, never with a muted one.
+        let slot = match groups.iter().position(|group| match key {
+            Some(key) => group.app_key.as_deref() == Some(key),
+            None => group.app_key.is_none() && group.app_name == app_name,
+        }) {
             Some(slot) => slot,
             None if groups.len() < MAX_GROUP_SLOTS => {
                 groups.push(CenterGroup {
                     app_name: app_name.to_owned(),
-                    muted: history.is_app_muted(app_name),
+                    app_key: entry.view.app_key.clone(),
+                    muted: key.is_some_and(|key| history.is_app_muted(key)),
                     count: 0,
                     items: Vec::new(),
                 });
@@ -223,9 +257,21 @@ pub fn view(history: &NotificationHistory) -> CenterView {
             default_action: view.default_action,
         });
     }
+    let muted_apps = history
+        .muted_apps()
+        .take(MAX_MUTED_SLOTS)
+        .map(|key| MutedApp {
+            app_name: history
+                .entries()
+                .find(|entry| entry.view.app_key.as_deref() == Some(key))
+                .map_or_else(|| key.to_owned(), |entry| entry.view.app_name.clone()),
+            app_key: key.to_owned(),
+        })
+        .collect();
     CenterView {
         dnd: history.dnd(),
         groups,
+        muted_apps,
     }
 }
 
@@ -427,16 +473,16 @@ fn center_ids() -> &'static CenterIds {
 /// worst-case centre. An empty centre pushes 28 nodes but the fixed bound reserves 213, and the
 /// buffer is allocated and freed on every event.
 fn node_capacity(view: &CenterView, actions: impl Fn(&CenterItem) -> ActionState) -> usize {
-    // DND state, clear, empty.
-    let mut count = 3;
+    // DND state, clear, empty, muted empty, each muted row's visibility, and a name per shown row.
+    let mut count = 4 + MAX_MUTED_SLOTS + view.muted_apps.len();
     for slot in 0..MAX_GROUP_SLOTS {
         let Some(group) = view.groups.get(slot) else {
             // Hidden group: its root, one root per item slot, and the overflow row.
             count += 1 + MAX_ITEM_SLOTS + 1;
             continue;
         };
-        // Group root, app, mute.
-        count += 3;
+        // Group root, app, mute text and mute visibility.
+        count += 4;
         for item_slot in 0..MAX_ITEM_SLOTS {
             // Item root, two urgency markers, progress meter, focus ring, action row, two actions.
             count += 8;
@@ -469,6 +515,14 @@ fn project(
     out.push(text(ids.dnd_state, if view.dnd { "On" } else { "Off" }));
     out.push(visible(ids.clear, !view.groups.is_empty()));
     out.push(visible(ids.empty, view.groups.is_empty()));
+    out.push(visible("nc-muted-empty", view.muted_apps.is_empty()));
+    for (slot, (row, name)) in MUTED_ROWS.iter().enumerate() {
+        let app = view.muted_apps.get(slot);
+        out.push(visible(row, app.is_some()));
+        if let Some(app) = app {
+            out.push(text(name, clip(&app.app_name)));
+        }
+    }
     // Tab-order index of the first row of the current group.
     let mut base = 0;
     for (group_slot, group_ids) in ids.groups.iter().enumerate() {
@@ -486,6 +540,8 @@ fn project(
             group_ids.mute.as_str(),
             if group.muted { "Unmute" } else { "Mute" },
         ));
+        // Only an identified source can be muted; an unidentified group offers close only.
+        out.push(visible(group_ids.mute.as_str(), group.app_key.is_some()));
         for (item_slot, item_ids) in ids.items[group_slot].iter().enumerate() {
             let item = group.items.get(item_slot);
             out.push(visible(item_ids.root.as_str(), item.is_some()));
@@ -701,6 +757,7 @@ mod tests {
             NotificationView {
                 id: 0,
                 app_name: app.to_owned(),
+                app_key: None,
                 summary: summary.to_owned(),
                 body: String::new(),
                 urgency: NotificationUrgency::Normal,
@@ -897,6 +954,7 @@ mod tests {
             NotificationView {
                 id: 7,
                 app_name: "chat".to_owned(),
+                app_key: None,
                 summary: "hi".to_owned(),
                 body: String::new(),
                 urgency: NotificationUrgency::Normal,
@@ -1043,12 +1101,14 @@ mod keyboard_tests {
     fn two_groups() -> CenterView {
         let group = |app: &str, items| CenterGroup {
             app_name: app.to_owned(),
+            app_key: Some(format!("test.{app}")),
             muted: false,
             count: 1,
             items,
         };
         CenterView {
             dnd: false,
+            muted_apps: Vec::new(),
             groups: vec![
                 group(
                     "a",

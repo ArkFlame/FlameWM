@@ -34,6 +34,9 @@ pub struct HistoryEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryGroup {
     pub app_name: String,
+    /// Stable identity of the group's source; `None` for an unidentified source, which is never
+    /// muted and never merged with an identified source of the same name.
+    pub app_key: Option<String>,
     pub newest_seq: u64,
     pub entries: Vec<u64>,
     pub muted: bool,
@@ -126,15 +129,20 @@ impl NotificationHistory {
     /// for critical urgency. Under Do Not Disturb only critical notifications pop up.
     /// The oldest entry is evicted once capacity is reached.
     pub fn record(&mut self, view: NotificationView, received_at_ms: u64) -> PopupDecision {
-        let decision = self.popup_decision(&view.app_name, view.urgency);
+        let decision = self.popup_decision(view.app_key.as_deref(), view.urgency);
         self.push(view, received_at_ms);
         decision
     }
 
-    /// The popup rule for a notification, without recording it.
+    /// The popup rule for a notification, without recording it. Only a stable identity can be
+    /// muted; an unidentified source is governed by Do Not Disturb alone.
     #[must_use]
-    pub fn popup_decision(&self, app_name: &str, urgency: NotificationUrgency) -> PopupDecision {
-        if self.muted_apps.contains(app_name) {
+    pub fn popup_decision(
+        &self,
+        app_key: Option<&str>,
+        urgency: NotificationUrgency,
+    ) -> PopupDecision {
+        if app_key.is_some_and(|key| self.muted_apps.contains(key)) {
             PopupDecision::Suppress(SuppressReason::AppMuted)
         } else if self.dnd && urgency != NotificationUrgency::Critical {
             PopupDecision::Suppress(SuppressReason::DoNotDisturb)
@@ -297,31 +305,39 @@ impl NotificationHistory {
         self.entries.is_empty()
     }
 
-    /// Groups by application name. Groups are ordered by their newest entry, newest first.
+    /// Groups by stable source identity, or by display name for an unidentified source. Groups are
+    /// ordered by their newest entry, newest first.
     #[must_use]
     pub fn groups(&self) -> Vec<HistoryGroup> {
         let mut groups: Vec<HistoryGroup> = Vec::new();
-        // Maps an application name to its group position, so grouping is one pass instead of
-        // rescanning every earlier group per entry.
-        let mut positions: std::collections::HashMap<&str, usize> =
+        // One pass: the key is (identified, identity-or-name), so an unidentified source can never
+        // share a group with an identified one that happens to have the same display name.
+        let mut positions: std::collections::HashMap<(bool, &str), usize> =
             std::collections::HashMap::new();
         for entry in self.entries.iter().rev() {
-            let app = entry.view.app_name.as_str();
-            if let Some(position) = positions.get(app).copied() {
+            let key = entry.view.app_key.as_deref();
+            let identity = (key.is_some(), key.unwrap_or(entry.view.app_name.as_str()));
+            if let Some(position) = positions.get(&identity).copied() {
                 if let Some(group) = groups.get_mut(position) {
                     group.entries.push(entry.seq);
                 }
             } else {
-                positions.insert(app, groups.len());
+                positions.insert(identity, groups.len());
                 groups.push(HistoryGroup {
-                    app_name: app.to_owned(),
+                    app_name: entry.view.app_name.clone(),
+                    app_key: entry.view.app_key.clone(),
                     newest_seq: entry.seq,
                     entries: vec![entry.seq],
-                    muted: self.muted_apps.contains(app),
+                    muted: key.is_some_and(|key| self.muted_apps.contains(key)),
                 });
             }
         }
         groups
+    }
+
+    /// Muted source identities, sorted.
+    pub fn muted_apps(&self) -> impl Iterator<Item = &str> {
+        self.muted_apps.iter().map(String::as_str)
     }
 }
 
@@ -378,18 +394,23 @@ impl NotificationHistory {
         if lines.next() != Some(HISTORY_HEADER) {
             return history;
         }
-        let decoded_view = |app: &str, summary: &str, body: &str, urgency| NotificationView {
-            id: 0,
-            app_name: unescape(app),
-            summary: unescape(summary),
-            body: unescape(body),
-            urgency,
-            progress: None,
-            actions: Vec::new(),
-            default_action: false,
-            image: None,
-            icon_name: None,
-        };
+        let decoded_view =
+            |app: &str, summary: &str, body: &str, urgency, key: &str| NotificationView {
+                id: 0,
+                app_name: unescape(app),
+                // A stored identity is re-validated: a damaged or hand-edited key is dropped, not muted.
+                app_key: (!key.is_empty())
+                    .then(|| crate::notifications::valid_app_key(&unescape(key)))
+                    .flatten(),
+                summary: unescape(summary),
+                body: unescape(body),
+                urgency,
+                progress: None,
+                actions: Vec::new(),
+                default_action: false,
+                image: None,
+                icon_name: None,
+            };
         let mut dropped = false;
         let mut entry_lines = 0;
         for line in lines {
@@ -413,7 +434,18 @@ impl NotificationHistory {
                         dropped = true;
                     }
                 }
-                ["entry", seq, received, urgency, app, summary, body] => {
+                // Current lines carry the stable identity as an optional eighth field (empty when
+                // unidentified); seven-field lines from earlier builds have no identity.
+                [
+                    "entry",
+                    seq,
+                    received,
+                    urgency,
+                    app,
+                    summary,
+                    body,
+                    key @ ..,
+                ] if key.len() <= 1 => {
                     let (Ok(seq), Ok(received_at_ms), Some(urgency)) = (
                         seq.parse::<u64>(),
                         received.parse::<u64>(),
@@ -426,8 +458,9 @@ impl NotificationHistory {
                         dropped = true;
                         continue;
                     }
+                    let key = key.first().copied().unwrap_or("");
                     history.push_with_seq(
-                        decoded_view(app, summary, body, urgency),
+                        decoded_view(app, summary, body, urgency, key),
                         received_at_ms,
                         seq,
                     );
@@ -441,7 +474,10 @@ impl NotificationHistory {
                         dropped = true;
                         continue;
                     };
-                    history.push(decoded_view(app, summary, body, urgency), received_at_ms);
+                    history.push(
+                        decoded_view(app, summary, body, urgency, ""),
+                        received_at_ms,
+                    );
                     entry_lines += 1;
                 }
                 _ => dropped = true,
@@ -744,6 +780,10 @@ fn push_entry_line(out: &mut String, entry: &HistoryEntry) {
         out.push('\t');
         push_escaped(out, field, MAX_PERSISTED_TEXT_CHARS);
     }
+    out.push('\t');
+    if let Some(key) = &entry.view.app_key {
+        push_escaped(out, key, MAX_PERSISTED_MUTE_CHARS);
+    }
     out.push('\n');
 }
 
@@ -836,6 +876,8 @@ mod tests {
         NotificationView {
             id: 0,
             app_name: app.to_owned(),
+            // One identity per test source, so the name-based fixtures keep their meaning.
+            app_key: Some(app.to_owned()),
             summary: summary.to_owned(),
             body: String::new(),
             urgency,
@@ -1089,6 +1131,7 @@ mod tests {
             NotificationView {
                 id: 9,
                 app_name: "chat\\x".to_owned(),
+                app_key: None,
                 summary: "line1\nline2".to_owned(),
                 body: "tab\there\r".to_owned(),
                 urgency: NotificationUrgency::Critical,
@@ -1314,7 +1357,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("read");
         for line in text.lines().filter(|line| line.starts_with("entry\t")) {
             let fields: Vec<&str> = line.split('\t').collect();
-            assert_eq!(fields.len(), 7);
+            assert_eq!(fields.len(), 8);
             assert!(fields[6].chars().count() <= MAX_PERSISTED_TEXT_CHARS * 2);
         }
         let loaded = NotificationHistory::load_file(&path, 200);
@@ -1549,5 +1592,121 @@ mod tests {
             assert!(loaded.is_app_muted(&name), "restored mute {index}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use crate::notifications::valid_app_key;
+
+    fn keyed(app: &str, key: Option<&str>, urgency: NotificationUrgency) -> NotificationView {
+        NotificationView {
+            id: 0,
+            app_name: app.to_owned(),
+            app_key: key.map(str::to_owned),
+            summary: "s".to_owned(),
+            body: String::new(),
+            urgency,
+            progress: None,
+            actions: Vec::new(),
+            default_action: false,
+            image: None,
+            icon_name: None,
+        }
+    }
+
+    #[test]
+    fn mute_follows_identity_not_display_name() {
+        let mut history = NotificationHistory::new(10);
+        assert!(history.set_app_muted("org.one", true));
+        assert_eq!(
+            history.record(
+                keyed("Files", Some("org.one"), NotificationUrgency::Normal),
+                0
+            ),
+            PopupDecision::Suppress(SuppressReason::AppMuted)
+        );
+        assert_eq!(
+            history.record(
+                keyed("Files", Some("org.two"), NotificationUrgency::Normal),
+                1
+            ),
+            PopupDecision::Show
+        );
+        assert_eq!(
+            history.record(keyed("Files", None, NotificationUrgency::Normal), 2),
+            PopupDecision::Show
+        );
+        // Same display name, three identities: three groups, only one muted.
+        let groups = history.groups();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups.iter().filter(|group| group.muted).count(), 1);
+    }
+
+    #[test]
+    fn unidentified_source_is_never_muted_by_another_identity() {
+        let mut history = NotificationHistory::new(10);
+        assert!(history.set_app_muted("org.one", true));
+        assert_eq!(
+            history.popup_decision(None, NotificationUrgency::Normal),
+            PopupDecision::Show
+        );
+    }
+
+    #[test]
+    fn identity_survives_encode_and_decode() {
+        let mut history = NotificationHistory::new(10);
+        assert!(history.set_app_muted("org.one", true));
+        history.record(
+            keyed("Files", Some("org.one"), NotificationUrgency::Normal),
+            5,
+        );
+        history.record(keyed("Notes", None, NotificationUrgency::Normal), 6);
+        let decoded = NotificationHistory::decode(&history.encode(), 10);
+        assert!(decoded.is_app_muted("org.one"));
+        let keys: Vec<Option<String>> = decoded
+            .entries()
+            .map(|entry| entry.view.app_key.clone())
+            .collect();
+        assert_eq!(keys, vec![None, Some("org.one".to_owned())]);
+    }
+
+    #[test]
+    fn seven_field_entry_from_an_older_build_has_no_identity() {
+        let text = format!(
+            "{HISTORY_HEADER}\nentry\t3\t100\t{}\tFiles\tsum\tbody\n",
+            urgency_code(NotificationUrgency::Normal)
+        );
+        let decoded = NotificationHistory::decode(&text, 10);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            decoded
+                .entries()
+                .next()
+                .map(|entry| entry.view.app_key.clone()),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn valid_app_key_accepts_desktop_ids_only() {
+        assert_eq!(
+            valid_app_key("org.flamewm.Explorer"),
+            Some("org.flamewm.Explorer".to_owned())
+        );
+        assert_eq!(valid_app_key("firefox.desktop"), Some("firefox".to_owned()));
+        for bad in [
+            "",
+            "..",
+            "a..b",
+            ".hidden",
+            "has space",
+            "tab\tx",
+            "e\u{301}",
+        ] {
+            assert_eq!(valid_app_key(bad), None, "{bad:?}");
+        }
+        assert_eq!(valid_app_key(&"a".repeat(129)), None);
     }
 }

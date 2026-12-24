@@ -204,6 +204,8 @@ pub(crate) mod acquire;
 pub(crate) mod device;
 mod hotplug;
 mod input;
+mod input_owned;
+mod input_thread;
 
 use crate::render::{self, Elem};
 use crate::stage_line;
@@ -385,7 +387,9 @@ struct ScanoutEligibility {
     fullscreen: bool,
     covers_output: bool,
     same_transform: bool,
-    no_scaling: bool,
+    /// The buffer maps 1:1 onto the output's physical pixels (see [`physical_one_to_one`]), so the
+    /// primary plane can take it without a resample.
+    physical_one_to_one: bool,
     unoccluded: bool,
     not_locked: bool,
     no_screencopy: bool,
@@ -422,6 +426,26 @@ fn screencopy_vetoes_output<'a>(
         .any(|target| target.is_none_or(|name| name == output))
 }
 
+/// Physical tolerance for the 1:1 test. The stretch is a float ratio, so exact equality is too strict.
+const PHYSICAL_ONE_TO_ONE_EPSILON: f64 = 1e-6;
+
+/// Whether the fullscreen buffer maps 1:1 onto the output's physical pixels, so the primary plane can
+/// scan it out without a resample. With a fit the buffer is drawn at `stretch` logical units per client
+/// pixel, which is `stretch * output_scale` physical: 1.0 exactly when buffer and mode have the same
+/// size. A 1920x1080 game on a 1536x864 logical output at 125% has stretch 0.8, and 0.8 * 1.25 = 1.0.
+/// Without a fit the client fills the output in logical units, which is 1:1 only at scale 1. A
+/// letterboxed fit has bars, so it never covers the output.
+fn physical_one_to_one(fit: Option<crate::presentation::FullscreenFit>, output_scale: f64) -> bool {
+    match fit {
+        None => output_scale == 1.0,
+        Some(fit) => {
+            !fit.letterboxed
+                && (fit.stretch.0 * output_scale - 1.0).abs() < PHYSICAL_ONE_TO_ONE_EPSILON
+                && (fit.stretch.1 * output_scale - 1.0).abs() < PHYSICAL_ONE_TO_ONE_EPSILON
+        }
+    }
+}
+
 /// Reasons a fullscreen buffer cannot be scanned out directly, in the same order as jay's
 /// `DirectScanoutError` (`gfx_api.rs:1453-1483`). Each reason is counted by [`PresentationStats`].
 fn scanout_eligible(candidate: ScanoutEligibility) -> Result<(), &'static str> {
@@ -442,7 +466,7 @@ fn scanout_eligible(candidate: ScanoutEligibility) -> Result<(), &'static str> {
     if !candidate.same_transform {
         return Err("transform_or_mirror");
     }
-    if !candidate.no_scaling {
+    if !candidate.physical_one_to_one {
         return Err("scaling");
     }
     if !candidate.unoccluded {
@@ -1119,7 +1143,10 @@ fn scanout_candidate(
                 && !state.window_fit(top.id).is_some_and(|fit| fit.letterboxed)
         }),
         same_transform: output.current_transform() == Transform::Normal,
-        no_scaling: output.current_scale().fractional_scale() == 1.0,
+        physical_one_to_one: physical_one_to_one(
+            top.as_ref().and_then(|top| state.window_fit(top.id)),
+            output.current_scale().fractional_scale(),
+        ),
         // Every item above the candidate in this output's own paint order vetoes scanout:
         // Overlay layers, unmanaged menus/tooltips and popup trees are all included.
         unoccluded: top.as_ref().is_some_and(|top| !top.occluded),
@@ -2007,6 +2034,8 @@ pub struct Drm {
     formats: Vec<Format>,
     /// libinput, started at init. `None` only when the seat could not be assigned.
     libinput: Option<Libinput>,
+    /// The libinput thread, when `FLAMEWM_INPUT_THREAD=1` started it. Then `libinput` stays `None`.
+    input_thread: Option<input_thread::InputThread>,
     /// Seat name libinput is assigned to.
     seat: String,
     /// libinput keyboards, so Caps/Num/Scroll Lock LEDs follow the seat's xkb state.
@@ -2798,9 +2827,7 @@ impl Drm {
         // Restore desktop modes while the device is still ours (VT switch or suspend; G19/G21).
         self.end_all_mode_leases(lease::EndReason::Vt);
         self.paused = true;
-        if let Some(libinput) = self.libinput.as_mut() {
-            libinput.suspend();
-        }
+        self.suspend_input();
         self.device.pause();
     }
 
@@ -4402,6 +4429,7 @@ impl Drm {
                                             // frame, which spends the budget and reaches the escalation.
                                             let action = match action {
                                                 commit_errno::CommitAction::WaitForVblank
+                                                | commit_errno::CommitAction::NotMaster
                                                     if !commit_errno::busy_wait_open() =>
                                                 {
                                                     commit_errno::CommitAction::DropFrame
@@ -4419,18 +4447,27 @@ impl Drm {
                                                 // VT not master or a refused commit: skip the frame, keep the output.
                                                 _ => out.frames.defer_sync(0, &out.flips),
                                             }
-                                            eprintln!(
-                                                "flamewm-wayland: commit errno={errno:?} action={action:?} output={}",
-                                                out.output.name()
-                                            );
+                                            // One line per run of `EACCES` (VT away): the wait is expected, not news
+                                            // on every frame. Every other refusal logs as before.
+                                            let log_it = action
+                                                != commit_errno::CommitAction::NotMaster
+                                                || commit_errno::take_not_master_log();
+                                            if log_it {
+                                                eprintln!(
+                                                    "flamewm-wayland: commit errno={errno:?} action={action:?} output={}",
+                                                    out.output.name()
+                                                );
+                                            }
                                             last_error = Some(format!(
                                                 "queue_frame {}: {error}",
                                                 out.output.name()
                                             ));
-                                            eprintln!(
-                                                "flamewm-wayland: queue_frame failed on {}: {error}",
-                                                out.output.name()
-                                            );
+                                            if log_it {
+                                                eprintln!(
+                                                    "flamewm-wayland: queue_frame failed on {}: {error}",
+                                                    out.output.name()
+                                                );
+                                            }
                                         }
                                     }
                                     }
@@ -4677,8 +4714,52 @@ impl Drm {
         }
     }
 
-    /// Brings up libinput on the seat and registers its event source. Called once from [`init`].
-    fn start_input(&mut self, drm: &Rc<RefCell<Drm>>) {
+    /// Brings up libinput on the seat. Called once from [`init`], and again on each seat retry.
+    ///
+    /// With `FLAMEWM_INPUT_THREAD=1` libinput runs on its own thread; any failure to start that falls
+    /// back to the in-loop path, which is the default.
+    fn start_input(
+        &mut self,
+        drm: &Rc<RefCell<Drm>>,
+        controls: flamewm_api::pointer_controls::PointerControls,
+    ) {
+        if self.libinput.is_some() || self.input_thread.is_some() {
+            return;
+        }
+        if input_thread::enabled() {
+            // The live controls, so a device the thread configures at add time matches the in-loop path.
+            match input_thread::spawn(drm, &self.handle, self.seat.clone(), controls, self.leds) {
+                Ok(thread) => {
+                    self.input_thread = Some(thread);
+                    return;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "flamewm-wayland: libinput thread not started ({error}); in-loop input"
+                    );
+                }
+            }
+        }
+        self.start_input_in_loop(drm);
+    }
+
+    /// Stops the libinput thread, if any, and brings libinput up on the main loop instead.
+    fn fall_back_to_in_loop_input(&mut self, drm: &Rc<RefCell<Drm>>) {
+        self.input_thread = None;
+        self.start_input_in_loop(drm);
+    }
+
+    /// Suspends libinput, on the thread or in the loop, releasing every input device.
+    fn suspend_input(&mut self) {
+        if let Some(thread) = self.input_thread.as_ref() {
+            thread.send(input_thread::Command::Suspend);
+        } else if let Some(libinput) = self.libinput.as_mut() {
+            libinput.suspend();
+        }
+    }
+
+    /// Brings libinput up on the main loop and registers its event source.
+    fn start_input_in_loop(&mut self, drm: &Rc<RefCell<Drm>>) {
         if self.libinput.is_some() {
             return;
         }
@@ -4743,11 +4824,11 @@ impl Drm {
         let again = Rc::clone(drm);
         if let Err(error) =
             self.handle
-                .insert_source(Timer::from_duration(delay), move |_, (), _state| {
+                .insert_source(Timer::from_duration(delay), move |_, (), state| {
                     // A paint or input handler never holds the borrow across a timer, so this only waits
                     // for the current callback; if it is busy the retry is skipped and reported.
                     match again.try_borrow_mut() {
-                        Ok(mut d) => d.start_input(&again),
+                        Ok(mut d) => d.start_input(&again, state.pointer_controls),
                         Err(_) => eprintln!("flamewm-wayland: input retry skipped: drm busy"),
                     }
                     TimeoutAction::Drop
@@ -4761,6 +4842,10 @@ impl Drm {
     ///
     /// A no-op when libinput could not be started.
     fn resume_input(&mut self) {
+        if let Some(thread) = self.input_thread.as_ref() {
+            thread.send(input_thread::Command::Resume);
+            return;
+        }
         let Some(libinput) = self.libinput.as_mut() else {
             return;
         };
@@ -5214,7 +5299,7 @@ mod tests {
             fullscreen: true,
             covers_output: true,
             same_transform: true,
-            no_scaling: true,
+            physical_one_to_one: true,
             unoccluded: true,
             not_locked: true,
             no_screencopy: true,
@@ -5285,7 +5370,7 @@ mod tests {
             ),
             (
                 ScanoutEligibility {
-                    no_scaling: false,
+                    physical_one_to_one: false,
                     ..eligible
                 },
                 "scaling",
@@ -5369,6 +5454,36 @@ mod tests {
 
     /// A translucent buffer or a backdrop/blur must never be granted plane flags, even when the
     /// model says the window is fullscreen and opaque.
+    #[test]
+    fn physical_one_to_one_is_exact_for_a_fit_that_maps_the_buffer_onto_the_mode() {
+        use crate::fullscreen_stretch::fullscreen_fit_scaled;
+        use crate::presentation::AspectPolicy;
+        let target = (0.0, 0.0, 1536.0, 864.0);
+        // 1920x1080 on 1536x864 logical at 125%: stretch 0.8, physical 1.0, no bars.
+        let exact = fullscreen_fit_scaled(
+            true,
+            Some((1920, 1080)),
+            target,
+            AspectPolicy::Stretch,
+            1.25,
+        );
+        assert!(super::physical_one_to_one(exact, 1.25));
+        // 1280x720 stretched to the same target draws at 1.5 physical: a resample, not 1:1.
+        let resampled =
+            fullscreen_fit_scaled(true, Some((1280, 720)), target, AspectPolicy::Stretch, 1.25);
+        assert!(!super::physical_one_to_one(resampled, 1.25));
+        // Integer 1280x720 at 125% is letterboxed, so it never covers the output.
+        let bars =
+            fullscreen_fit_scaled(true, Some((1280, 720)), target, AspectPolicy::Integer, 1.25);
+        assert!(!super::physical_one_to_one(bars, 1.25));
+    }
+
+    #[test]
+    fn physical_one_to_one_without_a_fit_needs_unit_scale() {
+        assert!(super::physical_one_to_one(None, 1.0));
+        assert!(!super::physical_one_to_one(None, 1.25));
+    }
+
     #[test]
     fn translucent_buffer_and_backdrop_are_not_scanout_eligible() {
         assert!(opaque_candidate(Some(false), false, 100, 0));
