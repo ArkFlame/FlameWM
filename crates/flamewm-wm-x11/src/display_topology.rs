@@ -1,7 +1,7 @@
 //! Revertible RandR arrangements. Keep the full CRTC state until Settings confirms.
 use super::*;
-use flamewm_api::display::TopologyChange;
 use flamewm_api::TransactionId;
+use flamewm_api::display::TopologyChange;
 use x11rb::protocol::randr::{self, ConnectionExt as RandrConnectionExt};
 
 #[derive(Clone)]
@@ -145,7 +145,8 @@ impl X11Desktop {
                 .map_err(FlameError::io)?
                 .reply()
                 .map_err(FlameError::io)?;
-            if info.connection == randr::Connection::CONNECTED && info.crtc != 0 {
+            // Some drivers cannot sense a sink but still scan out on a CRTC.
+            if info.crtc != 0 {
                 active.insert(
                     OutputId::new(String::from_utf8_lossy(&info.name)),
                     (output, info.crtc),
@@ -265,5 +266,59 @@ mod tests {
         };
         let size = screen_size(3200, 1440, base);
         assert_eq!((size.mm_width, size.mm_height), (800, 360));
+    }
+
+    /// Requires a disposable Xorg dummy server with DUMMY0 and DUMMY1 active.
+    /// Never set this variable to the user's desktop display.
+    #[test]
+    fn randr_arrangement_and_rollback_on_test_display() {
+        let Ok(display) = std::env::var("FLAMEWM_TEST_RANDR_DISPLAY") else {
+            return;
+        };
+        let (conn, screen) = x11rb::connect(Some(&display)).expect("isolated X server");
+        let mut desktop = X11Desktop::from_connection(
+            Rc::new(conn),
+            screen,
+            std::sync::Arc::default(),
+            Rc::default(),
+        )
+        .expect("X11 desktop");
+        let before = desktop.display_snapshot().unwrap();
+        let find = |snapshot: &DisplaySnapshot, id: &str| {
+            snapshot
+                .outputs
+                .iter()
+                .find(|output| output.id.as_str() == id)
+                .unwrap()
+                .geometry
+        };
+        let first = find(&before, "DUMMY0");
+        let second = find(&before, "DUMMY1");
+        assert_eq!(
+            (first.x, first.y, second.x, second.y),
+            (0, 0, first.width, 0)
+        );
+        let change = TopologyChange::SetArrangement(vec![
+            flamewm_api::display::OutputPlacement {
+                output: OutputId::new("DUMMY0"),
+                x: first.width,
+                y: 0,
+            },
+            flamewm_api::display::OutputPlacement {
+                output: OutputId::new("DUMMY1"),
+                x: 0,
+                y: 0,
+            },
+        ]);
+        let transaction = desktop.begin_topology(&change).expect("apply arrangement");
+        let moved = desktop.display_snapshot().unwrap();
+        assert_eq!(find(&moved, "DUMMY0").x, first.width);
+        assert_eq!(find(&moved, "DUMMY1").x, 0);
+        desktop
+            .revert_topology(transaction)
+            .expect("restore arrangement");
+        let restored = desktop.display_snapshot().unwrap();
+        assert_eq!(find(&restored, "DUMMY0"), first);
+        assert_eq!(find(&restored, "DUMMY1"), second);
     }
 }
