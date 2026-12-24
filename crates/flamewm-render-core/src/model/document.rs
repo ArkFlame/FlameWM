@@ -599,7 +599,7 @@ impl RuntimeDocument {
             font_stamp_cache: std::cell::Cell::new(None),
             id_index,
             variable_index,
-            ui_font_family: "IBM Plex Sans".to_string(),
+            ui_font_family: "Liberation Sans".to_string(),
             ui_font_size_offset: 0.0,
             ui_font_bold: false,
             ui_text_scale: 1.0,

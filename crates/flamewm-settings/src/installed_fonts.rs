@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Families offered even on a machine with no fontconfig.
-pub(crate) const DEFAULT_FAMILIES: [&str; 3] = ["IBM Plex Sans", "Noto Sans", "DejaVu Sans"];
+pub(crate) const DEFAULT_FAMILIES: [&str; 3] = ["Liberation Sans", "Noto Sans", "DejaVu Sans"];
 /// The family used when the chosen one is not installed: the first built-in default.
 pub(crate) const DEFAULT_FAMILY: &str = DEFAULT_FAMILIES[0];
 /// Picker rows per page, group headings included.
@@ -824,7 +824,7 @@ mod tests {
             [
                 "Alpha",
                 "DejaVu Sans",
-                "IBM Plex Sans",
+                "Liberation Sans",
                 "Mine Custom",
                 "Noto Sans",
                 "zeta"

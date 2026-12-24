@@ -406,7 +406,7 @@ impl Default for ProductSettings {
             background_quota_percent: 10,
             titlebars: true,
             focus_follows_mouse: false,
-            font_family: "IBM Plex Sans".to_owned(),
+            font_family: "Liberation Sans".to_owned(),
             font_bold: false,
             text_shadow: true,
             font_size_offset: 0,

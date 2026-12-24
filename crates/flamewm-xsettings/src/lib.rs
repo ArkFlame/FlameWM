@@ -59,7 +59,7 @@ impl Default for XSettingsInput {
             // Must match the session env default (FlameWM-Breeze-Dark); "Breeze" is not bundled.
             cursor_theme: "FlameWM-Breeze-Dark".to_owned(),
             cursor_size: 24,
-            font_family: "IBM Plex Sans".to_owned(),
+            font_family: "Liberation Sans".to_owned(),
             font_bold: false,
             font_size_points: 10,
             dpi_x1024: 96 * 1024,
@@ -281,7 +281,7 @@ mod tests {
         let settings = published_settings(&XSettingsInput::default());
         assert_eq!(
             settings.get("Gtk/FontName"),
-            Some(&XSettingsValue::Text("IBM Plex Sans 10".to_owned()))
+            Some(&XSettingsValue::Text("Liberation Sans 10".to_owned()))
         );
         assert_eq!(
             settings.get("Gtk/CursorThemeName"),

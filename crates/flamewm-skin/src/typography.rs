@@ -31,7 +31,7 @@ pub struct Typography {
 impl Typography {
     /// Values correspond to body, desktop-label, window-title, page-title, sticky-title and muted CSS rules.
     pub const RWR_0_0_9: Self = Self {
-        family: "IBM Plex Sans",
+        family: "Liberation Sans",
         body: TextStyle {
             size_px: 13,
             weight: FontWeight::Regular,

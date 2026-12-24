@@ -5,7 +5,7 @@ use flamewm_ui_x11::test_support::RecordingUiDoc;
 /// `RecordingUiDoc` plus the accessibility `attribute` write the shell now projects;
 /// the shared test double predates that trait method and keeps the trait default error.
 #[derive(Default)]
-struct RecordingDoc(RecordingUiDoc);
+struct RecordingDoc(RecordingUiDoc, Option<String>);
 
 impl std::ops::Deref for RecordingDoc {
     type Target = RecordingUiDoc;
@@ -85,7 +85,8 @@ impl UiDocumentAccess for RecordingDoc {
         UiDocumentAccess::opacity(&mut self.0, id, opacity)
     }
     fn font_family(&mut self, family: String) -> Result<(), String> {
-        UiDocumentAccess::font_family(&mut self.0, family)
+        self.1 = Some(family);
+        Ok(())
     }
     fn color_variable(&mut self, name: &str, color: UiColor) -> Result<(), String> {
         UiDocumentAccess::color_variable(&mut self.0, name, color)
@@ -1071,7 +1072,26 @@ fn font_mapping_applies_saved_family_and_size_offset() {
         text_setting(&defaults, "fontFamily", DEFAULT_FONT_FAMILY),
         DEFAULT_FONT_FAMILY
     );
+    let mut projected = RecordingDoc::default();
+    project(&mut projected, &defaults, SurfaceKind::Start).expect("default font projection");
+    assert_eq!(projected.1.as_deref(), Some("Liberation Sans"));
+    let mut blank = SettingsSnapshot::new(2);
+    blank
+        .values
+        .insert("fontFamily".to_owned(), SettingValue::Text("  ".to_owned()));
+    let mut projected = RecordingDoc::default();
+    project(&mut projected, &blank, SurfaceKind::Start).expect("blank font projection");
+    assert_eq!(projected.1.as_deref(), Some("Liberation Sans"));
     assert_eq!(integer_setting(&defaults, "fontSizeOffset", 0), 0);
+
+    let mut explicit = SettingsSnapshot::new(2);
+    explicit.values.insert(
+        "fontFamily".to_owned(),
+        SettingValue::Text("DejaVu Sans".to_owned()),
+    );
+    let mut projected = RecordingDoc::default();
+    project(&mut projected, &explicit, SurfaceKind::Start).expect("explicit font projection");
+    assert_eq!(projected.1.as_deref(), Some("DejaVu Sans"));
 
     let mut tiny = SettingsSnapshot::new(3);
     tiny.values

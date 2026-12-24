@@ -25,7 +25,7 @@ const DEFAULT_START_ANIMATION: &str = "none";
 const DEFAULT_SURFACE_OPACITY: u8 = flamewm_api::settings_groups::DEFAULT_SURFACE_OPACITY;
 const DEFAULT_SURFACE_BLUR_PERCENT: u8 = flamewm_ui_core::glass::DARK.blur_percent;
 const DEFAULT_ACCENT_OPACITY: u8 = 100;
-const DEFAULT_FONT_FAMILY: &str = "IBM Plex Sans";
+const DEFAULT_FONT_FAMILY: &str = "Liberation Sans";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurfaceKind {

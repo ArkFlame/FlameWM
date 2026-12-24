@@ -177,7 +177,7 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
         name: "fonts",
         switch: "fontsCustom",
         members: &[
-            ("fontFamily", T("IBM Plex Sans")),
+            ("fontFamily", T("Liberation Sans")),
             ("fontBold", B(false)),
             ("textShadow", B(true)),
             ("fontSizeOffset", I(0)),

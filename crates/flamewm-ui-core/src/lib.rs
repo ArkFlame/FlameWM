@@ -78,7 +78,7 @@ pub struct Typography {
 impl Default for Typography {
     fn default() -> Self {
         Self {
-            family: "IBM Plex Sans",
+            family: "Liberation Sans",
             base_px: 13,
             line_px: 16,
             bold: false,
