@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Isolated XWayland iconify check: a real X client sends ICCCM WM_CHANGE_STATE and the nested
+# flamewm-wayland must hide the window, publish _NET_WM_STATE_HIDDEN and WM_STATE, and restore it.
+# Builds the test, then runs it inside bwrap: private /tmp, PID and network namespaces, so its Xvfb
+# and compositor cannot reach the user's X servers (abstract sockets are per network namespace) or
+# signal their processes. Never opens DISPLAY :0. No sleep: the test blocks on X events.
+set -Eeuo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+for tool in bwrap jq Xvfb cargo; do
+  command -v "$tool" >/dev/null || { printf 'FAIL: %s required\n' "$tool" >&2; exit 1; }
+done
+exe="$(cd "$ROOT" && cargo test -p flamewm-wm-wayland --test xwayland_minimize --no-run --message-format=json \
+  | jq -r 'select(.reason == "compiler-artifact" and .target.name == "xwayland_minimize" and .executable != null) | .executable' \
+  | tail -n 1)"
+[[ -x "$exe" ]] || { printf 'FAIL: test binary not built\n' >&2; exit 1; }
+# The native X11 session test runs the real `flamewm` WM binary, named by FLAMEWM_X11_WM.
+cargo build -p flamewm-wm --bin flamewm >&2
+x11_wm="$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps \
+  | jq -r '.target_directory')/debug/flamewm"
+[[ -x "$x11_wm" ]] || { printf 'FAIL: flamewm X11 binary not built\n' >&2; exit 1; }
+# The test's logs go to TMPDIR. Bind one host directory there so they survive the sandbox.
+LOG_DIR="${XWAYLAND_MINIMIZE_LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/xwayland-minimize.XXXXXX")}"
+mkdir -p "$LOG_DIR"
+exec bwrap --die-with-parent --unshare-pid --unshare-net \
+  --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp \
+  --bind "$LOG_DIR" "$LOG_DIR" --setenv TMPDIR "$LOG_DIR" --setenv FLAMEWM_X11_WM "$x11_wm" \
+  "$exe" --ignored --test-threads 1 --nocapture iconify_hides_publishes_state_and_restores

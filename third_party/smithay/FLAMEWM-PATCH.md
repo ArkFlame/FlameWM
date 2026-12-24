@@ -68,3 +68,11 @@ A real panel or lock surface is far below 64k px, so no legitimate client is aff
 (static edit); the flamewm side already clamps the resulting zone (`output_layout.rs:330-355`).
 
 Drop this patch when upstream smithay uses checked/saturating math in `LayerMap::arrange` or bounds the requests.
+
+## Seventh patch: ICCCM `WM_STATE` without remapping (`src/xwayland/xwm/surface.rs`, `set_iconic`)
+
+Adds `X11Surface::set_iconic(bool)`, which writes `WM_STATE` (`IconicState` 3 / `NormalState` 1) on the client window
+and flushes. It does not map or unmap anything. FlameWM hides a minimized XWayland window in its own scene, so the
+window stays mapped under XWayland. The existing `set_mapped(false)` would unmap the frame, and the resulting
+`UnmapNotify` reparents the window and calls `unmapped_window`, which FlameWM treats as unmanage. Hence the new method.
+Drop this patch if upstream smithay exposes a WM_STATE setter that does not remap.
