@@ -322,6 +322,11 @@ input { cursor:text; }
 .tray-weather-overlay { width:100%; height:11px; display:flex; align-items:center; justify-content:center; box-sizing:border-box; }
 .tray-weather-temp { height:11px; padding:0px 3px; display:flex; align-items:center; justify-content:center; box-sizing:border-box; white-space:nowrap; border-radius:var(--r-md); background:var(--weather-pill); font-size:9px; color:var(--text); }
 .tray-weather img { width:14px; height:14px; }
+.tray-battery { display:flex; flex-direction:column; align-items:center; justify-content:center; }
+.tray-battery img { width:15px; height:15px; }
+.tray-battery-overlay { width:100%; height:11px; display:flex; align-items:center; justify-content:center; box-sizing:border-box; }
+.tray-battery-percent { height:11px; padding:0px 3px; display:flex; align-items:center; justify-content:center; box-sizing:border-box; white-space:nowrap; border-radius:var(--r-md); background:var(--weather-pill); font-size:9px; color:var(--text); }
+.menu-check-box { width:15px; height:15px; display:flex; align-items:center; justify-content:center; box-sizing:border-box; border:1px solid var(--muted); border-radius:3px; font-size:11px; color:var(--text); }
 
 /* Top-center application launcher: Start's search field, rows and surface tokens only. */
 .launcher-popup { position:absolute; left:0px; top:0px; width:600px; padding:var(--sp-3); box-sizing:border-box; display:flex; flex-direction:column; background:transparent; color:var(--text); border:1px solid var(--rim-glass); border-radius:var(--r-panel); }

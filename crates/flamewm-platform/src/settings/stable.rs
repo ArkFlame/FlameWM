@@ -141,6 +141,7 @@ stable_settings! {
     (false, taskbar, "taskbarShowVolume", taskbar_show_volume),
     (false, taskbar, "taskbarShowNetwork", taskbar_show_network),
     (false, taskbar, "taskbarShowBattery", taskbar_show_battery),
+    (false, taskbar, "taskbarShowBatteryPercentage", taskbar_show_battery_percentage),
     (false, taskbar, "taskbarShowMedia", taskbar_show_media),
     (false, taskbar, "taskbarShowBluetooth", taskbar_show_bluetooth),
     (false, taskbar, "taskbarShowNotifications", taskbar_show_notifications),

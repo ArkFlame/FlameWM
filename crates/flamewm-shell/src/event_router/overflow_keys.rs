@@ -50,8 +50,12 @@ pub(crate) fn menu_row_actions(
             .iter()
             .map(|row| taskbar_row_action(row.id))
             .collect(),
-        ContextMenuKind::StatusIndicator { .. } => {
-            vec![crate::taskbar::status::DISABLE_MENU_ACTION.to_owned()]
+        ContextMenuKind::StatusIndicator { indicator } => {
+            crate::taskbar::context_menu::status_indicator_menu(indicator)
+                .iter()
+                .filter_map(|row| crate::taskbar::context_menu::status_row_action(row.id))
+                .map(str::to_owned)
+                .collect()
         }
         ContextMenuKind::StatusDisableConfirm { .. } => vec![
             crate::taskbar::status::CONFIRM_CANCEL_ACTION.to_owned(),

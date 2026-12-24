@@ -880,6 +880,46 @@ impl ShellLoop {
                 return Ok(true);
             }
         }
+        if matches!(
+            action,
+            "status.menu.battery-percent" | "status.menu.wifi" | "status.menu.airplane"
+        ) {
+            if matches!(
+                self.context_menu.as_ref().map(|menu| &menu.kind),
+                Some(crate::ContextMenuKind::StatusIndicator { .. })
+            ) {
+                if action == "status.menu.battery-percent" {
+                    let enabled = self.settings_cache.as_ref().is_none_or(|settings| {
+                        !matches!(
+                            settings.values.get("taskbarShowBatteryPercentage"),
+                            Some(flamewm_api::settings::SettingValue::Boolean(false))
+                        )
+                    });
+                    self.settings_duplicate_reprojected.set(false);
+                    self.submit(flamewm_control_core::ControlRequest::ApplySettings(
+                        flamewm_api::settings::SettingsTransaction {
+                            expected_revision: self.settings_revision,
+                            changes: vec![flamewm_api::settings::SettingsChange {
+                                key: "taskbarShowBatteryPercentage".to_owned(),
+                                value: Some(flamewm_api::settings::SettingValue::Boolean(!enabled)),
+                            }],
+                            reset_section: None,
+                        },
+                    ));
+                } else {
+                    let request_action = if action == "status.menu.wifi" {
+                        "network.wifi.toggle"
+                    } else {
+                        "network.airplane.toggle"
+                    };
+                    if let Some(request) = self.context_system_request(request_action) {
+                        self.submit(request);
+                    }
+                }
+            }
+            self.shell.dispatch("context.menu.close");
+            return Ok(true);
+        }
         if action == crate::taskbar::status::DISABLE_MENU_ACTION {
             // Replace the open status menu in place; the confirmation keeps the
             // same anchor, output and interaction context.

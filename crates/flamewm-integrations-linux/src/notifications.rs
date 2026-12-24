@@ -687,6 +687,7 @@ impl NotificationProvider {
             .map(|notification| notification.received_at_ms)
     }
 
+    #[must_use]
     pub fn newest_active(&self) -> Option<NotificationView> {
         self.notifications
             .values()

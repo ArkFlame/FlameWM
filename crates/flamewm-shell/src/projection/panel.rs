@@ -373,17 +373,7 @@ const PAGER_IDLE_FILL: UiColor = UiColor {
     a: 128,
 };
 
-/// Idle cell that holds windows: the same idle cell lifted to a lighter tint, so occupancy reads
-/// without a new element or class (the projection has no class toggle).
-const PAGER_OCCUPIED_FILL: UiColor = UiColor {
-    r: 255,
-    g: 255,
-    b: 255,
-    a: 40,
-};
-
-/// Composite the taskbar's subtle white hover overlay over the cell's own
-/// fill, retaining the distinction between empty, occupied and active cells.
+/// Composite the taskbar's subtle white hover overlay over the cell's own fill.
 fn pager_hover_fill(fill: UiColor) -> UiColor {
     const OVERLAY_ALPHA: u32 = 21;
     let remaining = 255 - OVERLAY_ALPHA;
@@ -493,8 +483,7 @@ pub(crate) fn project_pager(
     // `project_pager_visibility`: building a `WorkspaceView` per workspace on
     // every pass allocated a label `String`, a name `String` (cloned, or a
     // fresh `vec![String::new(); count]`) and the views `Vec`, while this
-    // pass only ever read the index-derived label (`index + 1`), `active`
-    // and `occupied`.
+    // pass only ever read the index-derived label (`index + 1`) and active state.
     project_pager_layout(document, snapshot, &pager_shown(snapshot))?;
     let Some(snapshot) = snapshot.filter(|snapshot| snapshot.count >= 2) else {
         return Ok(());
@@ -518,12 +507,6 @@ pub(crate) fn project_pager(
         document.text_ref(&cell_id, &label)?;
         let fill = if index == snapshot.active_index {
             pager_active_fill()
-        } else if snapshot
-            .occupancy
-            .get(index)
-            .is_some_and(|count| *count > 0)
-        {
-            PAGER_OCCUPIED_FILL
         } else {
             PAGER_IDLE_FILL
         };
@@ -653,6 +636,7 @@ fn project_taskbar_metrics(
     document.font_size("clock-time", scaled(CLOCK_TIME_FONT))?;
     document.font_size("clock-date", scaled(CLOCK_DATE_FONT))?;
     document.font_size("tray-weather-temp", scaled(TRAY_WEATHER_FONT))?;
+    document.font_size("tray-battery-percent", scaled(TRAY_WEATHER_FONT))?;
     let slot_size = if vertical {
         (inner, scaled(TASK_SLOT_WIDTH))
     } else {
@@ -769,6 +753,7 @@ pub struct TaskbarItems {
     /// Brain button: `assistant.enabled` and `assistant.taskbarIcon` both on.
     pub assistant: bool,
     pub battery: bool,
+    pub battery_percentage: bool,
     pub battery_only_when_relevant: bool,
     pub clock: bool,
     pub workspaces: bool,
@@ -799,6 +784,7 @@ impl Default for TaskbarItems {
             notifications_present: false,
             assistant: true,
             battery: true,
+            battery_percentage: true,
             battery_only_when_relevant: false,
             clock: true,
             workspaces: true,
@@ -1292,6 +1278,8 @@ pub(crate) struct BatteryTrayState {
     tray: bool,
     glyph: crate::taskbar::status::battery::BatteryGlyph,
     charging: bool,
+    percent: u8,
+    show_percent: bool,
 }
 
 /// The tray values for one snapshot. `usage_fits` is `None` when the usage cell is not projected.
@@ -1771,6 +1759,8 @@ fn battery_tray_state(
         tray: tray_visible(power, items.battery, items.battery_only_when_relevant),
         glyph: glyph_for_percent(power.percent),
         charging: power.state == PowerState::Charging,
+        percent: power.percent.min(100),
+        show_percent: items.battery_percentage,
     }
 }
 
@@ -1779,6 +1769,9 @@ fn apply_battery_tray(
     battery: BatteryTrayState,
 ) -> Result<(), String> {
     document.visible("tray-battery", battery.tray)?;
+    document.visible("tray-battery-overlay", battery.tray && battery.show_percent)?;
+    document.visible("tray-battery-percent", battery.tray && battery.show_percent)?;
+    document.text("tray-battery-percent", format!("{}%", battery.percent))?;
     project_tray_button(document, "tray-battery", battery.tray)?;
     for (candidate, (plain_id, charging_id)) in crate::taskbar::status::battery::BATTERY_GLYPHS
         .iter()
