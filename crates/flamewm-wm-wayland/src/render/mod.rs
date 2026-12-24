@@ -588,6 +588,19 @@ fn managed_client_elements(
 ) -> Vec<Elem> {
     let Some((sx, sy)) = client_stretch(state, id, surface, rect) else {
         let (gx, gy) = crate::handlers::xdg_window_geometry_offset(surface);
+        if state.xwayland_client_scale() != 1.0 && state.is_x11_surface(surface) {
+            // XWayland runs at the output scale (client scale == output scale), so each X pixel is one
+            // device pixel. Draw the buffer 1:1 at the physical origin instead of resampling it.
+            let location = physical_point(rect.x - gx, rect.y - gy, scale);
+            return render_elements_from_surface_tree::<_, Elem>(
+                renderer,
+                surface,
+                location,
+                smithay::utils::Scale::from(1.0),
+                1.0,
+                Kind::Unspecified,
+            );
+        }
         return surface_elements(renderer, surface, rect.x - gx, rect.y - gy, scale);
     };
     // G06 hunk 2: the element origin is the canonical presentation's client (0,0) in device px. Render

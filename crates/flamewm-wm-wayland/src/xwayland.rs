@@ -1160,10 +1160,19 @@ pub fn spawn_xwayland(
             XWaylandEvent::Ready {
                 x11_socket,
                 display_number,
-            } => match X11Wm::start_wm(wm_handle.clone(), x11_socket, wm_client.clone()) {
-                Ok(wm) => state.xwayland_ready(wm, display_number),
-                Err(error) => state.xwayland_unavailable(error),
-            },
+            } => {
+                // KWin-style: XWayland runs at the output scale, so X pixels are device pixels and the
+                // X root is physical-sized. Re-send the output so the client sees the scaled logical size.
+                if state.xwayland_client_scale() != 1.0 {
+                    State::client_compositor_state(&wm_client)
+                        .set_client_scale(state.xwayland_client_scale());
+                    state.output.change_current_state(None, None, None, None);
+                }
+                match X11Wm::start_wm(wm_handle.clone(), x11_socket, wm_client.clone()) {
+                    Ok(wm) => state.xwayland_ready(wm, display_number),
+                    Err(error) => state.xwayland_unavailable(error),
+                }
+            }
             XWaylandEvent::Error => state.xwayland_unavailable("XWayland exited before ready"),
         }
     })?;

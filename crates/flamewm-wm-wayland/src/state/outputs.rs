@@ -384,6 +384,17 @@ impl State {
         self.output.current_scale().fractional_scale()
     }
 
+    /// Scale the XWayland clients render at (issue #501). Sharp mode runs XWayland at the output
+    /// scale, so each X pixel is a device pixel and X geometry is `logical * scale`; otherwise
+    /// XWayland stays at 1.0 and its buffers are upscaled. Every X/logical conversion uses this.
+    pub fn xwayland_client_scale(&self) -> f64 {
+        if xwayland_sharp_enabled() {
+            self.output_scale()
+        } else {
+            1.0
+        }
+    }
+
     /// Physical pixels of the scanned-out mode, the size desktop captures and offscreen targets use.
     pub fn physical_output_size(&self) -> Size<i32, Physical> {
         self.output.current_mode().map_or_else(
@@ -391,6 +402,12 @@ impl State {
             |mode| mode.size,
         )
     }
+}
+
+/// `FLAMEWM_XWAYLAND_SHARP=1` opts into XWayland at the output scale (issue #501). Read once.
+pub fn xwayland_sharp_enabled() -> bool {
+    static SHARP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SHARP.get_or_init(|| std::env::var("FLAMEWM_XWAYLAND_SHARP").is_ok_and(|value| value == "1"))
 }
 
 #[cfg(test)]
