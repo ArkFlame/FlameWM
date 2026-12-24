@@ -47,17 +47,22 @@ pub fn wait_until_ready(backend: &(impl Backend + ?Sized), limit: Duration) -> b
     }
 }
 
-/// Serve requests until the channel closes or no request arrives for `idle`.
+/// Serve requests until the channel closes or the optional idle timeout expires.
 ///
 /// The first request of the process waits up to `ready_wait` for the backend to become ready, so a
 /// request sent right after spawn is applied instead of rejected. Later requests do not wait.
 pub trait Requests {
     fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError>;
+    fn recv(&self) -> Result<String, RecvTimeoutError>;
 }
 
 impl Requests for Receiver<String> {
     fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError> {
         Receiver::recv_timeout(self, timeout)
+    }
+
+    fn recv(&self) -> Result<String, RecvTimeoutError> {
+        Receiver::recv(self).map_err(|_| RecvTimeoutError::Disconnected)
     }
 }
 
@@ -65,12 +70,16 @@ pub fn serve(
     backend: &impl Backend,
     requests: &impl Requests,
     publish: &dyn Fn(&AudioSnapshot),
-    idle: Duration,
+    idle: Option<Duration>,
     ready_wait: Duration,
 ) {
     let mut first = true;
     loop {
-        let line = match requests.recv_timeout(idle) {
+        let request = match idle {
+            Some(timeout) => requests.recv_timeout(timeout),
+            None => requests.recv(),
+        };
+        let line = match request {
             Ok(line) => line,
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
         };
@@ -197,6 +206,27 @@ mod tests {
 
     const VOLUME_LINE: &str = "volume sink:1 50 1 1";
 
+    #[test]
+    fn persistent_session_waits_for_owner_disconnect() {
+        struct PersistentRequests;
+        impl Requests for PersistentRequests {
+            fn recv_timeout(&self, _: Duration) -> Result<String, RecvTimeoutError> {
+                panic!("persistent sessions must not expire while idle");
+            }
+
+            fn recv(&self) -> Result<String, RecvTimeoutError> {
+                Err(RecvTimeoutError::Disconnected)
+            }
+        }
+        serve(
+            &FakeBackend::default(),
+            &PersistentRequests,
+            &|_| {},
+            None,
+            Duration::ZERO,
+        );
+    }
+
     fn feed(lines: &[&str]) -> Receiver<String> {
         let (sender, receiver) = mpsc::channel();
         for line in lines {
@@ -218,7 +248,7 @@ mod tests {
             &backend,
             &requests,
             &|_| {},
-            Duration::from_secs(1),
+            Some(Duration::from_secs(1)),
             Duration::from_secs(5),
         );
         flip.join().expect("flip thread");
@@ -234,7 +264,7 @@ mod tests {
             &backend,
             &requests,
             &|_| {},
-            Duration::from_secs(1),
+            Some(Duration::from_secs(1)),
             Duration::from_millis(50),
         );
         assert!(
@@ -293,7 +323,7 @@ mod tests {
             &backend,
             &requests,
             &|snapshot| published.borrow_mut().push(snapshot.availability),
-            Duration::from_secs(1),
+            Some(Duration::from_secs(1)),
             Duration::from_secs(5),
         );
         flip.join().expect("flip thread");
@@ -309,7 +339,7 @@ mod tests {
             &backend,
             &requests,
             &|_| {},
-            Duration::from_millis(50),
+            Some(Duration::from_millis(50)),
             Duration::ZERO,
         );
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -326,7 +356,7 @@ mod tests {
             &backend,
             &requests,
             &|snapshot| published.borrow_mut().push(snapshot.availability),
-            Duration::from_secs(1),
+            Some(Duration::from_secs(1)),
             Duration::ZERO,
         );
         assert_eq!(backend.applied.borrow().len(), 0);
@@ -352,7 +382,7 @@ mod tests {
             &backend,
             &requests,
             &|snapshot| published.borrow_mut().push(snapshot.availability),
-            Duration::from_millis(20),
+            Some(Duration::from_millis(20)),
             Duration::ZERO,
         );
         assert_eq!(*published.borrow(), vec![ServiceAvailability::Unavailable]);
@@ -402,7 +432,7 @@ mod tests {
                     .borrow_mut()
                     .push((block.availability, block.volume_percent));
             },
-            Duration::from_secs(1),
+            Some(Duration::from_secs(1)),
             ready_wait,
         );
         observed.into_inner()
@@ -462,7 +492,7 @@ mod tests {
             &backend,
             &requests,
             &|_| {},
-            Duration::from_secs(1),
+            Some(Duration::from_secs(1)),
             READY_WAIT,
         );
         assert_eq!(
