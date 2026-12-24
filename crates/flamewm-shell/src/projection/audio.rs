@@ -649,9 +649,16 @@ mod audio_template_tests {
 
         let recorded = project_keeping_cache(&snapshot, AudioTab::Devices, settings);
         assert_eq!(text(&recorded, "audio-slot-1-label"), "USB Audio DAC");
-        assert_eq!(recorded.visible.get("audio-slot-1-default"), Some(&true));
+        assert_eq!(recorded.visible.get("audio-slot-1-default-on"), Some(&true));
         assert_eq!(text(&recorded, "audio-slot-2-label"), "Built-in Speakers");
-        assert_eq!(recorded.visible.get("audio-slot-2-default"), Some(&false));
+        assert_eq!(
+            recorded.visible.get("audio-slot-2-default-on"),
+            Some(&false)
+        );
+        assert_eq!(
+            recorded.visible.get("audio-slot-2-default-off"),
+            Some(&true)
+        );
         assert_eq!(text(&recorded, "audio-slot-3-label"), "Headphones");
         assert_eq!(text(&recorded, "audio-slot-4-label"), "Microphone");
     }

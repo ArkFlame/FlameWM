@@ -442,8 +442,10 @@ impl PulseAdapter {
     }
 }
 
-/// Match Plasma's default-device behavior: update the server default and the
-/// stream-restore entries, and move currently playing streams to the selection.
+/// Sets the server default and rewrites the stream-restore device of every app entry, as
+/// `PulseAudioQt`'s `Context::setDefaultSink` does. It then moves every playing stream to the
+/// selection. That last step is a WM choice, not Plasma behaviour: plasma-pa moves streams only
+/// when the user picks a device for one stream, and does not auto-select new outputs.
 /// The optional restore extension may be unavailable on a particular server.
 fn select_default_sink(context: &mut Context, name: &str, hub: &Hub) {
     let mut pending = Some((
@@ -509,7 +511,8 @@ fn select_default_sink(context: &mut Context, name: &str, hub: &Hub) {
     });
 }
 
-/// Only auto-select newly connected physical external outputs. Leave virtual
+/// Only auto-select newly connected physical external outputs. This is a WM policy requested in
+/// #539; plasma-pa does not auto-select new outputs. Leave virtual
 /// sinks and internal profile changes to the sound server's policy.
 fn is_external_output(bus: Option<&str>, name: &str) -> bool {
     matches!(bus, Some("usb" | "bluetooth"))
