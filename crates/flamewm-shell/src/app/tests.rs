@@ -55,6 +55,23 @@ fn red_t08_shell_loop_has_no_steady_state_control_client_field() {
 }
 
 #[test]
+fn usage_is_disabled_at_snapshot_acceptance_before_the_next_tick() {
+    let settings = include_str!("settings.rs");
+    let usage = include_str!("usage.rs");
+    assert!(settings.contains(
+        "if !crate::entry::settings_projection::usage::usage_enabled(Some(snapshot)) {\n            self.disable_usage();"
+    ));
+    let (disable, _) = usage
+        .split_once("pub(super) fn disable_usage(&mut self) {")
+        .and_then(|(_, body)| body.split_once("\n    }"))
+        .expect("snapshot-time disable method");
+    assert!(disable.contains("cancellation.cancel();"));
+    assert!(disable.contains("self.usage.disable();"));
+    assert!(disable.contains("self.usage_probe_inflight = None;"));
+    assert!(disable.contains("self.usage_close_pending |= self.surfaces.is_usage_open();"));
+}
+
+#[test]
 fn translucent_surfaces_register_material_only_on_change() {
     let app = include_str!("../app.rs");
     let dock = include_str!("dock.rs");

@@ -207,6 +207,9 @@ impl ShellLoop {
         // handler above. A pending full reprojection is kept: a later irrelevant-only
         // snapshot must not cancel an earlier relevant one that has not run yet.
         let full_reprojection = projection_relevant_change(self.settings_cache.as_ref(), snapshot);
+        if !crate::entry::settings_projection::usage::usage_enabled(Some(snapshot)) {
+            self.disable_usage();
+        }
         self.settings_cache = Some(snapshot.clone());
         // A differing snapshot re-arms the one-shot duplicate reprojection.
         self.settings_duplicate_reprojected.set(false);

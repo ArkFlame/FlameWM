@@ -439,6 +439,13 @@ mod tests {
         assert!(!host.due(start));
         assert_eq!(host.next_deadline(), None);
         assert!(!host.tick(start, |_| panic!("disabled usage must not spawn a worker")));
+
+        host.configure(DEFAULT_PROVIDERS.to_vec(), USAGE_REFRESH_INTERVAL);
+        host.set_needed(true);
+        let (tx, rx) = mpsc::channel();
+        host.tick(start, |_| rx);
+        tx.send(vec![snapshot(UsageProvider::Codex)]).unwrap();
+        assert!(host.tick(start, |_| panic!("refresh already started")));
     }
 
     #[test]

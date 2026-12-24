@@ -50,7 +50,7 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
     let usage = USAGE_WIDGET_VISIBLE.load(std::sync::atomic::Ordering::Relaxed);
     let Some(snapshot) = snapshot else {
         return TaskbarItems {
-            usage,
+            usage: false,
             notifications_present: NOTIFICATIONS_PRESENT.load(std::sync::atomic::Ordering::Relaxed),
             ..defaults
         };

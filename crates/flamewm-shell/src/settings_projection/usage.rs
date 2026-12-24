@@ -18,12 +18,10 @@ const PROVIDER_KEYS: [(UsageProvider, &str); 5] = [
     (UsageProvider::OpenDesign, "usage.openDesign"),
 ];
 
-/// Whether AI usage monitoring is enabled globally.
+/// Wait for authoritative startup settings before allowing AI usage.
 #[must_use]
 pub fn usage_enabled(snapshot: Option<&SettingsSnapshot>) -> bool {
-    snapshot
-        .and_then(|snapshot| boolean_value(snapshot, "usage.enabled"))
-        .unwrap_or(true)
+    snapshot.is_some_and(|snapshot| boolean_value(snapshot, "usage.enabled").unwrap_or(true))
 }
 
 /// Enabled providers and the refresh period, clamped to the supported range. A provider that is

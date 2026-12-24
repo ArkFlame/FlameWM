@@ -282,6 +282,7 @@ pub(crate) struct ShellLoop {
     /// AI usage scheduler: fetches enabled providers on a timer and feeds the card.
     pub(crate) usage: flamewm_shell::usage_host::UsageHost,
     usage_cancellation: Option<flamewm_shell::usage_host::UsageCancellation>,
+    usage_close_pending: bool,
     /// When the open usage card was last projected; drives the one-minute countdown refresh.
     pub(crate) usage_projected_at: Option<std::time::Instant>,
     /// Last credentials probe for the tray widget (`app::usage::probe_usage_widget`).
@@ -441,6 +442,7 @@ impl ShellLoop {
             weather_tray_retry: weather::WeatherTrayRetry::default(),
             usage: flamewm_shell::usage_host::UsageHost::default(),
             usage_cancellation: None,
+            usage_close_pending: false,
             usage_projected_at: None,
             usage_probed_at: None,
             usage_probe_inflight: None,

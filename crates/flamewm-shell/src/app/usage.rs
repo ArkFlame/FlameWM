@@ -293,6 +293,21 @@ fn reproject_due(projected_at: Option<Instant>, now: Instant) -> bool {
 }
 
 impl ShellLoop {
+    /// Invalidate work on snapshot acceptance, even if re-enabled before the next tick.
+    pub(super) fn disable_usage(&mut self) {
+        if let Some(cancellation) = self.usage_cancellation.take() {
+            cancellation.cancel();
+        }
+        crate::entry::settings_projection::set_usage_widget_visible(false);
+        self.usage.disable();
+        self.usage_settings_key = None;
+        self.usage_probe_inflight = None;
+        self.usage_probed_at = None;
+        self.usage_projected_at = None;
+        self.usage_focus = None;
+        self.usage_close_pending |= self.surfaces.is_usage_open();
+    }
+
     /// Usage tick: applies settings, polls the fetch worker, starts a due fetch, and reprojects the
     /// open card on fresh snapshots or once a minute.
     pub(super) fn tick_usage(
@@ -300,20 +315,11 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         now: Instant,
     ) -> Result<(), UiBackendError> {
+        if self.usage_close_pending && self.surfaces.is_usage_open() {
+            self.close_transients(runtime)?;
+        }
+        self.usage_close_pending = false;
         if !crate::entry::settings_projection::usage::usage_enabled(self.settings_cache.as_ref()) {
-            if let Some(cancellation) = self.usage_cancellation.take() {
-                cancellation.cancel();
-                self.apply_usage_widget_visible(runtime, false);
-            }
-            self.usage.disable();
-            self.usage_settings_key = None;
-            self.usage_probe_inflight = None;
-            self.usage_probed_at = None;
-            self.usage_projected_at = None;
-            self.usage_focus = None;
-            if self.surfaces.is_usage_open() {
-                self.close_transients(runtime)?;
-            }
             return Ok(());
         }
         if self.game_mode.active() {
@@ -338,12 +344,13 @@ impl ShellLoop {
             let (providers, interval) = crate::entry::settings_projection::usage::usage_settings(
                 self.settings_cache.as_ref(),
             );
-            let forced = usage_probe_forced(
-                &self.usage.enabled,
-                &providers,
-                previous_item_on,
-                item_enabled,
-            );
+            let forced = self.usage_probed_at.is_none()
+                || usage_probe_forced(
+                    &self.usage.enabled,
+                    &providers,
+                    previous_item_on,
+                    item_enabled,
+                );
             self.usage.configure(providers, interval);
             self.usage_settings_key = Some(settings_key);
             forced
@@ -619,6 +626,9 @@ mod tests {
             .values
             .insert("usage.enabled".to_owned(), SettingValue::Boolean(false));
         let projection = crate::entry::settings_projection::usage_item_enabled;
+        assert!(!crate::entry::settings_projection::usage::usage_enabled(
+            None
+        ));
         assert!(!projection(Some(&snapshot)));
         snapshot
             .values
