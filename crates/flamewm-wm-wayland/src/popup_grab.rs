@@ -84,14 +84,25 @@ impl State {
     /// Records a press that the shell must treat as an outside click on its Start surfaces. The
     /// control loop drains the flag into one `TransientDismissRequested` signal; the press itself
     /// is not consumed here.
+    /// X11 title of the window owning `surface`. Override-redirect windows (the Start rail and
+    /// flyout) live in `unmanaged`, not in the managed `x11` list, so both are searched.
+    fn x11_title_for_surface(&self, surface: &WlSurface) -> Option<String> {
+        self.window_for_surface(surface)
+            .and_then(|id| self.x11_window(id))
+            .or_else(|| {
+                self.unmanaged
+                    .iter()
+                    .map(|entry| &entry.surface)
+                    .find(|x11| x11.wl_surface().as_ref() == Some(surface))
+            })
+            .map(smithay::xwayland::X11Surface::title)
+    }
+
     pub(crate) fn note_shell_dismiss_press(&mut self, pressed: bool, focus: Option<&WlSurface>) {
         if !pressed {
             return;
         }
-        let title = focus
-            .and_then(|surface| self.window_for_surface(surface))
-            .and_then(|id| self.x11_window(id))
-            .map(smithay::xwayland::X11Surface::title);
+        let title = focus.and_then(|surface| self.x11_title_for_surface(surface));
         if press_dismisses_shell_start(pressed, self.session_locked, title.as_deref()) {
             self.shell_dismiss_pending = true;
         }
