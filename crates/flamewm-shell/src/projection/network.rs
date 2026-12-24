@@ -529,7 +529,11 @@ impl BluetoothPage {
         devices
             .clone()
             .filter(move |device| powered && device.connected)
-            .chain(devices.clone().filter(move |device| powered && device.paired && !device.connected))
+            .chain(
+                devices
+                    .clone()
+                    .filter(move |device| powered && device.paired && !device.connected),
+            )
             .chain(devices.filter(move |device| powered && !device.paired && !device.connected))
             .skip(first)
             .take(self.rows)
@@ -684,10 +688,7 @@ pub fn project_bluetooth_row(
         None
     };
     document.visible("network-bluetooth-row", status.is_some())?;
-    document.text_ref(
-        "network-bluetooth-status",
-        status.unwrap_or_default(),
-    )
+    document.text_ref("network-bluetooth-status", status.unwrap_or_default())
 }
 
 /// Projects a page of devices with identity-resolved actions.
@@ -736,7 +737,12 @@ pub fn project_bluetooth_devices(
                 let fill = if device.connected {
                     crate::projection::task_accent()
                 } else {
-                    flamewm_ui_x11::UiColor { r: 255, g: 255, b: 255, a: 36 }
+                    flamewm_ui_x11::UiColor {
+                        r: 255,
+                        g: 255,
+                        b: 255,
+                        a: 36,
+                    }
                 };
                 document.background(&id, fill)?;
             }
@@ -1283,12 +1289,18 @@ mod network_template_tests {
         bluetooth.powered = false;
         project_bluetooth_popup(&mut recorder, &bluetooth, page, None, 2).unwrap();
         assert!(!recorder.visible["network-bluetooth-device-1"]);
-        assert_eq!(recorder.texts["network-bluetooth-status"], "Bluetooth is off");
+        assert_eq!(
+            recorder.texts["network-bluetooth-status"],
+            "Bluetooth is off"
+        );
         bluetooth.powered = true;
         bluetooth.devices.clear();
         bluetooth.discovering = true;
         project_bluetooth_popup(&mut recorder, &bluetooth, page, None, 3).unwrap();
-        assert_eq!(recorder.texts["network-bluetooth-status"], "Searching for devices…");
+        assert_eq!(
+            recorder.texts["network-bluetooth-status"],
+            "Searching for devices…"
+        );
     }
 
     // Forwards every write to the real decoded template while recording the
