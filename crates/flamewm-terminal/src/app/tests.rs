@@ -98,6 +98,7 @@ fn test_app() -> App {
         menu: None,
         rename: None,
         history: History::open(None, &[]),
+        completion: Default::default(),
         banner: false,
         window: (640, 384),
         pending_window: None,
@@ -589,7 +590,7 @@ fn a_visible_suggestion_still_accepts_tab_and_stays_inside_its_pane() {
         pane.input.paste("ls");
         pane.prompt = Some(true);
     }
-    assert_eq!(app.ghost(), Some(" -la"));
+    assert_eq!(app.ghost().as_deref(), Some(" -la"));
     // The ghost is drawn inside the focused pane, never across the divider.
     let frame = app.frame();
     let rect = app.pane_rect(focused).expect("focused rect after sync");

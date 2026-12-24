@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +31,8 @@ const MAX_STORE_BYTES: u64 = 4 * COMPACT_BYTES;
 /// in one pass, while a pathological unread tail never allocates more than this.
 const SYNC_READ_BYTES: u64 = COMPACT_BYTES;
 const HEAD_BYTES: usize = 64;
+/// Owner-only: the store records typed commands.
+const PRIVATE_MODE: u32 = 0o600;
 const REFRESH_EVERY: Duration = Duration::from_secs(1);
 /// Commands containing these (lowercase) are never stored.
 const SECRET_MARKERS: [&str; 14] = [
@@ -399,7 +401,12 @@ fn append(path: &Path, line: &str) -> io::Result<u64> {
         fs::create_dir_all(parent)?;
     }
     for _ in 0..5 {
-        let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+        // 0600 on creation: the store holds typed commands, which can name hosts, paths and secrets.
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(PRIVATE_MODE)
+            .open(path)?;
         flock(file.as_fd(), FlockOperation::LockExclusive)?;
         let same_file = match (fs::metadata(path), file.metadata()) {
             (Ok(current), Ok(open)) => current.dev() == open.dev() && current.ino() == open.ino(),
@@ -484,11 +491,21 @@ fn compact(path: &Path) -> io::Result<()> {
     } else {
         None
     };
-    let result = flamewm_api::safe_config::atomic_write_text(path, &body);
+    let result = flamewm_api::safe_config::atomic_write_private(path, &body);
     if len > MAX_STORE_BYTES {
         report_cut(path, len, preserved.as_deref());
     }
     result
+}
+
+/// Drops group and other access from an existing store. Only the mode bits are read and changed, never the contents.
+fn restrict_existing(path: &Path) -> io::Result<()> {
+    let meta = fs::metadata(path)?;
+    // Group and other bits are the low six: no set bit below bit 6 means owner-only.
+    if meta.permissions().mode().trailing_zeros() >= 6 {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_MODE))
 }
 
 /// Rewrites the store without lines that the filter now rejects (entries stored before a rule existed, or by
@@ -629,6 +646,8 @@ impl History {
     pub fn open(path: Option<PathBuf>, seeds: &[PathBuf]) -> Self {
         if let Some(path) = &path {
             if path.exists() {
+                // Stores written before 0600 was enforced are tightened here; the file may hold old typed commands.
+                let _ = restrict_existing(path);
                 let _ = purge_filtered(path);
             } else {
                 let body = compact_lines(
@@ -637,7 +656,7 @@ impl History {
                         .map(|seed| shell_history_lines(seed))
                         .collect::<String>(),
                 );
-                let _ = flamewm_api::safe_config::atomic_write_text(path, &body);
+                let _ = flamewm_api::safe_config::atomic_write_private(path, &body);
             }
         }
         let writer = path.clone().map(StoreWriter::spawn);
@@ -949,6 +968,12 @@ impl LineInput {
 
     fn unknown(&mut self) {
         self.known = false;
+    }
+
+    /// Marks the line as not to be recorded or suggested until the next Enter or Ctrl+C. Used for keys sent while the
+    /// shell is not at its prompt.
+    pub fn taint(&mut self) {
+        self.unknown();
     }
 
     fn clear(&mut self) {
@@ -1396,6 +1421,41 @@ mod tests {
         history.sync().unwrap();
         assert_eq!(history.uses("partial"), Some(2));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A line that had a key sent outside the prompt (a password) is never submitted, and the next line is tracked again.
+    #[test]
+    fn tainted_line_is_never_submitted() {
+        let mut line = LineInput::default();
+        type_text(&mut line, "hunter2");
+        line.taint();
+        type_text(&mut line, "x");
+        assert_eq!(line.key("return", Mods::default(), None), None);
+        assert!(!line.is_ready());
+        type_text(&mut line, "ls");
+        assert_eq!(
+            line.key("return", Mods::default(), None),
+            Some("ls".to_owned())
+        );
+    }
+
+    /// The store file is created owner-only, and a store left group- or world-readable by an older build is tightened.
+    #[test]
+    fn store_is_owner_only_on_create_and_when_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir("perm");
+        let path = dir.join("terminal-history");
+        let mut history = History::open(Some(path.clone()), &[]);
+        history.record("ls -la").unwrap();
+        history.flush().unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "created store");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        drop(history);
+        let _reopened = History::open(Some(path.clone()), &[]);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "loose store tightened on open");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

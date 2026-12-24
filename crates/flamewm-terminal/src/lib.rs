@@ -7,6 +7,7 @@ pub mod glyphs;
 pub mod keys;
 pub mod links;
 pub mod parser;
+pub mod path_suggest;
 pub mod pool;
 pub mod pty;
 pub mod screen;

@@ -14,7 +14,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
 use crate::parser::Parser;
-use crate::pty::{Launch, PtyProcess, PtySize};
+use crate::pty::{Launch, LineModes, PtyProcess, PtySize};
 use crate::screen::Screen;
 
 /// What the reader threads report to the UI loop.
@@ -36,9 +36,9 @@ pub struct Session {
     pub pty: PtyProcess,
     parser: Parser,
     pub screen: Screen,
-    /// Cached line-discipline flags `(canonical, echoing)`, refreshed per output batch and per key press. The prompt
+    /// Cached line-discipline state, refreshed per output batch and per key press. The prompt
     /// check reads this instead of issuing an ioctl, so an idle repaint costs no syscall.
-    modes: (bool, bool),
+    modes: LineModes,
     /// Output buffers the UI has finished parsing, so the reader reuses an allocation instead of making one per event.
     recycle: Sender<Vec<u8>>,
     /// Output bytes sent to the UI and not yet parsed. The reader pauses while this is at the cap, so a
@@ -216,9 +216,9 @@ impl Session {
         })
     }
 
-    /// Cached line-discipline flags `(canonical, echoing)`.
+    /// Cached line-discipline state.
     #[must_use]
-    pub fn line_modes(&self) -> (bool, bool) {
+    pub fn line_modes(&self) -> LineModes {
         self.modes
     }
 

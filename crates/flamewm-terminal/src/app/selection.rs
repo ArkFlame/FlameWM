@@ -356,6 +356,10 @@ impl App {
             return;
         }
         if let Some(pane) = self.pane_mut(id) {
+            // Pasted text sent to a program that is not the shell at its prompt (a password, a REPL) is never recorded.
+            if !super::keyboard::pane_at_prompt(pane) {
+                pane.input.taint();
+            }
             pane.input.paste(&text);
             pane.view_offset = 0;
         }

@@ -158,6 +158,17 @@ fn start_writer(master: &File) -> io::Result<(File, WriteQueue)> {
     Ok((reader, writer))
 }
 
+/// Line-discipline snapshot of a PTY, read by [`PtyProcess::line_modes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineModes {
+    /// ICANON: the line is cooked (a program reads whole lines).
+    pub canonical: bool,
+    /// ECHO: typed characters are echoed by the line discipline.
+    pub echo: bool,
+    /// The shell's own process group owns the terminal (no child job is in the foreground).
+    pub shell_foreground: bool,
+}
+
 pub struct PtyProcess {
     /// `None` once the child has been handed to a teardown thread by [`PtyProcess::kill`] or `Drop`.
     child: Option<Child>,
@@ -266,26 +277,38 @@ impl PtyProcess {
         })
     }
 
-    /// Line-discipline flags the prompt check needs, from one ioctl: `(canonical, echoing)`. Shell line editors clear
-    /// ICANON while they read keys at the prompt, so a set flag means a program reads cooked lines (sudo, cat, a REPL);
-    /// a password prompt clears echo too, so both flags are needed. Errors count as the cooked default.
+    /// Line-discipline state the prompt check needs, from one `tcgetattr` and one `tcgetpgrp`. Shell line editors
+    /// clear ICANON and ECHO while they read keys at the prompt, so a set ICANON means a program reads cooked lines
+    /// (sudo, cat, a REPL) and a set ECHO means it echoes. `shell_foreground` is true only while the shell's own
+    /// process group owns the terminal: a password read by a child program runs in that child's group, so it is
+    /// never the prompt even when the child clears ECHO and ICANON itself. Errors fail closed.
     ///
-    /// Costs a syscall, so the session caches the pair and refreshes it per output batch and per key press, never per
-    /// frame.
+    /// Costs two syscalls, so the session caches the state and refreshes it per output batch and per key press,
+    /// never per frame.
     #[must_use]
-    pub fn line_modes(&self) -> (bool, bool) {
-        self.master.as_ref().map_or((true, true), |master| {
-            rustix::termios::tcgetattr(master).map_or((true, true), |attrs| {
-                (
-                    attrs
-                        .local_modes
-                        .contains(rustix::termios::LocalModes::ICANON),
-                    attrs
-                        .local_modes
-                        .contains(rustix::termios::LocalModes::ECHO),
-                )
-            })
-        })
+    pub fn line_modes(&self) -> LineModes {
+        const CLOSED: LineModes = LineModes {
+            canonical: true,
+            echo: true,
+            shell_foreground: false,
+        };
+        let Some(master) = self.master.as_ref() else {
+            return CLOSED;
+        };
+        let Ok(attrs) = rustix::termios::tcgetattr(master) else {
+            return CLOSED;
+        };
+        let shell_foreground = rustix::termios::tcgetpgrp(master)
+            .is_ok_and(|group| i64::from(group.as_raw_nonzero().get()) == i64::from(self.pid));
+        LineModes {
+            canonical: attrs
+                .local_modes
+                .contains(rustix::termios::LocalModes::ICANON),
+            echo: attrs
+                .local_modes
+                .contains(rustix::termios::LocalModes::ECHO),
+            shell_foreground,
+        }
     }
 
     /// The master read side, owned by the reader thread. Returns `None` after the first call.
@@ -844,6 +867,78 @@ mod tests {
             .status()
             .expect("run the inner test");
         assert!(status.success(), "Ctrl+C did not interrupt the child");
+    }
+
+    /// Spawns `program -c script` on a real PTY, waits for the `ready` marker, then polls the line state until `done`
+    /// holds (or the deadline passes) and returns the last state seen.
+    fn line_modes_after(
+        program: &str,
+        script: &str,
+        done: impl Fn(LineModes) -> bool,
+    ) -> LineModes {
+        let launch = Launch {
+            program: program.into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: None,
+        };
+        let mut process = PtyProcess::spawn(&launch, size()).expect("spawn shell on pty");
+        let mut reader = process.take_reader().expect("reader");
+        let mut output = Vec::new();
+        let mut buffer = [0_u8; 256];
+        while !String::from_utf8_lossy(&output).contains("ready") {
+            match read_chunk(&mut reader, &mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => output.extend_from_slice(&buffer[..count]),
+            }
+        }
+        assert!(String::from_utf8_lossy(&output).contains("ready"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut modes = process.line_modes();
+        while !done(modes) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            modes = process.line_modes();
+        }
+        process.kill();
+        modes
+    }
+
+    /// Password read on a real PTY: the shell (sh) reads a line with ECHO off and ICANON on. The line must not count
+    /// as a prompt, so nothing typed there is recorded or suggested.
+    #[test]
+    fn password_read_with_echo_off_is_never_the_prompt() {
+        let modes = line_modes_after(
+            "/bin/sh",
+            "echo ready; stty -echo; read pw; echo done",
+            |modes| !modes.echo,
+        );
+        assert!(!modes.echo, "the password read turned echo off: {modes:?}");
+        assert!(
+            modes.canonical,
+            "a cooked password read keeps ICANON: {modes:?}"
+        );
+        assert!(
+            modes.shell_foreground,
+            "the shell itself is reading, so it owns the terminal: {modes:?}"
+        );
+    }
+
+    /// Raw no-echo read by a child job (job control on, so the child owns the foreground group). The line discipline
+    /// looks like a line editor's prompt (ICANON and ECHO off), so only the foreground check tells them apart.
+    #[test]
+    fn raw_no_echo_child_job_in_foreground_is_not_the_shell_prompt() {
+        if !std::path::Path::new("/bin/bash").exists() {
+            return;
+        }
+        let modes = line_modes_after(
+            "/bin/bash",
+            "set -m; echo ready; stty -icanon -echo; sleep 30",
+            |modes| !modes.echo && !modes.canonical && !modes.shell_foreground,
+        );
+        assert!(!modes.echo && !modes.canonical, "raw child read: {modes:?}");
+        assert!(
+            !modes.shell_foreground,
+            "the child job owns the terminal, not the shell: {modes:?}"
+        );
     }
 
     #[test]
