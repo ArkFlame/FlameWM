@@ -1,4 +1,4 @@
-use crate::profile::{coverage, ribbon_width, smoothstep};
+use crate::profile::{coverage, fluid_width, ribbon_width, smoothstep};
 use crate::sim::History;
 
 /// Max chord deviation as a multiple of the screen scale `S` (px).
@@ -73,9 +73,17 @@ pub fn build_strip(
     now: f64,
     scale: f64,
     width_px: f64,
+    fluid: bool,
     tangents: &mut Vec<[f64; 2]>,
     out: &mut Vec<StripPoint>,
 ) {
+    let width = |z, beta| {
+        if fluid {
+            fluid_width(z, beta, scale, width_px)
+        } else {
+            ribbon_width(z, beta, scale, width_px)
+        }
+    };
     out.clear();
     tangents.clear();
     let n = history.len();
@@ -118,8 +126,8 @@ pub fn build_strip(
         while pieces < MAX_PIECES && curvature / (8.0 * (pieces * pieces) as f64) > tol {
             pieces *= 2;
         }
-        let wa = ribbon_width(a.z, a.beta, scale, width_px);
-        let wb = ribbon_width(b.z, b.beta, scale, width_px);
+        let wa = width(a.z, a.beta);
+        let wb = width(b.z, b.beta);
         let aa = coverage(now - a.t, a.z);
         let ab = coverage(now - b.t, b.z);
         for i in 0..pieces {
@@ -138,7 +146,7 @@ pub fn build_strip(
     out.push(StripPoint {
         x: last_sample.pos[0] as f32,
         y: last_sample.pos[1] as f32,
-        w: ribbon_width(last_sample.z, last_sample.beta, scale, width_px) as f32,
+        w: width(last_sample.z, last_sample.beta) as f32,
         a: coverage(now - last_sample.t, last_sample.z) as f32,
     });
     taper(out);
@@ -245,7 +253,7 @@ mod tests {
     fn strip_of_straight_line_stays_on_line_and_ends_on_samples() {
         let h = history_line(20, 2.0);
         let (mut tangents, mut out) = (Vec::new(), Vec::new());
-        build_strip(&h, 20.0 / 60.0, 1.0, 11.0, &mut tangents, &mut out);
+        build_strip(&h, 20.0 / 60.0, 1.0, 11.0, false, &mut tangents, &mut out);
         assert_eq!(out.len(), 4, "knots at samples 0, 8, 16 and 19");
         assert_eq!((out[0].x, out[0].y), (0.0, 10.0));
         let last = out.last().unwrap();
@@ -261,7 +269,7 @@ mod tests {
     fn strip_is_empty_for_fewer_than_two_samples() {
         let h = history_line(1, 1.0);
         let (mut tangents, mut out) = (Vec::new(), Vec::new());
-        build_strip(&h, 0.0, 1.0, 11.0, &mut tangents, &mut out);
+        build_strip(&h, 0.0, 1.0, 11.0, false, &mut tangents, &mut out);
         assert_eq!(out, []);
     }
 
@@ -277,7 +285,7 @@ mod tests {
             });
         }
         let (mut tangents, mut out) = (Vec::new(), Vec::new());
-        build_strip(&h, 0.1, 1.0, 11.0, &mut tangents, &mut out);
+        build_strip(&h, 0.1, 1.0, 11.0, false, &mut tangents, &mut out);
         assert!(
             tangents
                 .iter()
@@ -304,7 +312,7 @@ mod taper_tests {
             });
         }
         let (mut tangents, mut out) = (Vec::new(), Vec::new());
-        build_strip(&h, 40.0 / 60.0, 1.0, 11.0, &mut tangents, &mut out);
+        build_strip(&h, 40.0 / 60.0, 1.0, 11.0, false, &mut tangents, &mut out);
         let first = out[0];
         let last = *out.last().unwrap();
         assert_eq!(first.a, 0.0, "tail must start at zero alpha");

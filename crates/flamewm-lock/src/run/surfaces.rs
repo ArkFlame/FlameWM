@@ -93,7 +93,6 @@ impl LockLoop {
             let _ = runtime.destroy(surface.handle);
         }
         self.frames = None;
-        self.fallback_frames = None;
         self.shown = None;
         self.shown_power = None;
         self.ui_visibility_dirty = true;

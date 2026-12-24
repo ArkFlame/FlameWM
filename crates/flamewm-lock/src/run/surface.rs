@@ -55,9 +55,7 @@ pub(super) fn show_raised(
 pub(super) fn update_animated_backgrounds(
     runtime: &mut SurfaceRuntime,
     surfaces: &[LockSurface],
-    fallback: Option<&LockSurface>,
     frames: &mut [RibbonFrames],
-    fallback_frames: Option<&mut RibbonFrames>,
     now: Instant,
 ) -> Result<(), String> {
     for (surface, frame) in surfaces.iter().zip(frames) {
@@ -72,19 +70,30 @@ pub(super) fn update_animated_backgrounds(
             .redraw(surface.handle)
             .map_err(|error| format!("redraw lock surface: {error:?}"))?;
     }
-    if let (Some(surface), Some(frame)) = (fallback, fallback_frames) {
-        let (width, height) = frame.size();
-        let pixels = frame.frame_shared(now);
-        runtime
-            .with_document(surface.handle, |view| {
-                document::set_background_shared(view, crate::ribbons::SOURCE, width, height, pixels)
-            })
-            .map_err(|error| format!("update fallback lock background: {error:?}"))?;
-        runtime
-            .redraw(surface.handle)
-            .map_err(|error| format!("redraw fallback lock surface: {error:?}"))?;
-    }
     Ok(())
+}
+
+/// Preserve opaque root coverage without a second full-screen animation.
+pub(super) fn set_saver_coverage(
+    runtime: &mut SurfaceRuntime,
+    fallback: Option<&LockSurface>,
+) -> Result<(), String> {
+    let Some(surface) = fallback else {
+        return Ok(());
+    };
+    let (width, height) = (
+        surface.rect.width.max(1) as u32,
+        surface.rect.height.max(1) as u32,
+    );
+    let pixels = std::sync::Arc::new(crate::background::flat(width, height, [0, 0, 0]));
+    runtime
+        .with_document(surface.handle, |view| {
+            document::set_background_shared(view, crate::ribbons::SOURCE, width, height, pixels)
+        })
+        .map_err(|error| format!("set fallback lock background: {error:?}"))?;
+    runtime
+        .redraw(surface.handle)
+        .map_err(|error| format!("redraw fallback lock surface: {error:?}"))
 }
 
 pub(super) fn restore_surface_backgrounds(
