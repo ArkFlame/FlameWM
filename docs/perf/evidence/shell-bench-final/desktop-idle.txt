@@ -2,5 +2,6 @@ scenario=desktop-idle window=1350x641+0+0 action_xy_start=26,625 display=:0
 # CPU ms are per 1 s sample (ticks x 10). Shares are of this scenario's sampled total, not of the machine.
 # wakeups_per_s = voluntary + nonvoluntary context switches in the sample (each is a scheduling wake).
 total_cpu_ms=0
-proc=compositor pid=566 cpu_ms=0 share_pct=0.0 wakeups_per_s=0 ticks_before=47 ticks_after=47
-proc=desktop pid=610 cpu_ms=0 share_pct=0.0 wakeups_per_s=0 ticks_before=58 ticks_after=58
+low_signal=yes (total < 50 ms: shares are tick noise, not a ranking)
+proc=compositor pid=1085 cpu_ms=0 share_pct=0.0 wakeups_per_s=3 ticks_before=48 ticks_after=48
+proc=desktop pid=1132 cpu_ms=0 share_pct=0.0 wakeups_per_s=3 ticks_before=57 ticks_after=57

@@ -1,6 +1,6 @@
 scenario=explorer-scroll window=1350x641+0+0 action_xy_start=26,625 display=:0
 # CPU ms are per 1 s sample (ticks x 10). Shares are of this scenario's sampled total, not of the machine.
 # wakeups_per_s = voluntary + nonvoluntary context switches in the sample (each is a scheduling wake).
-total_cpu_ms=120
-proc=compositor pid=966 cpu_ms=110 share_pct=91.7 wakeups_per_s=531 ticks_before=96 ticks_after=107
-proc=explorer pid=1011 cpu_ms=10 share_pct=8.3 wakeups_per_s=24 ticks_before=18 ticks_after=19
+total_cpu_ms=1820
+proc=compositor pid=1909 cpu_ms=1360 share_pct=74.7 wakeups_per_s=7701 ticks_before=83 ticks_after=219
+proc=explorer pid=1954 cpu_ms=460 share_pct=25.3 wakeups_per_s=3447 ticks_before=16 ticks_after=62

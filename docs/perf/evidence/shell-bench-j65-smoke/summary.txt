@@ -1,2 +1,0 @@
-# shell-bench ranked hot spots (global share of each scenario's 1 s sample)
-# columns: scenario  global_share_pct  cpu_ms_1s  process  thread

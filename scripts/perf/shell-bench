@@ -82,18 +82,23 @@ for b in "$COMP" "$BIN_DIR/flamewm-shell" "$BIN_DIR/flamewm-desktop" "$BIN_DIR/f
 done
 command -v Xvfb >/dev/null || { echo 'Xvfb unavailable' >&2; exit 2; }
 command -v xwininfo >/dev/null || { echo 'xwininfo unavailable' >&2; exit 2; }
-XT=${XTEST_BIN:-}
-[[ -n $XT ]] || XT=$("$HERE/build-input-helper")
+XT=${XTEST_BIN:?XTEST_BIN unset: the outer stage builds it}
 [[ -x $XT ]] || { echo "XTest helper unavailable: $XT" >&2; exit 2; }
 
 PIDS=()          # every PID this run captured; the only PIDs ever killed
 RUN=""
-cleanup() {
+teardown() {
+  local p
   for p in "${PIDS[@]}"; do kill -KILL "$p" 2>/dev/null || true; done
+  PIDS=()
   wait 2>/dev/null || true
+  [[ -n ${PFD:-} ]] && eval "exec ${PFD}>&-" 2>/dev/null
+  PFD=''
   [[ -n $RUN ]] && rm -rf "$RUN"
+  RUN=""
+  return 0
 }
-trap cleanup EXIT
+trap teardown EXIT
 
 # One FIFO held open read-write: bounded, sleep-free waits.
 pause() { read -rt "$1" -u "$PFD" || true; }
@@ -191,9 +196,9 @@ run_one() {
     env WAYLAND_DISPLAY="$sock" DISPLAY="$xw" XDG_SESSION_TYPE=wayland "${CLIENTS[i]}" "${extra[@]}" \
       >"$OUT/logs/$sc.${CNAMES[i]}.log" 2>&1 & CPIDS+=($!); PIDS+=($!)
   done
-  # Shell placement, not driven when idle: window geometry is read after the settle.
+  # Window geometry is read after the settle; all input coordinates derive from it.
   pause "$SETTLE"
-  read -r WW WH WX WY <<<"$(win_geom)"
+  read -r WW WH WX WY <<<"$(win_geom)" || true
   [[ -n ${WW:-} ]] || { echo "$sc: nested window not found" >&2; return 1; }
   TB=$((WY + WH - TASKBAR_DY))
   local sxy=${START_XY:-26,$((WH - TASKBAR_DY))}
@@ -203,11 +208,11 @@ run_one() {
   local pids=("$COMP_PID" "${CPIDS[@]}") names=(compositor "${CNAMES[@]}")
   ( drive "$sc" ) & local apid=$!
   pause "$SAMPLE_DELAY"
-  local -a ta=() ca=() tb=() cb=() comp_out=()
+  local -a ta=() ca=() tb=() cb=()
   for i in "${!pids[@]}"; do ta[i]=$(ticks "${pids[i]}"); ca[i]=$(ctxt "${pids[i]}"); done
   local -a cp=()
   for i in "${!pids[@]}"; do
-    "$HERE/perf-compose" "${pids[i]}" 1 >"$RUN/compose-$i.txt" 2>/dev/null & cp+=($!)
+    "$ROOT/scripts/perf-compose" "${pids[i]}" 1 >"$RUN/compose-$i.txt" 2>"$OUT/logs/$sc.compose-$i.err" & cp+=($!)
   done
   wait "${cp[@]}" 2>/dev/null || true
   for i in "${!pids[@]}"; do tb[i]=$(ticks "${pids[i]}"); cb[i]=$(ctxt "${pids[i]}"); done
@@ -224,6 +229,8 @@ run_one() {
       total=$(( total + d ))
     done
     echo "total_cpu_ms=$(( total * 10 ))"
+    # Under ~50 ms the tick quantum (10 ms) makes shares noise: say so instead of reporting a 100% share.
+    (( total * 10 < 50 )) && echo "low_signal=yes (total < 50 ms: shares are tick noise, not a ranking)"
     for i in "${!pids[@]}"; do
       local d=$(( ${tb[i]} - ${ta[i]} )); (( d < 0 )) && d=0
       local w=$(( ${cb[i]} - ${ca[i]} )); (( w < 0 )) && w=0
@@ -235,19 +242,14 @@ run_one() {
       awk -v proc="${names[i]}" -v sc="$sc" -v d="$d" -v t="$total" '
         /%/ { pct=$1; sub(/%/,"",pct); $1=""; sub(/^ +/,""); thr=$0
               printf "THREAD\t%s\t%s\t%.2f\t%.1f\t%s\n", sc, proc, pct*d/(t>0?t:1), pct*d/100*10, thr }' \
-        "$RUN/compose-$i.txt" >>"$OUT/.threads"
+        "$RUN/compose-$i.txt" >>"$OUT/.threads" 2>/dev/null || true
     done
   } >"$report"
   # Profiler dumps (layout/paint/damage counters where the crates instrument them).
   for f in "$RUN"/prof/*.profile.log; do
     [[ -f $f ]] && cp "$f" "$OUT/profiles/$sc.$(basename "$f")"
   done
-  # Release the FIFO so the next scenario starts clean.
-  exec {PFD}>&-
-  for p in "${PIDS[@]}"; do kill -KILL "$p" 2>/dev/null || true; done
-  PIDS=()
-  wait 2>/dev/null || true
-  rm -rf "$RUN"; RUN=""
+  teardown
   echo "$sc: $report"
 }
 
@@ -255,14 +257,28 @@ run_one() {
 # Xvfb needs the X socket dir; it cannot create it as non-root. /tmp is a private tmpfs here.
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 for sc in "${SCENARIOS[@]}"; do
-  run_one "$sc" || echo "$sc: FAILED (see $OUT/logs)" >&2
+  run_one "$sc" || { echo "$sc: FAILED (see $OUT/logs)" >&2; teardown; }
 done
 
-# Ranked hot spots across scenarios: global share (of each scenario's sampled total), ms per 1 s, thread.
+# Ranked hot spots: global share of each scenario's sample, ms per 1 s, grouped by thread name
+# (numbered workers such as llvmpipe-N are summed). Low-signal scenarios are listed but not ranked.
+low=""
+for f in "$OUT"/*.txt; do
+  b=$(basename "$f" .txt)
+  [[ $b == summary ]] && continue
+  grep -q '^low_signal=yes' "$f" && low+=" $b"
+done
 {
   echo "# shell-bench ranked hot spots (global share of each scenario's 1 s sample)"
   echo "# columns: scenario  global_share_pct  cpu_ms_1s  process  thread"
-  awk -F'\t' '$1=="THREAD"{printf "%-16s %8.2f%% %8.1f ms  %-10s %s\n", $2, $4, $5, $3, $6}' "$OUT/.threads" | sort -k2,2 -gr | head -60
+  echo "# excluded as low signal (total < 50 ms):${low:- none}"
+  awk -F'\t' -v low=" ${low# } " '
+    $1=="THREAD" && index(low, " " $2 " ") == 0 {
+      thr=$6; sub(/-[0-9]+$/, "", thr)
+      k=$2 "\t" $3 "\t" thr; share[k]+=$4; ms[k]+=$5 }
+    END { for (k in share) { split(k, p, "\t")
+          printf "%-16s %8.2f%% %8.1f ms  %-10s %s\n", p[1], share[k], ms[k], p[2], p[3] } }' \
+    "$OUT/.threads" | sort -k2,2 -gr | head -60
 } >"$OUT/summary.txt"
 rm -f "$OUT/.threads"
 echo "summary: $OUT/summary.txt"
