@@ -820,7 +820,8 @@ impl Decorations {
             self.surfaces.get(&key)?,
             None,
             None,
-            None,
+            // The buffer is device px; without a logical size the output scale applies twice.
+            Some(Size::from((rect.w, rect.h))),
             Kind::Unspecified,
         )
         .ok()
