@@ -7,6 +7,15 @@ fn slot_id(slot: usize) -> OutputId {
     OutputId::new(format!("wayland-{slot}"))
 }
 
+/// The primary Settings is told about: the saved one while it is connected, else the origin output.
+fn reported_primary(state: &State) -> &str {
+    state
+        .preferred_primary
+        .as_ref()
+        .filter(|name| state.layout_outputs.contains(name))
+        .unwrap_or(&state.primary_name)
+}
+
 /// Nested output keeps its historical ID. DRM outputs use connector names.
 pub(super) fn display_outputs(state: &State) -> Vec<OutputSnapshot> {
     if !state.drm_layout_initialized {
@@ -29,10 +38,8 @@ pub(super) fn display_outputs(state: &State) -> Vec<OutputSnapshot> {
             rotation: flamewm_api::display::Rotation::Normal,
         }];
     }
-    let primary_present = state
-        .layout_outputs
-        .iter()
-        .any(|name| name == &state.primary_name);
+    let primary = reported_primary(state);
+    let primary_present = state.layout_outputs.iter().any(|name| name == primary);
     state
         .layout_outputs
         .iter()
@@ -46,7 +53,7 @@ pub(super) fn display_outputs(state: &State) -> Vec<OutputSnapshot> {
                 edid_identity: String::new(),
                 connected: true,
                 primary: if primary_present {
-                    name == &state.primary_name
+                    name == primary
                 } else {
                     index == 0
                 },
@@ -77,10 +84,8 @@ pub(super) fn displays_match(outputs: &[OutputSnapshot], state: &State) -> bool 
     if outputs.len() != state.layout_outputs.len() || outputs.len() != state.output_handles.len() {
         return false;
     }
-    let primary_present = state
-        .layout_outputs
-        .iter()
-        .any(|name| name == &state.primary_name);
+    let primary = reported_primary(state);
+    let primary_present = state.layout_outputs.iter().any(|name| name == primary);
     outputs
         .iter()
         .zip(&state.layout_outputs)
@@ -92,7 +97,7 @@ pub(super) fn displays_match(outputs: &[OutputSnapshot], state: &State) -> bool 
                 && snapshot.connector == *name
                 && snapshot.primary
                     == (if primary_present {
-                        name == &state.primary_name
+                        name == primary
                     } else {
                         index == 0
                     })

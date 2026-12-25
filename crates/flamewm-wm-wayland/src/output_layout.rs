@@ -94,6 +94,62 @@ pub(crate) fn secondary_scale_slot(live_slots: &[usize]) -> usize {
         .unwrap_or(live_slots.len() + 1)
 }
 
+/// Name, saved position and logical size of one driven output.
+pub(crate) type OutputPlace = (String, Option<(i32, i32)>, (i32, i32));
+
+/// Places the driven outputs without overlap or gap. Each entry is `(name, saved position, logical
+/// size)`. `anchor` is the compositor's own output and always sits at (0, 0); every other position
+/// is relative to it and never negative. Saved positions are logical pixels of the scale they were
+/// saved at, so outputs that sit side by side or stacked are butted against each other at their
+/// current sizes (`KWin` keeps the same adjacency). An output without a saved position, or saved left
+/// of the anchor, follows the row on the right. The anchor is first in the result.
+pub(crate) fn place_outputs(outputs: &[OutputPlace], anchor: &str) -> Vec<(String, Rect)> {
+    let Some(first) = outputs.iter().find(|(name, ..)| name == anchor) else {
+        return Vec::new();
+    };
+    let origin = first.1.unwrap_or((0, 0));
+    let mut saved: Vec<_> = outputs
+        .iter()
+        .filter(|(name, ..)| name != anchor)
+        .filter_map(|(name, position, size)| {
+            let (x, y) = (*position)?;
+            (x >= origin.0).then(|| (name, (x - origin.0, y.saturating_sub(origin.1)), *size))
+        })
+        .collect();
+    saved.sort_by_key(|(_, position, _)| *position);
+    let mut placed = vec![(first.0.clone(), Rect::new(0, 0, first.2.0, first.2.1))];
+    // Saved offsets of the entries in `placed`, index for index.
+    let mut offsets = vec![(0, 0)];
+    for (name, (sx, sy), (w, h)) in saved {
+        let (mut right, mut bottom) = (None::<i32>, None::<i32>);
+        for ((_, rect), &(px, py)) in placed.iter().zip(&offsets) {
+            let (dx, dy) = (sx - px, sy - py);
+            let columns_overlap = sx < px.saturating_add(rect.w) && px < sx.saturating_add(w);
+            if dy > 0 && dy.abs() > dx.abs() && columns_overlap {
+                bottom = bottom.max(Some(rect.y + rect.h));
+            } else if sy < py.saturating_add(rect.h) && py < sy.saturating_add(h) {
+                right = right.max(Some(rect.x + rect.w));
+            }
+        }
+        let rect = Rect::new(right.unwrap_or(sx), bottom.unwrap_or(sy.max(0)), w, h);
+        placed.push((name.clone(), rect));
+        offsets.push((sx, sy));
+    }
+    let mut next_x = placed
+        .iter()
+        .map(|(_, rect)| rect.x + rect.w)
+        .max()
+        .unwrap_or(0);
+    for (name, _, (w, h)) in outputs {
+        if placed.iter().any(|(known, _)| known == name) {
+            continue;
+        }
+        placed.push((name.clone(), Rect::new(next_x, 0, *w, *h)));
+        next_x += w;
+    }
+    placed
+}
+
 /// Logical size of a physical mode at `percent` scale, rounded to the nearest pixel, never below 1.
 pub(crate) fn logical_size(physical: (i32, i32), percent: u16) -> (i32, i32) {
     let percent = i64::from(percent.max(1));
@@ -664,6 +720,77 @@ mod migration_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Entry = (&'static str, Option<(i32, i32)>, (i32, i32));
+
+    fn placed(outputs: &[Entry], anchor: &str) -> Vec<Rect> {
+        let owned: Vec<_> = outputs
+            .iter()
+            .map(|(name, position, size)| ((*name).to_owned(), *position, *size))
+            .collect();
+        let mut result = place_outputs(&owned, anchor);
+        result.sort_by(|a, b| a.0.cmp(&b.0));
+        result.into_iter().map(|(_, rect)| rect).collect()
+    }
+
+    #[test]
+    fn a_right_hand_screen_keeps_its_position() {
+        let outputs = [
+            ("a", Some((0, 0)), (1920, 1080)),
+            ("b", Some((1920, 0)), (1360, 768)),
+        ];
+        assert_eq!(
+            placed(&outputs, "a"),
+            [Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1360, 768)]
+        );
+    }
+
+    #[test]
+    fn a_smaller_logical_width_leaves_no_gap_and_a_larger_one_no_overlap() {
+        for width in [1536, 2304] {
+            let outputs = [
+                ("a", Some((0, 0)), (width, 864)),
+                ("b", Some((1920, 0)), (1360, 768)),
+            ];
+            assert_eq!(placed(&outputs, "a")[1], Rect::new(width, 0, 1360, 768));
+        }
+    }
+
+    #[test]
+    fn stacked_and_grid_screens_butt_against_their_neighbour() {
+        let outputs = [
+            ("a", Some((0, 0)), (1536, 864)),
+            ("b", Some((1920, 0)), (1536, 864)),
+            ("c", Some((0, 1080)), (1536, 864)),
+            ("d", Some((1920, 1080)), (1536, 864)),
+        ];
+        assert_eq!(
+            placed(&outputs, "a"),
+            [
+                Rect::new(0, 0, 1536, 864),
+                Rect::new(1536, 0, 1536, 864),
+                Rect::new(0, 864, 1536, 864),
+                Rect::new(1536, 864, 1536, 864),
+            ]
+        );
+    }
+
+    #[test]
+    fn screens_saved_left_of_the_anchor_or_unsaved_never_overlap_it() {
+        let outputs = [
+            ("a", Some((1920, 0)), (1360, 768)),
+            ("b", Some((0, 0)), (1920, 1080)),
+            ("c", None, (800, 600)),
+        ];
+        assert_eq!(
+            placed(&outputs, "a"),
+            [
+                Rect::new(0, 0, 1360, 768),
+                Rect::new(1360, 0, 1920, 1080),
+                Rect::new(3280, 0, 800, 600),
+            ]
+        );
+    }
 
     // Test-only row builder: production places outputs with `origin_after`'s running sum, so this
     // exists solely to turn logical sizes into concrete `Rect`s for layout assertions.
