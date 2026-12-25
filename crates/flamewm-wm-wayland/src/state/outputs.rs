@@ -65,6 +65,12 @@ impl State {
             let new = Rect::new(placement.x, placement.y, old.w, old.h);
             layout.push((name.clone(), output, old, new));
         }
+        // The command may have waited in the queue while an output changed mode or scale.
+        // Validate against the current logical sizes before changing the pointer or any output.
+        let new_layout: Vec<_> = layout.iter().map(|(_, _, _, new)| *new).collect();
+        if !crate::output_layout::valid_arrangement(&new_layout) {
+            return false;
+        }
         let windows: Vec<_> = self
             .model
             .managed()
@@ -75,7 +81,6 @@ impl State {
                 (window.id, name.to_owned(), old)
             })
             .collect();
-        let new_layout: Vec<_> = layout.iter().map(|(_, _, _, new)| *new).collect();
         let (px, py) = crate::output_layout::remap_pointer(
             &self.pointer_layout,
             &new_layout,

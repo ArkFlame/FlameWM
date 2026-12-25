@@ -357,6 +357,18 @@ mod tests {
     }
 
     #[test]
+    fn queued_placements_must_be_revalidated_after_logical_size_changes() {
+        // The same requested origins were valid when the command was queued.
+        let projected = [Rect::new(0, 0, 100, 100), Rect::new(100, 0, 80, 80)];
+        assert!(valid_arrangement(&projected));
+        // A scale/mode change before apply can create overlap or a gap.
+        let expanded = [Rect::new(0, 0, 120, 100), Rect::new(100, 0, 80, 80)];
+        let shrunk = [Rect::new(0, 0, 80, 100), Rect::new(100, 0, 80, 80)];
+        assert!(!valid_arrangement(&expanded));
+        assert!(!valid_arrangement(&shrunk));
+    }
+
+    #[test]
     fn pointer_follows_the_same_output_on_swap() {
         let old = [Rect::new(0, 0, 1000, 800), Rect::new(1000, 0, 800, 600)];
         let new = [Rect::new(800, 0, 1000, 800), Rect::new(0, 0, 800, 600)];
