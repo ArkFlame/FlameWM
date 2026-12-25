@@ -21,6 +21,7 @@ path = "src/main.rs"
 calloop = { workspace = true }
 chrono.workspace = true
 flamewm-api = { path = "../flamewm-api" }
+png = "=0.18.1"
 flamewm-applications = { path = "../flamewm-applications" }
 flamewm-control-dbus = { path = "../flamewm-control-dbus" }
 flamewm-control-wire = { path = "../flamewm-control-wire" }

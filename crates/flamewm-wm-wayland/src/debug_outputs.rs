@@ -3,24 +3,33 @@
 //! The nested backend drives one winit window, so no runtime path reaches the multi-output code
 //! (per-output work area, window migration on output removal). This seam adds extra logical
 //! outputs on top of the primary one, the way smithay's anvil example fakes outputs for testing:
-//! `FLAMEWM_DEBUG_VIRTUAL_OUTPUTS="WxH@X,Y;..."` is read once at startup, and writing the flag file
+//! `FLAMEWM_DEBUG_VIRTUAL_OUTPUTS="WxH@X,Y[%PCT];..."` is read once at startup (`%PCT` is the output
+//! scale in percent, default 100), and writing the flag file
 //! named by `FLAMEWM_DEBUG_REMOVE_OUTPUT_FLAG` removes the most recently added virtual output on the
 //! next loop turn. Nothing here runs unless one of those variables is set.
 //!
 //! Precedent: smithay `anvil` (`Output::new` + `change_current_state` + `create_global` per output)
 //! and `drm/outputs.rs` `sync_pointer_layout` for the retire-then-relayout order.
 
-use std::path::PathBuf;
+use std::error::Error;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
+use smithay::backend::renderer::glow::GlowRenderer;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_server::backend::GlobalId;
-use smithay::utils::Transform;
+use smithay::utils::{Physical, Size, Transform};
 
 use crate::model::Rect;
+use crate::presentation_scale;
+use crate::render;
 use crate::state::State;
 
 pub(crate) const VIRTUAL_OUTPUTS_ENV: &str = "FLAMEWM_DEBUG_VIRTUAL_OUTPUTS";
 pub(crate) const REMOVE_FLAG_ENV: &str = "FLAMEWM_DEBUG_REMOVE_OUTPUT_FLAG";
+/// Directory for `<output>.png` per virtual output, written by the one-shot readback
+/// (`FLAMEWM_WAYLAND_DUMP`) on the same frame as the primary.
+pub(crate) const DUMP_DIR_ENV: &str = "FLAMEWM_DEBUG_OUTPUT_DUMP";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Spec {
@@ -28,9 +37,11 @@ pub(crate) struct Spec {
     pub h: i32,
     pub x: i32,
     pub y: i32,
+    /// Output scale in percent, 100..=200 like the settings clamp.
+    pub percent: u16,
 }
 
-/// Parses `WxH@X,Y;WxH@X,Y`. Empty input means no virtual outputs; any malformed entry is an error.
+/// Parses `WxH@X,Y[%PCT];...`. Empty input means no virtual outputs; any malformed entry is an error.
 pub(crate) fn parse(text: &str) -> Result<Vec<Spec>, String> {
     text.split(';')
         .map(str::trim)
@@ -42,6 +53,10 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Spec>, String> {
             let (w, h) = size
                 .split_once('x')
                 .ok_or_else(|| format!("missing 'x' in {entry:?}"))?;
+            let (origin, percent) = match origin.split_once('%') {
+                Some((origin, percent)) => (origin, Some(percent)),
+                None => (origin, None),
+            };
             let (x, y) = origin
                 .split_once(',')
                 .ok_or_else(|| format!("missing ',' in {entry:?}"))?;
@@ -50,11 +65,21 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Spec>, String> {
                     .parse::<i32>()
                     .map_err(|_| format!("bad number {v:?} in {entry:?}"))
             };
+            let percent = match percent {
+                None => 100,
+                Some(text) => text
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| (100..=200).contains(p))
+                    .ok_or_else(|| format!("scale {text:?} is not 100..=200 in {entry:?}"))?,
+            };
             let spec = Spec {
                 w: num(w)?,
                 h: num(h)?,
                 x: num(x)?,
                 y: num(y)?,
+                percent,
             };
             if spec.w <= 0 || spec.h <= 0 {
                 return Err(format!("non-positive size in {entry:?}"));
@@ -74,12 +99,19 @@ pub(crate) struct VirtualOutputs {
 impl VirtualOutputs {
     /// Origin and name of the newest virtual output, where new toplevels are placed under the seam.
     pub(crate) fn newest(&self) -> Option<(String, Rect)> {
-        self.entries.last().map(|(out, _)| {
-            let loc = out.current_location();
-            let size = out.current_mode().map_or((0, 0), |m| (m.size.w, m.size.h));
-            (out.name(), Rect::new(loc.x, loc.y, size.0, size.1))
-        })
+        self.entries
+            .last()
+            .map(|(out, _)| (out.name(), logical_rect(out)))
     }
+}
+
+/// The output's rect in layout (logical) pixels: its physical mode divided by its scale, at its origin.
+fn logical_rect(out: &Output) -> Rect {
+    let loc = out.current_location();
+    let mode = out.current_mode().map_or((0, 0), |m| (m.size.w, m.size.h));
+    let percent = (out.current_scale().fractional_scale() * 100.0).round() as u16;
+    let (w, h) = presentation_scale::logical_output_size(mode, percent);
+    Rect::new(loc.x, loc.y, w, h)
 }
 
 /// Reads both env variables and installs the outputs. Called once the backend has its primary size.
@@ -127,7 +159,7 @@ fn add(state: &mut State, ordinal: usize, spec: Spec) {
     output.change_current_state(
         Some(mode),
         Some(Transform::Normal),
-        Some(smithay::output::Scale::Integer(1)),
+        Some(presentation_scale::output_scale(spec.percent)),
         Some((spec.x, spec.y).into()),
     );
     output.set_preferred(mode);
@@ -188,13 +220,11 @@ fn sync_layout(state: &mut State) {
     }
     let mut names = vec![primary.clone()];
     let mut rects = vec![state.output_rect()];
-    let mut scales = vec![(primary.clone(), 1.0)];
+    let mut scales = vec![(primary.clone(), state.output_scale())];
     for out in &live {
-        let mode = out.current_mode().map_or((0, 0), |m| (m.size.w, m.size.h));
-        let loc = out.current_location();
         names.push(out.name());
-        rects.push(Rect::new(loc.x, loc.y, mode.0, mode.1));
-        scales.push((out.name(), 1.0));
+        rects.push(logical_rect(out));
+        scales.push((out.name(), out.current_scale().fractional_scale()));
     }
     state.layout_outputs = names;
     state.pointer_layout = rects;
@@ -215,30 +245,114 @@ fn sync_layout(state: &mut State) {
     state.request_full_redraw();
 }
 
+/// Writes `<dir>/<output>.png` for each virtual output when `FLAMEWM_DEBUG_OUTPUT_DUMP` is set. The
+/// frame is built by `render::build_elements_on_output`, the per-output path the DRM backend uses, and
+/// read back at the output's own mode, so the PNG shows that output at its scale. A failed output is
+/// reported and skipped; the compositor keeps running.
+pub(crate) fn dump_pngs(state: &State, renderer: &mut GlowRenderer) {
+    let Some(dir) = std::env::var_os(DUMP_DIR_ENV).map(PathBuf::from) else {
+        return;
+    };
+    for (output, _) in &state.debug_outputs.entries {
+        let mut elements = Vec::new();
+        render::build_elements_on_output(state, renderer, output, &mut elements);
+        let (w, h) = output
+            .current_mode()
+            .map_or((0, 0), |m| (m.size.w, m.size.h));
+        let size: Size<i32, Physical> = (w, h).into();
+        let flipped = render::readback_is_flipped(output);
+        let path = dir.join(format!("{}.png", output.name()));
+        let outcome = render::with_offscreen_pixels(renderer, output, &elements, size, |pixels| {
+            write_png(&path, size, pixels, flipped)
+        });
+        match outcome.and_then(|written| written) {
+            Ok(()) => flamewm_api::diag_eprintln!(
+                "flamewm-wayland: wrote output {} ({}x{}) to {}",
+                output.name(),
+                w,
+                h,
+                path.display()
+            ),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-wayland: output dump {} failed: {error}",
+                output.name()
+            ),
+        }
+    }
+}
+
+/// Encodes a readback as an 8-bit RGB PNG. `flip_rows` reverses rows for flipped outputs, as
+/// `write_ppm` does. Alpha is dropped: an output is opaque.
+fn write_png(
+    path: &Path,
+    size: Size<i32, Physical>,
+    pixels: &[u8],
+    flip_rows: bool,
+) -> Result<(), Box<dyn Error>> {
+    let (w, h) = (size.w.max(0) as u32, size.h.max(0) as u32);
+    let row = w as usize * 4;
+    if row == 0 || h == 0 {
+        return Err("output has no pixels to write".into());
+    }
+    let mut lines: Vec<&[u8]> = pixels.chunks_exact(row).collect();
+    if flip_rows {
+        lines.reverse();
+    }
+    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+    for line in lines {
+        for px in line.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&px[..3]);
+        }
+    }
+    // Explicit flush: a debug build's deflate can outlast the harness's SIGTERM, and a buffered
+    // header that was never flushed leaves a zero-byte file.
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    {
+        let mut encoder = png::Encoder::new(&mut out, w, h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.write_header()?.write_image_data(&rgb)?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec(w: i32, h: i32, x: i32, y: i32) -> Spec {
+        Spec {
+            w,
+            h,
+            x,
+            y,
+            percent: 100,
+        }
+    }
 
     #[test]
     fn parses_size_and_origin_pairs() {
         assert_eq!(
             parse("800x600@1024,0; 640x480@0,640"),
+            Ok(vec![spec(800, 600, 1024, 0), spec(640, 480, 0, 640)])
+        );
+        assert_eq!(parse(""), Ok(vec![]));
+    }
+
+    #[test]
+    fn parses_optional_scale_percent() {
+        assert_eq!(
+            parse("1360x768@1536,0%100;1920x1080@0,0%125"),
             Ok(vec![
+                spec(1360, 768, 1536, 0),
                 Spec {
-                    w: 800,
-                    h: 600,
-                    x: 1024,
-                    y: 0
-                },
-                Spec {
-                    w: 640,
-                    h: 480,
-                    x: 0,
-                    y: 640
+                    percent: 125,
+                    ..spec(1920, 1080, 0, 0)
                 },
             ])
         );
-        assert_eq!(parse(""), Ok(vec![]));
     }
 
     #[test]
@@ -248,5 +362,8 @@ mod tests {
         assert!(parse("800x600@0").is_err());
         assert!(parse("0x600@0,0").is_err());
         assert!(parse("abcx600@0,0").is_err());
+        assert!(parse("800x600@0,0%99").is_err());
+        assert!(parse("800x600@0,0%201").is_err());
+        assert!(parse("800x600@0,0%x").is_err());
     }
 }

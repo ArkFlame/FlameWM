@@ -1350,6 +1350,7 @@ dependencies = [
  "fontdue",
  "libseat",
  "log",
+ "png",
  "rustix 1.1.6",
  "smithay",
  "tracing",
