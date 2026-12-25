@@ -128,7 +128,11 @@ pub enum ArrangementStatus {
     Rejected,
 }
 
-type PendingArrangement = (TransactionId, Vec<OutputPlacement>, Rc<Cell<ArrangementStatus>>);
+type PendingArrangement = (
+    TransactionId,
+    Vec<OutputPlacement>,
+    Rc<Cell<ArrangementStatus>>,
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
