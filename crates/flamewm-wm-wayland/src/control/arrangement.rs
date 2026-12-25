@@ -116,11 +116,18 @@ fn move_outputs(state: &mut State, targets: &[(String, (i32, i32))]) {
             (window.id, name, old)
         })
         .collect();
+    // `State::output` renders at (0, 0), so the arrangement is translated to keep it there. An
+    // output left of it goes negative until the next login picks the leftmost as the origin.
+    let (ax, ay) = targets
+        .iter()
+        .find(|(name, _)| *name == state.primary_name)
+        .map_or((0, 0), |(_, origin)| *origin);
     for (name, (x, y)) in targets {
         let Some(index) = state.layout_outputs.iter().position(|known| known == name) else {
             continue;
         };
-        let origin = Some((*x, *y).into());
+        let (x, y) = (x.saturating_sub(ax), y.saturating_sub(ay));
+        let origin = Some((x, y).into());
         if let Some(handle) = state.output_handles.get(index) {
             handle.change_current_state(None, None, None, origin);
         }
@@ -128,7 +135,7 @@ fn move_outputs(state: &mut State, targets: &[(String, (i32, i32))]) {
             state.output.change_current_state(None, None, None, origin);
         }
         if let Some(row) = state.pointer_layout.get_mut(index) {
-            *row = crate::model::Rect::new(*x, *y, row.w, row.h);
+            *row = crate::model::Rect::new(x, y, row.w, row.h);
         }
     }
     let mut relocated = Vec::new();

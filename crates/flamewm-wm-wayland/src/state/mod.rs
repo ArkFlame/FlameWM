@@ -649,6 +649,9 @@ pub struct State {
     /// motion during a move grab) and every strut scan. An `Output`'s name never changes after
     /// creation, so the clone is cached once instead of being paid on each of those paths.
     pub(crate) primary_name: String,
+    /// The saved primary output. [`Self::primary_name`] is the output at the origin; this is only
+    /// reported to Settings so the user's choice survives.
+    pub(crate) preferred_primary: Option<String>,
     /// Last work area per output, used to place snapped/maximized/fullscreen windows.
     cached_work_areas: Vec<(String, Rect)>,
     /// A layer surface mapped, unmapped or changed its protocol state: the layer maps need one
@@ -1015,6 +1018,7 @@ impl State {
             output,
             output_size: Size::from((1280, 800)),
             primary_name,
+            preferred_primary: None,
             cached_work_areas: Vec::new(),
             layer_layout_dirty: Cell::new(true),
             arranged_output_size: Cell::new((0, 0)),

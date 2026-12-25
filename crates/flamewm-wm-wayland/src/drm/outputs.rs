@@ -524,9 +524,9 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
         pending.push(PendingConnector { conn, info, modes });
     }
 
-    // The saved display layout names the primary and places each output. The first output built
-    // becomes `State::output` at the origin, so the saved primary is built first; the rest keep the
-    // enumeration order. Without this the first enumerated connector took the primary slot.
+    // The first output built becomes `State::output`, which sits at (0, 0) with every other output
+    // at non-negative coordinates, so the leftmost (then topmost) saved output is built first. The
+    // user's primary is only remembered: it may sit anywhere.
     let store = flamewm_session_core::display_layout::load_store();
     let connector_name = |item: &PendingConnector| {
         crate::backend::drm_output_name(item.info.interface().as_str(), item.info.interface_id())
@@ -534,11 +534,19 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
     let mut connected: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
     connected.extend(pending.iter().map(connector_name));
     let connected_refs: Vec<&str> = connected.iter().map(String::as_str).collect();
+    state.preferred_primary = connected_refs
+        .iter()
+        .find(|name| {
+            saved_placement(&store.layouts, &connected_refs, name)
+                .is_some_and(|placement| placement.primary)
+        })
+        .map(|name| (*name).to_owned());
     pending.sort_by_key(|item| {
-        let primary = saved_placement(&store.layouts, &connected_refs, &connector_name(item))
-            .is_some_and(|placement| placement.primary);
-        !primary
+        saved_placement(&store.layouts, &connected_refs, &connector_name(item))
+            .and_then(|placement| placement.position)
+            .map_or((true, 0, 0), |(x, y)| (false, x, y))
     });
+    let added = !pending.is_empty();
 
     // Pass 2 (P5): one CRTC per connector, chosen over the whole batch, so a connector that shares its
     // only CRTC with an earlier one does not leave a later one with nothing.
@@ -650,6 +658,11 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
     // whether it left in this scan (hotplug) or in the rebuild that called us.
     let live_names: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
     reset_fullscreen_on_gone_outputs(state, &live_names);
+    // `build_output` took each saved position as is; a changed scale or a screen saved left of the
+    // anchor needs the shared placement.
+    if added && d.surfaces.len() > 1 {
+        reflow_after_scale_change(d, state);
+    }
     Ok(())
 }
 
@@ -1679,10 +1692,10 @@ pub(super) fn layout_scales_stale(d: &Drm, state: &State) -> bool {
     })
 }
 
-/// Re-places the driven outputs after a live scale change, then rebuilds the layout they feed.
-/// The primary stays at the origin and every other output follows it in a row at its new logical
-/// width, the same row [`build_output`] places each new connector into. A window moves with the
-/// output it sits on, so it keeps its output and its offset from that output's origin.
+/// Places the driven outputs from their saved positions at their live logical sizes, then rebuilds
+/// the layout they feed. Runs after a connect and after a live scale change. [`State::output`] stays
+/// at the origin ([`crate::output_layout::place_outputs`]). A window moves with the output it sits
+/// on, so it keeps its output and its offset from that output's origin.
 pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
     // Each window's output and that output's origin before the move. The window then shifts by
     // the delta of its output's origin, so it stays on the same output.
@@ -1696,36 +1709,30 @@ pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
             (window.id, name, output)
         })
         .collect();
-    let primary = state.primary_name.clone();
-    let mut ordered = Vec::with_capacity(d.surfaces.len());
-    ordered.extend(d.surfaces.iter().filter(|out| out.output.name() == primary));
-    ordered.extend(d.surfaces.iter().filter(|out| out.output.name() != primary));
-    // A saved position is kept on a re-layout as it is at connect time (`build_output`); the primary
-    // stays at the origin and an output without one follows the row.
     let store = flamewm_session_core::display_layout::load_store();
-    let names: Vec<String> = ordered.iter().map(|out| out.output.name()).collect();
+    let names: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
     let connected: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut outputs: Vec<(String, crate::model::Rect)> = Vec::with_capacity(ordered.len());
-    let mut next_x = 0;
-    for out in ordered {
-        let Some(mode) = out.output.current_mode() else {
-            continue;
-        };
-        let scale = out.output.current_scale().fractional_scale();
-        let (width, height) =
-            crate::output_layout::logical_size_at_scale((mode.size.w, mode.size.h), scale);
+    let entries: Vec<crate::output_layout::OutputPlace> = d
+        .surfaces
+        .iter()
+        .filter_map(|out| {
+            let mode = out.output.current_mode()?;
+            let scale = out.output.current_scale().fractional_scale();
+            let size =
+                crate::output_layout::logical_size_at_scale((mode.size.w, mode.size.h), scale);
+            let name = out.output.name();
+            let saved = saved_placement(&store.layouts, &connected, &name)
+                .and_then(|placement| placement.position);
+            Some((name, saved, size))
+        })
+        .collect();
+    let outputs = crate::output_layout::place_outputs(&entries, &state.primary_name);
+    for out in &d.surfaces {
         let name = out.output.name();
-        let saved = if name == primary {
-            None
-        } else {
-            saved_placement(&store.layouts, &connected, &name)
-                .and_then(|placement| placement.position)
-        };
-        let (x, y) = saved.unwrap_or((next_x, 0));
-        out.output
-            .change_current_state(None, None, None, Some((x, y).into()));
-        outputs.push((name, crate::model::Rect::new(x, y, width, height)));
-        next_x += width;
+        if let Some((_, rect)) = outputs.iter().find(|(known, _)| *known == name) {
+            out.output
+                .change_current_state(None, None, None, Some((rect.x, rect.y).into()));
+        }
     }
     let mut relocated = Vec::new();
     for (id, name, old) in placed {
