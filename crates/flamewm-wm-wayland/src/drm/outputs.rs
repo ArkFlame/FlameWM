@@ -1093,16 +1093,14 @@ pub(super) fn build_output(
         );
         // Placed at the end of the row of outputs already added, as `output_layout::arrange_row`
         // does, so a second connector no longer overlaps the first at (0, 0).
-        let placed: Vec<(i32, i32)> = d
+        let placed: Vec<_> = d
             .surfaces
             .iter()
             .filter_map(|out| {
                 let m = out.output.current_mode()?;
                 let scale = (out.output.current_scale().fractional_scale() * 100.0).round() as u16;
-                Some(crate::output_layout::logical_size(
-                    (m.size.w, m.size.h),
-                    scale,
-                ))
+                let (w, _) = crate::output_layout::logical_size((m.size.w, m.size.h), scale);
+                Some(out.output.current_location().x.saturating_add(w))
             })
             .collect();
         let logical = crate::output_layout::logical_size((mode.size.w, mode.size.h), percent);
@@ -1601,6 +1599,7 @@ pub(super) fn push_layout_row(
 /// its current origin. `on_motion` clamps the pointer to this union.
 pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     let before = presentation_scale::scale_snapshot(state);
+    let previous_names = state.layout_outputs.clone();
     let handles: Vec<smithay::output::Output> = d
         .surfaces
         .iter()
@@ -1656,6 +1655,37 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     state.drm_layout_initialized = true;
     state.pointer_layout = pointer_layout;
     state.bump_stamp_generation();
+    // A connector set change is the only time we consult the saved layout. A normal sync must
+    // never overwrite an unconfirmed preview or a user move in progress.
+    let topology_changed = previous_names.len() != state.layout_outputs.len()
+        || previous_names
+            .iter()
+            .any(|name| !state.layout_outputs.contains(name));
+    if topology_changed {
+        let sizes: Vec<_> = state.pointer_layout.iter().map(|r| (r.w, r.h)).collect();
+        let store = flamewm_session_core::display_layout::load_store();
+        let rects = crate::output_layout::saved_arrangement(&store, &state.layout_outputs, &sizes)
+            .or_else(|| crate::output_layout::repair_arrangement(&state.pointer_layout));
+        if let Some(rects) = rects.filter(|rects| *rects != state.pointer_layout) {
+            let placements: Vec<_> = state
+                .layout_outputs
+                .iter()
+                .zip(rects)
+                .map(|(name, rect)| flamewm_api::display::OutputPlacement {
+                    output: flamewm_api::OutputId::new(crate::output_layout::connector_output_key(
+                        name,
+                    )),
+                    x: rect.x,
+                    y: rect.y,
+                })
+                .collect();
+            if !state.set_output_arrangement(&placements) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: saved output arrangement could not be restored"
+                );
+            }
+        }
+    }
     // An output that went away takes its surface entries with it; they fall back to the primary.
     let mut live = state.layout_outputs.clone();
     live.push(state.output.name());
@@ -1696,36 +1726,37 @@ pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
             (window.id, name, output)
         })
         .collect();
-    let primary = state.primary_name.clone();
-    let mut ordered = Vec::with_capacity(d.surfaces.len());
-    ordered.extend(d.surfaces.iter().filter(|out| out.output.name() == primary));
-    ordered.extend(d.surfaces.iter().filter(|out| out.output.name() != primary));
-    // A saved position is kept on a re-layout as it is at connect time (`build_output`); the primary
-    // stays at the origin and an output without one follows the row.
-    let store = flamewm_session_core::display_layout::load_store();
-    let names: Vec<String> = ordered.iter().map(|out| out.output.name()).collect();
-    let connected: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut outputs: Vec<(String, crate::model::Rect)> = Vec::with_capacity(ordered.len());
-    let mut next_x = 0;
-    for out in ordered {
-        let Some(mode) = out.output.current_mode() else {
-            continue;
-        };
-        let scale = out.output.current_scale().fractional_scale();
-        let (width, height) =
-            crate::output_layout::logical_size_at_scale((mode.size.w, mode.size.h), scale);
-        let name = out.output.name();
-        let saved = if name == primary {
-            None
-        } else {
-            saved_placement(&store.layouts, &connected, &name)
-                .and_then(|placement| placement.position)
-        };
-        let (x, y) = saved.unwrap_or((next_x, 0));
-        out.output
-            .change_current_state(None, None, None, Some((x, y).into()));
-        outputs.push((name, crate::model::Rect::new(x, y, width, height)));
-        next_x += width;
+    let sizes: Vec<_> = state
+        .output_handles
+        .iter()
+        .zip(&state.pointer_layout)
+        .map(|(out, old)| {
+            out.current_mode().map_or((old.w, old.h), |mode| {
+                crate::output_layout::logical_size_at_scale(
+                    (mode.size.w, mode.size.h),
+                    out.current_scale().fractional_scale(),
+                )
+            })
+        })
+        .collect();
+    let rects = crate::output_layout::reflow_arrangement(&state.pointer_layout, &sizes);
+    let (px, py) = crate::output_layout::remap_pointer(
+        &state.pointer_layout,
+        &rects,
+        (state.pointer.x, state.pointer.y),
+    );
+    state.pointer = (px, py).into();
+    state.raw_pointer = state.pointer;
+    state.pointer_hit = None;
+    let mut outputs = Vec::with_capacity(rects.len());
+    for ((out, name), rect) in state
+        .output_handles
+        .iter()
+        .zip(&state.layout_outputs)
+        .zip(rects)
+    {
+        out.change_current_state(None, None, None, Some((rect.x, rect.y).into()));
+        outputs.push((name.clone(), rect));
     }
     let mut relocated = Vec::new();
     for (id, name, old) in placed {

@@ -67,8 +67,14 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             }
             state.request_redraw();
         }
-        Command::SetOutputArrangement(placements) => {
-            if !state.set_output_arrangement(&placements) {
+        Command::SetOutputArrangement(placements, status) => {
+            let applied = state.set_output_arrangement(&placements);
+            status.set(if applied {
+                ArrangementStatus::Applied
+            } else {
+                ArrangementStatus::Rejected
+            });
+            if !applied {
                 flamewm_api::diag_eprintln!(
                     "flamewm-wayland: output layout changed before arrangement could be applied"
                 );

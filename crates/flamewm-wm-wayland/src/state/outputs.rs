@@ -75,10 +75,19 @@ impl State {
                 (window.id, name.to_owned(), old)
             })
             .collect();
+        let new_layout: Vec<_> = layout.iter().map(|(_, _, _, new)| *new).collect();
+        let (px, py) = crate::output_layout::remap_pointer(
+            &self.pointer_layout,
+            &new_layout,
+            (self.pointer.x, self.pointer.y),
+        );
+        self.pointer = (px, py).into();
+        self.raw_pointer = self.pointer;
+        self.pointer_hit = None;
         for (_, output, _, new) in &layout {
             output.change_current_state(None, None, None, Some((new.x, new.y).into()));
         }
-        self.pointer_layout = layout.iter().map(|(_, _, _, new)| *new).collect();
+        self.pointer_layout = new_layout;
         self.bump_stamp_generation();
         self.resize_lock_surfaces();
         self.mark_layer_layout_dirty();
@@ -94,6 +103,7 @@ impl State {
         for id in relocated {
             self.apply_geometry(id);
         }
+        self.refresh_window_outputs();
         self.request_full_redraw();
         true
     }

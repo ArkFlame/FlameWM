@@ -644,10 +644,57 @@ fn native_arrangement_keeps_or_restores_all_output_origins() {
     let transaction = desktop
         .apply_topology(&TopologyChange::SetArrangement(swapped))
         .expect("second arrangement");
+    assert!(
+        desktop.keep_mode(transaction).is_err(),
+        "cannot keep before compositor applies"
+    );
+    if let Some(Command::SetOutputArrangement(_, status)) = desktop.commands.borrow().last() {
+        status.set(ArrangementStatus::Applied);
+    }
     desktop.keep_mode(transaction).expect("keep new layout");
     assert_eq!(
         desktop.display_snapshot().unwrap().outputs[0].geometry.x,
         1360
     );
     assert_eq!(desktop.commands.borrow().len(), 3);
+}
+
+#[test]
+fn rejected_arrangement_cannot_be_kept_and_can_be_retired() {
+    let output = OutputId::new("wayland-eDP-1");
+    let mut desktop = WaylandDesktop {
+        mirror: Rc::new(RefCell::new(Mirror {
+            connector_output_ids: true,
+            outputs: vec![output_snapshot(
+                &output,
+                "eDP-1",
+                true,
+                Rect::new(0, 0, 1000, 800),
+            )],
+            ..Mirror::default()
+        })),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        staged_shortcuts: RefCell::new(None),
+        pending_arrangement: RefCell::new(None),
+        next_display_transaction: Cell::new(1),
+    };
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetArrangement(vec![OutputPlacement {
+            output,
+            x: 0,
+            y: 0,
+        }]))
+        .expect("begin arrangement");
+    if let Some(Command::SetOutputArrangement(_, status)) = desktop.commands.borrow().last() {
+        status.set(ArrangementStatus::Rejected);
+    }
+    assert!(desktop.keep_mode(transaction).is_err());
+    desktop
+        .revert_mode(transaction)
+        .expect("retire rejected transaction");
+    assert_eq!(
+        desktop.commands.borrow().len(),
+        1,
+        "rejected apply needs no rollback command"
+    );
 }

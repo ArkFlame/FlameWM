@@ -9,6 +9,11 @@
 use crate::model::Rect;
 use std::collections::{BTreeMap, HashMap};
 
+mod arrangement;
+#[cfg(feature = "drm")]
+pub(crate) use arrangement::{reflow_arrangement, repair_arrangement, saved_arrangement};
+pub(crate) use arrangement::{remap_pointer, valid_arrangement};
+
 /// Smallest accepted per-output scale, in percent.
 pub(crate) const SCALE_MIN_PERCENT: u16 = 100;
 /// Largest accepted per-output scale, in percent.

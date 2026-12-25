@@ -121,6 +121,13 @@ impl Mirror {
 }
 
 /// Writes queued by the engine during a D-Bus turn and applied to `State` afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrangementStatus {
+    Queued,
+    Applied,
+    Rejected,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Activate(WindowId),
@@ -147,7 +154,7 @@ pub enum Command {
     /// Applies a validated workspace insert/remove topology change.
     ApplyWorkspacePlan(flamewm_api::workspace::WorkspacePlan),
     /// Move native outputs together after the control turn.
-    SetOutputArrangement(Vec<OutputPlacement>),
+    SetOutputArrangement(Vec<OutputPlacement>, Rc<Cell<ArrangementStatus>>),
     /// Ends the compositor from inside its event loop. The session wrapper supervises it, so its
     /// exit is what returns the VT to the greeter.
     Logout,
@@ -159,7 +166,13 @@ pub struct WaylandDesktop {
     commands: Rc<RefCell<Vec<Command>>>,
     /// Bindings prepared but not yet committed: the shell stages one edit set, then commits it.
     staged_shortcuts: RefCell<Option<BTreeMap<String, KeyBinding>>>,
-    pending_arrangement: RefCell<Option<(TransactionId, Vec<OutputPlacement>)>>,
+    pending_arrangement: RefCell<
+        Option<(
+            TransactionId,
+            Vec<OutputPlacement>,
+            Rc<Cell<ArrangementStatus>>,
+        )>,
+    >,
     next_display_transaction: Cell<u64>,
 }
 

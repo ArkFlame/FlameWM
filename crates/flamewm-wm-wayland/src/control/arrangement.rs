@@ -20,6 +20,7 @@ fn project(mirror: &mut Mirror, placements: &[OutputPlacement]) -> FlameResult<(
     if placements.is_empty() || placements.len() != mirror.outputs.len() {
         return Err(FlameError::invalid("arrangement must place every output"));
     }
+    let mut rects = Vec::with_capacity(placements.len());
     for (index, placement) in placements.iter().enumerate() {
         let output = mirror
             .outputs
@@ -36,6 +37,17 @@ fn project(mirror: &mut Mirror, placements: &[OutputPlacement]) -> FlameResult<(
         {
             return Err(FlameError::invalid("invalid output arrangement"));
         }
+        rects.push(crate::model::Rect::new(
+            placement.x,
+            placement.y,
+            output.geometry.width,
+            output.geometry.height,
+        ));
+    }
+    if !crate::output_layout::valid_arrangement(&rects) {
+        return Err(FlameError::invalid(
+            "outputs must form one connected, nonoverlapping layout",
+        ));
     }
     for placement in placements {
         let output = mirror
@@ -84,10 +96,11 @@ impl WaylandDesktop {
         let transaction = TransactionId(self.next_display_transaction.get());
         self.next_display_transaction
             .set(transaction.0.wrapping_add(1).max(1));
-        *self.pending_arrangement.borrow_mut() = Some((transaction, before));
+        let status = Rc::new(Cell::new(ArrangementStatus::Queued));
+        *self.pending_arrangement.borrow_mut() = Some((transaction, before, Rc::clone(&status)));
         self.commands
             .borrow_mut()
-            .push(Command::SetOutputArrangement(placements.to_vec()));
+            .push(Command::SetOutputArrangement(placements.to_vec(), status));
         Ok(transaction)
     }
 
@@ -97,13 +110,29 @@ impl WaylandDesktop {
         keep: bool,
     ) -> FlameResult<()> {
         let mut pending = self.pending_arrangement.borrow_mut();
-        let Some((id, before)) = pending.as_ref() else {
+        let Some((id, before, status)) = pending.as_ref() else {
             return Err(FlameError::not_found("display transaction not found"));
         };
         if *id != transaction {
             return Err(FlameError::not_found("display transaction not found"));
         }
-        if !keep {
+        if keep {
+            match status.get() {
+                ArrangementStatus::Queued => {
+                    return Err(FlameError::new(
+                        ErrorCode::Busy,
+                        "output arrangement has not been applied yet",
+                    ));
+                }
+                ArrangementStatus::Rejected => {
+                    return Err(FlameError::new(
+                        ErrorCode::Conflict,
+                        "output arrangement was rejected",
+                    ));
+                }
+                ArrangementStatus::Applied => {}
+            }
+        } else if status.get() != ArrangementStatus::Rejected {
             // A disconnected output makes rollback invalid; never move only a subset.
             let result = project(&mut self.mirror.borrow_mut(), before);
             if let Err(error) = result {
@@ -112,7 +141,10 @@ impl WaylandDesktop {
             }
             self.commands
                 .borrow_mut()
-                .push(Command::SetOutputArrangement(before.clone()));
+                .push(Command::SetOutputArrangement(
+                    before.clone(),
+                    Rc::new(Cell::new(ArrangementStatus::Queued)),
+                ));
         }
         *pending = None;
         Ok(())
