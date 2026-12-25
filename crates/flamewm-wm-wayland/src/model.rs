@@ -808,24 +808,33 @@ impl WindowModel {
             {
                 return Some(Hit::Button(window.id, button));
             }
+            // A maximized or fullscreen window cannot be resized from its edges, so its frame
+            // corners, handles and client-edge grips are not resize zones: the press falls
+            // through to the client or to whatever lies beneath (#547).
+            let resizable = !matches!(window.mode, Mode::Maximized | Mode::Fullscreen);
             // A frame corner resizes: it wins over the titlebar drag. The reach was just checked,
             // so the corner test does not repeat it.
-            if geometry::corner_at_reached(frame, px, py).is_some() {
+            if resizable && geometry::corner_at_reached(frame, px, py).is_some() {
                 return Some(Hit::Resize(window.id));
             }
             // Right and bottom handles reach outside the frame; the client never covers them.
             if !frame.contains(px, py) {
-                return Some(Hit::Resize(window.id));
+                if resizable {
+                    return Some(Hit::Resize(window.id));
+                }
+                continue;
             }
             if window.decorated() && !window.rect.contains(px, py) {
                 return Some(match button_at(frame, px, py) {
                     Some(button) => Hit::Button(window.id, button),
                     // The top band of the titlebar resizes; the rest of the bar drags.
-                    None if geometry::in_top_grip(frame, px, py) => Hit::Resize(window.id),
+                    None if resizable && geometry::in_top_grip(frame, px, py) => {
+                        Hit::Resize(window.id)
+                    }
                     None => Hit::Titlebar(window.id),
                 });
             }
-            if in_resize_grip(window.rect, window.decorated(), px, py) {
+            if resizable && in_resize_grip(window.rect, window.decorated(), px, py) {
                 return Some(Hit::Resize(window.id));
             }
             return Some(Hit::Client(window.id));
