@@ -61,6 +61,13 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
         Command::SetShortcuts(bindings) => {
             state.shortcuts = crate::model::Shortcuts::from_bindings(&bindings);
         }
+        Command::SetArrangement(transaction, placements) => {
+            arrangement::set(state, transaction, &placements);
+        }
+        Command::KeepArrangement(transaction) => arrangement::keep(transaction),
+        Command::RevertArrangement(transaction) => arrangement::revert(state, transaction),
+        Command::LockPreview => preview::start(state, preview::Kind::Lock),
+        Command::ScreensaverPreview => preview::start(state, preview::Kind::Screensaver),
         Command::ApplyWorkspacePlan(plan) => {
             if state.model.apply_workspace_plan(&plan) {
                 state.refocus();

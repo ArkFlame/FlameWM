@@ -15,11 +15,13 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use flamewm_api::applications::ApplicationLaunchOptions;
 use flamewm_api::background::BackgroundState;
-use flamewm_api::display::{DisplayMode, DisplaySnapshot, OutputSnapshot};
+use flamewm_api::display::{
+    DisplayMode, DisplaySnapshot, OutputPlacement, OutputSnapshot, TopologyChange,
+};
 use flamewm_api::input::PointerPosition;
 use flamewm_api::panels::PanelsSnapshot;
 use flamewm_api::ports::{
@@ -56,10 +58,12 @@ use crate::model::{Mode as WindowMode, WindowId};
 use crate::state::State;
 
 mod apply;
+mod arrangement;
 mod displays;
 mod media;
 mod mirror;
 mod ports;
+mod preview;
 mod publish;
 mod service;
 mod session;
@@ -143,6 +147,16 @@ pub enum Command {
     },
     /// Applies a validated workspace insert/remove topology change.
     ApplyWorkspacePlan(flamewm_api::workspace::WorkspacePlan),
+    /// Moves the outputs to a validated arrangement, keeping the replaced placement until confirmed.
+    SetArrangement(TransactionId, Vec<OutputPlacement>),
+    /// Settles an arrangement: Settings confirmed it, so the replaced placement is forgotten.
+    KeepArrangement(TransactionId),
+    /// Restores the placement an arrangement replaced: Settings reverted it or the deadline passed.
+    RevertArrangement(TransactionId),
+    /// Starts the lock screen preview (`flamewm-lock --preview`) on XWayland.
+    LockPreview,
+    /// Starts the screensaver preview (`flamewm-lock --preview-screensaver`) on XWayland.
+    ScreensaverPreview,
     /// Ends the compositor from inside its event loop. The session wrapper supervises it, so its
     /// exit is what returns the VT to the greeter.
     Logout,
@@ -154,6 +168,10 @@ pub struct WaylandDesktop {
     commands: Rc<RefCell<Vec<Command>>>,
     /// Bindings prepared but not yet committed: the shell stages one edit set, then commits it.
     staged_shortcuts: RefCell<Option<BTreeMap<String, KeyBinding>>>,
+    /// Id of the last transaction handed out by `apply_topology`; the next one is this plus one.
+    next_transaction: u64,
+    /// The arrangement transaction still waiting for keep or revert. Only this id may settle.
+    arrangement: Option<TransactionId>,
 }
 
 /// Owns the bus connection and the host for the compositor's lifetime.
@@ -220,6 +238,8 @@ pub struct Service {
     published_panels_key: std::cell::Cell<Option<(u64, bool)>>,
     /// Last engine display revision refreshed into the platform host.
     display_engine_revision: std::cell::Cell<Option<u64>>,
+    /// True while the calloop timer for the display confirm deadline is armed.
+    display_timer: std::cell::Cell<bool>,
     /// Platform display revision last successfully announced.
     published_display_revision: std::cell::Cell<Option<u64>>,
     /// `PlatformHost::settings_generation` the settings-derived chrome was last applied for. `None`

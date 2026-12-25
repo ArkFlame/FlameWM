@@ -84,6 +84,8 @@ impl Service {
             mirror: Rc::clone(&mirror),
             commands: Rc::clone(&commands),
             staged_shortcuts: RefCell::new(None),
+            next_transaction: 0,
+            arrangement: None,
         };
         // Read the panel backlight before the host starts so the shell bootstrap already carries
         // the current level: its first OSD observation is a baseline, not a card.
@@ -282,6 +284,7 @@ impl Service {
             published_workspaces_generation: std::cell::Cell::new(None),
             published_panels_key: std::cell::Cell::new(None),
             display_engine_revision: std::cell::Cell::new(None),
+            display_timer: std::cell::Cell::new(false),
             published_display_revision: std::cell::Cell::new(None),
             clipboard_sent: std::cell::Cell::new(None),
             write_watch: std::cell::Cell::new(None),
@@ -455,24 +458,8 @@ impl Service {
                 MarqueeRepaint::Scoped(pieces) => state.request_paint_in_rects(&pieces),
             }
         }
-        // Drain in place: collecting the queue into a fresh `Vec` allocated on every bus turn
-        // only to iterate it once. `apply_command` never queues new commands, so the borrow can
-        // stay for the loop.
-        {
-            let mut commands = self.commands.borrow_mut();
-            busy |= !commands.is_empty();
-            if commands
-                .iter()
-                .any(|command| matches!(command, Command::Logout))
-            {
-                // The method reply was queued by on_ready. Give it a bounded
-                // chance to reach the caller before the loop and bus close.
-                self.server.flush_before_logout();
-            }
-            for command in commands.drain(..) {
-                apply_command(state, command);
-            }
-        }
+        busy |= self.apply_queued_commands(state);
+        self.arm_display_deadline(state);
         // Settings transactions land in the host above, so the model's copies are refreshed here:
         // this is the Wayland equivalent of the X11 settings sync point. It costs one map lookup on
         // an unchanged snapshot.
@@ -484,6 +471,79 @@ impl Service {
         self.publish_changes();
         self.publish_system();
         busy
+    }
+
+    /// Applies every queued command. Returns whether there was any.
+    fn apply_queued_commands(&self, state: &mut State) -> bool {
+        // Drain in place: collecting the queue into a fresh `Vec` allocated on every bus turn
+        // only to iterate it once. `apply_command` never queues new commands, so the borrow can
+        // stay for the loop.
+        let mut commands = self.commands.borrow_mut();
+        let had_commands = !commands.is_empty();
+        if commands
+            .iter()
+            .any(|command| matches!(command, Command::Logout))
+        {
+            // The method reply was queued by on_ready. Give it a bounded
+            // chance to reach the caller before the loop and bus close.
+            self.server.flush_before_logout();
+        }
+        for command in commands.drain(..) {
+            apply_command(state, command);
+        }
+        had_commands
+    }
+
+    /// Arms the calloop timer for the pending display transaction's confirm deadline. It is armed
+    /// once per pending transaction; without it nothing wakes the loop when Settings never answers.
+    fn arm_display_deadline(&self, state: &State) {
+        if self.display_timer.get() {
+            return;
+        }
+        let Some(delay) = self.display_deadline_delay() else {
+            return;
+        };
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        self.display_timer.set(true);
+        let inserted =
+            state
+                .loop_handle
+                .insert_source(Timer::from_duration(delay), |_, (), state| {
+                    let Some(service) = state.control.clone() else {
+                        return TimeoutAction::Drop;
+                    };
+                    match service.tick_display(state) {
+                        Some(next) => TimeoutAction::ToDuration(next),
+                        None => {
+                            service.display_timer.set(false);
+                            TimeoutAction::Drop
+                        }
+                    }
+                });
+        if let Err(error) = inserted {
+            self.display_timer.set(false);
+            flamewm_api::diag_eprintln!("flamewm-wayland: display deadline timer failed: {error}");
+        }
+    }
+
+    /// Runs the display confirm deadline and applies the revert it queues. Returns how long until
+    /// the next deadline, or `None` when no transaction is pending.
+    fn tick_display(&self, state: &mut State) -> Option<Duration> {
+        let now = self.now_ms();
+        if let Err(error) = self.host.borrow_mut().tick_display_transactions(now) {
+            flamewm_api::diag_eprintln!("flamewm-wayland: display transaction: {error}");
+        }
+        self.apply_queued_commands(state);
+        self.sync(state);
+        self.publish_changes();
+        self.display_deadline_delay()
+    }
+
+    fn display_deadline_delay(&self) -> Option<Duration> {
+        let deadline = self.host.borrow().display_transaction_deadline_ms()?;
+        Some(Duration::from_millis(
+            deadline.saturating_sub(self.now_ms()).max(1),
+        ))
     }
 
     /// Called after every loop dispatch: emits `WindowsSnapshotChanged` when the windows moved.
