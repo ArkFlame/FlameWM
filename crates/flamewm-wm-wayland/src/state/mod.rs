@@ -1571,7 +1571,7 @@ impl State {
                 let strut = entry
                     .strut?
                     .map(|px| (f64::from(px) / scale).round() as i32);
-                let geometry = entry.surface.geometry();
+                let geometry = entry.placed_geometry();
                 let rect = Rect::new(
                     geometry.loc.x,
                     geometry.loc.y,
@@ -1998,14 +1998,18 @@ impl State {
             // keeps its work-area size otherwise and leaves the taskbar strip and a right edge gap
             // uncovered. After entry a client that picks its own mode keeps that size, and the
             // stretch fills the output. Every other X11 window takes the managed rect.
+            // The model is logical; X11 takes native pixels (logical times the client scale).
+            let native = crate::xwayland::logical_to_x11(
+                Rectangle::new((rect.x, rect.y).into(), (rect.w, rect.h).into()),
+                self.xwayland_client_scale(),
+            );
             let size = x11_target_size(
                 fullscreen,
                 fullscreen_pending,
                 (current.size.w, current.size.h),
-                (rect.w, rect.h),
+                (native.size.w, native.size.h),
             );
-            let target =
-                Rectangle::<i32, Logical>::new(Point::from((rect.x, rect.y)), Size::from(size));
+            let target = Rectangle::<i32, Logical>::new(native.loc, Size::from(size));
             // ConfigureWindow is an X round trip: a focus-only update (activated) leaves the
             // geometry untouched and must not send it again.
             if current != target {
