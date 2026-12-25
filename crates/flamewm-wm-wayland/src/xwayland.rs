@@ -1059,6 +1059,40 @@ pub struct Unmanaged {
     /// `(client probe, output rect)` of the last fullscreen evaluation that read X properties. A
     /// placed window whose probe and output are unchanged skips the property round trip.
     pub placement_key: Option<(Rect, Rect)>,
+    /// `XWayland` client scale the X geometry is in (`State::xwayland_client_scale`). X native
+    /// pixels are `logical * x_scale` for origin and size, so the logical rect divides by it.
+    pub x_scale: f64,
+}
+
+/// Logical rect of an X11 rect given in native pixels at `x_scale` (origin and size alike).
+fn x11_to_logical(rect: Rectangle<i32, Logical>, x_scale: f64) -> Rectangle<i32, Logical> {
+    if (x_scale - 1.0).abs() <= f64::EPSILON {
+        return rect;
+    }
+    let div = |value: i32| (f64::from(value) / x_scale).round() as i32;
+    Rectangle::new(
+        (div(rect.loc.x), div(rect.loc.y)).into(),
+        (div(rect.size.w), div(rect.size.h)).into(),
+    )
+}
+
+#[cfg(test)]
+mod x11_scale_tests {
+    use super::*;
+
+    #[test]
+    fn native_origin_and_size_divide_by_the_client_scale() {
+        // The taskbar of a 1920x1080 output at 125%: native y 1025, 55 px tall -> logical y 820, 44 tall.
+        let native = Rectangle::new((0, 1025).into(), (1920, 55).into());
+        let logical = x11_to_logical(native, 1.25);
+        assert_eq!(logical, Rectangle::new((0, 820).into(), (1536, 44).into()));
+    }
+
+    #[test]
+    fn unit_scale_keeps_the_rect() {
+        let native = Rectangle::new((12, 34).into(), (56, 78).into());
+        assert_eq!(x11_to_logical(native, 1.0), native);
+    }
 }
 
 /// Whether an override-redirect placement must re-read its X properties. A placed window whose
@@ -1074,12 +1108,14 @@ fn placement_reread_needed(
 
 impl Unmanaged {
     /// Where this entry is drawn and hit-tested, logical root coordinates: the placed output rect
-    /// for a fullscreen override-redirect window, else the X geometry.
+    /// for a fullscreen override-redirect window, else the X geometry converted from native pixels.
+    /// The X origin was read raw before, so a Dock at native y=1025 drew at logical y=1025 and fell
+    /// off a 125% output (the taskbar was missing).
     #[must_use]
     pub fn placed_geometry(&self) -> Rectangle<i32, Logical> {
         match self.placed {
             Some(rect) => Rectangle::new((rect.x, rect.y).into(), (rect.w, rect.h).into()),
-            None => self.surface.geometry(),
+            None => x11_to_logical(self.surface.geometry(), self.x_scale),
         }
     }
 
@@ -1098,24 +1134,32 @@ impl Unmanaged {
     pub fn visible_rect(&self) -> Rectangle<i32, Logical> {
         let geometry = self.placed_geometry();
         match self.dock_band {
-            Some([x, y, w, h]) if self.kind == Kind::Dock => Rectangle::new(
-                (
-                    geometry
-                        .loc
-                        .x
-                        .saturating_add(i32::try_from(x).unwrap_or(i32::MAX)),
-                    geometry
-                        .loc
-                        .y
-                        .saturating_add(i32::try_from(y).unwrap_or(i32::MAX)),
+            // The band is in window (native X) pixels like the geometry, so it converts the same way.
+            Some([x, y, w, h]) if self.kind == Kind::Dock => {
+                let band = x11_to_logical(
+                    Rectangle::new(
+                        (
+                            i32::try_from(x).unwrap_or(i32::MAX),
+                            i32::try_from(y).unwrap_or(i32::MAX),
+                        )
+                            .into(),
+                        (
+                            i32::try_from(w).unwrap_or(i32::MAX),
+                            i32::try_from(h).unwrap_or(i32::MAX),
+                        )
+                            .into(),
+                    ),
+                    self.x_scale,
+                );
+                Rectangle::new(
+                    (
+                        geometry.loc.x.saturating_add(band.loc.x),
+                        geometry.loc.y.saturating_add(band.loc.y),
+                    )
+                        .into(),
+                    band.size,
                 )
-                    .into(),
-                (
-                    i32::try_from(w).unwrap_or(i32::MAX),
-                    i32::try_from(h).unwrap_or(i32::MAX),
-                )
-                    .into(),
-            ),
+            }
             _ => geometry,
         }
     }
@@ -1565,6 +1609,10 @@ impl State {
     /// Also refreshes `_FLAMEWM_DEVICE_SCALE` on the root once the properties connection exists.
     pub fn sync_xwayland_client_scale(&mut self) {
         let scale = self.xwayland_client_scale();
+        // Unmanaged entries convert their native geometry with this scale: keep it current.
+        for entry in &mut self.unmanaged {
+            entry.x_scale = scale;
+        }
         if let Some(client) = self.xwayland_client.clone() {
             let compositor = State::client_compositor_state(&client);
             if (compositor.client_scale() - scale).abs() > f64::EPSILON {
@@ -2032,6 +2080,7 @@ impl State {
         };
         self.unmanaged
             .retain(|entry| entry.surface.window_id() != wid);
+        let x_scale = self.xwayland_client_scale();
         self.unmanaged.push(Unmanaged {
             surface: window,
             kind,
@@ -2041,6 +2090,7 @@ impl State {
             dock_band,
             placed,
             placement_key: None,
+            x_scale,
         });
         self.bump_stamp_generation();
         if kind == Kind::Dock {
