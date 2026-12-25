@@ -65,7 +65,9 @@ pub(super) fn start(state: &State, kind: Kind) {
                 .env_remove("WAYLAND_DISPLAY");
         }
         (Kind::Lock, None) => {
-            flamewm_api::diag_eprintln!("flamewm-wayland: lock preview needs XWayland; not started");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: lock preview needs XWayland; not started"
+            );
             return;
         }
     }
