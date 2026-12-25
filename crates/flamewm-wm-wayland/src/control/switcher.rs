@@ -1,6 +1,7 @@
 //! Alt+Tab switcher and new-popup focus handling.
 
 use super::*;
+use crate::popup_grab::menu_takes_keyboard;
 use flamewm_api::switcher::SwitcherThumb;
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -713,26 +714,33 @@ impl Service {
 
     /// The shell's launcher and OSD are override-redirect X windows, which the compositor never
     /// focuses. With no managed window focused, the newest popup takes the keyboard once it maps, so
-    /// typing reaches it. Docks and the desktop background (strut or below) are never focused.
+    /// typing reaches it. With one focused, only a shell menu (`menu_takes_keyboard`) takes it, so
+    /// Escape closes the menu rather than reaching the window behind it; the window gets the keyboard
+    /// back once no popup is left. Docks and the desktop background (strut or below) are never focused.
     pub(super) fn focus_new_popup(&self, state: &mut State) {
-        if state.focused.is_some() {
-            return;
-        }
         // A session lock or a live exclusive layer owns the keyboard: a popup must not take it.
         if state.session_locked || state.keyboard_pinned_by_layer() {
             return;
         }
-        let top = state
+        let candidate = state
             .unmanaged
             .iter()
             .rev()
-            .find(|entry| !entry.below && entry.strut.is_none() && entry.surface.is_mapped())
-            .and_then(|entry| {
-                entry
-                    .surface
-                    .wl_surface()
-                    .map(|surface| (entry.surface.clone(), surface))
-            });
+            .find(|entry| !entry.below && entry.strut.is_none() && entry.surface.is_mapped());
+        let Some(entry) = candidate else {
+            // No popup left: a menu that held the keyboard hands it back to the focused window.
+            if self.popup_focus.borrow_mut().take().is_some() {
+                state.return_focus_from_menu();
+            }
+            return;
+        };
+        if state.focused.is_some() && !menu_takes_keyboard(&entry.surface.title()) {
+            return;
+        }
+        let top = entry
+            .surface
+            .wl_surface()
+            .map(|surface| (entry.surface.clone(), surface));
         let Some((popup, surface)) = top else { return };
         let window = popup.window_id();
         // Runs every loop turn: the latch (cleared on any X unmap) is what lets a re-opened popup
