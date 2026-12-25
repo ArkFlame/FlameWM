@@ -823,10 +823,6 @@ mod tests {
             registry.binding(ACTION_SESSION_LOCK),
             Some(&KeyBinding::assigned("Super+L"))
         );
-        assert_eq!(
-            registry.binding(ACTION_SESSION_LOCK_CTRL_ALT),
-            Some(&KeyBinding::assigned("Ctrl+Alt+L"))
-        );
         assert!(ACTIONS.contains(&ACTION_SESSION_LOCK));
         registry
             .set(ACTION_WINDOW_CLOSE, "super+l")
@@ -845,21 +841,46 @@ mod tests {
     }
 
     #[test]
-    fn legacy_custom_shortcut_keeps_ownership_of_ctrl_alt_l() {
-        let persisted = BTreeMap::from([(ACTION_WINDOW_CLOSE.to_owned(), "Ctrl+Alt+L".to_owned())]);
-        let registry = crate::services::shortcuts::effective_registry(&persisted, false)
-            .expect("legacy shortcuts remain valid");
-        assert_eq!(
-            registry.binding(ACTION_WINDOW_CLOSE),
-            Some(&KeyBinding::assigned("Ctrl+Alt+L"))
-        );
+    fn ctrl_alt_l_is_a_second_configurable_lock_action() {
+        let mut registry = ShortcutRegistry::default();
         assert_eq!(
             registry.binding(ACTION_SESSION_LOCK_CTRL_ALT),
-            Some(&KeyBinding::unassigned())
+            Some(&KeyBinding::assigned("Ctrl+Alt+L"))
         );
+        assert!(ACTIONS.contains(&ACTION_SESSION_LOCK_CTRL_ALT));
+        assert_eq!(
+            registry.conflict_for(ACTION_SESSION_LOCK, "Ctrl+Alt+L"),
+            Some(ACTION_SESSION_LOCK_CTRL_ALT.to_owned())
+        );
+        registry
+            .set(ACTION_SESSION_LOCK_CTRL_ALT, "Ctrl+Super+K")
+            .expect("the second lock chord can be rebound");
         assert_eq!(
             registry.binding(ACTION_SESSION_LOCK),
             Some(&KeyBinding::assigned("Super+L"))
+        );
+    }
+
+    #[test]
+    fn legacy_config_gains_ctrl_alt_l_unless_the_user_already_bound_it() {
+        let fresh = BTreeMap::from([(ACTION_WINDOW_CLOSE.to_owned(), "Ctrl+Super+Q".to_owned())]);
+        let effective = crate::services::shortcuts::effective_registry(&fresh, false)
+            .expect("legacy config is valid");
+        assert_eq!(
+            effective.binding(ACTION_SESSION_LOCK_CTRL_ALT),
+            Some(&KeyBinding::assigned("Ctrl+Alt+L"))
+        );
+
+        let taken = BTreeMap::from([(ACTION_WINDOW_CLOSE.to_owned(), "Ctrl+Alt+L".to_owned())]);
+        let effective = crate::services::shortcuts::effective_registry(&taken, false)
+            .expect("custom chord is valid");
+        assert_eq!(
+            effective.binding(ACTION_SESSION_LOCK_CTRL_ALT),
+            Some(&KeyBinding::unassigned())
+        );
+        assert_eq!(
+            effective.binding(ACTION_WINDOW_CLOSE),
+            Some(&KeyBinding::assigned("Ctrl+Alt+L"))
         );
     }
 
