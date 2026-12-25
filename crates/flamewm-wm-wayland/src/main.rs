@@ -103,6 +103,7 @@ mod compat;
 mod fullscreen_focus_restore;
 mod fullscreen_or_child;
 mod fullscreen_stretch;
+mod health;
 #[path = "protocols/idle_notify.rs"]
 mod idle_notify;
 mod lock_cover;
@@ -125,6 +126,7 @@ mod scene;
 mod screencopy;
 mod session_lock;
 mod snap_preview;
+mod stall_watch;
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
 // The native backend's first-frame gate; pure, so it is compiled (and tested) without a GPU.
 mod startup;
@@ -764,8 +766,12 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // Beat once before the watchdog thread starts, so a hang before the first poll returns is seen.
     watchdog::beat();
     watchdog::start();
+    // Non-fatal stall reporter and the periodic health line; see `stall_watch` and `health`.
+    handle.insert_source(stall_watch::PhaseMarker, |(), (), _| {})?;
+    stall_watch::start();
     let result = event_loop.run(None, &mut state, |state| {
         watchdog::beat();
+        stall_watch::progress();
         watchdog::set_parked(false);
         let flush_span = profile::wayland_flush();
         let _ = state.display.flush_clients();

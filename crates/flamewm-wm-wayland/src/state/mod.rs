@@ -26,7 +26,7 @@ mod process;
 mod redraw;
 pub(crate) use redraw::{
     CommitDamage, Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget,
-    note_commit_damage, take_commit_damage,
+    SceneDamage, SceneRect, note_commit_damage, take_commit_damage,
 };
 mod resize_pacing;
 

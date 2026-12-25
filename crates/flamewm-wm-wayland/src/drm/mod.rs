@@ -4329,6 +4329,14 @@ impl Drm {
                                 let paint_elapsed = render_started.elapsed();
                                 // Feeds the per-output adaptive retry budget (the clock's render reserve).
                                 out.render_budget.record(paint_elapsed);
+                                // Health line: this output painted; the scene damage of this paint bounds the painted area.
+                                let rect = state.output_rect_of_handle(&out.output);
+                                crate::health::note_paint(
+                                    &out.output.name(),
+                                    paint_elapsed,
+                                    state.paint_scene_damage(),
+                                    (rect.x, rect.y, rect.w, rect.h),
+                                );
                                 // Captured at render time, before any fence wait: a client commit handled while
                                 // the fence is pending must not join this frame's presentation feedback.
                                 let feedback = submission_feedback::SubmissionFeedback::new(
