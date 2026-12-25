@@ -1,3 +1,13 @@
+## 0.2.66
+
+- Drag a window to a screen edge, or press Ctrl+Super+Arrow while dragging, to carry it to the next virtual desktop (#543).
+- Pick the default microphone in the Audio Volume popup (#557).
+- Clicks on the edges of a maximized window reach the application (#547).
+- The click-to-focus grab no longer holds back wheel events (#538, defensive).
+- Optional tearing for fullscreen games with `FLAMEWM_TEARING=hinted`; off by default (#556).
+- Screenshots on Wayland include the pointer only with `--cursor`.
+- New lock-screen ribbons visuals and faster rendering (#566).
+
 ## 0.2.65
 
 - Scaling: XWayland apps render at the output scale; integer fullscreen scaling stays whole in physical pixels at 125% (#554); direct scanout works at fractional scale when pixels map 1:1 (#555).

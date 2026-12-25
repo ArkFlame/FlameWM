@@ -1,0 +1,9 @@
+[package]
+name = "architecture-guard"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone package: keep the repository root workspace from claiming it.
+[workspace]
+
+[dependencies]

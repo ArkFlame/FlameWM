@@ -370,6 +370,7 @@ fn selection(
     conn: &x11rb::rust_connection::RustConnection,
     screen: usize,
     mode: Mode,
+    cursor: bool,
     backend: &dyn capture::Capture,
 ) -> Result<Selection, String> {
     let root = conn.setup().roots[screen].root;
@@ -395,7 +396,7 @@ fn selection(
             // window is cropped from the output that holds most of it. Native Wayland windows have
             // no X11 handle and remain unaddressable here (see --help).
             if let Some(selected) =
-                wayland::capture_selected(|layout| outputs::index_for_rect(layout, rect))?
+                wayland::capture_selected(cursor, |layout| outputs::index_for_rect(layout, rect))?
             {
                 let mapped = outputs::root_to_px(selected.grid, rect);
                 return Ok((mapped, Some(selected.image), true, Some(selected.grid)));
@@ -406,7 +407,7 @@ fn selection(
             // The X11 root never holds native Wayland windows, so on a Wayland session the frozen
             // frame comes from screencopy. A screencopy failure is reported, not replaced by black.
             // The flag records the source: an X11 root frame is still an X11 root frame.
-            let (full_image, from_screencopy, grid) = match wayland::capture_desktop()? {
+            let (full_image, from_screencopy, grid) = match wayland::capture_desktop(cursor)? {
                 Some(desktop) => (desktop.image, true, Some(desktop.grid)),
                 None => (backend.capture(full)?, false, None),
             };
@@ -654,15 +655,12 @@ fn run(args: &[String]) -> Result<(), String> {
             std::thread::sleep(o.delay);
         }
         delayed = true;
-        if let Some(desktop) = wayland::capture_desktop()? {
+        if let Some(desktop) = wayland::capture_desktop(o.cursor)? {
             let Some(rect) = selection_wayland::select(&desktop.image, desktop.grid)? else {
                 eprintln!("FlameWM: screenshot cancelled");
                 return Ok(());
             };
             let captured = desktop.image.crop(rect)?;
-            if o.cursor {
-                eprintln!("FlameWM: --cursor is not drawn on Wayland screencopy captures");
-            }
             // The existing annotation editor is an X11 client. Keep it opt-in and report
             // clearly if XWayland is unavailable rather than discarding the selected image.
             if o.annotate {
@@ -683,14 +681,11 @@ fn run(args: &[String]) -> Result<(), String> {
         delayed = true;
         let frame = match o.mode {
             Mode::Screen => {
-                wayland::capture_selected(pointer_output)?.map(|selected| selected.image)
+                wayland::capture_selected(o.cursor, pointer_output)?.map(|selected| selected.image)
             }
-            _ => wayland::capture_output()?,
+            _ => wayland::capture_output(o.cursor)?,
         };
         if let Some(image) = frame {
-            if o.cursor {
-                eprintln!("FlameWM: --cursor is not drawn on Wayland screencopy captures");
-            }
             let rect = capture::Rect {
                 x: 0,
                 y: 0,
@@ -705,15 +700,15 @@ fn run(args: &[String]) -> Result<(), String> {
     if !delayed && o.delay > Duration::ZERO {
         std::thread::sleep(o.delay);
     }
-    let (rect, full_image, from_screencopy, grid) = match selection(&conn, screen, o.mode, &backend)
-    {
-        Ok(found) => found,
-        Err(e) if e == "cancelled" => {
-            eprintln!("FlameWM: screenshot cancelled");
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    };
+    let (rect, full_image, from_screencopy, grid) =
+        match selection(&conn, screen, o.mode, o.cursor, &backend) {
+            Ok(found) => found,
+            Err(e) if e == "cancelled" => {
+                eprintln!("FlameWM: screenshot cancelled");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
     if let Some(duration) = o.record {
         drop(full_image);
         // No --output means the default MP4 name, so an absent output counts as MP4.
@@ -783,9 +778,6 @@ fn run(args: &[String]) -> Result<(), String> {
     backend.finish();
     // The pointer is optional: a failed XFixes readback is reported once and the image is saved
     // without it, so a broken cursor extension cannot abort an otherwise valid capture.
-    if o.cursor && from_screencopy {
-        eprintln!("FlameWM: --cursor is not drawn on Wayland screencopy captures");
-    }
     if draws_pointer(o.cursor, from_screencopy)
         && let Err(error) = capture::blend_cursor(&conn, &mut captured, rect)
     {

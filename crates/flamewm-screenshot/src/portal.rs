@@ -218,7 +218,7 @@ fn capture_full_output() -> Result<Image, String> {
         }
         let outcome = match backend {
             Backend::Portal => Err("unavailable (no portal client)".into()),
-            Backend::Screencopy => match wayland::decide(wayland::capture_output()) {
+            Backend::Screencopy => match wayland::decide(wayland::capture_output(false)) {
                 wayland::Decision::Captured(captured) => {
                     image = Some(captured);
                     Ok(())

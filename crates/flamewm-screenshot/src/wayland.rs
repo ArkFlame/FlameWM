@@ -254,6 +254,8 @@ impl Client {
 /// roundtrip clears its protocol state; later `capture` calls return `Err` (never a silent X11
 /// fallback). Call `connect` again to recover after a compositor restart.
 pub struct Screencopy {
+    /// Ask the compositor to draw the pointer into frames. Recording keeps it; stills follow `--cursor`.
+    draw_cursor: bool,
     _conn: Connection,
     _globals: GlobalList,
     queue: EventQueue<Client>,
@@ -404,6 +406,7 @@ impl Screencopy {
             }
         };
         Ok(Some(Self {
+            draw_cursor: true,
             _conn: conn,
             _globals: globals,
             queue,
@@ -626,7 +629,9 @@ impl Screencopy {
         let Some(output) = self.outputs.get(index) else {
             return Err(ScreencopyError::Failed("no such output".into()));
         };
-        let frame = self.manager.capture_output(1, output, &self.qh, ());
+        let frame = self
+            .manager
+            .capture_output(i32::from(self.draw_cursor), output, &self.qh, ());
         if !self.client.begin_capture(frame.id()) {
             return Err(ScreencopyError::Failed(
                 "screencopy session was invalidated by an earlier error".into(),
@@ -688,27 +693,32 @@ fn oversized_frame() -> ScreencopyError {
 ///
 /// `Ok(None)` means the Wayland path is not available here. `Err` means setup or capture
 /// was refused or failed; pass the result through [`decide`] and never substitute the X11 root.
-pub fn capture_desktop() -> Result<Option<Captured>, ScreencopyError> {
+pub fn capture_desktop(cursor: bool) -> Result<Option<Captured>, ScreencopyError> {
     let connected = Screencopy::connect().map_err(ScreencopyError::Failed)?;
     match connected {
-        Some(mut session) => session.capture_all(),
+        Some(mut session) => {
+            session.draw_cursor = cursor;
+            session.capture_all()
+        }
         None => Ok(None),
     }
 }
 
 /// [`capture_desktop`] as a plain frame, for callers that only need the pixels.
-pub fn capture_output() -> Result<Option<Image>, ScreencopyError> {
-    capture_desktop().map(|desktop| desktop.map(|desktop| desktop.image))
+pub fn capture_output(cursor: bool) -> Result<Option<Image>, ScreencopyError> {
+    capture_desktop(cursor).map(|desktop| desktop.map(|desktop| desktop.image))
 }
 
 /// Captures the single output that `select` picks from the layout, as its own frame.
 /// `Ok(None)` and `Err` mean the same as in [`capture_desktop`].
 pub fn capture_selected(
+    cursor: bool,
     select: impl FnOnce(&[Output]) -> Option<usize>,
 ) -> Result<Option<Captured>, ScreencopyError> {
     let Some(mut session) = Screencopy::connect().map_err(ScreencopyError::Failed)? else {
         return Ok(None);
     };
+    session.draw_cursor = cursor;
     let layout = session.layout();
     let index = select(&layout).ok_or_else(no_output)?;
     let rect = layout.get(index).ok_or_else(no_output)?.rect;

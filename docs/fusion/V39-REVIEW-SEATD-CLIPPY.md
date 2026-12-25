@@ -1,0 +1,26 @@
+# V39 review: seatd settle and clippy rewrites
+
+Read-only review. No build, test or git write was run.
+
+## Part A: seatd `settle` guard removal
+
+Verdict: finish-once safety confirmed. The commit's causal claim (a device closed while disabling, not in `awaiting`, strands the seat without the change) is refuted. The change is behavior-neutral in every reachable state.
+
+| Item | Verdict | Evidence | Risk |
+|---|---|---|---|
+| `finish_disable` cannot run twice | Confirmed. It clears `disabling` before calling `seat.disable()`. Its only other caller is the empty-open branch of `Disable`, which runs once per SERVER_DISABLE event. `settle` requires `disabling`, so a second call finds it false. | crates/flamewm-wm-wayland/src/logind/seatd.rs:147-152, 160-165, 125-131 | None |
+| Invariant: `disabling` implies `awaiting` non-empty at `settle` entry | Holds. `awaiting` is filled only on the non-empty `Disable` branch (seatd.rs:132-133). Enable clears both (seatd.rs:121-122). Any settle that empties `awaiting` finishes and clears `disabling`. | seatd.rs:120-124, 132-133, 147-148, 160-165 | None |
+| Device closed while disabling, not in `awaiting` | Does not newly trigger finish. With `awaiting` non-empty, neither old nor new code finishes. With `awaiting` empty, `disabling` is already false, so neither finishes. The new code is a no-op relative to the old guard. | seatd.rs:160-165; release_device settle at seatd.rs:260 | Low. The comment at seatd.rs:156-159 describes a stranding path that the invariant makes unreachable. Fix the comment or drop the change. |
+| Settle from release_device and pause_device_complete | Both call settle unconditionally, including when `close_device` errs (release_device returns `result` after settle). | seatd.rs:217, 245-262 | None |
+| libseat dispatch with no pending device | Correct. `dispatch(0)` runs `execute_events`, whose SERVER_DISABLE case only calls the listener, which queues into `shared.events` (seatd.c:212-216). Rust drains that in `handle_events` after the seat borrow is released (seatd.rs:94-107, 115-143), so `finish_disable` takes `seat.borrow_mut()` without conflict. `disable_seat` sends CLIENT_DISABLE_SEAT (seatd.c:638-648). The daemon acks it at once (client.c:312-318, seat.c:631-633) because the client is in PENDING_DISABLE only after the daemon sent the disable (seat.c:615-618). | seatd.c:200-217, 329-352, 638-648; seatd client.c:312-322, 418-422; seat.c:593-618, 631-633 | None |
+| Disable with devices pending | Pause events are queued (seatd.rs:134-140). No ack is sent until `awaiting` empties via settle. The daemon waits in PENDING_DISABLE until that ack (seat.c:633). | seatd.rs:132-141; seatd.c:638-648 | Stranding only if a paused device never gets settle, which is independent of this change |
+
+## Part B: clippy rewrites
+
+| File and lines | Equivalent | Why | Borrow or ordering change | Risk |
+|---|---|---|---|---|
+| crates/flamewm-render-x11/src/app/render.rs:366-372 | Yes | `!(A && !B)` equals `!A || B`, and `A.is_none()` equals `!A.is_some()`. Parenthesised inside the `&&` chain. Operands are pure and read at the same point, so no ordering change. `window_backdrop_unchanged()` is called earlier at line 354, not inside the expression. | None | None |
+| crates/flamewm-control-dbus/src/lib.rs:140-147 | Yes | The `let` in the chain was evaluated only after the `Err`, `!no_reply`, and `Ok(name)` clauses matched. The block-body `let` runs under the same condition. `error_reply_text` (lib.rs:1245-1247) is pure: it formats and builds a CString. `error` is borrowed, not moved. | None | None |
+| crates/flamewm-integrations-linux/src/resource_conflicts.rs:126-142 | Yes | `probes` is a fixed array `[Probe; 5]` (line 113). `iter_mut().enumerate()` yields the same indices in the same order. The body still reads `probe_bus(index)` and `NAMES[index]`, and touches no other `self` field, so the mutable borrow of `self.probes` is the only one. The old `&mut self.probes[index]` was taken after the `continue`, which is the same place as the new binding. | Shape only. The loop now holds `&mut` over the whole array for its duration, as the index form did through the same statement. No new conflict. | None |
+| crates/flamewm-wm-wayland/src/output_power.rs:396-406 | Yes | `request_all` returns an owned `Vec<Apply>` (line 417) with no lifetime tied to `names`. The tail expression therefore has no borrow outlasting the local `names`. The crate is on edition 2024 (Cargo.toml:7), which also drops tail temporaries before locals. The flag comment stays above the call and still describes the ordering. | None. The call still happens before the function returns, as the `let` did. | None |
+| crates/flamewm-finder/src/paint.rs:351-352, 409, 413 | Yes | `changed` is an array of length `ROW_SLOTS`, the same bound as the old range `0..ROW_SLOTS`. `changed_slot` is the same element as `changed[slot]`. The loop body references `changed` nowhere else. `self.row_keys[slot]` and `paint_row_fill(doc, slot, ...)` still use `slot` from `enumerate()`. `changed` is consumed after the loop at line 413. | Mutable borrow of `changed` now spans the loop instead of per-index access. Nothing else in the body touches `changed`, so no conflict. `drop(view)` still runs after the loop and before the commit. | None |
