@@ -67,6 +67,13 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             }
             state.request_redraw();
         }
+        Command::SetOutputArrangement(placements) => {
+            if !state.set_output_arrangement(&placements) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: output layout changed before arrangement could be applied"
+                );
+            }
+        }
         Command::SwitchWithWindow { id, target } => {
             // Both halves move in one turn with nothing rendered between them, so the window and
             // the visible workspace never disagree.

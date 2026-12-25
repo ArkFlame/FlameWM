@@ -191,16 +191,21 @@ impl DisplayPort for WaylandDesktop {
         ))
     }
 
-    fn keep_mode(&mut self, _transaction: TransactionId) -> FlameResult<()> {
-        Err(FlameError::unsupported(
-            "nested compositor output mode is fixed by the host window",
-        ))
+    fn keep_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
+        self.finish_arrangement(transaction, true)
     }
 
-    fn revert_mode(&mut self, _transaction: TransactionId) -> FlameResult<()> {
-        Err(FlameError::unsupported(
-            "nested compositor output mode is fixed by the host window",
-        ))
+    fn revert_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
+        self.finish_arrangement(transaction, false)
+    }
+
+    fn apply_topology(&mut self, change: &TopologyChange) -> FlameResult<TransactionId> {
+        match change {
+            TopologyChange::SetArrangement(placements) => self.begin_arrangement(placements),
+            _ => Err(FlameError::unsupported(
+                "this output topology operation is not supported",
+            )),
+        }
     }
 
     /// Only connected outputs can receive scale settings.

@@ -31,6 +31,73 @@ pub(crate) fn pointer_after_reflow(
 }
 
 impl State {
+    /// Apply a complete logical arrangement to native outputs. Validate the entire set before
+    /// changing any output so a hotplug cannot leave a partially moved layout.
+    pub(crate) fn set_output_arrangement(
+        &mut self,
+        placements: &[flamewm_api::display::OutputPlacement],
+    ) -> bool {
+        if !self.drm_layout_initialized
+            || placements.len() != self.layout_outputs.len()
+            || self.output_handles.len() != self.layout_outputs.len()
+            || self.pointer_layout.len() != self.layout_outputs.len()
+        {
+            return false;
+        }
+        let mut layout = Vec::with_capacity(self.layout_outputs.len());
+        for (index, name) in self.layout_outputs.iter().enumerate() {
+            let id = flamewm_api::OutputId::new(crate::output_layout::connector_output_key(name));
+            let Some(placement) = placements.iter().find(|placement| placement.output == id) else {
+                return false;
+            };
+            let old = self.pointer_layout[index];
+            if placement.x < 0
+                || placement.y < 0
+                || placement.x.checked_add(old.w).is_none()
+                || placement.y.checked_add(old.h).is_none()
+            {
+                return false;
+            }
+            let output = self.output_handle(name);
+            if output.name() != *name {
+                return false;
+            }
+            let new = Rect::new(placement.x, placement.y, old.w, old.h);
+            layout.push((name.clone(), output, old, new));
+        }
+        let windows: Vec<_> = self
+            .model
+            .managed()
+            .iter()
+            .map(|window| {
+                let name = self.window_output_name(window.id);
+                let old = self.output_rect_on(name);
+                (window.id, name.to_owned(), old)
+            })
+            .collect();
+        for (_, output, _, new) in &layout {
+            output.change_current_state(None, None, None, Some((new.x, new.y).into()));
+        }
+        self.pointer_layout = layout.iter().map(|(_, _, _, new)| *new).collect();
+        self.bump_stamp_generation();
+        self.resize_lock_surfaces();
+        self.mark_layer_layout_dirty();
+        let mut relocated = Vec::new();
+        for (id, name, old) in windows {
+            if let Some((_, _, _, new)) = layout.iter().find(|(output, _, _, _)| *output == name) {
+                if self.model.reflow_with_output(id, old, *new) {
+                    relocated.push(id);
+                }
+            }
+        }
+        self.reflow_if_work_area_changed();
+        for id in relocated {
+            self.apply_geometry(id);
+        }
+        self.request_full_redraw();
+        true
+    }
+
     /// Bounds a dragged window may roam in: the whole output layout, so a move can cross onto a
     /// secondary output. With no stored layout it is the primary output.
     pub(crate) fn move_bounds(&self) -> Rect {
@@ -39,7 +106,8 @@ impl State {
     }
 
     pub fn output_rect(&self) -> Rect {
-        Rect::new(0, 0, self.output_size.w, self.output_size.h)
+        let origin = self.output.current_location();
+        Rect::new(origin.x, origin.y, self.output_size.w, self.output_size.h)
     }
 
     /// Borrowed name of the output a surface sits on, or the primary output when it is not mapped.

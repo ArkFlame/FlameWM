@@ -1522,11 +1522,18 @@ impl State {
         let size = (self.output_size.w, self.output_size.h);
         let struts = self.struts_on(&self.primary_name, size);
         let output = Rect::new(0, 0, self.output_size.w, self.output_size.h);
-        primary_work_area(
+        let area = primary_work_area(
             output,
             Rect::new(zone.loc.x, zone.loc.y, zone.size.w, zone.size.h),
             &struts,
             self.dock_reserve,
+        );
+        let origin = self.output.current_location();
+        Rect::new(
+            area.x.saturating_add(origin.x),
+            area.y.saturating_add(origin.y),
+            area.w,
+            area.h,
         )
     }
 

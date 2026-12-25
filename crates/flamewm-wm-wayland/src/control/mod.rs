@@ -9,7 +9,7 @@
 //! every loop dispatch runs one more. A calloop source on the bus fd needs `FdWrapper::new`, which is
 //! `unsafe` and forbidden in this crate; `flamewm-reactor` owns raw fd sources.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::PathBuf;
@@ -19,7 +19,9 @@ use std::time::Instant;
 
 use flamewm_api::applications::ApplicationLaunchOptions;
 use flamewm_api::background::BackgroundState;
-use flamewm_api::display::{DisplayMode, DisplaySnapshot, OutputSnapshot};
+use flamewm_api::display::{
+    DisplayMode, DisplaySnapshot, OutputPlacement, OutputSnapshot, TopologyChange,
+};
 use flamewm_api::input::PointerPosition;
 use flamewm_api::panels::PanelsSnapshot;
 use flamewm_api::ports::{
@@ -56,6 +58,7 @@ use crate::model::{Mode as WindowMode, WindowId};
 use crate::state::State;
 
 mod apply;
+mod arrangement;
 mod displays;
 mod media;
 mod mirror;
@@ -143,6 +146,8 @@ pub enum Command {
     },
     /// Applies a validated workspace insert/remove topology change.
     ApplyWorkspacePlan(flamewm_api::workspace::WorkspacePlan),
+    /// Move native outputs together after the control turn.
+    SetOutputArrangement(Vec<OutputPlacement>),
     /// Ends the compositor from inside its event loop. The session wrapper supervises it, so its
     /// exit is what returns the VT to the greeter.
     Logout,
@@ -154,6 +159,8 @@ pub struct WaylandDesktop {
     commands: Rc<RefCell<Vec<Command>>>,
     /// Bindings prepared but not yet committed: the shell stages one edit set, then commits it.
     staged_shortcuts: RefCell<Option<BTreeMap<String, KeyBinding>>>,
+    pending_arrangement: RefCell<Option<(TransactionId, Vec<OutputPlacement>)>>,
+    next_display_transaction: Cell<u64>,
 }
 
 /// Owns the bus connection and the host for the compositor's lifetime.
