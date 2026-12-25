@@ -1016,6 +1016,27 @@ mod network_template_tests {
         flamewm_ui_x11::decode_document(NETWORK_ARTIFACT).expect("network artifact must decode")
     }
 
+    #[test]
+    fn wifi_heading_and_refresh_have_separate_aligned_boxes() {
+        let document = network_document();
+        for width in [240.0, 320.0, 461.0] {
+            let viewport = (width, 470.0);
+            let title = document
+                .layout_box_by_id("network-header-title", viewport)
+                .unwrap();
+            let refresh = document.layout_box_by_id("network-scan", viewport).unwrap();
+            assert!(
+                title.0 + title.2 <= refresh.0 + 0.5,
+                "{title:?} {refresh:?}"
+            );
+            assert!(refresh.0 > width / 2.0, "{refresh:?}");
+            assert!(
+                (title.1 + title.3 / 2.0 - refresh.1 - refresh.3 / 2.0).abs() < 1.0,
+                "{title:?} {refresh:?}"
+            );
+        }
+    }
+
     // CONTRACT-REGRESSION: every text target the network projection writes must be a
     // single-text-node element in the compiled network template.
     // TRIGGER: network.html id/child edits or project_network_full id changes.
