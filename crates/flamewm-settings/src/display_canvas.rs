@@ -31,12 +31,14 @@ pub struct CanvasOutput {
 pub const CANVAS_NODES: usize = 8;
 
 /// Pointer drag on one canvas node. `start` is the node position at press time.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CanvasDrag {
     pub index: usize,
     pub pointer: (f32, f32),
     pub start: (i32, i32),
     pub moved: bool,
+    /// Layout at press time, restored before each preview and on cancellation.
+    pub initial: CanvasLayout,
 }
 
 /// Canvas size in CSS pixels, and the margin kept around the scaled group.
@@ -51,6 +53,7 @@ pub struct Preview {
     pub legal: bool,
     /// Index of the neighbour the drop attached to, when `snap_drop` found an edge.
     pub snapped_to: Option<usize>,
+    pub swapped: bool,
 }
 
 /// Fixed scale and origin that fit the reported group into the canvas.
@@ -321,6 +324,7 @@ impl CanvasLayout {
             rect,
             legal,
             snapped_to,
+            swapped: false,
         }
     }
 
@@ -331,6 +335,39 @@ impl CanvasLayout {
             self.outputs[index].rect = preview.rect;
         }
         preview
+    }
+
+    /// Swap a horizontal pair when the dragged screen crosses the other's center.
+    /// The caller starts each motion from the press-time layout so reversing the
+    /// gesture restores the original positions.
+    pub fn drag_with_swap(&mut self, index: usize, wanted: (i32, i32)) -> Preview {
+        if self.outputs.len() == 2 && index < 2 {
+            let other = 1 - index;
+            let a = self.outputs[index].rect;
+            let b = self.outputs[other].rect;
+            let horizontal = (a.x + a.width == b.x || b.x + b.width == a.x)
+                && a.y < b.y + b.height
+                && b.y < a.y + a.height;
+            let center = i64::from(wanted.0) * 2 + i64::from(a.width);
+            let other_center = i64::from(b.x) * 2 + i64::from(b.width);
+            let crossed = if a.x > b.x {
+                center < other_center
+            } else {
+                center > other_center
+            };
+            if horizontal && crossed {
+                let left = a.x.min(b.x);
+                self.outputs[index].rect.x = if a.x > b.x { left } else { left + b.width };
+                self.outputs[other].rect.x = if a.x > b.x { left + a.width } else { left };
+                return Preview {
+                    rect: self.outputs[index].rect,
+                    legal: true,
+                    snapped_to: Some(other),
+                    swapped: true,
+                };
+            }
+        }
+        self.drag_to(index, wanted)
     }
 
     fn origin_offset(&self) -> (i32, i32) {
@@ -529,5 +566,31 @@ mod preview_tests {
         assert!(attached.legal);
         assert_eq!(attached.snapped_to, Some(0));
         assert!(layout.is_dirty());
+    }
+
+    #[test]
+    fn dragging_right_screen_left_swaps_unequal_outputs_and_can_be_reversed() {
+        let snapshot = DisplaySnapshot {
+            generation: 1,
+            outputs: vec![
+                output("DP-1", Rect::new(0, 0, 1920, 1080)),
+                output("HDMI-1", Rect::new(1920, 0, 1280, 720)),
+            ],
+            pending: None,
+        };
+        let initial = CanvasLayout::from_snapshot(&snapshot, &OutputId::new("HDMI-1")).unwrap();
+        let mut layout = initial.clone();
+        let preview = layout.drag_with_swap(1, (0, 0));
+        assert!(preview.legal && preview.swapped);
+        assert_eq!(layout.outputs[1].rect.x, 0);
+        assert_eq!(layout.outputs[0].rect.x, layout.outputs[1].rect.width);
+        assert!(layout.connected());
+        assert!(!overlaps(layout.outputs[0].rect, layout.outputs[1].rect));
+        layout.clone_from(&initial);
+        assert!(!layout.is_dirty());
+        let preview = layout.drag_with_swap(0, (1920, 0));
+        assert!(preview.legal && preview.swapped);
+        assert_eq!(layout.outputs[0].rect.x, layout.outputs[1].rect.width);
+        assert_eq!(layout.outputs[1].rect.x, 0);
     }
 }

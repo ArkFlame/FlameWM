@@ -944,7 +944,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             self.canvas_snap = None;
             self.canvas_hint = None;
             if let Some(canvas) = self.display_canvas.as_mut() {
-                canvas.drag_to(drag.index, drag.start);
+                *canvas = drag.initial;
             }
             return self.settle(document);
         }
@@ -1436,6 +1436,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     pointer: (event.x, event.y),
                     start: (start.x, start.y),
                     moved: false,
+                    initial: self
+                        .display_canvas
+                        .as_ref()
+                        .expect("canvas just set")
+                        .clone(),
                 });
                 self.settle(document)
             }
@@ -1456,11 +1461,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 let Some(canvas) = self.display_canvas.as_mut() else {
                     return Ok(());
                 };
+                canvas.clone_from(&drag.initial);
                 let (lx, ly) = canvas.px_to_logical(dx, dy);
-                let preview = canvas.drag_to(index, (start.0 + lx, start.1 + ly));
+                let preview = canvas.drag_with_swap(index, (start.0 + lx, start.1 + ly));
                 self.canvas_snap = preview.snapped_to;
                 self.canvas_hint = Some(
-                    if !preview.legal {
+                    if preview.swapped {
+                        "Swapped monitor positions"
+                    } else if !preview.legal {
                         "Blocked: overlaps a monitor or splits the group"
                     } else if preview.snapped_to.is_some() {
                         "Snapped to an edge"
