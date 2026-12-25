@@ -755,6 +755,7 @@ impl<C: Connection> Wm<'_, C> {
                 resources.region_of(xid),
                 crate::live_settings::titlebars(),
                 state.is_fullscreen(),
+                state.is_maximized(),
             ) {
                 self.conn.map_window(xid)?;
             } else {

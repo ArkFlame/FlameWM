@@ -496,3 +496,38 @@ fn snap_preview_and_commit_share_margin_and_titlebar_conversion() {
     assert_eq!(model.get(1).unwrap().rect, preview);
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(2, 2, 996, 696));
 }
+
+/// #547: a maximized window cannot be resized from its edges, so its client-edge grips and frame
+/// #547: a maximized window cannot be resized from its edges, so its client-edge grips and frame
+/// corners must not swallow presses on the client. Restoring the window brings the grips back.
+#[test]
+fn maximized_window_has_no_resize_grips_on_its_client_edges() {
+    fn resizes_at(model: &WindowModel, (x, y): (f64, f64)) -> bool {
+        matches!(model.hit(x, y), Some(Hit::Resize(_)))
+    }
+    let mut model = model_with(&[1]);
+    model.configure(true, 2);
+    model.toggle_maximize(1, WORK);
+    let rect = model.get(1).unwrap().rect;
+    let left_edge = (f64::from(rect.x) + 0.5, f64::from(rect.y) + 100.0);
+    let bottom_right = (
+        f64::from(rect.x + rect.w) - 0.5,
+        f64::from(rect.y + rect.h) - 0.5,
+    );
+    assert!(
+        !resizes_at(&model, left_edge),
+        "maximized client edge must not resize"
+    );
+    assert!(
+        !resizes_at(&model, bottom_right),
+        "maximized client corner must not resize"
+    );
+    // Restoring moves the window back to its floating rect, so the grip point is recomputed.
+    model.toggle_maximize(1, WORK);
+    let restored = model.get(1).unwrap().rect;
+    let restored_edge = (f64::from(restored.x) + 0.5, f64::from(restored.y) + 100.0);
+    assert!(
+        resizes_at(&model, restored_edge),
+        "restored client edge keeps its resize grip"
+    );
+}

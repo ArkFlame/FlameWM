@@ -937,11 +937,16 @@ fn input_child_mapped(
     region: Option<FrameRegion>,
     titlebars: bool,
     fullscreen: bool,
+    maximized: bool,
 ) -> bool {
     match decoration {
         // A fullscreen client has no chrome: no grip or control may sit over the output corners
         // and edges, or it swallows presses meant for the client.
         _ if fullscreen => false,
+        // A maximized client cannot be resized from its edges (KWin and FlameWM both pin it to the
+        // work area), so the resize strips and corner grips are not real handles and would swallow
+        // the edge pixels of the client. The title controls stay mapped.
+        _ if maximized && matches!(region, Some(FrameRegion::Resize(_))) => false,
         // With the titlebar hidden only the resize strips keep their input children;
         // the title-drag body and the three control cells must not be mapped.
         Decoration::Server if !titlebars => matches!(region, Some(FrameRegion::Resize(_))),
@@ -954,15 +959,15 @@ fn input_child_mapped(
 #[cfg(test)]
 mod input_child_mapped_tests {
     use super::{Decoration, FrameRegion, input_child_mapped};
-    use crate::frame::model::ResizeEdges;
+    use crate::frame::model::{FrameControl, ResizeEdges};
 
     #[test]
     fn fullscreen_maps_no_input_child_for_any_decoration() {
         let resize = Some(FrameRegion::Resize(ResizeEdges::top_left()));
         for decoration in [Decoration::Server, Decoration::ClientSide, Decoration::None] {
             for region in [resize, Some(FrameRegion::Client), None] {
-                assert!(!input_child_mapped(decoration, region, true, true));
-                assert!(!input_child_mapped(decoration, region, false, true));
+                assert!(!input_child_mapped(decoration, region, true, true, false));
+                assert!(!input_child_mapped(decoration, region, false, true, false));
             }
         }
     }
@@ -970,14 +975,54 @@ mod input_child_mapped_tests {
     #[test]
     fn windowed_corner_grip_stays_mapped() {
         let resize = Some(FrameRegion::Resize(ResizeEdges::top_left()));
-        assert!(input_child_mapped(Decoration::Server, resize, true, false));
+        assert!(input_child_mapped(
+            Decoration::Server,
+            resize,
+            true,
+            false,
+            false
+        ));
         assert!(input_child_mapped(
             Decoration::ClientSide,
             resize,
             true,
+            false,
             false
         ));
-        assert!(!input_child_mapped(Decoration::None, resize, true, false));
+        assert!(!input_child_mapped(
+            Decoration::None,
+            resize,
+            true,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn maximized_drops_resize_strips_but_keeps_title_controls() {
+        let resize = Some(FrameRegion::Resize(ResizeEdges::top_left()));
+        let control = Some(FrameRegion::Control(FrameControl::Close));
+        assert!(!input_child_mapped(
+            Decoration::Server,
+            resize,
+            true,
+            false,
+            true
+        ));
+        assert!(!input_child_mapped(
+            Decoration::ClientSide,
+            resize,
+            true,
+            false,
+            true
+        ));
+        assert!(input_child_mapped(
+            Decoration::Server,
+            control,
+            true,
+            false,
+            true
+        ));
     }
 }
 
