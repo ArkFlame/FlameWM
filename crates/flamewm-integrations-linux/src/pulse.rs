@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -499,10 +499,11 @@ impl DefaultRole {
 
 /// Sets the server default and rewrites the stream-restore device of every app entry, as
 /// `PulseAudioQt`'s `Context::setDefaultSink` / `setDefaultSource` do. It then moves every
-/// playing stream of that kind to the selection (a capture stream for an input). That last step
-/// is a WM choice, not Plasma behaviour: plasma-pa moves streams only when the user picks a device
-/// for one stream, and does not auto-select new devices. The optional restore extension may be
-/// unavailable on a particular server.
+/// playing stream of that kind to the selection (a playback stream for an output, a capture stream
+/// for an input). A capture stream that records a monitor source is not a microphone and stays
+/// on its monitor. That last step is a WM choice, not Plasma behaviour: plasma-pa moves streams
+/// only when the user picks a device for one stream, and does not auto-select new devices. The
+/// optional restore extension may be unavailable on a particular server.
 fn select_default_device(context: &mut Context, role: DefaultRole, name: &str, hub: &Hub) {
     let mut pending = Some((
         context.stream_restore(),
@@ -564,8 +565,11 @@ fn select_default_device(context: &mut Context, role: DefaultRole, name: &str, h
                 }
             })),
             DefaultRole::Source => {
+                let monitors = monitor_source_ids(&hub);
                 Box::new(stream_list.get_source_output_info_list(move |result| {
-                    if let ListResult::Item(info) = result {
+                    if let ListResult::Item(info) = result
+                        && !monitors.contains(&info.source)
+                    {
                         let _move = stream_mover.move_source_output_by_name(
                             info.index,
                             &stream_target,
@@ -587,6 +591,25 @@ fn report_stream_move(ok: bool) {
     if !ok {
         eprintln!("flamewm-integrations-linux: PulseAudio stream move rejected");
     }
+}
+
+/// `PulseAudio` names each sink's monitor `<sink>.monitor`. A recorder of one hears a sink's output,
+/// not an input device, so the input selection must not move it.
+fn is_monitor_source_name(name: &str) -> bool {
+    name.ends_with(".monitor")
+}
+
+/// Ids of the monitor sources in the current snapshot.
+fn monitor_source_ids(hub: &Hub) -> HashSet<u32> {
+    lock(&hub.controller)
+        .snapshot()
+        .endpoints
+        .iter()
+        .filter(|endpoint| {
+            endpoint.kind == AudioEndpointKind::Source && is_monitor_source_name(&endpoint.name)
+        })
+        .map(|endpoint| endpoint.id)
+        .collect()
 }
 
 /// Only auto-select newly connected physical external outputs. This is a WM policy requested in
@@ -1664,6 +1687,16 @@ mod tests {
         assert!(is_external_output(None, "bluez_sink.device"));
         assert!(!is_external_output(Some("pci"), "alsa_output.pci-device"));
         assert!(!is_external_output(None, "auto_null"));
+    }
+
+    #[test]
+    fn only_sink_monitors_are_recorders_not_inputs() {
+        assert!(is_monitor_source_name(
+            "alsa_output.pci-0000.analog.monitor"
+        ));
+        assert!(is_monitor_source_name("null-sink.monitor"));
+        assert!(!is_monitor_source_name("alsa_input.pci-0000.analog-stereo"));
+        assert!(!is_monitor_source_name("monitor-mic"));
     }
 
     #[test]
