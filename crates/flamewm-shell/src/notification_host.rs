@@ -996,6 +996,10 @@ impl NotificationHost {
                 let command = notification_center::Command::DismissItem { group, item };
                 self.apply_center_command(command, runtime);
             }
+            notification_center::KeyAction::UnmuteApp(index) => {
+                self.center_focus = None;
+                self.apply_center_command(notification_center::Command::UnmuteApp(index), runtime);
+            }
             notification_center::KeyAction::InvokeDefault { group, item } => {
                 let available = self
                     .center_view
@@ -1128,8 +1132,11 @@ impl NotificationHost {
             .as_deref()
             .unwrap_or(&self.center_active_controls);
         let view = notification_center::view(self.provider.history());
-        let nodes = notification_center::nodes_with_actions(&view, self.center_focus, controls);
+        let focus =
+            notification_center::reconcile_focus(&self.center_view, &view, self.center_focus);
+        let nodes = notification_center::nodes_with_actions(&view, focus, controls);
         Self::write_center_nodes(runtime, center, &nodes)?;
+        self.center_focus = focus;
         self.center_view = view;
         self.center_revision = Some(revision);
         if let Some(ids) = fresh_ids {
