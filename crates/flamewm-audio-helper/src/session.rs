@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::FlameResult;
 use flamewm_api::system::{
-    AudioDefaultOutputAction, AudioMuteAction, AudioSnapshot, AudioVolumeAction,
-    MAX_VOLUME_PERCENT, ServiceAvailability,
+    AudioDefaultInputAction, AudioDefaultOutputAction, AudioMuteAction, AudioSnapshot,
+    AudioVolumeAction, MAX_VOLUME_PERCENT, ServiceAvailability,
 };
 use flamewm_integrations_linux::audio_protocol::{AudioRequest, parse_request};
 
@@ -25,6 +25,7 @@ pub trait Backend {
     fn set_volume(&self, action: AudioVolumeAction) -> FlameResult<()>;
     fn set_mute(&self, action: AudioMuteAction) -> FlameResult<()>;
     fn set_default_output(&self, action: AudioDefaultOutputAction) -> FlameResult<()>;
+    fn set_default_input(&self, action: AudioDefaultInputAction) -> FlameResult<()>;
     fn wait_until_ready(&self, limit: Duration) -> bool {
         wait_until_ready(self, limit)
     }
@@ -121,6 +122,13 @@ pub fn serve(
                     reconcile(backend, publish);
                 }
             },
+            Ok(AudioRequest::DefaultInput(action)) => match backend.set_default_input(action) {
+                Ok(()) => reconcile(backend, publish),
+                Err(error) => {
+                    eprintln!("flamewm-audio-helper: default input rejected: {error}");
+                    reconcile(backend, publish);
+                }
+            },
             Err(error) => {
                 eprintln!("flamewm-audio-helper: {error}");
                 // A line that does not parse (for example a percent outside `u8`) never reaches
@@ -200,6 +208,10 @@ mod tests {
         }
 
         fn set_default_output(&self, _: AudioDefaultOutputAction) -> FlameResult<()> {
+            Ok(())
+        }
+
+        fn set_default_input(&self, _: AudioDefaultInputAction) -> FlameResult<()> {
             Ok(())
         }
     }
@@ -291,6 +303,10 @@ mod tests {
                 Ok(())
             }
             fn set_default_output(&self, _: AudioDefaultOutputAction) -> FlameResult<()> {
+                Ok(())
+            }
+
+            fn set_default_input(&self, _: AudioDefaultInputAction) -> FlameResult<()> {
                 Ok(())
             }
         }

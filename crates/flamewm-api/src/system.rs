@@ -432,6 +432,14 @@ pub struct AudioDefaultOutputAction {
     pub server_generation: u64,
 }
 
+/// Makes a capture endpoint the server default source (`endpoint:source:<id>` rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioDefaultInputAction {
+    pub endpoint_id: u32,
+    pub generation: u64,
+    pub server_generation: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioVolumeAction {
     pub target: AudioTarget,
@@ -539,6 +547,7 @@ pub enum SystemAction {
     SetVolume(AudioVolumeAction),
     SetMute(AudioMuteAction),
     SetDefaultOutput(AudioDefaultOutputAction),
+    SetDefaultInput(AudioDefaultInputAction),
     SetBrightness(BrightnessAction),
     SetPowerProfile(PowerProfile),
     BluetoothDevice(BluetoothDeviceAction),
@@ -659,6 +668,9 @@ impl core::fmt::Debug for SystemAction {
             Self::SetMute(action) => f.debug_tuple("SetMute").field(action).finish(),
             Self::SetDefaultOutput(action) => {
                 f.debug_tuple("SetDefaultOutput").field(action).finish()
+            }
+            Self::SetDefaultInput(action) => {
+                f.debug_tuple("SetDefaultInput").field(action).finish()
             }
             Self::SetBrightness(action) => f.debug_tuple("SetBrightness").field(action).finish(),
             Self::SetPowerProfile(profile) => {

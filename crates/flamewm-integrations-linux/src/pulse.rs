@@ -1,14 +1,14 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use flamewm_api::system::{
-    AudioDefaultOutputAction, AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction,
-    AudioSnapshot, AudioStreamSnapshot, AudioTarget, AudioVolumeAction, MAX_VOLUME_PERCENT,
-    ServiceAvailability,
+    AudioDefaultInputAction, AudioDefaultOutputAction, AudioEndpointKind, AudioEndpointSnapshot,
+    AudioMuteAction, AudioSnapshot, AudioStreamSnapshot, AudioTarget, AudioVolumeAction,
+    MAX_VOLUME_PERCENT, ServiceAvailability,
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_integrations_core::pulse::{PulseController, PulseIntent};
@@ -395,30 +395,52 @@ impl PulseAdapter {
     }
 
     pub fn set_default_output(&self, action: AudioDefaultOutputAction) -> FlameResult<()> {
+        self.select_default(
+            DefaultRole::Sink,
+            action.endpoint_id,
+            action.generation,
+            action.server_generation,
+        )
+    }
+
+    pub fn set_default_input(&self, action: AudioDefaultInputAction) -> FlameResult<()> {
+        self.select_default(
+            DefaultRole::Source,
+            action.endpoint_id,
+            action.generation,
+            action.server_generation,
+        )
+    }
+
+    /// Fences the selection against the snapshot it was made from, then makes the endpoint the
+    /// server default of `role`.
+    fn select_default(
+        &self,
+        role: DefaultRole,
+        endpoint_id: u32,
+        generation: u64,
+        server_generation: u64,
+    ) -> FlameResult<()> {
         let snapshot = self.snapshot();
         let endpoint = snapshot
             .endpoints
             .iter()
-            .find(|endpoint| {
-                endpoint.id == action.endpoint_id && endpoint.kind == AudioEndpointKind::Sink
-            })
+            .find(|endpoint| endpoint.id == endpoint_id && endpoint.kind == role.kind())
             .ok_or_else(|| {
                 FlameError::new(
                     ErrorCode::InvalidArgument,
-                    "audio output endpoint is unavailable",
+                    format!("audio {} endpoint is unavailable", role.label()),
                 )
             })?;
-        if snapshot.generation != action.generation
-            || snapshot.server_generation != action.server_generation
-        {
+        if snapshot.generation != generation || snapshot.server_generation != server_generation {
             return Err(FlameError::new(
                 ErrorCode::InvalidArgument,
-                "stale audio output selection",
+                format!("stale audio {} selection", role.label()),
             ));
         }
         let name = endpoint.name.clone();
         self.with_ready_context(|context| {
-            select_default_sink(context, &name, &self.hub);
+            select_default_device(context, role, &name, &self.hub);
             Ok(())
         })
     }
@@ -442,12 +464,47 @@ impl PulseAdapter {
     }
 }
 
+/// Which server default a selection replaces. The output and input paths share one body; only
+/// the server calls, the stream-restore entry prefix and the stream kind differ.
+#[derive(Clone, Copy)]
+enum DefaultRole {
+    Sink,
+    Source,
+}
+
+impl DefaultRole {
+    const fn kind(self) -> AudioEndpointKind {
+        match self {
+            Self::Sink => AudioEndpointKind::Sink,
+            Self::Source => AudioEndpointKind::Source,
+        }
+    }
+
+    /// The word used in messages: `output` or `input`.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Sink => "output",
+            Self::Source => "input",
+        }
+    }
+
+    /// Stream-restore entries are named after the stream kind they restore.
+    const fn restore_prefix(self) -> &'static str {
+        match self {
+            Self::Sink => "sink-input-by",
+            Self::Source => "source-output-by",
+        }
+    }
+}
+
 /// Sets the server default and rewrites the stream-restore device of every app entry, as
-/// `PulseAudioQt`'s `Context::setDefaultSink` does. It then moves every playing stream to the
-/// selection. That last step is a WM choice, not Plasma behaviour: plasma-pa moves streams only
-/// when the user picks a device for one stream, and does not auto-select new outputs.
-/// The optional restore extension may be unavailable on a particular server.
-fn select_default_sink(context: &mut Context, name: &str, hub: &Hub) {
+/// `PulseAudioQt`'s `Context::setDefaultSink` / `setDefaultSource` do. It then moves every
+/// playing stream of that kind to the selection (a playback stream for an output, a capture stream
+/// for an input). A capture stream that records a monitor source is not a microphone and stays
+/// on its monitor. That last step is a WM choice, not Plasma behaviour: plasma-pa moves streams
+/// only when the user picks a device for one stream, and does not auto-select new devices. The
+/// optional restore extension may be unavailable on a particular server.
+fn select_default_device(context: &mut Context, role: DefaultRole, name: &str, hub: &Hub) {
     let mut pending = Some((
         context.stream_restore(),
         context.stream_restore(),
@@ -456,9 +513,12 @@ fn select_default_sink(context: &mut Context, name: &str, hub: &Hub) {
     ));
     let target = name.to_owned();
     let hub = hub.clone();
-    let _operation = context.set_default_sink(name, move |succeeded| {
+    let on_set = move |succeeded: bool| {
         if !succeeded {
-            eprintln!("flamewm-integrations-linux: PulseAudio default output write rejected");
+            eprintln!(
+                "flamewm-integrations-linux: PulseAudio default {} write rejected",
+                role.label()
+            );
             mark_full(&hub);
             return;
         }
@@ -473,7 +533,7 @@ fn select_default_sink(context: &mut Context, name: &str, hub: &Hub) {
                 if info
                     .name
                     .as_deref()
-                    .is_some_and(|name| name.starts_with("sink-input-by")) =>
+                    .is_some_and(|name| name.starts_with(role.restore_prefix())) =>
             {
                 let mut entry = info.to_owned();
                 entry.device = Some(Cow::Owned(restore_target.clone()));
@@ -494,21 +554,62 @@ fn select_default_sink(context: &mut Context, name: &str, hub: &Hub) {
             _ => {}
         });
         let stream_target = target.clone();
-        let _streams = stream_list.get_sink_input_info_list(move |result| {
-            if let ListResult::Item(info) = result {
-                let _move = stream_mover.move_sink_input_by_name(
-                    info.index,
-                    &stream_target,
-                    Some(Box::new(|ok| {
-                        if !ok {
-                            eprintln!("flamewm-integrations-linux: playback stream move rejected");
-                        }
-                    })),
-                );
+        let _streams: Box<dyn std::any::Any> = match role {
+            DefaultRole::Sink => Box::new(stream_list.get_sink_input_info_list(move |result| {
+                if let ListResult::Item(info) = result {
+                    let _move = stream_mover.move_sink_input_by_name(
+                        info.index,
+                        &stream_target,
+                        Some(Box::new(report_stream_move)),
+                    );
+                }
+            })),
+            DefaultRole::Source => {
+                let monitors = monitor_source_ids(&hub);
+                Box::new(stream_list.get_source_output_info_list(move |result| {
+                    if let ListResult::Item(info) = result
+                        && !monitors.contains(&info.source)
+                    {
+                        let _move = stream_mover.move_source_output_by_name(
+                            info.index,
+                            &stream_target,
+                            Some(Box::new(report_stream_move)),
+                        );
+                    }
+                }))
             }
-        });
+        };
         mark_full(&hub);
-    });
+    };
+    let _operation = match role {
+        DefaultRole::Sink => context.set_default_sink(name, on_set),
+        DefaultRole::Source => context.set_default_source(name, on_set),
+    };
+}
+
+fn report_stream_move(ok: bool) {
+    if !ok {
+        eprintln!("flamewm-integrations-linux: PulseAudio stream move rejected");
+    }
+}
+
+/// `PulseAudio` names each sink's monitor `<sink>.monitor`. A recorder of one hears a sink's output,
+/// not an input device, so the input selection must not move it.
+fn is_monitor_source_name(name: &str) -> bool {
+    name.ends_with(".monitor")
+}
+
+/// Ids of the monitor sources in the current snapshot.
+fn monitor_source_ids(hub: &Hub) -> HashSet<u32> {
+    lock(&hub.controller)
+        .snapshot()
+        .endpoints
+        .iter()
+        .filter(|endpoint| {
+            endpoint.kind == AudioEndpointKind::Source && is_monitor_source_name(&endpoint.name)
+        })
+        .map(|endpoint| endpoint.id)
+        .collect()
 }
 
 /// Only auto-select newly connected physical external outputs. This is a WM policy requested in
@@ -553,7 +654,7 @@ fn consider_new_sink(hub: &Hub, index: u32) {
         if let Some(slot) = hub.context.upgrade()
             && let Some(context) = slot.borrow_mut().as_mut()
         {
-            select_default_sink(context, name, &hub);
+            select_default_device(context, DefaultRole::Sink, name, &hub);
         }
     });
 }
@@ -1586,6 +1687,16 @@ mod tests {
         assert!(is_external_output(None, "bluez_sink.device"));
         assert!(!is_external_output(Some("pci"), "alsa_output.pci-device"));
         assert!(!is_external_output(None, "auto_null"));
+    }
+
+    #[test]
+    fn only_sink_monitors_are_recorders_not_inputs() {
+        assert!(is_monitor_source_name(
+            "alsa_output.pci-0000.analog.monitor"
+        ));
+        assert!(is_monitor_source_name("null-sink.monitor"));
+        assert!(!is_monitor_source_name("alsa_input.pci-0000.analog-stereo"));
+        assert!(!is_monitor_source_name("monitor-mic"));
     }
 
     #[test]

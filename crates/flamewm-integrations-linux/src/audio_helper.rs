@@ -17,8 +17,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use flamewm_api::system::{
-    AudioDefaultOutputAction, AudioMuteAction, AudioSnapshot, AudioVolumeAction,
-    ServiceAvailability,
+    AudioDefaultInputAction, AudioDefaultOutputAction, AudioMuteAction, AudioSnapshot,
+    AudioVolumeAction, ServiceAvailability,
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
@@ -328,6 +328,10 @@ impl AudioHelper {
 
     pub fn set_default_output(&self, action: AudioDefaultOutputAction) -> FlameResult<()> {
         self.send(&AudioRequest::DefaultOutput(action))
+    }
+
+    pub fn set_default_input(&self, action: AudioDefaultInputAction) -> FlameResult<()> {
+        self.send(&AudioRequest::DefaultInput(action))
     }
 
     /// Queue one request for the writer thread. Never blocks on the helper; fails only when the

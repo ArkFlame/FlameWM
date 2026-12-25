@@ -544,6 +544,7 @@ fn run_session(
                         SystemAction::SetVolume(action) => pulse.set_volume(action),
                         SystemAction::SetMute(action) => pulse.set_mute(action),
                         SystemAction::SetDefaultOutput(action) => pulse.set_default_output(action),
+                        SystemAction::SetDefaultInput(action) => pulse.set_default_input(action),
                         SystemAction::SetWifiEnabled(_)
                         | SystemAction::SetBluetoothPowered { .. }
                         | SystemAction::SetBluetoothDiscovering { .. }

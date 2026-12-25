@@ -5,6 +5,7 @@
 //! - `volume <target> <percent> <generation> <server_generation>`
 //! - `mute <target> <0|1> <generation> <server_generation>`
 //! - `default-output <endpoint-id> <generation> <server_generation>`
+//! - `default-input <endpoint-id> <generation> <server_generation>`
 //!
 //! `<target>` is `sink:<id>`, `source:<id>` or `stream:<id>`.
 //!
@@ -18,8 +19,9 @@
 //! Optional stream fields are `-` for `None` and `=<text>` for `Some`.
 
 use flamewm_api::system::{
-    AudioDefaultOutputAction, AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction,
-    AudioSnapshot, AudioStreamSnapshot, AudioTarget, AudioVolumeAction, ServiceAvailability,
+    AudioDefaultInputAction, AudioDefaultOutputAction, AudioEndpointKind, AudioEndpointSnapshot,
+    AudioMuteAction, AudioSnapshot, AudioStreamSnapshot, AudioTarget, AudioVolumeAction,
+    ServiceAvailability,
 };
 use std::fmt::Write as _;
 
@@ -32,6 +34,7 @@ pub enum AudioRequest {
     Volume(AudioVolumeAction),
     Mute(AudioMuteAction),
     DefaultOutput(AudioDefaultOutputAction),
+    DefaultInput(AudioDefaultInputAction),
 }
 
 /// Coalescing identity of a value-only request: which control of which target it sets.
@@ -83,7 +86,7 @@ impl AudioRequest {
         match self {
             Self::Volume(action) => Some(RequestKey::new(RequestField::Volume, action.target)),
             Self::Mute(action) => Some(RequestKey::new(RequestField::Mute, action.target)),
-            Self::Get | Self::DefaultOutput(_) => None,
+            Self::Get | Self::DefaultOutput(_) | Self::DefaultInput(_) => None,
         }
     }
 }
@@ -128,6 +131,10 @@ pub fn encode_request(request: &AudioRequest) -> String {
             "default-output {} {} {}",
             action.endpoint_id, action.generation, action.server_generation
         ),
+        AudioRequest::DefaultInput(action) => format!(
+            "default-input {} {} {}",
+            action.endpoint_id, action.generation, action.server_generation
+        ),
     }
 }
 
@@ -154,6 +161,13 @@ pub fn parse_request(line: &str) -> FlameResult<AudioRequest> {
         }
         ["default-output", endpoint_id, generation, server_generation] => {
             Ok(AudioRequest::DefaultOutput(AudioDefaultOutputAction {
+                endpoint_id: parse_number(endpoint_id, "endpoint id")?,
+                generation: parse_number(generation, "generation")?,
+                server_generation: parse_number(server_generation, "server generation")?,
+            }))
+        }
+        ["default-input", endpoint_id, generation, server_generation] => {
+            Ok(AudioRequest::DefaultInput(AudioDefaultInputAction {
                 endpoint_id: parse_number(endpoint_id, "endpoint id")?,
                 generation: parse_number(generation, "generation")?,
                 server_generation: parse_number(server_generation, "server generation")?,
@@ -589,6 +603,25 @@ mod tests {
         assert!(stream.name.len() <= MAX_STREAM_FIELD_BYTES);
         let media = stream.media_name.as_deref().unwrap_or_default();
         assert!(media.len() <= MAX_STREAM_FIELD_BYTES);
+    }
+
+    #[test]
+    fn default_device_requests_round_trip_with_their_fence() {
+        let input = AudioRequest::DefaultInput(AudioDefaultInputAction {
+            endpoint_id: 4,
+            generation: 21,
+            server_generation: 22,
+        });
+        let output = AudioRequest::DefaultOutput(AudioDefaultOutputAction {
+            endpoint_id: 3,
+            generation: 23,
+            server_generation: 24,
+        });
+        assert_eq!(encode_request(&input), "default-input 4 21 22");
+        for request in [input, output] {
+            let line = encode_request(&request);
+            assert_eq!(parse_request(&line).expect("parse"), request, "{line}");
+        }
     }
 
     #[test]

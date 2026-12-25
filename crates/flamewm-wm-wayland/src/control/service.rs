@@ -178,6 +178,15 @@ impl Service {
                 },
                 |pulse| pulse.set_default_output(action),
             ),
+            SystemAction::SetDefaultInput(action) => audio_for_actions.as_ref().map_or_else(
+                || {
+                    Err(FlameError::new(
+                        ErrorCode::Unavailable,
+                        "audio helper is unavailable",
+                    ))
+                },
+                |pulse| pulse.set_default_input(action),
+            ),
             SystemAction::SetWifiEnabled(_)
             | SystemAction::ConnectKnown { .. }
             | SystemAction::ConnectWifi { .. }

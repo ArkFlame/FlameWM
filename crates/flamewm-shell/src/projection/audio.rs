@@ -141,22 +141,21 @@ pub fn project_audio_full(
         document.text_ref(&slot_id, &row.subtitle)?;
         slot_id.truncate(base);
         slot_id.push_str("-default");
-        let output = devices && !is_stream && row.id.starts_with("endpoint:sink:");
-        document.visible(&slot_id, output)?;
+        let selectable =
+            devices && !is_stream && (row.id.starts_with("endpoint:sink:") || is_input);
+        document.visible(&slot_id, selectable)?;
         document.attribute(
             &slot_id,
             "aria-pressed",
             if row.selected { "true" } else { "false" },
         )?;
-        document.attribute(
-            &slot_id,
-            "aria-label",
-            if row.selected {
-                "Default output"
-            } else {
-                "Set as default output"
-            },
-        )?;
+        let label = match (is_input, row.selected) {
+            (false, true) => "Default output",
+            (false, false) => "Set as default output",
+            (true, true) => "Default input",
+            (true, false) => "Set as default input",
+        };
+        document.attribute(&slot_id, "aria-label", label)?;
         slot_id.push_str("-on");
         document.visible(&slot_id, row.selected)?;
         slot_id.truncate(base);
@@ -596,7 +595,15 @@ mod audio_template_tests {
             recorded.visible.get("audio-slot-2-default-off"),
             Some(&true)
         );
-        assert_eq!(recorded.visible.get("audio-slot-3-default"), Some(&false));
+        // The input row offers the same default control, labelled for inputs.
+        assert_eq!(recorded.visible.get("audio-slot-3-default"), Some(&true));
+        assert_eq!(
+            recorded
+                .attributes
+                .get(&("audio-slot-3-default".to_owned(), "aria-label".to_owned()))
+                .map(String::as_str),
+            Some("Set as default input")
+        );
         assert_eq!(text(&recorded, "audio-slot-3-label"), "Microphone");
         assert_eq!(recorded.visible.get("audio-slot-4"), Some(&false));
         // Cap 100: the 120% default output shows its real value but its fill snaps to the cap.
