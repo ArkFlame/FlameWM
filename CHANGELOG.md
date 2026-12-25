@@ -1,5 +1,19 @@
-## Unreleased
+## 0.2.65
 
+- Scaling: XWayland apps render at the output scale; integer fullscreen scaling stays whole in physical pixels at 125% (#554); direct scanout works at fractional scale when pixels map 1:1 (#555).
+- Taskbar geometry is correct when the UI scale and the X11 desktop scale differ (#563).
+- Steam and other XWayland apps can minimize (#551).
+- A game can only hide or lock the mouse while it has keyboard focus (#553).
+- Notification centre, per-app mute and content-sized popups (#542).
+- One title header for all taskbar popups; Bluetooth lists connected, known, then new devices, without the duplicate "Connected" row (#558, #559).
+- Battery percentage and Wi-Fi / airplane mode actions on the taskbar (#544, #545).
+- Explorer selection rectangle repaints once per frame, like the desktop's (#562).
+- One wheel notch scrolls three lines in FlameWM apps (#548).
+- Ctrl+Alt+T focuses the new terminal on X11 (#560). Clicking the Explorer path bar no longer closes the window (#549).
+- Maximized windows keep the configured margin (#552). Window resize bands no longer cover the close button (#523).
+- Settings: a slow drag write no longer blocks the window.
+- Pointer defaults are now neutral speed with adaptive acceleration (#518); saved settings are kept.
+- Experimental: libinput on its own thread with `FLAMEWM_INPUT_THREAD=1` (off by default).
 - Wayland DRM: pointer motion on hardware cursor planes moves the plane without a scene repaint by default. `FLAMEWM_CURSOR_PLANE_MOVE=0` turns it off; a failed plane commit falls back to the render path for that output.
 - Explorer: clicking the path bar no longer closes the window. The path bar and search field text targets now carry the zero-width text node the UI requires, and the build checks it (#549).
 

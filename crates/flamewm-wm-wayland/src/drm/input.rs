@@ -821,13 +821,13 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The shipped defaults are the Plasma values the issue compares against.
+    /// The shipped defaults use neutral speed and adaptive acceleration.
     #[test]
-    fn shipped_pointer_defaults_match_the_plasma_reference() {
+    fn shipped_pointer_defaults_are_neutral_and_adaptive() {
         let defaults = pointer_from_settings(&ProductSettings::default());
         assert_eq!(defaults, PointerControls::default());
-        assert_eq!(defaults.speed, -20);
-        assert!(defaults.raw_input, "flat profile");
+        assert_eq!(defaults.speed, 0);
+        assert!(!defaults.raw_input, "adaptive profile");
         assert!(!defaults.disable_while_typing);
         assert_eq!(defaults.scroll_speed, 100);
         assert_eq!(defaults.double_click_ms, 400);

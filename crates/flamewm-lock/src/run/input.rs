@@ -15,7 +15,6 @@ impl LockLoop {
         }
         self.frame_pacer.set_running(false);
         self.frames = None;
-        self.fallback_frames = None;
         if before == Phase::RibbonsActive || before == Phase::DisplayOff {
             self.restore_background(runtime);
         }

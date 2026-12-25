@@ -1,6 +1,6 @@
 use std::f64::consts::{PI, TAU};
 
-use crate::colour::palette;
+use crate::colour::{fluid_palette, palette};
 use crate::config::{Config, RIBBON_DEFAULT_SPEED_FACTOR, Rect, union_bounds};
 use crate::profile::{LIFETIME_S, smoothstep};
 use crate::rng::SplitMix64;
@@ -114,6 +114,7 @@ impl Stream {
         scale: f64,
         speed_factor: f64,
         now: f64,
+        fluid: bool,
     ) -> Self {
         let (w, h) = dims;
         let speed = 145.0 * speed_factor * scale * (0.75 + 0.50 * rng.unit());
@@ -129,7 +130,7 @@ impl Stream {
         let pos = [w * (0.25 + 0.5 * rng.unit()), h * (0.25 + 0.5 * rng.unit())];
         let theta = TAU * rng.unit();
         let mut history = History::new();
-        history.push(sample(pos, psi, chi, now));
+        history.push(sample(pos, psi, chi, now, fluid));
         Self {
             pos,
             theta,
@@ -213,15 +214,16 @@ fn z_at(t: f64, psi: f64) -> f64 {
     f64::midpoint(1.0, (TAU * 0.045 * t + psi).sin())
 }
 
-fn beta_at(t: f64, chi: f64) -> f64 {
-    0.6 * (TAU * 0.12 * t + chi).sin()
+fn beta_at(t: f64, chi: f64, fluid: bool) -> f64 {
+    let amplitude = if fluid { 1.45 } else { 0.6 };
+    amplitude * (TAU * 0.12 * t + chi).sin()
 }
 
-fn sample(pos: [f64; 2], psi: f64, chi: f64, t: f64) -> Sample {
+fn sample(pos: [f64; 2], psi: f64, chi: f64, t: f64, fluid: bool) -> Sample {
     Sample {
         pos,
         z: z_at(t, psi),
-        beta: beta_at(t, chi),
+        beta: beta_at(t, chi, fluid),
         t,
     }
 }
@@ -235,6 +237,7 @@ pub struct Ribbons {
     scale: f64,
     speed_factor: f64,
     bend_factor: f64,
+    fluid: bool,
     /// Output rects in viewport-local coordinates; empty when unmasked.
     mask: Vec<Rect>,
     masked: bool,
@@ -295,6 +298,7 @@ impl Ribbons {
             scale,
             speed_factor: factor,
             bend_factor: 1.0,
+            fluid: false,
             mask,
             masked,
             colours,
@@ -315,6 +319,8 @@ impl Ribbons {
     pub fn new_fluid_style(config: Config, now: f64) -> Self {
         let mut this = Self::new_with_speed_factor(config, now, 0.92);
         this.bend_factor = 1.70;
+        this.fluid = true;
+        this.colours = fluid_palette(this.config.num, this.config.seed);
         this.reseed(now);
         this
     }
@@ -330,7 +336,14 @@ impl Ribbons {
             .map(|i| {
                 let mix = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                 let mut rng = SplitMix64::new(self.config.seed.wrapping_add(mix));
-                let mut stream = Stream::new(&mut rng, dims, self.scale, self.speed_factor, now);
+                let mut stream = Stream::new(
+                    &mut rng,
+                    dims,
+                    self.scale,
+                    self.speed_factor,
+                    now,
+                    self.fluid,
+                );
                 stream.bend_factor = self.bend_factor;
                 stream
             })
@@ -339,7 +352,7 @@ impl Ribbons {
 
     /// Advances to absolute time `t_seconds` using fixed `DT` steps with an accumulator.
     ///
-    /// At most 4 steps run per call and any remaining backlog is dropped. A gap over 2 s, or
+    /// At most 4 steps run per call (12 for the fluid preset) and remaining backlog is dropped. A gap over 2 s, or
     /// a backwards step, rebuilds from the seed (`reseed`) instead of stepping through it.
     pub fn step_to(&mut self, t_seconds: f64) {
         if !t_seconds.is_finite() {
@@ -354,7 +367,8 @@ impl Ribbons {
         self.last_t = t_seconds;
         self.acc += elapsed;
         let mut n = 0;
-        while self.acc >= DT && n < MAX_CATCH_UP_STEPS {
+        let max_steps = if self.fluid { 12 } else { MAX_CATCH_UP_STEPS };
+        while self.acc >= DT && n < max_steps {
             self.step_once();
             self.acc -= DT;
             n += 1;
@@ -374,7 +388,7 @@ impl Ribbons {
         if self.steps.is_multiple_of(SAMPLE_EVERY_STEPS) {
             let t = self.time();
             for s in &mut self.streams {
-                let sample = sample(s.pos, s.psi, s.chi, t);
+                let sample = sample(s.pos, s.psi, s.chi, t, self.fluid);
                 s.history.push(sample);
             }
         }
@@ -416,6 +430,10 @@ impl Ribbons {
     #[must_use]
     pub fn streams(&self) -> &[Stream] {
         &self.streams
+    }
+
+    pub(crate) fn is_fluid(&self) -> bool {
+        self.fluid
     }
 
     /// SRGB colour of ribbon `i`.
@@ -562,6 +580,16 @@ mod tests {
             original.streams()[0].position(),
             fluid.streams()[0].position()
         );
+    }
+
+    #[test]
+    fn fluid_motion_catches_up_after_a_short_slow_frame() {
+        let mut fluid = Ribbons::new_fluid_style(cfg(6, 7), 0.0);
+        fluid.step_to(0.075);
+        assert!((fluid.time() - 0.075).abs() <= DT);
+        let same = Ribbons::new_fluid_style(cfg(6, 7), 0.0);
+        let other = Ribbons::new_fluid_style(cfg(6, 8), 0.0);
+        assert_ne!(same.colours, other.colours);
     }
 
     #[test]

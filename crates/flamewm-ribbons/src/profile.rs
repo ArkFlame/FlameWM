@@ -39,6 +39,13 @@ pub fn ribbon_width(z: f64, beta: f64, scale: f64, width_px: f64) -> f64 {
         .min(36.0 * scale)
 }
 
+/// Project a twisting strip toward an edge-on view in the fluid preset.
+pub(crate) fn fluid_width(z: f64, beta: f64, scale: f64, width_px: f64) -> f64 {
+    (width_px * scale * (0.72 + 0.55 * z) * (0.20 + 0.80 * beta.cos().abs()))
+        .max(scale)
+        .min(36.0 * scale)
+}
+
 /// Gaussian terms at `q = (d / w)^2`. Returns `(profile, core)`: the clamped three-term profile
 /// `G` and the central narrow term in `[0, 1]` used for the white core mix.
 pub fn glow_terms(q: f64) -> (f64, f64) {
@@ -47,6 +54,16 @@ pub fn glow_terms(q: f64) -> (f64, f64) {
         + 0.26 * (-q / (2.0 * 0.72 * 0.72)).exp()
         + 0.075 * (-q / (2.0 * 1.90 * 1.90)).exp();
     (total.clamp(0.0, 1.0), core)
+}
+
+/// A broad translucent face, a soft specular centre and an outer halo.
+/// The lock preset uses this profile to read as a ribbon when it turns.
+pub(crate) fn fluid_glow_terms(q: f64) -> (f64, f64) {
+    let d = q.sqrt();
+    let face = 1.0 - smoothstep(0.72, 1.02, d);
+    let sheen = 1.0 - smoothstep(0.05, 0.70, d);
+    let halo = 0.12 * (-q / (2.0 * 1.15 * 1.15)).exp();
+    ((0.68 * face + 0.20 * sheen + halo).min(1.0), sheen)
 }
 
 /// Across-ribbon profile `G(d, w)`, clamped to `[0, 1]`.

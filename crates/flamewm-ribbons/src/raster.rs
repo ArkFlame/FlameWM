@@ -1,7 +1,8 @@
 use crate::colour::{encode_table, to_linear};
 use crate::curve::{StripPoint, build_strip};
-use crate::profile::glow_terms;
+use crate::profile::{fluid_glow_terms, glow_terms};
 use crate::sim::Ribbons;
+use crate::upsample::Upsampler;
 
 /// Glow cut-off `(d / w)^2 < 24`, i.e. `d < 4.9w`, where the wide Gaussian term is below 0.003.
 const GLOW_Q_MAX: f32 = 24.0;
@@ -41,8 +42,10 @@ impl Quality {
 /// running transmission product, `out = 1 - prod(1 - alpha * colour)`.
 #[derive(Debug)]
 pub struct Rasterizer {
+    upsampler: Upsampler,
     quality: Quality,
     glow: Vec<(f32, f32)>,
+    fluid_glow: Vec<(f32, f32)>,
     encode: Vec<u8>,
     points: Vec<StripPoint>,
     tangents: Vec<[f64; 2]>,
@@ -65,9 +68,17 @@ impl Rasterizer {
                 (g as f32, core as f32)
             })
             .collect();
+        let fluid_glow = (0..GLOW_LUT_LEN)
+            .map(|i| {
+                let (g, rim) = fluid_glow_terms(f64::from(i as f32 / GLOW_LUT_SCALE));
+                (g as f32, rim as f32)
+            })
+            .collect();
         Self {
+            upsampler: Upsampler::default(),
             quality,
             glow,
+            fluid_glow,
             encode: encode_table(ENCODE_LEN),
             points: Vec::new(),
             tangents: Vec::new(),
@@ -122,6 +133,7 @@ impl Rasterizer {
                 now,
                 scale,
                 width_px,
+                state.is_fluid(),
                 &mut self.tangents,
                 &mut self.points,
             );
@@ -134,7 +146,12 @@ impl Rasterizer {
                 &mut self.core,
                 &mut self.transmit,
                 &self.points,
-                &self.glow,
+                if state.is_fluid() {
+                    &self.fluid_glow
+                } else {
+                    &self.glow
+                },
+                state.is_fluid(),
                 (lw, lh),
                 inv,
                 col,
@@ -146,6 +163,14 @@ impl Rasterizer {
             *dst = t.map(|v| {
                 encode[((1.0 - v).clamp(0.0, 1.0) * (ENCODE_LEN - 1) as f32 + 0.5) as usize]
             });
+        }
+
+        // The lock screen normally spans one rectangular viewport. Integer
+        // bilinear weights are exact for the power-of-two quality factors.
+        if !state.is_masked() && matches!(k, 2 | 4) {
+            self.upsampler
+                .render(&self.low, (lw, lh), (w, h), k, order, out);
+            return;
         }
 
         taps(w, lw, k as f32, &mut self.x_taps);
@@ -190,6 +215,7 @@ fn splat_stream(
     transmit: &mut [[f32; 3]],
     pts: &[StripPoint],
     glow: &[(f32, f32)],
+    fluid: bool,
     (lw, lh): (usize, usize),
     inv: f32,
     col: [f32; 3],
@@ -218,7 +244,7 @@ fn splat_stream(
     }
     let region = (rx0, ry0, rx1, ry1);
     for seg in pts.windows(2) {
-        splat(alpha, core, lw, region, glow, seg[0], seg[1], inv);
+        splat(alpha, core, lw, region, glow, seg[0], seg[1], inv, fluid);
     }
     for y in ry0..ry1 {
         for x in rx0..rx1 {
@@ -250,10 +276,18 @@ fn splat(
     a: StripPoint,
     b: StripPoint,
     inv: f32,
+    fluid: bool,
 ) {
     let (ax, ay, bx, by) = (a.x * inv, a.y * inv, b.x * inv, b.y * inv);
     let wa = (a.w * inv).max(1e-4);
     let wb = (b.w * inv).max(1e-4);
+    // Avoid a division per pixel for nearly constant-width fluid strips.
+    // A Newton step refines the interpolated reciprocal. Tapers stay exact.
+    let reciprocal = if fluid && wa.max(wb) <= 1.25 * wa.min(wb) {
+        Some((1.0 / wa, 1.0 / wb - 1.0 / wa))
+    } else {
+        None
+    };
     let (ex, ey) = (bx - ax, by - ay);
     let len2 = ex * ex + ey * ey;
     let inv_len2 = if len2 > 1e-12 { 1.0 / len2 } else { 0.0 };
@@ -294,7 +328,7 @@ fn splat(
                 let w = wa + t * (wb - wa);
                 let (w2, d2) = (w * w, dx * dx + dy * dy);
                 inside[l] = d2 < GLOW_Q_MAX * w2;
-                q[l] = d2 / w2;
+                q[l] = distance_ratio(d2, w, t, reciprocal);
             }
             for l in (0..LANES).filter(|&l| inside[l]) {
                 let t = tt[l];
@@ -318,7 +352,7 @@ fn splat(
             if d2 >= GLOW_Q_MAX * w2 {
                 continue;
             }
-            let q = d2 / w2;
+            let q = distance_ratio(d2, w, t, reciprocal);
             let (g, c) = glow[((q * GLOW_LUT_SCALE) as usize).min(GLOW_LUT_LEN - 1)];
             let v = ((a.a + t * (b.a - a.a)) * g).min(1.0);
             let i = y * lw + x;
@@ -327,6 +361,17 @@ fn splat(
                 core[i] = c;
             }
         }
+    }
+}
+
+#[inline]
+fn distance_ratio(d2: f32, width: f32, t: f32, reciprocal: Option<(f32, f32)>) -> f32 {
+    if let Some((start, delta)) = reciprocal {
+        let estimate = start + t * delta;
+        let inv = estimate * (2.0 - width * estimate);
+        d2 * inv * inv
+    } else {
+        d2 / (width * width)
     }
 }
 
@@ -386,6 +431,20 @@ fn taps(out_len: usize, src_len: usize, factor: f32, dst: &mut Vec<(usize, usize
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn refined_reciprocal_stays_close_on_similar_widths() {
+        for (a, b) in [(1.0_f32, 1.25_f32), (1.25, 1.0), (12.0, 13.0)] {
+            let reciprocal = Some((1.0 / a, 1.0 / b - 1.0 / a));
+            for i in 0..=100 {
+                let t = i as f32 / 100.0;
+                let width = a + t * (b - a);
+                let exact = 1.0 / (width * width);
+                let refined = distance_ratio(1.0, width, t, reciprocal);
+                assert!((refined - exact).abs() / exact < 0.0004);
+            }
+        }
+    }
 
     #[test]
     fn no_ribbon_history_renders_pure_black() {
