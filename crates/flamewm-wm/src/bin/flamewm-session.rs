@@ -118,8 +118,33 @@ fn early_mode_dispatch(args: &[std::ffi::OsString]) -> Option<i32> {
             Some(t) => Some(run_resource_recover(t)),
             None => Some(EXIT_USAGE),
         },
+        [arg] if arg.starts_with("--log-cap=") || arg.starts_with("--log-prune=") => {
+            Some(run_log_tool(arg))
+        }
         _ => Some(EXIT_USAGE),
     }
+}
+
+/// Session log tools, run by the session launchers and never by a session itself.
+/// `--log-cap=PATH` copies stdin into PATH with the size cap, rotation and repeat collapsing
+/// (`flamewm_api::log_cap`). `--log-prune=DIR` applies the startup retention to DIR. Neither
+/// reports a failure: a log that cannot be kept must not stop the session it records.
+fn run_log_tool(arg: &str) -> i32 {
+    if let Some(dir) = arg.strip_prefix("--log-prune=") {
+        let _ = flamewm_api::log_cap::prune_dir(Path::new(dir));
+        return EXIT_OK;
+    }
+    let Some(path) = arg.strip_prefix("--log-cap=") else {
+        return EXIT_USAGE;
+    };
+    let writer = flamewm_api::log_cap::CappedWriter::new(
+        PathBuf::from(path),
+        flamewm_api::log_cap::MAX_LOG_BYTES,
+        flamewm_api::log_cap::KEEP_GENERATIONS,
+    );
+    let mut sink = flamewm_api::log_cap::LogSink::new(writer);
+    flamewm_api::log_cap::pump(&mut std::io::stdin().lock(), &mut sink);
+    EXIT_OK
 }
 
 /// Accepts exactly `--session-token=<decimal u64, nonzero>`; no other form.

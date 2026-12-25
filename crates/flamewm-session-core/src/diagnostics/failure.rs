@@ -91,8 +91,8 @@ impl StageTimingTable {
 
 /// Append one failure record to a log file, creating the file (and its parent directory) if
 /// needed. The session log path comes from [`super::session_log_path`]. When the log has reached
-/// [`super::LOG_ROTATE_BYTES`], the current file is moved to [`super::rotated_log_path`] first,
-/// replacing any older rotated copy, so this record starts a fresh bounded log. Failure to write
+/// [`super::LOG_ROTATE_BYTES`], the current file is rotated to `<name>.1` first (older generations
+/// shift up and are capped), so this record starts a fresh bounded log. Failure to write
 /// is returned to the caller, never raised as a panic.
 pub fn append_record(path: &Path, record: &FailureRecord) -> io::Result<()> {
     if let Some(parent) = path.parent()
@@ -148,22 +148,15 @@ pub fn open_log_no_follow(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-/// Move `path` to its `.1` sibling when the file has reached the size cap. An existing rotated
-/// copy is removed first so the newest generation is one complete file, matching LightDM's
-/// backup-and-truncate pattern (`.vendor/lightdm-main/src/log-file.c`). A missing file means there
-/// is nothing to rotate.
+/// Rotate `path` once it has reached the size cap: `.1` takes the full file and older generations
+/// shift up, keeping [`flamewm_api::log_cap::KEEP_GENERATIONS`] of them. A missing file means
+/// there is nothing to rotate.
 fn rotate_if_oversized(path: &Path) -> io::Result<()> {
     let len = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
     if len < super::LOG_ROTATE_BYTES {
         return Ok(());
     }
-    let rotated = super::rotated_log_path(path);
-    match fs::remove_file(&rotated) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    fs::rename(path, &rotated)
+    flamewm_api::log_cap::rotate_generations(path, flamewm_api::log_cap::KEEP_GENERATIONS)
 }
 
 thread_local! {

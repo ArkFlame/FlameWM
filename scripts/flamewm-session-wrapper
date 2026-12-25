@@ -732,7 +732,25 @@ fi
 launch_prefix=()
 if command -v setsid >/dev/null 2>&1; then launch_prefix=(setsid); fi
 if [[ -n "$ready_file" ]]; then launch_prefix+=(env "FLAMEWM_SESSION_READY_FILE=$ready_file"); fi
-${launch_prefix[@]+"${launch_prefix[@]}"} "$SESSION" "$@" & session_pid=$!
+# Bounded session stderr: `flamewm-session --log-cap` writes x11-session.log (10 MiB cap, rotation, collapsed
+# repeats) instead of the display manager's stream. Startup retention for both log directories runs first.
+# Without the helper the session keeps the inherited stderr.
+X11_LOG_HELPER="${FLAMEWM_SESSION_BINARY:-/usr/bin/flamewm-session}"
+X11_LOG=""
+if [[ -x "$X11_LOG_HELPER" ]]; then
+    [[ -n "$CHAIN_CACHE_DIR" ]] && "$X11_LOG_HELPER" --log-prune="$CHAIN_CACHE_DIR" 9>&- >/dev/null 2>&1 || :
+    if [[ -n "${HOME:-}${XDG_STATE_HOME:-}" ]]; then
+        "$X11_LOG_HELPER" --log-prune="${XDG_STATE_HOME:-${HOME}/.local/state}/flamewm" 9>&- >/dev/null 2>&1 || :
+    fi
+    if [[ -n "$CHAIN_CACHE_DIR" ]] && ( umask 077; : >>"$CHAIN_CACHE_DIR/x11-session.log" ) 2>/dev/null; then
+        X11_LOG="$CHAIN_CACHE_DIR/x11-session.log"
+    fi
+fi
+if [[ -n "$X11_LOG" ]]; then
+    ${launch_prefix[@]+"${launch_prefix[@]}"} "$SESSION" "$@" 2> >(trap '' INT TERM HUP; exec "$X11_LOG_HELPER" --log-cap="$X11_LOG" 9>&- >/dev/null 2>&1) & session_pid=$!
+else
+    ${launch_prefix[@]+"${launch_prefix[@]}"} "$SESSION" "$@" & session_pid=$!
+fi
 session_group=""
 if [[ "${launch_prefix[0]:-}" == setsid ]]; then session_group="$session_pid"; fi
 # Identity of the leader we started: a pid reaped by wait and reused by another process has another start
