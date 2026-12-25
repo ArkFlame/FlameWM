@@ -381,6 +381,7 @@ impl State {
         // Refocusing may have sent a deactivation configure to the hidden window.
         // Its acknowledgement must not hold the visible outputs' repaint.
         self.geometry_txn.forget(id);
+        self.holds.forget(id);
         if self.pending_configure == Some(id) {
             self.pending_configure = None;
         }
