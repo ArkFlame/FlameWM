@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# #538 driver: scroll over a window that is not focused. Runs as a SHOT_ACTIONS hook of
+# scripts/wayland-scale-shot, so it only sees the sandbox's private compositor socket (RUN/xdg,
+# flame-scale-shot) and the private Xvfb. Never the host display or session.
+#
+#   WHEEL_BIN=<dir with examples/wheel_probe>  WHEEL_POINT=x,y  SHOT_DIR=<dir>  wheel-probe-538
+#
+# Maps window A, then window B (B takes focus), then sends one wheel notch to WHEEL_POINT from a
+# virtual pointer. Prints the wheel events each window received; A is the unfocused target.
+set -u
+: "${RUN:?RUN is set by scripts/wayland-scale-shot}"
+: "${WHEEL_BIN:?WHEEL_BIN must name the directory holding wheel_probe}"
+: "${SHOT_DIR:?SHOT_DIR must name a directory outside /tmp}"
+export WAYLAND_DISPLAY=flame-scale-shot XDG_RUNTIME_DIR="$RUN/xdg"
+probe="$WHEEL_BIN/wheel_probe"
+extent="${WHEEL_EXTENT:-1280x800}"
+point="${WHEEL_POINT:-100,100}"
+
+FLAMEWM_WHEEL_NAME=A FLAMEWM_WHEEL_HOLD_MS=60000 "$probe" >"$SHOT_DIR/A.log" 2>&1 &
+pa=$!
+sleep "${WHEEL_SETTLE:-6}"
+pb=
+if [[ -z "${WHEEL_ONLY_A:-}" ]]; then
+    FLAMEWM_WHEEL_NAME=B FLAMEWM_WHEEL_HOLD_MS=60000 "$probe" >"$SHOT_DIR/B.log" 2>&1 &
+    pb=$!
+fi
+sleep "${WHEEL_SETTLE:-6}"
+xwd -root -silent -display "$DISPLAY" | convert xwd:- "png:$SHOT_DIR/placement.png"
+FLAMEWM_WHEEL_MODE=scroll FLAMEWM_WHEEL_POINT="$point" FLAMEWM_WHEEL_EXTENT="$extent" \
+    "$probe" >"$SHOT_DIR/scroll.log" 2>&1
+sleep 1
+kill "$pa" "$pb" 2>/dev/null
+wait 2>/dev/null
+echo "--- A.log"; cat "$SHOT_DIR/A.log"
+echo "--- B.log"; cat "$SHOT_DIR/B.log" 2>/dev/null
+echo "--- scroll.log"; cat "$SHOT_DIR/scroll.log"

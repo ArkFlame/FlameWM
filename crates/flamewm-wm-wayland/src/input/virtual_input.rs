@@ -15,7 +15,7 @@ use flamewm_wm_wayland::protocols::security_context::ClientKind;
 use flamewm_wm_wayland::protocols::virtual_input::{
     self as policy, ENABLE_ENV, enabled_from_env, may_bind,
 };
-use smithay::backend::input::KeyState;
+use smithay::backend::input::{AxisSource, KeyState};
 use smithay::input::keyboard::Keycode;
 use smithay::reexports::wayland_server::protocol::wl_pointer;
 use smithay::reexports::wayland_server::{
@@ -207,7 +207,18 @@ impl Dispatch<ZwlrVirtualPointerV1, ()> for State {
                     matches!(button_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
                 state.on_button_raw(button, pressed, time);
             }
-            // Frame is a no-op: each event already applied. Axis requests are ignored.
+            // A continuous axis value, the same core a libinput axis event reaches. Its index is
+            // `[horizontal, vertical]`; the other axis stays absent.
+            zwlr_virtual_pointer_v1::Request::Axis { time, axis, value } => {
+                let mut amounts = [None; 2];
+                match axis {
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => amounts[0] = Some(value),
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => amounts[1] = Some(value),
+                    _ => return,
+                }
+                state.on_axis_raw(time, AxisSource::Continuous, amounts, [None; 2]);
+            }
+            // Frame is a no-op: each event already applied.
             _ => {}
         }
     }

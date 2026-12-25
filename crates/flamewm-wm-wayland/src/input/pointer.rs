@@ -1820,22 +1820,39 @@ impl State {
     }
 
     pub(super) fn on_axis<I: InputBackend>(&mut self, event: &impl PointerAxisEvent<I>) {
+        let source = event.source();
+        let amounts = [event.amount(Axis::Horizontal), event.amount(Axis::Vertical)];
+        let steps = if source == AxisSource::Wheel {
+            [
+                event.amount_v120(Axis::Horizontal),
+                event.amount_v120(Axis::Vertical),
+            ]
+        } else {
+            [None, None]
+        };
+        self.on_axis_raw(event.time_msec(), source, amounts, steps);
+    }
+
+    /// The axis core shared by libinput and the virtual pointer. `amounts` and `steps` are indexed
+    /// `[horizontal, vertical]`: a pixel amount and a v120 wheel step, each `None` when absent.
+    pub(crate) fn on_axis_raw(
+        &mut self,
+        time: u32,
+        source: AxisSource,
+        amounts: [Option<f64>; 2],
+        steps_v120: [Option<f64>; 2],
+    ) {
         if self.seat.get_pointer().is_none() {
             return;
         }
-        // One read each: the source is consulted once per axis and the time twice per event.
-        let time = event.time_msec();
-        let source = event.source();
         // `pointerScrollSpeed`: one multiplier for every pointer axis, wheel and touchpad alike.
         let scale = f64::from(self.pointer_controls.scroll_speed) / 100.0;
         let first = PENDING_SCROLL.with(|pending| {
             let mut pending = pending.borrow_mut();
             let mut frame = AxisFrame::new(time).source(source);
             for (index, axis) in [Axis::Horizontal, Axis::Vertical].into_iter().enumerate() {
-                let amount = event.amount(axis);
-                let steps = (source == AxisSource::Wheel)
-                    .then(|| event.amount_v120(axis))
-                    .flatten();
+                let amount = amounts[index];
+                let steps = steps_v120[index];
                 // A winit line step has no pixel amount: `continuous_axis_value` supplies one so
                 // clients that read `axis` scroll too.
                 if let Some(value) = continuous_axis_value(amount, steps) {
