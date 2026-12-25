@@ -151,7 +151,7 @@ fn game_exit_flush_due(was_active: bool, now_active: bool, deferred: bool) -> bo
 /// are the only lost capability: the shell, panel, dock and window management keep running.
 fn record_notifications_unavailable(cause: String) {
     use flamewm_session_core::diagnostics::{
-        append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
+        BlastRadius, FailureCode, FailureRecord, append_record, session_log_path,
     };
     let fallback = PathBuf::from("/tmp/flamewm-session.log");
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -1132,8 +1132,11 @@ impl NotificationHost {
             .as_deref()
             .unwrap_or(&self.center_active_controls);
         let view = notification_center::view(self.provider.history());
-        let nodes = notification_center::nodes_with_actions(&view, self.center_focus, controls);
+        let focus =
+            notification_center::reconcile_focus(&self.center_view, &view, self.center_focus);
+        let nodes = notification_center::nodes_with_actions(&view, focus, controls);
         Self::write_center_nodes(runtime, center, &nodes)?;
+        self.center_focus = focus;
         self.center_view = view;
         self.center_revision = Some(revision);
         if let Some(ids) = fresh_ids {

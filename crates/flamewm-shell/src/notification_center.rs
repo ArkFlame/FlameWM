@@ -713,6 +713,34 @@ pub fn item_at(view: &CenterView, index: usize) -> Option<(usize, usize)> {
     None
 }
 
+/// Preserve focus by identity when history changes. Numeric Tab stops move as new rows
+/// arrive or muted applications are reordered; reusing an old index can invoke the wrong action.
+#[must_use]
+pub fn reconcile_focus(
+    previous: &CenterView,
+    next: &CenterView,
+    focus: Option<usize>,
+) -> Option<usize> {
+    let index = focus?;
+    let previous_items = item_count(previous);
+    if index < previous_items {
+        let (group, item) = item_at(previous, index)?;
+        let seq = previous.groups[group].items[item].seq;
+        return next
+            .groups
+            .iter()
+            .flat_map(|group| &group.items)
+            .position(|item| item.seq == seq);
+    }
+    let app = previous.muted_apps.get(index - previous_items)?;
+    let slot = next
+        .muted_apps
+        .iter()
+        .take(MAX_MUTED_SLOTS)
+        .position(|candidate| candidate.app_key == app.app_key)?;
+    Some(item_count(next) + slot)
+}
+
 /// What a key does on the centre. `Focus` moves the Tab stop; the others dispatch a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
@@ -1198,6 +1226,44 @@ mod keyboard_tests {
         format!("\u{1f}{name}\u{1f}")
     }
 
+    // A new notification or a reordered mute list must not retarget a focused Unmute.
+    #[test]
+    fn focus_follows_identity_when_history_changes() {
+        let mut previous = two_groups();
+        for (seq, item) in previous
+            .groups
+            .iter_mut()
+            .flat_map(|group| &mut group.items)
+            .enumerate()
+        {
+            item.seq = seq as u64 + 1;
+        }
+        previous.muted_apps = vec![
+            MutedApp {
+                app_key: "a".into(),
+                app_name: "A".into(),
+            },
+            MutedApp {
+                app_key: "b".into(),
+                app_name: "B".into(),
+            },
+        ];
+        let mut next = previous.clone();
+        let new_item = CenterItem {
+            seq: 4,
+            ..next.groups[0].items[0].clone()
+        };
+        next.groups[0].items.insert(0, new_item);
+        next.muted_apps.swap(0, 1);
+        assert_eq!(reconcile_focus(&previous, &next, Some(0)), Some(1));
+        assert_eq!(reconcile_focus(&previous, &next, Some(3)), Some(5));
+        next.muted_apps.retain(|app| app.app_key != "a");
+        assert_eq!(reconcile_focus(&previous, &next, Some(3)), None);
+        next.groups[0].items.retain(|item| item.seq != 1);
+        assert_eq!(reconcile_focus(&previous, &next, Some(0)), None);
+        assert_eq!(reconcile_focus(&previous, &next, Some(100)), None);
+    }
+
     // OBSERVABLE: muted applications are reachable and can be unmuted without a pointer.
     #[test]
     fn tab_reaches_muted_apps_and_enter_or_space_unmutes_the_focused_app() {
@@ -1245,8 +1311,10 @@ mod keyboard_tests {
             assert!(nodes.contains(&visible("nc-muted-2-focus", true)));
             assert!(nodes.contains(&visible("nc-muted-3-focus", false)));
         }
-        assert!(include_str!("../../../ui/shell/notification-center.html")
-            .contains("id=\"nc-muted-2-focus\""));
+        assert!(
+            include_str!("../../../ui/shell/notification-center.html")
+                .contains("id=\"nc-muted-2-focus\"")
+        );
     }
 
     // OBSERVABLE: the muted list remains keyboard accessible after history is cleared.
@@ -1330,8 +1398,10 @@ mod keyboard_tests {
     #[test]
     fn centre_progress_track_is_a_progressbar() {
         let template = include_str!("../../../ui/shell/notification-center.html");
-        assert!(template
-            .contains(r#"id="nc-item-1-2-progress" class="nc-progress" role="progressbar""#));
+        assert!(
+            template
+                .contains(r#"id="nc-item-1-2-progress" class="nc-progress" role="progressbar""#)
+        );
     }
 }
 
