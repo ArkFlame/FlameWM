@@ -959,7 +959,7 @@ impl ShellLoop {
         {
             Ok(()) => self.osd_primed = true,
             Err(error) => {
-                flamewm_api::diag_eprintln!("flamewm-shell: OSD failed (nonfatal): {error:?}")
+                flamewm_api::diag_eprintln!("flamewm-shell: OSD failed (nonfatal): {error:?}");
             }
         }
     }

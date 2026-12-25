@@ -57,7 +57,7 @@ impl ShellLoop {
                 self.apply_launcher_backdrop(runtime);
             }
             Err(error) => {
-                flamewm_api::diag_eprintln!("flamewm-shell: launcher open refused: {error}")
+                flamewm_api::diag_eprintln!("flamewm-shell: launcher open refused: {error}");
             }
         }
         Ok(())
@@ -80,7 +80,7 @@ impl ShellLoop {
             }
             Ok(_) => {}
             Err(error) => {
-                flamewm_api::diag_eprintln!("flamewm-shell: launcher app rescan failed: {error:?}")
+                flamewm_api::diag_eprintln!("flamewm-shell: launcher app rescan failed: {error:?}");
             }
         }
     }
