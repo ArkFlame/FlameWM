@@ -1,0 +1,65 @@
+#!/bin/sh
+# VM gate guest bootstrap, run once per boot by vmgate-guest.service (see scripts/vm-gate).
+# 9p in  (vmgate-in, read-only): flamewm.deb and config/{settings.toml,display-order,session.env}
+# 9p out (vmgate-out):           markers.log, guest-run.log, dpkg log, journal, drm dumps, flamewm cache logs
+IN=/mnt/vmgate-in
+OUT=/mnt/vmgate-out
+HOMED=/home/flame
+DWELL=${VMGATE_DWELL:-25}
+
+mark() {
+  echo "$(date +%T) VMGATE-MARK $*" >> "$OUT/markers.log"
+  echo "VMGATE-MARK $*" > /dev/ttyS0 2>/dev/null || true
+}
+log() { echo "$(date +%T) $*" >> "$OUT/guest-run.log"; }
+
+mkdir -p "$IN" "$OUT"
+modprobe 9pnet_virtio 2>/dev/null
+modprobe 9p 2>/dev/null
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 vmgatein "$IN" || { echo "VMGATE-MARK fail-mount-in" > /dev/ttyS0; exit 1; }
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 vmgateout "$OUT" || { echo "VMGATE-MARK fail-mount-out" > /dev/ttyS0; exit 1; }
+mark boot-begin
+
+DEBIAN_FRONTEND=noninteractive dpkg -i "$IN/flamewm.deb" > "$OUT/dpkg-install.log" 2>&1
+log "dpkg -i rc=$?"
+mark deb-installed
+
+install -d -o flame -g flame -m 700 "$HOMED/.config" "$HOMED/.config/flamewm"
+install -o flame -g flame -m 644 "$IN/config/settings.toml" "$IN/config/display-order" "$HOMED/.config/flamewm/"
+log "staged $(ls "$HOMED/.config/flamewm" | tr '\n' ' ')"
+
+systemctl start seatd.service
+# vmgate-session.service reads the optional session environment (EnvironmentFile) from $IN/config/session.env.
+systemctl start vmgate-session.service
+mark session-started
+
+# Event-driven wait (inotify, bounded) for the compositor's Wayland socket.
+end=$(( $(date +%s) + 240 ))
+socket=""
+while [ -z "$socket" ] && [ "$(date +%s)" -lt "$end" ]; do
+  for s in /run/user/1000/wayland-*; do [ -S "$s" ] && socket="$s" && break; done
+  [ -n "$socket" ] && break
+  d=/run; [ -d /run/user/1000 ] && d=/run/user/1000
+  inotifywait -q -t 2 -e create -e moved_to "$d" >/dev/null 2>&1
+done
+if [ -n "$socket" ]; then mark "wayland-socket-up $socket"; else mark wayland-socket-timeout; fi
+
+# Let the compositor paint, then dump state. Blocks on inotify, not a poll loop.
+: > "$OUT/.dwell"
+timeout "$DWELL" tail -f "$OUT/.dwell" >/dev/null 2>&1
+
+[ -d "$HOMED/.cache/flamewm" ] && cp -r "$HOMED/.cache/flamewm" "$OUT/flamewm-cache"
+journalctl -b --no-pager > "$OUT/journal-boot.log" 2>&1
+journalctl -b --no-pager -u vmgate-session.service > "$OUT/journal-session.log" 2>&1
+dmesg > "$OUT/dmesg.log" 2>&1
+timeout 20 modetest -M virtio_gpu > "$OUT/modetest.txt" 2>&1
+for c in /sys/class/drm/card*-*; do
+  [ -e "$c/status" ] || continue
+  printf '%s status=%s enabled=%s modes=%s\n' "$(basename "$c")" "$(cat "$c/status")" \
+    "$(cat "$c/enabled" 2>/dev/null)" "$(head -4 "$c/modes" | tr '\n' ' ')"
+done > "$OUT/drm-connectors.txt"
+ls -la /dev/dri /run/user/1000 > "$OUT/devices.txt" 2>&1
+systemctl --no-pager --failed > "$OUT/failed-units.txt" 2>&1
+ps -eo pid,user,etime,args > "$OUT/ps.txt" 2>&1
+mark READY
+log "dump complete"

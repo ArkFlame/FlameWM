@@ -1,0 +1,28 @@
+# Launches the packaged session entry the way a display manager does: PAM "login" stack (pam_systemd
+# creates a logind wayland session on seat0/tty1), the Exec of /usr/share/wayland-sessions/flamewm-wayland.desktop
+# with the same session environment SDDM sets. Seat access goes through seatd (LIBSEAT_BACKEND=seatd).
+[Unit]
+Description=VM gate FlameWM Wayland session (SDDM-style launch of flamewm-wayland.desktop)
+After=seatd.service systemd-logind.service systemd-user-sessions.service
+Wants=seatd.service systemd-logind.service
+Conflicts=getty@tty1.service
+
+[Service]
+User=flame
+Group=flame
+PAMName=login
+WorkingDirectory=/home/flame
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+UnsetEnvironment=DISPLAY WAYLAND_DISPLAY
+Environment=HOME=/home/flame USER=flame LOGNAME=flame LANG=C.UTF-8 SHELL=/bin/bash
+Environment=XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=user XDG_SESSION_DESKTOP=FlameWM XDG_CURRENT_DESKTOP=FlameWM
+Environment=XDG_SEAT=seat0 XDG_VTNR=1 DESKTOP_SESSION=flamewm-wayland LIBSEAT_BACKEND=seatd
+# Optional per-run variables from the host (vm-gate VM_GATE_ENV), one KEY=VALUE per line.
+EnvironmentFile=-/mnt/vmgate-in/config/session.env
+ExecStart=/usr/libexec/flamewm/flamewm-wayland-session --backend=drm
+Restart=no

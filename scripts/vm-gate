@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# vm-gate: boot a QEMU/KVM Ubuntu 24.04 guest with two virtio-gpu heads (1920x1080 and 1360x768),
+# install a FlameWM .deb, start the packaged DRM Wayland session (launched like SDDM), then drive the
+# pointer through the start menu, a menu category, the desktop context menu and a window maximize on
+# each head. Screenshots and automatic checks land in <outdir>/<case>/.
+#
+# usage:  scripts/vm-gate <flamewm.deb> <outdir>
+# env:    VM_GATE_CASES   cases "P<primary WxH>-S<scale%>" (default: P1920x1080-S100 P1920x1080-S125
+#                         P1360x768-S100 P1360x768-S125; the primary head is the one with the flag)
+#         VM_GATE_ENV     KEY=VALUE lines for the session environment, e.g. FLAMEWM_XWAYLAND_SHARP=0
+#         VM_GATE_ACTIONS alternative action script (diagnostics; default scripts/vm-gate.d/actions/gate.sh)
+#         VM_GATE_CACHE   rootfs cache (default ${XDG_CACHE_HOME:-$HOME/.cache}/flamewm-vm-gate)
+#         VM_GATE_CPUS (6)  VM_GATE_MEM (6G)  VM_GATE_TIMEOUT (480 s to READY)  VM_GATE_DWELL (25 s)
+# Needs: /dev/kvm, qemu-system-x86_64, socat, ImageMagick (magick), docker, >= 7 GB free in the cache.
+# Exit: 0 every check PASS, 1 any FAIL or no READY, 2 usage or host error.
+# Review the frames yourself (PNG); the checks are measurements, not a verdict on what looks right.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+VMDIR="$ROOT/scripts/vm-gate.d"
+DEB=$(readlink -f -- "${1:-}") ; [ -n "${1:-}" ] || { echo "usage: scripts/vm-gate <flamewm.deb> <outdir>" >&2; exit 2; }
+OUTDIR=$(readlink -f -m -- "${2:?usage: scripts/vm-gate <flamewm.deb> <outdir>}")
+CACHE=${VM_GATE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/flamewm-vm-gate}
+ACTIONS=${VM_GATE_ACTIONS:-$VMDIR/actions/gate.sh}
+CASES=${VM_GATE_CASES:-"P1920x1080-S100 P1920x1080-S125 P1360x768-S100 P1360x768-S125"}
+CPUS=${VM_GATE_CPUS:-6}; MEM=${VM_GATE_MEM:-6G}; TMO=${VM_GATE_TIMEOUT:-480}
+export VMGATE_DWELL=${VM_GATE_DWELL:-25}
+HEAD0=1920x1080; HEAD1=1360x768           # head 0 = Virtual-1, head 1 = Virtual-2
+IMG=flamewm-vmgate:noble
+
+for tool in qemu-system-x86_64 socat magick docker; do
+  command -v "$tool" >/dev/null || { echo "vm-gate: missing $tool" >&2; exit 2; }
+done
+[ -w /dev/kvm ] || { echo "vm-gate: no access to /dev/kvm" >&2; exit 2; }
+[ -r "$DEB" ] || { echo "vm-gate: cannot read $DEB" >&2; exit 2; }
+[ -r "$ACTIONS" ] || { echo "vm-gate: cannot read $ACTIONS" >&2; exit 2; }
+mkdir -p "$CACHE" "$OUTDIR"
+free_gb=$(df -BG --output=avail "$CACHE" | tail -1 | tr -dc '0-9')
+[ "${free_gb:-0}" -ge 7 ] || { echo "vm-gate: only ${free_gb}G free under $CACHE; need >= 7G" >&2; exit 2; }
+
+# 1. Guest image (docker layer cache makes this a no-op when nothing changed).
+docker build -q -t "$IMG" "$VMDIR/docker" >/dev/null
+IMG_ID=$(docker image inspect -f '{{.Id}}' "$IMG")
+
+# 2. Rootfs -> ext4 root.raw + kernel/initrd, rebuilt only when the image changes.
+mkdir -p "$CACHE/out"
+if [ ! -f "$CACHE/out/image-id" ] || [ "$(cat "$CACHE/out/image-id")" != "$IMG_ID" ] || [ ! -f "$CACHE/out/root.raw" ]; then
+  echo "vm-gate: building root.raw from $IMG_ID"
+  rm -f "$CACHE/out/root.raw" "$CACHE/out/vmlinuz" "$CACHE/out/initrd.img"
+  CID="vmgate-export-$$"
+  docker create --name "$CID" "$IMG" >/dev/null
+  docker export "$CID" | docker run -i --rm -v "$CACHE/out:/out" "$IMG" sh -c '
+    set -e; mkdir -p /r && tar -xf - -C /r && cd /r
+    USED=$(du -sm . | cut -f1)
+    cp boot/vmlinuz-* /out/vmlinuz; cp boot/initrd.img-* /out/initrd.img
+    mkfs.ext4 -q -F -L vmgateroot -E root_owner=0:0 -d /r /out/root.raw $((USED + 1800))M
+    chown 1000:1000 /out/vmlinuz /out/initrd.img /out/root.raw'
+  docker rm "$CID" >/dev/null
+  printf '%s' "$IMG_ID" > "$CACHE/out/image-id"
+fi
+
+# qmp <run dir> <json>: one QMP command on that run's socket.
+qmp() { { printf '%s\n' '{"execute":"qmp_capabilities"}' "$2"; } | socat -t 10 - "UNIX-CONNECT:$1/qmp.sock" >/dev/null 2>&1 || true; }
+
+boot_case() {
+  local case=$1 primary scale P1 P2 W1 H1 W2 H2 RUN CASE_OUT GPU READY=0 ACT_PID="" QPID
+  primary=${case#P}; primary=${primary%-S*}; scale=${case##*-S}
+  case $primary in "$HEAD0") P1=" primary"; P2="";; "$HEAD1") P1=""; P2=" primary";; *) echo "vm-gate: bad case $case" >&2; return 2;; esac
+  W1=${HEAD0%x*}; H1=${HEAD0#*x}; W2=${HEAD1%x*}; H2=${HEAD1#*x}
+  CASE_OUT="$OUTDIR/$case"; rm -rf "$CASE_OUT"; mkdir -p "$CASE_OUT/actions"
+  RUN="$CACHE/runs/$(date +%Y%m%d-%H%M%S)-$$-$case"
+  mkdir -p "$RUN/in/config" "$RUN/out" "$RUN/shots"
+  cp "$DEB" "$RUN/in/flamewm.deb"
+  sed -e "s/@SCALE@/$scale/g" "$VMDIR/fixtures/settings.toml.in" > "$RUN/in/config/settings.toml"
+  {
+    echo "layout=3"
+    printf 'Virtual-1 mode=%s rate=60000 pos=0x0%s\n' "$HEAD0" "$P1"
+    printf 'Virtual-2 mode=%s rate=60000 pos=%sx0%s\n' "$HEAD1" "$W1" "$P2"
+  } > "$RUN/in/config/display-order"
+  printf '%s\n' "${VM_GATE_ENV:-}" | sed '/^$/d' > "$RUN/in/config/session.env"
+  qemu-img create -q -f qcow2 -F raw -b "$CACHE/out/root.raw" "$RUN/root.qcow2"
+
+  GPU="{\"driver\":\"virtio-gpu-pci\",\"id\":\"gpu0\",\"max_outputs\":2,\"outputs\":[{\"name\":\"Virtual-1\",\"xres\":$W1,\"yres\":$H1},{\"name\":\"Virtual-2\",\"xres\":$W2,\"yres\":$H2}]}"
+  qemu-system-x86_64 -name "vmgate-$case,process=vmgate-$case" \
+    -machine q35,accel=kvm -cpu host -smp "$CPUS" -m "$MEM" \
+    -nodefaults -display none -monitor none \
+    -kernel "$CACHE/out/vmlinuz" -initrd "$CACHE/out/initrd.img" \
+    -append "root=/dev/vda rw init=/lib/systemd/systemd console=tty0 console=ttyS0,115200 loglevel=6" \
+    -drive "file=$RUN/root.qcow2,if=virtio,format=qcow2,cache=unsafe,discard=unmap" \
+    -device "$GPU" \
+    -device virtio-keyboard-pci,id=kbd0 -device virtio-mouse-pci,id=mouse0 -device virtio-rng-pci \
+    -device qemu-xhci,id=xhci0 -device usb-tablet,id=tab0,bus=xhci0.0,display=gpu0,head=0 \
+    -device usb-tablet,id=tab1,bus=xhci0.0,display=gpu0,head=1 -device usb-mouse,id=umouse0,bus=xhci0.0 \
+    -virtfs "local,path=$RUN/in,mount_tag=vmgatein,security_model=none,readonly=on" \
+    -virtfs "local,path=$RUN/out,mount_tag=vmgateout,security_model=none" \
+    -serial "file:$RUN/serial.log" \
+    -qmp "unix:$RUN/qmp.sock,server,nowait" \
+    -daemonize -pidfile "$RUN/qemu.pid"
+  QPID=$(cat "$RUN/qemu.pid")
+  echo "vm-gate: $case qemu pid $QPID, run dir $RUN"
+
+  # Input actions run in the background; they block on the guest's READY marker themselves.
+  KAB_QMP="$RUN/qmp.sock" KAB_MARKERS="$RUN/out/markers.log" KAB_SHOTS="$RUN/shots" KAB_OUT="$CASE_OUT/actions" \
+  KAB_W1=$W1 KAB_H1=$H1 KAB_W2=$W2 KAB_H2=$H2 KAB_SCALE=$scale KAB_LIB="$VMDIR/lib-input.sh" \
+    bash "$ACTIONS" > "$CASE_OUT/actions.log" 2>&1 &
+  ACT_PID=$!
+
+  # Wait for the guest's READY marker (tail -F blocks on inotify; no poll loop).
+  set +o pipefail
+  if timeout "$TMO" tail -n +1 -F "$RUN/out/markers.log" 2>/dev/null | grep -q -m1 'VMGATE-MARK READY'; then READY=1; fi
+  set -o pipefail
+  echo "vm-gate: $case guest READY=$READY"
+
+  # Actions may outlast the dwell; wait for them, then take a final dump of both heads.
+  act_rc=0; wait "$ACT_PID" || act_rc=$?
+  [ "$act_rc" = 0 ] || echo "vm-gate: $case actions exited $act_rc (see actions.log)" >> "$CASE_OUT/actions.log"
+  qmp "$RUN" '{"execute":"screendump","arguments":{"filename":"'"$RUN"'/shots/final0.ppm","device":"gpu0","head":0}}'
+  qmp "$RUN" '{"execute":"screendump","arguments":{"filename":"'"$RUN"'/shots/final1.ppm","device":"gpu0","head":1}}'
+  [ -s "$RUN/shots/final0.ppm" ] && magick "$RUN/shots/final0.ppm" "$CASE_OUT/final-head0.png"
+  [ -s "$RUN/shots/final1.ppm" ] && magick "$RUN/shots/final1.ppm" "$CASE_OUT/final-head1.png"
+
+  qmp "$RUN" '{"execute":"quit"}'
+  timeout 60 tail --pid="$QPID" -f /dev/null || true
+  cp "$RUN/serial.log" "$CASE_OUT/serial.log"
+  rm -rf "$CASE_OUT/guest-logs"; cp -r "$RUN/out" "$CASE_OUT/guest-logs"
+  cp "$RUN/in/config/settings.toml" "$RUN/in/config/display-order" "$RUN/in/config/session.env" "$CASE_OUT/"
+  rm -f "$RUN/root.qcow2"
+
+  # Guest-side checks from the bootstrap logs and process table.
+  local g="$CASE_OUT/guest-logs" c="$CASE_OUT/checks.txt"
+  : > "$c"
+  if [ "$READY" = 1 ]; then echo "PASS guest-ready reached READY" >> "$c"; else echo "FAIL guest-ready no READY within ${TMO}s" >> "$c"; fi
+  if grep -q 'dpkg -i rc=0' "$g/guest-run.log" 2>/dev/null; then echo "PASS deb-install dpkg rc=0" >> "$c"; else echo "FAIL deb-install see guest-logs/dpkg-install.log" >> "$c"; fi
+  if grep -q 'wayland-socket-up' "$g/markers.log" 2>/dev/null; then echo "PASS session-socket wayland socket up" >> "$c"; else echo "FAIL session-socket no wayland socket" >> "$c"; fi
+  if grep -q 'flamewm-wayland-session' "$g/ps.txt" 2>/dev/null; then echo "PASS session-process flamewm-wayland-session running" >> "$c"; else echo "FAIL session-process flamewm-wayland-session not running" >> "$c"; fi
+  if [ -s "$CASE_OUT/final-head0.png" ] && [ -s "$CASE_OUT/final-head1.png" ]; then echo "PASS final-frames both heads dumped" >> "$c"; else echo "FAIL final-frames missing" >> "$c"; fi
+  if [ -s "$CASE_OUT/actions/checks.txt" ]; then cat "$CASE_OUT/actions/checks.txt" >> "$c"; else echo "FAIL actions no checks written (see actions.log)" >> "$c"; fi
+  sed -i "s/^/$case /" "$c"
+  cat "$c"
+  if grep -q '^[^ ]* FAIL\|^FAIL' "$c"; then return 1; fi
+  return 0
+}
+
+overall=0
+for case in $CASES; do
+  boot_case "$case" || overall=1
+done
+
+cat "$OUTDIR"/*/checks.txt > "$OUTDIR/SUMMARY.txt" 2>/dev/null || true
+echo "vm-gate: summary $OUTDIR/SUMMARY.txt (exit $overall)"
+exit "$overall"

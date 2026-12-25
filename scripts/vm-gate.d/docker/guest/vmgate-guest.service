@@ -1,0 +1,14 @@
+[Unit]
+Description=VM gate guest bootstrap (install flamewm deb, stage display settings, start session)
+After=systemd-udevd.service systemd-user-sessions.service
+Wants=systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vmgate-guest-run
+TimeoutStartSec=infinity
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target
