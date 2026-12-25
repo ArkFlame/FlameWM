@@ -1237,7 +1237,10 @@ mod tests {
     fn switcher_suspends_hidden_cursor_even_when_game_retains_seat_focus() {
         // Alt+Tab keeps the game's keyboard focus until selection. Repeated hidden requests while
         // the switcher is open must not hide the desktop cursor. Closing it restores ownership.
-        assert_eq!(hidden_cursor_owner(true, Some(&GAME), Some(&GAME), true), None);
+        assert_eq!(
+            hidden_cursor_owner(true, Some(&GAME), Some(&GAME), true),
+            None
+        );
         assert_eq!(
             hidden_cursor_owner(true, Some(&GAME), Some(&GAME), false),
             Some(GAME)
