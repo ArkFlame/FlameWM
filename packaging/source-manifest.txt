@@ -25,6 +25,10 @@ tools/
 ui/
 @exec scripts/prepare-ibm-plex
 @exec scripts/version
+@exec scripts/flamewm-report
+@exec scripts/vm-gate
+@exec scripts/vm-gate.d/actions/gate.sh
+@exec scripts/vm-gate.d/docker/guest/vmgate-guest-run
 @exec scripts/build-deb
 @exec scripts/check-package-matrix
 @exec scripts/ci-local
