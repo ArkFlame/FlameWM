@@ -74,7 +74,9 @@ pub(crate) fn open_request(
     }
     let backdrop = crate::settings_projection::surface_backdrop_percents(&snapshot.settings);
     if let Err(error) = runtime.set_popup_backdrop(surface, Some(backdrop)) {
-        eprintln!("flamewm-quick-control: popup backdrop skipped (nonfatal): {error:?}");
+        flamewm_api::diag_eprintln!(
+            "flamewm-quick-control: popup backdrop skipped (nonfatal): {error:?}"
+        );
     }
     // This helper has no Dock surface: the parent's panel rect clips slide transit frames.
     runtime.set_external_dock(request.dock.map(|dock| {
@@ -88,7 +90,9 @@ pub(crate) fn open_request(
     // Same Start slide preference and speed as the Start menu, on this panel edge.
     let slide = popup_slide(&snapshot.settings, request.panel_edge);
     if let Err(error) = arm_slide(runtime, surface, slide) {
-        eprintln!("flamewm-quick-control: popup slide skipped (nonfatal): {error}");
+        flamewm_api::diag_eprintln!(
+            "flamewm-quick-control: popup slide skipped (nonfatal): {error}"
+        );
     }
     let present_start = std::time::Instant::now();
     let _present = crate::runtime::shell_span("shell.quick.present").start();
@@ -103,7 +107,9 @@ pub(crate) fn open_request(
         let rolled_back = match runtime.hide_now(surface) {
             Ok(()) => true,
             Err(close_error) => {
-                eprintln!("flamewm-quick-control: popup rollback close failed: {close_error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-quick-control: popup rollback close failed: {close_error:?}"
+                );
                 false
             }
         };
@@ -139,12 +145,16 @@ pub(crate) fn open_request(
             Ok(()) => match runtime.hide_now(surface) {
                 Ok(()) => true,
                 Err(close_error) => {
-                    eprintln!("flamewm-quick-control: popup rollback hide failed: {close_error:?}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-quick-control: popup rollback hide failed: {close_error:?}"
+                    );
                     false
                 }
             },
             Err(close_error) => {
-                eprintln!("flamewm-quick-control: popup rollback close failed: {close_error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-quick-control: popup rollback close failed: {close_error}"
+                );
                 false
             }
         };
@@ -162,7 +172,7 @@ pub(crate) fn open_request(
     surfaces.open = Some(request.kind);
     let total = total_start.elapsed();
     if host_debug_enabled() {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "popup-record txn={} kind={:?} panel_revision={} edge={:?} panel_rect={:?} output_rect={:?} work_area={:?} anchor={:?} intrinsic=n/a fitted={:?} native_request={:?} native_observed={:?}",
             trace.txn,
             request.kind,
@@ -180,18 +190,20 @@ pub(crate) fn open_request(
             Ok(true) => {}
             Ok(false) => {
                 let _ = runtime.raise(surface);
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-quick-control: debug stack canary FAILED kind={:?}; re-raised via existing owner",
                     request.kind
                 );
             }
             Err(error) => {
-                eprintln!("flamewm-quick-control: debug stack canary error: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-quick-control: debug stack canary error: {error:?}"
+                );
             }
         }
     }
     if is_slow_open(total) {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "{}",
             OpenStageTimings {
                 total,

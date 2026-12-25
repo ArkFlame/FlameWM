@@ -114,13 +114,17 @@ pub(super) struct RuntimeIconGeometrySink<'a> {
 impl IconGeometrySink for RuntimeIconGeometrySink<'_> {
     fn set(&mut self, window: u64, rect: IconRect) {
         if let Err(error) = self.runtime.set_window_icon_geometry(window, rect) {
-            eprintln!("flamewm-shell: icon geometry write failed (stage=x11-property): {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: icon geometry write failed (stage=x11-property): {error:?}"
+            );
         }
     }
 
     fn clear(&mut self, window: u64) {
         if let Err(error) = self.runtime.clear_window_icon_geometry(window) {
-            eprintln!("flamewm-shell: icon geometry clear failed (stage=x11-property): {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: icon geometry clear failed (stage=x11-property): {error:?}"
+            );
         }
     }
 }

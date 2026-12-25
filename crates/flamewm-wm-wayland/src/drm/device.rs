@@ -256,7 +256,7 @@ pub(crate) fn open_render_gpus(
         let gpu = match open_gpu(session, &path) {
             Ok(gpu) => gpu,
             Err(error) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: render gpu {} skip: {error}",
                     gpu_name(&path)
                 );
@@ -266,7 +266,7 @@ pub(crate) fn open_render_gpus(
         match GbmDevice::new(gpu.fd.clone()) {
             Ok(gbm) => opened.push((node, gbm, gpu)),
             Err(error) => {
-                eprintln!("flamewm-wayland: render gpu gbm failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: render gpu gbm failed: {error}");
                 release_taken(session, gpu.dev, &gpu.name);
             }
         }
@@ -332,7 +332,9 @@ pub(crate) fn render_api_preference() -> ApiPreference {
     match parse_api_preference(raw.as_deref()) {
         Ok(preference) => preference,
         Err(bad) => {
-            eprintln!("flamewm-wayland: render_api value={bad} unknown, using auto");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: render_api value={bad} unknown, using auto"
+            );
             ApiPreference::Auto
         }
     }
@@ -487,12 +489,14 @@ pub(crate) fn startup_decision(
 /// and the caller keeps its existing error path.
 pub(crate) fn recover_render(decision: &mut RenderDecision, failure: Failure) {
     match decision.recover(failure) {
-        Ok(()) => eprintln!(
+        Ok(()) => flamewm_api::diag_eprintln!(
             "flamewm-wayland: render_recover failure={failure:?} {}",
             decision.log_line()
         ),
         Err(error) => {
-            eprintln!("flamewm-wayland: render_recover failure={failure:?} exhausted={error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: render_recover failure={failure:?} exhausted={error:?}"
+            );
         }
     }
 }
@@ -556,7 +560,7 @@ pub(super) fn open_scanout_gpu(
     let boot = match udev::primary_gpu(seat) {
         Ok(boot) => boot,
         Err(error) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: primary GPU lookup failed ({error}); probing every seat GPU"
             );
             None
@@ -565,7 +569,7 @@ pub(super) fn open_scanout_gpu(
     let all = match udev::all_gpus(seat) {
         Ok(all) => all,
         Err(error) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: seat GPU enumeration failed ({error}); using the primary GPU only"
             );
             Vec::new()
@@ -591,13 +595,13 @@ pub(super) fn open_scanout_gpu(
             || open_gpu(session, path),
         );
         // One line per card: how long the acquire blocked the main loop, for the first-frame budget.
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: gpu {name} acquire elapsed_ms={} tries={}",
             started.elapsed().as_millis(),
             attempts.tries
         );
         if attempts.tries > 1 {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: gpu {name} acquire tries={} detail=transient_ebusy_eacces_retry",
                 attempts.tries
             );
@@ -616,7 +620,7 @@ pub(super) fn open_scanout_gpu(
             }
             Err(error) => {
                 master_busy |= is_drm_master_busy(error.as_ref());
-                eprintln!("flamewm-wayland: gpu {name} skip: {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: gpu {name} skip: {error}");
             }
         }
     }
@@ -663,7 +667,7 @@ fn release_discarded(session: &LogindSession, discarded: Vec<(OpenedGpu, GpuProb
 /// Gives one taken device back to logind and reports a failure, without propagating it.
 fn release_taken(session: &LogindSession, dev: u64, name: &str) {
     if let Err(error) = session.release_device(dev) {
-        eprintln!("flamewm-wayland: gpu {name} ReleaseDevice failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: gpu {name} ReleaseDevice failed: {error}");
     }
 }
 
@@ -736,7 +740,7 @@ fn open_gpu(session: &LogindSession, path: &Path) -> Result<OpenedGpu, Box<dyn E
         .unwrap_or_default();
     let quirks = driver_quirks(&driver);
     if quirks.virtual_gpu {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: gpu {name} driver={driver} detail=virtual_gpu skip_buffer_wait={}",
             quirks.skip_buffer_wait
         );

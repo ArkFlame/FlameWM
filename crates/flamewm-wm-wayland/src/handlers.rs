@@ -565,7 +565,9 @@ impl State {
         };
         let renderer = backend.renderer();
         if let Err(error) = with_states(surface, |states| import_surface(renderer, states)) {
-            eprintln!("flamewm-wayland: eager import of resized buffer failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: eager import of resized buffer failed: {error}"
+            );
         }
     }
 
@@ -1256,7 +1258,9 @@ impl XdgShellHandler for State {
         // live button press behind the request must not start an interactive grab. Only the single
         // seat is used, so the `WlSeat` argument needs no lookup.
         if !self.client_grab_allowed(surface.wl_surface(), serial) {
-            eprintln!("flamewm-wayland: xdg move refused: no live press serial for this window");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: xdg move refused: no live press serial for this window"
+            );
             return;
         }
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
@@ -1286,11 +1290,15 @@ impl XdgShellHandler for State {
         // and the drag is owned by one code path rather than a second implementation. The serial
         // must name the live press on this window, exactly as for `move_request`.
         if !self.client_grab_allowed(surface.wl_surface(), serial) {
-            eprintln!("flamewm-wayland: xdg resize refused: no live press serial for this window");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: xdg resize refused: no live press serial for this window"
+            );
             return;
         }
         let Some(id) = self.window_for_surface(surface.wl_surface()) else {
-            eprintln!("flamewm-wayland: xdg resize refused: surface has no managed window");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: xdg resize refused: surface has no managed window"
+            );
             return;
         };
         let Some(edge) = model_edges(edges) else {
@@ -2054,7 +2062,9 @@ impl SelectionHandler for State {
         if let Some(xwm) = self.xwm.as_mut() {
             let mime_types = source.map(|source| source.mime_types());
             if let Err(error) = xwm.new_selection(ty, mime_types) {
-                eprintln!("flamewm-wayland: clipboard bridge to X11 failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: clipboard bridge to X11 failed: {error}"
+                );
             }
         }
     }
@@ -2082,7 +2092,9 @@ impl SelectionHandler for State {
         if let Some(xwm) = self.xwm.as_mut()
             && let Err(error) = xwm.send_selection(ty, mime_type, fd, self.loop_handle.clone())
         {
-            eprintln!("flamewm-wayland: clipboard transfer to X11 failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: clipboard transfer to X11 failed: {error}"
+            );
         }
     }
 }
@@ -2235,11 +2247,15 @@ impl SecurityContextHandler for State {
                     ..Default::default()
                 });
                 if let Err(error) = state.display.insert_client(stream, data) {
-                    eprintln!("flamewm-wayland: sandboxed client rejected: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: sandboxed client rejected: {error}"
+                    );
                 }
             });
         if let Err(error) = inserted {
-            eprintln!("flamewm-wayland: security-context listener not registered: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: security-context listener not registered: {error}"
+            );
         }
     }
 }

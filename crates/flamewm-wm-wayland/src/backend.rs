@@ -300,13 +300,13 @@ pub(crate) fn start_nested_or_headless(
             record_backend_failure("nested_winit", &error, true);
             // Headless is an explicit mode, never a silent fallback.
             if std::env::var("FLAMEWM_WAYLAND_HEADLESS").as_deref() != Ok("1") {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: nested backend failed ({error}); not starting headless without FLAMEWM_WAYLAND_HEADLESS=1"
                 );
                 state.backend = None;
                 return None;
             }
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: nested backend unavailable ({error}); continuing headless/minimal"
             );
             // The pure rule turns the second failed attempt into the headless step; the other arm

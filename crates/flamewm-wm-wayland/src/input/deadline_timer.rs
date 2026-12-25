@@ -48,7 +48,9 @@ impl DeadlineTimer {
                 self.token = Some(token);
                 self.at_ms = Some(at);
             }
-            Err(error) => eprintln!("flamewm-wayland: deadline timer failed: {error}"),
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-wayland: deadline timer failed: {error}")
+            }
         }
     }
 

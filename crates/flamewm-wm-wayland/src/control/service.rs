@@ -50,7 +50,9 @@ pub(super) fn status_wake(
             Some(source)
         }
         Err(error) => {
-            eprintln!("flamewm-wayland: resource status wake unavailable: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: resource status wake unavailable: {error:?}"
+            );
             None
         }
     }
@@ -72,7 +74,9 @@ impl Service {
         let catalog = match flamewm_applications::ApplicationCatalog::discover() {
             Ok(catalog) => Some(catalog),
             Err(error) => {
-                eprintln!("flamewm-wayland: application catalog unavailable: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: application catalog unavailable: {error}"
+                );
                 None
             }
         };
@@ -115,13 +119,17 @@ impl Service {
                 }) {
                     Ok(helper) => Some((Rc::new(helper), ping, source)),
                     Err(error) => {
-                        eprintln!("flamewm-wayland: audio helper unavailable: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-wayland: audio helper unavailable: {error}"
+                        );
                         None
                     }
                 }
             }
             Err(error) => {
-                eprintln!("flamewm-wayland: audio wake source unavailable: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: audio wake source unavailable: {error:?}"
+                );
                 None
             }
         };
@@ -137,7 +145,9 @@ impl Service {
             Some((helper, _, _)) => {
                 // Best effort: one eager request so the first volume key steps from a real snapshot.
                 if let Err(error) = helper.request_snapshot() {
-                    eprintln!("flamewm-wayland: audio snapshot request failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: audio snapshot request failed: {error}"
+                    );
                     mark_audio_unavailable(&mut host);
                 }
             }
@@ -221,7 +231,9 @@ impl Service {
         // Settings would be lost on the next start. X11 commits the same set from its runtime.
         match host.commit_startup_shortcuts() {
             Ok(()) => {}
-            Err(error) => eprintln!("flamewm-wayland: startup shortcuts were not applied: {error}"),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-wayland: startup shortcuts were not applied: {error}"
+            ),
         }
         // The helper's snapshots wake the loop through this source. Losing it only delays audio
         // updates to the next bus turn; startup never depends on the helper being installed.
@@ -233,7 +245,9 @@ impl Service {
                 }
             });
             if let Err(error) = inserted {
-                eprintln!("flamewm-wayland: audio wake source was not installed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: audio wake source was not installed: {error}"
+                );
             }
         }
         Ok(Self {
@@ -388,7 +402,9 @@ impl Service {
                 match self.server.on_ready(&mut *host, self.now_ms()) {
                     Ok(visited) => visited,
                     Err(error) => {
-                        eprintln!("flamewm-wayland: control dispatch failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-wayland: control dispatch failed: {error}"
+                        );
                         0
                     }
                 }
@@ -490,7 +506,7 @@ impl Service {
                 .server
                 .emit_signal_owned(flamewm_control_wire::ControlSignal::TransientDismissRequested)
         {
-            eprintln!("flamewm-wayland: shell dismiss signal failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: shell dismiss signal failed: {error}");
         }
         self.finish_switcher_if_released(state);
         // Runs on every loop dispatch, input included: the bus wake alone never fires for a settings
@@ -537,7 +553,9 @@ impl Service {
                     Ok(PostAction::Remove)
                 }) {
                     Ok(token) => self.write_watch.set(Some(token)),
-                    Err(error) => eprintln!("flamewm-wayland: bus write watch failed: {error}"),
+                    Err(error) => flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: bus write watch failed: {error}"
+                    ),
                 }
             }
             (false, Some(token)) => {

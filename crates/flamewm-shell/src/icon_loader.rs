@@ -478,7 +478,7 @@ impl IconLoader {
             #[allow(clippy::items_after_statements)]
             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if WARNED.set(()).is_ok() {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-shell: icon worker could not start; the shell runs without themed icons"
                 );
             }
@@ -528,7 +528,7 @@ impl IconLoader {
         match self.req_tx.try_send(WorkerMsg::Theme(theme)) {
             Ok(()) => {}
             Err(TrySendError::Full(WorkerMsg::Theme(theme))) => self.theme_outbox = Some(theme),
-            Err(error) => eprintln!("shell: icon theme update not sent: {error}"),
+            Err(error) => flamewm_api::diag_eprintln!("shell: icon theme update not sent: {error}"),
         }
     }
 
@@ -612,7 +612,7 @@ impl IconLoader {
                     returned.height,
                 );
             }
-            Err(error) => eprintln!("shell: icon request not sent: {error}"),
+            Err(error) => flamewm_api::diag_eprintln!("shell: icon request not sent: {error}"),
         }
     }
 
@@ -641,7 +641,7 @@ impl IconLoader {
                         returned.height,
                     );
                 }
-                Err(error) => eprintln!("shell: icon retry not sent: {error}"),
+                Err(error) => flamewm_api::diag_eprintln!("shell: icon retry not sent: {error}"),
             }
         }
     }
@@ -693,7 +693,7 @@ impl IconLoader {
                     #[allow(clippy::items_after_statements)]
                     static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
                     if WARNED.set(()).is_ok() {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-shell: icon worker stopped; icons keep their placeholders"
                         );
                     }

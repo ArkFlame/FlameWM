@@ -43,14 +43,18 @@ impl ShellLoop {
             let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
             if let Err(error) = runtime.set_popup_backdrop(self.surfaces.clipboard, Some(percents))
             {
-                eprintln!("flamewm-shell: clipboard backdrop failed (nonfatal): {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: clipboard backdrop failed (nonfatal): {error:?}"
+                );
             }
         }
         match self.surfaces.open_clipboard_on(runtime, &target.output) {
             Ok(_) => {
                 self.popup_session.commit(&transition);
             }
-            Err(error) => eprintln!("flamewm-shell: clipboard history open refused: {error}"),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-shell: clipboard history open refused: {error}"
+            ),
         }
         Ok(())
     }
@@ -149,7 +153,9 @@ impl ShellLoop {
                     self.clipboard.replace(entries);
                     changed = true;
                 }
-                Err(error) => eprintln!("flamewm-shell: clipboard history unavailable: {error}"),
+                Err(error) => flamewm_api::diag_eprintln!(
+                    "flamewm-shell: clipboard history unavailable: {error}"
+                ),
             }
         }
         if changed && self.surfaces.is_clipboard_open() {

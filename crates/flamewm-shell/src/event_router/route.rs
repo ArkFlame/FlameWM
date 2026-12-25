@@ -466,7 +466,7 @@ impl ShellLoop {
                 self.close_quick_control_nonfatal();
                 if let Some(panel) = self.surfaces.panel_for_output(&output) {
                     if let Err(error) = crate::assistant_popover::launch(runtime, panel) {
-                        eprintln!("flamewm-shell: {error}");
+                        flamewm_api::diag_eprintln!("flamewm-shell: {error}");
                     }
                 }
                 return self.apply_controls(runtime);
@@ -841,7 +841,7 @@ impl ShellLoop {
             if let Err(error) =
                 flamewm_integrations_linux::realtime::spawn_user_program_reaped(&mut command)
             {
-                eprintln!("flamewm-shell: spawn {program}: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: spawn {program}: {error}");
             }
             self.shell.dispatch("popover.close");
             return Ok(true);
@@ -854,7 +854,10 @@ impl ShellLoop {
                 if let Err(error) = flamewm_applications::with_application_entry(&app, |entry| {
                     flamewm_applications::open_properties(entry.path())
                 }) {
-                    eprintln!("flamewm-shell: open properties {}: {error:?}", app.as_str());
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: open properties {}: {error:?}",
+                        app.as_str()
+                    );
                 }
             }
             self.shell.dispatch("context.menu.close");

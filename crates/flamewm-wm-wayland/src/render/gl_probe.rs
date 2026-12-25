@@ -117,7 +117,9 @@ pub fn log_gl_renderer(renderer: &mut GlowRenderer, backend: &str) {
     if buffer_age_unsupported_on(backend, &name) {
         BUFFER_AGE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    eprintln!("FLAMEWM_GL_RENDERER backend={backend} renderer=\"{name}\" class={class}");
+    flamewm_api::diag_eprintln!(
+        "FLAMEWM_GL_RENDERER backend={backend} renderer=\"{name}\" class={class}"
+    );
 }
 
 #[cfg(test)]

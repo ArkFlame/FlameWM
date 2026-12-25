@@ -173,13 +173,13 @@ pub fn run() -> i32 {
     );
 
     for line in &report.lines {
-        println!("{line}");
+        flamewm_api::diag_println!("{line}");
     }
     if report.failures.is_empty() {
-        println!("result: PASS");
+        flamewm_api::diag_println!("result: PASS");
         0
     } else {
-        println!("result: FAIL ({})", report.failures.join(", "));
+        flamewm_api::diag_println!("result: FAIL ({})", report.failures.join(", "));
         1
     }
 }

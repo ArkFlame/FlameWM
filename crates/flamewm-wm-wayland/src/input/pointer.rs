@@ -1148,7 +1148,9 @@ impl State {
             });
         match inserted {
             Ok(token) => self.relative_motion.arm_timer(token),
-            Err(error) => eprintln!("flamewm-wayland: relative motion age timer failed: {error}"),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-wayland: relative motion age timer failed: {error}"
+            ),
         }
     }
 

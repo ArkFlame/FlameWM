@@ -395,10 +395,14 @@ impl SessionPort for WaylandDesktop {
                     .name("flamewm-power-reaper".into())
                     .spawn(move || match child.wait() {
                         Ok(status) if !status.success() => {
-                            eprintln!("flamewm: session action exited with {status}");
+                            flamewm_api::diag_eprintln!(
+                                "flamewm: session action exited with {status}"
+                            );
                         }
                         Ok(_) => {}
-                        Err(error) => eprintln!("flamewm: session action wait failed: {error}"),
+                        Err(error) => flamewm_api::diag_eprintln!(
+                            "flamewm: session action wait failed: {error}"
+                        ),
                     });
                 Ok(())
             }

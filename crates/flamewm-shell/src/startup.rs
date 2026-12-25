@@ -89,7 +89,7 @@ impl BadgeLink {
                 String::new(),
             ),
             Err(error) => {
-                eprintln!("flamewm-shell: launch feedback unavailable: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: launch feedback unavailable: {error}");
                 (None, None, error)
             }
         };
@@ -224,14 +224,14 @@ fn badge_failed(
             badge_retry_delay(l.failures)
         };
         if let Some(delay) = delay {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-shell: launch feedback reconnect {}/{BADGE_RETRY_LIMIT} in {}ms: {error}",
                 l.failures,
                 delay.as_millis()
             );
         } else {
             l.stopped = true;
-            eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: {error}");
+            flamewm_api::diag_eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: {error}");
         }
         delay
     };
@@ -253,7 +253,7 @@ fn badge_arm(link: &BadgeLinkRef, handle: &flamewm_reactor::ReactorHandle, delay
         // its fd source may still be registered; this is the only path that keeps it.
         let mut l = link.borrow_mut();
         l.stopped = true;
-        eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: arm retry: {error}");
+        flamewm_api::diag_eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: arm retry: {error}");
     }
 }
 
@@ -281,7 +281,7 @@ fn badge_retry(link: &BadgeLinkRef, handle: &flamewm_reactor::ReactorHandle) {
             let mut l = link.borrow_mut();
             l.current = Some(observer);
             l.connected_at = Some(std::time::Instant::now());
-            eprintln!("flamewm-shell: launch feedback reconnected");
+            flamewm_api::diag_eprintln!("flamewm-shell: launch feedback reconnected");
         }
         Err(error) => badge_failed(link, handle, None, &error),
     }
@@ -348,7 +348,7 @@ pub(super) fn execute() -> Result<(), String> {
         Ok((snapshot, signal_client)) => (snapshot, Some(signal_client), None),
         Err(error) => {
             // Logged once. The retry timer below attaches the bus if it appears later.
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-shell: session control bus unavailable, running without it (retry backoff from {}s): {error}",
                 BUS_RETRY_INTERVAL.as_secs()
             );
@@ -380,7 +380,9 @@ pub(super) fn execute() -> Result<(), String> {
     if settings_worker.is_err() {
         static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         if WARNED.set(()).is_ok() {
-            eprintln!("flamewm-shell: settings worker could not start; defaults stay in use");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: settings worker could not start; defaults stay in use"
+            );
         }
     }
     flamewm_ui_x11::install_default_layout_measure();
@@ -438,7 +440,7 @@ pub(super) fn execute() -> Result<(), String> {
         Ok(Some(host)) => Some(Rc::new(RefCell::new(host))),
         Ok(None) => None,
         Err(error) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-shell: native notifications disabled (blast radius: no notifications): {error}"
             );
             None
@@ -452,12 +454,14 @@ pub(super) fn execute() -> Result<(), String> {
         match PolkitAgent::connect_system(std::env::var("XDG_SESSION_ID").ok().as_deref(), "C") {
             Ok(agent) => Some(Rc::new(RefCell::new(agent))),
             Err(error) => {
-                eprintln!("flamewm-shell: polkit agent disabled: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: polkit agent disabled: {error}");
                 None
             }
         }
     } else {
-        eprintln!("flamewm-shell: polkit agent not registered: no prompt answer path yet");
+        flamewm_api::diag_eprintln!(
+            "flamewm-shell: polkit agent not registered: no prompt answer path yet"
+        );
         None
     };
 
@@ -468,12 +472,14 @@ pub(super) fn execute() -> Result<(), String> {
         match BluetoothAgent::connect_system() {
             Ok(agent) => Some(Rc::new(RefCell::new(agent))),
             Err(error) => {
-                eprintln!("flamewm-shell: bluetooth agent disabled: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: bluetooth agent disabled: {error}");
                 None
             }
         }
     } else {
-        eprintln!("flamewm-shell: bluetooth agent not registered: no pairing card yet");
+        flamewm_api::diag_eprintln!(
+            "flamewm-shell: bluetooth agent not registered: no pairing card yet"
+        );
         None
     };
 
@@ -484,7 +490,7 @@ pub(super) fn execute() -> Result<(), String> {
     let dispatcher = match flamewm_control_dbus::MutationDispatcher::start(BusKind::Session, 64) {
         Ok(dispatcher) => Some(dispatcher),
         Err(error) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-shell: mutation dispatcher unavailable; control actions will be dropped: {}",
                 error.message
             );
@@ -630,7 +636,9 @@ pub(super) fn execute() -> Result<(), String> {
                 match tray_state.borrow_mut().on_ready() {
                     Ok(()) => flamewm_reactor::FdAction::Continue,
                     Err(error) => {
-                        eprintln!("flamewm-shell: tray D-Bus source failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: tray D-Bus source failed: {error}"
+                        );
                         flamewm_reactor::FdAction::Remove
                     }
                 }
@@ -645,7 +653,9 @@ pub(super) fn execute() -> Result<(), String> {
                 match notification_state.borrow_mut().on_ready() {
                     Ok(()) => flamewm_reactor::FdAction::Continue,
                     Err(error) => {
-                        eprintln!("flamewm-shell: notification D-Bus source failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: notification D-Bus source failed: {error}"
+                        );
                         flamewm_reactor::FdAction::Remove
                     }
                 }
@@ -673,7 +683,9 @@ pub(super) fn execute() -> Result<(), String> {
                         flamewm_reactor::FdAction::Continue
                     }
                     Err(error) => {
-                        eprintln!("flamewm-shell: polkit D-Bus source failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: polkit D-Bus source failed: {error}"
+                        );
                         flamewm_reactor::FdAction::Remove
                     }
                 }
@@ -691,7 +703,9 @@ pub(super) fn execute() -> Result<(), String> {
                 match bluetooth_state.borrow_mut().on_ready() {
                     Ok(_) => flamewm_reactor::FdAction::Continue,
                     Err(error) => {
-                        eprintln!("flamewm-shell: bluetooth D-Bus source failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: bluetooth D-Bus source failed: {error}"
+                        );
                         flamewm_reactor::FdAction::Remove
                     }
                 }
@@ -850,7 +864,7 @@ pub(super) fn execute() -> Result<(), String> {
                 if !readiness_reported {
                     readiness_reported = true;
                     if let Err(error) = flamewm_session_core::component_reload::report_ready() {
-                        eprintln!("flamewm-shell: component readiness: {error}");
+                        flamewm_api::diag_eprintln!("flamewm-shell: component readiness: {error}");
                     }
                 }
                 if tick_profile.swap(false, Ordering::Acquire) {
@@ -861,7 +875,7 @@ pub(super) fn execute() -> Result<(), String> {
                 if let Some(agent) = tick_polkit.as_ref() {
                     let mut agent = agent.borrow_mut();
                     if let Err(error) = agent.expire_due(std::time::Instant::now()) {
-                        eprintln!("flamewm-shell: polkit expiry reply failed: {error}");
+                        flamewm_api::diag_eprintln!("flamewm-shell: polkit expiry reply failed: {error}");
                     }
                     drain_polkit_prompts(&mut agent, &tick_polkit_dialog);
                     polkit_wake.set(agent.next_deadline());
@@ -928,7 +942,7 @@ pub(super) fn execute() -> Result<(), String> {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-volume", "title", &tooltip)
                         }) {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-shell: volume tooltip projection failed: {error:?}"
                             );
                             projected = false;
@@ -962,7 +976,7 @@ pub(super) fn execute() -> Result<(), String> {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-battery", "title", &tooltip)
                         }) {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-shell: battery tooltip projection failed: {error:?}"
                             );
                             projected = false;
@@ -995,7 +1009,7 @@ pub(super) fn execute() -> Result<(), String> {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-bluetooth", "title", &tooltip)
                         }) {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-shell: Bluetooth tooltip projection failed: {error:?}"
                             );
                             projected = false;
@@ -1037,7 +1051,7 @@ pub(super) fn execute() -> Result<(), String> {
                         if let Err(error) = runtime.with_document(panel, |document| {
                             document.attribute("tray-network", "title", &tooltip)
                         }) {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-shell: network tooltip projection failed: {error:?}"
                             );
                             projected = false;
@@ -1059,7 +1073,7 @@ pub(super) fn execute() -> Result<(), String> {
                         host.set_session_locked(runtime, state.shell.session_locked());
                     }
                     if let Err(error) = host.tick(runtime, Some(&notification_wake)) {
-                        eprintln!("flamewm-shell: notification UI update failed: {error}");
+                        flamewm_api::diag_eprintln!("flamewm-shell: notification UI update failed: {error}");
                     }
                     tick_state
                         .borrow_mut()
@@ -1076,7 +1090,7 @@ pub(super) fn execute() -> Result<(), String> {
                             if let Err(error) = runtime.with_document(panel, |document| {
                                 document.attribute("tray-notifications", "title", tooltip)
                             }) {
-                                eprintln!(
+                                flamewm_api::diag_eprintln!(
                                     "flamewm-shell: notification tooltip projection failed: {error:?}"
                                 );
                                 projected = false;
@@ -1105,7 +1119,7 @@ pub(super) fn execute() -> Result<(), String> {
                         // An unavailable XShape/input overlay may disable the badge,
                         // but must never terminate the shell or its taskbar. Disabled is
                         // final: the fd keeps draining, no reconnect follows.
-                        eprintln!("flamewm-shell: launch feedback disabled: {error:?}");
+                        flamewm_api::diag_eprintln!("flamewm-shell: launch feedback disabled: {error:?}");
                         badge_tick.borrow_mut().disabled = true;
                         None
                     }
@@ -1147,12 +1161,12 @@ pub(super) fn execute() -> Result<(), String> {
     .map_err(|error| format!("surface runtime: {error:?}"));
     if let Some(agent) = polkit.as_ref() {
         if let Err(error) = agent.borrow().shutdown() {
-            eprintln!("flamewm-shell: polkit unregister failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-shell: polkit unregister failed: {error}");
         }
     }
     if let Some(agent) = bluetooth.as_ref() {
         if let Err(error) = agent.borrow_mut().shutdown() {
-            eprintln!("flamewm-shell: bluetooth unregister failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-shell: bluetooth unregister failed: {error}");
         }
     }
     run_result
@@ -1181,9 +1195,9 @@ fn drain_polkit_prompts(
             continue;
         }
         if let Some(cookie) = cookie {
-            eprintln!("flamewm-shell: polkit prompt queue full; request refused");
+            flamewm_api::diag_eprintln!("flamewm-shell: polkit prompt queue full; request refused");
             if let Err(error) = agent.finish(&cookie, AuthOutcome::Failed) {
-                eprintln!("flamewm-shell: polkit reply failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: polkit reply failed: {error}");
             }
         }
     }
@@ -1322,11 +1336,13 @@ fn fetch_settings(client: &ControlClient) -> Option<SettingsSnapshot> {
     match client.call(&flamewm_control_core::ControlRequest::GetSettings) {
         Ok(flamewm_control_core::ControlResponse::Settings(snapshot)) => Some(snapshot),
         Ok(response) => {
-            eprintln!("flamewm-shell: GetSettings returned {response:?} (nonfatal)");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: GetSettings returned {response:?} (nonfatal)"
+            );
             None
         }
         Err(error) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-shell: GetSettings failed (nonfatal): {}",
                 error.message
             );
@@ -1457,7 +1473,9 @@ fn register_bus_retry_wake(
                         false,
                         &wake_writer,
                     ) {
-                        eprintln!("flamewm-shell: control bus retry not armed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: control bus retry not armed: {error}"
+                        );
                     }
                 } else {
                     arm_or_spawn_bus_retry_fallback(
@@ -1488,7 +1506,7 @@ fn arm_or_spawn_bus_retry_fallback(
     attempt: u32,
 ) {
     if let Err(error) = arm_bus_retry_attempt(reactor, state, attempt, false, wake_writer) {
-        eprintln!("flamewm-shell: control bus retry not armed: {error}");
+        flamewm_api::diag_eprintln!("flamewm-shell: control bus retry not armed: {error}");
         spawn_bus_retry_fallback(wake_writer, attempt);
     }
 }
@@ -1503,7 +1521,9 @@ fn spawn_bus_retry_fallback(wake_writer: &BusRetryWakeWriter, attempt: u32) {
     let mut writer = match wake_writer.stream.borrow().try_clone() {
         Ok(writer) => writer,
         Err(error) => {
-            eprintln!("flamewm-shell: control bus retry fallback failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: control bus retry fallback failed: {error}"
+            );
             return;
         }
     };
@@ -1517,7 +1537,7 @@ fn spawn_bus_retry_fallback(wake_writer: &BusRetryWakeWriter, attempt: u32) {
             let _ = writer.write_all(&[1]);
         })
     {
-        eprintln!("flamewm-shell: control bus retry fallback failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm-shell: control bus retry fallback failed: {error}");
     }
 }
 
@@ -1638,7 +1658,9 @@ fn attach_control_bus_async(
                         if let Err(error) =
                             register_signal_source(&wake_reactor, &wake_state, client, &wake_retry)
                         {
-                            eprintln!("flamewm-shell: recovery signal source failed: {error}");
+                            flamewm_api::diag_eprintln!(
+                                "flamewm-shell: recovery signal source failed: {error}"
+                            );
                             // The bootstrap landed but no signal source survives this wake, so
                             // ending the chain here would stop recovery until restart. Re-arm:
                             // the next attach retries the registration on the live bus.
@@ -1650,11 +1672,13 @@ fn attach_control_bus_async(
                             );
                         }
                     }
-                    eprintln!("flamewm-shell: session control bus attached");
+                    flamewm_api::diag_eprintln!("flamewm-shell: session control bus attached");
                 }
                 Ok(Err(error)) => {
                     applied.set(true);
-                    eprintln!("flamewm-shell: session control bus attach failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: session control bus attach failed: {error}"
+                    );
                     arm_or_spawn_bus_retry_fallback(
                         &wake_reactor,
                         Rc::clone(&wake_state),
@@ -1669,7 +1693,7 @@ fn attach_control_bus_async(
                     // The worker died before sending a result (panic). Its wake end then reads EOF
                     // forever, so keeping this source would spin the loop. Retire it and re-arm.
                     applied.set(true);
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-shell: session control bus recovery worker ended without a result"
                     );
                     arm_or_spawn_bus_retry_fallback(
@@ -1748,7 +1772,9 @@ fn register_signal_source(
                         .borrow_mut()
                         .game_mode
                         .set_scheduler_verdict(None);
-                    eprintln!("flamewm-shell: control signal source failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: control signal source failed: {error}"
+                    );
                     // The fd is level-triggered: a dead bus would keep it readable and spin the
                     // loop. Drop the source and re-attach through the bounded bus retry chain,
                     // which opens a fresh client and re-registers this source on success.

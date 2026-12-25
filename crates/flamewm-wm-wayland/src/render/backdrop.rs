@@ -719,7 +719,7 @@ impl PhaseClock {
         for (name, elapsed) in &self.phases {
             line.push_str(&format!(" {name}_us={}", elapsed.as_micros()));
         }
-        eprintln!("{line}");
+        flamewm_api::diag_eprintln!("{line}");
     }
 }
 
@@ -2676,7 +2676,7 @@ mod recapture_cadence_tests {
             let cost = Duration::from_millis(cost_ms);
             let (before, before_busy) = storm(cost, fixed);
             let (after, after_busy) = storm(cost, recapture_interval);
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "RECAPTURE_CADENCE cost_ms={cost_ms} before_captures_per_s={before} before_busy_share={:.0}% \
                  after_captures_per_s={after} after_busy_share={:.0}%",
                 before_busy.as_secs_f64() * 100.0,
@@ -2905,7 +2905,7 @@ mod recapture_bench {
     #[ignore = "scoped GPU benchmark: needs /dev/dri/renderD128; run with --ignored --nocapture"]
     fn recapture_render_thread_composition() {
         let Some((_egl, mut renderer)) = open_renderer() else {
-            eprintln!("RECAPTURE_BENCH skipped: no GLES render node");
+            flamewm_api::diag_eprintln!("RECAPTURE_BENCH skipped: no GLES render node");
             return;
         };
         let size: Size<i32, Buffer> = Size::from((DIMS.0 as i32, DIMS.1 as i32));
@@ -2933,7 +2933,7 @@ mod recapture_bench {
             DIMS.0,
             DIMS.1
         ));
-        eprintln!("{line}");
+        flamewm_api::diag_eprintln!("{line}");
     }
 }
 

@@ -142,7 +142,7 @@ fn minute_chain_schedule(
         },
     );
     if let Err(error) = registered {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-shell: minute clock chain registration failed (nonfatal, retries next tick): {error:?}"
         );
         // Disarm only this chain (a newer one must survive), so the next tick's
@@ -231,7 +231,7 @@ impl ShellLoop {
                     },
                 );
                 if let Err(error) = &result {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-shell: task icon prime projection failed (stage=task-slots, states={task_state_count}): {error:?}"
                     );
                 }
@@ -329,7 +329,9 @@ impl ShellLoop {
                 match self.surfaces.close_context_menu(runtime) {
                     Ok(()) => self.context_menu = None,
                     Err(error) => {
-                        eprintln!("flamewm-shell: tray menu close over game failed: {error:?}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: tray menu close over game failed: {error:?}"
+                        );
                     }
                 }
             }
@@ -923,13 +925,17 @@ impl ShellLoop {
             .osd
             .update_workspace(runtime, active, names, target, settings, now)
         {
-            eprintln!("flamewm-shell: workspace OSD failed (nonfatal): {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: workspace OSD failed (nonfatal): {error:?}"
+            );
         }
         if changed.workspaces {
             if let Some(index) = active {
                 let name = names.get(index).map_or("", String::as_str);
                 if let Err(error) = self.osd.workspace_renamed(index, name, runtime, settings) {
-                    eprintln!("flamewm-shell: workspace OSD rename failed (nonfatal): {error:?}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: workspace OSD rename failed (nonfatal): {error:?}"
+                    );
                 }
             }
         }
@@ -952,7 +958,9 @@ impl ShellLoop {
             .update(runtime, volume, brightness, target, settings, now)
         {
             Ok(()) => self.osd_primed = true,
-            Err(error) => eprintln!("flamewm-shell: OSD failed (nonfatal): {error:?}"),
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-shell: OSD failed (nonfatal): {error:?}")
+            }
         }
     }
 

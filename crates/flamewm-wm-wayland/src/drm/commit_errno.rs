@@ -15,7 +15,9 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
+use flamewm_api::diag::Throttle;
 use smithay::backend::drm::DrmError;
 use smithay::backend::drm::compositor::FrameError;
 
@@ -172,7 +174,7 @@ pub(crate) fn note_action(action: CommitAction) {
         let before = *state;
         *state = state.after(action);
         if let Some(line) = fence_transition_line(before, *state) {
-            eprintln!("flamewm-wayland: {line}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: {line}");
         }
     }
     let run = BUSY_RUN.load(Ordering::Relaxed);
@@ -197,6 +199,20 @@ static NOT_MASTER_LOG_OPEN: AtomicBool = AtomicBool::new(true);
 /// True once per run of `EACCES` refusals, so the log shows the start of a run and not every frame.
 pub(crate) fn take_not_master_log() -> bool {
     NOT_MASTER_LOG_OPEN.swap(false, Ordering::Relaxed)
+}
+
+/// Every other refused commit (`EBUSY`, device errors, drops) logs at most once per second. A stuck
+/// CRTC refuses every frame, and two lines per frame grew the session log by about 1000 lines in two
+/// minutes. Each refusal still takes its action; only the lines are throttled.
+static COMMIT_LOG: Throttle = Throttle::new(Duration::from_secs(1));
+
+/// Whether this refused commit writes its log lines, and how many earlier refusals the throttle
+/// skipped. `EACCES` keeps its own rule: one line per run, since a VT away is expected.
+pub(crate) fn take_commit_log(action: CommitAction) -> Option<u64> {
+    match action {
+        CommitAction::NotMaster => take_not_master_log().then_some(0),
+        _ => COMMIT_LOG.admit(Instant::now()),
+    }
 }
 
 /// Records a successful `queue_frame`.

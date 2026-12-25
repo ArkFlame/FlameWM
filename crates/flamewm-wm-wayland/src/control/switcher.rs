@@ -707,7 +707,7 @@ impl Service {
             },
         };
         if let Err(error) = self.server.emit_signal_owned(signal) {
-            eprintln!("flamewm-wayland: switcher signal failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: switcher signal failed: {error}");
         }
     }
 

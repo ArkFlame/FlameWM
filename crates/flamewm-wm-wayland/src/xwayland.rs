@@ -1260,7 +1260,7 @@ impl State {
                 crate::StageStatus::Fail,
                 &crate::xwayland_unavailable_detail(&cause),
             );
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: X11 support unavailable ({cause}); continuing without X11 clients"
             );
         }
@@ -1575,7 +1575,7 @@ impl State {
         if let Some(props) = self.props.as_ref()
             && let Err(error) = props.publish_device_scale(scale)
         {
-            eprintln!("flamewm-wayland: cannot publish device scale: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: cannot publish device scale: {error}");
         }
     }
 
@@ -1594,19 +1594,24 @@ impl State {
             Ok(mut props) => {
                 match props.claim_compositor() {
                     Ok(claim) => {
-                        eprintln!("flamewm-wayland: {}", compositor_claim_message(claim));
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-wayland: {}",
+                            compositor_claim_message(claim)
+                        );
                     }
-                    Err(error) => eprintln!(
+                    Err(error) => flamewm_api::diag_eprintln!(
                         "flamewm-wayland: XWayland compositor selection unavailable: {error}"
                     ),
                 }
                 if let Err(error) = props.publish_backdrop() {
-                    eprintln!("flamewm-wayland: cannot publish compositor backdrop: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: cannot publish compositor backdrop: {error}"
+                    );
                 }
                 Some(props)
             }
             Err(error) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: X11 property connection failed: {error}; docks unavailable"
                 );
                 None
@@ -1621,7 +1626,7 @@ impl State {
                         let affected = match state.props.as_mut().map(Props::drain_strut_events) {
                             Some(Ok(affected)) => affected,
                             Some(Err(error)) => {
-                                eprintln!(
+                                flamewm_api::diag_eprintln!(
                                     "flamewm-wayland: X11 Dock property watcher stopped: {error}"
                                 );
                                 if let Some(props) = state.props.as_ref() {
@@ -1646,7 +1651,7 @@ impl State {
                         }
                         Ok(PostAction::Continue)
                     }) {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: X11 Dock property watcher unavailable: {error}"
                         );
                     } else {
@@ -1654,7 +1659,9 @@ impl State {
                     }
                 }
                 Err(error) => {
-                    eprintln!("flamewm-wayland: X11 Dock property watcher unavailable: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: X11 Dock property watcher unavailable: {error}"
+                    );
                 }
             }
         }
@@ -1662,7 +1669,7 @@ impl State {
         self.retired_xwm = None;
         self.xwm = Some(wm);
         self.display_number = Some(display);
-        eprintln!("flamewm-wayland: XWayland ready on DISPLAY=:{display}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: XWayland ready on DISPLAY=:{display}");
         // A restarted XWayland server must not leave the old component owner
         // or its socket attached to the previous display.
         self.component_owner.take();
@@ -1678,7 +1685,9 @@ impl State {
                 }
             }
             Err(error) => {
-                eprintln!("flamewm-wayland: live component control unavailable: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: live component control unavailable: {error}"
+                );
                 for program in &self.autostart {
                     self.spawn(program, &[]);
                 }
@@ -1798,7 +1807,9 @@ impl State {
         let Some(window) = self.x11_window(id).cloned() else {
             static GONE_LOGGED: std::sync::Once = std::sync::Once::new();
             GONE_LOGGED.call_once(|| {
-                eprintln!("flamewm-wayland: fullscreen request for a gone X11 window ignored");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: fullscreen request for a gone X11 window ignored"
+                );
             });
             return;
         };
@@ -1954,7 +1965,7 @@ impl State {
             self.bump_stamp_generation();
         }
         if let Some(Err(error)) = watch_result {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: cannot watch X11 window properties for 0x{:x}: {error}",
                 window.window_id()
             );
@@ -2004,7 +2015,9 @@ impl State {
             && let Some(props) = self.props.as_mut()
             && let Err(error) = props.watch_window(wid)
         {
-            eprintln!("flamewm-wayland: cannot watch X11 properties for 0x{wid:x}: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: cannot watch X11 properties for 0x{wid:x}: {error}"
+            );
         }
         // One pipelined batch for a Dock's strut, corner radius and band; other kinds only need
         // the corner radius (desktop surfaces carry no backdrop at all).
@@ -2294,7 +2307,9 @@ impl State {
             };
             if let Err(error) = xwm.raise_window(*surface) {
                 synced = false;
-                eprintln!("flamewm-wayland: failed to restack XWayland window 0x{xid:x}: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: failed to restack XWayland window 0x{xid:x}: {error}"
+                );
             } else {
                 // Smithay restacks with `ConfigureWindow` unless the XID is already top.
                 if raise_sends_configure(current_top, xid) {
@@ -2812,7 +2827,9 @@ impl XwmHandler for State {
                 .map_err(|e| e.to_string()),
         };
         if let Err(error) = result {
-            eprintln!("flamewm-wayland: {selection:?} request from X11 failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: {selection:?} request from X11 failed: {error}"
+            );
         }
     }
 

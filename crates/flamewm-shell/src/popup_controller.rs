@@ -153,7 +153,7 @@ pub fn fit_start(
 /// stay a pure rect transaction.
 pub fn report_start_placement(placement: StartPlacement) {
     if placement.content_was_capped {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-shell: start popup capped to {}x{} at ({}, {}); work area limited the real intrinsic",
             placement.rect.width, placement.rect.height, placement.rect.x, placement.rect.y
         );

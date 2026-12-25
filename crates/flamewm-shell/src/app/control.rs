@@ -448,7 +448,7 @@ impl ShellLoop {
                         if let Err(error) =
                             self.set_popup_backdrop_cached(runtime, surface, percents)
                         {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-shell: {name} backdrop failed (nonfatal): {error:?}"
                             );
                         }

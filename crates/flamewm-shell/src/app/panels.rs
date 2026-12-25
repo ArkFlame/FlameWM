@@ -26,7 +26,9 @@ impl ShellLoop {
         let mut all_published = true;
         for panel in self.surfaces.panel_handles() {
             let Ok(origin) = runtime.surface_device_rect(panel) else {
-                eprintln!("flamewm-shell: pager cells skipped (stage=panel-origin)");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: pager cells skipped (stage=panel-origin)"
+                );
                 all_published = false;
                 continue;
             };
@@ -34,7 +36,9 @@ impl ShellLoop {
             let mut complete = true;
             for id in &cell_ids {
                 let Some(rect) = runtime.node_device_rect_by_id(panel, id) else {
-                    eprintln!("flamewm-shell: pager cells skipped (stage=layout, node={id})");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: pager cells skipped (stage=layout, node={id})"
+                    );
                     complete = false;
                     break;
                 };
@@ -45,7 +49,7 @@ impl ShellLoop {
             }
             if complete {
                 if let Err(error) = runtime.set_pager_cells(panel, &cells) {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-shell: pager cells publish failed (stage=x11-property): {error:?}"
                     );
                     all_published = false;
@@ -103,7 +107,9 @@ impl ShellLoop {
         });
         if (changed.workspaces && self.context_menu.is_some()) || task_menu_inert {
             if let Err(error) = self.close_transients(runtime) {
-                eprintln!("flamewm-shell: workspace context-menu dismissal failed: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: workspace context-menu dismissal failed: {error:?}"
+                );
             }
         }
         // Domain projectors retain their own semantic defaults. Reapply the
@@ -172,7 +178,9 @@ impl ShellLoop {
             && media_popup_must_close(&snapshot.system, self.surfaces.is_media_open());
         if media_gone {
             if let Err(error) = self.close_transients(runtime) {
-                eprintln!("flamewm-shell: media popup close failed (nonfatal): {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: media popup close failed (nonfatal): {error:?}"
+                );
             }
         }
         // System owns only the currently open in-process status popup.
@@ -288,7 +296,7 @@ impl ShellLoop {
                 // The rail borrow above painted the open-category fill; this pass only
                 // repaints the highlight delta, so the fill is written once.
                 if let Err(error) = self.project_start_selection_after_category_fill(runtime) {
-                    eprintln!("flamewm-shell: start selection after app set change failed (nonfatal): {error:?}");
+                    flamewm_api::diag_eprintln!("flamewm-shell: start selection after app set change failed (nonfatal): {error:?}");
                 }
                 let _ = runtime.redraw(self.surfaces.start);
                 if self.surfaces.is_start_flyout_shown() {
@@ -522,7 +530,9 @@ impl ShellLoop {
         // to the conservative close.
         if scale_only_start_popup {
             if let Err(error) = self.close_transients(runtime) {
-                eprintln!("flamewm-shell: close affected popup failed: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: close affected popup failed: {error:?}"
+                );
             }
             self.end_start_session();
             self.context_menu = None;
@@ -604,7 +614,9 @@ impl ShellLoop {
                 if is_quick_popup_kind(&lease.kind) {
                     self.close_quick_control_nonfatal();
                 } else if let Err(error) = self.close_transients(runtime) {
-                    eprintln!("flamewm-shell: close affected popup failed: {error:?}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: close affected popup failed: {error:?}"
+                    );
                 }
             } else if untracked_popup_open {
                 let _ = self.close_transients(runtime);
@@ -637,7 +649,9 @@ impl ShellLoop {
         match self.surfaces.sync_panel_context(runtime, snapshot) {
             Ok(true) => (),
             Ok(false) => {
-                eprintln!("flamewm-shell: panel context sync refused (missing output/panel)");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: panel context sync refused (missing output/panel)"
+                );
                 self.recover_refused_panel_sync(runtime, &panels_before, scale_only_start_popup);
                 return false;
             }

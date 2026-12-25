@@ -524,7 +524,9 @@ impl ShellLoop {
                         // the event-driven rebuild failures below, which log per attempt.
                         let text = format!("{error:?}");
                         if self.dock_stage.catalog_refresh_error.as_deref() != Some(text.as_str()) {
-                            eprintln!("flamewm-shell: dock catalog rescan failed: {text}");
+                            flamewm_api::diag_eprintln!(
+                                "flamewm-shell: dock catalog rescan failed: {text}"
+                            );
                             self.dock_stage.catalog_refresh_error = Some(text);
                         }
                     }
@@ -761,7 +763,9 @@ impl ShellLoop {
                     surface
                 }
                 Err(error) => {
-                    eprintln!("flamewm-shell: dock surface create failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: dock surface create failed: {error}"
+                    );
                     return;
                 }
             },
@@ -780,7 +784,9 @@ impl ShellLoop {
                         reveal
                     }
                     Err(error) => {
-                        eprintln!("flamewm-shell: dock reveal create failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: dock reveal create failed: {error}"
+                        );
                         return;
                     }
                 }
@@ -906,7 +912,7 @@ impl ShellLoop {
                 Ok::<(), String>(())
             });
             if let Err(error) = &outcome {
-                eprintln!("flamewm-shell: dock projection failed: {error:?}");
+                flamewm_api::diag_eprintln!("flamewm-shell: dock projection failed: {error:?}");
             }
             let _ = runtime.redraw(surface);
             if outcome.is_ok() {
@@ -943,7 +949,9 @@ impl ShellLoop {
                     }
                     Ok(false) => {}
                     Err(error) => {
-                        eprintln!("flamewm-shell: dock status projection failed: {error:?}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: dock status projection failed: {error:?}"
+                        );
                         self.dock_stage.status.clear();
                     }
                 }
@@ -1031,7 +1039,7 @@ impl ShellLoop {
                     popup
                 }
                 Err(error) => {
-                    eprintln!("flamewm-shell: dock label create failed: {error}");
+                    flamewm_api::diag_eprintln!("flamewm-shell: dock label create failed: {error}");
                     return;
                 }
             },
@@ -1220,7 +1228,9 @@ impl ShellLoop {
                     preview
                 }
                 Err(error) => {
-                    eprintln!("flamewm-shell: dock preview create failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: dock preview create failed: {error}"
+                    );
                     return false;
                 }
             },
@@ -1229,7 +1239,9 @@ impl ShellLoop {
         if let Some(settings) = settings {
             let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
             if let Err(error) = runtime.set_popup_backdrop(preview, Some(percents)) {
-                eprintln!("flamewm-shell: dock preview backdrop failed (nonfatal): {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: dock preview backdrop failed (nonfatal): {error:?}"
+                );
             }
         }
         let icon_px = (PREVIEW_ICON_CSS * scale).round().max(1.0) as u32;
@@ -1277,13 +1289,15 @@ impl ShellLoop {
             Ok::<(), String>(())
         });
         if let Err(error) = outcome {
-            eprintln!("flamewm-shell: dock preview projection failed: {error:?}");
+            flamewm_api::diag_eprintln!("flamewm-shell: dock preview projection failed: {error:?}");
             return false;
         }
         let _ = runtime.show(preview);
         let _ = runtime.redraw(preview);
         if let Err(error) = runtime.grab_pointer(preview) {
-            eprintln!("flamewm-shell: dock preview pointer grab refused: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: dock preview pointer grab refused: {error:?}"
+            );
         }
         self.dock_preview_entry = Some(index);
         self.dock_preview_windows = refs;
@@ -1647,7 +1661,7 @@ impl ShellLoop {
             document.opacity(&slot_id, if off_bar { 0.4 } else { 1.0 })
         });
         if let Err(error) = result {
-            eprintln!("flamewm-shell: dock drag preview failed: {error:?}");
+            flamewm_api::diag_eprintln!("flamewm-shell: dock drag preview failed: {error:?}");
         }
     }
 
@@ -1899,7 +1913,7 @@ impl ShellLoop {
         }
         if entry.app_id == TRASH_SLOT_ID {
             if let Err(error) = flamewm_applications::open_directory(&dock::trash_files_dir()) {
-                eprintln!("flamewm-shell: trash open failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: trash open failed: {error}");
             }
             return Ok(());
         }
@@ -1977,7 +1991,7 @@ impl ShellLoop {
             Ok::<(), String>(())
         });
         if let Err(error) = result {
-            eprintln!("flamewm-shell: dock hover scale failed: {error:?}");
+            flamewm_api::diag_eprintln!("flamewm-shell: dock hover scale failed: {error:?}");
         }
     }
 
@@ -2022,7 +2036,7 @@ impl ShellLoop {
         let result =
             runtime.with_document(surface, |document| document.position(&id, x, y - lifted));
         if let Err(error) = result {
-            eprintln!("flamewm-shell: dock launch bounce failed: {error:?}");
+            flamewm_api::diag_eprintln!("flamewm-shell: dock launch bounce failed: {error:?}");
         }
     }
 
@@ -2059,7 +2073,9 @@ impl ShellLoop {
         // the menu from the stale cached rect.
         self.note_popup_generation("dock-menu");
         if self.refuse_popup_on_inconsistent_geometry().is_some() {
-            eprintln!("flamewm-shell: dock menu open refused: inconsistent geometry");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: dock menu open refused: inconsistent geometry"
+            );
             return;
         }
         // E174: the fresh `place` below reads output rect/scale and panel
@@ -2087,11 +2103,13 @@ impl ShellLoop {
             );
         }
         if self.dock_settings_key != Some((self.settings_revision, self.settings_cache.is_some())) {
-            eprintln!("flamewm-shell: dock menu open refused: dock settings are stale");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: dock menu open refused: dock settings are stale"
+            );
             return;
         }
         let Some((frame, rect, ..)) = self.dock_last.as_ref() else {
-            eprintln!("flamewm-shell: dock menu open refused: dock not synced");
+            flamewm_api::diag_eprintln!("flamewm-shell: dock menu open refused: dock not synced");
             return;
         };
         // The menu is clamped to the output it opens on; an edge slot must not push it off screen.
@@ -2179,7 +2197,7 @@ impl ShellLoop {
                     menu
                 }
                 Err(error) => {
-                    eprintln!("flamewm-shell: dock menu create failed: {error}");
+                    flamewm_api::diag_eprintln!("flamewm-shell: dock menu create failed: {error}");
                     return;
                 }
             },
@@ -2189,7 +2207,9 @@ impl ShellLoop {
         if let Some(settings) = settings {
             let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
             if let Err(error) = runtime.set_popup_backdrop(menu, Some(percents)) {
-                eprintln!("flamewm-shell: dock menu backdrop failed (nonfatal): {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: dock menu backdrop failed (nonfatal): {error:?}"
+                );
             }
         }
         let _ = runtime.with_document(menu, |document| {
@@ -2216,7 +2236,7 @@ impl ShellLoop {
         let _ = runtime.redraw(menu);
         // Grab so a press outside the menu arrives as `surface.outside.release`.
         if let Err(error) = runtime.grab_pointer(menu) {
-            eprintln!("flamewm-shell: dock menu pointer grab refused: {error:?}");
+            flamewm_api::diag_eprintln!("flamewm-shell: dock menu pointer grab refused: {error:?}");
         }
         self.dock_menu_slot = Some(index);
         if let Some(dock_surface) = self.dock_surface {

@@ -207,7 +207,7 @@ fn finish(
         }
     }
     if mode() == Mode::Frame {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: frame total_us={} prep_us={} render_us={} fence_us={} submit_us={} \
              outputs={:#x} deferred={} input_age_us={} slow={} refusal={}",
             micros(frame.total),
@@ -265,7 +265,7 @@ fn window_end(live: &mut Live, now: Instant) {
             .collect::<Vec<_>>()
             .join(",")
     };
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: slow-frame window_s={} budget_us={} frames={} slow_frames={} \
          slow_dispatch={} missed_vblank={} deferred={} worst_total_us={} worst_outputs={:#x} \
          worst_prep_us={} worst_render_us={} worst_fence_us={} worst_submit_us={} \

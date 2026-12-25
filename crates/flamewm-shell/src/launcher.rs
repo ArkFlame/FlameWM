@@ -81,7 +81,7 @@ struct RecentsSaverInner {
 impl RecentsSaver {
     fn lock_inner(&self) -> MutexGuard<'_, RecentsSaverInner> {
         self.inner.lock().unwrap_or_else(|poisoned| {
-            eprintln!("flamewm-shell: launcher recents saver lock poisoned");
+            flamewm_api::diag_eprintln!("flamewm-shell: launcher recents saver lock poisoned");
             poisoned.into_inner()
         })
     }
@@ -129,11 +129,13 @@ impl RecentsSaver {
             }));
             match attempt {
                 Ok(Err(error)) => {
-                    eprintln!("flamewm-shell: launcher recents save failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: launcher recents save failed: {error}"
+                    );
                 }
                 Ok(Ok(())) => {}
                 Err(_) => {
-                    eprintln!("flamewm-shell: launcher recents save panicked");
+                    flamewm_api::diag_eprintln!("flamewm-shell: launcher recents save panicked");
                 }
             }
             let mut inner = self.lock_inner();

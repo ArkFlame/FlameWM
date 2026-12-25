@@ -1941,7 +1941,7 @@ pub fn render_frame(state: &mut State) {
     };
     state.flush_pending_configure();
     if let Err(error) = render_into(state, &mut backend, scene_dirty) {
-        eprintln!("flamewm-wayland: frame failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: frame failed: {error}");
     }
     // The first submit has now bound and presented the surface. One query decides whether the
     // swapchain can take damage at all; a refusal is latched by `note_winit_buffer_age` and never
@@ -1991,7 +1991,7 @@ fn render_into(
     if scene_dirty || cached.is_none() {
         refresh_desktop_backdrop(state, backend.renderer(), size)?;
         if let Err(error) = refresh_dock_backdrops(state, backend.renderer()) {
-            eprintln!("flamewm-wayland: dock backdrop failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: dock backdrop failed: {error}");
         }
     }
     lap.mark(stage_timers::Stage::DesktopBackdrop);
@@ -2206,7 +2206,9 @@ fn render_into(
         state.colour_program = Some(match crate::colour_pass::compile(backend.renderer()) {
             Ok(program) => Ok(program),
             Err(error) => {
-                eprintln!("flamewm-wayland: colour filter shader failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: colour filter shader failed: {error}"
+                );
                 Err(())
             }
         });
@@ -2598,7 +2600,7 @@ pub fn serve_screencopy_frame<E: RenderElement<GlowRenderer>>(
             if let Some(group) = waiting.take() {
                 if screencopy_diag() {
                     let (r, g, b, lit) = readback_summary(rgba);
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-screencopy-diag: output={} size={width}x{height} copies={copies} \
                          overlay_cursor={overlay_cursor} cursor_prefix={cursor_len} \
                          elements={} drawn={} mean_rgb={r},{g},{b} lit={lit:.4}",
@@ -2611,7 +2613,7 @@ pub fn serve_screencopy_frame<E: RenderElement<GlowRenderer>>(
             }
         });
         if let Err(error) = readback {
-            eprintln!("flamewm-wayland: screencopy readback failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: screencopy readback failed: {error}");
             if let Some(group) = waiting.take() {
                 crate::screencopy::fail(group);
             }
@@ -3037,7 +3039,7 @@ fn write_ppm(
         }
     }
     std::fs::write(path, out)?;
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: wrote frame {}x{} to {}",
         size.w,
         size.h,

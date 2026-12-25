@@ -94,7 +94,7 @@ pub(crate) fn install_from_env(state: &mut State) {
                 add(state, index + 1, spec);
             }
             sync_layout(state);
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: debug virtual outputs {}",
                 state
                     .layout_outputs
@@ -104,7 +104,9 @@ pub(crate) fn install_from_env(state: &mut State) {
                     .join(",")
             );
         }
-        Err(error) => eprintln!("flamewm-wayland: {VIRTUAL_OUTPUTS_ENV} ignored: {error}"),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("flamewm-wayland: {VIRTUAL_OUTPUTS_ENV} ignored: {error}")
+        }
     }
 }
 
@@ -147,7 +149,9 @@ pub(crate) fn poll_removal(state: &mut State) {
     let flag = flag.clone();
     let _ = std::fs::remove_file(&flag);
     let Some((out, global)) = state.debug_outputs.entries.pop() else {
-        eprintln!("flamewm-wayland: debug remove requested with no virtual output");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: debug remove requested with no virtual output"
+        );
         return;
     };
     let name = out.name();
@@ -155,7 +159,7 @@ pub(crate) fn poll_removal(state: &mut State) {
     state.forget_lock_output(&name);
     // `output_handles` still holds the removed handle, so `sync_layout` retires it.
     sync_layout(state);
-    eprintln!("flamewm-wayland: debug virtual output {name} removed");
+    flamewm_api::diag_eprintln!("flamewm-wayland: debug virtual output {name} removed");
 }
 
 /// Makes the layout state match the live virtual outputs. Removed outputs are retired first, while

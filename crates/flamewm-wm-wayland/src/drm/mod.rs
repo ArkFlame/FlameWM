@@ -1456,7 +1456,7 @@ fn presented_cursor_change(state: CursorChange) -> CursorChange {
 fn note_overlay_scanout_requested() {
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm: FLAMEWM_OVERLAY_SCANOUT=1: overlay-plane scanout requested \
              (TEST_ONLY, KMS acceptance unverified)"
         );
@@ -1490,7 +1490,7 @@ fn demote_cursor_plane(out: &mut OutputSurface) {
         out.cursor_verdict = cursor_plane::CursorPlaneVerdict::Software {
             reason: "atomic-refusal",
         };
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: cursor plane demoted on {} after repeated atomic refusal",
             out.output.name()
         );
@@ -2406,7 +2406,7 @@ fn submit_held_frame(d: &mut Drm, index: usize, drm: &Rc<RefCell<Drm>>) -> bool 
                     }
                     _ => out.frames.defer_sync(0, &out.flips),
                 }
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: held frame not queued on {} errno={errno:?} action={action:?}: {error}",
                     out.output.name()
                 );
@@ -2495,7 +2495,7 @@ fn arm_hung_fence_guard(
                     if let Some(watch) = out.render_watch.take() {
                         d.handle.remove(watch);
                         out.render_fence.cancel();
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: render fence unsignaled after {}ms on {}; repainting once, held frame dropped (no device reset)",
                             HUNG_FENCE_GUARD.as_millis(),
                             out.output.name()
@@ -2518,7 +2518,7 @@ fn arm_hung_fence_guard(
             if let Some(watch) = out.render_watch.take() {
                 handle.remove(watch);
                 out.render_fence.cancel();
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: hung-fence guard unavailable on {}: {error}; repainting once, held frame dropped (no device reset)",
                     out.output.name()
                 );
@@ -2582,7 +2582,7 @@ fn arm_fence_repaint(
             // repaint would be stranded: a later scene-skipped paint could clear `dirty` with
             // nothing left to re-plan it. Hand the repaint to the bounded retry instead, as the
             // fence-watch arm does when its source cannot be inserted.
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: fence repaint timer unavailable on {}: {error}; bounded retry owes the repaint",
                 out.output.name()
             );
@@ -2617,7 +2617,9 @@ fn arm_stall_watchdog(
         move |_, (), state| on_pageflip_stall(state, &again, crtc, generation),
     ) {
         Ok(token) => out.stall_token = Some(token),
-        Err(error) => eprintln!("flamewm-wayland: pageflip watchdog could not be armed: {error}"),
+        Err(error) => flamewm_api::diag_eprintln!(
+            "flamewm-wayland: pageflip watchdog could not be armed: {error}"
+        ),
     }
 }
 
@@ -2743,7 +2745,9 @@ impl Drm {
         // The device reset disables every plane, so held frames of all outputs die with it.
         self.cancel_all_fence_watches();
         if let Err(error) = self.device.reset_state() {
-            eprintln!("flamewm-wayland: retry escalation device reset failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: retry escalation device reset failed: {error}"
+            );
         }
         // Every watch is gone, so an output whose held frame died must be owed a fresh render.
         for other in &mut self.surfaces {
@@ -2767,12 +2771,14 @@ impl Drm {
         // A watched frame of the reset state must never be submitted after the reset.
         cancel_fence_watch(&self.handle, out);
         if let Err(error) = out.compositor.reset_state() {
-            eprintln!("flamewm-wayland: retry escalation reset failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: retry escalation reset failed: {error}");
         }
         if let Some(good) = out.rollback.abandon()
             && let Err(error) = out.compositor.use_mode(good.mode)
         {
-            eprintln!("flamewm-wayland: retry escalation use_mode failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: retry escalation use_mode failed: {error}"
+            );
         }
         stage_line(Stage::Drm, StageStatus::Fail, "render_retry_exhausted");
     }
@@ -3625,12 +3631,16 @@ impl Drm {
                         if let Err(error) =
                             render::refresh_desktop_backdrop(state, &mut self.renderer, output_size)
                         {
-                            eprintln!("flamewm-wayland: desktop backdrop failed: {error}");
+                            flamewm_api::diag_eprintln!(
+                                "flamewm-wayland: desktop backdrop failed: {error}"
+                            );
                         }
                         if let Err(error) =
                             render::refresh_dock_backdrops(state, &mut self.renderer)
                         {
-                            eprintln!("flamewm-wayland: dock backdrop failed: {error}");
+                            flamewm_api::diag_eprintln!(
+                                "flamewm-wayland: dock backdrop failed: {error}"
+                            );
                         }
                         let cursor_len = cursor.len();
                         let mut elements = cursor;
@@ -3709,7 +3719,7 @@ impl Drm {
         if let Some(path) = state.dump.take() {
             let size = state.physical_output_size();
             let Some(first) = self.surfaces.first() else {
-                eprintln!("flamewm-wayland: dump skipped: no output surface");
+                flamewm_api::diag_eprintln!("flamewm-wayland: dump skipped: no output surface");
                 return;
             };
             match render::dump_offscreen(&mut self.renderer, &first.output, elements, size, &path) {
@@ -3719,7 +3729,9 @@ impl Drm {
                         state.loop_signal.stop();
                     }
                 }
-                Err(error) => eprintln!("flamewm-wayland: frame dump failed: {error}"),
+                Err(error) => {
+                    flamewm_api::diag_eprintln!("flamewm-wayland: frame dump failed: {error}")
+                }
             }
         }
 
@@ -3732,7 +3744,7 @@ impl Drm {
             // before us rather than an unusable output, so the device state is reset and the pass
             // is repeated once, exactly like anvil's `render_surface`. It cannot loop: the second
             // pass either succeeds or hands the output to the bounded retry below.
-            eprintln!("flamewm-wayland: retry detail=device-reset");
+            flamewm_api::diag_eprintln!("flamewm-wayland: retry detail=device-reset");
             match self.device.reset_state() {
                 Ok(()) => {
                     // Every flip of the old atomic state is stale: fence its generation so a late
@@ -3756,7 +3768,7 @@ impl Drm {
                         // A held fence frame belongs to the old atomic state: cancel its watch first.
                         cancel_fence_watch(&self.handle, out);
                         if let Err(error) = out.compositor.reset_state() {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-wayland: reset failed on {}: {error}",
                                 out.output.name()
                             );
@@ -3778,7 +3790,9 @@ impl Drm {
                         }
                     }
                 }
-                Err(error) => eprintln!("flamewm-wayland: device reset failed: {error}"),
+                Err(error) => {
+                    flamewm_api::diag_eprintln!("flamewm-wayland: device reset failed: {error}")
+                }
             }
         }
 
@@ -3913,7 +3927,9 @@ impl Drm {
                     RETRY_IDLE_FALLBACK_USED.set(false);
                 }
                 Err(error) => {
-                    eprintln!("flamewm-wayland: retry timer could not be armed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: retry timer could not be armed: {error}"
+                    );
                     self.retry_scheduled = false;
                     // The debt is still owed but nothing is armed to repay it. Mirror the
                     // fence-repaint fallback: an idle callback needs no new source and runs
@@ -3987,7 +4003,7 @@ impl Drm {
         remember_snap_outputs(snap_after);
         let stats_after = presentation_stats();
         if presentation_worth_logging(&stats_before, &stats_after) {
-            eprintln!("{}", presentation_line(&stats_after));
+            flamewm_api::diag_eprintln!("{}", presentation_line(&stats_after));
         }
     }
 
@@ -3997,8 +4013,10 @@ impl Drm {
             return;
         }
         match closed {
-            Some(detail) => eprintln!("flamewm-wayland: render gate closed detail={detail}"),
-            None => eprintln!("flamewm-wayland: render gate open"),
+            Some(detail) => {
+                flamewm_api::diag_eprintln!("flamewm-wayland: render gate closed detail={detail}")
+            }
+            None => flamewm_api::diag_eprintln!("flamewm-wayland: render gate open"),
         }
         self.gate = closed;
     }
@@ -4210,7 +4228,7 @@ impl Drm {
                     // Logged once per output; the toggle is still attempted on later passes.
                     Err(error) => {
                         if out.vrr_retry.first_toggle_failure() {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-wayland: vrr {} failed on {}: {error}",
                                 want_vrr,
                                 out.output.name()
@@ -4373,7 +4391,7 @@ impl Drm {
                                         }
                                         Err(error) => {
                                             // No loop source: the bounded retry repaints this output instead.
-                                            eprintln!(
+                                            flamewm_api::diag_eprintln!(
                                                 "flamewm-wayland: render fence watch not armed on {}: {error}",
                                                 out.output.name()
                                             );
@@ -4502,14 +4520,13 @@ impl Drm {
                                                 // VT not master or a refused commit: skip the frame, keep the output.
                                                 _ => out.frames.defer_sync(0, &out.flips),
                                             }
-                                            // One line per run of `EACCES` (VT away): the wait is expected, not news
-                                            // on every frame. Every other refusal logs as before.
-                                            let log_it = action
-                                                != commit_errno::CommitAction::NotMaster
-                                                || commit_errno::take_not_master_log();
-                                            if log_it {
-                                                eprintln!(
-                                                    "flamewm-wayland: commit errno={errno:?} action={action:?} output={}",
+                                            // Logging is throttled (`take_commit_log`): one line per run of `EACCES`
+                                            // (VT away), at most one per second for every other refusal. The
+                                            // action above is never throttled; only the lines are.
+                                            let logged = commit_errno::take_commit_log(action);
+                                            if let Some(skipped) = logged {
+                                                flamewm_api::diag_eprintln!(
+                                                    "flamewm-wayland: commit errno={errno:?} action={action:?} output={} skipped={skipped}",
                                                     out.output.name()
                                                 );
                                             }
@@ -4517,8 +4534,8 @@ impl Drm {
                                                 "queue_frame {}: {error}",
                                                 out.output.name()
                                             ));
-                                            if log_it {
-                                                eprintln!(
+                                            if logged.is_some() {
+                                                flamewm_api::diag_eprintln!(
                                                     "flamewm-wayland: queue_frame failed on {}: {error}",
                                                     out.output.name()
                                                 );
@@ -4551,7 +4568,7 @@ impl Drm {
                                         out.failed_scanout.record(key, now);
                                     }
                                 }
-                                eprintln!(
+                                flamewm_api::diag_eprintln!(
                                     "flamewm-wayland: render rejected on {} detail=test-failed",
                                     out.output.name()
                                 );
@@ -4560,7 +4577,7 @@ impl Drm {
                             }
                             out.frames.fail();
                             last_error = Some(format!("render {}: {error}", out.output.name()));
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-wayland: render failed on {}: {error}",
                                 out.output.name()
                             );
@@ -4594,7 +4611,7 @@ impl Drm {
                             // Once per output: names the copy route; smithay INFO lines say which.
                             if !out.offload_copy_logged {
                                 out.offload_copy_logged = true;
-                                eprintln!(
+                                flamewm_api::diag_eprintln!(
                                     "flamewm-wayland: offload copy output={} render_node={render} \
                                      copy_format={copy:?} detail=see \
                                      smithay::backend::renderer::multigpu INFO lines \
@@ -4605,7 +4622,9 @@ impl Drm {
                         }
                     }
                     Some(Err(error)) => {
-                        eprintln!("flamewm-wayland: multi_gpu renderer failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-wayland: multi_gpu renderer failed: {error}"
+                        );
                         offload_failed = true;
                     }
                     None => {}
@@ -4680,13 +4699,13 @@ impl Drm {
         // hardware diagnosis depends on.
         if deferred > 0 && !self.sync_defer_logged {
             self.sync_defer_logged = true;
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: frame sync detail=deferred outputs={deferred} detail=not_queued"
             );
         }
         if wedged > 0 && !self.sync_fail_logged {
             self.sync_fail_logged = true;
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: frame sync detail=wedged outputs={wedged} detail=needs_retry"
             );
         }
@@ -4710,7 +4729,7 @@ impl Drm {
             return;
         }
         self.timing.queue_ms = self.first_frame.queued_ms();
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: first frame queued on {} crtc={crtc} detail=not_presented",
             self.gpu_name
         );
@@ -4733,9 +4752,11 @@ impl Drm {
         self.timing.present_ms = self.first_frame.presented_ms();
         if let Some(token) = self.first_frame_deadline.take() {
             self.handle.remove(token);
-            eprintln!("flamewm-wayland: first frame presented, startup deadline cancelled");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: first frame presented, startup deadline cancelled"
+            );
         }
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: first frame presented gpu={} crtc={crtc} t={}ms",
             self.gpu_name,
             elapsed_ms()
@@ -4764,7 +4785,9 @@ impl Drm {
         ) {
             Ok(token) => self.first_frame_deadline = Some(token),
             Err(error) => {
-                eprintln!("flamewm-wayland: first-frame deadline could not be armed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: first-frame deadline could not be armed: {error}"
+                );
             }
         }
     }
@@ -4789,7 +4812,7 @@ impl Drm {
                     return;
                 }
                 Err(error) => {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-wayland: libinput thread not started ({error}); in-loop input"
                     );
                 }
@@ -4849,7 +4872,7 @@ impl Drm {
                 slow_frame::note_dispatch("input", started.elapsed());
             })
         {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: input source registration failed: {error}; releasing the seat"
             );
             if let Some(libinput) = self.libinput.as_mut() {
@@ -4870,7 +4893,7 @@ impl Drm {
     fn schedule_input_retry(&mut self, drm: &Rc<RefCell<Drm>>) {
         self.input_failures += 1;
         let Some(delay) = input_retry_delay(self.input_failures) else {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: libinput seat assignment failed {} times; input stays off for this session",
                 self.input_failures
             );
@@ -4884,12 +4907,14 @@ impl Drm {
                     // for the current callback; if it is busy the retry is skipped and reported.
                     match again.try_borrow_mut() {
                         Ok(mut d) => d.start_input(&again, state.pointer_controls),
-                        Err(_) => eprintln!("flamewm-wayland: input retry skipped: drm busy"),
+                        Err(_) => flamewm_api::diag_eprintln!(
+                            "flamewm-wayland: input retry skipped: drm busy"
+                        ),
                     }
                     TimeoutAction::Drop
                 })
         {
-            eprintln!("flamewm-wayland: input retry could not be armed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: input retry could not be armed: {error}");
         }
     }
 
@@ -4905,7 +4930,7 @@ impl Drm {
             return;
         };
         if libinput.resume().is_err() {
-            eprintln!("flamewm-wayland: libinput resume failed");
+            flamewm_api::diag_eprintln!("flamewm-wayland: libinput resume failed");
         }
     }
 
@@ -4959,7 +4984,7 @@ impl Drm {
                 Err(error) => {
                     if !out.submit_error_logged {
                         out.submit_error_logged = true;
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: frame_submitted failed on {}: {error}",
                             out.output.name()
                         );
@@ -4996,7 +5021,7 @@ impl Drm {
                 &skips,
             );
             if sync::early_callback_log_due() {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: early frame callbacks sent output={} rect_w={}",
                     self.surfaces[index].output.name(),
                     rect.w
@@ -5051,7 +5076,7 @@ impl Drm {
                     apply_mode_geometry(self, state, index, mode);
                     let stored = self.surfaces[index].output.current_mode();
                     if stored != Some(mode) {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: output {} geometry did not reconcile to {}x{}@{} (stored {:?})",
                             self.surfaces[index].output.name(),
                             mode.size.w,
@@ -5095,7 +5120,7 @@ impl Drm {
                 // The reset invalidates the held fence frame: cancel its watch before the reset.
                 cancel_fence_watch(&self.handle, out);
                 if let Err(error) = out.compositor.reset_state() {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-wayland: reset_state failed on {}: {error}",
                         out.output.name()
                     );
@@ -5197,7 +5222,9 @@ impl Drm {
                 TimeoutAction::Drop
             }) {
             Ok(token) => self.surfaces[index].refresh_token = Some(token),
-            Err(error) => eprintln!("flamewm-wayland: cursor refresh timer unavailable: {error}"),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-wayland: cursor refresh timer unavailable: {error}"
+            ),
         }
     }
 }

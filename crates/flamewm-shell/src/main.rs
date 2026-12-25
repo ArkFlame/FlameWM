@@ -48,13 +48,13 @@ pub fn main() {
         if let Err(error) = flamewm_shell::quick_controls::run_quick_control_host(
             flamewm_api::paths::workspace_packaged_root(),
         ) {
-            eprintln!("flamewm-quick-control: {error}");
+            flamewm_api::diag_eprintln!("flamewm-quick-control: {error}");
             std::process::exit(1);
         }
         return;
     }
     if let Err(error) = startup::execute() {
-        eprintln!("flamewm-shell: {error}");
+        flamewm_api::diag_eprintln!("flamewm-shell: {error}");
         std::process::exit(1);
     }
 }

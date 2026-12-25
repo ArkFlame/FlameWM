@@ -966,7 +966,9 @@ impl Decorations {
     pub(super) fn clip_program(&mut self, renderer: &mut GlowRenderer) -> Option<GlesTexProgram> {
         let cached = self.clip.get_or_insert_with(|| {
             crate::clip::compile(renderer).map_err(|error| {
-                eprintln!("flamewm-wayland: rounded client clip disabled: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: rounded client clip disabled: {error}"
+                );
             })
         });
         cached.clone().ok()

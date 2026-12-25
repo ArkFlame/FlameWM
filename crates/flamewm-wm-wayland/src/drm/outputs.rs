@@ -282,7 +282,7 @@ pub(super) fn sync_blue_light(
         match gamma_commit(device, crtc, gamma, curves.as_ref()) {
             Ok(()) => lut.applied = Some(intensity),
             Err(step) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: blue light LUT not applied to crtc {crtc:?} (step {step}); \
                      using the veil on this output",
                 );
@@ -375,7 +375,7 @@ pub(super) fn commit_power(drm: &mut Drm, state: &mut State) {
                         && out.flips.is_empty()
                         && let Err(error) = out.compositor.reset_state()
                     {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: power wake reset failed on {}: {error}",
                             out.output.name()
                         );
@@ -457,7 +457,7 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
         if let Some(global) = gone.global {
             state.display.remove_global::<State>(global);
         }
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: output {} disconnected",
             gone.output.name()
         );
@@ -545,7 +545,7 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
         loop {
             match build_output(d, state, conn, crtc, mode, &info) {
                 Ok(out) => {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-wayland: output {} {}x{}",
                         out.output.name(),
                         i32::from(mode.size().0),
@@ -583,7 +583,7 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                             skip_connector(&d.device, conn, &format!("setup {error}"));
                             break;
                         };
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: output {} mode {}x{}@{} rejected, trying {}x{}@{}",
                             info.interface_id(),
                             i32::from(mode.size().0),
@@ -597,7 +597,9 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                         attempt = 0;
                     }
                     attempt += 1;
-                    eprintln!("flamewm-wayland: output setup retry detail={error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: output setup retry detail={error}"
+                    );
                     // Held frames of the outputs already up die with the device reset below.
                     d.cancel_all_fence_watches();
                     if let Err(error) = d.device.reset_state() {
@@ -609,7 +611,7 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                     for out in &mut d.surfaces {
                         out.frames.wake(&mut out.flips);
                         if let Err(error) = out.compositor.reset_state() {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-wayland: reset failed on {}: {error}",
                                 out.output.name()
                             );
@@ -690,7 +692,7 @@ fn reconcile_present_output(d: &mut Drm, state: &mut State, index: usize) {
         }
     }
     let Some(drm_mode) = accepted else {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: output {} mode reconcile rejected",
             d.surfaces[index].output.name()
         );
@@ -897,7 +899,7 @@ pub(super) fn build_output(
     mode: DrmMode,
     info: &connector::Info,
 ) -> Result<OutputSurface, Box<dyn Error>> {
-    eprintln!("flamewm-wayland: init phase=create_surface");
+    flamewm_api::diag_eprintln!("flamewm-wayland: init phase=create_surface");
     let surface = d.device.create_surface(crtc, mode, &[conn])?;
     let drm_mode = mode;
     let mode = presentation_mode(mode);
@@ -977,7 +979,7 @@ pub(super) fn build_output(
     // Anvil disables overlay planes on NVIDIA: using them there breaks the atomic commit and the
     // first frame never reaches the panel. Dropping them costs one extra composition, not correctness.
     let nvidia = is_nvidia(&d.device);
-    eprintln!("flamewm-wayland: init phase=compositor");
+    flamewm_api::diag_eprintln!("flamewm-wayland: init phase=compositor");
     // One format per `DrmCompositor::new`, so each failure is visible and its resources are gone before
     // the next format. The first surface is reused for the first format, so a format that works first
     // costs nothing extra; later formats get a fresh surface.
@@ -1033,9 +1035,10 @@ pub(super) fn build_output(
             })
         },
         |rung, failure| {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: init phase=compositor format={:?} modifiers={:?} status=fail detail={failure}",
-                rung.format, rung.modifiers
+                rung.format,
+                rung.modifiers
             );
         },
     );
@@ -1065,9 +1068,10 @@ pub(super) fn build_output(
             return Err(format!("no scanout format works on the primary plane ({detail})").into());
         }
     };
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: init phase=compositor format={:?} modifiers={:?} status=ok",
-        rung.format, rung.modifiers
+        rung.format,
+        rung.modifiers
     );
     // Nothing is on this CRTC yet, whatever state the previous DRM master (firmware, fbcon, a login
     // screen) left on it. `reset_state` re-reads the CRTC and forces `render_frame` to report a
@@ -1076,7 +1080,7 @@ pub(super) fn build_output(
     // with `is_empty` results and never queue (`no_first_queue`). It touches only the surface state.
     let mut compositor = compositor;
     if let Err(error) = compositor.reset_state() {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: init phase=compositor reset_state failed on {}: {error}",
             output.name()
         );
@@ -1101,7 +1105,9 @@ pub(super) fn build_output(
     match crate::dmabuf::install_scanout_feedback(&d.renderer, d.primary_dev, scanout, identity) {
         Ok(true) => {}
         Ok(false) => {} // Not debounced yet: keep the default global feedback.
-        Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("flamewm-wayland: scanout feedback unavailable: {error}")
+        }
     }
     // The pointer path is decided once, by the first output that comes up: its cursor plane (if any)
     // decides hardware, `FLAMEWM_CURSOR` overrides. Logged once so the path is visible at startup.
@@ -1136,7 +1142,7 @@ pub(super) fn build_output(
         )
         .is_some()
     {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: cursor output={} path={} reason={cursor_reason} cursor_planes={cursor_planes}",
             output.name(),
             cursor_path.label(),
@@ -1288,7 +1294,9 @@ pub(super) fn refresh_scanout_feedback(d: &Drm) {
         {
             // `false` keeps the default feedback until debounce completes.
             Ok(true | false) => {}
-            Err(error) => eprintln!("flamewm-wayland: scanout feedback unavailable: {error}"),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-wayland: scanout feedback unavailable: {error}"
+            ),
         }
         // Offload writes the same per-output slot, so it is installed right after this output's
         // scanout snapshot, the order the single-output path always used.
@@ -1340,7 +1348,9 @@ fn install_offload_feedback(d: &Drm, out: &OutputSurface, identity: ScanoutOutpu
         identity,
     ) {
         Ok(_) => {}
-        Err(error) => eprintln!("flamewm-wayland: offload feedback unavailable: {error}"),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("flamewm-wayland: offload feedback unavailable: {error}")
+        }
     }
 }
 

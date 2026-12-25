@@ -340,7 +340,9 @@ impl Service {
                 });
         match inserted {
             Ok(token) => self.blue_light_wake.set(Some(token)),
-            Err(error) => eprintln!("flamewm-wayland: blue light wake could not be armed: {error}"),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-wayland: blue light wake could not be armed: {error}"
+            ),
         }
     }
 
@@ -470,7 +472,9 @@ impl Service {
         .to_owned();
         if state.keyboard_layout != layout {
             if let Err(error) = crate::input::apply_keyboard_layout(state, &layout) {
-                eprintln!("flamewm-wayland: keyboardLayout={layout} not applied: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: keyboardLayout={layout} not applied: {error}"
+                );
             }
             state.keyboard_layout = layout;
         }

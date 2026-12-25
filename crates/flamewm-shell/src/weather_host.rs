@@ -134,7 +134,9 @@ pub fn spawn_worker<T: Send + 'static>(
     if spawned.is_err() {
         static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         if WARNED.set(()).is_ok() {
-            eprintln!("flamewm-shell: {name} worker could not start; that feature stays offline");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: {name} worker could not start; that feature stays offline"
+            );
         }
     }
     rx

@@ -26,7 +26,7 @@ pub(super) fn kept_fd_resume(
         // and give a previously failed output a fresh attempt.
         out.blue_light = super::gamma::BlueLightLut::default();
         if let Err(error) = out.compositor.reset_state() {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: reset failed on {}: {error}",
                 out.output.name()
             );
@@ -43,7 +43,7 @@ pub(super) fn kept_fd_resume(
             Err(error) => {
                 out.vrr_exit_left = 0;
                 out.vrr_enabled = out.compositor.vrr_enabled();
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: vrr reset failed on {}: {error}",
                     out.output.name()
                 );
@@ -89,14 +89,18 @@ pub(super) fn resume_device(
     let rdev = match device::device_rdev(&fd) {
         Ok(rdev) => rdev,
         Err(error) => {
-            eprintln!("flamewm-wayland: resume {major}:{minor} detail=fstat-failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: resume {major}:{minor} detail=fstat-failed: {error}"
+            );
             return;
         }
     };
     if rdev != drm.borrow().primary_dev {
         // Not leaked and not dropped silently: logind resumed a device this backend does not own,
         // so the descriptor is simply released here.
-        eprintln!("flamewm-wayland: resume {major}:{minor} detail=not-primary-device released");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: resume {major}:{minor} detail=not-primary-device released"
+        );
         return;
     }
     let kept = {
@@ -104,13 +108,17 @@ pub(super) fn resume_device(
         match kept_fd_resume(&mut d, state, drm) {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("flamewm-wayland: resume detail=kept-fd-failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: resume detail=kept-fd-failed: {error}"
+                );
                 false
             }
         }
     };
     if kept {
-        eprintln!("flamewm-wayland: resume {major}:{minor} detail=kept-fd duplicate-fd-closed");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: resume {major}:{minor} detail=kept-fd duplicate-fd-closed"
+        );
         stage_line(Stage::Drm, StageStatus::Ok, "resume kept-fd");
         render_all(state, drm);
         return;
@@ -122,7 +130,7 @@ pub(super) fn resume_device(
         }
         Err(error) => {
             stage_line(Stage::Drm, StageStatus::Fail, "resume rebuilt");
-            eprintln!("flamewm-wayland: device rebuild failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: device rebuild failed: {error}");
         }
     }
 }
@@ -186,7 +194,7 @@ fn rebuild_attempt(
         let generation = d.gpu.invalidate();
         d.render_nodes.clear();
         d.surface_signature = 0;
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: multi_gpu teardown detail=device-rebuild generation={generation}"
         );
     }
@@ -257,7 +265,7 @@ fn arm_rebuild_retry(drm: &Rc<RefCell<Drm>>, fd: OwnedFd, failed: u32) {
         d.handle.clone()
     };
     let Some(delay) = kept_fd_retry_delay(failed) else {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: ERROR device rebuild failed {failed} times; the display stays paused until \
              a VT switch back to this session delivers a resume"
         );
@@ -276,14 +284,16 @@ fn arm_rebuild_retry(drm: &Rc<RefCell<Drm>>, fd: OwnedFd, failed: u32) {
             let mut d = drm.borrow_mut();
             d.retry_token = Some(token);
             d.retry_scheduled = true;
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: device rebuild retry in {}ms detail=attempt={}",
                 delay.as_millis(),
                 failed + 1
             );
         }
         Err(error) => {
-            eprintln!("flamewm-wayland: device rebuild retry could not be armed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: device rebuild retry could not be armed: {error}"
+            );
         }
     }
 }
@@ -300,7 +310,7 @@ fn on_rebuild_retry(state: &mut State, drm: &Rc<RefCell<Drm>>, fd: OwnedFd, fail
             return;
         }
         if !d.session.is_active() {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: device rebuild retry attempt={attempt} skipped: session not active"
             );
             return;
@@ -308,12 +318,16 @@ fn on_rebuild_retry(state: &mut State, drm: &Rc<RefCell<Drm>>, fd: OwnedFd, fail
     }
     match rebuild_attempt(state, drm, &fd) {
         Ok(()) => {
-            eprintln!("flamewm-wayland: resume rebuilt detail=retry attempt={attempt}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: resume rebuilt detail=retry attempt={attempt}"
+            );
             stage_line(Stage::Drm, StageStatus::Ok, "resume rebuilt");
             render_all(state, drm);
         }
         Err(error) => {
-            eprintln!("flamewm-wayland: device rebuild retry attempt={attempt} failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: device rebuild retry attempt={attempt} failed: {error}"
+            );
             arm_rebuild_retry(drm, fd, attempt);
         }
     }

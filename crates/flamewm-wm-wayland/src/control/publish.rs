@@ -92,14 +92,14 @@ impl Service {
             .server
             .emit_signal_owned(ControlSignal::SystemSnapshotChanged { snapshot })
         {
-            eprintln!("flamewm-wayland: system signal failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: system signal failed: {error}");
             sent = false;
         }
         if let Err(error) = self
             .server
             .emit_signal_owned(ControlSignal::SystemChanged { revision })
         {
-            eprintln!("flamewm-wayland: system revision signal failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: system revision signal failed: {error}");
             sent = false;
         }
         restore_on_error(&self.published_system, before, sent);
@@ -138,7 +138,7 @@ impl Service {
         let mut host = self.host.borrow_mut();
         if self.display_engine_revision.get() != Some(engine_revision) {
             if let Err(error) = host.display_snapshot() {
-                eprintln!("flamewm-wayland: display refresh failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: display refresh failed: {error}");
                 self.publish_pending.set(true);
                 return false;
             }
@@ -155,7 +155,9 @@ impl Service {
         let panels_moved = match host.resync_panels_for_displays(&snapshot) {
             Ok(changed) => changed,
             Err(error) => {
-                eprintln!("flamewm-wayland: display panel resync failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: display panel resync failed: {error}"
+                );
                 self.publish_pending.set(true);
                 return false;
             }
@@ -167,7 +169,7 @@ impl Service {
         {
             Ok(()) => self.published_display_revision.set(Some(revision)),
             Err(error) => {
-                eprintln!("flamewm-wayland: display signal failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: display signal failed: {error}");
                 self.publish_pending.set(true);
             }
         }
@@ -178,7 +180,7 @@ impl Service {
     /// wake, including the runner's ping, so an unchanged verdict costs one atomic swap.
     pub(super) fn sync_resource_status(&self) {
         if let Err(error) = self.server.sync_resource_status() {
-            eprintln!("flamewm-wayland: resource status signal failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: resource status signal failed: {error}");
         }
     }
 
@@ -241,7 +243,7 @@ impl Service {
         {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("flamewm-wayland: windows signal failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: windows signal failed: {error}");
                 false
             }
         };
@@ -309,14 +311,14 @@ impl Service {
             .server
             .emit_signal_owned(ControlSignal::WorkspacesSnapshotChanged { snapshot })
         {
-            eprintln!("flamewm-wayland: workspace signal failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: workspace signal failed: {error}");
             sent = false;
         }
         if let Err(error) = self
             .server
             .emit_signal_owned(ControlSignal::WorkspacesChanged { revision })
         {
-            eprintln!("flamewm-wayland: workspace signal failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: workspace signal failed: {error}");
             sent = false;
         }
         restore_on_error(&self.published_workspaces, before, sent);
@@ -335,7 +337,7 @@ impl Service {
         {
             let mut host = self.host.borrow_mut();
             if let Err(error) = host.refresh_windows() {
-                eprintln!("flamewm-wayland: window refresh failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: window refresh failed: {error}");
                 return;
             }
         }
@@ -374,7 +376,7 @@ impl Service {
         {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("flamewm-wayland: panels signal failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: panels signal failed: {error}");
                 false
             }
         };

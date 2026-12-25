@@ -249,7 +249,9 @@ pub fn enqueue_action(
 ) -> Option<u64> {
     let Some(dispatcher) = dispatcher else {
         action_fail_counter().increment();
-        eprintln!("flamewm-shell: mutation dropped: no control dispatcher (action unavailable)");
+        flamewm_api::diag_eprintln!(
+            "flamewm-shell: mutation dropped: no control dispatcher (action unavailable)"
+        );
         return None;
     };
     enqueue_on_queue(dispatcher.queue(), request)
@@ -265,7 +267,10 @@ pub fn enqueue_on_queue(queue: &Arc<ControlMutationQueue>, request: ControlReque
         }
         Err(error) => {
             action_fail_counter().increment();
-            eprintln!("flamewm-shell: mutation enqueue failed: {}", error.message);
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: mutation enqueue failed: {}",
+                error.message
+            );
             None
         }
     }
@@ -371,9 +376,10 @@ pub fn drain_results_with_settings(
             Ok(_) => result_ok_counter().increment(),
             Err(error) => {
                 result_err_counter().increment();
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-shell: mutation {} failed: {}",
-                    result.id, error.message
+                    result.id,
+                    error.message
                 );
             }
         }

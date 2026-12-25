@@ -291,7 +291,9 @@ impl Bus for SystemBus {
             move |(major, minor, kind): (u32, u32, String), _, _| {
                 match PauseKind::from_signal(&kind) {
                     Some(kind) => pause_queue.push(Event::Pause { major, minor, kind }),
-                    None => eprintln!("flamewm-wayland: unknown PauseDevice kind {kind}"),
+                    None => flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: unknown PauseDevice kind {kind}"
+                    ),
                 }
                 true
             },
@@ -330,7 +332,9 @@ impl Bus for SystemBus {
         self.conn
             .add_match(rule, move |(starting,): (bool,), _, _| {
                 let event = SleepEvent::from_signal(starting);
-                eprintln!("flamewm-wayland: logind PrepareForSleep detail={event:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: logind PrepareForSleep detail={event:?}"
+                );
                 queue.push(event);
                 true
             })?;

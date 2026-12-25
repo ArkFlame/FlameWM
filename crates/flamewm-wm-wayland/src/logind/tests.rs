@@ -1014,7 +1014,7 @@ mod real_bus {
     #[test]
     fn system_bus_exposes_a_watch_descriptor_on_a_real_daemon() {
         let Some((_daemon, address)) = daemon() else {
-            eprintln!("dbus-daemon unavailable: real-bus regression skipped");
+            flamewm_api::diag_eprintln!("dbus-daemon unavailable: real-bus regression skipped");
             return;
         };
         let mut channel = Channel::open_private(&address).expect("open private bus");
@@ -1047,7 +1047,7 @@ mod real_bus {
         use std::time::Duration;
 
         let Some((_daemon, address)) = daemon() else {
-            eprintln!("dbus-daemon unavailable: real-bus regression skipped");
+            flamewm_api::diag_eprintln!("dbus-daemon unavailable: real-bus regression skipped");
             return;
         };
         let bus = SystemBus::from_channel(private_channel(&address)).expect("watchable bus");
@@ -1084,7 +1084,7 @@ mod real_bus {
     #[test]
     fn dead_daemon_is_a_typed_bus_failure() {
         let Some((daemon, address)) = daemon() else {
-            eprintln!("dbus-daemon unavailable: real-bus regression skipped");
+            flamewm_api::diag_eprintln!("dbus-daemon unavailable: real-bus regression skipped");
             return;
         };
         let bus = SystemBus::from_channel(private_channel(&address)).expect("watchable bus");
@@ -1102,7 +1102,7 @@ mod real_bus {
         use std::time::{Duration, Instant};
 
         let Some((_daemon, address)) = daemon() else {
-            eprintln!("dbus-daemon unavailable: real-bus regression skipped");
+            flamewm_api::diag_eprintln!("dbus-daemon unavailable: real-bus regression skipped");
             return;
         };
         let session = "/org/freedesktop/login1/session/_3";

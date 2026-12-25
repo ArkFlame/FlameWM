@@ -1233,7 +1233,7 @@ pub(crate) fn log_scoped_fallback_once(reason: ScopedFallback) {
                 "scoped pixel paint: unmanaged surface commit; full scene paint"
             }
         };
-        eprintln!("flamewm-wayland: {text}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: {text}");
     }
 }
 

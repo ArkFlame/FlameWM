@@ -312,7 +312,9 @@ impl ShellLoop {
                 // the flyout layout memo for one nonfatal text write instead of
                 // dropping it again with a second borrow.
                 if let Err(error) = projection::project_start_error(document, error_message) {
-                    eprintln!("flamewm-shell: start error line projection failed: {error:?}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: start error line projection failed: {error:?}"
+                    );
                 }
                 Ok(())
             })?;
@@ -338,9 +340,11 @@ impl ShellLoop {
             return;
         };
         if let Err(error) = self.surfaces.open_start_group_for_output(runtime, &output) {
-            eprintln!("flamewm-shell: start refit failed (nonfatal): {error}");
+            flamewm_api::diag_eprintln!("flamewm-shell: start refit failed (nonfatal): {error}");
         } else if let Err(error) = self.sync_start_flyout(runtime) {
-            eprintln!("flamewm-shell: start flyout refit failed (nonfatal): {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: start flyout refit failed (nonfatal): {error:?}"
+            );
         }
     }
 
@@ -1515,7 +1519,9 @@ impl ShellLoop {
             projection::project_start_error(document, message.as_deref())
         });
         if let Err(error) = result {
-            eprintln!("flamewm-shell: start error line projection failed: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: start error line projection failed: {error:?}"
+            );
         }
     }
 
@@ -1548,7 +1554,9 @@ impl ShellLoop {
         });
         self.surfaces.set_start_motion(slide.is_some());
         if let Err(error) = runtime.set_slide(self.surfaces.start, slide) {
-            eprintln!("flamewm-shell: start slide setup failed (nonfatal): {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: start slide setup failed (nonfatal): {error:?}"
+            );
             let _ = runtime.set_slide(self.surfaces.start, None);
         }
         // Same Start preference and speed for task menu, media, and status popups. Magic Lamp
@@ -1581,7 +1589,9 @@ impl ShellLoop {
             ("usage", self.surfaces.usage),
         ] {
             if let Err(error) = self.set_popup_backdrop_cached(runtime, surface, percents) {
-                eprintln!("flamewm-shell: {name} backdrop failed (nonfatal): {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: {name} backdrop failed (nonfatal): {error:?}"
+                );
             }
         }
     }

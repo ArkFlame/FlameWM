@@ -960,7 +960,7 @@ impl State {
         // Without a keyboard the compositor cannot start, so the saved layout degrades to the default
         // one and only a failure of the default itself is fatal.
         if let Err(error) = seat.add_keyboard(crate::input::saved_xkb_config(), 200, 25) {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: keymap for the saved layout failed ({error}); using the default layout"
             );
             seat.add_keyboard(crate::input::default_xkb_config(), 200, 25)?;
@@ -1167,7 +1167,7 @@ impl State {
                     // A failed launch otherwise leaves no trace; log it under the program's name.
                     let lived = live.started.elapsed();
                     if let Some(report) = process::exit_report(&live.program, status, lived) {
-                        eprintln!("flamewm-wayland: {report}");
+                        flamewm_api::diag_eprintln!("flamewm-wayland: {report}");
                         // Dying within the early window means the launch itself failed: show it.
                         if lived < process::EARLY_EXIT_WINDOW {
                             self.notify_launch_failure(&live.program, &report);
@@ -1185,7 +1185,7 @@ impl State {
                     false
                 }
                 Err(error) => {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-wayland: {} exit status unknown: {error}",
                         live.program
                     );
@@ -2144,7 +2144,9 @@ fn missing_client_compositor_state() -> &'static CompositorClientState {
     static FALLBACK: std::sync::OnceLock<CompositorClientState> = std::sync::OnceLock::new();
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        eprintln!("flamewm-wayland: client without compositor data; using default state");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: client without compositor data; using default state"
+        );
     }
     FALLBACK.get_or_init(CompositorClientState::default)
 }

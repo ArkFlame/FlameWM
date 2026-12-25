@@ -163,7 +163,7 @@ impl StartupTiming {
 
     /// Emits the summary line once (see [`StartupTiming::line`]).
     pub(crate) fn emit(&self) {
-        eprintln!("{}", self.line());
+        flamewm_api::diag_eprintln!("{}", self.line());
     }
 }
 
@@ -244,7 +244,7 @@ pub(crate) fn append_failure_record(
         fallback_taken,
     );
     if let Err(error) = append_record(path, &record) {
-        eprintln!("flamewm-wayland: failure record write failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: failure record write failed: {error}");
     }
 }
 
@@ -332,7 +332,7 @@ pub(crate) fn seat_failure_detail(cause: &dyn std::fmt::Display) -> String {
 /// the wrapper throws its stderr away.
 pub(crate) fn stage_line(stage: Stage, status: StageStatus, detail: &str) {
     REPORTED_STAGES.fetch_or(1u16 << stage.code(), Ordering::Relaxed);
-    eprintln!("{}", stage_text(stage, status, detail));
+    flamewm_api::diag_eprintln!("{}", stage_text(stage, status, detail));
     if status == StageStatus::Fail
         && matches!(
             stage,
@@ -452,7 +452,7 @@ impl tracing::Subscriber for StderrSubscriber {
         }
         let mut visitor = MessageVisitor(String::new());
         event.record(&mut visitor);
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: {}: {}:{}",
             metadata.level(),
             metadata.target(),
@@ -477,7 +477,7 @@ pub(crate) fn install_smithay_logger() {
 
         fn log(&self, record: &log::Record<'_>) {
             if self.enabled(record.metadata()) {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: {}: {}: {}",
                     record.level(),
                     record.target(),

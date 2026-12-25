@@ -148,7 +148,7 @@ pub(crate) fn sync_password_dialog(
                             surface
                         }
                         Err(error) => {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-quick-control: Wi-Fi dialog creation failed: {error}"
                             );
                             return;
@@ -164,7 +164,9 @@ pub(crate) fn sync_password_dialog(
             match open_dialog(runtime, dialog, rect, snapshot) {
                 Ok(()) => surfaces.password_identity = Some(id),
                 Err(error) => {
-                    eprintln!("flamewm-quick-control: Wi-Fi dialog open failed: {error:?}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-quick-control: Wi-Fi dialog open failed: {error:?}"
+                    );
                     let _ = runtime.ungrab_pointer(dialog);
                     let _ = runtime.release_keyboard_focus(dialog);
                     let _ = runtime.hide_now(dialog);
@@ -181,7 +183,9 @@ pub(crate) fn sync_password_dialog(
             if let Err(error) = project_dialog(runtime, dialog, snapshot, surfaces.password_focus)
                 .and_then(|()| runtime.redraw(dialog))
             {
-                eprintln!("flamewm-quick-control: Wi-Fi dialog repaint failed: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-quick-control: Wi-Fi dialog repaint failed: {error:?}"
+                );
             }
         }
     }

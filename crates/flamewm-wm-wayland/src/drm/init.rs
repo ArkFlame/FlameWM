@@ -58,7 +58,9 @@ pub(super) fn init_backend(
                     .into(),
             );
         }
-        eprintln!("flamewm-wayland: logind session detail=waited_for_active_at_init");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: logind session detail=waited_for_active_at_init"
+        );
     }
     let seat = session.seat();
 
@@ -91,11 +93,11 @@ pub(super) fn init_backend(
 
     // 4. EGL display and context on that GBM device.
     let step = Instant::now();
-    eprintln!("flamewm-wayland: init phase=egl_display");
+    flamewm_api::diag_eprintln!("flamewm-wayland: init phase=egl_display");
     // SAFETY: the EGL display is created on the GBM device owned by this compositor and lives as
     // long as the renderer in `Drm`, which is the only user of the context.
     let egl = unsafe { EGLDisplay::new(gbm.clone())? };
-    eprintln!("flamewm-wayland: init phase=egl_context");
+    flamewm_api::diag_eprintln!("flamewm-wayland: init phase=egl_context");
     let context = EGLContext::new(&egl)?;
     timing.egl_ms = step.elapsed().as_millis();
     stage_line(
@@ -125,8 +127,10 @@ pub(super) fn init_backend(
         device::render_api_preference(),
     );
     match decision.as_ref() {
-        Some(decision) => eprintln!("{}", decision.log_line()),
-        None => eprintln!("flamewm-wayland: render_plan none output_card_not_scanning"),
+        Some(decision) => flamewm_api::diag_eprintln!("{}", decision.log_line()),
+        None => flamewm_api::diag_eprintln!(
+            "flamewm-wayland: render_plan none output_card_not_scanning"
+        ),
     }
     let selection = decision
         .as_ref()
@@ -138,7 +142,7 @@ pub(super) fn init_backend(
         // render card only renders. `renderer_split=owed` marks that the startup renderer is still
         // built on the output card (see docs/fusion/hunks/s8-multigpu.md); frames use the pool.
         let plan = allocator::AllocatorPlan::for_selection(selection);
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: gpu_role allocator={} render={} display_only={} renderer_split=owed",
             plan.allocator,
             plan.render,
@@ -155,7 +159,7 @@ pub(super) fn init_backend(
                 selection,
             ) {
                 Ok((built, taken)) => {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-wayland: multi_gpu pool built generation={}",
                         built.generation()
                     );
@@ -163,7 +167,9 @@ pub(super) fn init_backend(
                     render_nodes = taken;
                 }
                 Err(error) => {
-                    eprintln!("flamewm-wayland: multi_gpu pool unavailable: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: multi_gpu pool unavailable: {error}"
+                    );
                     if let Some(decision) = decision.as_mut() {
                         device::recover_render(decision, Failure::Card(plan.render));
                     }
@@ -174,7 +180,7 @@ pub(super) fn init_backend(
 
     // 5. GLES renderer: the step that loads the GL entry points and is slow on real hardware.
     let step = Instant::now();
-    eprintln!("flamewm-wayland: init phase=renderer");
+    flamewm_api::diag_eprintln!("flamewm-wayland: init phase=renderer");
     // SAFETY: the context is current only on this thread, the single compositor thread.
     let mut renderer = match unsafe { GlowRenderer::new(context) } {
         Ok(renderer) => renderer,
@@ -416,7 +422,9 @@ pub(super) fn init_backend(
                 };
                 settle_burst.borrow_mut().fire();
                 if let Err(error) = scanned {
-                    eprintln!("flamewm-wayland: connector rescan failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: connector rescan failed: {error}"
+                    );
                 }
                 // An unplugged or resized output changes the usable area: pull windows that
                 // now sit off-screen back in, the same way a nested host resize does.
@@ -427,7 +435,7 @@ pub(super) fn init_backend(
             },
         );
         if let Err(error) = armed {
-            eprintln!("flamewm-wayland: hotplug settle timer failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: hotplug settle timer failed: {error}");
             burst.borrow_mut().fire();
         }
     })?;
@@ -483,14 +491,14 @@ pub(super) fn init_backend(
 pub fn finish(handle: &DrmHandle) {
     let Ok(mut d) = handle.0.try_borrow_mut() else {
         // Nothing can be released from here; log it so a skipped seat hand-back is visible.
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: DRM state busy at shutdown; scanout and logind control not released"
         );
         return;
     };
     d.quiesce();
     if let Err(error) = d.session.release_control() {
-        eprintln!("flamewm-wayland: logind ReleaseControl failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: logind ReleaseControl failed: {error}");
     }
 }
 
@@ -562,10 +570,10 @@ fn retry_on_legacy_interface(drm: &Rc<RefCell<Drm>>, cause: Box<dyn Error>) -> B
         let mut d = drm.borrow_mut();
         d.quiesce();
         if let Err(error) = d.session.release_control() {
-            eprintln!("flamewm-wayland: logind ReleaseControl failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: logind ReleaseControl failed: {error}");
         }
     }
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: init detail=legacy_modeset_retry cause=\"{cause}\" re-exec with SMITHAY_USE_LEGACY=1"
     );
     let error = std::process::Command::new(exe)
@@ -677,7 +685,7 @@ fn install_logind_bus_watch(
             match logind_bus_watch_state(&watch_drm, session_fd, session_generation) {
                 BusWatchState::Live => Ok(PostAction::Continue),
                 BusWatchState::Terminal(error) => {
-                    eprintln!("flamewm-wayland: logind bus lost: {error}");
+                    flamewm_api::diag_eprintln!("flamewm-wayland: logind bus lost: {error}");
                     Ok(PostAction::Remove)
                 }
                 BusWatchState::Reinstall(wait) => {
@@ -711,7 +719,7 @@ fn arm_logind_bus_timer(
             dispatch_logind_bus(state, &timer_drm, &timer_handle, &timer_shared);
             let session = timer_drm.borrow().session.clone();
             if let Some(error) = session.bus_error() {
-                eprintln!("flamewm-wayland: logind bus watch removed detail=bus_terminal {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: logind bus watch removed detail=bus_terminal {error}");
                 return smithay::reexports::calloop::timer::TimeoutAction::Drop;
             }
             match session.bus_fd() {
@@ -725,13 +733,13 @@ fn arm_logind_bus_timer(
                         &timer_shared,
                     ) {
                         Ok(()) => {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-wayland: logind bus watch reinstalled detail=bus_reconnected"
                             );
                             smithay::reexports::calloop::timer::TimeoutAction::Drop
                         }
                         Err(error) => {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-wayland: logind bus watch reinstall failed: {error} detail=reinstall_retry"
                             );
                             smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
@@ -744,7 +752,7 @@ fn arm_logind_bus_timer(
                     if let Some(wait) = session.next_reconnect_wait() {
                         smithay::reexports::calloop::timer::TimeoutAction::ToDuration(wait)
                     } else {
-                        eprintln!("flamewm-wayland: logind bus watch removed detail=bus_no_descriptor");
+                        flamewm_api::diag_eprintln!("flamewm-wayland: logind bus watch removed detail=bus_no_descriptor");
                         smithay::reexports::calloop::timer::TimeoutAction::Drop
                     }
                 }
@@ -804,7 +812,9 @@ fn dispatch_logind_bus(
                     && !shared.lock_ignored_logged.get()
                 {
                     shared.lock_ignored_logged.set(true);
-                    eprintln!("flamewm-wayland: logind Session.Lock ignored detail=no_lock_client");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: logind Session.Lock ignored detail=no_lock_client"
+                    );
                 }
             }
             crate::logind::SessionLockEvent::Unlock => {}
@@ -844,7 +854,7 @@ fn dispatch_logind_bus(
                         }
                         None if suppressed => locker_spawned_at = shared.lock_spawn_pending.get(),
                         // Only reachable while a lock client already paints: nothing to request.
-                        None => eprintln!(
+                        None => flamewm_api::diag_eprintln!(
                             "flamewm-wayland: logind PrepareForSleep detail=lock_client_already_painting"
                         ),
                     }
@@ -856,7 +866,7 @@ fn dispatch_logind_bus(
                     });
                     match hold_for_locker {
                         Some(spawned_at) => {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-wayland: logind PrepareForSleep hold_for_locker detail=sleep_wait_lock_paint"
                             );
                             let (drm_t, quiesced_t, gen_t) = (
@@ -881,14 +891,16 @@ fn dispatch_logind_bus(
                             );
                             // If the timer cannot be registered, suspend must not wait on it: finish now.
                             if let Err(error) = inserted {
-                                eprintln!("flamewm-wayland: sleep lock hold timer failed: {error}");
+                                flamewm_api::diag_eprintln!(
+                                    "flamewm-wayland: sleep lock hold timer failed: {error}"
+                                );
                                 finish_sleep_quiesce(session_drm, &shared.sleep_quiesced);
                             }
                         }
                         None => finish_sleep_quiesce(session_drm, &shared.sleep_quiesced),
                     }
                 } else {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-wayland: logind PrepareForSleep detail=no_inhibitor_no_quiesce"
                     );
                 }
@@ -897,7 +909,9 @@ fn dispatch_logind_bus(
                 // Invalidate any held-sleep timer still pending from the Prepare being resumed.
                 shared.sleep_gen.set(shared.sleep_gen.get().wrapping_add(1));
                 session_drm.borrow().session.retake_sleep_inhibitor();
-                eprintln!("flamewm-wayland: logind resumed from sleep detail=sleep_resume");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: logind resumed from sleep detail=sleep_resume"
+                );
                 if shared.sleep_quiesced.replace(false) {
                     on_logind_event(state, session_drm, LogindEvent::ActivateSession);
                 }
@@ -915,7 +929,7 @@ fn dispatch_logind_bus(
     if let Some(service) = state.control.clone() {
         for signal in lifecycle {
             if let Err(error) = service.emit_control_signal(signal) {
-                eprintln!("flamewm-wayland: lifecycle signal failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: lifecycle signal failed: {error}");
             }
         }
     }
@@ -973,7 +987,7 @@ fn finish_sleep_quiesce(session_drm: &Rc<RefCell<Drm>>, sleep_quiesced: &std::ce
     session_drm.borrow_mut().quiesce();
     sleep_quiesced.set(true);
     let flush = started.elapsed();
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: logind PrepareForSleep quiesced flush_ms={} detail=sleep_quiesce",
         flush.as_millis()
     );
@@ -1135,7 +1149,7 @@ fn poll_lock_relaunch(relaunch: &RefCell<LockRelaunch>, state: &mut State) {
         }
         LockPollDecision::Relaunch => match r.command.clone() {
             Some(command) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: lock client exited while locked detail=relaunch attempt={}",
                     r.history.len() + 1
                 );
@@ -1145,7 +1159,9 @@ fn poll_lock_relaunch(relaunch: &RefCell<LockRelaunch>, state: &mut State) {
         },
         LockPollDecision::Stop => {
             if state.session_locked && r.exit_latched && !surface_present {
-                eprintln!("flamewm-wayland: lock client exited while locked detail=relaunch_limit");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: lock client exited while locked detail=relaunch_limit"
+                );
             }
             stop_lock_relaunch(&mut r);
         }

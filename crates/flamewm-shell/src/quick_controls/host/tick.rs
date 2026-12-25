@@ -122,7 +122,7 @@ pub(crate) fn tick_host(
                     close_elapsed,
                     settings_refresh,
                 ) {
-                    eprintln!("flamewm-quick-control: open refused: {error}");
+                    flamewm_api::diag_eprintln!("flamewm-quick-control: open refused: {error}");
                     send_open_result(scoped_result(
                         request.scope.as_ref(),
                         false,
@@ -245,7 +245,7 @@ pub(crate) fn tick_host(
         runtime.redraw(surface)?;
         if host_debug_enabled() {
             let ingress = R2_INGRESS.with(std::cell::Cell::take);
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "r2 present t_us={} project_us={} redraw_us={} ingress_to_present_us={}",
                 r2_now_us(),
                 projected.as_micros(),

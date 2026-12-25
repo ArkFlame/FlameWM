@@ -41,7 +41,9 @@ impl ShellLoop {
             );
         if stale_open {
             if let Err(error) = self.close_transients(runtime) {
-                eprintln!("flamewm-shell: tray menu close over game failed: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: tray menu close over game failed: {error:?}"
+                );
                 // The shared transaction can abort before it ever hides the
                 // task-menu surface (overflow state, or an earlier surface in
                 // its hide order). Clearing `context_menu` here would orphan
@@ -53,7 +55,9 @@ impl ShellLoop {
                 // transients first and an outside release still routes through
                 // `CloseContextMenu`, which hides the surface unconditionally.
                 if let Err(error) = self.surfaces.close_context_menu(runtime) {
-                    eprintln!("flamewm-shell: tray menu surface close failed: {error:?}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: tray menu surface close failed: {error:?}"
+                    );
                 }
                 // Do not retry a close whose transaction failed on every gated tick.
                 // The renderer may still own it, but this menu is no longer actionable.
@@ -70,7 +74,9 @@ impl ShellLoop {
             );
         if vanished {
             if let Err(error) = self.close_transients(runtime) {
-                eprintln!("flamewm-shell: tray menu close for a vanished item failed: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: tray menu close for a vanished item failed: {error:?}"
+                );
             }
         }
         if let Some(menu) = opened {
@@ -84,13 +90,13 @@ impl ShellLoop {
             );
             if same_open {
                 if let Err(error) = self.close_transients(runtime) {
-                    eprintln!("flamewm-shell: tray menu close failed: {error:?}");
+                    flamewm_api::diag_eprintln!("flamewm-shell: tray menu close failed: {error:?}");
                 }
             } else {
                 self.shell
                     .open_tray_menu(menu.key, menu.menu_path, menu.rows, menu.pointer);
                 if let Err(error) = self.apply_controls(runtime) {
-                    eprintln!("flamewm-shell: tray menu open failed: {error:?}");
+                    flamewm_api::diag_eprintln!("flamewm-shell: tray menu open failed: {error:?}");
                 }
             }
         }

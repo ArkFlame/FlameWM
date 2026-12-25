@@ -229,7 +229,7 @@ fn run(
     mut wake: UnixStream,
 ) {
     if let Err(error) = launch_all(&mut components, display, socket) {
-        eprintln!("flamewm-wayland: component startup: {error}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: component startup: {error}");
     }
     loop {
         let events = {
@@ -246,7 +246,7 @@ fn run(
                     .collect::<Vec<_>>(),
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => {
-                    eprintln!("flamewm-wayland: component watch failed: {error}");
+                    flamewm_api::diag_eprintln!("flamewm-wayland: component watch failed: {error}");
                     break;
                 }
             }

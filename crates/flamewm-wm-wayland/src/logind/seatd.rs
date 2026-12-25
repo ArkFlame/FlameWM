@@ -147,7 +147,7 @@ impl SeatdBus {
     fn finish_disable(&self) {
         self.disabling.set(false);
         if let Err(errno) = self.seat.borrow_mut().disable() {
-            eprintln!("flamewm-wayland: {}", seat_error("disable_seat", errno));
+            flamewm_api::diag_eprintln!("flamewm-wayland: {}", seat_error("disable_seat", errno));
         }
     }
 

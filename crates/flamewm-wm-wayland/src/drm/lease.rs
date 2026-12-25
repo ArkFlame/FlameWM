@@ -122,12 +122,16 @@ impl Drm {
                     Err(error) => {
                         out.rollback.test_failed();
                         out.lease.rejected();
-                        eprintln!("flamewm-wayland: mode lease rejected on {output}: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-wayland: mode lease rejected on {output}: {error}"
+                        );
                     }
                 }
             }
             Begin::Busy { holder } => {
-                eprintln!("flamewm-wayland: mode lease busy on {output} holder={holder:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: mode lease busy on {output} holder={holder:?}"
+                );
             }
             Begin::Held | Begin::AlreadyThere => {}
         }
@@ -160,7 +164,7 @@ impl Drm {
                         Ok(()) => Some(to),
                         Err(error) => {
                             out.rollback.test_failed();
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-wayland: mode restore failed on {}: {error}",
                                 out.output.name()
                             );

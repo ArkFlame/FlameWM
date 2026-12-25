@@ -7,7 +7,9 @@ impl ShellLoop {
     /// is nonfatal: the shell keeps running with in-process media only.
     pub(crate) fn start_helper_after_panel(&mut self) {
         if let Err(error) = self.quick_control.start_after_panel() {
-            eprintln!("flamewm-shell: quick-control helper spawn failed (nonfatal): {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: quick-control helper spawn failed (nonfatal): {error}"
+            );
         }
     }
 
@@ -16,7 +18,7 @@ impl ShellLoop {
         let mut provider = match KioJobViewProvider::connect() {
             Ok(provider) => provider,
             Err(error) => {
-                eprintln!("flamewm-shell: KIO job progress unavailable: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: KIO job progress unavailable: {error}");
                 return None;
             }
         };
@@ -35,7 +37,9 @@ impl ShellLoop {
                 Some(watch)
             }
             Err(error) => {
-                eprintln!("flamewm-shell: KIO job progress start failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: KIO job progress start failed: {error}"
+                );
                 None
             }
         }
@@ -68,12 +72,14 @@ impl ShellLoop {
         let mut provider = match LauncherEntryProvider::connect() {
             Ok(provider) => provider,
             Err(error) => {
-                eprintln!("flamewm-shell: launcher progress unavailable: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: launcher progress unavailable: {error}"
+                );
                 return None;
             }
         };
         if let Err(error) = provider.start() {
-            eprintln!("flamewm-shell: launcher progress start failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-shell: launcher progress start failed: {error}");
             return None;
         }
         let watch = provider.watch();
