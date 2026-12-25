@@ -16,6 +16,7 @@ mod preview;
 mod quick;
 mod recent_docs;
 mod search;
+mod settings_sync;
 mod state;
 mod verbs;
 mod watch;
@@ -35,7 +36,7 @@ use calloop::Interest;
 use flamewm_api::applications::{ApplicationLaunchOptions, DesktopApplication};
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_applications::ApplicationCatalog;
-use flamewm_control_dbus::initial_settings;
+use flamewm_control_dbus::{ControlSignal, ControlSignalClient, IFACE_SETTINGS, initial_settings};
 use flamewm_reactor::{FdAction, Reactor, WakeDeadline};
 use flamewm_ui_core::surface::surface_fill;
 use flamewm_ui_x11::{
@@ -427,6 +428,16 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     // its own thread, so the UI thread never waits on the file before the first paint.
     let docs_rx = recent_docs::path(env::var_os("XDG_DATA_HOME"), env::var_os("HOME"))
         .map(recent_docs::load_later);
+    // Subscribe before the initial fetch so a change during startup is not lost. The live
+    // snapshot supersedes any late initial response from the detached fetch.
+    let settings_signals = match ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS)) {
+        Ok(signals) => Some(signals),
+        Err(error) => {
+            eprintln!("flamewm-finder: settings watcher unavailable: {error}");
+            None
+        }
+    };
+    let settings_inbox = Rc::new(RefCell::new(settings_sync::SettingsInbox::default()));
     // The control-bus settings round trip runs here, never on the UI thread; its answer joins the
     // loaded-data channel and wakes the window like the index does.
     let settings_sender = sender.clone();
@@ -557,6 +568,30 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     // The deadline is a reactor timer, so the placeholder adds no thread and no extra wake, and it
     // is disarmed while the query is typed or the window is hidden (see `sync_placeholder`).
     let mut reactor = Reactor::new().map_err(|error| error.to_string())?;
+    let _settings_registration = if let Some(signals) = settings_signals {
+        let fd = signals.watch().fd;
+        let inbox = Rc::clone(&settings_inbox);
+        Some(
+            reactor
+                .register_raw_fd_with_action(fd, Interest::READ, move |_, _| {
+                    match signals.on_ready(|signal| {
+                        if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
+                            inbox.borrow_mut().accept_live(snapshot);
+                        }
+                    }) {
+                        Ok(_) if signals.is_connected() => FdAction::Continue,
+                        Ok(_) => FdAction::Remove,
+                        Err(error) => {
+                            eprintln!("flamewm-finder: settings watcher stopped: {error}");
+                            FdAction::Remove
+                        }
+                    }
+                })
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
     let placeholder_deadline = reactor.owned_wake_deadline();
     let placeholder_due_at: Rc<Cell<Option<Instant>>> =
         Rc::new(Cell::new(Some(Instant::now() + PLACEHOLDER_INTERVAL)));
@@ -655,8 +690,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
             while let Ok(message) = wake_incoming.borrow().try_recv() {
                 match message {
                     Loaded::Settings(snapshot) => {
-                        doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
-                        app.accept_settings(snapshot);
+                        settings_inbox.borrow_mut().accept_startup(snapshot);
                     }
                     Loaded::Apps(apps) => app.accept_apps(apps),
                     Loaded::Session(logout) => app.accept_session(logout),
@@ -674,6 +708,11 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                         app.accept_preview(generation, entry, content);
                     }
                 }
+                changed = true;
+            }
+            if let Some(snapshot) = settings_inbox.borrow_mut().take() {
+                doc.request_window_backdrop(Some(window_backdrop(&snapshot)));
+                app.accept_settings(snapshot);
                 changed = true;
             }
             if index_changed {
