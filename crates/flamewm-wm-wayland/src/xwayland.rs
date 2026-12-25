@@ -2495,6 +2495,7 @@ impl State {
             if was_dock {
                 self.reflow_if_work_area_changed();
             }
+            self.rehome_keyboard_focus(window.wl_surface().as_ref());
         }
         if let Some(index) = managed_index {
             let (id, _) = self.x11.remove(index);

@@ -63,3 +63,5 @@ systemctl --no-pager --failed > "$OUT/failed-units.txt" 2>&1
 ps -eo pid,user,etime,args > "$OUT/ps.txt" 2>&1
 mark READY
 log "dump complete"
+# Input runs after READY: keep streaming the session log so it is captured too (host quits the VM).
+exec tail -n +1 -F "$HOMED/.cache/flamewm/wayland-session.log" > "$OUT/session-live.log" 2>&1
