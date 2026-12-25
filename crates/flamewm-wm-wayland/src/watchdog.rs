@@ -62,6 +62,11 @@ pub fn set_suspended(suspended: bool) {
     SUSPENDED.store(suspended, Ordering::Relaxed);
 }
 
+/// True while the session is intentionally suspended. Read by the non-fatal stall reporter.
+pub(crate) fn is_suspended() -> bool {
+    SUSPENDED.load(Ordering::Relaxed)
+}
+
 /// What one check decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -217,7 +222,7 @@ impl EventSource for ParkedMarker {
 
 /// Reads the syscall state of thread `tid` of this process. The probe and the runtime reader
 /// both go through here, so a readable probe means the runtime reader can read too.
-fn syscall_state_of(tid: u64) -> SyscallState {
+pub(crate) fn syscall_state_of(tid: u64) -> SyscallState {
     std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall"))
         .map_or(SyscallState::Unreadable, |text| parse_syscall(&text))
 }
@@ -492,13 +497,13 @@ pub fn format_futex_group(uaddr: u64, tids: &[u64]) -> String {
     line
 }
 
-fn read_trimmed(path: &str) -> Option<String> {
+pub(crate) fn read_trimmed(path: &str) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
         .map(|text| text.trim().to_owned())
 }
 
-fn snapshot_thread(tid: u64) -> ThreadSnapshot {
+pub(crate) fn snapshot_thread(tid: u64) -> ThreadSnapshot {
     let base = format!("/proc/self/task/{tid}");
     ThreadSnapshot {
         tid,
@@ -513,7 +518,7 @@ fn snapshot_thread(tid: u64) -> ThreadSnapshot {
 
 /// Lists thread ids of this process, main thread first, capped at [`MAX_DUMPED_THREADS`].
 /// Returns the total thread count alongside the listed ids.
-fn list_tids(main_tid: u64) -> (usize, Vec<u64>) {
+pub(crate) fn list_tids(main_tid: u64) -> (usize, Vec<u64>) {
     let mut tids: Vec<u64> = std::fs::read_dir("/proc/self/task")
         .map(|dir| {
             dir.filter_map(Result::ok)
@@ -587,7 +592,7 @@ fn abort_frozen(stale_ms: u64, limit_ms: u64) -> ! {
 }
 
 /// Thread id of the calling thread, read from `/proc/thread-self` (`PID/task/TID`).
-fn current_tid() -> u64 {
+pub(crate) fn current_tid() -> u64 {
     std::fs::read_link("/proc/thread-self")
         .ok()
         .and_then(|link| link.file_name()?.to_str()?.parse::<u64>().ok())

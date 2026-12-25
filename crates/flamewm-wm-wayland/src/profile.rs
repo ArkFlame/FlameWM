@@ -13,59 +13,62 @@ use flamewm_profiler::{ProfilePoint, SpanGuard, report_window};
 use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 
+use crate::stall_watch::Phase;
 use crate::state::State;
 
 /// Resolve each label once, then reuse the registry slot instead of rescanning the labels.
-fn start(slot: &'static OnceLock<ProfilePoint>, label: &'static str) -> SpanGuard {
+fn start(slot: &'static OnceLock<ProfilePoint>, label: &'static str, span: Phase) -> SpanGuard {
+    // The stall reporter names the span the loop is in; one relaxed store when nothing stalls.
+    crate::stall_watch::phase(span);
     slot.get_or_init(|| ProfilePoint::new(label)).start()
 }
 
 /// One `wl_display` client dispatch turn.
 pub(crate) fn wayland_dispatch() -> SpanGuard {
     static P: OnceLock<ProfilePoint> = OnceLock::new();
-    start(&P, "wmwayland.dispatch.wayland")
+    start(&P, "wmwayland.dispatch.wayland", Phase::WaylandDispatch)
 }
 
 /// Flushing client events after a loop turn.
 pub(crate) fn wayland_flush() -> SpanGuard {
     static P: OnceLock<ProfilePoint> = OnceLock::new();
-    start(&P, "wmwayland.dispatch.flush")
+    start(&P, "wmwayland.dispatch.flush", Phase::WaylandFlush)
 }
 
 /// The control service's post-dispatch hooks and D-Bus turns.
 pub(crate) fn control() -> SpanGuard {
     static P: OnceLock<ProfilePoint> = OnceLock::new();
-    start(&P, "wmwayland.dispatch.control")
+    start(&P, "wmwayland.dispatch.control", Phase::Control)
 }
 
 /// Host input (pointer, keyboard, touch) handed to the compositor.
 pub(crate) fn input() -> SpanGuard {
     static P: OnceLock<ProfilePoint> = OnceLock::new();
-    start(&P, "wmwayland.dispatch.input")
+    start(&P, "wmwayland.dispatch.input", Phase::Input)
 }
 
 /// A host window resize.
 pub(crate) fn resize() -> SpanGuard {
     static P: OnceLock<ProfilePoint> = OnceLock::new();
-    start(&P, "wmwayland.dispatch.resize")
+    start(&P, "wmwayland.dispatch.resize", Phase::Resize)
 }
 
 /// A host-driven frame: scene rebuild, draw and submit.
 pub(crate) fn render() -> SpanGuard {
     static P: OnceLock<ProfilePoint> = OnceLock::new();
-    start(&P, "wmwayland.dispatch.render")
+    start(&P, "wmwayland.dispatch.render", Phase::Render)
 }
 
 /// A converted `XWayland` event and the Dock property watcher.
 pub(crate) fn xwayland() -> SpanGuard {
     static P: OnceLock<ProfilePoint> = OnceLock::new();
-    start(&P, "wmwayland.dispatch.xwayland")
+    start(&P, "wmwayland.dispatch.xwayland", Phase::Xwayland)
 }
 
 /// A timer-driven callback (frame pacing, reaping, deadlines).
 pub(crate) fn timer() -> SpanGuard {
     static P: OnceLock<ProfilePoint> = OnceLock::new();
-    start(&P, "wmwayland.timer")
+    start(&P, "wmwayland.timer", Phase::Timer)
 }
 
 /// Declare the process name so the profiler writes `flamewm-wayland.profile.log`. Cheap and
