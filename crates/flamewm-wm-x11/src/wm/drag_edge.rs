@@ -15,8 +15,19 @@ fn root_area(root: Rect) -> Area {
 }
 
 /// The outer root edge under a moving pointer; see [`edge::edge_at`].
+#[cfg(test)]
 pub(super) fn drag_edge_at(pointer: RootPoint, root: Rect) -> Option<DragEdge> {
     edge::edge_at(pointer.x, pointer.y, root_area(root))
+}
+
+/// Resolve eligible edges before choosing between the two sides of a corner.
+pub(super) fn drag_edge_neighbour(
+    pointer: RootPoint,
+    root: Rect,
+    current: usize,
+    count: usize,
+) -> Option<DragEdge> {
+    edge::neighbour_edge_at(pointer.x, pointer.y, root_area(root), current, count)
 }
 
 pub(super) fn drag_edge_target(current: usize, count: usize, side: DragEdge) -> Option<usize> {
