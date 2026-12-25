@@ -123,7 +123,7 @@ pub fn emit_if_due(now: Instant) -> Option<String> {
         if now.duration_since(started) < WINDOW {
             return None;
         }
-        let mut taken = std::mem::take(&mut *window);
+        let taken = std::mem::take(&mut *window);
         window.started = Some(now);
         // Keep the sample buffer's capacity for the next window.
         window.frame_us = Vec::with_capacity(MAX_SAMPLES.min(1_024));

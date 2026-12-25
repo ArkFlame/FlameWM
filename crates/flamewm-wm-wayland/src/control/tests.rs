@@ -343,6 +343,8 @@ fn saved_hotkeys_reach_the_compositor_at_startup() {
         mirror: Rc::new(RefCell::new(Mirror::default())),
         commands: Rc::new(RefCell::new(Vec::new())),
         staged_shortcuts: RefCell::new(None),
+        next_transaction: 0,
+        arrangement: None,
     };
     ShortcutService::default()
         .commit_startup(&mut desktop, registry.clone())
@@ -462,6 +464,8 @@ fn carrying_a_window_switches_to_the_target_workspace() {
             mirror: Rc::new(RefCell::new(Mirror::default())),
             commands: Rc::new(RefCell::new(Vec::new())),
             staged_shortcuts: RefCell::new(None),
+            next_transaction: 0,
+            arrangement: None,
         }
     }
 
@@ -604,6 +608,8 @@ fn every_mirror_output_is_reported_with_its_own_work_area() {
         })),
         commands: Rc::new(RefCell::new(Vec::new())),
         staged_shortcuts: RefCell::new(None),
+        next_transaction: 0,
+        arrangement: None,
     };
 
     let display = desktop.display_snapshot().expect("display snapshot");
