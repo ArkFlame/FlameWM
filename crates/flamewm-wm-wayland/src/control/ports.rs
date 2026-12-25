@@ -424,9 +424,10 @@ impl SessionPort for WaylandDesktop {
                 crate::session_lock::spawn_lock_client(command, &socket);
                 Ok(())
             }
-            SessionAction::LockPreview | SessionAction::ScreensaverPreview => Err(
-                FlameError::unsupported("the Wayland compositor has no screensaver preview"),
-            ),
+            SessionAction::ScreensaverPreview => super::preview::start(),
+            SessionAction::LockPreview => Err(FlameError::unsupported(
+                "the Wayland compositor has no lock preview",
+            )),
         }
     }
 }

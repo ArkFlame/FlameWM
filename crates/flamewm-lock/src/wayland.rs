@@ -8,6 +8,7 @@
 //! nothing else while the surfaces are up. This code never draws over another client.
 
 use std::os::unix::io::AsFd;
+use std::time::{Duration, Instant};
 use wayland_client::WEnum;
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -77,6 +78,7 @@ pub struct LockClient {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     seat: Option<WlSeat>,
+    pointer: Option<wayland_client::protocol::wl_pointer::WlPointer>,
     pub lock: Option<ExtSessionLockV1>,
     /// Lock surfaces created but not yet configured.
     pending: Vec<(WlSurface, ExtSessionLockSurfaceV1, WlOutput)>,
@@ -114,6 +116,10 @@ pub struct LockClient {
     /// Painting a full lock document is expensive; painting once per loop turn instead of once
     /// per key keeps the event queue from being starved while a password is typed.
     pub(crate) dirty: bool,
+    /// The lock owns the saver clock; the compositor still owns the secure surfaces.
+    last_activity: Instant,
+    saver_next_frame: Option<Instant>,
+    saver_frames: std::collections::BTreeMap<(u32, u32), crate::ribbons::RibbonFrames>,
 }
 
 impl LockClient {
@@ -123,6 +129,7 @@ impl LockClient {
             compositor: None,
             shm: None,
             seat: None,
+            pointer: None,
             lock: None,
             pending: Vec::new(),
             configured: Vec::new(),
@@ -147,6 +154,9 @@ impl LockClient {
             ),
             unlock: false,
             dirty: false,
+            last_activity: Instant::now(),
+            saver_next_frame: None,
+            saver_frames: std::collections::BTreeMap::new(),
         }
     }
 
@@ -249,7 +259,25 @@ impl LockClient {
         else {
             return Ok(false);
         };
-        let mut frame = match (self.frame)(&self.view, surface.width, surface.height) {
+        let painted = if self.saver_next_frame.is_some() {
+            let now = Instant::now();
+            let settings = &self.settings.saver;
+            let image = self
+                .saver_frames
+                .entry((surface.width, surface.height))
+                .or_insert_with(|| {
+                    crate::ribbons::RibbonFrames::new(surface.width, surface.height, settings, now)
+                })
+                .frame(now);
+            Ok(Frame {
+                width: image.width,
+                height: image.height,
+                pixels: image.pixels,
+            })
+        } else {
+            (self.frame)(&self.view, surface.width, surface.height)
+        };
+        let mut frame = match painted {
             Ok(frame) => frame,
             Err(error) => {
                 self.buffers.release_acquired(&slot);
@@ -383,14 +411,14 @@ impl BufferArena {
     }
 }
 
-struct AcquiredSlot {
+pub(crate) struct AcquiredSlot {
     arena: usize,
     index: usize,
-    buffer: WlBuffer,
+    pub(crate) buffer: WlBuffer,
 }
 
 #[derive(Default)]
-struct BufferCache {
+pub(crate) struct BufferCache {
     arenas: Vec<BufferArena>,
     /// A repaint was skipped because every buffer was busy; a release must retry it.
     deferred: bool,
@@ -400,13 +428,16 @@ impl BufferCache {
     /// Reserves a buffer for `width` x `height`, reusing an existing arena for that geometry. At
     /// the arena cap only a fully released arena is recycled; if nothing can be freed the frame
     /// is deferred. The cache never grows past `MAX_BUFFER_ARENAS` * `BUFFERS_PER_ARENA`.
-    fn acquire(
+    pub(crate) fn acquire<D>(
         &mut self,
         shm: &WlShm,
-        qh: &QueueHandle<LockClient>,
+        qh: &QueueHandle<D>,
         width: u32,
         height: u32,
-    ) -> Result<Option<AcquiredSlot>, LockError> {
+    ) -> Result<Option<AcquiredSlot>, LockError>
+    where
+        D: Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
+    {
         let mut arena = self
             .arenas
             .iter()
@@ -443,12 +474,15 @@ impl BufferCache {
         Ok(None)
     }
 
-    fn new_arena(
+    fn new_arena<D>(
         shm: &WlShm,
-        qh: &QueueHandle<LockClient>,
+        qh: &QueueHandle<D>,
         width: u32,
         height: u32,
-    ) -> Result<BufferArena, LockError> {
+    ) -> Result<BufferArena, LockError>
+    where
+        D: Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
+    {
         let stride = width
             .checked_mul(4)
             .ok_or_else(|| LockError::Paint("surface stride overflow".to_string()))?;
@@ -493,7 +527,7 @@ impl BufferCache {
     }
 
     /// Writes converted ARGB8888 bytes into the reserved slot before the surface commits.
-    fn write(&mut self, slot: &AcquiredSlot, pixels: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn write(&mut self, slot: &AcquiredSlot, pixels: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt;
         let arena = &self.arenas[slot.arena];
         if pixels.len() != arena.bytes_per_buffer {
@@ -518,12 +552,12 @@ impl BufferCache {
         Ok(())
     }
 
-    fn release_acquired(&mut self, slot: &AcquiredSlot) {
+    pub(crate) fn release_acquired(&mut self, slot: &AcquiredSlot) {
         self.arenas[slot.arena].slots.release_index(slot.index);
     }
 
     /// Handles `wl_buffer.release`: returns true when a reserved slot became free.
-    fn release(&mut self, buffer: &WlBuffer) -> bool {
+    pub(crate) fn release(&mut self, buffer: &WlBuffer) -> bool {
         let id = buffer.id();
         self.arenas.iter_mut().any(|arena| arena.slots.release(&id))
     }
@@ -542,7 +576,7 @@ fn minute_changed(shown: Option<(u8, u8)>, now: Option<crate::native_time::Local
 /// Reorders the painter's straight `R, G, B, A` bytes in place into the `B, G, R, A` bytes of
 /// `wl_shm` `Argb8888`. Writing them unchanged swaps red and blue on screen. The frame Vec is
 /// owned by `present`, so no second full-size copy is needed for the channel swap.
-fn rgba_to_wl_argb8888(pixels: &mut [u8]) {
+pub(crate) fn rgba_to_wl_argb8888(pixels: &mut [u8]) {
     for px in pixels.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
@@ -837,6 +871,7 @@ where
         .flush()
         .map_err(|error| LockError::Protocol(error.to_string()))?;
     client.settings = load_settings();
+    client.last_activity = Instant::now();
     let now = crate::native_time::local_now();
     client.shown_minute = clock_minute(now);
     client.view = crate::view::LockView::project(
@@ -879,6 +914,7 @@ where
         // A PAM outcome can land while no event is pending, so check before blocking.
         client.poll_outcome();
         client.tick_clock();
+        client.advance_saver(Instant::now());
         if client.dirty && !client.configured.is_empty() {
             client.dirty = false;
             client.repaint(&queue.handle());
@@ -898,7 +934,7 @@ where
             .flush()
             .map_err(|error| LockError::Protocol(error.to_string()))?;
         if let Some(guard) = connection.prepare_read() {
-            let wait = wait_for(client.outcomes.is_some());
+            let wait = client.wait_duration(Instant::now());
             let (readable, _verdict) =
                 wait_readable(&connection, client.outcome_wake.as_ref(), wait);
             if readable && let Err(error) = guard.read() {
@@ -922,6 +958,11 @@ impl Dispatch<WlSeat, ()> for LockClient {
             let WEnum::Value(capabilities) = capabilities else {
                 return;
             };
+            if capabilities.contains(wayland_client::protocol::wl_seat::Capability::Pointer)
+                && state.pointer.is_none()
+            {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
             // The seat may advertise a keyboard later than the initial bind.
             if crate::seat::advertises_keyboard(std::slice::from_ref(&capabilities))
                 && !state.input.has_keyboard()
@@ -942,6 +983,17 @@ impl Dispatch<WlKeyboard, ()> for LockClient {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // Consume the first press that wakes the saver; it must never enter the password.
+        if matches!(
+            event,
+            wayland_client::protocol::wl_keyboard::Event::Key {
+                state: WEnum::Value(wayland_client::protocol::wl_keyboard::KeyState::Pressed),
+                ..
+            }
+        ) && state.activity(Instant::now())
+        {
+            return;
+        }
         // Collect the keys first: the handler needs `&mut self` for repaint and submit.
         let mut keys = Vec::new();
         let caps_before = state.input.caps_lock();
@@ -957,7 +1009,74 @@ impl Dispatch<WlKeyboard, ()> for LockClient {
     }
 }
 
+impl Dispatch<wayland_client::protocol::wl_pointer::WlPointer, ()> for LockClient {
+    fn event(
+        state: &mut Self,
+        _: &wayland_client::protocol::wl_pointer::WlPointer,
+        event: wayland_client::protocol::wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_client::protocol::wl_pointer::Event;
+        if matches!(
+            event,
+            Event::Motion { .. } | Event::Button { .. } | Event::Axis { .. }
+        ) {
+            state.activity(Instant::now());
+        }
+    }
+}
+
 impl LockClient {
+    /// Resets the idle clock and restores the password prompt after the saver.
+    fn activity(&mut self, now: Instant) -> bool {
+        self.last_activity = now;
+        if self.saver_next_frame.take().is_some() {
+            self.saver_frames.clear();
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn saver_deadline(&self) -> Option<Instant> {
+        let saver = &self.settings.saver;
+        (saver.ribbons() && saver.after_lock_minutes > 0 && self.outcomes.is_none()).then(|| {
+            self.last_activity + Duration::from_secs(u64::from(saver.after_lock_minutes) * 60)
+        })
+    }
+
+    fn advance_saver(&mut self, now: Instant) {
+        if self.saver_next_frame.is_some_and(|next| now >= next) {
+            let pixels = self
+                .configured
+                .iter()
+                .map(|s| u64::from(s.width) * u64::from(s.height))
+                .sum();
+            self.saver_next_frame = Some(now + crate::ribbons::frame_interval(pixels));
+            self.dirty = true;
+        } else if self.saver_next_frame.is_none()
+            && self.saver_deadline().is_some_and(|at| now >= at)
+        {
+            self.saver_next_frame = Some(now);
+            self.dirty = true;
+        }
+    }
+
+    fn wait_duration(&self, now: Instant) -> Option<Duration> {
+        [
+            wait_for(self.outcomes.is_some()),
+            self.saver_next_frame
+                .or_else(|| self.saver_deadline())
+                .map(|at| at.saturating_duration_since(now)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     /// Binds the keyboard once the seat advertises one and it is not bound yet.
     fn ensure_keyboard(&mut self, qh: &QueueHandle<Self>) {
         if self.input.has_keyboard() {
@@ -1153,6 +1272,24 @@ fn wait_readable(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saver_waits_for_idle_and_waking_input_is_consumed() {
+        use super::{Duration, LockClient};
+        let mut client = LockClient::new(Box::new(|_, _, _| Err("unused".into())));
+        client.settings.saver.after_lock_minutes = 1;
+        let start = client.last_activity;
+        client.advance_saver(start + Duration::from_secs(59));
+        assert!(client.saver_next_frame.is_none());
+        client.advance_saver(start + Duration::from_secs(60));
+        assert!(client.saver_next_frame.is_some());
+        assert!(client.dirty);
+        assert!(client.activity(start + Duration::from_secs(61)));
+        assert!(client.saver_next_frame.is_none());
+        assert!(!client.activity(start + Duration::from_secs(62)));
+        client.settings.saver.after_lock_minutes = 0;
+        assert!(client.saver_deadline().is_none());
+    }
+
     #[test]
     fn the_clock_repaints_only_when_the_minute_changes() {
         use crate::native_time::LocalTime;

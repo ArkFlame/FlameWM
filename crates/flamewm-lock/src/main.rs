@@ -5,6 +5,16 @@ use flamewm_lock::instance::{Acquire, acquire};
 use flamewm_lock::{document, session, signals};
 
 fn main() -> ExitCode {
+    #[cfg(feature = "wayland")]
+    if std::env::args().any(|arg| arg == "--preview-screensaver-wayland") {
+        return match flamewm_lock::wayland_preview::run(session::load_settings().saver) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("flamewm-lock: Wayland screensaver preview: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if std::env::args().any(|arg| arg == "--self-test") {
         return match document::self_test() {
             Ok(()) => ExitCode::SUCCESS,
