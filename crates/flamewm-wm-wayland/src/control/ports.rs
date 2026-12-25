@@ -208,28 +208,20 @@ impl DisplayPort for WaylandDesktop {
     }
 
     fn keep_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
-        self.claim_arrangement(transaction)?;
-        self.queue(Command::KeepArrangement(transaction))
+        self.finish_arrangement(transaction, true)
     }
 
     fn revert_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
-        self.claim_arrangement(transaction)?;
-        self.queue(Command::RevertArrangement(transaction))
+        self.finish_arrangement(transaction, false)
     }
 
-    /// Only output arrangement is revertible here. Output modes stay fixed by the host window, so
-    /// any transaction this port did not issue is refused as before.
     fn apply_topology(&mut self, change: &TopologyChange) -> FlameResult<TransactionId> {
-        let TopologyChange::SetArrangement(placements) = change else {
-            return Err(FlameError::unsupported(
-                "the Wayland compositor rearranges outputs only; primary and rotation are not implemented",
-            ));
-        };
-        self.next_transaction = self.next_transaction.wrapping_add(1).max(1);
-        let transaction = TransactionId(self.next_transaction);
-        self.queue(Command::SetArrangement(transaction, placements.clone()))?;
-        self.arrangement = Some(transaction);
-        Ok(transaction)
+        match change {
+            TopologyChange::SetArrangement(placements) => self.begin_arrangement(placements),
+            _ => Err(FlameError::unsupported(
+                "this output topology operation is not supported",
+            )),
+        }
     }
 
     /// Only connected outputs can receive scale settings.
@@ -239,21 +231,6 @@ impl DisplayPort for WaylandDesktop {
 
     fn uses_connector_output_ids(&self) -> bool {
         self.mirror.borrow().connector_output_ids
-    }
-}
-
-impl WaylandDesktop {
-    /// Takes the arrangement `transaction` out of the pending slot, or refuses it. A keep or revert
-    /// for an id this port did not hand out, or one already settled, must not touch the outputs.
-    fn claim_arrangement(&mut self, transaction: TransactionId) -> FlameResult<()> {
-        if self.arrangement == Some(transaction) {
-            self.arrangement = None;
-            Ok(())
-        } else {
-            Err(FlameError::unsupported(
-                "nested compositor output mode is fixed by the host window",
-            ))
-        }
     }
 }
 

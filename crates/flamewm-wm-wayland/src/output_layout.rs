@@ -9,6 +9,11 @@
 use crate::model::Rect;
 use std::collections::{BTreeMap, HashMap};
 
+mod arrangement;
+#[cfg(feature = "drm")]
+pub(crate) use arrangement::{reflow_arrangement, saved_arrangement};
+pub(crate) use arrangement::{remap_pointer, repair_arrangement, valid_arrangement};
+
 /// Smallest accepted per-output scale, in percent.
 pub(crate) const SCALE_MIN_PERCENT: u16 = 100;
 /// Largest accepted per-output scale, in percent.
@@ -92,101 +97,6 @@ pub(crate) fn secondary_scale_slot(live_slots: &[usize]) -> usize {
     (PRIMARY_SCALE_SLOT + 1..=live_slots.len() + 1)
         .find(|slot| !live_slots.contains(slot))
         .unwrap_or(live_slots.len() + 1)
-}
-
-/// Whether a requested arrangement is one connected layout with no two screens overlapping.
-/// Only relative positions matter, so the caller need not put any screen at the origin.
-pub(crate) fn valid_arrangement(rects: &[Rect]) -> bool {
-    // Exclusive far corner, widened so a hostile D-Bus coordinate cannot overflow.
-    let bounds = |r: &Rect| {
-        let (x, y) = (i64::from(r.x), i64::from(r.y));
-        (x, y, x + i64::from(r.w), y + i64::from(r.h))
-    };
-    let meet = |a: &Rect, b: &Rect| {
-        let ((ax, ay, ar, ab), (bx, by, br, bb)) = (bounds(a), bounds(b));
-        let columns = ax < br && bx < ar;
-        let rows = ay < bb && by < ab;
-        let edge = (columns && (ab == by || bb == ay)) || (rows && (ar == bx || br == ax));
-        (columns && rows, edge)
-    };
-    if rects.is_empty() || rects.iter().any(|r| r.w <= 0 || r.h <= 0) {
-        return false;
-    }
-    if rects
-        .iter()
-        .enumerate()
-        .any(|(i, a)| rects[i + 1..].iter().any(|b| meet(a, b).0))
-    {
-        return false;
-    }
-    let mut reached = vec![0];
-    let mut next = 0;
-    while next < reached.len() {
-        let from = reached[next];
-        for i in 0..rects.len() {
-            if !reached.contains(&i) && meet(&rects[from], &rects[i]).1 {
-                reached.push(i);
-            }
-        }
-        next += 1;
-    }
-    reached.len() == rects.len()
-}
-
-/// Name, saved position and logical size of one driven output.
-pub(crate) type OutputPlace = (String, Option<(i32, i32)>, (i32, i32));
-
-/// Places the driven outputs without overlap or gap. Each entry is `(name, saved position, logical
-/// size)`. `anchor` is the compositor's own output and always sits at (0, 0); every other position
-/// is relative to it and never negative. Saved positions are logical pixels of the scale they were
-/// saved at, so outputs that sit side by side or stacked are butted against each other at their
-/// current sizes (`KWin` keeps the same adjacency). An output without a saved position, or saved left
-/// of the anchor, follows the row on the right. The anchor is first in the result.
-pub(crate) fn place_outputs(outputs: &[OutputPlace], anchor: &str) -> Vec<(String, Rect)> {
-    let Some(first) = outputs.iter().find(|(name, ..)| name == anchor) else {
-        return Vec::new();
-    };
-    let origin = first.1.unwrap_or((0, 0));
-    let mut saved: Vec<_> = outputs
-        .iter()
-        .filter(|(name, ..)| name != anchor)
-        .filter_map(|(name, position, size)| {
-            let (x, y) = (*position)?;
-            (x >= origin.0).then(|| (name, (x - origin.0, y.saturating_sub(origin.1)), *size))
-        })
-        .collect();
-    saved.sort_by_key(|(_, position, _)| *position);
-    let mut placed = vec![(first.0.clone(), Rect::new(0, 0, first.2.0, first.2.1))];
-    // Saved offsets of the entries in `placed`, index for index.
-    let mut offsets = vec![(0, 0)];
-    for (name, (sx, sy), (w, h)) in saved {
-        let (mut right, mut bottom) = (None::<i32>, None::<i32>);
-        for ((_, rect), &(px, py)) in placed.iter().zip(&offsets) {
-            let (dx, dy) = (sx - px, sy - py);
-            let columns_overlap = sx < px.saturating_add(rect.w) && px < sx.saturating_add(w);
-            if dy > 0 && dy.abs() > dx.abs() && columns_overlap {
-                bottom = bottom.max(Some(rect.y + rect.h));
-            } else if sy < py.saturating_add(rect.h) && py < sy.saturating_add(h) {
-                right = right.max(Some(rect.x + rect.w));
-            }
-        }
-        let rect = Rect::new(right.unwrap_or(sx), bottom.unwrap_or(sy.max(0)), w, h);
-        placed.push((name.clone(), rect));
-        offsets.push((sx, sy));
-    }
-    let mut next_x = placed
-        .iter()
-        .map(|(_, rect)| rect.x + rect.w)
-        .max()
-        .unwrap_or(0);
-    for (name, _, (w, h)) in outputs {
-        if placed.iter().any(|(known, _)| known == name) {
-            continue;
-        }
-        placed.push((name.clone(), Rect::new(next_x, 0, *w, *h)));
-        next_x += w;
-    }
-    placed
 }
 
 /// Logical size of a physical mode at `percent` scale, rounded to the nearest pixel, never below 1.
@@ -760,77 +670,6 @@ mod migration_tests {
 mod tests {
     use super::*;
 
-    type Entry = (&'static str, Option<(i32, i32)>, (i32, i32));
-
-    fn placed(outputs: &[Entry], anchor: &str) -> Vec<Rect> {
-        let owned: Vec<_> = outputs
-            .iter()
-            .map(|(name, position, size)| ((*name).to_owned(), *position, *size))
-            .collect();
-        let mut result = place_outputs(&owned, anchor);
-        result.sort_by(|a, b| a.0.cmp(&b.0));
-        result.into_iter().map(|(_, rect)| rect).collect()
-    }
-
-    #[test]
-    fn a_right_hand_screen_keeps_its_position() {
-        let outputs = [
-            ("a", Some((0, 0)), (1920, 1080)),
-            ("b", Some((1920, 0)), (1360, 768)),
-        ];
-        assert_eq!(
-            placed(&outputs, "a"),
-            [Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1360, 768)]
-        );
-    }
-
-    #[test]
-    fn a_smaller_logical_width_leaves_no_gap_and_a_larger_one_no_overlap() {
-        for width in [1536, 2304] {
-            let outputs = [
-                ("a", Some((0, 0)), (width, 864)),
-                ("b", Some((1920, 0)), (1360, 768)),
-            ];
-            assert_eq!(placed(&outputs, "a")[1], Rect::new(width, 0, 1360, 768));
-        }
-    }
-
-    #[test]
-    fn stacked_and_grid_screens_butt_against_their_neighbour() {
-        let outputs = [
-            ("a", Some((0, 0)), (1536, 864)),
-            ("b", Some((1920, 0)), (1536, 864)),
-            ("c", Some((0, 1080)), (1536, 864)),
-            ("d", Some((1920, 1080)), (1536, 864)),
-        ];
-        assert_eq!(
-            placed(&outputs, "a"),
-            [
-                Rect::new(0, 0, 1536, 864),
-                Rect::new(1536, 0, 1536, 864),
-                Rect::new(0, 864, 1536, 864),
-                Rect::new(1536, 864, 1536, 864),
-            ]
-        );
-    }
-
-    #[test]
-    fn screens_saved_left_of_the_anchor_or_unsaved_never_overlap_it() {
-        let outputs = [
-            ("a", Some((1920, 0)), (1360, 768)),
-            ("b", Some((0, 0)), (1920, 1080)),
-            ("c", None, (800, 600)),
-        ];
-        assert_eq!(
-            placed(&outputs, "a"),
-            [
-                Rect::new(0, 0, 1360, 768),
-                Rect::new(1360, 0, 1920, 1080),
-                Rect::new(3280, 0, 800, 600),
-            ]
-        );
-    }
-
     // Test-only row builder: production places outputs with `origin_after`'s running sum, so this
     // exists solely to turn logical sizes into concrete `Rect`s for layout assertions.
     fn arrange_row(logical_sizes: &[(i32, i32)]) -> Vec<Rect> {
@@ -1231,29 +1070,5 @@ mod tests {
         assert_eq!(dismissed, ["stale-tag", "layer-menu"]);
         let none = popups_to_dismiss(vec![("p", "DP-1".to_owned(), "DP-1".to_owned())], "DP-2");
         assert_eq!(none.len(), 0);
-    }
-}
-
-#[cfg(test)]
-mod arrangement_validity_tests {
-    use super::{Rect, valid_arrangement};
-
-    fn pair(x: i32, y: i32) -> [Rect; 2] {
-        [Rect::new(0, 0, 1920, 1080), Rect::new(x, y, 1280, 720)]
-    }
-
-    #[test]
-    fn touching_screens_are_valid_on_every_side() {
-        for (x, y) in [(1920, 0), (-1280, 0), (0, 1080), (0, -720)] {
-            assert!(valid_arrangement(&pair(x, y)), "{x},{y}");
-        }
-    }
-
-    #[test]
-    fn overlap_gap_corner_contact_and_overflow_are_rejected() {
-        for (x, y) in [(0, 0), (1000, 0), (1921, 0), (1920, 1080), (i32::MAX, 0)] {
-            assert!(!valid_arrangement(&pair(x, y)), "{x},{y}");
-        }
-        assert!(!valid_arrangement(&[]));
     }
 }

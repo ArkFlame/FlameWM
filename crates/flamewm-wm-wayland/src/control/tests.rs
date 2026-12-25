@@ -246,56 +246,6 @@ fn geometry_requests_reject_invalid_rects() {
     // A negative origin is legal: windows may sit off the top-left corner, as in X11.
     assert!(flamewm_api::Rect::new(-4, 9, 640, 480).is_valid());
 }
-/// Only the arrangement this port issued can be kept or reverted, and each decision queues exactly
-/// one command for the compositor loop. Primary and rotation stay refused.
-#[test]
-fn arrangement_transactions_queue_one_decision_each() {
-    use std::rc::Rc;
-
-    use flamewm_api::display::{OutputPlacement, TopologyChange};
-    use flamewm_api::ports::DisplayPort;
-
-    let mut desktop = WaylandDesktop {
-        mirror: Rc::new(RefCell::new(Mirror::default())),
-        commands: Rc::new(RefCell::new(Vec::new())),
-        staged_shortcuts: RefCell::new(None),
-        next_transaction: 0,
-        arrangement: None,
-    };
-    let output = flamewm_api::OutputId::new("connector-a");
-    let placements = vec![OutputPlacement {
-        output: output.clone(),
-        x: 0,
-        y: 0,
-    }];
-    let transaction = desktop
-        .apply_topology(&TopologyChange::SetArrangement(placements.clone()))
-        .expect("arrangement is queued");
-    let foreign = flamewm_api::TransactionId(transaction.0 + 1);
-    assert!(
-        desktop.keep_mode(foreign).is_err(),
-        "an id the port did not issue must not settle anything"
-    );
-    assert!(desktop.revert_mode(transaction).is_ok());
-    assert!(
-        desktop.revert_mode(transaction).is_err(),
-        "a settled transaction cannot be reverted twice"
-    );
-    assert_eq!(
-        desktop.commands.borrow().as_slice(),
-        &[
-            Command::SetArrangement(transaction, placements),
-            Command::RevertArrangement(transaction),
-        ]
-    );
-    assert!(
-        desktop
-            .apply_topology(&TopologyChange::SetPrimary(output))
-            .is_err(),
-        "primary output is not implemented on Wayland"
-    );
-}
-
 /// The staged/commit split must be safe on the real port: an uncommitted prepare changes
 /// nothing, a rollback drops the staged set, and committing with nothing prepared is refused
 /// instead of silently doing nothing.
@@ -310,8 +260,8 @@ fn shortcut_staging_requires_a_commit() {
             mirror: Rc::new(RefCell::new(Mirror::default())),
             commands: Rc::new(RefCell::new(Vec::new())),
             staged_shortcuts: RefCell::new(None),
-            next_transaction: 0,
-            arrangement: None,
+            pending_arrangement: RefCell::new(None),
+            next_display_transaction: Cell::new(1),
         }
     }
 
@@ -376,8 +326,8 @@ fn saved_hotkeys_reach_the_compositor_at_startup() {
         mirror: Rc::new(RefCell::new(Mirror::default())),
         commands: Rc::new(RefCell::new(Vec::new())),
         staged_shortcuts: RefCell::new(None),
-        next_transaction: 0,
-        arrangement: None,
+        pending_arrangement: RefCell::new(None),
+        next_display_transaction: Cell::new(1),
     };
     ShortcutService::default()
         .commit_startup(&mut desktop, registry.clone())
@@ -497,8 +447,8 @@ fn carrying_a_window_switches_to_the_target_workspace() {
             mirror: Rc::new(RefCell::new(Mirror::default())),
             commands: Rc::new(RefCell::new(Vec::new())),
             staged_shortcuts: RefCell::new(None),
-            next_transaction: 0,
-            arrangement: None,
+            pending_arrangement: RefCell::new(None),
+            next_display_transaction: Cell::new(1),
         }
     }
 
@@ -641,8 +591,8 @@ fn every_mirror_output_is_reported_with_its_own_work_area() {
         })),
         commands: Rc::new(RefCell::new(Vec::new())),
         staged_shortcuts: RefCell::new(None),
-        next_transaction: 0,
-        arrangement: None,
+        pending_arrangement: RefCell::new(None),
+        next_display_transaction: Cell::new(1),
     };
 
     let display = desktop.display_snapshot().expect("display snapshot");
@@ -659,4 +609,176 @@ fn every_mirror_output_is_reported_with_its_own_work_area() {
         "a window on the side output reserves against that output's work area"
     );
     assert_eq!(desktop.base_work_areas().expect("work areas").len(), 2);
+}
+
+#[test]
+fn native_arrangement_keeps_or_restores_all_output_origins() {
+    use flamewm_api::Rect;
+    use flamewm_api::display::{OutputPlacement, TopologyChange};
+
+    let left = OutputId::new("wayland-eDP-1");
+    let right = OutputId::new("wayland-DP-1");
+    let mut desktop = WaylandDesktop {
+        mirror: Rc::new(RefCell::new(Mirror {
+            connector_output_ids: true,
+            outputs: vec![
+                output_snapshot(&left, "eDP-1", true, Rect::new(0, 0, 1600, 900)),
+                output_snapshot(&right, "DP-1", false, Rect::new(1600, 0, 1360, 768)),
+            ],
+            work_areas: vec![
+                (left.clone(), Rect::new(0, 0, 1600, 870)),
+                (right.clone(), Rect::new(1600, 0, 1360, 740)),
+            ],
+            ..Mirror::default()
+        })),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        staged_shortcuts: RefCell::new(None),
+        pending_arrangement: RefCell::new(None),
+        next_display_transaction: Cell::new(1),
+    };
+    let swapped = vec![
+        OutputPlacement {
+            output: left.clone(),
+            x: 1360,
+            y: 0,
+        },
+        OutputPlacement {
+            output: right.clone(),
+            x: 0,
+            y: 0,
+        },
+    ];
+    let invalid = vec![swapped[0].clone(), swapped[0].clone()];
+    assert!(
+        desktop
+            .apply_topology(&TopologyChange::SetArrangement(invalid))
+            .is_err()
+    );
+    assert_eq!(desktop.display_snapshot().unwrap().outputs[0].geometry.x, 0);
+    assert!(desktop.commands.borrow().is_empty());
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetArrangement(swapped.clone()))
+        .expect("native arrangement");
+    assert_eq!(
+        desktop.display_snapshot().unwrap().outputs[0].geometry.x,
+        1360
+    );
+    assert_eq!(desktop.mirror.borrow().work_areas[0].1.x, 1360);
+    assert!(desktop.keep_mode(TransactionId(transaction.0 + 1)).is_err());
+    desktop
+        .revert_mode(transaction)
+        .expect("restore previous layout");
+    assert_eq!(desktop.display_snapshot().unwrap().outputs[0].geometry.x, 0);
+    assert_eq!(
+        desktop.display_snapshot().unwrap().outputs[1].geometry.x,
+        1600
+    );
+    assert_eq!(desktop.commands.borrow().len(), 2);
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetArrangement(swapped))
+        .expect("second arrangement");
+    assert!(
+        desktop.keep_mode(transaction).is_err(),
+        "cannot keep before compositor applies"
+    );
+    if let Some(Command::SetOutputArrangement(_, status)) = desktop.commands.borrow().last() {
+        status.set(ArrangementStatus::Applied);
+    }
+    desktop.keep_mode(transaction).expect("keep new layout");
+    assert_eq!(
+        desktop.display_snapshot().unwrap().outputs[0].geometry.x,
+        1360
+    );
+    assert_eq!(desktop.commands.borrow().len(), 3);
+}
+
+#[test]
+fn rejected_arrangement_cannot_be_kept_and_can_be_retired() {
+    let output = OutputId::new("wayland-eDP-1");
+    let mut desktop = WaylandDesktop {
+        mirror: Rc::new(RefCell::new(Mirror {
+            connector_output_ids: true,
+            outputs: vec![output_snapshot(
+                &output,
+                "eDP-1",
+                true,
+                Rect::new(0, 0, 1000, 800),
+            )],
+            ..Mirror::default()
+        })),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        staged_shortcuts: RefCell::new(None),
+        pending_arrangement: RefCell::new(None),
+        next_display_transaction: Cell::new(1),
+    };
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetArrangement(vec![OutputPlacement {
+            output,
+            x: 0,
+            y: 0,
+        }]))
+        .expect("begin arrangement");
+    if let Some(Command::SetOutputArrangement(_, status)) = desktop.commands.borrow().last() {
+        status.set(ArrangementStatus::Rejected);
+    }
+    assert!(desktop.keep_mode(transaction).is_err());
+    desktop
+        .revert_mode(transaction)
+        .expect("retire rejected transaction");
+    assert_eq!(
+        desktop.commands.borrow().len(),
+        1,
+        "rejected apply needs no rollback command"
+    );
+}
+
+#[test]
+fn revert_reconnects_baseline_after_a_scale_change() {
+    let a = OutputId::new("wayland-A");
+    let b = OutputId::new("wayland-B");
+    let mut desktop = WaylandDesktop {
+        mirror: Rc::new(RefCell::new(Mirror {
+            connector_output_ids: true,
+            outputs: vec![
+                output_snapshot(&a, "A", true, Rect::new(0, 0, 1000, 800)),
+                output_snapshot(&b, "B", false, Rect::new(1000, 0, 800, 600)),
+            ],
+            ..Mirror::default()
+        })),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        staged_shortcuts: RefCell::new(None),
+        pending_arrangement: RefCell::new(None),
+        next_display_transaction: Cell::new(1),
+    };
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetArrangement(vec![
+            OutputPlacement {
+                output: a.clone(),
+                x: 800,
+                y: 0,
+            },
+            OutputPlacement {
+                output: b.clone(),
+                x: 0,
+                y: 0,
+            },
+        ]))
+        .expect("preview swapped outputs");
+    if let Some(Command::SetOutputArrangement(_, status)) = desktop.commands.borrow().last() {
+        status.set(ArrangementStatus::Applied);
+    }
+    // The original A now occupies 800 logical pixels, so B's old x=1000 leaves a gap.
+    desktop.mirror.borrow_mut().outputs[0].geometry.width = 800;
+    desktop
+        .revert_mode(transaction)
+        .expect("restore resized baseline");
+    let mirror = desktop.mirror.borrow();
+    assert_eq!(mirror.outputs[0].geometry.x, 0);
+    assert_eq!(mirror.outputs[1].geometry.x, 800);
+    let commands = desktop.commands.borrow();
+    assert!(
+        matches!(commands.last(), Some(Command::SetOutputArrangement(placements, _))
+        if placements[0].output == a && placements[0].x == 0
+            && placements[1].output == b && placements[1].x == 800)
+    );
 }

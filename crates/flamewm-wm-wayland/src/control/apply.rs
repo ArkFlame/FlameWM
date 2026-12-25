@@ -61,11 +61,6 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
         Command::SetShortcuts(bindings) => {
             state.shortcuts = crate::model::Shortcuts::from_bindings(&bindings);
         }
-        Command::SetArrangement(transaction, placements) => {
-            arrangement::set(state, transaction, &placements);
-        }
-        Command::KeepArrangement(transaction) => arrangement::keep(transaction),
-        Command::RevertArrangement(transaction) => arrangement::revert(state, transaction),
         Command::LockPreview => preview::start(state, preview::Kind::Lock),
         Command::ScreensaverPreview => preview::start(state, preview::Kind::Screensaver),
         Command::ApplyWorkspacePlan(plan) => {
@@ -73,6 +68,19 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
                 state.refocus();
             }
             state.request_redraw();
+        }
+        Command::SetOutputArrangement(placements, status) => {
+            let applied = state.set_output_arrangement(&placements);
+            status.set(if applied {
+                ArrangementStatus::Applied
+            } else {
+                ArrangementStatus::Rejected
+            });
+            if !applied {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: output layout changed before arrangement could be applied"
+                );
+            }
         }
         Command::SwitchWithWindow { id, target } => {
             // Both halves move in one turn with nothing rendered between them, so the window and
