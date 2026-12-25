@@ -92,6 +92,49 @@ fn entry_menu_window_scales_with_its_logical_rows() {
 }
 
 #[test]
+fn menu_document_and_window_agree_at_100_125_and_150_in_both_sharp_modes() {
+    // `output` is the output's scale. `device` is the XWayland device scale: the output's own scale
+    // in sharp mode (the default) or 1.0 with FLAMEWM_XWAYLAND_SHARP=0.
+    let (css_w, css_h) = (205, 165);
+    for output in [100u16, 125, 150] {
+        let k = f64::from(output) / 100.0;
+        for device in [1.0, k] {
+            let doc = f64::from(menu_document_scale(device, 100));
+            // The X window is logical px × device; the document is css px × doc. Both are device px.
+            for (css, window) in [
+                (css_w, scale_menu_px(css_w, 100)),
+                (css_h, scale_menu_px(css_h, 100)),
+            ] {
+                let window_px = f64::from(window) * device;
+                let drawn_px = f64::from(css) * doc;
+                assert!(
+                    (window_px - drawn_px).abs() <= 0.5,
+                    "output {output}% device {device}: window {window_px} vs drawn {drawn_px}"
+                );
+                // Through the compositor (device px -> output px is `output / device`), the drawn
+                // menu is css px at the output scale, the same as the rest of the desktop.
+                let on_output = drawn_px * k / device;
+                assert!(
+                    (on_output - f64::from(css) * k).abs() < 1e-9,
+                    "output {output}% device {device}: drawn {on_output} on output"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn menu_document_scale_follows_the_entry_preference_not_the_output() {
+    // Sharp 125%: device 1.25, entry 100 -> 1.25 (the old output-scaled value).
+    assert_eq!(menu_document_scale(1.25, 100), 1.25);
+    // Entry 125 at 125% sharp -> 1.5625 document px per css px; the window is css 125% wide.
+    assert_eq!(menu_document_scale(1.25, 125), 1.5625);
+    assert_eq!(scale_menu_px(205, 125), 256);
+    // SHARP=0: the device is 1.0, so the document is css × entry only.
+    assert_eq!(menu_document_scale(1.0, 100), 1.0);
+}
+
+#[test]
 fn every_entry_row_has_a_popup_node_and_a_routed_action() {
     for action in [
         EntryMenuAction::EmptyTrash,

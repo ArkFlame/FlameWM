@@ -205,17 +205,20 @@ pub(crate) fn sync_menu(
             };
 
             // The blank menu is a DropdownMenu popup window: it stacks above normal windows, which
-            // the desktop window (kept below them) cannot do. The device-px window rect is also the
+            // the desktop window (kept below them) cannot do. The logical window rect is also the
             // `menu_rects` entry, so outside-press dismissal tracks the window's real extent.
             let parts = blank_menu_parts(rows.len());
             let (logical, placed) = scaled_menu_geometry(
                 menu_bounds,
                 menu_anchor,
                 &parts,
-                menu_grid.visual_scale_percent(),
+                menu_grid.entry_scale_percent,
             );
             let settings = &state.settings;
-            let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
+            let scale = menu_document_scale(
+                flamewm_ui_x11::device_scale(),
+                menu_grid.entry_scale_percent,
+            );
             let backdrop = popup_backdrop(settings);
             let popup = state
                 .menu_popup
@@ -270,12 +273,15 @@ pub(crate) fn sync_menu(
                     menu_anchor,
                     is_trash,
                     convertible,
-                    menu_grid.visual_scale_percent(),
+                    menu_grid.entry_scale_percent,
                 )
             };
             let rows = &plan.rows;
             let placed = plan.rect;
-            let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
+            let scale = menu_document_scale(
+                flamewm_ui_x11::device_scale(),
+                menu_grid.entry_scale_percent,
+            );
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
             let popup = state
@@ -399,9 +405,12 @@ pub(crate) fn sync_menu(
                 menu_bounds,
                 menu_anchor,
                 &parts,
-                menu_grid.visual_scale_percent(),
+                menu_grid.entry_scale_percent,
             );
-            let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
+            let scale = menu_document_scale(
+                flamewm_ui_x11::device_scale(),
+                menu_grid.entry_scale_percent,
+            );
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
             let popup = state
@@ -448,9 +457,12 @@ pub(crate) fn sync_menu(
                 menu_bounds,
                 menu_anchor,
                 &parts,
-                menu_grid.visual_scale_percent(),
+                menu_grid.entry_scale_percent,
             );
-            let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
+            let scale = menu_document_scale(
+                flamewm_ui_x11::device_scale(),
+                menu_grid.entry_scale_percent,
+            );
             let settings = &state.settings;
             let backdrop = popup_backdrop(settings);
             let popup = state
@@ -491,8 +503,18 @@ pub(crate) fn scale_menu_px(value: i32, percent: u16) -> i32 {
     ((i64::from(value) * i64::from(percent) + 50) / 100).clamp(0, i64::from(i32::MAX)) as i32
 }
 
-/// The document uses logical pixels while the native window and work area use
-/// device pixels. Scale the outer size before clamping the window to the work area.
+/// Scale a menu document is drawn at: XWayland device px per css px, times the entry (icon)
+/// preference. `flamewm_ui_x11::SurfaceRuntime::apply_output_scale` then reports `scale / device`,
+/// which is the entry factor, so the window's logical size is css × entry and its X size is
+/// css × entry × device. The output scale is left to the compositor, which scales the whole window
+/// (like its blur tile) by the output. Scaling by the output here as well drew the window 1.25×
+/// too large at 125% in sharp mode, and the blur followed the window.
+pub(crate) fn menu_document_scale(device: f64, entry_percent: u16) -> f32 {
+    (device * f64::from(entry_percent) / 100.0) as f32
+}
+
+/// Logical window size and clamped placement for a context menu. `percent` is the entry (icon)
+/// preference, not the output's visual scale; see [`menu_document_scale`].
 fn scaled_menu_geometry(
     work_area: Rect,
     anchor: Point,
