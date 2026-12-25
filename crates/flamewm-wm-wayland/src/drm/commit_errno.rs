@@ -216,7 +216,9 @@ fn commit_log_at(
     not_master_log_open: &AtomicBool,
 ) -> Option<u64> {
     match action {
-        CommitAction::NotMaster => not_master_log_open.swap(false, Ordering::Relaxed).then_some(0),
+        CommitAction::NotMaster => not_master_log_open
+            .swap(false, Ordering::Relaxed)
+            .then_some(0),
         _ => throttle.admit(now),
     }
 }
