@@ -456,7 +456,14 @@ impl State {
                 dispatched = true;
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let location = event.position_transformed(self.output_size);
+                // As KWin: an absolute device spans the whole desktop, not the primary output.
+                let location = match crate::output_layout::layout_bounds(&self.pointer_layout) {
+                    Some(all) => {
+                        event.position_transformed((all.w, all.h).into())
+                            + smithay::utils::Point::from((f64::from(all.x), f64::from(all.y)))
+                    }
+                    None => event.position_transformed(self.output_size),
+                };
                 // The previous motion resolved this point's owner; reuse it instead of walking
                 // the window stack again before and after the motion.
                 let hit_before = self.pointer_hit;
