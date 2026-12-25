@@ -580,7 +580,6 @@ fn volume_action(
 #[must_use]
 /// The "Set as default" request for an output (`endpoint:sink:<id>`) or input
 /// (`endpoint:source:<id>`) row. `None` when the row is not a device or already is the default.
-#[must_use]
 pub fn default_endpoint_request(snapshot: &SystemSnapshot, row_id: &str) -> Option<ControlRequest> {
     if !audio_available(snapshot) {
         return None;
