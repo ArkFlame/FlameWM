@@ -76,13 +76,17 @@ pub(crate) const fn pointer_hit_suppressed_for(released: bool, keyboard_on: bool
 }
 
 /// The surface that owns the hidden cursor: the pointer's surface, and only while the client asks for a
-/// hidden cursor and that same surface holds the keyboard. Any other combination owns nothing, so the
-/// desktop cursor shows. Pure, so every transition is testable without a seat.
+/// hidden cursor and that same surface holds the keyboard. The switcher takes input without changing
+/// the seat's keyboard focus until selection, so it also suspends ownership. Pure for transition tests.
 pub(crate) fn hidden_cursor_owner<T: PartialEq + Clone>(
     requested_hidden: bool,
     pointer: Option<&T>,
     keyboard: Option<&T>,
+    switcher_active: bool,
 ) -> Option<T> {
+    if switcher_active {
+        return None;
+    }
     match (requested_hidden, pointer, keyboard) {
         (true, Some(pointer), Some(keyboard)) if pointer == keyboard => Some(pointer.clone()),
         _ => None,
@@ -274,7 +278,12 @@ impl State {
             .seat
             .get_keyboard()
             .and_then(|keyboard| keyboard.current_focus());
-        let owner = hidden_cursor_owner(requested, pointer_focus, keyboard.as_ref());
+        let owner = hidden_cursor_owner(
+            requested,
+            pointer_focus,
+            keyboard.as_ref(),
+            self.switcher_active,
+        );
         let changed = HIDDEN_CURSOR.with(|cell| {
             let mut cell = cell.borrow_mut();
             let changed = *cell != owner;
@@ -290,7 +299,8 @@ impl State {
     /// The client's cursor request as it is shown. A hidden image is shown only while a hidden-cursor
     /// owner exists (see `shows_hidden_cursor`); otherwise the desktop cursor is due.
     pub(crate) fn displayed_client_cursor(&self) -> CursorImageStatus {
-        let owner_present = HIDDEN_CURSOR.with(|cell| cell.borrow().is_some());
+        let owner_present =
+            !self.switcher_active && HIDDEN_CURSOR.with(|cell| cell.borrow().is_some());
         match &self.client_cursor_status {
             CursorImageStatus::Hidden if !shows_hidden_cursor(owner_present, clamp_enabled()) => {
                 CursorImageStatus::default_named()
@@ -1192,7 +1202,7 @@ mod tests {
 
     /// `hidden_cursor_owner` with plain ids: `pointer` and `keyboard` are the surfaces under each focus.
     fn owner(requested: bool, pointer: Option<u8>, keyboard: Option<u8>) -> Option<u8> {
-        hidden_cursor_owner(requested, pointer.as_ref(), keyboard.as_ref())
+        hidden_cursor_owner(requested, pointer.as_ref(), keyboard.as_ref(), false)
     }
 
     #[test]
@@ -1221,6 +1231,20 @@ mod tests {
         // Keyboard moved to a layer while the game kept the pointer. The game re-sends its hidden image
         // on every frame: the owner stays empty, so the desktop cursor is shown.
         assert_eq!(owner(true, Some(GAME), Some(LAYER)), None);
+    }
+
+    #[test]
+    fn switcher_suspends_hidden_cursor_even_when_game_retains_seat_focus() {
+        // Alt+Tab keeps the game's keyboard focus until selection. Repeated hidden requests while
+        // the switcher is open must not hide the desktop cursor. Closing it restores ownership.
+        assert_eq!(
+            hidden_cursor_owner(true, Some(&GAME), Some(&GAME), true),
+            None
+        );
+        assert_eq!(
+            hidden_cursor_owner(true, Some(&GAME), Some(&GAME), false),
+            Some(GAME)
+        );
     }
 
     #[test]
