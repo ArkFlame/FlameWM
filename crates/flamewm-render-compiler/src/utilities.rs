@@ -767,12 +767,13 @@ mod tests {
     /// master switch (#497) rows in settings.html.
     /// Re-pinned for 0.2.64: captions removed and 5% scale slider (#500), Mouse & Touchpad page (#506).
     /// Re-pinned for the later Settings layout fixes (content-edge and close-button work).
+    /// Re-pinned for the second lock shortcut row (#583).
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_001_662, 0x2689_6d40_6784_853c)
+            (1_004_766, 0xb2a8_ac58_de07_b8bc)
         );
     }
 

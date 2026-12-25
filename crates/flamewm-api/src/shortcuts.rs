@@ -21,7 +21,6 @@ pub const ACTION_SHOW_DESKTOP_CTRL_ALT: &str = "ShowDesktopCtrlAlt";
 pub const ACTION_DOCK_AUTO_HIDE_TOGGLE: &str = "DockAutoHideToggle";
 pub const ACTION_FULLSCREEN_ESCAPE: &str = "FullscreenEscape";
 pub const ACTION_SESSION_LOCK: &str = "SessionLock";
-/// Ctrl+Alt+L: the second lock chord, a separate configurable action like the Ctrl+Alt terminal.
 pub const ACTION_SESSION_LOCK_CTRL_ALT: &str = "SessionLockCtrlAlt";
 pub const ACTION_SCREENSHOT_FULL: &str = "ScreenshotFull";
 pub const ACTION_SCREENSHOT_REGION: &str = "ScreenshotRegion";
