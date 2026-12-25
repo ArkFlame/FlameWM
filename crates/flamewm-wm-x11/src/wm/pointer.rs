@@ -270,8 +270,8 @@ impl<C: Connection> Wm<'_, C> {
         let (was_control, control) =
             match self.sessions.get(&client_id).map(|session| session.session) {
                 Some(InteractionSession::ControlPress(session)) => {
-                    // The pointer is grabbed on the frame while an interaction capture
-                    // window sits above it, so X can report no child (or a stale child)
+                    // The pointer is grabbed on the interaction capture window, so X can
+                    // report no child (or a stale child)
                     // on release. Resolve the released region from root coordinates
                     // against the frame's current geometry and chrome.
                     let released_on = self.frame_pointer_region(client_id, pointer);
@@ -293,6 +293,19 @@ impl<C: Connection> Wm<'_, C> {
             self.reduce_and_execute(client_id, FrameEvent::Leave)?;
         }
         let mode_before = self.clients.get(&client_id).map(|s| s.placement.mode);
+        // A keyboard or pager switch leaves the held frame on its source desktop. Transfer it
+        // only after the physical release, while the move controller still identifies it.
+        if let Some(state) = self.clients.get(&client_id)
+            && !state.sticky
+            && let Some(target) = flamewm_window_core::desktop_edge::release_workspace(
+                state.workspace,
+                self.current_workspace,
+                release_move.is_some_and(|m| m.anchor.is_activated()),
+            )
+        {
+            self.move_to_workspace(client_id, target)?;
+            self.focus(client_id)?;
+        }
         // A layout zone wins over the free move: end the drag without moving the frame to the
         // pointer first, then apply only the layout.
         if release_from_move {
@@ -552,9 +565,12 @@ impl<C: Connection> Wm<'_, C> {
         if self.workspace_count <= 1 {
             return None;
         }
-        drag_edge_at(pointer, self.screen_rect).filter(|side| {
-            drag_edge_target(self.current_workspace, self.workspace_count, *side).is_some()
-        })
+        drag_edge_neighbour(
+            pointer,
+            self.screen_rect,
+            self.current_workspace,
+            self.workspace_count,
+        )
     }
 
     /// Shared edge policy for live motion and the one-shot dwell deadline.

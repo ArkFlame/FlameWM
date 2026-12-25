@@ -437,10 +437,10 @@ impl<C: Connection> Wm<'_, C> {
         grab_window: Window,
         cursor: flamewm_render_core::CursorKind,
     ) -> Result<bool, ReplyOrIdError> {
-        let Some(grab_target) = self.live_pointer_grab_target(grab_window) else {
+        if self.live_pointer_grab_target(grab_window).is_none() {
             self.release_capture_unmap();
             return Ok(false);
-        };
+        }
         let capture = if let Some(existing) = self.registry.capture() {
             existing
         } else {
@@ -479,9 +479,11 @@ impl<C: Connection> Wm<'_, C> {
             || "effect=GrabCapture stack=above".to_owned(),
             &result,
         );
+        // The capture is a root child and remains viewable when a desktop switch unmaps the
+        // dragged frame. X automatically releases a grab if its grab window becomes unviewable.
         let grab = self.conn.grab_pointer(
             false,
-            grab_target,
+            capture,
             EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
             GrabMode::ASYNC,
             GrabMode::ASYNC,

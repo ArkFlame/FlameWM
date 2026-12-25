@@ -175,6 +175,18 @@ impl State {
                 ..
             }) = self.grab
             {
+                // Explicit desktop switches leave the window on its source until release.
+                // Edge crossings already transfer it, so this is a no-op for that path.
+                if let Some(target) = self.model.get(id).and_then(|window| {
+                    flamewm_window_core::desktop_edge::release_workspace(
+                        window.workspace,
+                        self.model.current_workspace(),
+                        activated,
+                    )
+                }) {
+                    self.model.move_to_workspace(id, target);
+                    self.set_focus(Some(id));
+                }
                 let time_ms = time;
                 let location = self.pointer;
                 let release = (location.x, location.y);

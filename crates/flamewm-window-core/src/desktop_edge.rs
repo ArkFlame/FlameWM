@@ -116,6 +116,17 @@ pub struct EdgeDragPending<C> {
 /// Left/Right edge (the horizontal axis) wins an exact tie. Areas narrower or shorter than three insets get no edges.
 #[must_use]
 pub fn edge_at(x: i32, y: i32, area: Area) -> Option<DragEdge> {
+    edge_at_where(x, y, area, |_| true)
+}
+
+/// Choose the nearest eligible edge. A corner can touch two edges, and the nearer one may
+/// have no neighbouring desktop. In that case the other edge must still be reachable.
+fn edge_at_where(
+    x: i32,
+    y: i32,
+    area: Area,
+    eligible: impl Fn(DragEdge) -> bool,
+) -> Option<DragEdge> {
     let right = area.right().saturating_sub(1);
     let bottom = area.bottom().saturating_sub(1);
     if x < area.x || x > right || y < area.y || y > bottom {
@@ -123,16 +134,16 @@ pub fn edge_at(x: i32, y: i32, area: Area) -> Option<DragEdge> {
     }
     let mut candidate: Option<(i32, DragEdge)> = None;
     if area.width >= DRAG_EDGE_INSET_PX * 3 {
-        if x <= area.x.saturating_add(DRAG_EDGE_HIT_PX) {
+        if x <= area.x.saturating_add(DRAG_EDGE_HIT_PX) && eligible(DragEdge::Left) {
             candidate = Some((x.saturating_sub(area.x), DragEdge::Left));
-        } else if x >= right.saturating_sub(DRAG_EDGE_HIT_PX) {
+        } else if x >= right.saturating_sub(DRAG_EDGE_HIT_PX) && eligible(DragEdge::Right) {
             candidate = Some((right.saturating_sub(x), DragEdge::Right));
         }
     }
     if area.height >= DRAG_EDGE_INSET_PX * 3 {
-        let vertical = if y <= area.y.saturating_add(DRAG_EDGE_HIT_PX) {
+        let vertical = if y <= area.y.saturating_add(DRAG_EDGE_HIT_PX) && eligible(DragEdge::Top) {
             Some((y.saturating_sub(area.y), DragEdge::Top))
-        } else if y >= bottom.saturating_sub(DRAG_EDGE_HIT_PX) {
+        } else if y >= bottom.saturating_sub(DRAG_EDGE_HIT_PX) && eligible(DragEdge::Bottom) {
             Some((bottom.saturating_sub(y), DragEdge::Bottom))
         } else {
             None
@@ -180,7 +191,16 @@ pub fn neighbour_edge_at(
     current: usize,
     count: usize,
 ) -> Option<DragEdge> {
-    edge_at(x, y, area).filter(|side| grid_target(current, count, *side).is_some())
+    edge_at_where(x, y, area, |side| {
+        grid_target(current, count, side).is_some()
+    })
+}
+
+/// An explicit desktop switch during a move changes membership only when the move is released.
+/// Returning to the source or ending an unactivated press requires no transfer.
+#[must_use]
+pub fn release_workspace(source: usize, current: usize, activated: bool) -> Option<usize> {
+    (activated && source != current).then_some(current)
 }
 
 /// Where the pointer re-appears after a switch across `side`: the opposite edge, inset so the
@@ -341,6 +361,28 @@ mod tests {
         assert_eq!(neighbour_edge_at(1919, 500, SCREEN, 0, 1), None);
         // Inside the layout there is no edge at all.
         assert_eq!(neighbour_edge_at(960, 500, SCREEN, 0, 4), None);
+    }
+
+    #[test]
+    fn a_bottom_corner_reaches_the_desktop_when_the_side_has_no_neighbour() {
+        // Two desktops form a single column. The left edge cannot switch, but the bottom can.
+        assert_eq!(edge_at(0, 1079, SCREEN), Some(DragEdge::Left));
+        assert_eq!(
+            neighbour_edge_at(0, 1079, SCREEN, 0, 2),
+            Some(DragEdge::Bottom)
+        );
+        assert_eq!(
+            neighbour_edge_at(1919, 1079, SCREEN, 0, 2),
+            Some(DragEdge::Bottom)
+        );
+        assert_eq!(neighbour_edge_at(0, 1070, SCREEN, 0, 2), None);
+    }
+
+    #[test]
+    fn explicit_switch_commits_membership_only_on_an_activated_release() {
+        assert_eq!(release_workspace(2, 1, false), None);
+        assert_eq!(release_workspace(2, 0, true), Some(0));
+        assert_eq!(release_workspace(2, 2, true), None);
     }
 
     #[test]

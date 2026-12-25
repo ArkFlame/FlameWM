@@ -267,8 +267,8 @@ impl<C: Connection> Wm<'_, C> {
             ACTION_WINDOW_MAXIMIZE => self.on_active(Self::toggle_maximize)?,
             // Arrow shortcuts follow the product two-row grid: left/right stay inside the
             // current row, up/down switch rows. `workspaceWrap` (default on) wraps at the edges;
-            // when off, a missing neighbour is a no-op. During an activated titlebar move the
-            // dragged window goes to the new desktop too, and the drag continues.
+            // when off, a missing neighbour is a no-op. A held move retains its source desktop
+            // until release, so the window stays hidden on other desktops during the switch.
             ACTION_WORKSPACE_LEFT
             | ACTION_WORKSPACE_RIGHT
             | ACTION_WORKSPACE_UP
@@ -279,13 +279,7 @@ impl<C: Connection> Wm<'_, C> {
                     action.as_str(),
                     crate::live_settings::workspace_wrap(),
                 ) {
-                    let carried = self.activated_move_client().filter(|client| {
-                        self.clients.get(client).is_some_and(|state| !state.sticky)
-                    });
-                    match carried {
-                        Some(client) => self.switch_workspace_carrying(client, target)?,
-                        None => self.switch_workspace(target)?,
-                    }
+                    self.switch_workspace(target)?;
                 }
             }
             // Same spawn and supervision path as the Lock session action.

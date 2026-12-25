@@ -1,8 +1,7 @@
 //! Desktop switching while a window is dragged: the pointer dwells on an outer edge of the layout
-//! and the grabbed window crosses to the adjacent desktop, and a workspace shortcut during a drag
-//! carries the window too (`KWin`: `ScreenEdges::handle` gives desktop switching priority while a
-//! window moves, and `Workspace::updateWindowVisibilityOnDesktopChange` moves the grabbed window
-//! with any desktop change). The policy is shared with X11 in `flamewm_window_core::desktop_edge`.
+//! and the grabbed window crosses to the adjacent desktop. Explicit desktop switches leave the
+//! window on its source until release. The edge policy is shared with X11 in
+//! `flamewm_window_core::desktop_edge`.
 
 use std::time::{Duration, Instant};
 
@@ -100,21 +99,6 @@ impl State {
         .is_some()
     }
 
-    /// Shortcut path: a workspace switch during an activated move carries the grabbed window.
-    /// Returns `false` when no such move is in progress, so the caller switches as usual.
-    pub(crate) fn carry_grabbed_to_workspace(&mut self, target: usize) -> bool {
-        let Some(Grab::Move {
-            id,
-            activated: true,
-            ..
-        }) = self.grab
-        else {
-            return false;
-        };
-        let pointer = (self.pointer.x, self.pointer.y);
-        self.carry_window(id, target, None, pointer)
-    }
-
     /// The outer boundary of every output in the pointer layout. Seams between outputs are inside it
     /// and never count as an edge (`KWin` creates edges only where no other screen continues).
     fn desktop_edge_area(&self) -> Area {
@@ -132,7 +116,9 @@ impl State {
         side: DragEdge,
         target: usize,
     ) -> Option<Point<f64, Logical>> {
-        let rect = self.model.get(id)?.rect;
+        let window = self.model.get(id)?;
+        let rect = window.rect;
+        let titlebar = window.band_drawn();
         let (x, y) = (self.pointer.x.floor() as i32, self.pointer.y.floor() as i32);
         let (ax, ay) = arrival_point(x, y, self.desktop_edge_area(), side, rect.h);
         let placed = match side {
@@ -141,7 +127,7 @@ impl State {
                 ..rect
             },
             DragEdge::Top | DragEdge::Bottom => Rect {
-                y: arrival_frame_y(ay, side),
+                y: arrival_client_y(ay, side, titlebar),
                 ..rect
             },
         };
@@ -177,6 +163,9 @@ impl State {
         self.model.switch_workspace(target);
         if let Some(rect) = placed {
             self.model.set_rect(id, rect);
+            // A dwell timer can carry the window without a subsequent motion event. Refresh its
+            // output membership here too, including for XWayland and fractional scale updates.
+            self.refresh_window_outputs();
         }
         let Some(managed) = self.model.get(id).cloned() else {
             return false;
@@ -222,6 +211,17 @@ impl State {
     }
 }
 
+/// Window model rectangles use client coordinates. Convert the arrival frame origin once so
+/// the titlebar remains under the pointer after a vertical desktop crossing.
+fn arrival_client_y(pointer_y: i32, side: DragEdge, titlebar: bool) -> i32 {
+    let frame_y = arrival_frame_y(pointer_y, side);
+    if titlebar {
+        frame_y.saturating_add(crate::model::TITLEBAR_HEIGHT)
+    } else {
+        frame_y
+    }
+}
+
 /// Bounding box of the outputs in the pointer layout. Edges are its outer sides only, so a seam
 /// between two monitors is never an edge (`KWin` creates edges only where no other screen continues).
 pub(crate) fn layout_area(outputs: &[Rect]) -> Area {
@@ -261,6 +261,17 @@ mod tests {
     fn empty_layout_has_no_edges() {
         let area = layout_area(&[]);
         assert_eq!(edge_at(0, 0, area), None);
+    }
+
+    #[test]
+    fn vertical_arrival_accounts_for_the_titlebar_in_client_coordinates() {
+        let frame = arrival_frame_y(24, DragEdge::Bottom);
+        assert_eq!(arrival_client_y(24, DragEdge::Bottom, false), frame);
+        assert_eq!(
+            arrival_client_y(24, DragEdge::Bottom, true) - crate::model::TITLEBAR_HEIGHT,
+            frame
+        );
+        assert_eq!(arrival_client_y(700, DragEdge::Top, false), 684);
     }
 
     #[test]
