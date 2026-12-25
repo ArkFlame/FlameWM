@@ -93,10 +93,10 @@ impl State {
         self.mark_layer_layout_dirty();
         let mut relocated = Vec::new();
         for (id, name, old) in windows {
-            if let Some((_, _, _, new)) = layout.iter().find(|(output, _, _, _)| *output == name) {
-                if self.model.reflow_with_output(id, old, *new) {
-                    relocated.push(id);
-                }
+            if let Some((_, _, _, new)) = layout.iter().find(|(output, _, _, _)| *output == name)
+                && self.model.reflow_with_output(id, old, *new)
+            {
+                relocated.push(id);
             }
         }
         self.reflow_if_work_area_changed();

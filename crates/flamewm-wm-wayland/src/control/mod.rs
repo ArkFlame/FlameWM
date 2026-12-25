@@ -128,6 +128,8 @@ pub enum ArrangementStatus {
     Rejected,
 }
 
+type PendingArrangement = (TransactionId, Vec<OutputPlacement>, Rc<Cell<ArrangementStatus>>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Activate(WindowId),
@@ -166,13 +168,7 @@ pub struct WaylandDesktop {
     commands: Rc<RefCell<Vec<Command>>>,
     /// Bindings prepared but not yet committed: the shell stages one edit set, then commits it.
     staged_shortcuts: RefCell<Option<BTreeMap<String, KeyBinding>>>,
-    pending_arrangement: RefCell<
-        Option<(
-            TransactionId,
-            Vec<OutputPlacement>,
-            Rc<Cell<ArrangementStatus>>,
-        )>,
-    >,
+    pending_arrangement: RefCell<Option<PendingArrangement>>,
     next_display_transaction: Cell<u64>,
 }
 
