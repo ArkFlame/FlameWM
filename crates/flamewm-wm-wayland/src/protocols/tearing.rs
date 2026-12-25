@@ -71,6 +71,19 @@ pub enum TearingPolicy {
     Forced,
 }
 
+impl TearingPolicy {
+    /// Reads the session policy from `FLAMEWM_TEARING` (`off`, `hinted` or `forced`, case-insensitive).
+    /// Unset, empty or unknown values stay `Disabled`: tearing is always an explicit opt-in.
+    #[must_use]
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("hinted") => Self::Hinted,
+            Some("forced") => Self::Forced,
+            _ => Self::Disabled,
+        }
+    }
+}
+
 /// Everything the policy needs about one frame. The caller fills it from compositor state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TearingQuery {
@@ -318,5 +331,38 @@ mod tests {
             ..query
         };
         assert_eq!(refusal(query), Some("not_fullscreen"));
+    }
+
+    #[test]
+    fn env_policy_defaults_to_disabled() {
+        assert_eq!(TearingPolicy::from_env_value(None), TearingPolicy::Disabled);
+        assert_eq!(
+            TearingPolicy::from_env_value(Some("")),
+            TearingPolicy::Disabled
+        );
+        assert_eq!(
+            TearingPolicy::from_env_value(Some("off")),
+            TearingPolicy::Disabled
+        );
+        assert_eq!(
+            TearingPolicy::from_env_value(Some("maybe")),
+            TearingPolicy::Disabled
+        );
+    }
+
+    #[test]
+    fn env_policy_parses_hinted_and_forced() {
+        assert_eq!(
+            TearingPolicy::from_env_value(Some("hinted")),
+            TearingPolicy::Hinted
+        );
+        assert_eq!(
+            TearingPolicy::from_env_value(Some(" Forced ")),
+            TearingPolicy::Forced
+        );
+        assert_eq!(
+            TearingPolicy::from_env_value(Some("FORCED")),
+            TearingPolicy::Forced
+        );
     }
 }

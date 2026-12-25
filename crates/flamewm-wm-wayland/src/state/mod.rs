@@ -1116,7 +1116,9 @@ impl State {
             drm_waker: None,
             idle_notify,
             tearing_global,
-            tearing_policy: Default::default(),
+            tearing_policy: flamewm_wm_wayland::protocols::tearing::TearingPolicy::from_env_value(
+                std::env::var("FLAMEWM_TEARING").ok().as_deref(),
+            ),
             async_flip_supported: false,
             swipe: Default::default(),
             loop_handle,
