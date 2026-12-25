@@ -932,7 +932,7 @@ struct SavedPlacement {
 
 /// The saved placement of `connector` among the `connected` connectors. The layout that drives exactly
 /// the connected set wins; otherwise the newest layout that names the connector. `None` when no layout
-/// names it, so the connector takes the defaults. KWin keys its stored output config the same way
+/// names it, so the connector takes the defaults. `KWin` keys its stored output config the same way
 /// (`.vendor/kwin-master/src/outputconfigurationstore.cpp`).
 fn saved_placement(
     layouts: &[flamewm_session_core::display_layout::SavedLayout],
