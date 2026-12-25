@@ -108,6 +108,11 @@ pub(super) fn snap_target_and_work(
     if !edge_snap || !activated {
         return (SnapTarget::None, Rect::default());
     }
+    // Desktop switching owns an outer edge that has a neighbouring desktop: no zone preview there
+    // and no snap on release, as on X11.
+    if state.desktop_edge_holds(pointer) {
+        return (SnapTarget::None, Rect::default());
+    }
     // Same work area the caller would ask for separately to place the snapped client.
     let work = state.pointer_work_area();
     let name = crate::output_layout::output_at(&state.pointer_layout, pointer.x, pointer.y)

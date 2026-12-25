@@ -168,6 +168,21 @@ pub fn grid_target(current: usize, count: usize, side: DragEdge) -> Option<usize
     (target != current).then_some(target)
 }
 
+/// The outer edge under `(x, y)` that has a neighbouring desktop, if any. While a titlebar move is
+/// held there, desktop switching owns the edge: no snap zone applies, neither as the preview nor as
+/// the release action (`KWin`: `ScreenEdges::handle` gives desktop switching unconditional priority
+/// while a window moves).
+#[must_use]
+pub fn neighbour_edge_at(
+    x: i32,
+    y: i32,
+    area: Area,
+    current: usize,
+    count: usize,
+) -> Option<DragEdge> {
+    edge_at(x, y, area).filter(|side| grid_target(current, count, *side).is_some())
+}
+
 /// Where the pointer re-appears after a switch across `side`: the opposite edge, inset so the
 /// grabbed window stays on screen. Horizontal arrivals keep the pointer's `y`; vertical arrivals
 /// keep its `x`. A tall window is placed so at least half of its frame stays visible.
@@ -313,6 +328,19 @@ mod tests {
         // A single workspace has nowhere to go.
         assert_eq!(grid_target(0, 1, DragEdge::Right), None);
         assert_eq!(grid_target(0, 1, DragEdge::Bottom), None);
+    }
+
+    #[test]
+    fn a_neighbouring_desktop_edge_is_the_only_edge_that_holds_snap_zones() {
+        // Four desktops in a 2x2 grid: every outer side has a neighbour.
+        assert_eq!(
+            neighbour_edge_at(1919, 500, SCREEN, 0, 4),
+            Some(DragEdge::Right)
+        );
+        // A single desktop has nowhere to go, so no edge is held and the snap zone applies.
+        assert_eq!(neighbour_edge_at(1919, 500, SCREEN, 0, 1), None);
+        // Inside the layout there is no edge at all.
+        assert_eq!(neighbour_edge_at(960, 500, SCREEN, 0, 4), None);
     }
 
     #[test]

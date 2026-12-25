@@ -10,7 +10,7 @@ use smithay::utils::{Logical, Point};
 
 use flamewm_window_core::desktop_edge::{
     Area, DRAG_EDGE_DWELL_MS, DragEdge, EdgeDragPending, MouseWorkspaceCooldowns, arrival_frame_x,
-    arrival_frame_y, arrival_point, drag_edge_ready, edge_at, grid_target,
+    arrival_frame_y, arrival_point, drag_edge_ready, grid_target, neighbour_edge_at,
 };
 
 use super::deadline_timer::DeadlineTimer;
@@ -59,9 +59,7 @@ impl State {
         let y = self.pointer.y.floor() as i32;
         let current = self.model.current_workspace();
         let count = self.model.workspace_count();
-        let Some(side) = edge_at(x, y, self.desktop_edge_area())
-            .filter(|side| grid_target(current, count, *side).is_some())
-        else {
+        let Some(side) = neighbour_edge_at(x, y, self.desktop_edge_area(), current, count) else {
             self.desktop_edge_disarm();
             return None;
         };
@@ -88,6 +86,18 @@ impl State {
         }
         self.desktop_edge_arm();
         arrival
+    }
+
+    /// Whether desktop switching owns the outer edge under `pointer`: no snap zone may apply there.
+    pub(crate) fn desktop_edge_holds(&self, pointer: Point<f64, Logical>) -> bool {
+        neighbour_edge_at(
+            pointer.x.floor() as i32,
+            pointer.y.floor() as i32,
+            self.desktop_edge_area(),
+            self.model.current_workspace(),
+            self.model.workspace_count(),
+        )
+        .is_some()
     }
 
     /// Shortcut path: a workspace switch during an activated move carries the grabbed window.
@@ -241,6 +251,7 @@ fn desktop_edge_timer_fired(state: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flamewm_window_core::desktop_edge::edge_at;
 
     fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
         Rect { x, y, w, h }

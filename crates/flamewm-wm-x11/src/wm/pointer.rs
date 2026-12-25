@@ -300,7 +300,13 @@ impl<C: Connection> Wm<'_, C> {
                 .clients
                 .get(&client_id)
                 .map_or(self.work_area(), |s| s.outer);
-            let (target, zone_work) = self.snap_zone_at(event.root_x, event.root_y, fallback);
+            // The motion path gives a neighbouring desktop edge priority over the zones: a release
+            // there never snaps (the window stays free, or crosses on the dwell).
+            let (target, zone_work) = if self.desktop_edge_neighbour(pointer).is_some() {
+                (SnapTarget::None, fallback)
+            } else {
+                self.snap_zone_at(event.root_x, event.root_y, fallback)
+            };
             let action = release_action_for_move(release_move, mode_before, target);
             if action != ReleaseAction::None {
                 self.reduce_and_execute(client_id, FrameEvent::Cancel)?;
