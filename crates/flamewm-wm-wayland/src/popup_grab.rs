@@ -211,6 +211,41 @@ impl State {
         self.set_keyboard_focus_with_x11(Some(surface), x11);
     }
 
+    /// Moves the keyboard off a surface that is going away (`removed`) or already gone. A dead surface
+    /// receives no wl_keyboard events, so XWayland never sees the release of a held key and
+    /// autorepeats it forever (Escape closing a menu). Entering a live surface makes it let go.
+    pub(crate) fn rehome_keyboard_focus(&mut self, removed: Option<&WlSurface>) {
+        let Some(held) = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+        else {
+            return;
+        };
+        if !focus_is_stranded(held.alive(), removed == Some(&held))
+            || self.pin_focus_to_lock()
+            || self.pin_focus_to_exclusive_layer()
+        {
+            return;
+        }
+        let managed = self.focused.and_then(|id| {
+            let surface = self.window_wl_surface(id)?;
+            Some((surface, self.x11_window(id).cloned()))
+        });
+        // With no focused window the desktop takes it: XWayland only releases on entering a surface.
+        let target = managed.or_else(|| {
+            self.unmanaged
+                .iter()
+                .filter(|entry| entry.below && entry.surface.is_mapped())
+                .find_map(|entry| {
+                    let surface = entry.surface.wl_surface().filter(IsAlive::alive)?;
+                    Some((surface, Some(entry.surface.clone())))
+                })
+        });
+        let (surface, x11) = target.unzip();
+        self.set_keyboard_focus_with_x11(surface, x11.flatten());
+    }
+
     /// Removes the popup keyboard grab and hands focus back to the focused window. The grab's own
     /// focus handling would otherwise leave keys on a popup that no longer exists.
     fn restore_keyboard_focus(&mut self) {
@@ -227,9 +262,19 @@ impl State {
         self.set_keyboard_focus_with_x11(surface, x11);
     }
 }
+fn focus_is_stranded(alive: bool, being_removed: bool) -> bool {
+    !alive || being_removed
+}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keyboard_focus_is_rehomed_from_a_dying_surface_only() {
+        assert!(super::focus_is_stranded(false, false));
+        assert!(super::focus_is_stranded(true, true));
+        assert!(!super::focus_is_stranded(true, false));
+    }
+
     use super::{menu_takes_keyboard, press_dismisses_grab, press_dismisses_shell_start};
 
     #[test]

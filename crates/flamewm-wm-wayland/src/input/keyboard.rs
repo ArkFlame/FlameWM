@@ -578,6 +578,8 @@ impl State {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return false;
         };
+        // The surface can die after its X window was removed; never send a key into a dead one.
+        self.rehome_keyboard_focus(None);
         let serial = next_serial();
         if !crate::session_lock::shortcuts_active(self.session_locked) {
             // Locked: every key belongs to the lock client. No WM shortcut may act on the windows
