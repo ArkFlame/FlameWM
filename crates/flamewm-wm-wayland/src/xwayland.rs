@@ -529,7 +529,8 @@ impl Props {
     }
 
     /// Last applied fullscreen intent and client size for an XID. `None` intent and size when the
-    /// XID has no record yet (not yet decided, or forgotten after unmap).
+    /// XID has no record yet (not yet decided, or forgotten after unmap). The size is logical, like
+    /// every size the fullscreen decisions compare (`x11_logical_probe`, the model rect).
     fn fullscreen_previous(&self, window: X11Window) -> (fullscreen::Intent, Option<(i32, i32)>) {
         self.fullscreen_records
             .borrow()
@@ -1076,6 +1077,30 @@ fn x11_to_logical(rect: Rectangle<i32, Logical>, x_scale: f64) -> Rectangle<i32,
     )
 }
 
+/// Native X pixels of a logical rect at `x_scale`: the inverse of [`x11_to_logical`]. Managed
+/// configures send their rect through this, since `XWayland` places X windows at
+/// `logical * x_scale`. The result is an X-space rect, carried in smithay's `Logical` type.
+pub(crate) fn logical_to_x11(
+    rect: Rectangle<i32, Logical>,
+    x_scale: f64,
+) -> Rectangle<i32, Logical> {
+    if (x_scale - 1.0).abs() <= f64::EPSILON {
+        return rect;
+    }
+    let mul = |value: i32| (f64::from(value) * x_scale).round() as i32;
+    Rectangle::new(
+        (mul(rect.loc.x), mul(rect.loc.y)).into(),
+        (mul(rect.size.w), mul(rect.size.h)).into(),
+    )
+}
+
+/// An X window's client rect in logical root coordinates. Fullscreen and placement decisions compare
+/// it with logical output rects, so the native X geometry converts before any comparison.
+fn x11_logical_probe(window: &X11Surface, x_scale: f64) -> Rect {
+    let geometry = x11_to_logical(window.geometry(), x_scale);
+    Rect::new(geometry.loc.x, geometry.loc.y, geometry.size.w, geometry.size.h)
+}
+
 #[cfg(test)]
 mod x11_scale_tests {
     use super::*;
@@ -1092,6 +1117,31 @@ mod x11_scale_tests {
     fn unit_scale_keeps_the_rect() {
         let native = Rectangle::new((12, 34).into(), (56, 78).into());
         assert_eq!(x11_to_logical(native, 1.0), native);
+        assert_eq!(logical_to_x11(native, 1.0), native);
+    }
+
+    #[test]
+    fn logical_work_area_maps_to_native_pixels_at_125_percent() {
+        // 1536x864 logical eDP, 44 px taskbar reserved: the X maximize target is 1920x1025.
+        let work = Rectangle::new((0, 0).into(), (1536, 820).into());
+        assert_eq!(
+            logical_to_x11(work, 1.25),
+            Rectangle::new((0, 0).into(), (1920, 1025).into())
+        );
+    }
+
+    #[test]
+    fn logical_to_x11_inverts_x11_to_logical_on_the_taskbar_row() {
+        // Second-output origin (x 1536), a 44 px strip at y 820, and two more rects: round trip.
+        for scale in [1.25, 1.5, 2.0] {
+            for rect in [
+                Rectangle::new((1536, 820).into(), (1360, 44).into()),
+                Rectangle::new((0, 0).into(), (1536, 864).into()),
+                Rectangle::new((960, 540).into(), (480, 270).into()),
+            ] {
+                assert_eq!(x11_to_logical(logical_to_x11(rect, scale), scale), rect);
+            }
+        }
     }
 }
 
@@ -1120,11 +1170,13 @@ impl Unmanaged {
     }
 
     /// Per-axis stretch from the client's own size to the placed rect; `None` when not placed or
-    /// when the client already fills it. Applied once: render and pointer inverse share it.
+    /// when the client already fills it. Both sides are logical: the X size is native pixels, so it
+    /// converts first (a 1920x1080 game at 125% fills a 1536x864 output with no stretch).
+    /// Applied once: render and pointer inverse share it.
     #[must_use]
     pub fn placed_stretch(&self) -> Option<(f64, f64)> {
         let rect = self.placed?;
-        let geometry = self.surface.geometry();
+        let geometry = x11_to_logical(self.surface.geometry(), self.x_scale);
         crate::fullscreen_stretch::stretch((geometry.size.w, geometry.size.h), (rect.w, rect.h))
     }
 
@@ -1787,14 +1839,8 @@ impl State {
         window: &X11Surface,
         evidence: (bool, bool),
     ) -> (Option<Rect>, fullscreen::Edge) {
-        let geometry = window.geometry();
         let xid = window.window_id();
-        let probe = Rect::new(
-            geometry.loc.x,
-            geometry.loc.y,
-            geometry.size.w,
-            geometry.size.h,
-        );
+        let probe = x11_logical_probe(window, self.xwayland_client_scale());
         let (explicit, menu_like) = evidence;
         let transient = window.is_transient_for().is_some();
         let (previous, last_size) = self
@@ -1914,13 +1960,7 @@ impl State {
         else {
             return;
         };
-        let geometry = window.geometry();
-        let probe = Rect::new(
-            geometry.loc.x,
-            geometry.loc.y,
-            geometry.size.w,
-            geometry.size.h,
-        );
+        let probe = x11_logical_probe(window, self.xwayland_client_scale());
         let placed = self.unmanaged[index].placed;
         let output = self.output_rect_for_xwindow(probe);
         if !state_event {
@@ -1956,9 +1996,11 @@ impl State {
         let workspace = self.model.current_workspace();
         // Same policy as a Wayland toplevel: cascade inside the work area of the pointer's output.
         let area = self.work_area_on(&self.output_name_under_pointer());
-        let geometry = window.geometry();
-        let (w, h) = if geometry.size.w > 0 && geometry.size.h > 0 {
-            (geometry.size.w, geometry.size.h)
+        // The model rect is logical: an X client's native size converts before it becomes one.
+        let native = window.geometry();
+        let (w, h) = if native.size.w > 0 && native.size.h > 0 {
+            let logical = x11_to_logical(native, self.xwayland_client_scale());
+            (logical.size.w, logical.size.h)
         } else {
             let fallback = self.model.cascade_rect(workspace, area);
             (fallback.w, fallback.h)
@@ -2697,11 +2739,18 @@ impl XwmHandler for State {
         h: Option<u32>,
         _reorder: Option<Reorder>,
     ) {
-        // Managed windows keep the model geometry; unmanaged ones get what they asked for.
+        // Managed windows keep the model geometry, sent as X pixels (`logical * x_scale`).
+        // Unmanaged windows get what they asked for, already native.
+        let x_scale = self.xwayland_client_scale();
         let geometry = if let Some(managed) = self.x11_id(&window).and_then(|id| self.model.get(id))
         {
-            // A fullscreen client keeps the mode it asked for (a game at 800x600): the output rect
-            // still places it, and `window_stretch` scales it to fill the output.
+            let model_rect = Rectangle::<i32, Logical>::new(
+                Point::from((managed.rect.x, managed.rect.y)),
+                Size::from((managed.rect.w, managed.rect.h)),
+            );
+            let target = logical_to_x11(model_rect, x_scale);
+            // A fullscreen client keeps the mode it asked for (a game at 800x600, already in X
+            // pixels): the output rect still places it, and `window_stretch` fills the output.
             let size = if managed.mode == crate::model::Mode::Fullscreen {
                 let current = window.geometry();
                 let asked = (
@@ -2711,15 +2760,12 @@ impl XwmHandler for State {
                 if asked.0 > 0 && asked.1 > 0 {
                     asked
                 } else {
-                    (managed.rect.w, managed.rect.h)
+                    (target.size.w, target.size.h)
                 }
             } else {
-                (managed.rect.w, managed.rect.h)
+                (target.size.w, target.size.h)
             };
-            Rectangle::<i32, Logical>::new(
-                Point::from((managed.rect.x, managed.rect.y)),
-                Size::from(size),
-            )
+            Rectangle::<i32, Logical>::new(target.loc, Size::from(size))
         } else {
             let current = window.geometry();
             Rectangle::<i32, Logical>::new(
