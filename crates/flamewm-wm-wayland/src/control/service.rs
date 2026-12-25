@@ -469,8 +469,47 @@ impl Service {
                 // chance to reach the caller before the loop and bus close.
                 self.server.flush_before_logout();
             }
+            let mut rejected_plan = false;
             for command in commands.drain(..) {
+                if let Command::ApplyWorkspacePlan(plan) = &command {
+                    // The live model can differ from the snapshot used to construct a queued
+                    // plan. Fence each plan against the result of preceding commands.
+                    if rejected_plan
+                        || plan.validate().is_err()
+                        || plan.expected_revision != self.workspace_revision.get()
+                        || plan.old_count != state.model.workspace_count()
+                    {
+                        rejected_plan = true;
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-wayland: rejected stale queued workspace plan"
+                        );
+                        continue;
+                    }
+                    self.workspace_revision.set(plan.new_revision);
+                }
                 apply_command(state, command);
+            }
+            if rejected_plan {
+                // The host persisted the projected count before queueing. Restore the live
+                // count before the settings watcher can apply the rejected projection.
+                if let Err(error) = self
+                    .host
+                    .borrow()
+                    .restore_workspace_count(state.model.workspace_count())
+                {
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: workspace count recovery failed: {error}"
+                    );
+                }
+                // Invalidate every projected revision, even if the final count happens to match.
+                let projected = self.mirror.borrow().workspace_revision;
+                self.workspace_revision.set(
+                    self.workspace_revision
+                        .get()
+                        .max(projected)
+                        .wrapping_add(1)
+                        .max(1),
+                );
             }
         }
         // Settings transactions land in the host above, so the model's copies are refreshed here:

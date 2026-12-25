@@ -168,7 +168,23 @@ impl WorkspacePort for WaylandDesktop {
         if matches!(plan.kind, WorkspacePlanKind::Activate) {
             return self.activate_workspace(plan.new_active, plan.expected_revision);
         }
-        self.queue(Command::ApplyWorkspacePlan(plan.clone()))
+        let mut mirror = self.mirror.borrow_mut();
+        if mirror.workspace_revision != plan.expected_revision
+            || mirror.workspace_count != plan.old_count
+        {
+            return Err(FlameError::stale("workspace topology changed"));
+        }
+        // Reserve the topology before the next request in the same bus turn. The compositor
+        // applies the plan after dispatch, and publishes only the resulting live snapshot.
+        self.queue(Command::ApplyWorkspacePlan(plan.clone()))?;
+        mirror.active_workspace = plan
+            .old_to_new
+            .get(mirror.active_workspace)
+            .copied()
+            .unwrap_or(plan.new_active);
+        mirror.workspace_count = plan.new_count;
+        mirror.workspace_revision = plan.new_revision;
+        Ok(())
     }
 }
 

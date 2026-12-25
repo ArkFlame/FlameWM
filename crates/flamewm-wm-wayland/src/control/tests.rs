@@ -5,6 +5,37 @@ use super::publish::*;
 use super::session::*;
 use super::settings::*;
 use super::*;
+
+#[test]
+fn queued_workspace_plans_reserve_topology_before_the_next_request() {
+    use flamewm_platform::workspace::WorkspacePlanner;
+
+    let mut desktop = WaylandDesktop {
+        mirror: Rc::new(RefCell::new(Mirror {
+            workspace_count: 4,
+            active_workspace: 0,
+            workspace_revision: 7,
+            ..Mirror::default()
+        })),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        staged_shortcuts: RefCell::new(None),
+    };
+    let before = desktop.workspace_snapshot().unwrap();
+    let first = WorkspacePlanner::remove(&before, 1).unwrap();
+    let stale = WorkspacePlanner::insert_after(&before, 1).unwrap();
+    desktop.apply_workspace_plan(&first).unwrap();
+    assert_eq!(
+        desktop.apply_workspace_plan(&stale).unwrap_err().code,
+        ErrorCode::StaleRevision
+    );
+    let reserved = desktop.workspace_snapshot().unwrap();
+    assert_eq!((reserved.count, reserved.revision), (3, 8));
+    assert_eq!(desktop.commands.borrow().len(), 1);
+    let next = WorkspacePlanner::insert_after(&reserved, 1).unwrap();
+    desktop.apply_workspace_plan(&next).unwrap();
+    assert_eq!(desktop.commands.borrow().len(), 2);
+    assert_eq!(desktop.workspace_snapshot().unwrap().revision, 9);
+}
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_api::shortcuts::KeyBinding;
 use flamewm_api::system::{BrightnessSnapshot, ServiceAvailability, SystemAction, SystemSnapshot};

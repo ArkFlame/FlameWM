@@ -73,6 +73,11 @@ impl WorkspaceService {
         load_persisted_count(&self.count_path)
     }
 
+    /// Restores the persisted count if a queued backend plan could not be applied.
+    pub fn restore_count(&self, count: usize) -> FlameResult<()> {
+        persist_count(&self.count_path, count)
+    }
+
     pub fn snapshot<P: WorkspacePort>(&self, port: &P) -> FlameResult<WorkspaceSnapshot> {
         let snapshot = port.workspace_snapshot()?;
         snapshot.validate()?;

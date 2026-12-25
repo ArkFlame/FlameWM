@@ -478,6 +478,11 @@ impl<E: EnginePorts> PlatformHost<E> {
             .remove(&mut self.engine, index, expected_revision)
     }
 
+    /// Reconcile the saved workspace count after a backend rejects a queued topology plan.
+    pub fn restore_workspace_count(&self, count: usize) -> FlameResult<()> {
+        self.workspaces.restore_count(count)
+    }
+
     pub fn move_window_to_workspace(
         &mut self,
         window: WindowRef,

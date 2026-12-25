@@ -99,7 +99,7 @@ pub struct Mirror {
     pub display_revision: u64,
     pub workspace_count: usize,
     pub active_workspace: usize,
-    /// Revision of the workspace topology/active pair, advanced by the control service.
+    /// Revision of the workspace topology, advanced by the control service.
     pub workspace_revision: u64,
     pub pointer: (i32, i32),
     /// Titles and app ids are redacted from published snapshots while the session is locked.
@@ -184,8 +184,8 @@ pub struct Service {
     /// Sysfs battery source for the taskbar indicator. Wayland had no power source before, so the
     /// battery never appeared in a Wayland session; this polls on the reactor timer in `install`.
     power_sysfs: RefCell<flamewm_integrations_linux::SysfsPower>,
-    /// Monotonic workspace revision. X11 advances one per switch; the shell's pager expects the
-    /// same discipline, because the activation it sends is revision-fenced.
+    /// Applied workspace topology revision. The mirror can temporarily reserve newer revisions
+    /// for queued plans during a bus turn.
     workspace_revision: std::cell::Cell<u64>,
     /// Last override-redirect popup given keyboard focus, so focus is taken once per popup.
     popup_focus: RefCell<Option<u32>>,
