@@ -226,6 +226,9 @@ impl LockClient {
         // surface focus. Creating it later would leave the lock permanently deaf.
         let seat = globals.bind::<WlSeat, _, _>(&qh, 1..=9, ()).ok();
         let keyboard = seat.as_ref().map(|seat| seat.get_keyboard(&qh, ()));
+        // Bind before requesting the lock, like the keyboard. If the compositor focuses the
+        // lock surface before our pointer exists, it may never send motion to wake the saver.
+        self.pointer = seat.as_ref().map(|seat| seat.get_pointer(&qh, ()));
 
         let lock = manager.lock(&qh, ());
         // Surfaces must exist before the lock confirms, so create them now.
