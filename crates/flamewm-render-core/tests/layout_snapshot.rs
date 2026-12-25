@@ -5,8 +5,8 @@
 //! The hashes are pinned in `tests/golden/layout_fnv.txt`. Set `FLAMEWM_LAYOUT_UPDATE=1` to rewrite
 //! that file, and `FLAMEWM_LAYOUT_DUMP_DIR=<dir>` to also write each full dump for a byte diff.
 
-use flamewm_render_compiler::{compile_file, stage_tree, CompileOptions};
-use flamewm_render_core::{fnv1a64, InteractionState, LayoutEngine, LayoutResult, RuntimeDocument};
+use flamewm_render_compiler::{CompileOptions, compile_file, stage_tree};
+use flamewm_render_core::{InteractionState, LayoutEngine, LayoutResult, RuntimeDocument, fnv1a64};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
