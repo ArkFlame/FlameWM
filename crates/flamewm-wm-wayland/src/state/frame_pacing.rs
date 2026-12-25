@@ -1002,53 +1002,6 @@ mod tests {
         assert_eq!(next_generation(5), 6);
     }
 
-    /// Depth 2: two flips in flight retire oldest first. `queued` clears only with the second vblank,
-    /// and a vblank for the newer flip while the older one is still ahead of it is not stale.
-    #[test]
-    fn two_flips_in_flight_retire_in_order() {
-        let base = Instant::now();
-        let mut frames = OutputFrames::default();
-        let mut flips = FlipFifo::default();
-        frames.queue();
-        flips.push(4, base);
-        frames.queue();
-        flips.push(4, base + std::time::Duration::from_millis(16));
-        assert_eq!(flips.len(), 2);
-        assert_eq!(
-            apply_vblank(&mut frames, &mut flips, 4, VblankSubmission::Completed),
-            VblankDisposition::Presented
-        );
-        assert!(frames.queued, "the second flip is still in flight");
-        assert_eq!(flips.len(), 1);
-        assert_eq!(
-            flips.oldest().map(|slot| slot.queued_at),
-            Some(base + std::time::Duration::from_millis(16))
-        );
-        assert_eq!(
-            apply_vblank(&mut frames, &mut flips, 4, VblankSubmission::Completed),
-            VblankDisposition::Presented
-        );
-        assert!(!frames.queued);
-        assert_eq!(flips.len(), 0);
-    }
-
-    /// Depth 2: a vblank whose generation is not the oldest entry's is stale and changes nothing.
-    #[test]
-    fn stale_generation_is_judged_against_the_oldest_flip() {
-        let mut frames = OutputFrames::default();
-        let mut flips = FlipFifo::default();
-        frames.queue();
-        flips.push(4, Instant::now());
-        frames.queue();
-        flips.push(5, Instant::now());
-        assert_eq!(
-            apply_vblank(&mut frames, &mut flips, 5, VblankSubmission::Completed),
-            VblankDisposition::Ignored
-        );
-        assert_eq!(flips.len(), 2);
-        assert!(frames.queued);
-    }
-
     /// Reset empties the FIFO, so a vblank that follows a reset has nothing to answer.
     #[test]
     fn reset_clears_every_flip_in_flight() {

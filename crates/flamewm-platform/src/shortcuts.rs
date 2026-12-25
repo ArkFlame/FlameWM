@@ -774,7 +774,7 @@ mod tests {
 
     #[test]
     fn launcher_is_a_registered_action_with_super_space_default() {
-        assert_eq!(ACTIONS.len(), 83);
+        assert_eq!(ACTIONS.len(), 84);
         assert!(ACTIONS.contains(&ACTION_LAUNCHER));
         assert_eq!(
             ShortcutRegistry::default().binding(ACTION_WINDOW_SWITCH_PREV),
