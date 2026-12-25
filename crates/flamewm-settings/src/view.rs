@@ -58,7 +58,9 @@ mod tests {
     #[test]
     fn assistant_key_actions_align_with_settings_content_at_narrow_and_wide_sizes() {
         let mut document = document().expect("settings artifact must decode");
-        document.visible("page-assistant", true).expect("ARK AI page");
+        document
+            .visible("page-assistant", true)
+            .expect("ARK AI page");
         document
             .text("assistant-api-key", "ark_1234••••".to_owned())
             .expect("masked API key");
