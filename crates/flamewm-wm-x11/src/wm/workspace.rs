@@ -127,12 +127,17 @@ impl<C: Connection> Wm<'_, C> {
                 rect: starting_rect,
             };
         }
+        // The window must land on the new desktop at the arrival even in outline mode: an outline
+        // step alone leaves the native frame where it was. The outline setting is restored below.
+        let outline_mode = !planned.contents_while_dragging;
+        planned.contents_while_dragging = true;
         let (mut next, commit) = interaction::step_owned(
             planned,
             FrameEvent::Motion {
                 pointer: new_pointer,
             },
         );
+        next.contents_while_dragging = !outline_mode;
         // The pure effect plan is kept intact except for the separate-X11-
         // connection repaint; reject newly introduced effects at this boundary.
         let Some((commit, repaint)) = defer_drag_arrival_paint(commit) else {
@@ -146,18 +151,14 @@ impl<C: Connection> Wm<'_, C> {
                 mode: PlacementMode::Floating,
                 rect: next.placement.current,
             };
+            // A release here ends a drag, not a click on the arrival point.
+            move_session.anchor.mark_carried();
         }
         self.snap_preview.hide(self.conn);
 
         self.conn.grab_server()?;
         let result: Result<(), ReplyError> = (|| {
-            if let Some(state) = self.clients.get_mut(&client) {
-                state.workspace = target;
-            }
-            self.set_client_workspace(client, target)?;
-            self.current_workspace = target;
-            self.apply_workspace_visibility(target)?;
-            self.publish_current_workspace()?;
+            self.adopt_dragged_workspace(client, target)?;
             self.store_controller(client, &next);
             // Preserve the reducer/native-effect authority for frame position,
             // but defer only the separate-connection paint until after ungrab.
@@ -187,6 +188,57 @@ impl<C: Connection> Wm<'_, C> {
         if repaint {
             self.paint_chrome(client)?;
         }
+        self.finish_dragged_transfer(client, old, target)
+    }
+
+    /// Keyboard workspace switch during an activated titlebar move. As in `KWin`, the dragged window
+    /// follows the desktop: it keeps its frame and the pointer grab, and only the desktop changes.
+    pub(super) fn switch_workspace_carrying(
+        &mut self,
+        client: Window,
+        target: usize,
+    ) -> Result<(), ReplyError> {
+        if target >= self.workspace_count || target == self.current_workspace {
+            return Ok(());
+        }
+        let old = self.current_workspace;
+        self.snap_preview.hide(self.conn);
+        self.conn.grab_server()?;
+        let result = self.adopt_dragged_workspace(client, target);
+        let ungrab = self.conn.ungrab_server();
+        self.conn.flush()?;
+        ungrab?;
+        result?;
+        self.finish_dragged_transfer(client, old, target)
+    }
+
+    /// The client of the titlebar move that has been activated, if one is in progress.
+    pub(super) fn activated_move_client(&self) -> Option<Window> {
+        self.sessions.iter().find_map(|(client, state)| {
+            matches!(&state.session, InteractionSession::Move(m) if m.anchor.is_activated())
+                .then_some(*client)
+        })
+    }
+
+    /// Makes `target` the current desktop with `client` on it. Frame mapping follows the
+    /// visibility pass; the caller holds the server grab.
+    fn adopt_dragged_workspace(&mut self, client: Window, target: usize) -> Result<(), ReplyError> {
+        if let Some(state) = self.clients.get_mut(&client) {
+            state.workspace = target;
+        }
+        self.set_client_workspace(client, target)?;
+        self.current_workspace = target;
+        self.apply_workspace_visibility(target)?;
+        self.publish_current_workspace()
+    }
+
+    /// Focus and publication after a window was carried from `old` to `target`.
+    fn finish_dragged_transfer(
+        &mut self,
+        client: Window,
+        old: usize,
+        target: usize,
+    ) -> Result<(), ReplyError> {
         workspace_counters().switch_total.increment();
         // Do not keep the transferred window as the former workspace's focus.
         if let Some(slot) = self.workspace_focus.get_mut(old) {

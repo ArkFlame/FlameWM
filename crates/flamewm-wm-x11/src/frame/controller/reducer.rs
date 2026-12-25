@@ -128,7 +128,8 @@ pub fn reduce_owned(
                 // Only a release beyond the double-click slop is a drag. Inside it a touchpad tap
                 // is a click, even when the move activated: the activated move is undone first, and
                 // a release that completes a double click still wins.
-                let dragged = !within_title_click_slop(m.start_pointer, pointer);
+                let dragged =
+                    m.anchor.is_carried() || !within_title_click_slop(m.start_pointer, pointer);
                 if dragged && !title_double_click_completes(&state, pointer, time_ms) {
                     let contents = state.contents_while_dragging;
                     let (mut next, effects) = move_step(state, m, pointer, true);

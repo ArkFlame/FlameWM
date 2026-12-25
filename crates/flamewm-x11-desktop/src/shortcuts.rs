@@ -32,6 +32,10 @@ const LOCK_BITS: u16 = MOD_LOCK | MOD_NUM_LOCK;
 /// every chord).
 const GROUP_BITS: u16 = 0x6000;
 
+/// Pointer button state bits (Button1..Button5, bits 8-12). A passive key grab never matches on
+/// them, so a button held during a chord (a window drag with Ctrl+Super+Arrow) must not stop it.
+const BUTTON_BITS: u16 = 0x1f00;
+
 /// Keysym values from the X11 keysym definitions (keysymdef.h).
 const KEYSYM_NAMES: &[(&str, u32)] = &[
     ("space", 0x0020),
@@ -549,7 +553,7 @@ impl ShortcutGrabs {
     /// Returns the action bound to a key press, ignoring NumLock/CapsLock state.
     #[must_use]
     pub fn action_for_key(&self, keycode: u8, state: u16) -> Option<&str> {
-        let stripped = state & !(LOCK_BITS | GROUP_BITS);
+        let stripped = state & !(LOCK_BITS | GROUP_BITS | BUTTON_BITS);
         self.active
             .iter()
             .find(|entry| {
@@ -715,6 +719,8 @@ pub fn read_keyboard_table<C: Connection>(conn: &C) -> FlameResult<KeyboardTable
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+
+    use flamewm_api::shortcuts::ACTION_WORKSPACE_RIGHT;
 
     use super::*;
 
@@ -1136,6 +1142,27 @@ mod tests {
         );
         assert_eq!(grabs.action_for_key(70, 0), None);
         assert_eq!(grabs.action_for_key(70, MOD_ALT | MOD_SHIFT), None);
+    }
+
+    #[test]
+    fn held_pointer_button_does_not_block_a_key_chord() {
+        // Button1 is state bit 8 (0x100): a window drag with Ctrl+Super+Arrow keeps it set.
+        let mut backend = FakeBackend::default();
+        let mut grabs = ShortcutGrabs::new();
+        install(
+            &mut grabs,
+            &mut backend,
+            &[(ACTION_WORKSPACE_RIGHT, "Ctrl+Super+Right")],
+        );
+        let button1 = 0x100;
+        assert_eq!(
+            grabs.action_for_key(114, MOD_CONTROL | MOD_SUPER | button1),
+            Some(ACTION_WORKSPACE_RIGHT)
+        );
+        assert_eq!(
+            grabs.action_for_key(114, MOD_CONTROL | MOD_SUPER),
+            Some(ACTION_WORKSPACE_RIGHT)
+        );
     }
 
     #[test]

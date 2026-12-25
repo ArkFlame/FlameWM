@@ -300,7 +300,13 @@ impl<C: Connection> Wm<'_, C> {
                 .clients
                 .get(&client_id)
                 .map_or(self.work_area(), |s| s.outer);
-            let (target, zone_work) = self.snap_zone_at(event.root_x, event.root_y, fallback);
+            // The motion path gives a neighbouring desktop edge priority over the zones: a release
+            // there never snaps (the window stays free, or crosses on the dwell).
+            let (target, zone_work) = if self.desktop_edge_neighbour(pointer).is_some() {
+                (SnapTarget::None, fallback)
+            } else {
+                self.snap_zone_at(event.root_x, event.root_y, fallback)
+            };
             let action = release_action_for_move(release_move, mode_before, target);
             if action != ReleaseAction::None {
                 self.reduce_and_execute(client_id, FrameEvent::Cancel)?;
@@ -464,16 +470,18 @@ impl<C: Connection> Wm<'_, C> {
             );
             // Layout wins over the free move: inside a snap zone the frame stays where the
             // drag started and only the zone preview shows; release applies the layout.
+            // KWin gives desktop switching unconditional priority while a window moves, so an outer
+            // edge with a neighbouring desktop beats the snap zone there. Zones at edges without a
+            // neighbour (for example the top row) still hold.
             if let Some((target, work)) = motion_snap
                 && zone_preview_holds(
                     activated_move(move_session).is_some(),
                     target,
                     crate::live_settings::snap_preview_enabled(),
                 )
+                && self.desktop_edge_neighbour(pointer).is_none()
             {
                 self.update_snap_preview(target, work, client_id);
-                // A held snap zone owns the edge: a dwell here would switch workspace and hide
-                // the zone preview the user is aiming at, so the edge dwell does not arm.
                 self.edge_drag = None;
                 return Ok(());
             }
@@ -538,6 +546,17 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
+    /// Outer screen edge under the pointer that has a neighbouring desktop. A row with one
+    /// workspace has no destination, so it never arms the dwell.
+    fn desktop_edge_neighbour(&self, pointer: RootPoint) -> Option<DragEdge> {
+        if self.workspace_count <= 1 {
+            return None;
+        }
+        drag_edge_at(pointer, self.screen_rect).filter(|side| {
+            drag_edge_target(self.current_workspace, self.workspace_count, *side).is_some()
+        })
+    }
+
     /// Shared edge policy for live motion and the one-shot dwell deadline.
     /// The pointer must still be at the edge of an activated titlebar move.
     pub(super) fn evaluate_edge_drag(
@@ -549,12 +568,8 @@ impl<C: Connection> Wm<'_, C> {
         let moving = self.sessions.get(&client_id).is_some_and(
             |state| matches!(state.session, InteractionSession::Move(m) if m.anchor.is_activated()),
         );
-        let edge = if moving && self.workspace_count > 1 {
-            // Do not arm a zero-duration reactor timer for a row with only
-            // one workspace; such a row has no destination in either direction.
-            drag_edge_at(pointer, self.screen_rect).filter(|side| {
-                drag_edge_target(self.current_workspace, self.workspace_count, *side).is_some()
-            })
+        let edge = if moving {
+            self.desktop_edge_neighbour(pointer)
         } else {
             None
         };

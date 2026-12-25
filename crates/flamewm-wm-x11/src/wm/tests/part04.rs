@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_window_core::desktop_edge::MouseWorkspaceAxis;
 
 /// An edge transfer is still an ordinary frame move. Exercise the same pure
 /// reducer that the live transfer uses so a change to move clamping or effect
@@ -182,7 +183,7 @@ fn workspace_mouse_cooldowns_are_independent_per_axis() {
     assert_eq!(DragEdge::Left.axis(), DragEdge::Right.axis());
     assert_eq!(
         state.remaining(MouseWorkspaceAxis::Horizontal, now + ms(100)),
-        ms(400)
+        ms(250)
     );
     assert!(
         state
@@ -192,11 +193,11 @@ fn workspace_mouse_cooldowns_are_independent_per_axis() {
     state.record(MouseWorkspaceAxis::Vertical, now + ms(200));
     assert_eq!(
         state.remaining(MouseWorkspaceAxis::Vertical, now + ms(300)),
-        ms(400)
+        ms(250)
     );
     assert_eq!(
         state.remaining(MouseWorkspaceAxis::Horizontal, now + ms(300)),
-        ms(200)
+        ms(50)
     );
 }
 
@@ -209,7 +210,7 @@ fn workspace_mouse_edge_timer_waits_for_cooldown_without_spinning() {
     let (pending, _) = drag_edge_ready(None, 42, DragEdge::Right, now + ms(100));
     assert_eq!(
         drag_edge_wait(pending, state, now + ms(320), None),
-        Some(ms(180))
+        Some(ms(30))
     );
     assert_eq!(
         drag_edge_wait(pending, state, now + ms(500), None),

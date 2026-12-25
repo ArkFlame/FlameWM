@@ -104,6 +104,7 @@ pub(crate) mod aids;
 mod buttons;
 mod capture;
 pub(crate) mod deadline_timer;
+pub(crate) mod desktop_edge;
 pub(crate) mod gestures;
 mod hit_cache;
 pub(crate) mod hot_corner;
