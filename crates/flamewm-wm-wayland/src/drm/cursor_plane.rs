@@ -291,28 +291,12 @@ fn plan_path_switch(prev: &CursorSnapshot, next: &CursorSnapshot) -> CursorPlan 
     }
 }
 
-/// Render-free hardware cursor moves are on by default. `FLAMEWM_CURSOR_PLANE_MOVE=0` (or `off`,
-/// `false`) is the kill switch; any other value, or unset, keeps them on.
-pub fn plane_move_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        plane_move_default_on(std::env::var("FLAMEWM_CURSOR_PLANE_MOVE").ok().as_deref())
-    })
-}
-
-/// Pure form of [`plane_move_enabled`]: only the explicit off values disable the move.
-pub fn plane_move_default_on(env: Option<&str>) -> bool {
-    !matches!(
-        env.map(|value| value.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("0" | "off" | "false")
-    )
-}
+/// Render-free hardware cursor moves are opt-in: `FLAMEWM_CURSOR_PLANE_MOVE=1` (or `on`, `true`) /// enables them. The separate cursor commit is not yet proven on hardware. pub fn plane_move_enabled() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| { plane_move_opted_in(std::env::var("FLAMEWM_CURSOR_PLANE_MOVE").ok().as_deref()) }) }  /// Pure form of [`plane_move_enabled`]: only the explicit on values enable the move. pub fn plane_move_opted_in(env: Option<&str>) -> bool { matches!( env.map(|value| value.trim().to_ascii_lowercase()) .as_deref(), Some("1" | "on" | "true") ) }
 
 /// Everything besides the plan that must hold before a plane move may skip the scene render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaneMoveGates {
-    /// `plane_move_enabled()`: the env kill switch.
+    /// `plane_move_enabled()`: the env opt-in.
     pub enabled: bool,
     /// The output is not rotated or flipped (`Transform::Normal`).
     pub identity_transform: bool,
@@ -373,12 +357,12 @@ mod plane_move_bypass_tests {
     }
 
     #[test]
-    fn env_kill_switch_disables_and_default_is_on() {
-        assert!(plane_move_default_on(None));
-        assert!(plane_move_default_on(Some("1")));
-        assert!(plane_move_default_on(Some("anything")));
+    fn plane_move_is_opt_in() {
+        assert!(!plane_move_opted_in(None));
+        assert!(plane_move_opted_in(Some("1")));
+        assert!(!plane_move_opted_in(Some("anything")));
         for off in ["0", " 0 ", "off", "FALSE"] {
-            assert!(!plane_move_default_on(Some(off)), "{off:?} must disable");
+            assert!(!plane_move_opted_in(Some(off)), "{off:?} must disable");
         }
         let gates = PlaneMoveGates {
             enabled: false,

@@ -2974,10 +2974,8 @@ impl Drm {
         // the hardware table.
         let mut every_warm_output_on_lut = true;
         for out in &mut self.surfaces {
-            if out.blue_light.applied != Some(state.blue_light_intensity) {
-                out.blue_light.failed = false;
-                out.blue_light.applied = None;
-            }
+            // A failed write stays failed until a rescan or resume resets the state: clearing it
+            // here retried on every paint and flooded the CRTC with commits (EBUSY stalls).
             out.blue_light_lut = outputs::sync_blue_light(
                 &self.device,
                 out.crtc,
@@ -3460,7 +3458,7 @@ impl Drm {
                     continue;
                 };
                 let plan = cursor_plane::plan_update(out_path, &previous, &here);
-                // Default on (`FLAMEWM_CURSOR_PLANE_MOVE=0` disables): a hardware plane move is written with one
+                // Opt-in (`FLAMEWM_CURSOR_PLANE_MOVE=1`): a hardware plane move is written with one
                 // atomic commit and needs no repaint. `false` keeps the render path and the dirty flag. `Err`
                 // also keeps it, and disables plane moves on this output for the rest of the session.
                 let mut plane_moved = false;

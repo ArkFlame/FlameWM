@@ -1,5 +1,8 @@
 ## 0.2.67
 
+- Fixed: with the blue light filter on, the Wayland session retried a failing colour-table write on every frame, causing flicker, freezes and a lagging mouse (Intel 262145-entry tables).
+- Hardware cursor plane moves are opt-in again (`FLAMEWM_CURSOR_PLANE_MOVE=1`).
+
 - Fixed: the Wayland session aborted when a log line could not be written, for example on a full disk (#568).
 - Fixed: the X11 session failed to start when the X server was slow to answer.
 - Fixed: the Wayland virtual pointer ignored scroll requests.

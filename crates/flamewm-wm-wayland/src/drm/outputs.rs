@@ -205,15 +205,20 @@ fn create_lut_blob(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
         256 => blob::<256>(device, entries),
         512 => blob::<512>(device, entries),
         1024 => blob::<1024>(device, entries),
+        1025 => blob::<1025>(device, entries),
         2048 => blob::<2048>(device, entries),
         4096 => blob::<4096>(device, entries),
+        4097 => blob::<4097>(device, entries),
+        // i915 multi-segment gamma (Tiger Lake and newer).
+        262145 => blob::<262145>(device, entries),
         _ => None,
     }
 }
 
 /// Writes the hardware gamma table of one CRTC (V16-121 stage 2). `lut: None` clears it with
-/// blob 0. A `TEST_ONLY` commit runs first; only if it passes is the real non-blocking commit sent,
-/// with no `ALLOW_MODESET`. The blob is destroyed after either commit: the kernel keeps its own
+/// blob 0. A `TEST_ONLY` commit runs first; only if it passes is the real commit sent,
+/// with no `ALLOW_MODESET`. The commit blocks: a pending non-blocking one would make the next
+/// page flip fail with EBUSY. The blob is destroyed after either commit: the kernel keeps its own
 /// reference once the state is checked, and a failure never leaves a blob behind. Returns the
 /// failing step as a reason string.
 pub(super) fn gamma_commit(
@@ -250,7 +255,7 @@ pub(super) fn gamma_commit(
         .map_err(|_| "test-only")
         .and_then(|()| {
             device
-                .atomic_commit(AtomicCommitFlags::NONBLOCK, request())
+                .atomic_commit(AtomicCommitFlags::empty(), request())
                 .map_err(|_| "commit")
         });
     if let Some(id) = owned {
