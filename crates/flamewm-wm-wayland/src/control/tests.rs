@@ -213,6 +213,56 @@ fn geometry_requests_reject_invalid_rects() {
     // A negative origin is legal: windows may sit off the top-left corner, as in X11.
     assert!(flamewm_api::Rect::new(-4, 9, 640, 480).is_valid());
 }
+/// Only the arrangement this port issued can be kept or reverted, and each decision queues exactly
+/// one command for the compositor loop. Primary and rotation stay refused.
+#[test]
+fn arrangement_transactions_queue_one_decision_each() {
+    use std::rc::Rc;
+
+    use flamewm_api::display::{OutputPlacement, TopologyChange};
+    use flamewm_api::ports::DisplayPort;
+
+    let mut desktop = WaylandDesktop {
+        mirror: Rc::new(RefCell::new(Mirror::default())),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        staged_shortcuts: RefCell::new(None),
+        next_transaction: 0,
+        arrangement: None,
+    };
+    let output = flamewm_api::OutputId::new("connector-a");
+    let placements = vec![OutputPlacement {
+        output: output.clone(),
+        x: 0,
+        y: 0,
+    }];
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetArrangement(placements.clone()))
+        .expect("arrangement is queued");
+    let foreign = flamewm_api::TransactionId(transaction.0 + 1);
+    assert!(
+        desktop.keep_mode(foreign).is_err(),
+        "an id the port did not issue must not settle anything"
+    );
+    assert!(desktop.revert_mode(transaction).is_ok());
+    assert!(
+        desktop.revert_mode(transaction).is_err(),
+        "a settled transaction cannot be reverted twice"
+    );
+    assert_eq!(
+        desktop.commands.borrow().as_slice(),
+        &[
+            Command::SetArrangement(transaction, placements),
+            Command::RevertArrangement(transaction),
+        ]
+    );
+    assert!(
+        desktop
+            .apply_topology(&TopologyChange::SetPrimary(output))
+            .is_err(),
+        "primary output is not implemented on Wayland"
+    );
+}
+
 /// The staged/commit split must be safe on the real port: an uncommitted prepare changes
 /// nothing, a rollback drops the staged set, and committing with nothing prepared is refused
 /// instead of silently doing nothing.
@@ -227,6 +277,8 @@ fn shortcut_staging_requires_a_commit() {
             mirror: Rc::new(RefCell::new(Mirror::default())),
             commands: Rc::new(RefCell::new(Vec::new())),
             staged_shortcuts: RefCell::new(None),
+            next_transaction: 0,
+            arrangement: None,
         }
     }
 
