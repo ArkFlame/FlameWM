@@ -191,35 +191,6 @@ impl<C: Connection> Wm<'_, C> {
         self.finish_dragged_transfer(client, old, target)
     }
 
-    /// Keyboard workspace switch during an activated titlebar move. As in `KWin`, the dragged window
-    /// follows the desktop: it keeps its frame and the pointer grab, and only the desktop changes.
-    pub(super) fn switch_workspace_carrying(
-        &mut self,
-        client: Window,
-        target: usize,
-    ) -> Result<(), ReplyError> {
-        if target >= self.workspace_count || target == self.current_workspace {
-            return Ok(());
-        }
-        let old = self.current_workspace;
-        self.snap_preview.hide(self.conn);
-        self.conn.grab_server()?;
-        let result = self.adopt_dragged_workspace(client, target);
-        let ungrab = self.conn.ungrab_server();
-        self.conn.flush()?;
-        ungrab?;
-        result?;
-        self.finish_dragged_transfer(client, old, target)
-    }
-
-    /// The client of the titlebar move that has been activated, if one is in progress.
-    pub(super) fn activated_move_client(&self) -> Option<Window> {
-        self.sessions.iter().find_map(|(client, state)| {
-            matches!(&state.session, InteractionSession::Move(m) if m.anchor.is_activated())
-                .then_some(*client)
-        })
-    }
-
     /// Makes `target` the current desktop with `client` on it. Frame mapping follows the
     /// visibility pass; the caller holds the server grab.
     fn adopt_dragged_workspace(&mut self, client: Window, target: usize) -> Result<(), ReplyError> {

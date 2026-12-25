@@ -11,7 +11,11 @@ use super::fence_tracker::{FencePoll, classify_readiness};
 use super::*;
 use crate::commit_gate;
 use calloop::generic::Generic;
-use calloop::{Interest, Mode as CalloopMode, PostAction, RegistrationToken};
+use calloop::{
+    Interest, Mode as CalloopMode, PostAction, RegistrationToken,
+    timer::{TimeoutAction, Timer},
+};
+use smithay::backend::egl::{EGLError, Error as EglError};
 use smithay::backend::renderer::sync::Fence;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource as _;
@@ -50,6 +54,46 @@ where
             },
         )
         .map_err(|error| error.to_string())
+}
+
+/// Poll an EGL fence without blocking input when native fence export is unavailable.
+/// The output's existing hung-fence guard cancels this source if it never signals.
+pub(crate) fn watch_legacy_fence<F>(
+    handle: &LoopHandle<'static, State>,
+    fence: EGLFence,
+    mut on_poll: F,
+) -> Result<RegistrationToken, String>
+where
+    F: FnMut(&mut State, FencePoll) + 'static,
+{
+    const POLL_INTERVAL: Duration = Duration::from_millis(2);
+    handle
+        .insert_source(Timer::from_duration(POLL_INTERVAL), move |_, (), state| {
+            let wait = fence.client_wait(Some(Duration::ZERO), false);
+            if let Err(error) = &wait {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: legacy EGL fence wait failed: {error}"
+                );
+            }
+            let poll = legacy_poll_result(wait.as_ref().map(|ready| *ready));
+            if poll == FencePoll::Pending {
+                return TimeoutAction::ToDuration(POLL_INTERVAL);
+            }
+            on_poll(state, poll);
+            TimeoutAction::Drop
+        })
+        .map_err(|error| error.to_string())
+}
+
+fn legacy_poll_result(wait: Result<bool, &EglError>) -> FencePoll {
+    match wait {
+        Ok(true) => FencePoll::Signaled,
+        Ok(false) => FencePoll::Pending,
+        Err(EglError::WaitFailed(EGLError::ContextLost | EGLError::BadDevice)) => {
+            FencePoll::DeviceLost
+        }
+        Err(_) => FencePoll::Errored,
+    }
 }
 
 thread_local! {
@@ -305,10 +349,16 @@ pub(super) enum FenceGate {
     Ready,
     /// The fence is unsignaled: a dup of it, owned by a calloop source. Do not queue; the watch
     /// wakes the loop when the GPU finishes and the output is repainted then.
-    Watch(OwnedFd),
+    Watch(FenceWatch),
     /// No exportable fence (no native fence support, or an unexpected fence type): the bounded
     /// legacy [`frame_sync_wait`] decides this frame only.
     Legacy,
+}
+
+/// The loop can watch a native fd or poll an EGL fence when export is unsupported.
+pub(super) enum FenceWatch {
+    Native(OwnedFd),
+    Legacy(EGLFence),
 }
 
 /// How a watched frame's fence ended, as far as the frame it held is concerned.
@@ -397,7 +447,8 @@ where
     if sync.is_reached() {
         return FenceGate::Ready;
     }
-    // After a refused in-fence, frames are waited on instead of queued unsignaled, so smithay exports none.
+    // A rejected in-fence requires the existing legacy path. A held frame cannot be
+    // submitted while the device-wide in-fence refusal is active.
     if commit_errno::fence_state().must_wait() {
         return FenceGate::Legacy;
     }
@@ -416,16 +467,16 @@ where
         return FenceGate::Ready;
     }
     match fence.export() {
-        Ok(fd) => FenceGate::Watch(fd),
+        Ok(fd) => FenceGate::Watch(FenceWatch::Native(fd)),
         Err(error) => {
             log_fallback_once(
                 &FENCE_EXPORT_FALLBACK_LOGGED,
                 &format!(
-                    "render fence export failed, falling back to the legacy fence wait: {error} \
+                    "render fence export failed, polling the EGL fence: {error} \
                      (logged once; FLAMEWM_ASYNC_FENCE=0 selects the legacy wait explicitly)"
                 ),
             );
-            FenceGate::Legacy
+            FenceGate::Watch(FenceWatch::Legacy(fence.clone()))
         }
     }
 }
@@ -484,13 +535,33 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::fence_tracker::FencePoll;
     use super::{
-        HeldFrame, Readiness, SyncWait, has_pending, held_frame_action, legacy_wait_budget,
-        legacy_wait_cap_from_env, sync_wait_budget, sync_wait_outcome,
+        HeldFrame, Readiness, SyncWait, has_pending, held_frame_action, legacy_poll_result,
+        legacy_wait_budget, legacy_wait_cap_from_env, sync_wait_budget, sync_wait_outcome,
     };
     use crate::commit_gate::gated_state;
+    use smithay::backend::egl::{EGLError, Error as EglError};
     use smithay::wayland::compositor::BlockerState;
     use std::time::Duration;
+
+    #[test]
+    fn legacy_poll_only_submits_a_signaled_fence() {
+        assert_eq!(legacy_poll_result(Ok(true)), FencePoll::Signaled);
+        assert_eq!(legacy_poll_result(Ok(false)), FencePoll::Pending);
+        assert_eq!(
+            legacy_poll_result(Err(&EglError::WaitFailed(EGLError::ContextLost))),
+            FencePoll::DeviceLost
+        );
+        assert_eq!(
+            legacy_poll_result(Err(&EglError::WaitFailed(EGLError::BadDevice))),
+            FencePoll::DeviceLost
+        );
+        assert_eq!(
+            legacy_poll_result(Err(&EglError::WaitFailed(EGLError::BadParameter))),
+            FencePoll::Errored
+        );
+    }
 
     #[test]
     fn legacy_wait_cap_flag_parses_only_exact_one() {

@@ -2269,13 +2269,18 @@ fn arm_render_fence_watch(
     tracker: &mut FenceTracker,
     crtc: u32,
     generation: u64,
-    fence: OwnedFd,
+    fence: sync::FenceWatch,
 ) -> Result<RegistrationToken, String> {
     let token = tracker.begin(0, 0);
     let again = Rc::clone(drm);
-    match watch_render_fence(handle, fence, move |state, poll| {
+    let on_poll = move |state: &mut State, poll| {
         on_render_fence(state, &again, crtc, generation, token, poll);
-    }) {
+    };
+    let watch = match fence {
+        sync::FenceWatch::Native(fd) => watch_render_fence(handle, fd, on_poll),
+        sync::FenceWatch::Legacy(fence) => sync::watch_legacy_fence(handle, fence, on_poll),
+    };
+    match watch {
         Ok(watch) => Ok(watch),
         Err(error) => {
             tracker.cancel();
