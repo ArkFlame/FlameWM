@@ -232,6 +232,39 @@ fn start_applies_persisted_per_output_scale_to_display_snapshot() {
 }
 
 #[test]
+fn persisted_scale_applies_to_output_that_appears_after_startup() {
+    let path = fixture_path("late-output-scale");
+    std::fs::write(&path, "scale.wayland-Virtual-2=125\n").expect("write settings fixture");
+    // Startup sees only the placeholder output, so the DRM connector's saved scale cannot apply yet.
+    let mut host = host_at(&path, 100);
+    let started = host.start();
+    started.expect("host starts");
+    // The Wayland backend announces the connector later, through a new engine snapshot.
+    let mut late = fake_display(100);
+    late.outputs[0].id = OutputId::new("wayland-Virtual-2");
+    late.outputs[0].connector = "Virtual-2".to_owned();
+    host.engine_mut().display = late;
+    let snapshot = host.display_snapshot();
+    let _ = std::fs::remove_file(&path);
+    let snapshot = snapshot.expect("display snapshot");
+    assert_eq!(snapshot.outputs[0].shell_scale_percent, 125);
+}
+
+#[test]
+fn connected_output_ids_skip_disconnected_outputs() {
+    let mut display = fake_display(100);
+    let mut gone = display.outputs[0].clone();
+    gone.id = OutputId::new("wayland-Virtual-1");
+    gone.connected = false;
+    display.outputs.push(gone);
+    assert_eq!(
+        super::displays::connected_output_ids(Some(&display)),
+        std::collections::BTreeSet::from([OutputId::new("default")])
+    );
+    assert!(super::displays::connected_output_ids(None).is_empty());
+}
+
+#[test]
 fn startup_seeded_scale_sizes_panel_like_live_scale_change() {
     use crate::panel::logical_to_physical;
 
