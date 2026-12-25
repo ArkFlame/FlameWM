@@ -982,7 +982,9 @@ mod readback_deadline_tests {
         assert_eq!(
             readback_state(
                 issued,
-                issued + READBACK_TIMEOUT - Duration::from_nanos(1),
+                (issued + READBACK_TIMEOUT)
+                    .checked_sub(Duration::from_nanos(1))
+                    .expect("deadline is after the previous nanosecond"),
                 || false
             ),
             ReadbackState::Pending
