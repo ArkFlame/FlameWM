@@ -211,7 +211,7 @@ fn create_lut_blob(device: &DrmDevice, entries: &[ColorLut]) -> Option<u64> {
         4096 => blob::<4096>(device, entries),
         4097 => blob::<4097>(device, entries),
         // i915 multi-segment gamma (Tiger Lake and newer).
-        262145 => blob::<262145>(device, entries),
+        262_145 => blob::<262_145>(device, entries),
         _ => None,
     }
 }

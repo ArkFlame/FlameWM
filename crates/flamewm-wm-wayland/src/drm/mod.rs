@@ -6418,7 +6418,11 @@ mod escalation_tests {
         assert_eq!(
             escalation(
                 false,
-                Some(DEVICE_RESET_COOLDOWN - Duration::from_millis(1))
+                Some(
+                    DEVICE_RESET_COOLDOWN
+                        .checked_sub(Duration::from_millis(1))
+                        .expect("cooldown exceeds one millisecond"),
+                )
             ),
             Escalation::RespendBudget
         );
