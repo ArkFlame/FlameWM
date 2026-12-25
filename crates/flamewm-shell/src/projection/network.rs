@@ -1035,6 +1035,15 @@ mod network_template_tests {
                 "{title:?} {refresh:?}"
             );
         }
+        // Optional software-rendered frame for inspecting the header layout.
+        if let Some(path) = std::env::var_os("FLAMEWM_NETWORK_SHOT") {
+            let frame = flamewm_ui_x11::test_support::paint_popup_software(
+                document,
+                (461.0, 470.0),
+                [30, 33, 35, 255],
+            );
+            std::fs::write(path, frame).expect("write network popup frame");
+        }
     }
 
     // CONTRACT-REGRESSION: every text target the network projection writes must be a
