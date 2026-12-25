@@ -99,7 +99,11 @@ impl State {
         // The command may have waited in the queue while an output changed mode or scale.
         // Validate against the current logical sizes before changing the pointer or any output.
         let new_layout: Vec<_> = layout.iter().map(|(_, _, _, new)| *new).collect();
-        if !crate::output_layout::valid_arrangement(&new_layout) {
+        // One screen must sit at (0, 0): the compositor's own framebuffer is drawn from there
+        // (see `anchor_to_origin`), so a layout with an empty top-left corner cannot be shown.
+        if !crate::output_layout::valid_arrangement(&new_layout)
+            || !new_layout.iter().any(|rect| rect.x == 0 && rect.y == 0)
+        {
             return false;
         }
         let windows: Vec<_> = self
