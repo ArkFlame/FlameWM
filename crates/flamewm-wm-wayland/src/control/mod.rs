@@ -155,7 +155,7 @@ pub enum Command {
     RevertArrangement(TransactionId),
     /// Starts the lock screen preview (`flamewm-lock --preview`) on `XWayland`.
     LockPreview,
-    /// Starts the screensaver preview (`flamewm-lock --preview-screensaver`) on XWayland.
+    /// Starts the screensaver preview (`flamewm-lock --preview-screensaver`) on `XWayland`.
     ScreensaverPreview,
     /// Ends the compositor from inside its event loop. The session wrapper supervises it, so its
     /// exit is what returns the VT to the greeter.
