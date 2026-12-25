@@ -1,3 +1,11 @@
+## 0.2.67
+
+- Fixed: the Wayland session aborted when a log line could not be written, for example on a full disk (#568).
+- Fixed: the X11 session failed to start when the X server was slow to answer.
+- Fixed: the Wayland virtual pointer ignored scroll requests.
+- Hardened D-Bus, tray, finder, settings, explorer and PipeWire handling of bad data and timeouts.
+- Repeated DRM commit errors are no longer logged on every frame.
+
 ## 0.2.66
 
 - Drag a window to a screen edge, or press Ctrl+Super+Arrow while dragging, to carry it to the next virtual desktop (#543).
