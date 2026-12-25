@@ -291,7 +291,23 @@ fn plan_path_switch(prev: &CursorSnapshot, next: &CursorSnapshot) -> CursorPlan 
     }
 }
 
-/// Render-free hardware cursor moves are opt-in: `FLAMEWM_CURSOR_PLANE_MOVE=1` (or `on`, `true`) /// enables them. The separate cursor commit is not yet proven on hardware. pub fn plane_move_enabled() -> bool { static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ON.get_or_init(|| { plane_move_opted_in(std::env::var("FLAMEWM_CURSOR_PLANE_MOVE").ok().as_deref()) }) }  /// Pure form of [`plane_move_enabled`]: only the explicit on values enable the move. pub fn plane_move_opted_in(env: Option<&str>) -> bool { matches!( env.map(|value| value.trim().to_ascii_lowercase()) .as_deref(), Some("1" | "on" | "true") ) }
+/// Render-free hardware cursor moves are opt-in: `FLAMEWM_CURSOR_PLANE_MOVE=1` (or `on`, `true`)
+/// enables them. The separate cursor commit is not yet proven on hardware.
+pub fn plane_move_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        plane_move_opted_in(std::env::var("FLAMEWM_CURSOR_PLANE_MOVE").ok().as_deref())
+    })
+}
+
+/// Pure form of [`plane_move_enabled`]: only the explicit on values enable the move.
+pub fn plane_move_opted_in(env: Option<&str>) -> bool {
+    matches!(
+        env.map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "on" | "true")
+    )
+}
 
 /// Everything besides the plan that must hold before a plane move may skip the scene render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
