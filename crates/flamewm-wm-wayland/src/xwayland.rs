@@ -1098,7 +1098,12 @@ pub(crate) fn logical_to_x11(
 /// it with logical output rects, so the native X geometry converts before any comparison.
 fn x11_logical_probe(window: &X11Surface, x_scale: f64) -> Rect {
     let geometry = x11_to_logical(window.geometry(), x_scale);
-    Rect::new(geometry.loc.x, geometry.loc.y, geometry.size.w, geometry.size.h)
+    Rect::new(
+        geometry.loc.x,
+        geometry.loc.y,
+        geometry.size.w,
+        geometry.size.h,
+    )
 }
 
 #[cfg(test)]
