@@ -19,8 +19,8 @@ fn queued_workspace_plans_reserve_topology_before_the_next_request() {
         })),
         commands: Rc::new(RefCell::new(Vec::new())),
         staged_shortcuts: RefCell::new(None),
-        next_transaction: 0,
-        arrangement: None,
+        pending_arrangement: RefCell::new(None),
+        next_display_transaction: Cell::new(1),
     };
     let before = desktop.workspace_snapshot().unwrap();
     let first = WorkspacePlanner::remove(&before, 1).unwrap();
