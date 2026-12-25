@@ -11,7 +11,7 @@ pub(crate) struct HotkeyRow {
     pub(crate) node: &'static str,
 }
 
-pub(crate) static HOTKEY_ROWS: [HotkeyRow; 9] = [
+pub(crate) static HOTKEY_ROWS: [HotkeyRow; 10] = [
     HotkeyRow {
         slot: "start",
         action: flamewm_api::shortcuts::ACTION_TOGGLE_START_MENU,
@@ -65,6 +65,12 @@ pub(crate) static HOTKEY_ROWS: [HotkeyRow; 9] = [
         action: flamewm_api::shortcuts::ACTION_SESSION_LOCK,
         label: "Lock screen",
         node: "hotkey-key-lock",
+    },
+    HotkeyRow {
+        slot: "lock-ctrl-alt",
+        action: flamewm_api::shortcuts::ACTION_SESSION_LOCK_CTRL_ALT,
+        label: "Lock screen (Ctrl + Alt)",
+        node: "hotkey-key-lock-ctrl-alt",
     },
 ];
 
