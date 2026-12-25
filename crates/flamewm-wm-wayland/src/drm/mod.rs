@@ -2463,6 +2463,15 @@ fn escalation(
     }
 }
 
+/// The paced wake an escalated output must be given. `escalate_retry` leaves it dirty with no retry
+/// debt (`OutputFrames::wake` clears `needs_retry`), and the escalated output is kept out of the owed
+/// list of its own pass, so no timer is armed for it. Without this wake nothing paints the output until
+/// unrelated input arrives: a black head. The wake spends budget, so a persistent failure escalates
+/// again (paced, and device resets stay under the cooldown) instead of stalling.
+fn escalated_retry_wake(now: Instant, crtc: u32, generation: u64) -> (Instant, u32, u64, bool) {
+    (now + FRAME_RETRY, crtc, generation, true)
+}
+
 /// Arms the long-bound guard for a live fence watch. One guard per watch; the guard is removed when the
 /// watch resolves normally, so it only fires for a fence that never signaled.
 fn arm_hung_fence_guard(
@@ -3890,6 +3899,13 @@ impl Drm {
         let escalated = !escalations.is_empty();
         for index in escalations {
             self.escalate_retry(index);
+            // Re-arm the escalated output: without a timer it stays dirty and unpainted (black head).
+            let out = &self.surfaces[index];
+            owed_targets.push(escalated_retry_wake(
+                now,
+                u32::from(out.crtc),
+                out.generation,
+            ));
         }
         if escalated {
             state.request_full_redraw();
@@ -6438,6 +6454,18 @@ mod escalation_tests {
                 )
             ),
             Escalation::RespendBudget
+        );
+    }
+
+    #[test]
+    fn escalated_output_is_rewoken_on_the_paced_retry_and_spends_budget() {
+        let now = Instant::now();
+        let (at, crtc, generation, spends_budget) = escalated_retry_wake(now, 35, 7);
+        assert_eq!(at, now + FRAME_RETRY);
+        assert_eq!((crtc, generation), (35, 7));
+        assert!(
+            spends_budget,
+            "a persistent failure must keep escalating, not stall"
         );
     }
 
