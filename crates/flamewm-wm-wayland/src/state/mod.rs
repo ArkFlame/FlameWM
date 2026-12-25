@@ -26,7 +26,7 @@ mod process;
 mod redraw;
 pub(crate) use redraw::{
     CommitDamage, Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget,
-    SceneDamage, SceneRect, note_commit_damage,
+    SceneDamage, SceneRect, note_commit_damage, take_commit_damage,
 };
 mod resize_pacing;
 
@@ -984,7 +984,7 @@ impl State {
         model.configure(titlebars, window_margin);
         let primary_name = output.name();
 
-        let state = Self {
+        let mut state = Self {
             session_lock,
             locked_outputs,
             lock_cover: crate::lock_cover::LockCover::default(),
