@@ -432,15 +432,15 @@ impl OutputFrames {
     /// Only true reset sites use this (device reset, kept-fd resume, mode change, stall recovery).
     pub fn wake(&mut self, flips: &mut FlipFifo) {
         flips.clear();
-        self.wake_keep_flips();
+        self.wake_keep_flips(flips);
     }
 
-    /// Repaint owed without abandoning the flips already in the kernel. The flag is cleared and the
-    /// output is dirty, but the FIFO is left alone, so a late vblank of an in-flight flip still
-    /// presents it. Fence, empty-frame and refused-draw paths use this: none of them resets scanout.
-    /// At depth 1 this is exactly the old `wake`, whose flag was cleared while its flip slot was kept.
-    pub fn wake_keep_flips(&mut self) {
-        self.queued = false;
+    /// Repaint owed without abandoning the flips already in the kernel. The FIFO is left alone, so a late
+    /// vblank of an in-flight flip still presents it. `queued` follows the FIFO, as `empty` and
+    /// `defer_sync` do: while a flip is in flight the repaint waits for its vblank instead of queueing a
+    /// second commit behind it. Fence, empty-frame and refused-draw paths use this: none of them resets scanout.
+    pub fn wake_keep_flips(&mut self, flips: &FlipFifo) {
+        self.queued = !flips.is_empty();
         self.dirty = true;
         self.needs_retry = false;
         self.sync_waited_ms = 0;
@@ -527,8 +527,10 @@ pub(crate) fn callback_before_wait_due(
     enabled && would_block && !answered_this_sequence && owed
 }
 
-/// Most flips a surface can have in flight at once. `FLAMEWM_PENDING_FRAMES` clamps to this.
-pub const FLIP_FIFO_DEPTH: usize = 4;
+/// Most flips a surface can have in flight at once. One, as in KWin: `drm_commit_thread.cpp` never
+/// commits while a previous commit still awaits its pageflip, because a second atomic page-flip on the
+/// same CRTC fails with EBUSY. A deeper FIFO only lets the paint path queue behind a pending flip.
+pub const FLIP_FIFO_DEPTH: usize = 1;
 
 /// One flip handed to the kernel: the surface generation that queued it and when.
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]
@@ -1130,16 +1132,16 @@ mod tests {
         assert_eq!(flips.len(), 0);
     }
 
-    /// Fence/empty/refused paths keep the in-flight flip: `wake_keep_flips` clears the flag and leaves the
-    /// FIFO alone, so the late vblank still presents it, as the depth-1 slot did before.
+    /// Fence/empty/refused paths keep the in-flight flip: `wake_keep_flips` leaves the FIFO alone, so the
+    /// late vblank still presents it, and the repaint stays owed behind that flip.
     #[test]
     fn wake_keep_flips_lets_a_late_vblank_present_the_in_flight_flip() {
         let mut frames = OutputFrames::default();
         let mut flips = FlipFifo::default();
         frames.queue();
         flips.push(4, Instant::now());
-        frames.wake_keep_flips();
-        assert!(!frames.queued);
+        frames.wake_keep_flips(&flips);
+        assert!(frames.queued);
         assert!(frames.dirty);
         assert!(!frames.needs_retry);
         assert_eq!(flips.len(), 1);
@@ -1149,6 +1151,42 @@ mod tests {
         );
         assert_eq!(flips.len(), 0);
         assert!(!frames.queued);
+        assert!(frames.dirty);
+    }
+
+    /// A repaint owed while a flip is in the kernel is deferred to its vblank, never planned as a draw:
+    /// a second commit behind a pending pageflip is what fails with EBUSY.
+    #[test]
+    fn owed_repaint_waits_for_the_in_flight_flip_after_wake_keep() {
+        let mut frames = OutputFrames::default();
+        let mut flips = FlipFifo::default();
+        frames.queue();
+        flips.push(5, Instant::now());
+        frames.wake_keep_flips(&flips);
+        assert_eq!(frames.plan(false, false), FrameDecision::Deferred);
+        assert_eq!(frames.plan(true, false), FrameDecision::Deferred);
+    }
+
+    /// With nothing in flight, a kept repaint draws at once: `wake_keep_flips` equals `wake` here.
+    #[test]
+    fn wake_keep_flips_with_empty_fifo_draws_at_once() {
+        let mut frames = OutputFrames::default();
+        let flips = FlipFifo::default();
+        frames.queue();
+        frames.wake_keep_flips(&flips);
+        assert!(!frames.queued);
+        assert_eq!(frames.plan(false, false), FrameDecision::Draw);
+    }
+
+    /// Depth one: the FIFO never holds more than the single flip the kernel is answering.
+    #[test]
+    fn flip_fifo_holds_one_flip_in_flight() {
+        assert_eq!(FLIP_FIFO_DEPTH, 1);
+        let mut flips = FlipFifo::default();
+        flips.push(1, Instant::now());
+        flips.push(2, Instant::now());
+        assert_eq!(flips.len(), 1);
+        assert_eq!(flips.oldest().map(|slot| slot.generation), Some(2));
     }
 
     /// A full FIFO keeps its depth: a push replaces the newest entry, as the single slot did at depth 1.
@@ -1160,10 +1198,12 @@ mod tests {
         }
         flips.push(99, Instant::now());
         assert_eq!(flips.len(), FLIP_FIFO_DEPTH);
-        assert_eq!(flips.oldest().map(|slot| slot.generation), Some(0));
-        let first = flips.pop_oldest();
-        assert_eq!(first.map(|slot| slot.generation), Some(0));
-        assert_eq!(flips.len(), FLIP_FIFO_DEPTH - 1);
+        let mut retired = Vec::new();
+        while let Some(slot) = flips.pop_oldest() {
+            retired.push(slot.generation);
+        }
+        assert_eq!(retired.len(), FLIP_FIFO_DEPTH);
+        assert_eq!(retired.last(), Some(&99));
     }
 
     /// A timer armed for an old generation is ignored even when the CRTC was reused.
@@ -1414,7 +1454,7 @@ mod wake_invariant_tests {
             }
             Op::Fail => m.frames.fail(),
             Op::Wake => m.frames.wake(&mut m.flips),
-            Op::WakeKeep => m.frames.wake_keep_flips(),
+            Op::WakeKeep => m.frames.wake_keep_flips(&m.flips),
             Op::Park => m.frames.park(&mut m.flips),
             Op::VblankCompleted => {
                 let tag = m.generation;

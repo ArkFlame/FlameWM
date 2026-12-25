@@ -2323,7 +2323,7 @@ fn on_render_fence(
         out.render_watch = None;
         // The guard source stays registered; clearing its deadline makes it drop itself when it fires.
         out.render_fence_deadline = None;
-        out.frames.wake_keep_flips();
+        out.frames.wake_keep_flips(&out.flips);
     }
     // `Lost` is device evidence, not a fence error: keep it distinct so the held frame is
     // dropped without being queued, and the loss stays visible instead of reading as a
@@ -2519,7 +2519,7 @@ fn arm_hung_fence_guard(
                             HUNG_FENCE_GUARD.as_millis(),
                             out.output.name()
                         );
-                        out.frames.wake_keep_flips();
+                        out.frames.wake_keep_flips(&out.flips);
                         // Hung maps to Repaint: the fence is unsignaled, so queuing would break the in-fence contract.
                         resolve_held_frame(d, index, &again, Readiness::Hung);
                     }
@@ -2541,7 +2541,7 @@ fn arm_hung_fence_guard(
                     "flamewm-wayland: hung-fence guard unavailable on {}: {error}; repainting once, held frame dropped (no device reset)",
                     out.output.name()
                 );
-                out.frames.wake_keep_flips();
+                out.frames.wake_keep_flips(&out.flips);
                 out.held_feedback = None;
                 arm_fence_repaint(handle, drm, out);
             }
@@ -4323,7 +4323,7 @@ impl Drm {
                                 // is empty and `wake_keep_flips` equals `empty` plus dirty: keep depth-1 behaviour.
                                 if self.first_frame.queued_count() == 0 {
                                     self.first_frame.note_empty();
-                                    out.frames.wake_keep_flips();
+                                    out.frames.wake_keep_flips(&out.flips);
                                 }
                             } else {
                                 // Read before feedback collection so the render-budget sample is the paint alone,
@@ -4385,7 +4385,7 @@ impl Drm {
                                             out.render_watch = Some(watch);
                                             out.held_feedback = Some(feedback);
                                             arm_hung_fence_guard(&self.handle, drm, out);
-                                            out.frames.wake_keep_flips();
+                                            out.frames.wake_keep_flips(&out.flips);
                                             // The watched frame is not waited on here, so an owed callback is answered
                                             // now rather than at the final pass. Same per-sequence and output checks.
                                             let own_sequence = own_vblank_sequence(
@@ -4596,7 +4596,7 @@ impl Drm {
                                     "flamewm-wayland: render rejected on {} detail=test-failed",
                                     out.output.name()
                                 );
-                                out.frames.wake_keep_flips();
+                                out.frames.wake_keep_flips(&out.flips);
                                 continue;
                             }
                             out.frames.fail();
