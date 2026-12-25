@@ -756,13 +756,14 @@ pub enum KeyAction {
 #[must_use]
 pub fn key_action(payload: &str, focus: Option<usize>, view: &CenterView) -> Option<KeyAction> {
     let count = item_count(view);
-    let muted_count = view.muted_apps.len().min(MAX_MUTED_SLOTS);
-    // Arrow and Home/End keys navigate notification rows; Tab also visits Unmute controls.
-    let list_focus = focus.filter(|index| *index < count);
-    if let Some(next) = crate::focus_keys::list_focus_after(payload, list_focus, count) {
+    let rows = count + view.muted_apps.len().min(MAX_MUTED_SLOTS);
+    // Arrow and Home/End keys walk every row, Unmute controls included, so Up/Down from a muted
+    // row moves to its neighbour instead of resetting focus. Tab visits the same rows.
+    let list_focus = focus.filter(|index| *index < rows);
+    if let Some(next) = crate::focus_keys::list_focus_after(payload, list_focus, rows) {
         return Some(KeyAction::Focus(next));
     }
-    if let Some(next) = crate::focus_keys::tab_focus_after(payload, focus, count + muted_count) {
+    if let Some(next) = crate::focus_keys::tab_focus_after(payload, focus, rows) {
         return Some(KeyAction::Focus(next));
     }
     let (modifiers, key) = crate::launcher::parse_typed_key(payload)?;
@@ -775,7 +776,7 @@ pub fn key_action(payload: &str, focus: Option<usize>, view: &CenterView) -> Opt
     if key == "Delete" && !modifiers.is_empty() {
         return None;
     }
-    let index = focus.filter(|index| *index < count + muted_count)?;
+    let index = list_focus?;
     if index >= count {
         return match key {
             "Return" | "Enter" | "space" | "Space" if modifiers.is_empty() => {
@@ -1334,6 +1335,46 @@ mod keyboard_tests {
             Some(KeyAction::UnmuteApp(0))
         );
         assert_eq!(key_action(&key("Return"), Some(1), &view), None);
+    }
+
+    // OBSERVABLE: Up/Down walk from a muted row to its neighbours instead of resetting to row 0.
+    // MUTATION: filtering focus to the notification rows only sends Down from row 2 to 0.
+    #[test]
+    fn arrows_walk_muted_rows_after_notifications() {
+        let view = CenterView {
+            muted_apps: vec![
+                MutedApp {
+                    app_key: "a".into(),
+                    app_name: "A".into(),
+                },
+                MutedApp {
+                    app_key: "b".into(),
+                    app_name: "B".into(),
+                },
+            ],
+            ..two_groups()
+        };
+        // Rows: 0..=2 notifications, 3 and 4 muted.
+        assert_eq!(
+            key_action(&key("Down"), Some(3), &view),
+            Some(KeyAction::Focus(4))
+        );
+        assert_eq!(
+            key_action(&key("Down"), Some(4), &view),
+            Some(KeyAction::Focus(4))
+        );
+        assert_eq!(
+            key_action(&key("Up"), Some(4), &view),
+            Some(KeyAction::Focus(3))
+        );
+        assert_eq!(
+            key_action(&key("Up"), Some(3), &view),
+            Some(KeyAction::Focus(2))
+        );
+        assert_eq!(
+            key_action(&key("Down"), Some(2), &view),
+            Some(KeyAction::Focus(3))
+        );
     }
 
     // OBSERVABLE: Tab walks every row across groups and wraps. MUTATION: a per-group walk stops at 2.
