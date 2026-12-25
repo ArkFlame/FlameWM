@@ -36,7 +36,6 @@ pub(crate) struct FenceToken {
 }
 
 /// What one poll of the `sync_file` fd reported, already reduced to the four cases that matter.
-#[cfg_attr(not(test), allow(dead_code))] // `DeviceLost` has no producer: calloop reports errors as `error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FencePoll {
     /// Readable: the fence has signaled.
@@ -45,7 +44,7 @@ pub(crate) enum FencePoll {
     Pending,
     /// The fence signaled with an error, or the poll failed for a non-device reason.
     Errored,
-    /// The device is gone.
+    /// EGL reports a lost context or invalid device.
     DeviceLost,
 }
 
