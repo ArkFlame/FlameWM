@@ -834,7 +834,10 @@ fn parse_message(
     let interface = message.interface();
     let member = message.member();
     let path = message.path();
-    if interface.as_deref() == Some(DBUS_INTERFACE)
+    // Only the bus daemon may report a player leaving; a peer can unicast the same header and
+    // drop the player list on demand.
+    if flamewm_dbus_reactor::sent_by_bus_daemon(message)
+        && interface.as_deref() == Some(DBUS_INTERFACE)
         && member.as_deref() == Some(NAME_OWNER_CHANGED)
         && path.as_deref() == Some(DBUS_ROOT)
     {
@@ -1042,14 +1045,18 @@ mod tests {
     use super::*;
     use flamewm_api::ports::FdEvents;
 
+    /// A `NameOwnerChanged` the bus daemon itself sent: the only sender the provider trusts.
     fn owner_changed_signal(path: &str, interface: &str, member: &str) -> Message {
-        Message::new_signal(path, interface, member)
-            .expect("valid signal header")
-            .append3(
-                "org.mpris.MediaPlayer2.test".to_owned(),
-                String::new(),
-                ":1.42".to_owned(),
-            )
+        let mut signal = Message::new_signal(path, interface, member).expect("valid signal header");
+        signal.append_items(&[
+            MessageItem::Str("org.mpris.MediaPlayer2.test".to_owned()),
+            MessageItem::Str(String::new()),
+            MessageItem::Str(":1.42".to_owned()),
+        ]);
+        signal.set_sender(Some(
+            dbus::strings::BusName::new(DBUS_SERVICE).expect("valid bus name"),
+        ));
+        signal
     }
 
     fn stage_player(provider: &mut MprisProvider, serial: u32, bus: &str, playback: &str) {
@@ -1267,6 +1274,14 @@ mod tests {
                 parse_message(&owner_changed_signal(path, interface, member), &owners).is_none()
             );
         }
+
+        // The same body addressed to this connection by a peer carries that peer's sender, so it
+        // must not drop a player.
+        let mut spoof = owner_changed_signal(DBUS_ROOT, DBUS_INTERFACE, NAME_OWNER_CHANGED);
+        spoof.set_sender(Some(
+            dbus::strings::BusName::new(":1.99").expect("valid bus name"),
+        ));
+        assert!(parse_message(&spoof, &owners).is_none());
     }
 
     #[test]

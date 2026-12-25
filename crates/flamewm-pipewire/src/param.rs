@@ -154,7 +154,12 @@ fn fraction_fps(value: &Pod) -> Option<u32> {
 /// are combined into one flags mask as the consumer expects.
 #[must_use]
 pub fn buffers_param(count: i32, blocks: i32, data_types: &[u32]) -> Vec<u8> {
-    let mask = data_types.iter().fold(0i32, |acc, &t| acc | (1i32 << t));
+    // Shift only ids that fit the 32-bit flag mask: a malformed or future id past bit 31 would
+    // otherwise overflow the shift and panic a producer that only relays consumer data.
+    let mask = data_types
+        .iter()
+        .filter_map(|&t| 1i32.checked_shl(t))
+        .fold(0i32, |acc, bit| acc | bit);
     let mut b = PodBuilder::new();
     b.object(OBJECT_PARAM_BUFFERS, SPA_PARAM_BUFFERS, |o| {
         o.property(BUFFERS_BUFFERS, 0, |v| v.int(count));
@@ -370,6 +375,21 @@ mod tests {
                     Pod::Rectangle(1, 1),
                     Pod::Rectangle(16384, 16384),
                 ],
+            }
+        );
+    }
+
+    #[test]
+    fn buffers_param_ignores_data_types_outside_the_mask_width() {
+        // A consumer-supplied id past bit 31 must not overflow the shift and panic the producer.
+        let (ty, id, p) = props(&buffers_param(4, 1, &[DATA_MEMFD, 32, u32::MAX]));
+        assert_eq!((ty, id), (OBJECT_PARAM_BUFFERS, SPA_PARAM_BUFFERS));
+        assert_eq!(
+            p[2].2,
+            Pod::Choice {
+                kind: CHOICE_FLAGS,
+                flags: 0,
+                values: vec![Pod::Int(1 << DATA_MEMFD)],
             }
         );
     }

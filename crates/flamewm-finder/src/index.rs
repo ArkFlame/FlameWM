@@ -712,7 +712,9 @@ fn cache_matches(path: &Path, index: &Index) -> bool {
     (&mut reader).take(1).read_line(&mut existing).ok() == Some(0)
 }
 
-/// Writes the index through a temporary file so a reader never sees a half-written cache.
+/// Writes the index through a temporary file so a reader never sees a half-written cache. A save
+/// that fails removes that temporary file, so a full disk or a refused rename leaves neither a
+/// half-written cache nor a stray `.tmp` holding the space the next save needs.
 pub fn save_cache(path: &Path, index: &Index) -> io::Result<()> {
     if cache_matches(path, index) {
         return Ok(());
@@ -721,7 +723,7 @@ pub fn save_cache(path: &Path, index: &Index) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let temp = path.with_extension("tsv.tmp");
-    {
+    let result = (|| -> io::Result<()> {
         let mut out = io::BufWriter::new(fs::File::create(&temp)?);
         let header = if index.truncated {
             CACHE_HEADER_TRUNCATED
@@ -741,8 +743,12 @@ pub fn save_cache(path: &Path, index: &Index) -> io::Result<()> {
         }
         // Durable before the rename: a crash must not leave a renamed but empty cache.
         out.into_inner().map_err(io::Error::from)?.sync_all()?;
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    fs::rename(temp, path)
+    result
 }
 
 #[cfg(test)]
@@ -985,6 +991,21 @@ mod tests {
         assert!(load_cache(&path).is_none());
         fs::write(&path, "something else\n").unwrap();
         assert!(load_cache(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("finder-cache-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.tsv");
+        // A directory at the destination makes the final rename fail after the temporary file is
+        // already written, which is the shape of an ENOSPC or otherwise refused save.
+        fs::create_dir(&path).unwrap();
+        let index = Index::new(vec![entry("/h/x.txt", false, 4)], false);
+        assert!(save_cache(&path, &index).is_err());
+        assert!(!path.with_extension("tsv.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

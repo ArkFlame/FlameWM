@@ -639,9 +639,7 @@ impl ApplicationSettings {
                 // the ID is masked, never revived from a lower root. An unreadable file
                 // does not mask a usable lower-priority entry.
                 seen.insert(id.clone());
-                if value(&text, "Desktop Entry", "Hidden") == Some("true")
-                    || !desktop_eligible(&text)
-                {
+                if desktop_true(&text, "Hidden") || !desktop_eligible(&text) {
                     continue;
                 }
                 let declared: BTreeSet<String> = desktop_mimes(&text)
@@ -1031,12 +1029,31 @@ pub fn set_value(
 /// Desktop name matched against `OnlyShowIn` / `NotShowIn` for autostart.
 const AUTOSTART_DESKTOP_NAME: &str = "FlameWM";
 
+/// A `[Desktop Entry]` boolean, read with the spellings the shared application catalog accepts for
+/// the same key (`true`, `1` or `yes`, in any case), so a `Hidden` flag is honoured here whenever
+/// `flamewm_applications` honours it. No allocation: this runs once per scanned desktop file.
+fn desktop_true(text: &str, key: &str) -> bool {
+    value(text, "Desktop Entry", key).is_some_and(|actual| {
+        actual.eq_ignore_ascii_case("true") || actual == "1" || actual.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// True when the flag equals `expected`, ignoring case. The session launcher compares
+/// `X-GNOME-Autostart-enabled` with `eq_ignore_ascii_case`, and an entry it disables must not show
+/// as enabled here.
+fn desktop_flag(text: &str, key: &str, expected: &str) -> bool {
+    value(text, "Desktop Entry", key).is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+}
+
 /// XDG autostart entries are enabled unless a disabling flag is set, or the
 /// `OnlyShowIn` / `NotShowIn` lists exclude `FlameWM`.
 #[must_use]
 pub fn autostart_enabled(text: &str) -> bool {
-    value(text, "Desktop Entry", "Hidden") != Some("true")
-        && value(text, "Desktop Entry", "X-GNOME-Autostart-enabled") != Some("false")
+    // Both flags are read the way `flamewm-session` reads them before it launches: a capitalised
+    // `Hidden=true` or `X-GNOME-Autostart-enabled=false` disables the entry at login, so it must
+    // not be shown here as enabled.
+    !desktop_flag(text, "Hidden", "true")
+        && !desktop_flag(text, "X-GNOME-Autostart-enabled", "false")
         && autostart_desktop_listed(text, "OnlyShowIn", "NotShowIn")
 }
 
@@ -1353,6 +1370,48 @@ mod tests {
     }
 
     #[test]
+    fn hidden_handlers_are_read_like_the_catalog_reads_hidden() {
+        let root = std::env::temp_dir().join(format!(
+            "flamewm-xdg-hidden-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let user_data = root.join("user");
+        let system_data = root.join("system");
+        for dir in [&user_data, &system_data] {
+            fs::create_dir_all(dir.join("applications")).unwrap();
+        }
+        let entry =
+            "[Desktop Entry]\nType=Application\nName=Photo\nExec=/bin/true\nMimeType=image/png;\n";
+        // The higher-priority copy is hidden with a spelling the application catalog accepts, so
+        // it masks the lower copy and is never offered as an installed handler.
+        fs::write(
+            user_data.join("applications/photos.desktop"),
+            format!("{entry}Hidden=TRUE\n"),
+        )
+        .unwrap();
+        fs::write(system_data.join("applications/photos.desktop"), entry).unwrap();
+        fs::write(
+            user_data.join("applications/viewer.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Viewer\nExec=/bin/true\nMimeType=image/jpeg;\nHidden=yes\n",
+        )
+        .unwrap();
+        let settings = ApplicationSettings {
+            config_dirs: vec![root.join("config")],
+            data_dirs: vec![user_data, system_data],
+            desktops: vec![],
+        };
+        assert!(settings.installed_handlers("image/png").unwrap().is_empty());
+        assert!(
+            settings
+                .installed_handlers("image/jpeg")
+                .unwrap()
+                .is_empty()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn autostart_honors_only_show_in_and_not_show_in_for_flamewm() {
         let base = "[Desktop Entry]\nName=Example\nExec=example\n";
         assert!(autostart_enabled(base));
@@ -1367,6 +1426,20 @@ mod tests {
         )));
         assert!(autostart_enabled(&format!("{base}NotShowIn=GNOME;KDE;\n")));
         assert!(autostart_enabled(&format!("{base}OnlyShowIn=;\n")));
+    }
+
+    #[test]
+    fn autostart_flags_match_the_launcher_without_regard_to_case() {
+        let base = "[Desktop Entry]\nName=Example\nExec=example\n";
+        // The session launcher compares both flags with `eq_ignore_ascii_case`, so a capitalised
+        // flag it obeys must also read as set here instead of leaving the row shown as enabled.
+        assert!(!autostart_enabled(&format!("{base}Hidden=True\n")));
+        assert!(!autostart_enabled(&format!(
+            "{base}X-GNOME-Autostart-enabled=FALSE\n"
+        )));
+        assert!(autostart_enabled(&format!(
+            "{base}Hidden=false\nX-GNOME-Autostart-enabled=True\n"
+        )));
     }
 
     #[test]

@@ -700,7 +700,9 @@ fn parse_message(message: &dbus::Message) -> Option<Event> {
             items: message.get_items(),
         });
     }
+    // Only the bus daemon may report the service leaving; a peer can unicast the same header.
     if message.msg_type() == MessageType::Signal
+        && flamewm_dbus_reactor::sent_by_bus_daemon(message)
         && message.interface().as_deref() == Some("org.freedesktop.DBus")
         && message.member().as_deref() == Some("NameOwnerChanged")
     {

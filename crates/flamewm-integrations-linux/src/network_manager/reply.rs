@@ -297,7 +297,11 @@ pub(super) fn parse_message(message: &Message) -> Option<Result<Incoming, FlameE
     let interface = message.interface().map(|value| value.to_string());
     let member = message.member().map(|value| value.to_string());
     let path = message.path().map(|value| value.to_string());
-    if interface.as_deref() == Some(DBUS_INTERFACE)
+    // A match rule filters broadcasts only: a peer can unicast a signal carrying the daemon's
+    // interface and member, and the bus stamps the peer's name in `sender`. Reporting Network
+    // Manager gone for such a signal would blank the network UI on demand.
+    if flamewm_dbus_reactor::sent_by_bus_daemon(message)
+        && interface.as_deref() == Some(DBUS_INTERFACE)
         && member.as_deref() == Some(NAME_OWNER_CHANGED)
         && path.as_deref() == Some(DBUS_ROOT)
     {

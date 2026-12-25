@@ -253,11 +253,14 @@ pub fn add_match_message(rule: &str) -> FlameResult<Message> {
 }
 
 /// Interprets a `NameOwnerChanged` for `BlueZ`: `Some(true)` when it lost the bus name,
-/// `Some(false)` when it (re)appeared, `None` for any other message. Pure.
+/// `Some(false)` when it (re)appeared, `None` for any other message. Pure. Only the bus daemon may
+/// report this: a peer can unicast a signal carrying the same interface and member, and the agent
+/// would drop its cached names for a daemon that never left.
 pub(crate) fn bluez_owner_change(message: &Message) -> Option<bool> {
     if message.path().as_deref() != Some(DBUS_PATH)
         || message.interface().as_deref() != Some(DBUS_SERVICE)
         || message.member().as_deref() != Some("NameOwnerChanged")
+        || !flamewm_dbus_reactor::sent_by_bus_daemon(message)
     {
         return None;
     }
@@ -726,6 +729,9 @@ impl BluetoothState {
         let object = object.as_deref();
         let interface = message.interface();
         let member = message.member();
+        // The owner-change arm below clears the whole BlueZ mirror, so it needs the daemon as the
+        // real sender: a peer can unicast a signal carrying this interface and member.
+        let from_daemon = flamewm_dbus_reactor::sent_by_bus_daemon(message);
         match (interface.as_deref(), member.as_deref()) {
             (Some(PROPERTIES_INTERFACE), Some("PropertiesChanged")) => {
                 if let (
@@ -816,7 +822,7 @@ impl BluetoothState {
                     MessageItem::Str(name),
                     MessageItem::Str(_),
                     MessageItem::Str(new),
-                ] if name.as_str() == BLUEZ_SERVICE => {
+                ] if name.as_str() == BLUEZ_SERVICE && from_daemon => {
                     // Any in-flight object list belongs to the previous owner.
                     self.pending = None;
                     self.discovery_pending.clear();

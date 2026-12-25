@@ -104,7 +104,10 @@ fn portal_owner_appeared(items: &[MessageItem]) -> bool {
 }
 
 fn is_portal_owner_changed(message: &Message) -> bool {
+    // Only the bus daemon may report the portal appearing: a peer can unicast a signal carrying the
+    // daemon's interface and member, and waiting on it would skip the owner wait.
     message.msg_type() == dbus::MessageType::Signal
+        && flamewm_dbus_reactor::sent_by_bus_daemon(message)
         && message
             .interface()
             .is_some_and(|value| value == DBUS_INTERFACE)
@@ -694,9 +697,13 @@ mod tests {
     #[test]
     fn name_owner_changed_counts_only_a_new_portal_owner() {
         let signal = |name: &str, old: &str, new: &str| {
-            Message::new_signal(DBUS_PATH, DBUS_INTERFACE, NAME_OWNER_CHANGED)
+            let mut signal = Message::new_signal(DBUS_PATH, DBUS_INTERFACE, NAME_OWNER_CHANGED)
                 .expect("valid NameOwnerChanged")
-                .append3(name.to_owned(), old.to_owned(), new.to_owned())
+                .append3(name.to_owned(), old.to_owned(), new.to_owned());
+            signal.set_sender(Some(
+                dbus::strings::BusName::new(DBUS_INTERFACE).expect("valid bus name"),
+            ));
+            signal
         };
         assert!(is_portal_owner_changed(&signal(PORTAL_SERVICE, "", ":1.7")));
         assert!(is_portal_owner_changed(&signal(
@@ -714,6 +721,10 @@ mod tests {
             "",
             ":1.7"
         )));
+        // The daemon interface and member copied into a unicast still carry the peer's sender.
+        let mut spoof = signal(PORTAL_SERVICE, "", ":1.7");
+        spoof.set_sender(Some(dbus::strings::BusName::new(":1.9").expect("bus name")));
+        assert!(!is_portal_owner_changed(&spoof));
     }
 
     #[test]

@@ -414,3 +414,32 @@
         assert!(!sidebar_rows(&without_pins).contains(&SidebarRow::Heading("Pinned Folders")));
         assert_eq!(sidebar_rows(&[]).len(), 0);
     }
+    fn user_dirs_scratch(tag: &str) -> PathBuf {
+        let dir=std::env::temp_dir().join(format!("flamewm-user-dirs-{tag}-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test] fn user_dirs_text_ignores_a_fifo_without_blocking() {
+        let config=user_dirs_scratch("fifo");
+        let fifo=config.join("user-dirs.dirs");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (sent,received)=std::sync::mpsc::channel();
+        let path=config.clone();
+        let reader=std::thread::spawn(move||{let _=sent.send(user_dirs_text(&path));});
+        // The first sidebar is built on the UI thread: a blocking read here would never return.
+        assert_eq!(received.recv_timeout(std::time::Duration::from_secs(10)),Ok(String::new()));
+        reader.join().unwrap();
+        fs::remove_dir_all(&config).unwrap();
+    }
+    #[test] fn user_dirs_text_reads_regular_files_and_ignores_oversized_or_non_utf8() {
+        let config=user_dirs_scratch("bound");
+        let file=config.join("user-dirs.dirs");
+        fs::write(&file,b"XDG_DESKTOP_DIR=\"$HOME/Desktop\"\n").unwrap();
+        assert!(user_dirs_text(&config).contains("XDG_DESKTOP_DIR"));
+        // One byte past the shared config cap is ignored, like every other bounded config read.
+        fs::write(&file,vec![b'#';flamewm_api::safe_config::MAX_CONFIG_BYTES as usize+1]).unwrap();
+        assert_eq!(user_dirs_text(&config),String::new());
+        fs::write(&file,b"XDG_DESKTOP_DIR=\"\xff\"\n").unwrap();
+        assert_eq!(user_dirs_text(&config),String::new());
+        fs::remove_dir_all(&config).unwrap();
+    }

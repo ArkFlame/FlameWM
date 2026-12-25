@@ -1162,7 +1162,11 @@ fn config_base(home:&Path) -> Option<PathBuf> {
     if synthetic_home(home) {None} else {Some(home.join(".config"))}
 }
 /// One read of `user-dirs.dirs`; the sidebar resolves every user directory from the same text.
-fn user_dirs_text(config:&Path) -> String {fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default()}
+/// Bounded and non-blocking like every other config read: the first sidebar is built on the UI
+/// thread, so a planted FIFO at the path must not park it and an oversized file is not read whole.
+fn user_dirs_text(config:&Path) -> String {
+    flamewm_api::safe_config::read_text(&config.join("user-dirs.dirs")).unwrap_or_default()
+}
 /// Resolves `name` in already-read `user-dirs.dirs` content. The key compare is allocation-free:
 /// a per-line `format!` built a throwaway key for every directive on each sidebar rebuild.
 fn user_dir_from(content:&str,name:&str,fallback:&str,home:&Path) -> PathBuf {

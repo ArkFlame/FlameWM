@@ -55,6 +55,27 @@ const MATCH_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// caller, and it stays below libdbus's 25 s default.
 const NAME_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The bus daemon's own sender name on the session and system buses.
+pub const BUS_DAEMON: &str = "org.freedesktop.DBus";
+
+/// True only for a message the bus daemon itself sent.
+///
+/// The daemon's signals are matched by `sender='org.freedesktop.DBus'` rules, but a match rule only
+/// filters broadcasts: any peer may address a signal of its own to this connection's unique name,
+/// and the bus then stamps the peer's unique name in `sender`. Everything a `NameOwnerChanged`
+/// handler destroys (items, sessions, capture leases, a provider's availability) must therefore
+/// check that the signal came from the daemon, not merely that it carries the daemon's interface.
+#[must_use]
+pub fn from_bus_daemon(sender: Option<&str>) -> bool {
+    sender == Some(BUS_DAEMON)
+}
+
+/// [`from_bus_daemon`] applied to a message's `sender` field.
+#[must_use]
+pub fn sent_by_bus_daemon(message: &Message) -> bool {
+    from_bus_daemon(message.sender().as_deref())
+}
+
 /// True for the backlog wake sent by [`BusPump::wake_for_backlog`]. The wake signature (object,
 /// interface, member) is public, and any session peer can address our unique name as the
 /// destination of a method call with it, so the sender must also be our own unique name: the bus
@@ -755,5 +776,32 @@ mod tests {
     #[test]
     fn system_and_session_bus_are_distinct_native_targets() {
         assert_ne!(BusKind::Session.native(), BusKind::System.native());
+    }
+
+    /// A peer can unicast a forged `NameOwnerChanged`; only the daemon's own sender is proof.
+    #[test]
+    fn only_the_bus_daemons_own_name_is_trusted() {
+        assert!(from_bus_daemon(Some(BUS_DAEMON)));
+        assert!(!from_bus_daemon(Some(":1.77")));
+        assert!(!from_bus_daemon(None));
+    }
+
+    /// The guard reads the message `sender` the bus stamps, never the fields a peer can copy.
+    #[test]
+    fn a_unicast_spoof_is_not_a_daemon_signal() {
+        let with_sender = |sender: Option<&str>| {
+            let mut message =
+                Message::new_signal("/org/freedesktop/DBus", BUS_DAEMON, "NameOwnerChanged")
+                    .expect("signal");
+            if let Some(sender) = sender {
+                message.set_sender(Some(
+                    dbus::strings::BusName::new(sender).expect("valid bus name"),
+                ));
+            }
+            sent_by_bus_daemon(&message)
+        };
+        assert!(with_sender(Some(BUS_DAEMON)));
+        assert!(!with_sender(Some(":1.77")));
+        assert!(!with_sender(None));
     }
 }

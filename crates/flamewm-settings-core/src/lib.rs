@@ -254,7 +254,8 @@ impl<T: ControlTransport> SettingsClient<T> {
             .map(|mode| mode.id)
     }
 
-    /// Modes on one page of the selected output: `modes[page*8 .. min(len, (page+1)*8)]`.
+    /// Modes on one page of the selected output: `modes[page*DISPLAY_MODE_SLOTS ..
+    /// min(len, (page+1)*DISPLAY_MODE_SLOTS)]`.
     /// Empty past the last page. Read-only: never changes selection or the snapshot cache.
     #[must_use]
     pub fn display_mode_page(&self, page: usize) -> &[DisplayMode] {

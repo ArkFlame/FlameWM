@@ -548,9 +548,7 @@ impl WatcherState {
     fn signal(&mut self, pump: &BusPump, message: &Message) -> MessageDisposition {
         let interface = message.interface();
         let member = message.member();
-        if interface.as_deref() == Some(DBUS_INTERFACE)
-            && member.as_deref() == Some(NAME_OWNER_CHANGED)
-        {
+        if is_daemon_name_owner_change(message) {
             self.name_owner_changed(pump, message);
             return MessageDisposition::Handled;
         }
@@ -1370,6 +1368,19 @@ fn get_all(registry: &Registry, message: &Message) -> MessageDisposition {
     let mut reply = message.method_return();
     reply.append_items(&[dict]);
     MessageDisposition::Reply(reply)
+}
+
+/// True only for the bus daemon's own `NameOwnerChanged`.
+///
+/// A match rule filters broadcasts, not unicasts: any peer can address a signal carrying the
+/// daemon's interface and member to this connection, and the bus stamps the peer's unique name in
+/// `sender`. Removing items for such a signal would let any client empty the tray, so the sender is
+/// the only proof that a name really left the bus.
+fn is_daemon_name_owner_change(message: &Message) -> bool {
+    message.msg_type() == MessageType::Signal
+        && flamewm_dbus_reactor::sent_by_bus_daemon(message)
+        && message.interface().as_deref() == Some(DBUS_INTERFACE)
+        && message.member().as_deref() == Some(NAME_OWNER_CHANGED)
 }
 
 fn emit(pump: &BusPump, member: &str, argument: Option<&str>) {

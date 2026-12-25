@@ -253,7 +253,10 @@ fn handle_message(
     entries: &mut BTreeMap<(String, String), LauncherState>,
     changed: &mut bool,
 ) -> MessageDisposition {
+    // Only the bus daemon may report the launcher service leaving; a peer can unicast the same
+    // header and make every entry look gone.
     if message.msg_type() == MessageType::Signal
+        && flamewm_dbus_reactor::sent_by_bus_daemon(message)
         && message.interface().is_some_and(|v| v == DBUS_INTERFACE)
         && message.member().is_some_and(|v| v == NAME_OWNER_CHANGED)
     {

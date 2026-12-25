@@ -576,8 +576,14 @@ impl MarqueeOwner {
 const OWNER_CHANGED_RULE: &str = "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
 
 /// `true` for any `NameOwnerChanged` signal from the bus daemon.
+///
+/// The match rule above only filters broadcasts: a peer can address a signal of its own carrying
+/// the daemon's interface and member to this connection, and the bus stamps the peer's name in
+/// `sender`. Releasing a capture lease or hiding the marquee for such a signal would let any client
+/// end another client's capture, so the sender is checked.
 fn is_name_owner_changed(message: &Message) -> bool {
     message.msg_type() == MessageType::Signal
+        && flamewm_dbus_reactor::sent_by_bus_daemon(message)
         && message
             .interface()
             .is_some_and(|interface| interface == "org.freedesktop.DBus")
@@ -588,14 +594,7 @@ fn is_name_owner_changed(message: &Message) -> bool {
 
 /// Returns the unique name when a `NameOwnerChanged` signal reports that name lost its owner.
 fn name_owner_lost(message: &Message) -> Option<String> {
-    if message.msg_type() != MessageType::Signal
-        || message
-            .interface()
-            .is_none_or(|interface| interface != "org.freedesktop.DBus")
-        || message
-            .member()
-            .is_none_or(|member| member != "NameOwnerChanged")
-    {
+    if !is_name_owner_changed(message) {
         return None;
     }
     match message.get_items().as_slice() {
@@ -1630,6 +1629,36 @@ mod tests {
         // What a NameOwnerChanged does on the live connection.
         *published.borrow_mut() = PublishedState::default();
         assert!(publish_counted(&published, &windows, &sent));
+    }
+
+    /// A peer can unicast a forged `NameOwnerChanged`; only the daemon's own sender may release a
+    /// capture lease or hide the marquee.
+    #[test]
+    fn owner_change_is_trusted_only_from_the_bus_daemon() {
+        let lost = |sender: Option<&str>| {
+            let mut message = Message::new_signal(
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+            )
+            .expect("owner change signal");
+            message.append_items(&[
+                MessageItem::Str(":1.7".to_owned()),
+                MessageItem::Str(":1.7".to_owned()),
+                MessageItem::Str(String::new()),
+            ]);
+            if let Some(sender) = sender {
+                message.set_sender(Some(dbus::strings::BusName::new(sender).expect("bus name")));
+            }
+            (is_name_owner_changed(&message), name_owner_lost(&message))
+        };
+        assert_eq!(
+            lost(Some("org.freedesktop.DBus")),
+            (true, Some(":1.7".to_owned()))
+        );
+        // The same body from a peer claims the same signal but carries its own sender.
+        assert_eq!(lost(Some(":1.99")), (false, None));
+        assert_eq!(lost(None), (false, None));
     }
 
     #[test]
