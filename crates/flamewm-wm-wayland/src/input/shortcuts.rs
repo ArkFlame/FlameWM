@@ -183,7 +183,7 @@ impl State {
                 self.emit_control_signal("ClipboardHistoryRequested");
             }
             ACTION_TOGGLE_START_MENU => self.emit_control_signal("StartMenuToggleRequested"),
-            ACTION_SESSION_LOCK => self.lock_session_now(),
+            ACTION_SESSION_LOCK | ACTION_SESSION_LOCK_CTRL_ALT => self.lock_session_now(),
             ACTION_DOCK_AUTO_HIDE_TOGGLE => match self.control.clone() {
                 Some(service) => service.toggle_dock_auto_hide(),
                 None => {
