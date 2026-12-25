@@ -1,231 +1,202 @@
-//! Revertible output arrangement on the Wayland compositor. The shared display service validates a
-//! `SetArrangement`, then keeps the placement it replaced until Settings confirms, or the 15 s
-//! deadline reverts it. This module moves the live outputs and remembers that previous placement.
-
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
-use flamewm_api::display::OutputPlacement;
-
+//! Revertible native output arrangements, projected during the control turn and applied
+//! together to the compositor immediately after that turn.
 use super::*;
 
-/// Layout origin of each driven connector, in `layout_outputs` order.
-type Origins = Vec<(String, (i32, i32))>;
-
-/// The one arrangement waiting for Settings to keep or revert it.
-struct Pending {
-    transaction: TransactionId,
-    before: Origins,
-}
-
-/// Compositor-side owner of the pending arrangement. Commands run on the compositor thread only, so
-/// the lock is never contended; it is a `static` because `apply_command` has no other owner to hang it on.
-static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
-
-fn pending() -> MutexGuard<'static, Option<Pending>> {
-    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Applies a `SetArrangement`. A still-pending earlier arrangement is reverted first, so the
-/// remembered "before" is always the placement the user had.
-pub(super) fn set(state: &mut State, transaction: TransactionId, placements: &[OutputPlacement]) {
-    let mut slot = pending();
-    if let Some(stale) = slot.take() {
-        move_outputs(state, &stale.before);
-    }
-    let Some(targets) = match_targets(&state.layout_outputs, placements) else {
-        flamewm_api::diag_eprintln!(
-            "flamewm-wayland: arrangement {} does not name the connected outputs; not applied",
-            transaction.0
-        );
-        return;
-    };
-    let rects: Vec<_> = targets
+fn current_placements(mirror: &Mirror) -> Vec<OutputPlacement> {
+    mirror
+        .outputs
         .iter()
-        .map(|(name, (x, y))| {
-            let size = state.output_rect_on(name);
-            crate::model::Rect::new(*x, *y, size.w, size.h)
+        .map(|output| OutputPlacement {
+            output: output.id.clone(),
+            x: output.geometry.x,
+            y: output.geometry.y,
         })
-        .collect();
-    if !crate::output_layout::valid_arrangement(&rects) {
-        flamewm_api::diag_eprintln!(
-            "flamewm-wayland: arrangement {} overlaps or separates screens; not applied",
-            transaction.0
-        );
-        return;
-    }
-    let before = origins(state);
-    move_outputs(state, &targets);
-    *slot = Some(Pending {
-        transaction,
-        before,
-    });
+        .collect()
 }
 
-/// Makes the arrangement of `transaction` permanent by forgetting the placement it replaced.
-pub(super) fn keep(transaction: TransactionId) {
-    let mut slot = pending();
-    let _ = take_if(&mut slot, transaction);
-}
-
-/// Restores the placement that `transaction` replaced. A stale or unknown id changes nothing.
-pub(super) fn revert(state: &mut State, transaction: TransactionId) {
-    let mut slot = pending();
-    if let Some(done) = take_if(&mut slot, transaction) {
-        move_outputs(state, &done.before);
+/// A scale change can resize outputs during the confirmation interval. Reconnect the original
+/// positions using the current sizes before reverting, so a stale origin cannot strand the pointer.
+fn restored_placements(
+    mirror: &Mirror,
+    before: &[OutputPlacement],
+) -> FlameResult<Vec<OutputPlacement>> {
+    if before.len() != mirror.outputs.len() {
+        return Err(FlameError::not_found(
+            "display topology changed before rollback",
+        ));
     }
-}
-
-/// Removes the pending arrangement only when it is `transaction`'s.
-fn take_if(slot: &mut Option<Pending>, transaction: TransactionId) -> Option<Pending> {
-    if slot
-        .as_ref()
-        .is_some_and(|pending| pending.transaction == transaction)
-    {
-        slot.take()
-    } else {
-        None
-    }
-}
-
-/// Pairs each connector in `names` with its requested origin. `None` unless every name has exactly
-/// one placement and the counts agree, so a partial arrangement never moves anything.
-fn match_targets(names: &[String], placements: &[OutputPlacement]) -> Option<Origins> {
-    if names.len() != placements.len() {
-        return None;
-    }
-    names
+    let rects = before
         .iter()
-        .map(|name| {
-            let key = crate::output_layout::connector_output_key(name);
-            placements
+        .map(|placement| {
+            let output = mirror
+                .outputs
                 .iter()
-                .find(|placement| placement.output.as_str() == key)
-                .map(|placement| (name.clone(), (placement.x, placement.y)))
+                .find(|output| output.id == placement.output)
+                .ok_or_else(|| {
+                    FlameError::not_found("display output disappeared before rollback")
+                })?;
+            Ok(crate::model::Rect::new(
+                placement.x,
+                placement.y,
+                output.geometry.width,
+                output.geometry.height,
+            ))
         })
-        .collect()
+        .collect::<FlameResult<Vec<_>>>()?;
+    let repaired = crate::output_layout::repair_arrangement(&rects)
+        .ok_or_else(|| FlameError::invalid("previous output arrangement cannot be restored"))?;
+    Ok(before
+        .iter()
+        .zip(repaired)
+        .map(|(placement, rect)| OutputPlacement {
+            output: placement.output.clone(),
+            x: rect.x,
+            y: rect.y,
+        })
+        .collect())
 }
 
-/// The current layout origin of every driven connector.
-fn origins(state: &State) -> Origins {
-    state
-        .layout_outputs
-        .iter()
-        .map(|name| {
-            let rect = state.output_rect_on(name);
-            (name.clone(), (rect.x, rect.y))
-        })
-        .collect()
-}
-
-/// Moves each named output to its origin, then carries the windows that sit on it. A window keeps
-/// its offset from its output's origin, the rule the DRM scale reflow uses.
-fn move_outputs(state: &mut State, targets: &[(String, (i32, i32))]) {
-    let placed: Vec<(crate::model::WindowId, String, crate::model::Rect)> = state
-        .model
-        .managed()
-        .iter()
-        .map(|window| {
-            let name = state.window_output_name(window.id).to_owned();
-            let old = state.output_rect_on(&name);
-            (window.id, name, old)
-        })
-        .collect();
-    // `State::output` renders at (0, 0), so the arrangement is translated to keep it there. An
-    // output left of it goes negative until the next login picks the leftmost as the origin.
-    let (ax, ay) = targets
-        .iter()
-        .find(|(name, _)| *name == state.primary_name)
-        .map_or((0, 0), |(_, origin)| *origin);
-    for (name, (x, y)) in targets {
-        let Some(index) = state.layout_outputs.iter().position(|known| known == name) else {
-            continue;
-        };
-        let (x, y) = (x.saturating_sub(ax), y.saturating_sub(ay));
-        let origin = Some((x, y).into());
-        if let Some(handle) = state.output_handles.get(index) {
-            handle.change_current_state(None, None, None, origin);
-        }
-        if name == &state.primary_name {
-            state.output.change_current_state(None, None, None, origin);
-        }
-        if let Some(row) = state.pointer_layout.get_mut(index) {
-            *row = crate::model::Rect::new(x, y, row.w, row.h);
-        }
+/// Project only after validating the whole set. Work areas are local to their output and
+/// move by the same delta; the next compositor sync supplies their authoritative values.
+fn project(mirror: &mut Mirror, placements: &[OutputPlacement]) -> FlameResult<()> {
+    if placements.is_empty() || placements.len() != mirror.outputs.len() {
+        return Err(FlameError::invalid("arrangement must place every output"));
     }
-    let mut relocated = Vec::new();
-    for (id, name, old) in placed {
-        let new = state.output_rect_on(&name);
-        if state.model.reflow_with_output(id, old, new) {
-            relocated.push(id);
+    let mut rects = Vec::with_capacity(placements.len());
+    for (index, placement) in placements.iter().enumerate() {
+        let output = mirror
+            .outputs
+            .iter()
+            .find(|output| output.id == placement.output)
+            .ok_or_else(|| FlameError::not_found("display output not found"))?;
+        if placements[..index]
+            .iter()
+            .any(|p| p.output == placement.output)
+            || placement.x < 0
+            || placement.y < 0
+            || placement.x.checked_add(output.geometry.width).is_none()
+            || placement.y.checked_add(output.geometry.height).is_none()
+        {
+            return Err(FlameError::invalid("invalid output arrangement"));
         }
+        rects.push(crate::model::Rect::new(
+            placement.x,
+            placement.y,
+            output.geometry.width,
+            output.geometry.height,
+        ));
     }
-    state.refresh_window_outputs();
-    state.resize_lock_surfaces();
-    state.mark_layer_layout_dirty();
-    state.reflow_if_work_area_changed();
-    state.bump_stamp_generation();
-    for id in relocated {
-        let _ = state.apply_geometry(id);
+    if !crate::output_layout::valid_arrangement(&rects) {
+        return Err(FlameError::invalid(
+            "outputs must form one connected, nonoverlapping layout",
+        ));
     }
-    state.request_full_redraw();
-}
-
-#[cfg(test)]
-mod tests {
-    use flamewm_api::OutputId;
-
-    use super::*;
-
-    fn placement(output: &str, x: i32, y: i32) -> OutputPlacement {
-        OutputPlacement {
-            output: OutputId::new(output),
-            x,
-            y,
-        }
-    }
-
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|name| (*name).to_owned()).collect()
-    }
-
-    #[test]
-    fn placements_match_connectors_by_their_output_key() {
-        let layout = names(&["DP-1", "HDMI-A-1"]);
-        let key_dp = crate::output_layout::connector_output_key("DP-1");
-        let key_hdmi = crate::output_layout::connector_output_key("HDMI-A-1");
-        let placements = [placement(&key_hdmi, 0, 0), placement(&key_dp, 1920, 0)];
-        assert_eq!(
-            match_targets(&layout, &placements),
-            Some(vec![
-                ("DP-1".to_owned(), (1920, 0)),
-                ("HDMI-A-1".to_owned(), (0, 0)),
-            ])
+    for placement in placements {
+        let output = mirror
+            .outputs
+            .iter_mut()
+            .find(|o| o.id == placement.output)
+            .expect("validated output");
+        let (dx, dy) = (
+            placement.x.saturating_sub(output.geometry.x),
+            placement.y.saturating_sub(output.geometry.y),
         );
+        output.geometry.x = placement.x;
+        output.geometry.y = placement.y;
+        if let Some((_, area)) = mirror
+            .work_areas
+            .iter_mut()
+            .find(|(id, _)| *id == placement.output)
+        {
+            area.x = area.x.saturating_add(dx);
+            area.y = area.y.saturating_add(dy);
+        }
+    }
+    mirror.display_revision = mirror.display_revision.wrapping_add(1).max(1);
+    Ok(())
+}
+
+impl WaylandDesktop {
+    pub(super) fn begin_arrangement(
+        &self,
+        placements: &[OutputPlacement],
+    ) -> FlameResult<TransactionId> {
+        if self.pending_arrangement.borrow().is_some() {
+            return Err(FlameError::new(
+                ErrorCode::Busy,
+                "display transaction already pending",
+            ));
+        }
+        let mut mirror = self.mirror.borrow_mut();
+        if !mirror.connector_output_ids {
+            return Err(FlameError::unsupported(
+                "nested output arrangement is controlled by the host",
+            ));
+        }
+        let before = current_placements(&mirror);
+        project(&mut mirror, placements)?;
+        let transaction = TransactionId(self.next_display_transaction.get());
+        self.next_display_transaction
+            .set(transaction.0.wrapping_add(1).max(1));
+        let status = Rc::new(Cell::new(ArrangementStatus::Queued));
+        *self.pending_arrangement.borrow_mut() = Some((transaction, before, Rc::clone(&status)));
+        self.commands
+            .borrow_mut()
+            .push(Command::SetOutputArrangement(placements.to_vec(), status));
+        Ok(transaction)
     }
 
-    #[test]
-    fn a_missing_or_extra_placement_moves_nothing() {
-        let layout = names(&["DP-1", "HDMI-A-1"]);
-        let key_dp = crate::output_layout::connector_output_key("DP-1");
-        assert_eq!(match_targets(&layout, &[placement(&key_dp, 0, 0)]), None);
-        let unknown = [placement(&key_dp, 0, 0), placement("eDP-9", 1920, 0)];
-        assert_eq!(match_targets(&layout, &unknown), None);
-    }
-
-    #[test]
-    fn only_the_pending_transaction_can_be_taken() {
-        let pending = || Pending {
-            transaction: TransactionId(7),
-            before: Vec::new(),
+    pub(super) fn finish_arrangement(
+        &self,
+        transaction: TransactionId,
+        keep: bool,
+    ) -> FlameResult<()> {
+        let mut pending = self.pending_arrangement.borrow_mut();
+        let Some((id, before, status)) = pending.as_ref() else {
+            return Err(FlameError::not_found("display transaction not found"));
         };
-        let mut slot = Some(pending());
-        assert!(take_if(&mut slot, TransactionId(6)).is_none());
-        assert!(
-            slot.is_some(),
-            "a stale id must leave the live arrangement alone"
-        );
-        assert!(take_if(&mut slot, TransactionId(7)).is_some());
-        assert!(slot.is_none());
-        assert!(take_if(&mut slot, TransactionId(7)).is_none());
+        if *id != transaction {
+            return Err(FlameError::not_found("display transaction not found"));
+        }
+        if keep {
+            match status.get() {
+                ArrangementStatus::Queued => {
+                    return Err(FlameError::new(
+                        ErrorCode::Busy,
+                        "output arrangement has not been applied yet",
+                    ));
+                }
+                ArrangementStatus::Rejected => {
+                    return Err(FlameError::new(
+                        ErrorCode::Conflict,
+                        "output arrangement was rejected",
+                    ));
+                }
+                ArrangementStatus::Applied => {}
+            }
+        } else if status.get() != ArrangementStatus::Rejected {
+            // A disconnected output makes rollback invalid; never move only a subset.
+            let result = (|| {
+                let mut mirror = self.mirror.borrow_mut();
+                let placements = restored_placements(&mirror, before)?;
+                project(&mut mirror, &placements)?;
+                Ok(placements)
+            })();
+            let placements = match result {
+                Ok(placements) => placements,
+                Err(error) => {
+                    *pending = None;
+                    return Err(error);
+                }
+            };
+            self.commands
+                .borrow_mut()
+                .push(Command::SetOutputArrangement(
+                    placements,
+                    Rc::new(Cell::new(ArrangementStatus::Queued)),
+                ));
+        }
+        *pending = None;
+        Ok(())
     }
 }

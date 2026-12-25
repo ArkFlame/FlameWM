@@ -86,8 +86,8 @@ impl Service {
             mirror: Rc::clone(&mirror),
             commands: Rc::clone(&commands),
             staged_shortcuts: RefCell::new(None),
-            next_transaction: 0,
-            arrangement: None,
+            pending_arrangement: RefCell::new(None),
+            next_display_transaction: Cell::new(1),
         };
         // Read the panel backlight before the host starts so the shell bootstrap already carries
         // the current level: its first OSD observation is a baseline, not a card.

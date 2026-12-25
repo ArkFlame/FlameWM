@@ -1106,21 +1106,18 @@ pub(super) fn build_output(
         );
         // Placed at the end of the row of outputs already added, as `output_layout::arrange_row`
         // does, so a second connector no longer overlaps the first at (0, 0).
-        let placed: Vec<(i32, i32)> = d
+        let rightmost = d
             .surfaces
             .iter()
             .filter_map(|out| {
                 let m = out.output.current_mode()?;
                 let scale = (out.output.current_scale().fractional_scale() * 100.0).round() as u16;
-                Some(crate::output_layout::logical_size(
-                    (m.size.w, m.size.h),
-                    scale,
-                ))
+                let (w, _) = crate::output_layout::logical_size((m.size.w, m.size.h), scale);
+                Some(out.output.current_location().x.saturating_add(w))
             })
-            .collect();
-        let logical = crate::output_layout::logical_size((mode.size.w, mode.size.h), percent);
-        let origin =
-            saved_position.unwrap_or_else(|| crate::output_layout::origin_after(&placed, logical));
+            .max()
+            .unwrap_or(0);
+        let origin = saved_position.unwrap_or((rightmost, 0));
         output.change_current_state(
             Some(mode),
             Some(Transform::Normal),
@@ -1614,6 +1611,7 @@ pub(super) fn push_layout_row(
 /// its current origin. `on_motion` clamps the pointer to this union.
 pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     let before = presentation_scale::scale_snapshot(state);
+    let previous_names = state.layout_outputs.clone();
     let handles: Vec<smithay::output::Output> = d
         .surfaces
         .iter()
@@ -1623,6 +1621,13 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     // One name per driven output: the removal filter compares every old output against them, and
     // `Output::name` builds a fresh `String` each call.
     let handle_names: Vec<String> = handles.iter().map(smithay::output::Output::name).collect();
+    // An unplugged anchor hands over first, so it is retired like any other output.
+    if !handle_names.contains(&state.output.name())
+        && let Some(next) = handles.first()
+    {
+        let size = state.output_size;
+        state.adopt_anchor(next.clone(), (size.w, size.h));
+    }
     let primary = state.output.name();
     let gone: Vec<smithay::output::Output> = state
         .output_handles
@@ -1668,7 +1673,39 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     state.output_scale_slots = output_scale_slots;
     state.drm_layout_initialized = true;
     state.pointer_layout = pointer_layout;
+    state.anchor_to_origin();
     state.bump_stamp_generation();
+    // A connector set change is the only time we consult the saved layout. A normal sync must
+    // never overwrite an unconfirmed preview or a user move in progress.
+    let topology_changed = previous_names.len() != state.layout_outputs.len()
+        || previous_names
+            .iter()
+            .any(|name| !state.layout_outputs.contains(name));
+    if topology_changed {
+        let sizes: Vec<_> = state.pointer_layout.iter().map(|r| (r.w, r.h)).collect();
+        let store = flamewm_session_core::display_layout::load_store();
+        let rects = crate::output_layout::saved_arrangement(&store, &state.layout_outputs, &sizes)
+            .or_else(|| crate::output_layout::repair_arrangement(&state.pointer_layout));
+        if let Some(rects) = rects.filter(|rects| *rects != state.pointer_layout) {
+            let placements: Vec<_> = state
+                .layout_outputs
+                .iter()
+                .zip(rects)
+                .map(|(name, rect)| flamewm_api::display::OutputPlacement {
+                    output: flamewm_api::OutputId::new(crate::output_layout::connector_output_key(
+                        name,
+                    )),
+                    x: rect.x,
+                    y: rect.y,
+                })
+                .collect();
+            if !state.set_output_arrangement(&placements) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: saved output arrangement could not be restored"
+                );
+            }
+        }
+    }
     // An output that went away takes its surface entries with it; they fall back to the primary.
     let mut live = state.layout_outputs.clone();
     live.push(state.output.name());
@@ -1694,7 +1731,7 @@ pub(super) fn layout_scales_stale(d: &Drm, state: &State) -> bool {
 
 /// Places the driven outputs from their saved positions at their live logical sizes, then rebuilds
 /// the layout they feed. Runs after a connect and after a live scale change. [`State::output`] stays
-/// at the origin ([`crate::output_layout::place_outputs`]). A window moves with the output it sits
+/// at the origin ([`State::anchor_to_origin`]). A window moves with the output it sits
 /// on, so it keeps its output and its offset from that output's origin.
 pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
     // Each window's output and that output's origin before the move. The window then shifts by
@@ -1709,30 +1746,37 @@ pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
             (window.id, name, output)
         })
         .collect();
-    let store = flamewm_session_core::display_layout::load_store();
-    let names: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
-    let connected: Vec<&str> = names.iter().map(String::as_str).collect();
-    let entries: Vec<crate::output_layout::OutputPlace> = d
-        .surfaces
+    let sizes: Vec<_> = state
+        .output_handles
         .iter()
-        .filter_map(|out| {
-            let mode = out.output.current_mode()?;
-            let scale = out.output.current_scale().fractional_scale();
-            let size =
-                crate::output_layout::logical_size_at_scale((mode.size.w, mode.size.h), scale);
-            let name = out.output.name();
-            let saved = saved_placement(&store.layouts, &connected, &name)
-                .and_then(|placement| placement.position);
-            Some((name, saved, size))
+        .zip(&state.pointer_layout)
+        .map(|(out, old)| {
+            out.current_mode().map_or((old.w, old.h), |mode| {
+                crate::output_layout::logical_size_at_scale(
+                    (mode.size.w, mode.size.h),
+                    out.current_scale().fractional_scale(),
+                )
+            })
         })
         .collect();
-    let outputs = crate::output_layout::place_outputs(&entries, &state.primary_name);
-    for out in &d.surfaces {
-        let name = out.output.name();
-        if let Some((_, rect)) = outputs.iter().find(|(known, _)| *known == name) {
-            out.output
-                .change_current_state(None, None, None, Some((rect.x, rect.y).into()));
-        }
+    let rects = crate::output_layout::reflow_arrangement(&state.pointer_layout, &sizes);
+    let (px, py) = crate::output_layout::remap_pointer(
+        &state.pointer_layout,
+        &rects,
+        (state.pointer.x, state.pointer.y),
+    );
+    state.pointer = (px, py).into();
+    state.raw_pointer = state.pointer;
+    state.pointer_hit = None;
+    let mut outputs = Vec::with_capacity(rects.len());
+    for ((out, name), rect) in state
+        .output_handles
+        .iter()
+        .zip(&state.layout_outputs)
+        .zip(rects)
+    {
+        out.change_current_state(None, None, None, Some((rect.x, rect.y).into()));
+        outputs.push((name.clone(), rect));
     }
     let mut relocated = Vec::new();
     for (id, name, old) in placed {

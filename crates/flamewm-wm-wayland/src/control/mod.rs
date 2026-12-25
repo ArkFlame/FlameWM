@@ -9,7 +9,7 @@
 //! every loop dispatch runs one more. A calloop source on the bus fd needs `FdWrapper::new`, which is
 //! `unsafe` and forbidden in this crate; `flamewm-reactor` owns raw fd sources.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::PathBuf;
@@ -122,6 +122,19 @@ impl Mirror {
 }
 
 /// Writes queued by the engine during a D-Bus turn and applied to `State` afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrangementStatus {
+    Queued,
+    Applied,
+    Rejected,
+}
+
+type PendingArrangement = (
+    TransactionId,
+    Vec<OutputPlacement>,
+    Rc<Cell<ArrangementStatus>>,
+);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Activate(WindowId),
@@ -147,16 +160,12 @@ pub enum Command {
     },
     /// Applies a validated workspace insert/remove topology change.
     ApplyWorkspacePlan(flamewm_api::workspace::WorkspacePlan),
-    /// Moves the outputs to a validated arrangement, keeping the replaced placement until confirmed.
-    SetArrangement(TransactionId, Vec<OutputPlacement>),
-    /// Settles an arrangement: Settings confirmed it, so the replaced placement is forgotten.
-    KeepArrangement(TransactionId),
-    /// Restores the placement an arrangement replaced: Settings reverted it or the deadline passed.
-    RevertArrangement(TransactionId),
     /// Starts the lock screen preview (`flamewm-lock --preview`) on `XWayland`.
     LockPreview,
-    /// Starts the screensaver preview (`flamewm-lock --preview-screensaver`) on `XWayland`.
+    /// Starts the native screensaver preview (`flamewm-lock --preview-screensaver-wayland`).
     ScreensaverPreview,
+    /// Move native outputs together after the control turn.
+    SetOutputArrangement(Vec<OutputPlacement>, Rc<Cell<ArrangementStatus>>),
     /// Ends the compositor from inside its event loop. The session wrapper supervises it, so its
     /// exit is what returns the VT to the greeter.
     Logout,
@@ -168,10 +177,8 @@ pub struct WaylandDesktop {
     commands: Rc<RefCell<Vec<Command>>>,
     /// Bindings prepared but not yet committed: the shell stages one edit set, then commits it.
     staged_shortcuts: RefCell<Option<BTreeMap<String, KeyBinding>>>,
-    /// Id of the last transaction handed out by `apply_topology`; the next one is this plus one.
-    next_transaction: u64,
-    /// The arrangement transaction still waiting for keep or revert. Only this id may settle.
-    arrangement: Option<TransactionId>,
+    pending_arrangement: RefCell<Option<PendingArrangement>>,
+    next_display_transaction: Cell<u64>,
 }
 
 /// Owns the bus connection and the host for the compositor's lifetime.
