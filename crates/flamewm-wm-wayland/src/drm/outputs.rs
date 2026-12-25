@@ -524,6 +524,22 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
         pending.push(PendingConnector { conn, info, modes });
     }
 
+    // The saved display layout names the primary and places each output. The first output built
+    // becomes `State::output` at the origin, so the saved primary is built first; the rest keep the
+    // enumeration order. Without this the first enumerated connector took the primary slot.
+    let store = flamewm_session_core::display_layout::load_store();
+    let connector_name = |item: &PendingConnector| {
+        crate::backend::drm_output_name(item.info.interface().as_str(), item.info.interface_id())
+    };
+    let mut connected: Vec<String> = d.surfaces.iter().map(|out| out.output.name()).collect();
+    connected.extend(pending.iter().map(connector_name));
+    let connected_refs: Vec<&str> = connected.iter().map(String::as_str).collect();
+    pending.sort_by_key(|item| {
+        let primary = saved_placement(&store.layouts, &connected_refs, &connector_name(item))
+            .is_some_and(|placement| placement.primary);
+        !primary
+    });
+
     // Pass 2 (P5): one CRTC per connector, chosen over the whole batch, so a connector that shares its
     // only CRTC with an earlier one does not leave a later one with nothing.
     let used: Vec<crtc::Handle> = d.surfaces.iter().map(|out| out.crtc).collect();
@@ -547,9 +563,12 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
         // `DrmDevice::reset_state` clears it. When the retry fails too, the connector falls back to the
         // next lower mode, which gets one attempt after the same reset (the reset is what makes it
         // fresh). A connector that runs out of modes is skipped, never fatal.
+        let name = crate::backend::drm_output_name(info.interface().as_str(), info.interface_id());
+        let saved_position = saved_placement(&store.layouts, &connected_refs, &name)
+            .and_then(|placement| placement.position);
         let mut attempt = 0;
         loop {
-            match build_output(d, state, conn, crtc, mode, &info) {
+            match build_output(d, state, conn, crtc, mode, &info, saved_position) {
                 Ok(out) => {
                     flamewm_api::diag_eprintln!(
                         "flamewm-wayland: output {} {}x{}",
@@ -902,8 +921,135 @@ impl<T: Copy + PartialEq> CrtcSearch<'_, T> {
     }
 }
 
+/// What the saved display layout (`display-order`, read by `flamewm_session_core::display_layout`)
+/// says about one connector: whether it was the primary, and where its top-left sat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SavedPlacement {
+    primary: bool,
+    /// `None` for an order-only entry, which saves no position.
+    position: Option<(i32, i32)>,
+}
+
+/// The saved placement of `connector` among the `connected` connectors. The layout that drives exactly
+/// the connected set wins; otherwise the newest layout that names the connector. `None` when no layout
+/// names it, so the connector takes the defaults. KWin keys its stored output config the same way
+/// (`.vendor/kwin-master/src/outputconfigurationstore.cpp`).
+fn saved_placement(
+    layouts: &[flamewm_session_core::display_layout::SavedLayout],
+    connected: &[&str],
+    connector: &str,
+) -> Option<SavedPlacement> {
+    let find = |layout: &flamewm_session_core::display_layout::SavedLayout| {
+        layout
+            .outputs
+            .iter()
+            .find(|output| output.connector == connector)
+            .map(|output| SavedPlacement {
+                primary: output.primary,
+                position: output.position,
+            })
+    };
+    let same_set = |layout: &flamewm_session_core::display_layout::SavedLayout| {
+        layout.outputs.len() == connected.len()
+            && connected.iter().all(|name| {
+                layout
+                    .outputs
+                    .iter()
+                    .any(|output| output.connector == *name)
+            })
+    };
+    layouts
+        .iter()
+        .rev()
+        .filter(|&layout| same_set(layout))
+        .find_map(&find)
+        .or_else(|| layouts.iter().rev().find_map(&find))
+}
+
+#[cfg(test)]
+mod saved_placement_tests {
+    use super::{SavedPlacement, saved_placement};
+    use flamewm_session_core::display_layout::{SavedLayout, SavedOutput};
+
+    fn saved(connector: &str, primary: bool, position: Option<(i32, i32)>) -> SavedOutput {
+        SavedOutput {
+            connector: connector.to_owned(),
+            mode: None,
+            refresh_millihz: None,
+            rotation: flamewm_api::display::Rotation::Normal,
+            position,
+            primary,
+        }
+    }
+
+    fn layout(outputs: Vec<SavedOutput>) -> SavedLayout {
+        SavedLayout { outputs }
+    }
+
+    /// The VM's saved file: only Virtual-2 is saved (primary at 0x0); Virtual-1 never was.
+    #[test]
+    fn a_partial_saved_layout_still_places_the_connector_it_names() {
+        let layouts = [layout(vec![saved("Virtual-2", true, Some((0, 0)))])];
+        let connected = ["Virtual-1", "Virtual-2"];
+        assert_eq!(
+            saved_placement(&layouts, &connected, "Virtual-2"),
+            Some(SavedPlacement {
+                primary: true,
+                position: Some((0, 0)),
+            })
+        );
+        assert_eq!(saved_placement(&layouts, &connected, "Virtual-1"), None);
+    }
+
+    /// A layout for exactly the connected set beats a newer partial one that names the connector too.
+    #[test]
+    fn the_layout_for_the_connected_set_wins_over_a_newer_partial_one() {
+        let layouts = [
+            layout(vec![
+                saved("Virtual-1", true, Some((0, 0))),
+                saved("Virtual-2", false, Some((1920, 0))),
+            ]),
+            layout(vec![saved("Virtual-2", true, Some((0, 0)))]),
+        ];
+        assert_eq!(
+            saved_placement(&layouts, &["Virtual-2", "Virtual-1"], "Virtual-2"),
+            Some(SavedPlacement {
+                primary: false,
+                position: Some((1920, 0)),
+            })
+        );
+        // Only Virtual-2 connected: the one-output layout is the exact match.
+        assert_eq!(
+            saved_placement(&layouts, &["Virtual-2"], "Virtual-2"),
+            Some(SavedPlacement {
+                primary: true,
+                position: Some((0, 0)),
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_store_places_nothing() {
+        assert_eq!(saved_placement(&[], &["Virtual-1"], "Virtual-1"), None);
+    }
+
+    /// Order-only entries (legacy `left=`/`right=` files) carry no position.
+    #[test]
+    fn an_order_only_entry_has_no_position() {
+        let layouts = [layout(vec![saved("DP-1", false, None)])];
+        assert_eq!(
+            saved_placement(&layouts, &["DP-1"], "DP-1"),
+            Some(SavedPlacement {
+                primary: false,
+                position: None,
+            })
+        );
+    }
+}
+
 /// Creates the scanout surface, the wayland `Output` (or the shared primary one) and the
-/// `DrmCompositor` for one connector.
+/// `DrmCompositor` for one connector. `saved_position` places a secondary at its saved top-left
+/// instead of the end of the row; the primary always sits at the origin.
 pub(super) fn build_output(
     d: &mut Drm,
     state: &mut State,
@@ -911,6 +1057,7 @@ pub(super) fn build_output(
     crtc: crtc::Handle,
     mode: DrmMode,
     info: &connector::Info,
+    saved_position: Option<(i32, i32)>,
 ) -> Result<OutputSurface, Box<dyn Error>> {
     flamewm_api::diag_eprintln!("flamewm-wayland: init phase=create_surface");
     let surface = d.device.create_surface(crtc, mode, &[conn])?;
@@ -959,7 +1106,8 @@ pub(super) fn build_output(
             })
             .collect();
         let logical = crate::output_layout::logical_size((mode.size.w, mode.size.h), percent);
-        let origin = crate::output_layout::origin_after(&placed, logical);
+        let origin =
+            saved_position.unwrap_or_else(|| crate::output_layout::origin_after(&placed, logical));
         output.change_current_state(
             Some(mode),
             Some(Transform::Normal),
@@ -1552,6 +1700,11 @@ pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
     let mut ordered = Vec::with_capacity(d.surfaces.len());
     ordered.extend(d.surfaces.iter().filter(|out| out.output.name() == primary));
     ordered.extend(d.surfaces.iter().filter(|out| out.output.name() != primary));
+    // A saved position is kept on a re-layout as it is at connect time (`build_output`); the primary
+    // stays at the origin and an output without one follows the row.
+    let store = flamewm_session_core::display_layout::load_store();
+    let names: Vec<String> = ordered.iter().map(|out| out.output.name()).collect();
+    let connected: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut outputs: Vec<(String, crate::model::Rect)> = Vec::with_capacity(ordered.len());
     let mut next_x = 0;
     for out in ordered {
@@ -1561,13 +1714,17 @@ pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
         let scale = out.output.current_scale().fractional_scale();
         let (width, height) =
             crate::output_layout::logical_size_at_scale((mode.size.w, mode.size.h), scale);
-        let origin = (next_x, 0);
+        let name = out.output.name();
+        let saved = if name == primary {
+            None
+        } else {
+            saved_placement(&store.layouts, &connected, &name)
+                .and_then(|placement| placement.position)
+        };
+        let (x, y) = saved.unwrap_or((next_x, 0));
         out.output
-            .change_current_state(None, None, None, Some(origin.into()));
-        outputs.push((
-            out.output.name(),
-            crate::model::Rect::new(next_x, 0, width, height),
-        ));
+            .change_current_state(None, None, None, Some((x, y).into()));
+        outputs.push((name, crate::model::Rect::new(x, y, width, height)));
         next_x += width;
     }
     let mut relocated = Vec::new();
