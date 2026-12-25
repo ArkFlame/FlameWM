@@ -196,11 +196,6 @@ pub(crate) fn fence_transition_line(before: FenceState, after: FenceState) -> Op
 /// One `EACCES` log line per run of refusals. A successful queue opens the next run.
 static NOT_MASTER_LOG_OPEN: AtomicBool = AtomicBool::new(true);
 
-/// True once per run of `EACCES` refusals, so the log shows the start of a run and not every frame.
-pub(crate) fn take_not_master_log() -> bool {
-    NOT_MASTER_LOG_OPEN.swap(false, Ordering::Relaxed)
-}
-
 /// Every other refused commit (`EBUSY`, device errors, drops) logs at most once per second. A stuck
 /// CRTC refuses every frame, and two lines per frame grew the session log by about 1000 lines in two
 /// minutes. Each refusal still takes its action; only the lines are throttled.
@@ -209,9 +204,20 @@ static COMMIT_LOG: Throttle = Throttle::new(Duration::from_secs(1));
 /// Whether this refused commit writes its log lines, and how many earlier refusals the throttle
 /// skipped. `EACCES` keeps its own rule: one line per run, since a VT away is expected.
 pub(crate) fn take_commit_log(action: CommitAction) -> Option<u64> {
+    commit_log_at(action, Instant::now(), &COMMIT_LOG, &NOT_MASTER_LOG_OPEN)
+}
+
+/// Apply the same log policy to ordinary and held frame refusals. Keeping the clock and state
+/// explicit lets the policy be checked without sleeping or sharing state between tests.
+fn commit_log_at(
+    action: CommitAction,
+    now: Instant,
+    throttle: &Throttle,
+    not_master_log_open: &AtomicBool,
+) -> Option<u64> {
     match action {
-        CommitAction::NotMaster => take_not_master_log().then_some(0),
-        _ => COMMIT_LOG.admit(Instant::now()),
+        CommitAction::NotMaster => not_master_log_open.swap(false, Ordering::Relaxed).then_some(0),
+        _ => throttle.admit(now),
     }
 }
 
@@ -245,6 +251,42 @@ pub(crate) fn last_refusal_was_busy() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_commit_refusals_share_a_bounded_log() {
+        let throttle = Throttle::new(Duration::from_secs(1));
+        let not_master = AtomicBool::new(true);
+        let now = Instant::now();
+        assert_eq!(
+            commit_log_at(CommitAction::WaitForVblank, now, &throttle, &not_master),
+            Some(0)
+        );
+        assert_eq!(
+            commit_log_at(CommitAction::WaitForVblank, now, &throttle, &not_master),
+            None
+        );
+        assert_eq!(
+            commit_log_at(CommitAction::DropFrame, now, &throttle, &not_master),
+            None
+        );
+        assert_eq!(
+            commit_log_at(
+                CommitAction::WaitForVblank,
+                now + Duration::from_secs(1),
+                &throttle,
+                &not_master
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            commit_log_at(CommitAction::NotMaster, now, &throttle, &not_master),
+            Some(0)
+        );
+        assert_eq!(
+            commit_log_at(CommitAction::NotMaster, now, &throttle, &not_master),
+            None
+        );
+    }
 
     #[test]
     fn fence_retry_then_disable_then_recover_on_queue() {

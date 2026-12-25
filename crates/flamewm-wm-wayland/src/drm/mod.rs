@@ -2406,10 +2406,14 @@ fn submit_held_frame(d: &mut Drm, index: usize, drm: &Rc<RefCell<Drm>>) -> bool 
                     }
                     _ => out.frames.defer_sync(0, &out.flips),
                 }
-                flamewm_api::diag_eprintln!(
-                    "flamewm-wayland: held frame not queued on {} errno={errno:?} action={action:?}: {error}",
-                    out.output.name()
-                );
+                // Held frames can be rejected on every repaint too. Share the ordinary commit
+                // throttle so a persistent refusal cannot flood the session log through this path.
+                if let Some(skipped) = commit_errno::take_commit_log(action) {
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: held frame not queued on {} errno={errno:?} action={action:?} skipped={skipped}: {error}",
+                        out.output.name()
+                    );
+                }
                 false
             }
         }
