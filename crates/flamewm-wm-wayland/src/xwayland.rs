@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use flamewm_profiler::CounterPoint;
+use flamewm_space::{PxRect, Scale};
 use smithay::delegate_xwayland_shell;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode as CalloopMode, PostAction};
@@ -618,9 +619,10 @@ impl Props {
     /// Publishes the `XWayland` client scale as `_FLAMEWM_DEVICE_SCALE` (thousandths) on the root, so
     /// `FlameWM` X11 clients lay out in logical units and rasterise at `ui * device` (issue #501).
     /// Absent means 1.0. Fire and forget: a blocking `check()` could wait on `XWayland`.
-    fn publish_device_scale(&self, scale: f64) -> Result<(), Box<dyn Error>> {
+    fn publish_device_scale(&self, scale: Scale) -> Result<(), Box<dyn Error>> {
         let root = self.conn.setup().roots[0].root;
-        let thousandths = (scale * 1000.0).round() as u32;
+        let factor = scale.get();
+        let thousandths = (factor * 1000.0).round() as u32;
         PROPERTY_WRITES.hit();
         self.conn.change_property32(
             PropMode::REPLACE,
@@ -633,8 +635,8 @@ impl Props {
         // apps get 96 x scale and their text matches the device-pixel window size. FlameWM's own text
         // is opened by pixel size, so it does not apply the DPI a second time (issue #501). At 1.0 the
         // property is left alone, so a user's own `xrdb` setting still applies.
-        if (scale - 1.0).abs() > f64::EPSILON {
-            let dpi = format!("Xft.dpi:\t{}\n", (96.0 * scale).round() as u32);
+        if (factor - 1.0).abs() > f64::EPSILON {
+            let dpi = format!("Xft.dpi:\t{}\n", (96.0 * factor).round() as u32);
             self.conn.change_property8(
                 PropMode::REPLACE,
                 root,
@@ -1060,43 +1062,48 @@ pub struct Unmanaged {
     /// `(client probe, output rect)` of the last fullscreen evaluation that read X properties. A
     /// placed window whose probe and output are unchanged skips the property round trip.
     pub placement_key: Option<(Rect, Rect)>,
-    /// `XWayland` client scale the X geometry is in (`State::xwayland_client_scale`). X native
-    /// pixels are `logical * x_scale` for origin and size, so the logical rect divides by it.
-    pub x_scale: f64,
+    /// `XWayland` client scale the X geometry is in (`State::xwayland_scale`). X native pixels are
+    /// `logical * x_scale` for origin and size, so the logical rect converts through `flamewm_space`.
+    pub x_scale: Scale,
 }
 
-/// Logical rect of an X11 rect given in native pixels at `x_scale` (origin and size alike).
-fn x11_to_logical(rect: Rectangle<i32, Logical>, x_scale: f64) -> Rectangle<i32, Logical> {
-    if (x_scale - 1.0).abs() <= f64::EPSILON {
-        return rect;
-    }
-    let div = |value: i32| (f64::from(value) / x_scale).round() as i32;
+/// Logical rect of an X11 rect given in native pixels at `scale` (origin and size alike). The rule
+/// lives in `flamewm_space`; this only carries smithay's rect type across it.
+fn x11_to_logical(rect: Rectangle<i32, Logical>, scale: Scale) -> Rectangle<i32, Logical> {
+    let logical = scale.rect_from_x11(PxRect::new(
+        rect.loc.x,
+        rect.loc.y,
+        rect.size.w,
+        rect.size.h,
+    ));
     Rectangle::new(
-        (div(rect.loc.x), div(rect.loc.y)).into(),
-        (div(rect.size.w), div(rect.size.h)).into(),
+        (logical.x.value, logical.y.value).into(),
+        (logical.w.value, logical.h.value).into(),
     )
 }
 
-/// Native X pixels of a logical rect at `x_scale`: the inverse of [`x11_to_logical`]. Managed
+/// Native X pixels of a logical rect at `scale`: the inverse of [`x11_to_logical`]. Managed
 /// configures send their rect through this, since `XWayland` places X windows at
-/// `logical * x_scale`. The result is an X-space rect, carried in smithay's `Logical` type.
+/// `logical * scale`. The result is an X-space rect, carried in smithay's `Logical` type.
 pub(crate) fn logical_to_x11(
     rect: Rectangle<i32, Logical>,
-    x_scale: f64,
+    scale: Scale,
 ) -> Rectangle<i32, Logical> {
-    if (x_scale - 1.0).abs() <= f64::EPSILON {
-        return rect;
-    }
-    let mul = |value: i32| (f64::from(value) * x_scale).round() as i32;
+    let native = scale.rect_to_x11(PxRect::new(
+        rect.loc.x,
+        rect.loc.y,
+        rect.size.w,
+        rect.size.h,
+    ));
     Rectangle::new(
-        (mul(rect.loc.x), mul(rect.loc.y)).into(),
-        (mul(rect.size.w), mul(rect.size.h)).into(),
+        (native.x.value, native.y.value).into(),
+        (native.w.value, native.h.value).into(),
     )
 }
 
 /// An X window's client rect in logical root coordinates. Fullscreen and placement decisions compare
 /// it with logical output rects, so the native X geometry converts before any comparison.
-fn x11_logical_probe(window: &X11Surface, x_scale: f64) -> Rect {
+fn x11_logical_probe(window: &X11Surface, x_scale: Scale) -> Rect {
     let geometry = x11_to_logical(window.geometry(), x_scale);
     Rect::new(
         geometry.loc.x,
@@ -1110,19 +1117,23 @@ fn x11_logical_probe(window: &X11Surface, x_scale: f64) -> Rect {
 mod x11_scale_tests {
     use super::*;
 
+    fn at(factor: f64) -> Scale {
+        Scale::new(factor).expect("test factor is valid")
+    }
+
     #[test]
     fn native_origin_and_size_divide_by_the_client_scale() {
         // The taskbar of a 1920x1080 output at 125%: native y 1025, 55 px tall -> logical y 820, 44 tall.
         let native = Rectangle::new((0, 1025).into(), (1920, 55).into());
-        let logical = x11_to_logical(native, 1.25);
+        let logical = x11_to_logical(native, at(1.25));
         assert_eq!(logical, Rectangle::new((0, 820).into(), (1536, 44).into()));
     }
 
     #[test]
     fn unit_scale_keeps_the_rect() {
         let native = Rectangle::new((12, 34).into(), (56, 78).into());
-        assert_eq!(x11_to_logical(native, 1.0), native);
-        assert_eq!(logical_to_x11(native, 1.0), native);
+        assert_eq!(x11_to_logical(native, Scale::UNIT), native);
+        assert_eq!(logical_to_x11(native, Scale::UNIT), native);
     }
 
     #[test]
@@ -1130,7 +1141,7 @@ mod x11_scale_tests {
         // 1536x864 logical eDP, 44 px taskbar reserved: the X maximize target is 1920x1025.
         let work = Rectangle::new((0, 0).into(), (1536, 820).into());
         assert_eq!(
-            logical_to_x11(work, 1.25),
+            logical_to_x11(work, at(1.25)),
             Rectangle::new((0, 0).into(), (1920, 1025).into())
         );
     }
@@ -1138,7 +1149,8 @@ mod x11_scale_tests {
     #[test]
     fn logical_to_x11_inverts_x11_to_logical_on_the_taskbar_row() {
         // Second-output origin (x 1536), a 44 px strip at y 820, and two more rects: round trip.
-        for scale in [1.25, 1.5, 2.0] {
+        for factor in [1.25, 1.5, 2.0] {
+            let scale = at(factor);
             for rect in [
                 Rectangle::new((1536, 820).into(), (1360, 44).into()),
                 Rectangle::new((0, 0).into(), (1536, 864).into()),
@@ -1665,15 +1677,15 @@ impl State {
     /// the output is re-sent so `XWayland` sizes its root in device pixels. Unchanged calls do nothing.
     /// Also refreshes `_FLAMEWM_DEVICE_SCALE` on the root once the properties connection exists.
     pub fn sync_xwayland_client_scale(&mut self) {
-        let scale = self.xwayland_client_scale();
+        let scale = self.xwayland_scale();
         // Unmanaged entries convert their native geometry with this scale: keep it current.
         for entry in &mut self.unmanaged {
             entry.x_scale = scale;
         }
         if let Some(client) = self.xwayland_client.clone() {
             let compositor = State::client_compositor_state(&client);
-            if (compositor.client_scale() - scale).abs() > f64::EPSILON {
-                compositor.set_client_scale(scale);
+            if (compositor.client_scale() - scale.get()).abs() > f64::EPSILON {
+                compositor.set_client_scale(scale.get());
                 self.output.change_current_state(None, None, None, None);
                 // Every output, not just the primary: one left at the old scale keeps its unscaled
                 // size and position in XWayland, so the root (and the desktop window) falls short.
@@ -1850,7 +1862,7 @@ impl State {
         evidence: (bool, bool),
     ) -> (Option<Rect>, fullscreen::Edge) {
         let xid = window.window_id();
-        let probe = x11_logical_probe(window, self.xwayland_client_scale());
+        let probe = x11_logical_probe(window, self.xwayland_scale());
         let (explicit, menu_like) = evidence;
         let transient = window.is_transient_for().is_some();
         let (previous, last_size) = self
@@ -1970,7 +1982,7 @@ impl State {
         else {
             return;
         };
-        let probe = x11_logical_probe(window, self.xwayland_client_scale());
+        let probe = x11_logical_probe(window, self.xwayland_scale());
         let placed = self.unmanaged[index].placed;
         let output = self.output_rect_for_xwindow(probe);
         if !state_event {
@@ -2009,7 +2021,7 @@ impl State {
         // The model rect is logical: an X client's native size converts before it becomes one.
         let native = window.geometry();
         let (w, h) = if native.size.w > 0 && native.size.h > 0 {
-            let logical = x11_to_logical(native, self.xwayland_client_scale());
+            let logical = x11_to_logical(native, self.xwayland_scale());
             (logical.size.w, logical.size.h)
         } else {
             let fallback = self.model.cascade_rect(workspace, area);
@@ -2132,7 +2144,7 @@ impl State {
         };
         self.unmanaged
             .retain(|entry| entry.surface.window_id() != wid);
-        let x_scale = self.xwayland_client_scale();
+        let x_scale = self.xwayland_scale();
         self.unmanaged.push(Unmanaged {
             surface: window,
             kind,
@@ -2751,7 +2763,7 @@ impl XwmHandler for State {
     ) {
         // Managed windows keep the model geometry, sent as X pixels (`logical * x_scale`).
         // Unmanaged windows get what they asked for, already native.
-        let x_scale = self.xwayland_client_scale();
+        let x_scale = self.xwayland_scale();
         let geometry = if let Some(managed) = self.x11_id(&window).and_then(|id| self.model.get(id))
         {
             let model_rect = Rectangle::<i32, Logical>::new(

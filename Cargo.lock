@@ -1180,6 +1180,10 @@ name = "flamewm-skin"
 version = "0.2.67"
 
 [[package]]
+name = "flamewm-space"
+version = "0.2.67"
+
+[[package]]
 name = "flamewm-task-manager"
 version = "0.2.67"
 dependencies = [
@@ -1345,6 +1349,7 @@ dependencies = [
  "flamewm-render-core",
  "flamewm-session-core",
  "flamewm-skin",
+ "flamewm-space",
  "flamewm-ui-core",
  "flamewm-window-core",
  "fontdue",

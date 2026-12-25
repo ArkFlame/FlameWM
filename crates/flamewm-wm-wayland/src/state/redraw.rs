@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_space::{PxRect, Scale};
 use smithay::reexports::wayland_server::backend::ObjectId;
 
 /// What an invalidation actually invalidates, ordered from least to most work (§8.1).
@@ -355,29 +356,33 @@ impl State {
         // buffer offsets can move pixels arbitrarily far past `visible_rect` plus 64px (tooltip/popover
         // overflow). With no managed window the rect stays `None` and the damage is `Full`.
         let commit_rect = SCENE_COMMIT_RECT.with(std::cell::Cell::get);
-        let rect = if let Some(managed) = window.and_then(|id| self.model.get(id)) {
+        // The window's damage is converted with the scale of the output it sits on, the same output
+        // its home is chosen by. An unmanaged or absent window answers `Full`, which takes no scale.
+        let (rect, scale) = if let Some(managed) = window.and_then(|id| self.model.get(id)) {
             let window_rect = (
                 managed.rect.x,
                 managed.rect.y,
                 managed.rect.w,
                 managed.rect.h,
             );
+            let scale = self.output_scale_for_rect(managed.rect).get();
             // A pixel commit scopes to its own damage; any other window-scoped paint uses the rect.
-            match (kind, commit_rect) {
+            let rect = match (kind, commit_rect) {
                 (InvalidationKind::SurfaceLocalPixels, Some(rect)) => Some(rect),
                 (InvalidationKind::SurfaceLocalPixels, None) => {
                     log_scoped_fallback_once(ScopedFallback::WindowRect);
                     Some(window_rect)
                 }
                 _ => Some(window_rect),
-            }
+            };
+            (rect, scale)
         } else {
             if kind == InvalidationKind::SurfaceLocalPixels {
                 log_scoped_fallback_once(ScopedFallback::Unmanaged);
             }
-            None
+            (None, self.output_scale())
         };
-        scoped_pixel_damage(true, kind, rect, self.output_scale())
+        scoped_pixel_damage(true, kind, rect, scale)
     }
 
     /// Ring rect of the desktop marquee as a plain tuple, `None` while hidden.
@@ -1248,18 +1253,15 @@ pub(crate) fn scoped_pixel_paint_enabled() -> bool {
 /// Physical scene rect a window's client pixels may touch: its rect scaled to physical px and grown by
 /// [`CLIENT_OVERFLOW_MARGIN`] on every side, so shadows and blur halos fall inside it.
 pub(crate) fn scoped_window_rect((x, y, w, h): (i32, i32, i32, i32), scale: f64) -> SceneRect {
-    // The far edge is summed in f64: `x + w` could overflow i32 first, and every i32 is exact
-    // in f64, so the result is identical without the overflow.
-    let x0 = (f64::from(x) * scale).round() as i32;
-    let y0 = (f64::from(y) * scale).round() as i32;
-    let x1 = ((f64::from(x) + f64::from(w)) * scale).round() as i32;
-    let y1 = ((f64::from(y) + f64::from(h)) * scale).round() as i32;
+    // Corners snap once each through the shared rule (`flamewm_space`), so the device rect is the
+    // one the window's logical rect maps to on its output.
+    let device = Scale::new_or_unit(scale).rect_to_device(PxRect::new(x, y, w, h));
     let m = CLIENT_OVERFLOW_MARGIN;
     (
-        x0.saturating_sub(m),
-        y0.saturating_sub(m),
-        x1.saturating_sub(x0).saturating_add(2 * m),
-        y1.saturating_sub(y0).saturating_add(2 * m),
+        device.x.value.saturating_sub(m),
+        device.y.value.saturating_sub(m),
+        device.w.value.saturating_add(2 * m),
+        device.h.value.saturating_add(2 * m),
     )
 }
 
@@ -1690,7 +1692,7 @@ impl State {
             State::client_compositor_state(&client).client_scale()
         });
         if (client_scale - 1.0).abs() > f64::EPSILON
-            || (self.is_x11_surface(surface) && self.xwayland_client_scale() != 1.0)
+            || (self.is_x11_surface(surface) && self.xwayland_scale() != Scale::UNIT)
         {
             return None;
         }

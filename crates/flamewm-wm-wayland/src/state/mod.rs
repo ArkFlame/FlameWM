@@ -1563,14 +1563,14 @@ impl State {
         }
         // `_NET_WM_STRUT*` are X pixels; XWayland runs at the client scale, so the layout (logical)
         // reservation is the pixel value divided by that scale. Identity at 100% and when not sharp.
-        let scale = self.xwayland_client_scale();
+        let scale = self.xwayland_scale();
         let owned: Vec<(Rect, [i32; 4])> = self
             .unmanaged
             .iter()
             .filter_map(|entry| {
                 let strut = entry
                     .strut?
-                    .map(|px| (f64::from(px) / scale).round() as i32);
+                    .map(|px| scale.from_x11(flamewm_space::Px::new(px)).value);
                 let geometry = entry.placed_geometry();
                 let rect = Rect::new(
                     geometry.loc.x,
@@ -2001,7 +2001,7 @@ impl State {
             // The model is logical; X11 takes native pixels (logical times the client scale).
             let native = crate::xwayland::logical_to_x11(
                 Rectangle::new((rect.x, rect.y).into(), (rect.w, rect.h).into()),
-                self.xwayland_client_scale(),
+                self.xwayland_scale(),
             );
             let size = x11_target_size(
                 fullscreen,

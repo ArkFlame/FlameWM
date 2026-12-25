@@ -38,6 +38,7 @@ flamewm-session-core = { path = "../flamewm-session-core" }
 wayland-protocols-wlr = { workspace = true, features = ["server"] }
 wayland-protocols-misc = { workspace = true, features = ["server"] }
 flamewm-skin = { path = "../flamewm-skin" }
+flamewm-space = { path = "../flamewm-space" }
 flamewm-image-core = { path = "../flamewm-image-core" }
 # The window outline policy (`windowOutlineColor`, `windowOutlineOpacity`, `outlines`) is owned by
 # the shared surface contract, so this backend reads the same stroke the X11 frame bakes.
