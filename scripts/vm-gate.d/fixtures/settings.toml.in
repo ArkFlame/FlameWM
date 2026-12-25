@@ -1,0 +1,25 @@
+# Generic VM gate settings (no user data). @SCALE@ is the UI scale percent for every output.
+appearance=dark
+accent=#EF4048
+accentCustom=true
+fontFamily=Noto Sans
+fontBold=1
+fontSizeOffset=0
+textShadow=1
+renderBackend=opengl
+taskbarHeight=52
+dock.position=top
+dock.autoHide=1
+dock.reserveSpace=0
+windowShadows=true
+blueLightFilter=0
+nightShift=false
+usage.enabled=false
+autoLocationEnabled=false
+keyboardLayout=us
+scale.default=@SCALE@
+scale.wayland-Virtual-1=@SCALE@
+scale.wayland-Virtual-2=@SCALE@
+panel.edge.default=bottom
+panel.edge.wayland-Virtual-1=bottom
+panel.edge.wayland-Virtual-2=bottom

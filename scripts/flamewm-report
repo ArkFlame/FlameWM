@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# flamewm-report: bundle what a bug report needs into one redacted tarball. Local only; it never uploads.
+#
+#   scripts/flamewm-report [output-dir]     default: ${XDG_STATE_HOME:-$HOME/.local/state}/flamewm/reports
+#
+# Collected (each part is optional; a missing source is noted, not fatal):
+#   versions.txt   FlameWM packages, kernel, distro, session type, GPU driver lines
+#   layout.txt     connectors, status and modes from sysfs (no settings files, no display-order)
+#   session.log    the last 5000 lines of the session log, and the newest flamewm cache logs (tail only)
+#   coredumps.txt  coredumpctl summary of flamewm crashes from the last 7 days (no core files)
+# Never collected: browser profiles, cookies, password or wallet stores, keyrings, SSH or GPG keys,
+# clipboard contents, shell history, user documents, settings files. Only the explicit list above is read.
+# Redaction (sed, applied to every text part): home directory -> ~, user name -> <user>, host name ->
+# <host>, /run/user/<uid> -> /run/user/<uid>, e-mail addresses -> <email>, IPv4 addresses -> <ip>.
+set -uo pipefail
+
+OUT_DIR=${1:-${XDG_STATE_HOME:-$HOME/.local/state}/flamewm/reports}
+mkdir -p "$OUT_DIR" || { echo "flamewm-report: cannot create $OUT_DIR" >&2; exit 2; }
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/flamewm-report.XXXXXX") || exit 2
+trap 'rm -rf "$WORK"' EXIT
+B="$WORK/flamewm-report"
+mkdir -p "$B"
+
+STAMP=$(date +%Y%m%d-%H%M%S)
+USER_NAME=$(id -un 2>/dev/null || echo "")
+HOST_NAME=$(hostname 2>/dev/null || echo "")
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/flamewm
+CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/flamewm
+
+# versions.txt
+{
+  echo "report=$STAMP"
+  echo "kernel=$(uname -sr)"
+  echo "distro=$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME")"
+  echo "session_type=${XDG_SESSION_TYPE:-unset} desktop=${XDG_CURRENT_DESKTOP:-unset}"
+  dpkg-query -W -f='package=${Package} version=${Version} status=${Status}\n' 'flamewm*' 2>/dev/null | rg -v 'not-installed' || echo "flamewm packages=none"
+  command -v flamewm >/dev/null && echo "flamewm_binary=$(command -v flamewm)"
+  command -v lspci >/dev/null && lspci -k 2>/dev/null | rg -A3 -i 'vga|3d|display' | head -40
+} > "$B/versions.txt" 2>&1
+
+# layout.txt: connector state from the kernel, no user files.
+{
+  for c in /sys/class/drm/card*-*; do
+    [ -e "$c/status" ] || continue
+    printf '%s status=%s enabled=%s\n' "$(basename "$c")" "$(cat "$c/status" 2>/dev/null)" "$(cat "$c/enabled" 2>/dev/null)"
+    head -8 "$c/modes" 2>/dev/null | sed 's/^/  mode /'
+  done
+  [ -d /sys/class/drm ] || echo "no /sys/class/drm"
+} > "$B/layout.txt" 2>&1
+
+# session.log: tail only; the newest cache logs, tail only.
+{
+  if [ -f "$STATE_DIR/session.log" ]; then tail -n 5000 "$STATE_DIR/session.log"; else echo "no $STATE_DIR/session.log"; fi
+} > "$B/session.log" 2>&1
+if [ -d "$CACHE_DIR" ]; then
+  find "$CACHE_DIR" -maxdepth 1 -name '*.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -3 | cut -d' ' -f2- |
+  while IFS= read -r f; do
+    printf '\n== %s\n' "$(basename "$f")"; tail -n 1000 "$f"
+  done >> "$B/session.log"
+fi
+
+# coredumps.txt: summary only; no core images are copied.
+if command -v coredumpctl >/dev/null 2>&1; then
+  coredumpctl list --no-pager --since -7d 'flamewm*' 2>&1 | head -50 > "$B/coredumps.txt"
+else
+  echo "coredumpctl not installed" > "$B/coredumps.txt"
+fi
+
+# Redaction over every text part, in place. Filenames stay; contents change.
+REDACT=(-e "s#$HOME#~#g")
+[ -n "$USER_NAME" ] && REDACT+=(-e "s#\b$USER_NAME\b#<user>#g")
+[ -n "$HOST_NAME" ] && REDACT+=(-e "s#\b$HOST_NAME\b#<host>#g")
+REDACT+=(-e 's#/run/user/[0-9]\+#/run/user/<uid>#g'
+         -e 's#[A-Za-z0-9._%+-]\+@[A-Za-z0-9.-]\+\.[A-Za-z]\{2,\}#<email>#g'
+         -e 's#\b[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\b#<ip>#g')
+for f in "$B"/*.txt "$B"/*.log; do
+  [ -f "$f" ] || continue
+  sed -i "${REDACT[@]}" "$f"
+done
+
+# Verify no obvious leftovers before packing.
+leak=$(rg -l -e "$HOME" -e "/home/" "$B" 2>/dev/null || true)
+if [ -n "$leak" ]; then
+  printf '%s\n' "$leak" | while IFS= read -r f; do sed -i -e 's#/home/[^/ ]*#/home/<user>#g' "$f"; done
+fi
+
+ARCHIVE="$OUT_DIR/flamewm-report-$STAMP.tar.gz"
+tar -C "$WORK" -czf "$ARCHIVE" flamewm-report
+echo "flamewm-report: wrote $ARCHIVE (local only; nothing was uploaded)"
