@@ -211,7 +211,9 @@ mod tests {
         assert!(!excluded("kwalletd6.service"));
         assert!(!excluded("org.kde.secretprompter.service"));
         assert!(portal_service("Name=org.freedesktop.portal.Desktop\n"));
-        assert!(portal_service("Name=org.freedesktop.impl.portal.desktop.kde\n"));
+        assert!(portal_service(
+            "Name=org.freedesktop.impl.portal.desktop.kde\n"
+        ));
         assert!(!portal_service("Name=org.kde.kwalletd6\n"));
     }
 
