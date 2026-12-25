@@ -23,7 +23,10 @@ fn edge(a: Rect, b: Rect) -> bool {
 /// Require a single connected, nonoverlapping layout, bounded for persistence and input math.
 pub(crate) fn valid_arrangement(rects: &[Rect]) -> bool {
     if rects.is_empty()
-        || !rects.iter().any(|r| r.x == 0 && r.y == 0)
+        // Normalizing the bounding box can leave its top-left corner empty
+        // (for example, three outputs arranged in an L).
+        || !rects.iter().any(|r| r.x == 0)
+        || !rects.iter().any(|r| r.y == 0)
         || rects.iter().any(|r| {
             r.w <= 0
                 || r.h <= 0
@@ -339,6 +342,30 @@ mod tests {
             Rect::new(0, 0, 10, 10),
             Rect::new(5, 0, 10, 10)
         ]));
+    }
+
+    #[test]
+    fn accepts_connected_layout_with_empty_top_left_corner() {
+        let layout = [
+            Rect::new(0, 100, 100, 100),
+            Rect::new(100, 100, 100, 100),
+            Rect::new(100, 0, 100, 100),
+        ];
+        assert!(valid_arrangement(&layout));
+        assert_eq!(repair_arrangement(&layout).unwrap(), layout);
+        assert_eq!(reflow_arrangement(&layout, &[(100, 100); 3]), layout);
+    }
+
+    #[test]
+    fn queued_placements_must_be_revalidated_after_logical_size_changes() {
+        // The same requested origins were valid when the command was queued.
+        let projected = [Rect::new(0, 0, 100, 100), Rect::new(100, 0, 80, 80)];
+        assert!(valid_arrangement(&projected));
+        // A scale/mode change before apply can create overlap or a gap.
+        let expanded = [Rect::new(0, 0, 120, 100), Rect::new(100, 0, 80, 80)];
+        let shrunk = [Rect::new(0, 0, 80, 100), Rect::new(100, 0, 80, 80)];
+        assert!(!valid_arrangement(&expanded));
+        assert!(!valid_arrangement(&shrunk));
     }
 
     #[test]
