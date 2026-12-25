@@ -438,6 +438,11 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         }
     };
     let settings_inbox = Rc::new(RefCell::new(settings_sync::SettingsInbox::default()));
+    // The live settings callback runs on the UI reactor and needs its own writer: the UI only
+    // drains the inbox on a wake, so a live change must write here or it waits for another event.
+    let mut live_settings_wake = index_writer
+        .try_clone()
+        .map_err(|error| error.to_string())?;
     // The control-bus settings round trip runs here, never on the UI thread; its answer joins the
     // loaded-data channel and wakes the window like the index does.
     let settings_sender = sender.clone();
@@ -577,6 +582,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                     match signals.on_ready(|signal| {
                         if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
                             inbox.borrow_mut().accept_live(snapshot);
+                            let _ = live_settings_wake.write(&[1]);
                         }
                     }) {
                         Ok(_) if signals.is_connected() => FdAction::Continue,

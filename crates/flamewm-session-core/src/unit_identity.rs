@@ -99,9 +99,11 @@ pub fn systemd_service(text: &str) -> Option<&str> {
         .filter(|unit| valid_unit(unit))
 }
 
-/// Portal units route by FlameWM's name, and FlameWM's own units must keep theirs.
+/// Portal units route by FlameWM's name, and FlameWM's own units must keep theirs. Matched by
+/// prefix: a distribution-specific portal such as `plasma-xdg-desktop-portal-kde` is caught by its
+/// D-Bus `Name=` in [`portal_service`], not by a substring of its unit name.
 fn excluded(unit: &str) -> bool {
-    unit.contains("xdg-desktop-portal") || unit.starts_with("flamewm")
+    unit.starts_with("xdg-desktop-portal") || unit.starts_with("flamewm")
 }
 
 /// Portal backends can use distribution-specific unit names, such as
@@ -205,9 +207,11 @@ mod tests {
     #[test]
     fn portal_and_flamewm_units_keep_their_own_identity() {
         assert!(excluded("xdg-desktop-portal-kde.service"));
-        assert!(excluded("plasma-xdg-desktop-portal-kde.service"));
         assert!(excluded("xdg-desktop-portal.service"));
         assert!(excluded("flamewm-explorer.service"));
+        // A substring is not a portal: only the unit prefix or the D-Bus Name= identifies one.
+        assert!(!excluded("plasma-xdg-desktop-portal-kde.service"));
+        assert!(!excluded("myapp-xdg-desktop-portal-shim.service"));
         assert!(!excluded("kwalletd6.service"));
         assert!(!excluded("org.kde.secretprompter.service"));
         assert!(portal_service("Name=org.freedesktop.portal.Desktop\n"));
