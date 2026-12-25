@@ -1037,7 +1037,7 @@ mod network_template_tests {
         }
         // Optional software-rendered frame for inspecting the header layout.
         if let Some(path) = std::env::var_os("FLAMEWM_NETWORK_SHOT") {
-            let snapshot = network_snapshot(
+            let mut snapshot = network_snapshot(
                 "/ap/1",
                 "Home network",
                 vec![
@@ -1045,8 +1045,13 @@ mod network_template_tests {
                     ("/ap/2", "Guest network", 64),
                 ],
             );
+            std::rc::Rc::make_mut(&mut snapshot.system)
+                .network
+                .wifi_hardware_enabled = true;
             let mut recorder = NetworkRecorder::new(&mut document);
             project_network(&mut recorder, &snapshot).expect("project preview network");
+            project_vpn_rows(&mut recorder, &snapshot.system.network)
+                .expect("project preview VPNs");
             let frame = flamewm_ui_x11::test_support::paint_popup_software(
                 document,
                 (461.0, 470.0),
