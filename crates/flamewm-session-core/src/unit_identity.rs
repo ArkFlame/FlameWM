@@ -63,6 +63,7 @@ pub fn remove(runtime: &Path) -> io::Result<bool> {
 #[must_use]
 pub fn units_needing_identity(service_dirs: &[&Path]) -> BTreeSet<String> {
     let mut units = BTreeSet::new();
+    let mut protected = BTreeSet::new();
     for dir in service_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
@@ -74,11 +75,18 @@ pub fn units_needing_identity(service_dirs: &[&Path]) -> BTreeSet<String> {
             let Ok(text) = read_capped(&path) else {
                 continue;
             };
-            if let Some(unit) = systemd_service(&text).filter(|unit| !excluded(unit)) {
-                units.insert(unit.to_owned());
+            if let Some(unit) = systemd_service(&text) {
+                if excluded(unit) || portal_service(&text) {
+                    protected.insert(unit.to_owned());
+                } else {
+                    units.insert(unit.to_owned());
+                }
             }
         }
     }
+    // A unit may be named by several D-Bus service files. A portal alias must
+    // protect the unit even if another file names it as an ordinary service.
+    units.retain(|unit| !protected.contains(unit));
     units
 }
 
@@ -93,7 +101,20 @@ pub fn systemd_service(text: &str) -> Option<&str> {
 
 /// Portal units route by FlameWM's name, and FlameWM's own units must keep theirs.
 fn excluded(unit: &str) -> bool {
-    unit.starts_with("xdg-desktop-portal") || unit.starts_with("flamewm")
+    unit.contains("xdg-desktop-portal") || unit.starts_with("flamewm")
+}
+
+/// Portal backends can use distribution-specific unit names, such as
+/// `plasma-xdg-desktop-portal-kde.service` or an unrelated alias. The bus name
+/// identifies the portal even when the unit name does not.
+fn portal_service(text: &str) -> bool {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("Name="))
+        .map(str::trim)
+        .is_some_and(|name| {
+            name.starts_with("org.freedesktop.portal.")
+                || name.starts_with("org.freedesktop.impl.portal.")
+        })
 }
 
 /// A unit file name with no path separator, so a drop-in directory cannot leave the control dir.
@@ -184,10 +205,46 @@ mod tests {
     #[test]
     fn portal_and_flamewm_units_keep_their_own_identity() {
         assert!(excluded("xdg-desktop-portal-kde.service"));
+        assert!(excluded("plasma-xdg-desktop-portal-kde.service"));
         assert!(excluded("xdg-desktop-portal.service"));
         assert!(excluded("flamewm-explorer.service"));
         assert!(!excluded("kwalletd6.service"));
         assert!(!excluded("org.kde.secretprompter.service"));
+        assert!(portal_service("Name=org.freedesktop.portal.Desktop\n"));
+        assert!(portal_service("Name=org.freedesktop.impl.portal.desktop.kde\n"));
+        assert!(!portal_service("Name=org.kde.kwalletd6\n"));
+    }
+
+    #[test]
+    fn portal_unit_aliases_never_receive_a_desktop_identity_override() {
+        let root = scratch("portal-alias");
+        let services = root.join("services");
+        fs::create_dir_all(&services).expect("services");
+        for (file, name, unit) in [
+            (
+                "portal",
+                "org.freedesktop.impl.portal.desktop.kde",
+                "plasma-xdg-desktop-portal-kde.service",
+            ),
+            ("alias", "org.example.PortalAlias", "shared-backend.service"),
+            (
+                "backend",
+                "org.freedesktop.impl.portal.desktop.example",
+                "shared-backend.service",
+            ),
+            ("wallet", "org.kde.kwalletd6", "kwalletd6.service"),
+        ] {
+            fs::write(
+                services.join(format!("{file}.service")),
+                format!("[D-BUS Service]\nName={name}\nSystemdService={unit}\n"),
+            )
+            .expect("service");
+        }
+        assert_eq!(
+            units_needing_identity(&[services.as_path()]),
+            BTreeSet::from(["kwalletd6.service".to_owned()])
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
