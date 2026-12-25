@@ -1093,7 +1093,7 @@ pub(super) fn build_output(
         );
         // Placed at the end of the row of outputs already added, as `output_layout::arrange_row`
         // does, so a second connector no longer overlaps the first at (0, 0).
-        let placed: Vec<_> = d
+        let rightmost = d
             .surfaces
             .iter()
             .filter_map(|out| {
@@ -1102,10 +1102,9 @@ pub(super) fn build_output(
                 let (w, _) = crate::output_layout::logical_size((m.size.w, m.size.h), scale);
                 Some(out.output.current_location().x.saturating_add(w))
             })
-            .collect();
-        let logical = crate::output_layout::logical_size((mode.size.w, mode.size.h), percent);
-        let origin =
-            saved_position.unwrap_or_else(|| crate::output_layout::origin_after(&placed, logical));
+            .max()
+            .unwrap_or(0);
+        let origin = saved_position.unwrap_or((rightmost, 0));
         output.change_current_state(
             Some(mode),
             Some(Transform::Normal),
