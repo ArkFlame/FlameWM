@@ -933,7 +933,10 @@ impl<C: Connection> Wm<'_, C> {
                 // emitted; bumping for it would make the shell's revision stale.
                 let value = self.read_first_cardinal(window, atom);
                 if desktop_change_is_external(value, self.current_workspace) {
-                    crate::bump_workspace_generation();
+                    // Switching the visible desktop does not change the index topology.
+                    // `switch_workspace` still publishes the active snapshot. Advancing the
+                    // topology fence here would invalidate unrelated pending menu actions,
+                    // and an out-of-range target would never publish that new revision.
                     // Count adoption reads the root current desktop too, so a target
                     // beyond the old count is picked up when the count arrives.
                     if let Some(target) = external_desktop_target(value)

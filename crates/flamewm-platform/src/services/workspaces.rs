@@ -299,6 +299,24 @@ mod tests {
     }
 
     #[test]
+    fn removal_uses_current_active_workspace_without_invalidating_the_target() {
+        let service = WorkspaceService::new(PathBuf::new());
+        let mut port = FakePort::with_count(4);
+        let menu_revision = port.snapshot.as_ref().unwrap().revision;
+        port.snapshot.as_mut().unwrap().active_index = 2;
+        service.remove(&mut port, 1, menu_revision).expect("remove");
+        assert_eq!(port.applied[0].requested_index, 1);
+        assert_eq!(port.applied[0].new_active, 1);
+
+        // A subsequent topology change still invalidates the old menu target.
+        let error = service
+            .remove(&mut port, 1, menu_revision)
+            .expect_err("stale");
+        assert_eq!(error.code, ErrorCode::StaleRevision);
+        assert_eq!(port.applied.len(), 1);
+    }
+
+    #[test]
     fn stale_revision_is_rejected_before_any_write() {
         let settings = scratch_dir("stale").join("settings.toml");
         let service = WorkspaceService::new(count_store_path(&settings));

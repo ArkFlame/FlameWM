@@ -362,13 +362,13 @@ fn next_wait_timeout_clamps_past_deadline_to_zero() {
 }
 
 #[test]
-fn own_desktop_publish_echo_does_not_bump_workspace_revision() {
+fn desktop_publish_echo_and_external_switch_are_distinguished() {
     // Echo of our own _NET_CURRENT_DESKTOP write must not advance the fence.
     assert!(!desktop_change_is_external(Some(2), 2));
     assert!(!desktop_change_is_external(Some(0), 0));
-    // A foreign pager/client change must still advance the fence.
+    // A foreign pager/client change must still switch the visible desktop.
     assert!(desktop_change_is_external(Some(1), 2));
-    // Unreadable property is treated as external (conservative fence advance).
+    // An unreadable property is external, but cannot select a workspace.
     assert!(desktop_change_is_external(None, 2));
 }
 
