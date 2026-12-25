@@ -1018,7 +1018,7 @@ mod network_template_tests {
 
     #[test]
     fn wifi_heading_and_refresh_have_separate_aligned_boxes() {
-        let document = network_document();
+        let mut document = network_document();
         for width in [240.0, 320.0, 461.0] {
             let viewport = (width, 470.0);
             let title = document
@@ -1037,6 +1037,16 @@ mod network_template_tests {
         }
         // Optional software-rendered frame for inspecting the header layout.
         if let Some(path) = std::env::var_os("FLAMEWM_NETWORK_SHOT") {
+            let snapshot = network_snapshot(
+                "/ap/1",
+                "Home network",
+                vec![
+                    ("/ap/1", "Home network", 82),
+                    ("/ap/2", "Guest network", 64),
+                ],
+            );
+            let mut recorder = NetworkRecorder::new(&mut document);
+            project_network(&mut recorder, &snapshot).expect("project preview network");
             let frame = flamewm_ui_x11::test_support::paint_popup_software(
                 document,
                 (461.0, 470.0),
