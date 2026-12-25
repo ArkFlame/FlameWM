@@ -690,7 +690,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
             while let Ok(message) = wake_incoming.borrow().try_recv() {
                 match message {
                     Loaded::Settings(snapshot) => {
-                        settings_inbox.borrow_mut().accept_startup(snapshot)
+                        settings_inbox.borrow_mut().accept_startup(snapshot);
                     }
                     Loaded::Apps(apps) => app.accept_apps(apps),
                     Loaded::Session(logout) => app.accept_session(logout),
