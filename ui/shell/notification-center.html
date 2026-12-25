@@ -18,7 +18,7 @@
     .nc-muted-header { height:24px; display:flex; flex-direction:row; align-items:center; }
     .nc-muted-title { font-size:var(--fs-sm); font-weight:600; color:var(--text); }
     .nc-muted-empty { height:28px; display:flex; align-items:center; font-size:var(--fs-sm); color:var(--text); }
-    .nc-muted-row { height:32px; display:flex; flex-direction:row; align-items:center; gap:var(--sp-3); }
+    .nc-muted-row { position:relative; height:32px; display:flex; flex-direction:row; align-items:center; gap:var(--sp-3); }
     .nc-muted-name { flex-grow:1; font-size:var(--fs-sm); color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .nc-list { position:relative; height:0px; flex-grow:1; overflow-y:auto; }
     .nc-empty { position:relative; padding:32px 0px; font-size:var(--fs-md); color:var(--text); }
@@ -40,7 +40,7 @@
     .nc-urgent-critical { background:var(--urgent-critical); }
     .nc-progress { height:4px; margin-top:4px; display:flex; background:#ffffff1f; border-radius:2px; }
     .nc-progress-fill { height:4px; background:var(--c-df703e); border-radius:2px; }
-    .nc-focus-ring { position:absolute; left:-6px; right:-6px; top:-2px; bottom:-2px; border:2px solid var(--focus-ring); border-radius:var(--r-lg); }
+    .nc-focus-ring { position:absolute; left:-6px; right:-6px; top:-2px; bottom:-2px; border:2px solid var(--focus-ring); border-radius:var(--r-lg); pointer-events:none; }
     /* Pointer and keyboard states for every centre control: paint-only, no layout change. */
     .nc-clear:hover, .nc-toggle:hover, .nc-group-mute:hover, .nc-item-action:hover, .nc-item-dismiss:hover { background:var(--hover-fill); }
     .nc-clear:active, .nc-toggle:active, .nc-group-mute:active, .nc-item-action:active, .nc-item-dismiss:active { background:var(--pressed-fill); }
@@ -59,10 +59,10 @@
     <section id="nc-muted" class="nc-muted" aria-labelledby="nc-muted-title">
       <div class="nc-muted-header"><span id="nc-muted-title" class="nc-muted-title">Muted applications</span></div>
       <div id="nc-muted-empty" class="nc-muted-empty">No muted applications</div>
-      <div id="nc-muted-1" class="nc-muted-row"><span id="nc-muted-1-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-1-unmute" class="nc-group-mute" data-action="notification.center.muted.1.unmute">Unmute</button></div>
-      <div id="nc-muted-2" class="nc-muted-row"><span id="nc-muted-2-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-2-unmute" class="nc-group-mute" data-action="notification.center.muted.2.unmute">Unmute</button></div>
-      <div id="nc-muted-3" class="nc-muted-row"><span id="nc-muted-3-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-3-unmute" class="nc-group-mute" data-action="notification.center.muted.3.unmute">Unmute</button></div>
-      <div id="nc-muted-4" class="nc-muted-row"><span id="nc-muted-4-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-4-unmute" class="nc-group-mute" data-action="notification.center.muted.4.unmute">Unmute</button></div>
+      <div id="nc-muted-1" class="nc-muted-row"><span id="nc-muted-1-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-1-unmute" class="nc-group-mute" data-action="notification.center.muted.1.unmute">Unmute</button><span id="nc-muted-1-focus" class="nc-focus-ring"></span></div>
+      <div id="nc-muted-2" class="nc-muted-row"><span id="nc-muted-2-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-2-unmute" class="nc-group-mute" data-action="notification.center.muted.2.unmute">Unmute</button><span id="nc-muted-2-focus" class="nc-focus-ring"></span></div>
+      <div id="nc-muted-3" class="nc-muted-row"><span id="nc-muted-3-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-3-unmute" class="nc-group-mute" data-action="notification.center.muted.3.unmute">Unmute</button><span id="nc-muted-3-focus" class="nc-focus-ring"></span></div>
+      <div id="nc-muted-4" class="nc-muted-row"><span id="nc-muted-4-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-4-unmute" class="nc-group-mute" data-action="notification.center.muted.4.unmute">Unmute</button><span id="nc-muted-4-focus" class="nc-focus-ring"></span></div>
     </section>
     <div id="nc-list" class="nc-list" data-scroll="nc-list" role="log" aria-label="Notifications">
       <div id="nc-empty" class="nc-empty">No notifications</div>

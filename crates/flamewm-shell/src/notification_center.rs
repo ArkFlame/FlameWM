@@ -84,6 +84,12 @@ const MUTED_ROWS: [(&str, &str); MAX_MUTED_SLOTS] = [
     ("nc-muted-3", "nc-muted-3-name"),
     ("nc-muted-4", "nc-muted-4-name"),
 ];
+const MUTED_FOCUS: [&str; MAX_MUTED_SLOTS] = [
+    "nc-muted-1-focus",
+    "nc-muted-2-focus",
+    "nc-muted-3-focus",
+    "nc-muted-4-focus",
+];
 pub const MAX_ITEM_SLOTS: usize = 3;
 /// Action buttons per item row. Clients may send more; the extra actions are not offered here.
 pub const MAX_ITEM_ACTION_SLOTS: usize = 2;
@@ -474,7 +480,7 @@ fn center_ids() -> &'static CenterIds {
 /// buffer is allocated and freed on every event.
 fn node_capacity(view: &CenterView, actions: impl Fn(&CenterItem) -> ActionState) -> usize {
     // DND state, clear, empty, muted empty, each muted row's visibility, and a name per shown row.
-    let mut count = 4 + MAX_MUTED_SLOTS + view.muted_apps.len();
+    let mut count = 4 + 2 * MAX_MUTED_SLOTS + view.muted_apps.len();
     for slot in 0..MAX_GROUP_SLOTS {
         let Some(group) = view.groups.get(slot) else {
             // Hidden group: its root, one root per item slot, and the overflow row.
@@ -516,9 +522,14 @@ fn project(
     out.push(visible(ids.clear, !view.groups.is_empty()));
     out.push(visible(ids.empty, view.groups.is_empty()));
     out.push(visible("nc-muted-empty", view.muted_apps.is_empty()));
+    let first_muted = item_count(view);
     for (slot, (row, name)) in MUTED_ROWS.iter().enumerate() {
         let app = view.muted_apps.get(slot);
         out.push(visible(row, app.is_some()));
+        out.push(visible(
+            MUTED_FOCUS[slot],
+            app.is_some() && focus == Some(first_muted + slot),
+        ));
         if let Some(app) = app {
             out.push(text(name, clip(&app.app_name)));
         }
@@ -658,7 +669,7 @@ pub fn action_nodes(
 #[must_use]
 pub fn focus_nodes(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
     let ids = center_ids();
-    let mut out = Vec::with_capacity(MAX_GROUP_SLOTS * MAX_ITEM_SLOTS);
+    let mut out = Vec::with_capacity(MAX_GROUP_SLOTS * MAX_ITEM_SLOTS + MAX_MUTED_SLOTS);
     // Tab-order index of the first row of the current group, matching `nodes_with_focus`.
     let mut base = 0;
     for (group_slot, item_ids) in ids.items.iter().enumerate() {
@@ -673,6 +684,12 @@ pub fn focus_nodes(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
             ));
         }
         base += shown;
+    }
+    for (slot, id) in MUTED_FOCUS.iter().enumerate() {
+        out.push(visible(
+            id,
+            slot < view.muted_apps.len() && focus == Some(base + slot),
+        ));
     }
     out
 }
@@ -703,6 +720,7 @@ pub enum KeyAction {
     ClearAll,
     Dismiss { group: usize, item: usize },
     InvokeDefault { group: usize, item: usize },
+    UnmuteApp(usize),
 }
 
 /// Maps a `__flamewm.ui.key` payload to a centre action. Up/Down and Tab/Shift+Tab move row focus;
@@ -710,10 +728,13 @@ pub enum KeyAction {
 #[must_use]
 pub fn key_action(payload: &str, focus: Option<usize>, view: &CenterView) -> Option<KeyAction> {
     let count = item_count(view);
-    if let Some(next) = crate::focus_keys::list_focus_after(payload, focus, count) {
+    let muted_count = view.muted_apps.len().min(MAX_MUTED_SLOTS);
+    // Arrow and Home/End keys navigate notification rows; Tab also visits Unmute controls.
+    let list_focus = focus.filter(|index| *index < count);
+    if let Some(next) = crate::focus_keys::list_focus_after(payload, list_focus, count) {
         return Some(KeyAction::Focus(next));
     }
-    if let Some(next) = crate::focus_keys::tab_focus_after(payload, focus, count) {
+    if let Some(next) = crate::focus_keys::tab_focus_after(payload, focus, count + muted_count) {
         return Some(KeyAction::Focus(next));
     }
     let (modifiers, key) = crate::launcher::parse_typed_key(payload)?;
@@ -726,7 +747,15 @@ pub fn key_action(payload: &str, focus: Option<usize>, view: &CenterView) -> Opt
     if key == "Delete" && !modifiers.is_empty() {
         return None;
     }
-    let index = focus.filter(|index| *index < count)?;
+    let index = focus.filter(|index| *index < count + muted_count)?;
+    if index >= count {
+        return match key {
+            "Return" | "Enter" | "space" | "Space" if modifiers.is_empty() => {
+                Some(KeyAction::UnmuteApp(index - count))
+            }
+            _ => None,
+        };
+    }
     let (group, item) = item_at(view, index)?;
     match key {
         "Delete" => Some(KeyAction::Dismiss { group, item }),
@@ -1167,6 +1196,78 @@ mod keyboard_tests {
 
     fn key(name: &str) -> String {
         format!("\u{1f}{name}\u{1f}")
+    }
+
+    // OBSERVABLE: muted applications are reachable and can be unmuted without a pointer.
+    #[test]
+    fn tab_reaches_muted_apps_and_enter_or_space_unmutes_the_focused_app() {
+        let mut view = two_groups();
+        view.muted_apps = vec![
+            MutedApp {
+                app_key: "a".into(),
+                app_name: "A".into(),
+            },
+            MutedApp {
+                app_key: "b".into(),
+                app_name: "B".into(),
+            },
+        ];
+        assert_eq!(
+            key_action(&key("Tab"), Some(2), &view),
+            Some(KeyAction::Focus(3))
+        );
+        assert_eq!(
+            key_action(&key("Tab"), Some(3), &view),
+            Some(KeyAction::Focus(4))
+        );
+        assert_eq!(
+            key_action(&key("Tab"), Some(4), &view),
+            Some(KeyAction::Focus(0))
+        );
+        assert_eq!(
+            key_action(&key("ISO_Left_Tab"), None, &view),
+            Some(KeyAction::Focus(4))
+        );
+        assert_eq!(
+            key_action(&key("Return"), Some(3), &view),
+            Some(KeyAction::UnmuteApp(0))
+        );
+        assert_eq!(
+            key_action(&key("space"), Some(4), &view),
+            Some(KeyAction::UnmuteApp(1))
+        );
+        assert_eq!(key_action(&key("Delete"), Some(4), &view), None);
+        assert_eq!(key_action(&key("Return"), Some(5), &view), None);
+        let full = nodes_with_focus(&view, Some(4));
+        let partial = focus_nodes(&view, Some(4));
+        for nodes in [&full, &partial] {
+            assert!(nodes.contains(&visible("nc-muted-1-focus", false)));
+            assert!(nodes.contains(&visible("nc-muted-2-focus", true)));
+            assert!(nodes.contains(&visible("nc-muted-3-focus", false)));
+        }
+        assert!(include_str!("../../../ui/shell/notification-center.html")
+            .contains("id=\"nc-muted-2-focus\""));
+    }
+
+    // OBSERVABLE: the muted list remains keyboard accessible after history is cleared.
+    #[test]
+    fn muted_apps_are_focusable_without_notification_rows() {
+        let view = CenterView {
+            muted_apps: vec![MutedApp {
+                app_key: "a".into(),
+                app_name: "A".into(),
+            }],
+            ..CenterView::default()
+        };
+        assert_eq!(
+            key_action(&key("Tab"), None, &view),
+            Some(KeyAction::Focus(0))
+        );
+        assert_eq!(
+            key_action(&key("Enter"), Some(0), &view),
+            Some(KeyAction::UnmuteApp(0))
+        );
+        assert_eq!(key_action(&key("Return"), Some(1), &view), None);
     }
 
     // OBSERVABLE: Tab walks every row across groups and wraps. MUTATION: a per-group walk stops at 2.

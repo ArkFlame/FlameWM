@@ -996,6 +996,10 @@ impl NotificationHost {
                 let command = notification_center::Command::DismissItem { group, item };
                 self.apply_center_command(command, runtime);
             }
+            notification_center::KeyAction::UnmuteApp(index) => {
+                self.center_focus = None;
+                self.apply_center_command(notification_center::Command::UnmuteApp(index), runtime);
+            }
             notification_center::KeyAction::InvokeDefault { group, item } => {
                 let available = self
                     .center_view
