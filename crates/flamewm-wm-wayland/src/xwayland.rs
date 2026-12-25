@@ -1675,6 +1675,11 @@ impl State {
             if (compositor.client_scale() - scale).abs() > f64::EPSILON {
                 compositor.set_client_scale(scale);
                 self.output.change_current_state(None, None, None, None);
+                // Every output, not just the primary: one left at the old scale keeps its unscaled
+                // size and position in XWayland, so the root (and the desktop window) falls short.
+                for output in self.output_handles.iter().filter(|o| **o != self.output) {
+                    output.change_current_state(None, None, None, None);
+                }
             }
         }
         if let Some(props) = self.props.as_ref()
