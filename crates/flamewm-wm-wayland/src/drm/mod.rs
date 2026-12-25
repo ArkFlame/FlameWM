@@ -175,6 +175,7 @@ pub(crate) mod lease;
 mod outputs;
 pub(crate) mod pacing;
 mod rollback;
+mod scaling;
 use outputs::*;
 mod allocator;
 mod events;
