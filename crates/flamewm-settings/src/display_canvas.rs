@@ -570,7 +570,15 @@ mod preview_tests {
 
     #[test]
     fn dragging_right_screen_left_swaps_unequal_outputs_and_can_be_reversed() {
-        let initial = CanvasLayout::from_snapshot(&pair(), &OutputId::new("HDMI-1")).unwrap();
+        let snapshot = DisplaySnapshot {
+            generation: 1,
+            outputs: vec![
+                output("DP-1", Rect::new(0, 0, 1920, 1080)),
+                output("HDMI-1", Rect::new(1920, 0, 1280, 720)),
+            ],
+            pending: None,
+        };
+        let initial = CanvasLayout::from_snapshot(&snapshot, &OutputId::new("HDMI-1")).unwrap();
         let mut layout = initial.clone();
         let preview = layout.drag_with_swap(1, (0, 0));
         assert!(preview.legal && preview.swapped);
