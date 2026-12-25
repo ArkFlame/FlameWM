@@ -162,7 +162,7 @@ use crate::logind::{Event as LogindEvent, LogindSession, PauseKind};
 use crate::model::FullscreenIntent;
 use crate::output_layout::{ModeCandidate, select_mode};
 use crate::presentation_scale;
-use crate::protocols::tearing::{
+use flamewm_wm_wayland::protocols::tearing::{
     FlipMode, TearingCachedState, TearingHint, TearingPolicy, TearingQuery, flip_mode,
 };
 mod init;
@@ -557,13 +557,12 @@ fn tearing_flip_mode(
     };
     let hint = state
         .window_wl_surface(top.id)
-        .map(|surface| {
+        .map_or(TearingHint::Vsync, |surface| {
             with_states(&surface, |states| {
                 let mut guard = states.cached_state.get::<TearingCachedState>();
                 guard.current().hint
             })
-        })
-        .unwrap_or(TearingHint::Vsync);
+        });
     flip_mode(TearingQuery {
         policy,
         hint,

@@ -223,8 +223,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
     ) {
         if let xdg_toplevel::Event::Configure { states, .. } = event {
             let activated = states
-                .chunks_exact(4)
-                .any(|raw| u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]) == 4);
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|raw| u32::from_ne_bytes(*raw) == 4);
             println!(
                 "focus {}",
                 if activated {
