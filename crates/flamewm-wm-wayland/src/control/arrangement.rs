@@ -14,6 +14,48 @@ fn current_placements(mirror: &Mirror) -> Vec<OutputPlacement> {
         .collect()
 }
 
+/// A scale change can resize outputs during the confirmation interval. Reconnect the original
+/// positions using the current sizes before reverting, so a stale origin cannot strand the pointer.
+fn restored_placements(
+    mirror: &Mirror,
+    before: &[OutputPlacement],
+) -> FlameResult<Vec<OutputPlacement>> {
+    if before.len() != mirror.outputs.len() {
+        return Err(FlameError::not_found(
+            "display topology changed before rollback",
+        ));
+    }
+    let rects = before
+        .iter()
+        .map(|placement| {
+            let output = mirror
+                .outputs
+                .iter()
+                .find(|output| output.id == placement.output)
+                .ok_or_else(|| {
+                    FlameError::not_found("display output disappeared before rollback")
+                })?;
+            Ok(crate::model::Rect::new(
+                placement.x,
+                placement.y,
+                output.geometry.width,
+                output.geometry.height,
+            ))
+        })
+        .collect::<FlameResult<Vec<_>>>()?;
+    let repaired = crate::output_layout::repair_arrangement(&rects)
+        .ok_or_else(|| FlameError::invalid("previous output arrangement cannot be restored"))?;
+    Ok(before
+        .iter()
+        .zip(repaired)
+        .map(|(placement, rect)| OutputPlacement {
+            output: placement.output.clone(),
+            x: rect.x,
+            y: rect.y,
+        })
+        .collect())
+}
+
 /// Project only after validating the whole set. Work areas are local to their output and
 /// move by the same delta; the next compositor sync supplies their authoritative values.
 fn project(mirror: &mut Mirror, placements: &[OutputPlacement]) -> FlameResult<()> {
@@ -134,15 +176,23 @@ impl WaylandDesktop {
             }
         } else if status.get() != ArrangementStatus::Rejected {
             // A disconnected output makes rollback invalid; never move only a subset.
-            let result = project(&mut self.mirror.borrow_mut(), before);
-            if let Err(error) = result {
-                *pending = None;
-                return Err(error);
-            }
+            let result = (|| {
+                let mut mirror = self.mirror.borrow_mut();
+                let placements = restored_placements(&mirror, before)?;
+                project(&mut mirror, &placements)?;
+                Ok(placements)
+            })();
+            let placements = match result {
+                Ok(placements) => placements,
+                Err(error) => {
+                    *pending = None;
+                    return Err(error);
+                }
+            };
             self.commands
                 .borrow_mut()
                 .push(Command::SetOutputArrangement(
-                    before.clone(),
+                    placements,
                     Rc::new(Cell::new(ArrangementStatus::Queued)),
                 ));
         }

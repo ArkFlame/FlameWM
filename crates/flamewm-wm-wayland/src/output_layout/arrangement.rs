@@ -96,7 +96,6 @@ pub(crate) fn saved_arrangement(
 }
 
 /// Normalize and reconnect the surviving outputs after a connector is removed.
-#[cfg(any(feature = "drm", test))]
 pub(crate) fn repair_arrangement(wanted: &[Rect]) -> Option<Vec<Rect>> {
     if wanted.is_empty() || wanted.iter().any(|r| r.w <= 0 || r.h <= 0) {
         return None;
@@ -122,7 +121,6 @@ pub(crate) fn repair_arrangement(wanted: &[Rect]) -> Option<Vec<Rect>> {
 
 /// Reattach stale saved origins using their intended direction and offset. Never accept overlap
 /// or a disconnected layout. The caller supplies the new logical sizes, not saved pixel sizes.
-#[cfg(any(feature = "drm", test))]
 fn attach_nearest(wanted: &[Rect]) -> Option<Vec<Rect>> {
     let first =
         (0..wanted.len()).min_by_key(|&i| i64::from(wanted[i].x) + i64::from(wanted[i].y))?;

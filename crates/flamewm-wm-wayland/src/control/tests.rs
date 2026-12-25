@@ -698,3 +698,54 @@ fn rejected_arrangement_cannot_be_kept_and_can_be_retired() {
         "rejected apply needs no rollback command"
     );
 }
+
+#[test]
+fn revert_reconnects_baseline_after_a_scale_change() {
+    let a = OutputId::new("wayland-A");
+    let b = OutputId::new("wayland-B");
+    let mut desktop = WaylandDesktop {
+        mirror: Rc::new(RefCell::new(Mirror {
+            connector_output_ids: true,
+            outputs: vec![
+                output_snapshot(&a, "A", true, Rect::new(0, 0, 1000, 800)),
+                output_snapshot(&b, "B", false, Rect::new(1000, 0, 800, 600)),
+            ],
+            ..Mirror::default()
+        })),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        staged_shortcuts: RefCell::new(None),
+        pending_arrangement: RefCell::new(None),
+        next_display_transaction: Cell::new(1),
+    };
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetArrangement(vec![
+            OutputPlacement {
+                output: a.clone(),
+                x: 800,
+                y: 0,
+            },
+            OutputPlacement {
+                output: b.clone(),
+                x: 0,
+                y: 0,
+            },
+        ]))
+        .expect("preview swapped outputs");
+    if let Some(Command::SetOutputArrangement(_, status)) = desktop.commands.borrow().last() {
+        status.set(ArrangementStatus::Applied);
+    }
+    // The original A now occupies 800 logical pixels, so B's old x=1000 leaves a gap.
+    desktop.mirror.borrow_mut().outputs[0].geometry.width = 800;
+    desktop
+        .revert_mode(transaction)
+        .expect("restore resized baseline");
+    let mirror = desktop.mirror.borrow();
+    assert_eq!(mirror.outputs[0].geometry.x, 0);
+    assert_eq!(mirror.outputs[1].geometry.x, 800);
+    let commands = desktop.commands.borrow();
+    assert!(
+        matches!(commands.last(), Some(Command::SetOutputArrangement(placements, _))
+        if placements[0].output == a && placements[0].x == 0
+            && placements[1].output == b && placements[1].x == 800)
+    );
+}
