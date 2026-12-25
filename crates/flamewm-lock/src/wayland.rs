@@ -1017,7 +1017,7 @@ impl Dispatch<wayland_client::protocol::wl_pointer::WlPointer, ()> for LockClien
         state: &mut Self,
         _: &wayland_client::protocol::wl_pointer::WlPointer,
         event: wayland_client::protocol::wl_pointer::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {

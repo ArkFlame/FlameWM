@@ -50,11 +50,11 @@ if [[ -n "${CHECK_LOCK_CHORD:-}" ]]; then
     xdotool mousemove_relative -- 30 0
     sleep 3
     shot idle-after-motion
-    # A nested host may not forward synthetic pointer motion while locked.
-    # Also exercise the keyboard wake path without entering a password.
-    xdotool key space
-    sleep 3
-    shot idle-after-key
+    brightness="$(convert "$SHOT_DIR/idle-after-motion.png" -colorspace gray -format '%[fx:mean]' info:)"
+    awk -v brightness="$brightness" 'BEGIN { exit !(brightness > 0.1) }' || {
+      echo "Lock prompt did not return after pointer motion (mean=$brightness)" >&2
+      exit 1
+    }
   fi
 else
   gdbus call --session --dest com.arkflame.FlameWM1 \

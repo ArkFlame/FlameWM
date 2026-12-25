@@ -180,7 +180,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Preview {
 macro_rules! ignore_events {
     ($($module:ident::$ty:ident),* $(,)?) => {$(
         impl Dispatch<$module::$ty, ()> for Preview {
-            fn event(_: &mut Self, _: &$module::$ty, _: $module::Event, _: &(),
+            fn event(_: &mut Self, _: &$module::$ty, _: $module::Event, (): &(),
                 _: &Connection, _: &QueueHandle<Self>) {}
         }
     )*};
@@ -198,7 +198,7 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Preview {
         _: &mut Self,
         shell: &xdg_wm_base::XdgWmBase,
         event: xdg_wm_base::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -276,7 +276,7 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for Preview {
         state: &mut Self,
         buffer: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -291,7 +291,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Preview {
         _: &mut Self,
         seat: &wl_seat::WlSeat,
         event: wl_seat::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
@@ -314,7 +314,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Preview {
         state: &mut Self,
         _: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -335,7 +335,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Preview {
         state: &mut Self,
         _: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
