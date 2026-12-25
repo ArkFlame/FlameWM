@@ -1,8 +1,8 @@
 //! Settings previews of the lock screen and the screensaver on the Wayland session.
 //!
-//! The previews are the X11 locker's preview modes (`flamewm-lock --preview`, `--preview-screensaver`).
-//! Those take no grab, no PAM and no DPMS, and exit on input, so a preview never locks the session.
-//! They draw through X, so they start on `XWayland`, the same way X11 clients reach this compositor.
+//! The lock preview is the locker's X11 `--preview`, drawn through `XWayland`; the screensaver preview
+//! is its native `--preview-screensaver-wayland`. Neither takes a grab, PAM or DPMS, and both exit on
+//! input, so a preview never locks the session.
 
 use std::process::{Child, Command};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -21,7 +21,7 @@ impl Kind {
     fn flag(self) -> &'static str {
         match self {
             Self::Lock => "--preview",
-            Self::Screensaver => "--preview-screensaver",
+            Self::Screensaver => "--preview-screensaver-wayland",
         }
     }
 
@@ -36,16 +36,9 @@ impl Kind {
     }
 }
 
-/// Starts one preview of `kind` on `XWayland`. A request while the previous one is still on screen
+/// Starts one preview of `kind`. A request while the previous one is still on screen
 /// does nothing, so repeated requests never stack processes.
 pub(super) fn start(state: &State, kind: Kind) {
-    let Some(display) = state.display_number else {
-        flamewm_api::diag_eprintln!(
-            "flamewm-wayland: {} preview needs XWayland; not started",
-            kind.flag()
-        );
-        return;
-    };
     let Some(program) = crate::session_lock::default_lock_client() else {
         flamewm_api::diag_eprintln!(
             "flamewm-wayland: flamewm-lock not found beside the compositor; {} preview not started",
@@ -58,12 +51,25 @@ pub(super) fn start(state: &State, kind: Kind) {
     if !reap_or_keep(&mut slot) {
         return;
     }
-    let spawned = Command::new(&program)
-        .arg(kind.flag())
-        .env("DISPLAY", format!(":{display}"))
-        .env_remove("WAYLAND_DISPLAY")
-        .spawn();
-    match spawned {
+    let mut command = Command::new(&program);
+    command.arg(kind.flag());
+    match (kind, state.display_number) {
+        (Kind::Screensaver, _) => {
+            let socket = std::env::var("FLAMEWM_WAYLAND_SOCKET")
+                .unwrap_or_else(|_| "wayland-flame".to_owned());
+            command.env("WAYLAND_DISPLAY", socket).env_remove("DISPLAY");
+        }
+        (Kind::Lock, Some(display)) => {
+            command
+                .env("DISPLAY", format!(":{display}"))
+                .env_remove("WAYLAND_DISPLAY");
+        }
+        (Kind::Lock, None) => {
+            flamewm_api::diag_eprintln!("flamewm-wayland: lock preview needs XWayland; not started");
+            return;
+        }
+    }
+    match command.spawn() {
         Ok(child) => *slot = Some(child),
         Err(error) => flamewm_api::diag_eprintln!(
             "flamewm-wayland: {} preview launch failed: {error}",
@@ -94,7 +100,7 @@ mod tests {
     #[test]
     fn the_flags_are_the_locker_preview_flags() {
         assert_eq!(Kind::Lock.flag(), "--preview");
-        assert_eq!(Kind::Screensaver.flag(), "--preview-screensaver");
+        assert_eq!(Kind::Screensaver.flag(), "--preview-screensaver-wayland");
     }
 
     #[test]

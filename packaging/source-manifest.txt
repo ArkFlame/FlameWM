@@ -30,6 +30,7 @@ ui/
 @exec scripts/vm-gate.d/actions/gate.sh
 @exec scripts/vm-gate.d/docker/guest/vmgate-guest-run
 @exec scripts/build-deb
+@exec scripts/wayland-support-visual
 @exec scripts/check-package-matrix
 @exec scripts/ci-local
 @exec scripts/perf/scoped-scenarios
