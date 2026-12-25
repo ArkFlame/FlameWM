@@ -212,7 +212,7 @@ impl State {
     }
 
     /// Moves the keyboard off a surface that is going away (`removed`) or already gone. A dead surface
-    /// receives no wl_keyboard events, so XWayland never sees the release of a held key and
+    /// receives no `wl_keyboard` events, so `XWayland` never sees the release of a held key and
     /// autorepeats it forever (Escape closing a menu). Entering a live surface makes it let go.
     pub(crate) fn rehome_keyboard_focus(&mut self, removed: Option<&WlSurface>) {
         let Some(held) = self
