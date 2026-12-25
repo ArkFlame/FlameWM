@@ -1358,8 +1358,9 @@ mod keyboard_tests {
         let svg = include_bytes!("../../../assets/web/breeze/edit-clear-history.svg");
         assert!(flamewm_image_core::svg::uses_current_color_scheme(svg));
         let image = flamewm_image_core::svg::render_icon(svg, 16, 16).unwrap();
-        assert!(image.pixels.chunks_exact(4).any(|pixel| pixel[3] > 128));
-        assert!(image.pixels.chunks_exact(4).any(|pixel| pixel[3] == 0));
+        let (pixels, _) = image.pixels.as_chunks::<4>();
+        assert!(pixels.iter().any(|pixel| pixel[3] > 128));
+        assert!(pixels.iter().any(|pixel| pixel[3] == 0));
         let template = include_str!("../../../ui/shell/notification-center.html");
         assert!(template
             .contains("class=\"symbolic-icon\" src=\"assets/breeze/edit-clear-history.svg\""));
