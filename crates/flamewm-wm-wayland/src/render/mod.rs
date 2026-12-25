@@ -467,6 +467,13 @@ fn body_extent(rect: Rect, drawn: Option<(i32, i32)>) -> Rect {
     }
 }
 
+/// The rect a window's blurred backdrop covers: the committed body, like the frame body painted
+/// under the client (see [`body_extent`]), not the configured rect. A blur over the configured rect
+/// read the desktop behind space the client never drew.
+fn window_backdrop_rect(rect: Rect, surface: &WlSurface) -> Rect {
+    body_extent(rect, drawn_surface_size(surface))
+}
+
 /// Solid frame body in the window material, painted under a client that may not fill its rect.
 ///
 /// The body is cut out of the rounded corner squares (`radii`: top-left, top-right, bottom-right,
@@ -1102,7 +1109,13 @@ pub(crate) fn build_elements_recorded(
                 }
                 BackdropSite::Window(id) => (
                     SamplerOwner::Window(*id),
-                    state.model.get(*id).map(|managed| managed.rect),
+                    state.model.get(*id).map(|managed| {
+                        state
+                            .window_wl_surface(*id)
+                            .map_or(managed.rect, |surface| {
+                                window_backdrop_rect(managed.rect, &surface)
+                            })
+                    }),
                 ),
             };
             if let Some(rect) = rect {
@@ -1753,22 +1766,18 @@ fn scene_elements_with(
                         }
                         dl.mark(stage_timers::Stage::Surface);
                         if window_backdrop {
+                            let body = window_backdrop_rect(managed.rect, &surface);
                             // A window backdrop samples the scene beneath it: a pixel-only patch whose
                             // rect meets this sampler's rect would leave it stale.
                             note_scene_sampled(
                                 SamplerOwner::Window(id),
                                 out.len(),
-                                client_backdrop_rect(managed.rect, scale),
+                                client_backdrop_rect(body, scale),
                             );
                             out.extend(decorations.window_backdrop(
                                 renderer,
                                 id,
-                                (
-                                    managed.rect.x,
-                                    managed.rect.y,
-                                    managed.rect.w,
-                                    managed.rect.h,
-                                ),
+                                (body.x, body.y, body.w, body.h),
                                 scale,
                             ));
                         }
