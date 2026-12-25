@@ -15,6 +15,7 @@ use calloop::{
     Interest, Mode as CalloopMode, PostAction, RegistrationToken,
     timer::{TimeoutAction, Timer},
 };
+use smithay::backend::egl::{EGLError, Error as EglError};
 use smithay::backend::renderer::sync::Fence;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::Resource as _;
@@ -68,11 +69,13 @@ where
     const POLL_INTERVAL: Duration = Duration::from_millis(2);
     handle
         .insert_source(Timer::from_duration(POLL_INTERVAL), move |_, (), state| {
-            let poll = legacy_poll_result(
-                fence
-                    .client_wait(Some(Duration::ZERO), false)
-                    .map_err(|_| ()),
-            );
+            let wait = fence.client_wait(Some(Duration::ZERO), false);
+            if let Err(error) = &wait {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: legacy EGL fence wait failed: {error}"
+                );
+            }
+            let poll = legacy_poll_result(wait.as_ref().map(|ready| *ready));
             if poll == FencePoll::Pending {
                 return TimeoutAction::ToDuration(POLL_INTERVAL);
             }
@@ -82,11 +85,14 @@ where
         .map_err(|error| error.to_string())
 }
 
-fn legacy_poll_result(wait: Result<bool, ()>) -> FencePoll {
+fn legacy_poll_result(wait: Result<bool, &EglError>) -> FencePoll {
     match wait {
         Ok(true) => FencePoll::Signaled,
         Ok(false) => FencePoll::Pending,
-        Err(()) => FencePoll::Errored,
+        Err(EglError::WaitFailed(EGLError::ContextLost | EGLError::BadDevice)) => {
+            FencePoll::DeviceLost
+        }
+        Err(_) => FencePoll::Errored,
     }
 }
 
@@ -535,6 +541,7 @@ mod tests {
         legacy_wait_budget, legacy_wait_cap_from_env, sync_wait_budget, sync_wait_outcome,
     };
     use crate::commit_gate::gated_state;
+    use smithay::backend::egl::{EGLError, Error as EglError};
     use smithay::wayland::compositor::BlockerState;
     use std::time::Duration;
 
@@ -542,7 +549,18 @@ mod tests {
     fn legacy_poll_only_submits_a_signaled_fence() {
         assert_eq!(legacy_poll_result(Ok(true)), FencePoll::Signaled);
         assert_eq!(legacy_poll_result(Ok(false)), FencePoll::Pending);
-        assert_eq!(legacy_poll_result(Err(())), FencePoll::Errored);
+        assert_eq!(
+            legacy_poll_result(Err(&EglError::WaitFailed(EGLError::ContextLost))),
+            FencePoll::DeviceLost
+        );
+        assert_eq!(
+            legacy_poll_result(Err(&EglError::WaitFailed(EGLError::BadDevice))),
+            FencePoll::DeviceLost
+        );
+        assert_eq!(
+            legacy_poll_result(Err(&EglError::WaitFailed(EGLError::BadParameter))),
+            FencePoll::Errored
+        );
     }
 
     #[test]
