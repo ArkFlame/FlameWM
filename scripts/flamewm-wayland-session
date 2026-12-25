@@ -32,8 +32,12 @@
 # changes the session exit code or gates startup.
 #
 # Diagnostics: the wrapper, the compositor and the bridge write to
-# ~/.cache/flamewm/wayland-session.log (mode 0600, previous run kept as `wayland-session.log.1`,
-# exactly one rotation). Output goes to the inherited streams if the log cannot be created; a log
+# ~/.cache/flamewm/wayland-session.<token>.log (mode 0600). Output is piped through
+# `flamewm-session --log-cap`, which caps each file at 10 MiB, rotates it to `.1`..`.4` while the session
+# runs (a runaway message cannot fill the disk), and collapses consecutive identical lines into a count.
+# Startup runs `flamewm-session --log-prune` first: the newest 5 session files are kept, and the
+# single-file logs (session-chain.log, session.log) rotate once full. Without the helper the output goes to
+# the file directly (no cap). Output goes to the inherited streams if the log cannot be created; a log
 # failure never prevents startup. Structured lines:
 #   FLAMEWM-WAYLAND-STARTUP stage=<session|runtime|log|capabilities|probe|socket|xwayland|ready|presented|exit>
 #       status=<ok|fail|skip> code=<n> detail=<token,token> ms=<n>
@@ -1114,7 +1118,11 @@ export FLAMEWM_WAYLAND_AUTOSTART="${FLAMEWM_WAYLAND_AUTOSTART:-$BINDIR/flamewm-d
 umask 077
 LOG_FILE=""
 LOG_DIR="$CACHE_DIR"
+# `flamewm-session --log-cap` is the bounded writer (size cap, rotation, collapsed repeats) and
+# `--log-prune` the startup retention; both come from the same install as the compositor.
+LOG_HELPER="${FLAMEWM_SESSION_BINARY:-$BINDIR/flamewm-session}"
 if [[ -n "${HOME:-}${XDG_CACHE_HOME:-}" ]] && mkdir -p "$LOG_DIR" 2>/dev/null && [[ -d "$LOG_DIR" && -w "$LOG_DIR" ]]; then
+    [[ -x "$LOG_HELPER" ]] && "$LOG_HELPER" --log-prune="$LOG_DIR" 9>&- >/dev/null 2>&1 || :
     # One log per session (keyed by its token): concurrent sessions of one user never share, rotate or read
     # each other's readiness lines. wayland-session.log is kept as a link to the newest session's log.
     candidate="$(session_log_path "$LOG_DIR" "${FLAMEWM_SESSION_TOKEN:-$$-$RANDOM$RANDOM}" 2>/dev/null)" \
@@ -1125,7 +1133,13 @@ if [[ -n "${HOME:-}${XDG_CACHE_HOME:-}" ]] && mkdir -p "$LOG_DIR" 2>/dev/null &&
         if [[ "$candidate" != "$LOG_DIR/wayland-session.log" ]]; then
             ln -sfn "$(basename "$candidate")" "$LOG_DIR/wayland-session.log" 2>/dev/null || :
         fi
-        exec >>"$LOG_FILE" 2>&1
+        if [[ -x "$LOG_HELPER" ]]; then
+            # The writer outlives this shell until every writer closes the pipe, so it ignores the
+            # stop signals the session forwards and keeps no activation-environment lock (fd 9).
+            exec > >(trap '' INT TERM HUP; exec "$LOG_HELPER" --log-cap="$LOG_FILE" 9>&- >/dev/null 2>&1) 2>&1
+        else
+            exec >>"$LOG_FILE" 2>&1
+        fi
     fi
 fi
 

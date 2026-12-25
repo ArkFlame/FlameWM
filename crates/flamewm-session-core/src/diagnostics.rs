@@ -306,8 +306,8 @@ pub fn fallback_log_path(uid: u32) -> PathBuf {
     PathBuf::from(format!("/tmp/flamewm-session-{uid}.log"))
 }
 
-/// Log size at which the previous log is rotated to `<name>.1` before a new session starts.
-pub const LOG_ROTATE_BYTES: u64 = 1 << 20;
+/// Log size at which a session log rotates (the shared cap from `flamewm_api::log_cap`).
+pub const LOG_ROTATE_BYTES: u64 = flamewm_api::log_cap::MAX_LOG_BYTES;
 
 #[must_use]
 pub fn rotated_log_path(path: &Path) -> PathBuf {
