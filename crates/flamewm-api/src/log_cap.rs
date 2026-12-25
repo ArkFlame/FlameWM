@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-/// Size at which a log file rotates. Applies to every FlameWM session log.
+/// Size at which a log file rotates. Applies to every `FlameWM` session log.
 pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 /// Older generations kept beside the current file (`<name>.1` .. `<name>.4`).
 pub const KEEP_GENERATIONS: u32 = 4;
@@ -248,7 +248,7 @@ pub fn pump(reader: &mut impl Read, sink: &mut LogSink) {
     sink.finish();
 }
 
-/// Startup pruning of one cache or state directory. Only FlameWM's own names are touched:
+/// Startup pruning of one cache or state directory. Only `FlameWM`'s own names are touched:
 /// `wayland-session.<token>.log` and its generations (the newest [`KEEP_SESSION_FILES`] regular
 /// files survive), and the single-file logs in [`SINGLE_FILE_LOGS`], which rotate once full.
 /// Symlinks (the `wayland-session.log` pointer) and other files are never removed.

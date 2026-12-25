@@ -1,18 +1,18 @@
-//! Pixel spaces and the one scale rule shared by the Wayland compositor and XWayland.
+//! Pixel spaces and the one scale rule shared by the Wayland compositor and `XWayland`.
 //!
 //! Three spaces exist. [`Logical`] is layout space, shared by every output. [`Device`] is the
-//! physical pixel grid of one output. [`X11`] is XWayland's native pixel grid: one global grid at
-//! the XWayland client scale. A value carries its space in its type, so a logical coordinate
+//! physical pixel grid of one output. [`X11`] is `XWayland`'s native pixel grid: one global grid at
+//! the `XWayland` client scale. A value carries its space in its type, so a logical coordinate
 //! cannot reach an X11 request without a [`Scale`] conversion.
 //!
 //! The rounding rule is stated once. A converted value is rounded to the nearest pixel, halves
-//! away from zero (`f64::round`, KWin's `std::round`). Rects snap corner by corner
-//! (`round(v * s)`, KWin `core/pixelgrid.h`), so neighbouring rects still meet and a width is
+//! away from zero (`f64::round`, `KWin`'s `std::round`). Rects snap corner by corner
+//! (`round(v * s)`, `KWin` `core/pixelgrid.h`), so neighbouring rects still meet and a width is
 //! never rounded on its own. Conversions back from device or X11 divide by the scale and round
-//! once. KWin references: `core/pixelgrid.h`, `utils/xcbutils.cpp` (`toXNative`, `fromXNative`),
+//! once. `KWin` references: `core/pixelgrid.h`, `utils/xcbutils.cpp` (`toXNative`, `fromXNative`),
 //! `core/renderviewport.cpp`.
 //!
-//! Scale is a finite positive `f64`. Output scales in FlameWM come in 5% steps (100..=200), so an
+//! Scale is a finite positive `f64`. Output scales in `FlameWM` come in 5% steps (100..=200), so an
 //! exact round trip holds: for `s >= 1` the error of `round(v * s)` is at most half a pixel, which
 //! `round(x / s)` removes again. [`Scale::UNIT`] is the identity.
 
@@ -26,7 +26,7 @@ pub struct Logical;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Device;
 
-/// XWayland native pixels: the global X root, `logical * client scale`.
+/// `XWayland` native pixels: the global X root, `logical * client scale`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct X11;
 
@@ -38,6 +38,7 @@ pub struct Px<S> {
 }
 
 impl<S> Px<S> {
+    #[must_use]
     pub const fn new(value: i32) -> Self {
         Self {
             value,
@@ -56,6 +57,7 @@ pub struct PxRect<S> {
 }
 
 impl<S> PxRect<S> {
+    #[must_use]
     pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
         Self {
             x: Px::new(x),
@@ -74,26 +76,30 @@ impl Scale {
     pub const UNIT: Self = Self(1.0);
 
     /// `None` for a factor that is not finite or not above zero.
+    #[must_use]
     pub fn new(factor: f64) -> Option<Self> {
         (factor.is_finite() && factor > 0.0).then_some(Self(factor))
     }
 
     /// The factor for a settings percent (`125` is `1.25`). `None` for zero.
+    #[must_use]
     pub fn from_percent(percent: u16) -> Option<Self> {
         Self::new(f64::from(percent) / 100.0)
     }
 
     /// [`Scale::new`], falling back to [`Scale::UNIT`] for an invalid factor. This is the fallback
     /// the output layout already applies to a non-finite scale.
+    #[must_use]
     pub fn new_or_unit(factor: f64) -> Self {
         Self::new(factor).unwrap_or(Self::UNIT)
     }
 
+    #[must_use]
     pub const fn get(self) -> f64 {
         self.0
     }
 
-    /// The XWayland client scale for a set of output scales: the largest one, as KWin sets it
+    /// The `XWayland` client scale for a set of output scales: the largest one, as `KWin` sets it
     /// (`Workspace::updateXwaylandScale`, `workspace.cpp:702-715`). Unscaled with no outputs.
     pub fn largest<I: IntoIterator<Item = Scale>>(scales: I) -> Self {
         let mut scales = scales.into_iter();
@@ -107,37 +113,45 @@ impl Scale {
     }
 
     /// Logical pixels to the device grid of the output this scale belongs to.
+    #[must_use]
     pub fn to_device(self, px: Px<Logical>) -> Px<Device> {
         Px::new(round_px(f64::from(px.value) * self.0))
     }
 
     /// Device pixels of one output back to logical pixels.
+    #[must_use]
     pub fn from_device(self, px: Px<Device>) -> Px<Logical> {
         Px::new(round_px(f64::from(px.value) / self.0))
     }
 
-    /// Logical pixels to XWayland's native grid, at this client scale.
+    /// Logical pixels to `XWayland`'s native grid, at this client scale.
+    #[must_use]
     pub fn to_x11(self, px: Px<Logical>) -> Px<X11> {
         Px::new(round_px(f64::from(px.value) * self.0))
     }
 
-    /// XWayland native pixels back to logical pixels.
+    /// `XWayland` native pixels back to logical pixels.
+    #[must_use]
     pub fn from_x11(self, px: Px<X11>) -> Px<Logical> {
         Px::new(round_px(f64::from(px.value) / self.0))
     }
 
+    #[must_use]
     pub fn rect_to_device(self, rect: PxRect<Logical>) -> PxRect<Device> {
         self.snap_rect(rect, true)
     }
 
+    #[must_use]
     pub fn rect_from_device(self, rect: PxRect<Device>) -> PxRect<Logical> {
         self.snap_rect(rect, false)
     }
 
+    #[must_use]
     pub fn rect_to_x11(self, rect: PxRect<Logical>) -> PxRect<X11> {
         self.snap_rect(rect, true)
     }
 
+    #[must_use]
     pub fn rect_from_x11(self, rect: PxRect<X11>) -> PxRect<Logical> {
         self.snap_rect(rect, false)
     }
