@@ -18,7 +18,7 @@ use flamewm_session_core::diagnostics::{
     open_log_no_follow, rotated_log_path, runtime_dir_finding, session_log_path,
 };
 use flamewm_wm_x11::dependencies::{INVENTORY, Impact, install_hint, log_missing_once};
-use flamewm_wm_x11::startup_safety::run_with_deadline;
+use flamewm_wm_x11::startup_safety::{retry_until_ready, run_with_deadline};
 use rustix::fs::{Access, access};
 use rustix::process::getuid;
 use std::time::Duration;
@@ -27,6 +27,17 @@ use x11rb::protocol::xproto::ConnectionExt as _;
 /// Upper bound for the preflight X probe. A wedged server that accepts the socket but never
 /// answers the handshake must cost seconds, not the whole login.
 const X_PROBE_LIMIT: Duration = Duration::from_secs(3);
+
+/// Total time the preflight waits for the X server to answer before the display is reported
+/// unreachable. The display manager starts the server before it runs this session, but the first
+/// answer can come later than one probe: on 2026-12-25 the server was up under SDDM when a single
+/// 3 s probe timed out, and that one verdict aborted the whole login. KDE's startplasma does no
+/// probe and trusts the display manager (.vendor/plasma-workspace/startkde/startplasma.cpp); this
+/// bounded wait is the cheap stand-in. It costs nothing when the server answers on the first try.
+const X_READY_BUDGET: Duration = Duration::from_secs(15);
+
+/// Pause between probe attempts, paid only while the server is not answering.
+const X_PROBE_RETRY_PAUSE: Duration = Duration::from_millis(250);
 
 struct SessionLog {
     file: File,
@@ -131,6 +142,18 @@ fn probe_x_extensions() -> Result<Vec<bool>, String> {
         .collect())
 }
 
+/// One bounded attempt at the X handshake and the required extensions. A wedged attempt is left
+/// behind on its worker thread; the next attempt runs on a fresh one.
+fn probe_x_once() -> Result<Vec<bool>, String> {
+    match run_with_deadline(X_PROBE_LIMIT, probe_x_extensions) {
+        Ok(result) => result,
+        Err(error) => Err(format!(
+            "X server did not answer within {}s ({error})",
+            X_PROBE_LIMIT.as_secs()
+        )),
+    }
+}
+
 pub fn dir_state(path: &Path) -> DirState {
     match fs::metadata(path) {
         Err(_) => DirState::Missing,
@@ -159,21 +182,14 @@ pub fn preflight(paths: &SessionPaths, home: &Path) -> Vec<Finding> {
     let display = env::var("DISPLAY").ok().filter(|value| !value.is_empty());
     match display.as_deref() {
         None => findings.push(display_finding(None, None)),
-        Some(name) => match run_with_deadline(X_PROBE_LIMIT, probe_x_extensions) {
-            Ok(Ok(presence)) => {
+        Some(name) => match retry_until_ready(X_READY_BUDGET, X_PROBE_RETRY_PAUSE, probe_x_once) {
+            Ok(presence) => {
                 findings.push(display_finding(Some(name), None));
                 for (requirement, present) in X_EXTENSIONS.iter().zip(presence) {
                     findings.push(extension_finding(requirement, present));
                 }
             }
-            Ok(Err(error)) => findings.push(display_finding(Some(name), Some(&error))),
-            Err(error) => findings.push(display_finding(
-                Some(name),
-                Some(&format!(
-                    "X server did not answer within {}s ({error})",
-                    X_PROBE_LIMIT.as_secs()
-                )),
-            )),
+            Err(error) => findings.push(display_finding(Some(name), Some(&error))),
         },
     }
 

@@ -10,7 +10,7 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // The bounded-subprocess implementation is owned by `flamewm-platform`, which the Wayland
 // compositor shares. Re-exported here so existing callers keep their paths.
@@ -41,6 +41,35 @@ where
             io::Error::other("deadline worker ended without a result")
         }
     })
+}
+
+/// Calls `attempt` until it succeeds or `budget` is spent, sleeping `pause` between tries (never
+/// past the budget). For a server that is still starting, a refused socket, a socket that is not
+/// listening yet and a slow handshake all mean "not ready yet", so one failed attempt is not a
+/// verdict. A first attempt that succeeds costs nothing extra. On give-up the error keeps the last
+/// attempt's message and adds the attempt count and the time spent.
+pub fn retry_until_ready<T>(
+    budget: Duration,
+    pause: Duration,
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let started = Instant::now();
+    let mut attempts = 0_u32;
+    loop {
+        attempts += 1;
+        let error = match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let elapsed = started.elapsed();
+        if elapsed >= budget {
+            return Err(format!(
+                "{error}; gave up after {attempts} attempts over {}ms",
+                elapsed.as_millis()
+            ));
+        }
+        thread::sleep(pause.min(budget.saturating_sub(elapsed)));
+    }
 }
 
 /// Writes one line to stderr. A closed or broken stderr (the display manager went away) is not an
@@ -101,6 +130,32 @@ mod tests {
         })
         .expect_err("worker outlives the deadline");
         assert_eq!(error.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn retry_until_ready_returns_the_first_success() {
+        let mut calls = 0_u32;
+        let value = retry_until_ready(Duration::from_secs(5), Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 {
+                Err("still starting".to_owned())
+            } else {
+                Ok(calls)
+            }
+        })
+        .expect("server answers on the third attempt");
+        assert_eq!(value, 3);
+    }
+
+    #[test]
+    fn retry_until_ready_gives_up_after_the_budget_with_the_last_error() {
+        let error =
+            retry_until_ready::<()>(Duration::ZERO, Duration::ZERO, || Err("refused".to_owned()))
+                .expect_err("budget is already spent");
+        assert!(
+            error.starts_with("refused; gave up after 1 attempts over "),
+            "{error}"
+        );
     }
 
     #[test]
