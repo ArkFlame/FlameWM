@@ -225,6 +225,16 @@ pub(super) fn hint_kept_after_release<H>(hint: Option<H>, lock_survives: bool) -
     hint.filter(|_| lock_survives)
 }
 
+/// Client-requested warps must not reposition the pointer during a compositor grab.
+fn pointer_warp_blocked(grab_active: bool, constrained: bool, session_locked: bool) -> bool {
+    grab_active || constrained || session_locked
+}
+
+/// A released client's position hint must never move the pointer during a compositor grab.
+fn lock_hint_may_settle(grab_active: bool, clamp_enabled: bool) -> bool {
+    !grab_active && clamp_enabled
+}
+
 /// Drops recorded surfaces whose constraint is gone (destroyed clients), keeping the gate tight.
 fn prune_constraints(pointer: &PointerHandle<State>) {
     CONSTRAINT_SURFACES.with(|surfaces| {
@@ -455,6 +465,20 @@ pub(super) fn grab_detach_due(pointer: (f64, f64), location: (f64, f64)) -> bool
 type SurfaceFrame = ((f64, f64), Option<(f64, f64)>, (f64, f64));
 
 impl State {
+    /// Start a compositor-owned move or resize. A focused client may still own a pointer
+    /// constraint even if its keyboard focus did not change. Release it before the next
+    /// device report, while leaving persistent constraints available after the grab.
+    pub(crate) fn begin_pointer_grab(&mut self, grab: Grab) {
+        self.flush_relative_motion();
+        self.grab = Some(grab);
+        self.release_unwanted_pointer_constraint();
+        // A client may destroy its now-inactive persistent lock during the grab. Its
+        // previous hint must not warp the compositor's pointer when that happens.
+        self.lock_hint = None;
+        self.refresh_capture();
+        self.refresh_cursor_status();
+    }
+
     /// A Super grab of a fullscreen window detaches it (`Model::detach_fullscreen_borderless`) only
     /// once the pointer passes the drag threshold, then rebases the grab on the detached rect: the
     /// start rect, restore, anchors and resize edge are recomputed from it. Returns the grab to run
@@ -530,7 +554,7 @@ impl State {
             return false;
         };
         self.set_focus(Some(id));
-        self.grab = Some(grab);
+        self.begin_pointer_grab(grab);
         true
     }
 
@@ -1222,10 +1246,13 @@ impl State {
         let Some(seat_pointer) = self.seat.get_pointer() else {
             return;
         };
-        if requested != seat_pointer || self.motion_constraint().is_some() {
-            return;
-        }
-        if !crate::session_lock::windows_reachable(self.session_locked) {
+        if requested != seat_pointer
+            || pointer_warp_blocked(
+                self.grab.is_some(),
+                self.motion_constraint().is_some(),
+                self.session_locked,
+            )
+        {
             return;
         }
         let Some(id) = self.window_for_surface(&surface) else {
@@ -1494,7 +1521,7 @@ impl State {
     /// after focus moved away drops the hint rather than warping into an unfocused window.
     pub(crate) fn settle_lock_hint(&mut self) {
         // Kill switch off: no warp, so a queued hint is dropped rather than kept for a later warp.
-        if !super::capture::clamp_enabled() {
+        if !lock_hint_may_settle(self.grab.is_some(), super::capture::clamp_enabled()) {
             self.lock_hint = None;
             return;
         }
@@ -2491,6 +2518,22 @@ mod motion_repaint_tests {
 #[cfg(test)]
 mod pointer_constraint_tests {
     use super::*;
+
+    #[test]
+    fn client_warps_and_lock_hints_cannot_interrupt_a_grab() {
+        for constrained in [false, true] {
+            for locked in [false, true] {
+                assert!(pointer_warp_blocked(true, constrained, locked));
+            }
+        }
+        assert!(!pointer_warp_blocked(false, false, false));
+        assert!(pointer_warp_blocked(false, true, false));
+        assert!(pointer_warp_blocked(false, false, true));
+        assert!(!lock_hint_may_settle(true, true));
+        assert!(!lock_hint_may_settle(true, false));
+        assert!(lock_hint_may_settle(false, true));
+        assert!(!lock_hint_may_settle(false, false));
+    }
 
     #[test]
     fn wanted_requires_surface_and_region() {

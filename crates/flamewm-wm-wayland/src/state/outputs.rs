@@ -339,6 +339,7 @@ impl State {
                 moved.push(*id);
             }
         }
+        let mut ended_grab = false;
         for id in &moved {
             // A maximized or snapped window must take the surviving work area's size, not keep the
             // removed output's (migrate_rect preserves w and h and would overflow a smaller primary).
@@ -382,6 +383,7 @@ impl State {
                 Some(Grab::Move { id: g, .. } | Grab::Resize { id: g, .. }) if g == *id
             ) {
                 self.grab = None;
+                ended_grab = true;
                 self.refresh_cursor_status();
                 self.snap_preview.hide();
             }
@@ -389,6 +391,9 @@ impl State {
         }
         // The layer maps changed owner; the next work-area read arranges them once.
         self.mark_layer_layout_dirty();
+        if ended_grab {
+            self.resolve_pointer_hover();
+        }
     }
 
     /// Output holding most of `rect`, the primary when it overlaps none.

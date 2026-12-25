@@ -2507,9 +2507,10 @@ impl State {
             self.release_mode_lease(id, crate::mode_lease_queue::EndReason::Exit);
             self.model.remove(id);
             self.titles.remove(&id);
-            if self.grab.is_some_and(
+            let ended_grab = self.grab.is_some_and(
                 |grab| matches!(grab, Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id),
-            ) {
+            );
+            if ended_grab {
                 self.grab = None;
                 self.refresh_cursor_status();
                 self.snap_preview.hide();
@@ -2524,6 +2525,9 @@ impl State {
                 self.release_unfocused_capture_owner();
                 self.on_keyboard_focus_changed(prev);
                 self.capture_owner_transition();
+            }
+            if ended_grab {
+                self.resolve_pointer_hover();
             }
         }
         // One restack and one repaint for either removal path; the early return repeated both.
@@ -2855,7 +2859,7 @@ impl XwmHandler for State {
         };
         self.refresh_dock_struts();
         if let Some(managed) = self.model.get(id).cloned() {
-            self.grab = Some(Grab::move_window(
+            self.begin_pointer_grab(Grab::move_window(
                 id,
                 (self.pointer.x, self.pointer.y),
                 &managed,
@@ -2873,7 +2877,7 @@ impl XwmHandler for State {
             return;
         };
         if let Some(managed) = self.model.get(id).cloned() {
-            self.grab = Some(Grab::Resize {
+            self.begin_pointer_grab(Grab::Resize {
                 id,
                 pointer: (self.pointer.x, self.pointer.y),
                 start: managed.rect,
