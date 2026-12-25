@@ -132,9 +132,10 @@ impl MenuPopup {
         std::mem::take(&mut self.actions)
     }
 
-    /// Projects the popup document, then places and shows the window at `rect` (desktop px).
-    /// `project` writes node state in popup-local coordinates (the popup root sits at 0,0).
-    /// `scale` is the output's shell scale; `backdrop` is the `(opacity, blur)` percent pair the
+    /// Projects the popup document, then places and shows the window at `rect` (logical desktop px,
+    /// the same units `move_resize` takes). `project` writes node state in popup-local coordinates
+    /// (the popup root sits at 0,0). `scale` is the document's device px per css px (see
+    /// `menus::menu_document_scale`); `backdrop` is the `(opacity, blur)` percent pair the
     /// dock menus install for their translucent material.
     pub(crate) fn show(
         &mut self,
