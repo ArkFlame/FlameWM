@@ -96,15 +96,14 @@ pub fn note_paint(name: &str, paint: Duration, damage: Option<SceneDamage>, out:
     if window.frame_us.len() < MAX_SAMPLES {
         window.frame_us.push(us);
     }
-    let slot = match window.outputs.iter().position(|o| o.name == name) {
-        Some(index) => index,
-        None => {
-            window.outputs.push(OutputWindow {
-                name: name.to_owned(),
-                ..OutputWindow::default()
-            });
-            window.outputs.len() - 1
-        }
+    let slot = if let Some(index) = window.outputs.iter().position(|o| o.name == name) {
+        index
+    } else {
+        window.outputs.push(OutputWindow {
+            name: name.to_owned(),
+            ..OutputWindow::default()
+        });
+        window.outputs.len() - 1
     };
     let output = &mut window.outputs[slot];
     output.paints = output.paints.saturating_add(1);

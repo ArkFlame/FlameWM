@@ -507,7 +507,7 @@ pub(crate) fn scale_menu_px(value: i32, percent: u16) -> i32 {
     ((i64::from(value) * i64::from(percent) + 50) / 100).clamp(0, i64::from(i32::MAX)) as i32
 }
 
-/// Scale a menu document is drawn at: XWayland device px per css px, times the entry (icon)
+/// Scale a menu document is drawn at: `XWayland` device px per css px, times the entry (icon)
 /// preference. `flamewm_ui_x11::SurfaceRuntime::apply_output_scale` then reports `scale / device`,
 /// which is the entry factor, so the window's logical size is css × entry and its X size is
 /// css × entry × device. The output scale is left to the compositor, which scales the whole window

@@ -475,21 +475,20 @@ fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
     // Past the bounded schedule the chain does not end: a paused display with an active session would
     // stay frozen until the next VT switch. It keeps the longest delay and stops by itself once the
     // device resumes (`on_kept_fd_retry` returns) or the session goes inactive (the next activation re-arms).
-    let (delay, failed) = match kept_fd_retry_delay(failed) {
-        Some(delay) => (delay, failed),
-        None => {
-            if failed == KEPT_FD_RESUME_ATTEMPTS {
-                flamewm_api::diag_eprintln!(
-                    "flamewm-wayland: ERROR session resume failed {failed} times on the kept fd; \
-                     retrying every {KEPT_FD_IDLE_RETRY_MS}ms while the session is active"
-                );
-                stage_line(Stage::Drm, StageStatus::Fail, "kept_fd_resume_exhausted");
-            }
-            (
-                Duration::from_millis(KEPT_FD_IDLE_RETRY_MS),
-                KEPT_FD_RESUME_ATTEMPTS - 1,
-            )
+    let (delay, failed) = if let Some(delay) = kept_fd_retry_delay(failed) {
+        (delay, failed)
+    } else {
+        if failed == KEPT_FD_RESUME_ATTEMPTS {
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: ERROR session resume failed {failed} times on the kept fd; \
+                 retrying every {KEPT_FD_IDLE_RETRY_MS}ms while the session is active"
+            );
+            stage_line(Stage::Drm, StageStatus::Fail, "kept_fd_resume_exhausted");
         }
+        (
+            Duration::from_millis(KEPT_FD_IDLE_RETRY_MS),
+            KEPT_FD_RESUME_ATTEMPTS - 1,
+        )
     };
     let again = Rc::clone(drm);
     match handle.insert_source(Timer::from_duration(delay), move |_, (), state| {

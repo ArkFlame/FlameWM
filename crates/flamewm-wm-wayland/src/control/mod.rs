@@ -15,7 +15,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use flamewm_api::applications::ApplicationLaunchOptions;
 use flamewm_api::background::BackgroundState;
@@ -153,7 +153,7 @@ pub enum Command {
     KeepArrangement(TransactionId),
     /// Restores the placement an arrangement replaced: Settings reverted it or the deadline passed.
     RevertArrangement(TransactionId),
-    /// Starts the lock screen preview (`flamewm-lock --preview`) on XWayland.
+    /// Starts the lock screen preview (`flamewm-lock --preview`) on `XWayland`.
     LockPreview,
     /// Starts the screensaver preview (`flamewm-lock --preview-screensaver`) on XWayland.
     ScreensaverPreview,

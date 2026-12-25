@@ -527,7 +527,7 @@ pub(crate) fn callback_before_wait_due(
     enabled && would_block && !answered_this_sequence && owed
 }
 
-/// Most flips a surface can have in flight at once. One, as in KWin: `drm_commit_thread.cpp` never
+/// Most flips a surface can have in flight at once. One, as in `KWin`: `drm_commit_thread.cpp` never
 /// commits while a previous commit still awaits its pageflip, because a second atomic page-flip on the
 /// same CRTC fails with EBUSY. A deeper FIFO only lets the paint path queue behind a pending flip.
 pub const FLIP_FIFO_DEPTH: usize = 1;

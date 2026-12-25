@@ -50,7 +50,7 @@ pub(crate) fn press_dismisses_shell_start(
 
 /// X11 titles of the shell's click-opened menus: Start and its flyout, the taskbar task menu and the
 /// desktop context menu. Each closes on Escape, so each takes the keyboard like an `xdg_popup` grab
-/// does (KWin leaves menus to the client's popup grab; these override-redirect windows have none).
+/// does (`KWin` leaves menus to the client's popup grab; these override-redirect windows have none).
 const SHELL_MENU_TITLES: [&str; 4] = [
     "FlameWM start",
     "FlameWM start flyout",

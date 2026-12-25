@@ -6,6 +6,8 @@ use flamewm_api::clipboard::ClipboardRequest;
 use flamewm_api::resource_status::StatusPublisher;
 use std::time::{Duration, Instant};
 
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+
 /// Upper bound on `on_ready` passes per bus turn. Each pass already visits at most
 /// `MAX_DISPATCH_PER_TURN` messages.
 const MAX_BUS_PASSES_PER_TURN: usize = 8;
@@ -503,7 +505,6 @@ impl Service {
         let Some(delay) = self.display_deadline_delay() else {
             return;
         };
-        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
         self.display_timer.set(true);
         let inserted =
             state
@@ -512,12 +513,11 @@ impl Service {
                     let Some(service) = state.control.clone() else {
                         return TimeoutAction::Drop;
                     };
-                    match service.tick_display(state) {
-                        Some(next) => TimeoutAction::ToDuration(next),
-                        None => {
-                            service.display_timer.set(false);
-                            TimeoutAction::Drop
-                        }
+                    if let Some(next) = service.tick_display(state) {
+                        TimeoutAction::ToDuration(next)
+                    } else {
+                        service.display_timer.set(false);
+                        TimeoutAction::Drop
                     }
                 });
         if let Err(error) = inserted {
