@@ -649,9 +649,11 @@ fn desktop_damage(
 /// The blurred desktop is kept at 1/`DESKTOP_SCALE` linear size. It only shows as a soft tint under
 /// chrome, so the quarter-size copy is visually equivalent at 1/16 of the resident bytes.
 pub(super) const DESKTOP_SCALE: usize = 4;
-/// Output rows read back and box-averaged per step, so the full-output readback is never resident.
-/// Must be a multiple of `DESKTOP_SCALE` so each strip covers whole stored rows.
-pub(super) const DESKTOP_STRIP_ROWS: usize = 32;
+
+/// A reduced GPU capture needs at least one complete block in each dimension.
+fn can_reduce_gpu(dims: (usize, usize)) -> bool {
+    dims.0 >= DESKTOP_SCALE && dims.1 >= DESKTOP_SCALE
+}
 
 /// Stored (downscaled) size of a `size` output capture.
 pub(super) fn stored_size(size: (usize, usize)) -> (usize, usize) {
@@ -954,8 +956,28 @@ fn readback_state(issued: Instant, now: Instant, ready: impl FnOnce() -> bool) -
 
 #[cfg(test)]
 mod readback_deadline_tests {
-    use super::{READBACK_TIMEOUT, ReadbackState, readback_state};
+    use super::{
+        DESKTOP_RETRY_AFTER, DESKTOP_SCALE, READBACK_TIMEOUT, ReadbackState, can_reduce_gpu,
+        desktop_retry_wait, readback_state,
+    };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn reduction_requires_a_complete_block_on_each_axis() {
+        assert!(!can_reduce_gpu((0, DESKTOP_SCALE)));
+        assert!(!can_reduce_gpu((DESKTOP_SCALE, DESKTOP_SCALE - 1)));
+        assert!(can_reduce_gpu((DESKTOP_SCALE, DESKTOP_SCALE)));
+        assert!(can_reduce_gpu((DESKTOP_SCALE + 1, DESKTOP_SCALE + 2)));
+    }
+
+    #[test]
+    fn desktop_retry_wait_expires_at_its_deadline() {
+        let now = Instant::now();
+        let previous = DESKTOP_RETRY_AFTER.replace(Some(now + Duration::from_secs(5)));
+        assert_eq!(desktop_retry_wait(now), Some(Duration::from_secs(5)));
+        assert_eq!(desktop_retry_wait(now + Duration::from_secs(6)), None);
+        DESKTOP_RETRY_AFTER.set(previous);
+    }
 
     #[test]
     fn ready_and_pending_fences_are_distinguished_before_deadline() {
@@ -1017,7 +1039,7 @@ pub(super) fn issue_reduced_gpu(
 ) -> Result<ReducedReadback, Box<dyn Error>> {
     use smithay::backend::renderer::{Frame as _, Renderer as _};
     let (fw, fh) = (dims.0 / DESKTOP_SCALE, dims.1 / DESKTOP_SCALE);
-    if fw == 0 || fh == 0 {
+    if !can_reduce_gpu(dims) {
         return Err("capture smaller than one block".into());
     }
     let mut targets = match REDUCE_TARGETS.take() {
@@ -1054,7 +1076,7 @@ pub(super) fn issue_reduced_gpu(
         let target = renderer.bind(&mut targets.quarter)?;
         let region =
             Rectangle::<i32, Buffer>::new(Point::from((0, 0)), Size::from((fw as i32, fh as i32)));
-        // Same `Argb8888` request as the CPU path (see `read_reduced_cpu`): straight RGBA bytes.
+        // Request straight RGBA bytes for the CPU blur and display path.
         renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?
     };
     let rest_rows = dims.1 - 4 * fh;
@@ -1268,6 +1290,8 @@ thread_local! {
     static FENCE_POLL_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Suppress new GPU captures briefly after a stalled fence, across desktop and dock.
     static CAPTURE_RETRY_AFTER: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// Desktop-only failures must not delay independent dock captures.
+    static DESKTOP_RETRY_AFTER: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// Poll at most once per half-frame, and abandon readbacks that cannot complete promptly.
@@ -1279,6 +1303,32 @@ pub(super) fn capture_retry_wait(now: Instant) -> Option<Duration> {
     CAPTURE_RETRY_AFTER
         .get()
         .and_then(|until| until.checked_duration_since(now))
+}
+
+fn desktop_retry_wait(now: Instant) -> Option<Duration> {
+    DESKTOP_RETRY_AFTER
+        .get()
+        .and_then(|until| until.checked_duration_since(now))
+}
+
+/// Keep the previous desktop backing and retry later without delaying dock captures.
+fn defer_failed_desktop_capture(state: &State, error: impl std::fmt::Display) {
+    if desktop_retry_wait(Instant::now()).is_some() {
+        return;
+    }
+    flamewm_api::diag_eprintln!("flamewm-wayland: desktop backdrop capture failed: {error}");
+    DESKTOP_RETRY_AFTER.set(Some(Instant::now() + CAPTURE_RETRY_DELAY));
+    let armed = state.loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(CAPTURE_RETRY_DELAY),
+        |_, (), state| {
+            DESKTOP_RETRY_AFTER.set(None);
+            state.request_redraw();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    );
+    if armed.is_err() {
+        DESKTOP_RETRY_AFTER.set(None);
+    }
 }
 
 /// Retain the previous backdrop and wake the loop after the cooldown even when idle.
@@ -1353,20 +1403,22 @@ fn finish_pending_capture(state: &mut State) {
         };
         match received {
             Ok(pixels) => match slot.take() {
-                Some(PendingCapture::Blur { meta, .. }) => Some((meta, pixels)),
+                Some(PendingCapture::Blur { meta, .. }) => Some(Ok((meta, pixels))),
                 _ => None,
             },
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 *slot = None;
-                None
+                Some(Err(()))
             }
         }
     });
-    if let Some((meta, pixels)) = received
-        && capture_permitted(state)
-    {
-        install_capture(state, meta, pixels);
+    match received {
+        Some(Ok((meta, pixels))) if capture_permitted(state) => {
+            install_capture(state, meta, pixels);
+        }
+        Some(Err(())) => defer_failed_desktop_capture(state, "blur worker disconnected"),
+        _ => (),
     }
     state.request_redraw();
 }
@@ -1410,7 +1462,7 @@ pub(super) fn schedule_fence_poll(state: &State) {
 
 /// Maps a queued readback whose fence has signalled and hands its bytes to the blur worker. The desktop
 /// it replaces stays on screen until the worker's result is installed.
-fn advance_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(), Box<dyn Error>> {
+fn advance_readback(renderer: &mut GlowRenderer, state: &State) {
     let expired = PENDING_CAPTURE.with_borrow(|slot| match slot {
         Some(PendingCapture::Readback { readback, .. }) => {
             readback.poll_state(Instant::now()) == ReadbackState::Expired
@@ -1420,8 +1472,8 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(), Bo
     if expired {
         // GlesMapping releases its PBO through Smithay's renderer cleanup queue on drop.
         cancel_pending_capture();
-        defer_stalled_capture(state);
-        return Ok(());
+        defer_failed_desktop_capture(state, "readback fence expired");
+        return;
     }
     if PENDING_CAPTURE.with_borrow(|slot| matches!(slot, Some(PendingCapture::Readback { .. }))) {
         schedule_fence_poll(state);
@@ -1431,23 +1483,25 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(), Bo
         _ => None,
     });
     let Some(PendingCapture::Readback { readback, mut meta }) = taken else {
-        return Ok(());
+        return;
     };
     let started = Instant::now();
-    let parts = read_back_reduced(renderer, &readback)?;
+    let parts = read_back_reduced(renderer, &readback);
     drop(readback);
-    match start_blur(state, meta.dims, meta.scale, meta.blur_percent, parts)? {
-        BlurOutcome::Done(pixels) => {
+    let outcome =
+        parts.and_then(|parts| start_blur(state, meta.dims, meta.scale, meta.blur_percent, parts));
+    match outcome {
+        Ok(BlurOutcome::Done(pixels)) => {
             meta.cost += started.elapsed();
             install_capture(state, meta, pixels);
         }
-        BlurOutcome::Queued(result) => {
+        Ok(BlurOutcome::Queued(result)) => {
             meta.cost += started.elapsed();
             PENDING_CAPTURE
                 .with_borrow_mut(|slot| *slot = Some(PendingCapture::Blur { result, meta }));
         }
+        Err(error) => defer_failed_desktop_capture(state, error),
     }
-    Ok(())
 }
 
 /// Where a readback's blur runs: on the worker, whose result arrives on the receiver, or inline when no
@@ -1491,40 +1545,6 @@ pub(super) fn start_blur(
         return Err("blur worker stopped".into());
     }
     Ok(BlurOutcome::Queued(result))
-}
-
-/// CPU fallback: reads the `dims` region of `texture` back in [`DESKTOP_STRIP_ROWS`] strips and box-averages
-/// each into the reduced image, so only one strip of full-size pixels is ever resident.
-fn read_reduced_cpu(
-    renderer: &mut GlowRenderer,
-    texture: &mut GlesTexture,
-    dims: (usize, usize),
-    clock: &mut PhaseClock,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    let (sw, sh) = stored_size(dims);
-    let mut stored = vec![0u8; sw * sh * 4];
-    let target = renderer.bind(texture)?;
-    let mut y0 = 0;
-    while y0 < dims.1 {
-        let rows = DESKTOP_STRIP_ROWS.min(dims.1 - y0);
-        let region = Rectangle::<i32, Buffer>::new(
-            Point::from((0, y0 as i32)),
-            Size::from((dims.0 as i32, rows as i32)),
-        );
-        // The readback is requested as `Argb8888` (BGRA_EXT). The `Abgr8888` request returned
-        // blue-first bytes on this stack (desktop top-left read as [0,0,255] for a red wallpaper),
-        // which tinted every translucent titlebar with R and B swapped. `downscale_strip` and the
-        // RGBA consumers below expect straight RGBA, so keep this format in step with them.
-        let mapping = renderer.copy_framebuffer(&target, region, Fourcc::Argb8888)?;
-        clock.split("copy");
-        let strip = renderer.map_texture(&mapping)?;
-        clock.split("map");
-        downscale_strip(strip, (dims.0, y0, rows), &mut stored, (sw, sh));
-        clock.split("downscale");
-        y0 += rows;
-    }
-    drop(target);
-    Ok(stored)
 }
 
 thread_local! {
@@ -1996,6 +2016,13 @@ pub(crate) fn refresh_desktop_backdrop(
     }
     let mut clock = PhaseClock::start();
     let dims = (size.w.max(1) as usize, size.h.max(1) as usize);
+    if !can_reduce_gpu(dims) {
+        // There is no complete reduction block. Drop a differently sized backing and
+        // let the normal unblurred surface render until the output grows again.
+        cancel_pending_capture();
+        state.decorations.borrow_mut().drop_desktop();
+        return Ok(());
+    }
     let scale = state.output_scale();
     let blur_percent = DESKTOP_BLUR_PERCENT.load(std::sync::atomic::Ordering::Relaxed);
     // A capture in flight for another size or setting would not fit the output: drop it.
@@ -2010,7 +2037,7 @@ pub(crate) fn refresh_desktop_backdrop(
     if stale {
         cancel_pending_capture();
     }
-    advance_readback(renderer, state)?;
+    advance_readback(renderer, state);
     // The cache check comes first: building elements imports textures and allocates, and a
     // steady frame only needs to compare a stamp.
     let cached = DESKTOP_CONSUMERS.with(|consumers| {
@@ -2080,7 +2107,8 @@ pub(crate) fn refresh_desktop_backdrop(
     if PENDING_CAPTURE.with_borrow(Option::is_some) {
         return Ok(());
     }
-    if capture_retry_wait(Instant::now()).is_some() {
+    if capture_retry_wait(Instant::now()).is_some() || desktop_retry_wait(Instant::now()).is_some()
+    {
         return Ok(());
     }
     // Throttled: keep the stale capture and wake once the window reopens, so the final state lands.
@@ -2092,13 +2120,16 @@ pub(crate) fn refresh_desktop_backdrop(
         schedule_desktop_wake(state, wait);
         return Ok(());
     }
-    start_capture(renderer, state, size, dims, scale, blur_percent, &mut clock)?;
+    if let Err(error) = start_capture(renderer, state, size, dims, scale, blur_percent, &mut clock)
+    {
+        defer_failed_desktop_capture(state, error);
+    }
     clock.report(dims.1);
     Ok(())
 }
 
-/// Renders the desktop scene into the capture texture and queues its readback. Only when the GPU
-/// readback cannot be queued does it fall back to a blocking capture on this thread.
+/// Renders the desktop scene into the capture texture and queues its readback. On failure,
+/// preserve the previous backing and retry later without blocking the compositor on a CPU readback.
 fn start_capture(
     renderer: &mut GlowRenderer,
     state: &State,
@@ -2158,26 +2189,25 @@ fn start_capture(
         commits,
         cost: Duration::ZERO,
     };
-    if let Ok(readback) = issue_reduced_gpu(renderer, &mut texture, dims) {
-        // GL keeps the queued readbacks ordered ahead of any later render into `texture`.
-        state.decorations.borrow_mut().scratch = Some((dims, texture));
-        meta.cost = started.elapsed();
-        let ready = readback.ready();
-        PENDING_CAPTURE.with_borrow_mut(|slot| {
-            *slot = Some(PendingCapture::Readback { readback, meta });
-        });
-        if ready {
-            advance_readback(renderer, state)?;
-        } else {
-            schedule_fence_poll(state);
+    let readback = issue_reduced_gpu(renderer, &mut texture, dims);
+    // GL orders queued readbacks ahead of later renders into this texture.
+    state.decorations.borrow_mut().scratch = Some((dims, texture));
+    match readback {
+        Ok(readback) => {
+            meta.cost = started.elapsed();
+            let ready = readback.ready();
+            PENDING_CAPTURE.with_borrow_mut(|slot| {
+                *slot = Some(PendingCapture::Readback { readback, meta });
+            });
+            if ready {
+                advance_readback(renderer, state);
+            } else {
+                schedule_fence_poll(state);
+            }
         }
-    } else {
-        // No GPU readback here: blur on this thread, as the capture did before.
-        let stored = read_reduced_cpu(renderer, &mut texture, dims, clock)?;
-        state.decorations.borrow_mut().scratch = Some((dims, texture));
-        let pixels = blur_reduced(stored, stored_size(dims), scale, blur_percent);
-        meta.cost = started.elapsed();
-        install_capture(state, meta, pixels);
+        Err(error) => {
+            defer_failed_desktop_capture(state, error);
+        }
     }
     clock.split("store");
     Ok(())
