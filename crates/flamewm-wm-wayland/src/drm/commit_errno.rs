@@ -239,6 +239,15 @@ pub(crate) fn reset_refusal_runs() {
     NOT_MASTER_LOG_OPEN.store(true, Ordering::Relaxed);
 }
 
+/// Forgets a refused in-fence policy. A device rebuild or resume starts a new plane state, so the next
+/// frame probes in-fences again. Without this one EPERM made every later frame block the loop on its GPU
+/// fence for the rest of the session (`FenceGate::Legacy`, up to the 250 ms sync budget).
+pub(crate) fn reset_fence_policy() {
+    if let Ok(mut state) = FENCE_STATE.lock() {
+        *state = FenceState::default();
+    }
+}
+
 /// Whether the commit path may still wait out this `EBUSY` on the paced retry.
 pub(crate) fn busy_wait_open() -> bool {
     busy_wait_allowed(BUSY_RUN.load(Ordering::Relaxed))

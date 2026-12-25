@@ -2782,6 +2782,8 @@ impl Drm {
         // The device reset above wakes every output into a fresh retry debt; like a surface
         // teardown, it starts a new generation for the idle fallback (see `cancel_surface_timers`).
         RETRY_IDLE_FALLBACK_USED.set(false);
+        // A rebuilt device re-probes in-fences; a refusal from the dead device must not keep the loop blocking.
+        commit_errno::reset_fence_policy();
         out.escalated_generation = Some(generation);
         out.retry_attempts = 0;
         out.vrr_exit_left = 0;

@@ -442,6 +442,9 @@ const KEPT_FD_RETRY_DELAYS_MS: [u64; 5] = [50, 250, 500, 1000, 2000];
 /// Kept-fd resume attempts per activation, the first one included: one plus one per delay above.
 const KEPT_FD_RESUME_ATTEMPTS: u32 = 6;
 
+/// Delay between kept-fd attempts once the bounded schedule is spent: the longest step of the schedule.
+const KEPT_FD_IDLE_RETRY_MS: u64 = 2000;
+
 /// Delay before the next kept-fd resume attempt after `failed` failed ones. `None` once
 /// [`KEPT_FD_RESUME_ATTEMPTS`] attempts have failed. Pure, so the bound is tested without a seat.
 pub(super) fn kept_fd_retry_delay(failed: u32) -> Option<Duration> {
@@ -469,13 +472,24 @@ fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
         }
         d.handle.clone()
     };
-    let Some(delay) = kept_fd_retry_delay(failed) else {
-        flamewm_api::diag_eprintln!(
-            "flamewm-wayland: ERROR session resume failed {failed} times on the kept fd; the display stays \
-             paused until a VT switch back to this session delivers a resume"
-        );
-        stage_line(Stage::Drm, StageStatus::Fail, "kept_fd_resume_exhausted");
-        return;
+    // Past the bounded schedule the chain does not end: a paused display with an active session would
+    // stay frozen until the next VT switch. It keeps the longest delay and stops by itself once the
+    // device resumes (`on_kept_fd_retry` returns) or the session goes inactive (the next activation re-arms).
+    let (delay, failed) = match kept_fd_retry_delay(failed) {
+        Some(delay) => (delay, failed),
+        None => {
+            if failed == KEPT_FD_RESUME_ATTEMPTS {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: ERROR session resume failed {failed} times on the kept fd; \
+                     retrying every {KEPT_FD_IDLE_RETRY_MS}ms while the session is active"
+                );
+                stage_line(Stage::Drm, StageStatus::Fail, "kept_fd_resume_exhausted");
+            }
+            (
+                Duration::from_millis(KEPT_FD_IDLE_RETRY_MS),
+                KEPT_FD_RESUME_ATTEMPTS - 1,
+            )
+        }
     };
     let again = Rc::clone(drm);
     match handle.insert_source(Timer::from_duration(delay), move |_, (), state| {
