@@ -184,6 +184,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn poll_settings_jobs(&mut self) -> (bool, Vec<String>) {
         let mut changed = false;
         let mut errors = Vec::new();
+        // A dialog that could not be presented reverts its transaction instead of leaving it live.
+        if self.keep_dialog.get_mut().take_failed().is_some()
+            && let Err(error) = self.submit_job(SettingsJob::RevertDisplayMode, JobFollow::None)
+        {
+            errors.push(error);
+        }
         while let Some(event) = self.settings_worker.as_ref().map(SettingsWorker::try_recv) {
             match event {
                 Ok(SettingsWorkerEvent::Done(reply)) => {
