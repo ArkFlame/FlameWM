@@ -26,6 +26,7 @@ ui/
 @exec scripts/prepare-ibm-plex
 @exec scripts/version
 @exec scripts/build-deb
+@exec scripts/wayland-support-visual
 @exec scripts/check-package-matrix
 @exec scripts/ci-local
 @exec scripts/perf/scoped-scenarios

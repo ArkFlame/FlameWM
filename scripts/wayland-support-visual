@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Run as SHOT_ACTIONS with scripts/wayland-scale-shot. Never targets the host display.
+set -euo pipefail
+[[ "${FLAMEWM_SCALE_SHOT_INNER:-}" == 1 && "${DISPLAY:-}" == :99 &&
+   "${XDG_RUNTIME_DIR:-}" == "${RUN:-}/xdg" ]] || {
+  echo 'Run only inside scripts/wayland-scale-shot' >&2
+  exit 2
+}
+mkdir -p "$SHOT_DIR"
+shot() {
+  xwd -root -silent -display "$DISPLAY" | convert xwd:- "png:$SHOT_DIR/$1.png"
+}
+preview_running() {
+  local pid
+  for pid in $(pgrep -x flamewm-lock || true); do
+    if grep -zFqx "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" "/proc/$pid/environ" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+if [[ -n "${CHECK_LOCK_CHORD:-}" ]]; then
+  # Give the nested winit window X input focus before injecting a chord.
+  xdotool mousemove 600 400
+  nested_window="$(xdotool getmouselocation --shell | sed -n 's/^WINDOW=//p')"
+  xdotool windowfocus --sync "$nested_window"
+  xdotool click 1
+  sleep 1
+  echo "Nested input window: $nested_window; focus: $(xdotool getwindowfocus)"
+  gdbus call --session --dest com.arkflame.FlameWM1 \
+    --object-path /com/arkflame/FlameWM1 \
+    --method com.arkflame.FlameWM1.Shortcuts.GetSnapshot >"$SHOT_DIR/shortcuts.txt"
+  case "$CHECK_LOCK_CHORD" in
+    ctrl-alt-l) xdotool key ctrl+alt+l ;;
+    super-l) xdotool key super+l ;;
+    *) exit 2 ;;
+  esac
+  sleep 8
+  grep -q 'flamewm-lock: session locked; painting lock surfaces' "$RUN/compositor.log"
+  shot "lock-$CHECK_LOCK_CHORD"
+  brightness="$(convert "$SHOT_DIR/lock-$CHECK_LOCK_CHORD.png" -colorspace gray -format '%[fx:mean]' info:)"
+  awk -v brightness="$brightness" 'BEGIN { exit !(brightness > 0.01) }' || {
+    echo "Lock client did not paint a visible prompt (mean=$brightness)" >&2
+    exit 1
+  }
+  if [[ "${CHECK_IDLE_SAVER:-}" == 1 ]]; then
+    # The configured default is one minute after the last lock-screen input.
+    sleep 65
+    shot idle-ribbons
+    xdotool mousemove_relative -- 30 0
+    sleep 3
+    shot idle-woken
+  fi
+else
+  gdbus call --session --dest com.arkflame.FlameWM1 \
+    --object-path /com/arkflame/FlameWM1 \
+    --method com.arkflame.FlameWM1.Session.ScreensaverPreview
+  sleep 3
+  preview_running
+  shot screensaver-first
+  sleep 1
+  shot screensaver-next
+  xdotool mousemove_relative -- 30 0
+  sleep 2
+  if preview_running; then
+    echo 'Screensaver did not dismiss on pointer motion' >&2
+    exit 1
+  fi
+  shot screensaver-dismissed
+fi
