@@ -1803,6 +1803,10 @@ mod discovery_cache_tests {
 
     #[test]
     fn watch_rename_reparses_only_affected_entries_and_overflow_revalidates_all() {
+        // Overflow invalidates every cached root set, including other tests'.
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         PARSE_READS.with(|reads| reads.set(0));
         let root = temp_dir();
         let nested = root.join("nested");

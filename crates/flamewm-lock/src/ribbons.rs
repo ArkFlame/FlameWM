@@ -4,18 +4,39 @@
 //! Spans the whole lock surface (the root window), which covers every `RandR` output.
 //! Per-output independent ribbons are not implemented.
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flamewm_ribbons::{Config, Quality, Rasterizer, Rect, Ribbons};
 use flamewm_ui_document::RuntimeImage;
 
 use crate::settings::SaverConfig;
 
-/// Outputs larger than 1080p render at a quarter resolution to keep the frame cost bounded.
-const FULL_RES_PIXELS: u64 = 1920 * 1080;
-const SEED: u64 = 0x464c_414d;
-/// Target frame interval (~30 fps).
-pub const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+/// Bound the CPU raster size independently of the full-size output buffer.
+const HALF_RES_LIMIT: u64 = 1280 * 800;
+const FAST_PIXELS: u64 = 1920 * 1080;
+/// Default frame interval, approximately 60 Hz.
+pub const FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+/// Large or multi-output desktops use a lower cadence to bound raster and upload work.
+#[must_use]
+pub fn frame_interval(pixels: u64) -> Duration {
+    if pixels > FAST_PIXELS {
+        FRAME_INTERVAL * 2
+    } else {
+        FRAME_INTERVAL
+    }
+}
+
+fn session_seed() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    time ^ SEQUENCE
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
 
 pub struct RibbonFrames {
     ribbons: Ribbons,
@@ -36,7 +57,11 @@ pub const SOURCE: &str = "lock-ribbons";
 impl RibbonFrames {
     #[must_use]
     pub fn new(width: u32, height: u32, saver: &SaverConfig, now: Instant) -> Self {
-        let quality = if u64::from(width) * u64::from(height) > FULL_RES_PIXELS {
+        Self::with_seed(width, height, saver, now, session_seed())
+    }
+
+    fn with_seed(width: u32, height: u32, saver: &SaverConfig, now: Instant, seed: u64) -> Self {
+        let quality = if u64::from(width) * u64::from(height) > HALF_RES_LIMIT {
             Quality::Quarter
         } else {
             Quality::Half
@@ -50,7 +75,7 @@ impl RibbonFrames {
                 w: width,
                 h: height,
             }],
-            seed: SEED,
+            seed,
         };
         Self {
             ribbons: Ribbons::new_fluid_style(config, 0.0),
@@ -113,6 +138,12 @@ mod tests {
 
     fn saver() -> SaverConfig {
         SaverConfig::default()
+    }
+
+    #[test]
+    fn frame_cadence_is_bounded_for_large_desktops() {
+        assert_eq!(frame_interval(1920 * 1080), FRAME_INTERVAL);
+        assert_eq!(frame_interval(3840 * 2160), FRAME_INTERVAL * 2);
     }
 
     #[test]
@@ -223,8 +254,8 @@ mod tests {
     #[test]
     fn shared_and_owned_frames_are_identical() {
         let now = Instant::now();
-        let mut shared = RibbonFrames::new(160, 90, &saver(), now);
-        let mut owned = RibbonFrames::new(160, 90, &saver(), now);
+        let mut shared = RibbonFrames::with_seed(160, 90, &saver(), now, 42);
+        let mut owned = RibbonFrames::with_seed(160, 90, &saver(), now, 42);
         for secs in [1u64, 2, 7, 40] {
             let at = now + Duration::from_secs(secs);
             let a = shared.frame_shared(at);

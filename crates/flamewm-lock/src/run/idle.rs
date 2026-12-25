@@ -24,14 +24,23 @@ impl LockLoop {
                         })
                         .collect(),
                 );
-                self.fallback_frames = self.fallback.as_ref().map(|surface| {
-                    RibbonFrames::new(
-                        surface.rect.width.max(1) as u32,
-                        surface.rect.height.max(1) as u32,
-                        &self.settings.saver,
-                        now,
-                    )
+                // The full-root coverage surface sits behind the per-output
+                // surfaces. Keep it opaque black without rendering a second
+                // animation into the same visible pixels every frame.
+                keep_lock_step("set screensaver coverage", || {
+                    set_saver_coverage(runtime, self.fallback.as_ref())
                 });
+                let pixels = self
+                    .surfaces
+                    .iter()
+                    .map(|surface| {
+                        u64::from(surface.rect.width.max(1) as u32)
+                            * u64::from(surface.rect.height.max(1) as u32)
+                    })
+                    .sum::<u64>();
+                self.frame_pacer
+                    .interval
+                    .set(crate::ribbons::frame_interval(pixels));
                 self.next_frame = now;
                 // An obscured window gets no frames; the uncover path starts the cadence again.
                 self.frame_pacer.set_running(!self.obscured);
@@ -168,16 +177,9 @@ impl LockLoop {
             self.frame_pacer.set_running(false);
             return;
         };
-        self.next_frame = now + FRAME_INTERVAL;
+        self.next_frame = now + self.frame_pacer.interval.get();
         keep_lock_step("animate lock background", || {
-            update_animated_backgrounds(
-                runtime,
-                &self.surfaces,
-                self.fallback.as_ref(),
-                frames,
-                self.fallback_frames.as_mut(),
-                now,
-            )
+            update_animated_backgrounds(runtime, &self.surfaces, frames, now)
         });
     }
 

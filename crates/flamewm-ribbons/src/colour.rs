@@ -27,6 +27,27 @@ pub fn palette(num: usize, seed: u64) -> Vec<[u8; 3]> {
         .collect()
 }
 
+/// A shuffled, saturated set for the flowing lock-screen preset. The seed
+/// controls both path and colour variation, while keeping previews repeatable.
+pub(crate) fn fluid_palette(num: usize, seed: u64) -> Vec<[u8; 3]> {
+    let mut colours = [
+        [0x20, 0xC9, 0xFF],
+        [0x57, 0x55, 0xFF],
+        [0xE6, 0x37, 0xD7],
+        [0xFF, 0x35, 0x57],
+        [0xFF, 0xB4, 0x19],
+        [0x45, 0xE8, 0x62],
+    ];
+    let mut rng = SplitMix64::new(seed ^ 0xD1B5_4A32_D192_ED03);
+    for i in (1..colours.len()).rev() {
+        let j = (rng.next_u64() % (i as u64 + 1)) as usize;
+        colours.swap(i, j);
+    }
+    (0..num)
+        .map(|i| hue_shift(colours[i % colours.len()], rng.unit() * 10.0 - 5.0))
+        .collect()
+}
+
 /// Rotates hue by `degrees` (HSV model).
 pub fn hue_shift(rgb: [u8; 3], degrees: f64) -> [u8; 3] {
     let [r, g, b] = rgb.map(|c| f64::from(c) / 255.0);

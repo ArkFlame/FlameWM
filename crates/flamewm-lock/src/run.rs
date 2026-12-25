@@ -53,7 +53,7 @@ use self::preview_mode::preview_loop;
 use self::steps::{keep_lock_step, log_after_unlock, settle};
 use self::surface::{
     create_lock_surface, create_lock_surface_cheap, overlay_config, restore_surface_backgrounds,
-    show_raised, update_animated_backgrounds,
+    set_saver_coverage, show_raised, update_animated_backgrounds,
 };
 use crate::settings::LockSettings;
 use crate::signals;
@@ -211,7 +211,6 @@ fn lock_on(
         background_stale: false,
         next_frame: Instant::now(),
         frame_pacer,
-        fallback_frames: None,
         last_tick: Instant::now(),
         input_wakes: Rc::clone(&input_wakes),
         input_activity: Rc::clone(&input_activity),
@@ -416,7 +415,6 @@ struct LockLoop {
     background_stale: bool,
     next_frame: Instant,
     frame_pacer: FramePacer,
-    fallback_frames: Option<RibbonFrames>,
     last_tick: Instant,
     /// Event-driven wake counters shared with the reactor callbacks.
     input_wakes: Rc<Cell<usize>>,
@@ -483,6 +481,7 @@ struct FramePacer {
     waker: Waker,
     deadline: RefCell<Option<WakeDeadline>>,
     running: Cell<bool>,
+    interval: Cell<Duration>,
     /// Test-only shim for `start()` callers without a reactor; never used in production.
     #[cfg(test)]
     legacy: TestFrameWaker,
@@ -545,8 +544,8 @@ impl TestFrameWaker {
 }
 
 /// Next frame deadline while the animation runs; `None` parks dispatch without frame wakes.
-fn frame_deadline(running: bool, now: Instant) -> Option<Instant> {
-    running.then_some(now + FRAME_INTERVAL)
+fn frame_deadline(running: bool, now: Instant, interval: Duration) -> Option<Instant> {
+    running.then_some(now + interval)
 }
 
 impl FramePacer {
@@ -558,6 +557,7 @@ impl FramePacer {
             waker: Waker::new(writer),
             deadline: RefCell::new(None),
             running: Cell::new(false),
+            interval: Cell::new(FRAME_INTERVAL),
             #[cfg(test)]
             legacy: TestFrameWaker::new(),
         })
@@ -588,7 +588,7 @@ impl FramePacer {
     }
 
     fn rearm(&self) {
-        let at = frame_deadline(self.running.get(), Instant::now());
+        let at = frame_deadline(self.running.get(), Instant::now(), self.interval.get());
         if let Some(deadline) = self.deadline.borrow().as_ref() {
             deadline.set(at);
         }
@@ -651,8 +651,11 @@ mod wake_tests {
     #[test]
     fn frame_deadline_only_exists_while_animating() {
         let now = Instant::now();
-        assert_eq!(frame_deadline(false, now), None);
-        assert_eq!(frame_deadline(true, now), Some(now + FRAME_INTERVAL));
+        assert_eq!(frame_deadline(false, now, FRAME_INTERVAL), None);
+        assert_eq!(
+            frame_deadline(true, now, FRAME_INTERVAL),
+            Some(now + FRAME_INTERVAL)
+        );
     }
 
     #[test]
