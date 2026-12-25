@@ -110,7 +110,13 @@ pub fn start_flyout_rect(
 ) -> Option<flamewm_api::Rect> {
     let row = row?;
     let width = flyout.width.clamp(1, work_area.width.max(1));
-    let height = flyout.height.clamp(1, work_area.height.max(1));
+    // The flyout keeps the rail's own gap to the screen edge it hangs from: the smaller of the
+    // rail's two edge distances, mirrored at the bottom. A bottom panel makes that the rail bottom.
+    let edge_gap = (rail.y - work_area.y)
+        .min(work_area.bottom() - rail.bottom())
+        .max(0);
+    let bottom = work_area.bottom() - edge_gap;
+    let height = flyout.height.clamp(1, (bottom - work_area.y).max(1));
     let gap = (gap * scale).round().max(0.0) as i32;
     let mut x = rail.right() + gap;
     if x + width > work_area.right() {
@@ -125,7 +131,7 @@ pub fn start_flyout_rect(
         u32::MAX,
     ) as f32;
     let top = rail.y + ((START_PANEL_BORDER + START_PANEL_PADDING + row_px) * scale).round() as i32;
-    let y = top.clamp(work_area.y, (work_area.bottom() - height).max(work_area.y));
+    let y = top.clamp(work_area.y, (bottom - height).max(work_area.y));
     Some(flamewm_api::Rect::new(x, y, width, height))
 }
 
@@ -1170,6 +1176,18 @@ pub fn project_start_session_delta(
 mod tests {
     use super::*;
     use crate::async_projection::tests::*;
+
+    #[test]
+    fn flyout_bottom_never_passes_the_gap_the_rail_keeps_above_the_panel() {
+        let work_area = flamewm_api::Rect::new(0, 0, 1350, 700);
+        for scale in [1.0, 1.25, 2.0] {
+            let rail = flamewm_api::Rect::new(8, 700 - 8 - 234, 255, 234);
+            let flyout = flamewm_api::Size::new(255, 400);
+            let rect = start_flyout_rect(rail, scale, Some(3), flyout, work_area, START_FLYOUT_GAP)
+                .expect("flyout placed");
+            assert_eq!(rect.bottom(), rail.bottom(), "scale {scale}");
+        }
+    }
 
     #[test]
     fn flyout_rect_sits_right_of_the_rail_and_top_aligns_with_the_hovered_row() {
