@@ -55,6 +55,43 @@ mod tests {
     const CSS: &str = include_str!("../../../ui/settings.css");
     const DISPATCH: &str = crate::APP_SOURCE;
 
+    #[test]
+    fn assistant_key_actions_align_with_settings_content_at_narrow_and_wide_sizes() {
+        let mut document = document().expect("settings artifact must decode");
+        document
+            .visible("page-assistant", true)
+            .expect("ARK AI page");
+        document
+            .text("assistant-api-key", "ark_1234••••".to_owned())
+            .expect("masked API key");
+
+        for viewport in [(760.0, 540.0), (820.0, 540.0), (960.0, 640.0)] {
+            let rect = |id| {
+                document
+                    .layout_box_by_id(id, viewport)
+                    .unwrap_or_else(|| panic!("missing {id} at {viewport:?}"))
+            };
+            let (group_x, _, group_w, _) = rect("assistant-api-key-actions");
+            let (field_x, _, field_w, _) = rect("assistant-api-key-field");
+            let (reset_x, _, reset_w, _) = rect("assistant-api-key-reset");
+            let (open_x, _, open_w, _) = rect("assistant-open");
+            let reset_right = reset_x + reset_w;
+            assert!(field_w > 0.0 && reset_w > 0.0 && open_w > 0.0);
+            assert!(
+                field_x + field_w <= reset_x + 0.5,
+                "key overlap at {viewport:?}"
+            );
+            assert!(
+                reset_right <= group_x + group_w + 0.5,
+                "key action overhang at {viewport:?}"
+            );
+            assert!(
+                (reset_right - (open_x + open_w)).abs() <= 0.5,
+                "key action must align with the next row at {viewport:?}"
+            );
+        }
+    }
+
     const PROJECTED_TEXT_IDS: &[&str] = &[
         "display-mode-slot-0",
         "display-mode-slot-1",
