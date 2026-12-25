@@ -2436,9 +2436,24 @@ enum Escalation {
     RespendBudget,
 }
 
-/// Decides [`Escalation`] from whether this surface generation was already reset.
-const fn escalation(already_reset_this_generation: bool) -> Escalation {
-    if already_reset_this_generation {
+/// Least time between two device resets. Pause, resume and failed flips each start a new surface
+/// generation, so the generation check alone lets every resume blank every screen. Within this window
+/// a repeat exhaustion re-spends the budget on the paced retry instead.
+const DEVICE_RESET_COOLDOWN: Duration = Duration::from_secs(30);
+
+thread_local! {
+    /// When the last device reset ran. Device-wide: a reset disables every plane of every output.
+    static LAST_DEVICE_RESET: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Decides [`Escalation`] from whether this surface generation was already reset, and how long ago
+/// the device was last reset (`None` when it never was).
+fn escalation(
+    already_reset_this_generation: bool,
+    since_last_device_reset: Option<Duration>,
+) -> Escalation {
+    let cooling = since_last_device_reset.is_some_and(|since| since < DEVICE_RESET_COOLDOWN);
+    if already_reset_this_generation || cooling {
         Escalation::RespendBudget
     } else {
         Escalation::ResetDevice
@@ -2736,12 +2751,17 @@ impl Drm {
     fn escalate_retry(&mut self, index: usize) {
         let generation = self.surfaces[index].generation;
         let reset_done = self.surfaces[index].escalated_generation == Some(generation);
-        if escalation(reset_done) == Escalation::RespendBudget {
+        let now = Instant::now();
+        let since_reset = LAST_DEVICE_RESET
+            .get()
+            .map(|at| now.saturating_duration_since(at));
+        if escalation(reset_done, since_reset) == Escalation::RespendBudget {
             // No second device reset for this generation. The budget goes back to the paced retry, so
             // the next exhaustion is paced too, not a full redraw on every pass.
             self.surfaces[index].retry_attempts = 0;
             return;
         }
+        LAST_DEVICE_RESET.set(Some(now));
         // The device reset disables every plane, so held frames of all outputs die with it.
         self.cancel_all_fence_watches();
         if let Err(error) = self.device.reset_state() {
@@ -6386,8 +6406,44 @@ mod escalation_tests {
 
     #[test]
     fn first_exhaustion_resets_the_device_and_later_ones_respend_the_budget() {
-        assert_eq!(escalation(false), Escalation::ResetDevice);
-        assert_eq!(escalation(true), Escalation::RespendBudget);
+        assert_eq!(escalation(false, None), Escalation::ResetDevice);
+        assert_eq!(escalation(true, None), Escalation::RespendBudget);
+    }
+
+    #[test]
+    fn a_new_generation_after_pause_does_not_reset_again_within_the_cooldown() {
+        // Resume starts a new generation; the device was reset moments ago, so no second blanking.
+        assert_eq!(
+            escalation(false, Some(Duration::from_secs(5))),
+            Escalation::RespendBudget
+        );
+        assert_eq!(
+            escalation(
+                false,
+                Some(DEVICE_RESET_COOLDOWN - Duration::from_millis(1))
+            ),
+            Escalation::RespendBudget
+        );
+    }
+
+    #[test]
+    fn a_reset_is_allowed_again_once_the_cooldown_has_passed() {
+        assert_eq!(
+            escalation(false, Some(DEVICE_RESET_COOLDOWN)),
+            Escalation::ResetDevice
+        );
+        assert_eq!(
+            escalation(false, Some(Duration::from_secs(3600))),
+            Escalation::ResetDevice
+        );
+    }
+
+    #[test]
+    fn the_same_generation_never_resets_twice_even_after_the_cooldown() {
+        assert_eq!(
+            escalation(true, Some(Duration::from_secs(3600))),
+            Escalation::RespendBudget
+        );
     }
 
     #[test]
