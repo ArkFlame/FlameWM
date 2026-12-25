@@ -396,7 +396,9 @@ impl ShellLoop {
                 // Fresh sample on purpose: the retry interval is measured from the failed
                 // projection, not from the tick entry that started it.
                 self.usage_projected_at = Some(Instant::now());
-                eprintln!("flamewm-shell: usage card projection failed (nonfatal): {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: usage card projection failed (nonfatal): {error:?}"
+                );
             }
         } else if minute_due {
             self.usage_projected_at = Some(now);

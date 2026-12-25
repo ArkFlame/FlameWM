@@ -63,17 +63,17 @@ pub(super) fn on_first_frame_deadline(state: &mut State, drm: &Rc<RefCell<Drm>>)
         None => "none".to_owned(),
     };
     let error = d.first_frame.last_error().unwrap_or("none").to_owned();
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: first frame not presented detail={reason} queued={queued} \
          presented={presented} crtc={crtc} elapsed={}ms last_render_error={error}",
         elapsed.as_millis()
     );
     if queued == 0 {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: nothing reached KMS (session or output unusable); giving the VT back"
         );
     } else {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: the flip was queued and never completed (black panel); giving the VT back"
         );
     }
@@ -148,11 +148,11 @@ pub(super) fn on_pageflip_stall(
         return TimeoutAction::Drop;
     }
     let driver = driver_name(&d.device);
-    eprintln!("flamewm-wayland: {}", stall_detail(&driver, crtc, elapsed));
+    flamewm_api::diag_eprintln!("flamewm-wayland: {}", stall_detail(&driver, crtc, elapsed));
     match action {
         StallAction::Ignore => TimeoutAction::Drop,
         StallAction::GiveUp => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: pageflip still stalled after {MAX_PAGEFLIP_RECOVERIES} recoveries; stopping"
             );
             stage_line(
@@ -166,12 +166,14 @@ pub(super) fn on_pageflip_stall(
         }
         StallAction::Recover => {
             d.surfaces[index].recoveries = recoveries + 1;
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: pageflip recovery {}/{MAX_PAGEFLIP_RECOVERIES} detail=reset_state",
                 recoveries + 1
             );
             if let Err(error) = d.device.reset_state() {
-                eprintln!("flamewm-wayland: pageflip recovery reset failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: pageflip recovery reset failed: {error}"
+                );
             }
             // The reset took every flip with it. Fence the generation of each surface: a late vblank of the
             // stalled flip must not present the repaint queued next, and the timers armed for the old
@@ -189,7 +191,7 @@ pub(super) fn on_pageflip_stall(
                 out.vrr_candidate = false;
                 out.vrr_exit_left = 0;
                 if let Err(error) = out.compositor.reset_state() {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-wayland: reset failed on {}: {error}",
                         out.output.name()
                     );
@@ -216,7 +218,7 @@ pub(super) fn on_primary_lost(state: &mut State, drm: &Rc<RefCell<Drm>>) {
     // No scanout device means no timeline importer: retire the protocol global so clients fall
     // back to implicit sync instead of binding a global whose device is gone.
     state.disable_drm_syncobj();
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: primary GPU removed and not back after the settle window; stopping"
     );
     stage_line(Stage::Drm, StageStatus::Fail, "primary_removed");
@@ -284,7 +286,7 @@ pub(super) fn on_drm_event(
             }
             // smithay's notifier returns PostAction::Continue even for DrmEvent::Error, so a
             // log-only handler spins. One structured line, then silence until activation.
-            eprintln!("flamewm-wayland: drm error quiesced: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: drm error quiesced: {error}");
             stage_line(Stage::Drm, StageStatus::Fail, "drm_error_quiesced");
             if let Some(token) = d.drm_event_token.take() {
                 d.handle.remove(token);
@@ -314,7 +316,7 @@ fn finish_activation(state: &mut State, drm: &Rc<RefCell<Drm>>) {
     {
         let mut d = drm.borrow_mut();
         if let Err(error) = d.rearm_drm_notifier(drm) {
-            eprintln!("flamewm-wayland: drm notifier re-arm failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: drm notifier re-arm failed: {error}");
         }
         d.arm_first_frame_deadline(drm);
     }
@@ -339,7 +341,9 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                     if kind.needs_ack()
                         && let Err(error) = d.session.ack_pause(major, minor)
                     {
-                        eprintln!("flamewm-wayland: pause ack {major}:{minor} failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-wayland: pause ack {major}:{minor} failed: {error}"
+                        );
                     }
                     return;
                 }
@@ -358,7 +362,9 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 if kind.needs_ack()
                     && let Err(error) = d.session.ack_pause(major, minor)
                 {
-                    eprintln!("flamewm-wayland: pause ack {major}:{minor} failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: pause ack {major}:{minor} failed: {error}"
+                    );
                 }
                 drop_capture_for_pause(state);
                 if kind == PauseKind::Gone {
@@ -387,7 +393,7 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 match kept_fd_resume(&mut d, state, drm) {
                     Ok(()) => true,
                     Err(error) => {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: session resume without a new fd failed: {error}"
                         );
                         false
@@ -454,7 +460,9 @@ fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
     let handle = {
         let mut d = drm.borrow_mut();
         if let Err(error) = d.rearm_drm_notifier(drm) {
-            eprintln!("flamewm-wayland: drm notifier re-arm after failed resume failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: drm notifier re-arm after failed resume failed: {error}"
+            );
         }
         if let Some(token) = d.kept_fd_token.take() {
             d.handle.remove(token);
@@ -462,7 +470,7 @@ fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
         d.handle.clone()
     };
     let Some(delay) = kept_fd_retry_delay(failed) else {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: ERROR session resume failed {failed} times on the kept fd; the display stays \
              paused until a VT switch back to this session delivers a resume"
         );
@@ -476,14 +484,16 @@ fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
     }) {
         Ok(token) => {
             drm.borrow_mut().kept_fd_token = Some(token);
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: session resume retry in {}ms detail=kept-fd attempt={}",
                 delay.as_millis(),
                 failed + 1
             );
         }
         Err(error) => {
-            eprintln!("flamewm-wayland: session resume retry could not be armed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: session resume retry could not be armed: {error}"
+            );
         }
     }
 }
@@ -501,20 +511,20 @@ fn on_kept_fd_retry(state: &mut State, drm: &Rc<RefCell<Drm>>, failed: u32) {
             return;
         }
         if !d.session.is_active() {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: session resume retry attempt={attempt} skipped: session not active"
             );
             return;
         }
         match kept_fd_resume(&mut d, state, drm) {
             Ok(()) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: session resumed detail=kept-fd retry attempt={attempt}"
                 );
                 true
             }
             Err(error) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: session resume retry attempt={attempt} failed: {error}"
                 );
                 false
@@ -1386,7 +1396,9 @@ fn arm_throttle_recheck(
         Ok(token) => THROTTLE_RECHECKS.with(|cell| {
             cell.borrow_mut().insert(crtc, (token, due, generation));
         }),
-        Err(error) => eprintln!("flamewm-wayland: covered callback recheck unavailable: {error}"),
+        Err(error) => flamewm_api::diag_eprintln!(
+            "flamewm-wayland: covered callback recheck unavailable: {error}"
+        ),
     }
 }
 

@@ -957,17 +957,21 @@ pub fn init_with_render_node(
     invalidate_cache();
     clear_feedback_snapshot();
     if let Err(error) = renderer.bind_wl_display(&state.display) {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: dmabuf egl bind unavailable ({error}); EGL clients fall back to wl_shm"
         );
     }
     let formats = filter_formats(renderer.dmabuf_formats());
     let Some(device) = main_device(renderer) else {
-        eprintln!("flamewm-wayland: dmabuf global skipped: renderer has no render node");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: dmabuf global skipped: renderer has no render node"
+        );
         return;
     };
     if formats.is_empty() {
-        eprintln!("flamewm-wayland: dmabuf global skipped: renderer imports no RGB formats");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: dmabuf global skipped: renderer imports no RGB formats"
+        );
         return;
     }
     let count = formats.len();
@@ -978,10 +982,14 @@ pub fn init_with_render_node(
                 .dmabuf_state
                 .create_global_with_default_feedback::<State>(&state.display, &feedback);
             state.dmabuf_global = Some(global);
-            eprintln!("flamewm-wayland: dmabuf global zwp_linux_dmabuf_v1 formats={count}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: dmabuf global zwp_linux_dmabuf_v1 formats={count}"
+            );
         }
         Err(error) => {
-            eprintln!("flamewm-wayland: dmabuf feedback unavailable ({error}); no dmabuf global");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: dmabuf feedback unavailable ({error}); no dmabuf global"
+            );
         }
     }
 }
@@ -1010,11 +1018,13 @@ pub fn refresh_feedback_with_render_node(
     };
     let formats = filter_formats(renderer.dmabuf_formats());
     let Some(device) = main_device(renderer) else {
-        eprintln!("flamewm-wayland: dmabuf feedback refresh skipped: renderer has no render node");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: dmabuf feedback refresh skipped: renderer has no render node"
+        );
         return;
     };
     if formats.is_empty() {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: dmabuf feedback refresh skipped: renderer imports no RGB formats"
         );
         return;
@@ -1025,7 +1035,7 @@ pub fn refresh_feedback_with_render_node(
             state.dmabuf_state.set_default_feedback(global, &feedback);
         }
         Err(error) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: dmabuf feedback refresh failed ({error}); keeping previous feedback"
             );
         }
@@ -1078,7 +1088,7 @@ pub fn settle_import(renderer: &mut GlowRenderer, dmabuf: &Dmabuf, notifier: Imp
             let _ = notifier.successful::<State>();
         }
         Err(error) => {
-            eprintln!("flamewm-wayland: dmabuf import rejected: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: dmabuf import rejected: {error}");
             notifier.failed();
         }
     }
@@ -1150,7 +1160,9 @@ pub fn settle_cross_gpu(
             Ok(())
         }
         Err(error) => {
-            eprintln!("flamewm-wayland: cross-gpu dmabuf import failed, trying glow: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: cross-gpu dmabuf import failed, trying glow: {error}"
+            );
             Err(notifier)
         }
     }

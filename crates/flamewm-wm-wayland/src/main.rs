@@ -178,7 +178,7 @@ fn main() {
     // A flag-only run exits 0 and needs none of the session log, signal handlers, panic hook,
     // allocator tuning or logger below.
     if capabilities {
-        print!("{}", capabilities_text());
+        flamewm_api::diag_print!("{}", capabilities_text());
         return;
     }
     let fallback = fallback_log_path(getuid().as_raw());
@@ -204,15 +204,15 @@ fn main() {
         std::process::exit(probe::run());
     }
     match run() {
-        Ok(0) => eprintln!("{}", startup_diag::exit_text(0, "event_loop_ended")),
+        Ok(0) => flamewm_api::diag_eprintln!("{}", startup_diag::exit_text(0, "event_loop_ended")),
         Ok(code) => {
-            eprintln!("{}", startup_diag::exit_text(code, "startup_code"));
+            flamewm_api::diag_eprintln!("{}", startup_diag::exit_text(code, "startup_code"));
             abort_startup(&format!("startup aborted: exit code {code}"));
             std::process::exit(code);
         }
         Err(error) => {
-            eprintln!("flamewm-wayland: {error}");
-            eprintln!(
+            flamewm_api::diag_eprintln!("flamewm-wayland: {error}");
+            flamewm_api::diag_eprintln!(
                 "{}",
                 startup_diag::exit_text(1, &format!("startup_error {error}"))
             );
@@ -254,7 +254,7 @@ fn report_render_acceleration() {
     let requested = control::startup_settings().map_or(RenderAcceleration::Cpu, |settings| {
         RenderAcceleration::from_setting(&settings.render_acceleration)
     });
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "FLAMEWM_RENDER_ACCELERATION {} pixel-backends=x11-only",
         requested.as_setting()
     );
@@ -264,7 +264,9 @@ fn report_render_acceleration() {
 /// the operator loses, then returns the error so `main` still exits 1 with the same message.
 fn fatal_stage(stage: &str, blast_radius: &str, error: impl std::fmt::Display) -> Box<dyn Error> {
     let cause = error.to_string();
-    eprintln!("FLAMEWM-WAYLAND-FATAL stage={stage} cause={cause} blast_radius={blast_radius}");
+    flamewm_api::diag_eprintln!(
+        "FLAMEWM-WAYLAND-FATAL stage={stage} cause={cause} blast_radius={blast_radius}"
+    );
     cause.into()
 }
 
@@ -282,7 +284,7 @@ fn guard_startup<T>(subsystem: &'static str, operation: impl FnOnce() -> T) -> O
     match guard(subsystem, operation) {
         Ok(value) => Some(value),
         Err(failure) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: {subsystem} panicked ({}); continuing without it",
                 failure.cause
             );
@@ -341,11 +343,13 @@ fn run() -> Result<i32, Box<dyn Error>> {
         match choose_provider(DisplayProtocol::Wayland, graphics_request.as_deref(), false) {
             Ok(provider) => provider,
             Err(error) => {
-                eprintln!("flamewm-wayland: {error}; using the default graphics provider");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: {error}; using the default graphics provider"
+                );
                 choose_provider(DisplayProtocol::Wayland, None, false)?
             }
         };
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "FLAMEWM_RENDER_PROVIDER {} (real GL driver reported as FLAMEWM_GL_RENDERER)",
         graphics.name()
     );
@@ -364,13 +368,13 @@ fn run() -> Result<i32, Box<dyn Error>> {
     if let Some(requested) = requested
         && !matches!(requested, "drm" | "native" | "winit" | "nested")
     {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: unknown FLAMEWM_WAYLAND_BACKEND={requested}, using {}",
             backend.name()
         );
     }
     if native_unavailable_falls_back(backend, cfg!(feature = "drm")) {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: the native backend needs a build with `--features drm`; falling back to nested"
         );
     }
@@ -378,7 +382,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // Shell priority, KWin-style: this thread runs the compositor and libinput, so it asks for
     // real-time through RealtimeKit and degrades rung by rung. Children reset their own priority
     // in `State::spawn`. A refusal is reported in this one line and never fails startup.
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "{}",
         flamewm_integrations_linux::realtime::boost_shell_thread().line()
     );
@@ -451,7 +455,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
     if let Some(Err(error)) =
         guard_startup("control", || control::install(&mut state, status_publisher))
     {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "FLAMEWM-WAYLAND-DEGRADED stage=control cause={error} blast_radius=shell control API unavailable; windows, keys and the socket keep working"
         );
     }
@@ -471,7 +475,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
             Err(error) if error.cause.contains(DRM_MASTER_BUSY) => {
                 // Another compositor owns the panel. Nested would only be a second attempt on the same
                 // seat, so exit with a distinct code and let the session wrapper fall through.
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: {error}; DRM master held elsewhere, exiting with code {EXIT_DRM_MASTER_BUSY}"
                 );
                 return Ok(EXIT_DRM_MASTER_BUSY);
@@ -482,7 +486,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                 // so it exits with a distinct code instead of hiding behind a headless compositor.
                 match choose_native_fallback(NativeAvailability::from_failed_stage(&error.stage)) {
                     NativeFallbackDecision::ExitWithCode(code) => {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: {error}; no logind seat, exiting with code {code}"
                         );
                         return Ok(code);
@@ -490,7 +494,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     NativeFallbackDecision::KeepNative | NativeFallbackDecision::NestedWinit => {
                         // The session wrapper owns the native -> nested -> x11 chain; a second,
                         // silent chain here could attach to an unrelated display or run headless.
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: {error}; native backend failed, exiting so the wrapper chooses the next backend"
                         );
                         return Err(format!("native backend failed: {error}").into());
@@ -534,7 +538,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
             .display
             .insert_client(client, Arc::new(ClientState::default()))
         {
-            eprintln!("flamewm-wayland: client rejected: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: client rejected: {error}");
         }
     })?;
     let display = Rc::new(RefCell::new(display));
@@ -568,7 +572,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
             let detail = xwayland_unavailable_detail(&error);
             stage_line(Stage::Xwayland, StageStatus::Fail, &detail);
             append_xwayland_unavailable_record(&backend_failure_log_path(), &detail);
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: XWayland unavailable ({error}); continuing without X11 clients"
             );
             state.autostart.clear();
@@ -607,7 +611,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     return TimeoutAction::Drop;
                 }
                 if !take_attempt(&mut attempts, DUMP_MAX_ATTEMPTS) {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "FLAMEWM_WAYLAND_DUMP: no frame written after {DUMP_MAX_ATTEMPTS} attempts; giving up"
                     );
                     return TimeoutAction::Drop;
@@ -647,7 +651,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                 if !begun {
                     begun = state.script_drag_begin(x0, y0);
                     if !begun {
-                        eprintln!("SCRIPT_DRAG no titlebar at ({x0},{y0})");
+                        flamewm_api::diag_eprintln!("SCRIPT_DRAG no titlebar at ({x0},{y0})");
                         return TimeoutAction::Drop;
                     }
                     captures_at_start = render::backdrop_captures();
@@ -660,7 +664,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                 state.request_redraw();
                 if step >= steps {
                     state.grab = None;
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "SCRIPT_DRAG steps={steps} planned_ms={total} elapsed_ms={} backdrop_captures={} {}",
                         began_at.elapsed().as_millis(),
                         render::backdrop_captures() - captures_at_start,
@@ -691,7 +695,9 @@ fn run() -> Result<i32, Box<dyn Error>> {
             Timer::from_duration(Duration::from_millis(start)),
             move |_, (), state| {
                 if !take_attempt(&mut budget, SCRIPT_MOVE_MAX_TICKS) {
-                    eprintln!("SCRIPT_MOVE done ticks={SCRIPT_MOVE_MAX_TICKS} (budget spent)");
+                    flamewm_api::diag_eprintln!(
+                        "SCRIPT_MOVE done ticks={SCRIPT_MOVE_MAX_TICKS} (budget spent)"
+                    );
                     return TimeoutAction::Drop;
                 }
                 let leg = tick / steps;
@@ -723,7 +729,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                         StageStatus::Fail,
                         "no_client_before_deadline",
                     );
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-wayland: no desktop after {CONTENT_DEADLINE_MS}ms \
                          (XWayland never became ready); giving the VT back"
                     );

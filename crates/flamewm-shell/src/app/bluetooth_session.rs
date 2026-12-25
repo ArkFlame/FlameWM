@@ -25,7 +25,7 @@ impl ShellLoop {
         let shown = {
             let mut agent = agent.borrow_mut();
             if let Err(error) = agent.expire_due() {
-                eprintln!("flamewm-shell: bluetooth expiry failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: bluetooth expiry failed: {error}");
             }
             let label =
                 |kind: &PromptKind| kind.clone().with_device(agent.device_label(kind.device()));
@@ -82,7 +82,9 @@ impl ShellLoop {
             let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
             if let Err(error) = runtime.set_popup_backdrop(self.surfaces.bluetooth, Some(percents))
             {
-                eprintln!("flamewm-shell: bluetooth backdrop failed (nonfatal): {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: bluetooth backdrop failed (nonfatal): {error:?}"
+                );
             }
         }
         runtime.with_document(self.surfaces.bluetooth, |document| {
@@ -186,6 +188,6 @@ impl ShellLoop {
 
 fn report(result: Result<bool, flamewm_api::FlameError>) {
     if let Err(error) = result {
-        eprintln!("flamewm-shell: bluetooth answer failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm-shell: bluetooth answer failed: {error}");
     }
 }

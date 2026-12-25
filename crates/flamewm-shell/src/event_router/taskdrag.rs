@@ -36,7 +36,7 @@ impl ShellLoop {
     pub(crate) fn drain_shortcut_results(&mut self) {
         while let Ok((app_id, result)) = self.shortcut_results.1.try_recv() {
             if let Some(line) = shortcut_failure_line(&app_id, &result) {
-                eprintln!("{line}");
+                flamewm_api::diag_eprintln!("{line}");
             }
         }
     }
@@ -287,7 +287,7 @@ impl ShellLoop {
                             drag.app_id.clone(),
                             self.shortcut_results.0.clone(),
                         ) {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-shell: create desktop shortcut for {}: {error}",
                                 drag.app_id.as_str()
                             );
@@ -410,7 +410,9 @@ impl ShellLoop {
                 // The document may be partly written; forget the shown marker
                 // so the next motion retries the write instead of trusting it.
                 self.task_insert_marker = None;
-                eprintln!("flamewm-shell: task insertion marker projection failed: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: task insertion marker projection failed: {error:?}"
+                );
             }
         }
     }

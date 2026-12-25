@@ -308,7 +308,7 @@ fn record_tray_unavailable(cause: impl std::fmt::Display) {
         true,
     );
     if let Err(error) = append_record(&log, &record) {
-        eprintln!("flamewm-shell: tray failure record write failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm-shell: tray failure record write failed: {error}");
     }
 }
 
@@ -375,7 +375,7 @@ impl TrayHost {
                 let startup = TrayStartup::WatcherUnavailable(error.message);
                 if let Some(cause) = tray_degrade_cause(&startup) {
                     record_tray_unavailable(&cause);
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-shell: StatusNotifier tray disabled (no tray items): {cause}"
                     );
                 }

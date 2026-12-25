@@ -62,25 +62,25 @@ fn signal_worker() -> &'static SyncSender<SignalRequest> {
                                 Ok(Some(_)) => {}
                                 Ok(None) => {
                                     let reaped = reap_after_kill(&mut child, KILL_REAP_LIMIT);
-                                    eprintln!(
+                                    flamewm_api::diag_eprintln!(
                                         "flamewm-wayland: {} still running after {SIGNAL_DEADLINE:?}; {}",
                                         request.program,
                                         if reaped { "killed" } else { "abandoned" }
                                     );
                                 }
                                 Err(error) => {
-                                    eprintln!("flamewm-wayland: {} {error}", request.program);
+                                    flamewm_api::diag_eprintln!("flamewm-wayland: {} {error}", request.program);
                                 }
                             }
                         }
                         Err(error) => {
-                            eprintln!("flamewm-wayland: spawn {} failed: {error}", request.program);
+                            flamewm_api::diag_eprintln!("flamewm-wayland: spawn {} failed: {error}", request.program);
                         }
                     }
                 }
             });
         if let Err(error) = started {
-            eprintln!("flamewm-wayland: signal worker unavailable: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: signal worker unavailable: {error}");
         }
         sender
     })
@@ -108,7 +108,7 @@ fn priority_worker() -> &'static SyncSender<PriorityRequest> {
                     if let Err(error) =
                         flamewm_integrations_linux::realtime::reset_child_priority(request.pid)
                     {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: {} priority not reset: {error}",
                             request.program
                         );
@@ -116,7 +116,7 @@ fn priority_worker() -> &'static SyncSender<PriorityRequest> {
                 }
             });
         if let Err(error) = started {
-            eprintln!("flamewm-wayland: priority worker unavailable: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: priority worker unavailable: {error}");
         }
         sender
     })
@@ -131,12 +131,14 @@ fn queue_priority_reset(program: &str, pid: u32) {
     };
     match priority_worker().try_send(request) {
         Ok(()) => {}
-        Err(TrySendError::Full(dropped)) => eprintln!(
+        Err(TrySendError::Full(dropped)) => flamewm_api::diag_eprintln!(
             "flamewm-wayland: priority queue full ({PRIORITY_QUEUE_CAP}); {} priority not reset",
             dropped.program
         ),
         Err(TrySendError::Disconnected(_)) => {
-            eprintln!("flamewm-wayland: priority queue unavailable; {program} priority not reset");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: priority queue unavailable; {program} priority not reset"
+            );
         }
     }
 }
@@ -214,7 +216,7 @@ impl State {
         // bound of live children (every one costs a pidfd watch and an entry swept on each spawn).
         if self.children.borrow().len() >= MAX_LIVE_CHILDREN {
             let detail = format!("{MAX_LIVE_CHILDREN} programs are already running");
-            eprintln!("flamewm-wayland: spawn {program} refused: {detail}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: spawn {program} refused: {detail}");
             self.notify_launch_failure(program, &detail);
             cancel_feedback(startup_id);
             return;
@@ -271,7 +273,7 @@ impl State {
                 });
             }
             Err(error) => {
-                eprintln!("flamewm-wayland: spawn {program} failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: spawn {program} failed: {error}");
                 self.notify_launch_failure(program, &error.to_string());
                 cancel_feedback(startup_id);
             }
@@ -295,7 +297,9 @@ impl State {
                     .map_err(|error| error.to_string())
             });
         if let Err(error) = watched {
-            eprintln!("flamewm-wayland: child {pid:?} exit is not watched: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: child {pid:?} exit is not watched: {error}"
+            );
             // No pidfd wake-up will fire for this child; reap the ones already gone now, and
             // the next spawn sweeps the rest.
             self.reap_children();
@@ -313,7 +317,9 @@ impl State {
             socket: self.socket_name.clone(),
         };
         if let Err(error) = signal_worker().try_send(request) {
-            eprintln!("flamewm-wayland: launch failure for {program} not shown: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: launch failure for {program} not shown: {error}"
+            );
         }
     }
 
@@ -337,7 +343,9 @@ impl State {
             ),
             move |_, (), state: &mut State| {
                 if flamewm_applications::launch_watch::OPENED_WINDOWS.count() <= baseline {
-                    eprintln!("flamewm-wayland: {program} exited without opening a window");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: {program} exited without opening a window"
+                    );
                     state.notify_launch_failure(
                         &program,
                         flamewm_applications::launch_watch::WINDOWLESS_DETAIL,
@@ -348,7 +356,7 @@ impl State {
             },
         );
         if let Err(error) = watched {
-            eprintln!("flamewm-wayland: launch window not watched: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: launch window not watched: {error}");
         }
     }
 
@@ -370,13 +378,13 @@ impl State {
         match signal_worker().try_send(request) {
             Ok(()) => {}
             Err(TrySendError::Full(dropped)) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: signal queue full ({SIGNAL_QUEUE_CAP}); dropped {}",
                     dropped.program
                 );
             }
             Err(TrySendError::Disconnected(_)) => {
-                eprintln!("flamewm-wayland: signal queue unavailable");
+                flamewm_api::diag_eprintln!("flamewm-wayland: signal queue unavailable");
             }
         }
     }

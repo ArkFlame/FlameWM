@@ -137,7 +137,9 @@ impl GpuPool {
         match self.gpus.single_renderer(&node) {
             Ok(renderer) => ImportDma::dmabuf_formats(&renderer).into_iter().collect(),
             Err(error) => {
-                eprintln!("flamewm-wayland: multi_gpu render formats unavailable: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: multi_gpu render formats unavailable: {error:?}"
+                );
                 Vec::new()
             }
         }
@@ -330,7 +332,9 @@ impl GpuRuntime {
                 nodes_cover(&present, render, output)
             }
             Err(error) => {
-                eprintln!("flamewm-wayland: multi_gpu health enumeration failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: multi_gpu health enumeration failed: {error}"
+                );
                 false
             }
         }
@@ -342,7 +346,7 @@ impl GpuRuntime {
     pub(crate) fn note_offload_failure(&mut self, now: Instant) -> u64 {
         let delay = self.backoff.record_failure(now);
         let generation = self.invalidate();
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: multi_gpu offload failure generation={generation} failures={} retry_in_ms={}",
             self.backoff.failures(),
             delay.as_millis()
@@ -538,14 +542,16 @@ pub(crate) fn refresh(
     }
     match GpuRuntime::build(session, seat, output, output_gbm, &caps, selection) {
         Ok((built, taken)) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: multi_gpu pool built generation={}",
                 built.generation()
             );
             *runtime = built;
             *nodes = taken;
         }
-        Err(error) => eprintln!("flamewm-wayland: multi_gpu pool unavailable: {error}"),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("flamewm-wayland: multi_gpu pool unavailable: {error}")
+        }
     }
 }
 

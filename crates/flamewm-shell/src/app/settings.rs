@@ -229,7 +229,9 @@ impl ShellLoop {
         }
         if let Some(zone) = desired {
             if !flamewm_shell::weather_auto::apply_time_zone(&zone) {
-                eprintln!("flamewm-shell: time zone not applied (zone file missing or invalid)");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: time zone not applied (zone file missing or invalid)"
+                );
                 return;
             }
             self.auto_time_zone_applied = Some(zone);
@@ -282,7 +284,9 @@ impl ShellLoop {
         };
         match result {
             Ok(fix) => self.apply_auto_fix(fix),
-            Err(error) => eprintln!("flamewm-shell: automatic location unavailable: {error:?}"),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-shell: automatic location unavailable: {error:?}"
+            ),
         }
     }
 

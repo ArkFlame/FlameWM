@@ -46,7 +46,7 @@ impl CursorThemeSync {
             self.error_log.clear();
         } else if self.error_log.should_emit(&errors.join("; ")) {
             for error in errors {
-                eprintln!("flamewm-shell: cursor theme reload failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: cursor theme reload failed: {error}");
             }
         }
     }

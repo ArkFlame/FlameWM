@@ -324,7 +324,9 @@ pub fn install(
                             service.power_sysfs.borrow_mut().set_event_driven(false);
                         }
                         if let Err(error) = insert_power_fallback(&state.loop_handle) {
-                            eprintln!("flamewm-wayland: battery fallback timer failed: {error}");
+                            flamewm_api::diag_eprintln!(
+                                "flamewm-wayland: battery fallback timer failed: {error}"
+                            );
                         }
                         return Ok(PostAction::Remove);
                     }

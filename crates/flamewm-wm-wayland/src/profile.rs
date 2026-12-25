@@ -94,28 +94,28 @@ pub(crate) fn install_compose_dump(handle: &LoopHandle<'static, State>) {
             let report = report_window();
             if report.is_empty() {
                 // A fully parked loop records no spans: the window is all wait, which is the win.
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "FLAMEWM-WAYLAND-COMPOSE tick={ticks} window=1000ms \
                      share=wait:100.0 (no spans: no subsystem ran)"
                 );
             } else {
-                eprintln!("FLAMEWM-WAYLAND-COMPOSE tick={ticks} window=1000ms");
-                eprint!("{report}");
+                flamewm_api::diag_eprintln!("FLAMEWM-WAYLAND-COMPOSE tick={ticks} window=1000ms");
+                flamewm_api::diag_eprint!("{report}");
             }
             // Frames painted in this window and their per-stage split (elements, draw, submit,
             // callbacks), then reset so the next line covers only the next second.
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "FLAMEWM-WAYLAND-FRAMES tick={ticks} {}",
                 crate::render::stage_timers::report()
             );
             crate::render::stage_timers::reset();
             // The pointer path of the same second: motion coalescing, paint kinds and plane moves.
             let cursor = state.cursors.path().label();
-            eprintln!("{}", crate::pointer_stats::take().line(ticks, cursor));
+            flamewm_api::diag_eprintln!("{}", crate::pointer_stats::take().line(ticks, cursor));
             // Import-cache composition of the same second: hits, misses and cross-GPU imports.
             let (hits, misses, cross_gpu) = crate::dmabuf::take_import_cache_stats();
             if std::env::var_os("FLAMEWM_WAYLAND_DMABUF").is_some() {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "FLAMEWM-WAYLAND-DMABUF tick={ticks} hits={hits} misses={misses} cross_gpu={cross_gpu}"
                 );
             }
@@ -123,7 +123,7 @@ pub(crate) fn install_compose_dump(handle: &LoopHandle<'static, State>) {
         },
     );
     if inserted.is_err() {
-        eprintln!("flamewm-wayland: compose dump timer unavailable");
+        flamewm_api::diag_eprintln!("flamewm-wayland: compose dump timer unavailable");
     }
 }
 

@@ -46,7 +46,7 @@ pub fn backdrop_trace(message: std::fmt::Arguments<'_>) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ENABLED.get_or_init(|| std::env::var_os("FLAMEWM_DEBUG_BACKDROP").is_some_and(|v| v == "1"))
     {
-        eprintln!("debug backdrop {message}");
+        flamewm_api::diag_eprintln!("debug backdrop {message}");
     }
 }
 

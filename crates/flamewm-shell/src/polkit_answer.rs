@@ -153,7 +153,7 @@ pub fn finish_and_dismiss(
     outcome: AuthOutcome,
 ) {
     if let Err(error) = agent.borrow_mut().finish(cookie, outcome) {
-        eprintln!("flamewm-shell: polkit reply failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm-shell: polkit reply failed: {error}");
     }
     dialog
         .borrow_mut()
@@ -290,7 +290,9 @@ fn attach(
             let step = match drive(pipe, &mut conversation) {
                 Ok(step) => step,
                 Err(error) => {
-                    eprintln!("flamewm-shell: polkit helper read failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: polkit helper read failed: {error}"
+                    );
                     finish_helper(pipe, &callback_auth, AuthOutcome::Failed, true, &settle);
                     return FdAction::Remove;
                 }
@@ -360,7 +362,9 @@ fn retry_later(reactor: &ReactorHandle, waiting: Waiting, delay: Duration) -> io
             match helper.retry() {
                 Ok(HelperStart::Ready(pipe)) => {
                     if let Err(error) = attach(&handle, pipe, &auth, job) {
-                        eprintln!("flamewm-shell: polkit helper attach failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: polkit helper attach failed: {error}"
+                        );
                         fail_connecting(&auth, &settle);
                     }
                 }
@@ -372,12 +376,16 @@ fn retry_later(reactor: &ReactorHandle, waiting: Waiting, delay: Duration) -> io
                         job,
                     };
                     if let Err(error) = retry_later(&handle, next, delay) {
-                        eprintln!("flamewm-shell: polkit helper retry failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: polkit helper retry failed: {error}"
+                        );
                         fail_connecting(&auth, &settle);
                     }
                 }
                 Err(error) => {
-                    eprintln!("flamewm-shell: polkit helper connect failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: polkit helper connect failed: {error}"
+                    );
                     fail_connecting(&auth, &settle);
                 }
             }
@@ -427,7 +435,7 @@ fn finish_helper(
 pub fn cancel_active(agent: &Rc<RefCell<PolkitAgent>>, dialog: &Rc<RefCell<PolkitDialog>>) -> bool {
     cancel_with(dialog, |cookie, outcome| {
         if let Err(error) = agent.borrow_mut().finish(cookie, outcome) {
-            eprintln!("flamewm-shell: polkit cancel reply failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-shell: polkit cancel reply failed: {error}");
         }
     })
 }

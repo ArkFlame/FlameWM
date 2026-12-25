@@ -39,7 +39,9 @@ impl Service {
     /// Alt+Super+D: flips `dock.autoHide` through the same settings path as the X11 flush.
     pub fn toggle_dock_auto_hide(&self) {
         if let Err(error) = self.host.borrow_mut().toggle_dock_auto_hide() {
-            eprintln!("flamewm-wayland: dock auto-hide toggle was not applied: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: dock auto-hide toggle was not applied: {error:?}"
+            );
         }
     }
 
@@ -67,7 +69,9 @@ impl Service {
         self.backlight.borrow().set_queued(false);
         self.backlight.borrow().clear_observed_generation();
         if let Err(error) = applied {
-            eprintln!("flamewm-wayland: brightness key {key:?} was not applied: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: brightness key {key:?} was not applied: {error:?}"
+            );
             // The pre-key refresh may still have observed a real level change.
             self.publish_system();
             return;
@@ -108,7 +112,9 @@ impl Service {
     pub fn media_audio_key(&self, key: MediaAudioKey) {
         let cap = volume_cap(&self.host.borrow().settings_snapshot());
         if let Err(error) = self.host.borrow_mut().media_audio_key(key, cap) {
-            eprintln!("flamewm-wayland: audio key {key:?} was not applied: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: audio key {key:?} was not applied: {error:?}"
+            );
         }
     }
 
@@ -143,10 +149,14 @@ impl Service {
         let snapshot = {
             let mut network = self.network.borrow_mut();
             if let Err(error) = network.on_ready() {
-                eprintln!("flamewm-wayland: NetworkManager dispatch failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: NetworkManager dispatch failed: {error}"
+                );
             }
             if let Err(error) = network.reconcile() {
-                eprintln!("flamewm-wayland: NetworkManager reconcile failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: NetworkManager reconcile failed: {error}"
+                );
             }
             network.snapshot()
         };
@@ -197,7 +207,7 @@ impl Service {
         let revision = {
             let bluetooth = self.bluetooth.borrow();
             if let Err(error) = bluetooth.on_ready() {
-                eprintln!("flamewm-wayland: bluetooth dispatch failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: bluetooth dispatch failed: {error}");
             }
             bluetooth.revision()
         };

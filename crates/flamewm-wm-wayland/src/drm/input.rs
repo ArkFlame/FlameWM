@@ -259,7 +259,9 @@ where
                 // The VT-switch branch never reaches `process_input`, so note the key here.
                 state.note_input_activity();
                 if let Err(error) = drm.borrow_mut().session.change_vt(vt) {
-                    eprintln!("flamewm-wayland: VT switch to {vt} failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: VT switch to {vt} failed: {error}"
+                    );
                 }
             } else {
                 state.process_input::<B>(InputEvent::Keyboard { event });
@@ -392,7 +394,7 @@ pub(super) fn apply_pointer_controls(device: &mut Device, controls: &PointerCont
                 device.config_accel_set_profile(profile),
             );
         } else {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: device does not offer the {profile:?} acceleration profile; \
                  keeping its current one"
             );
@@ -463,7 +465,7 @@ fn apply_scroll_method(device: &mut Device, two_finger: bool) {
 /// Logs a libinput configuration failure. A success is silent.
 fn log_config(what: &str, result: DeviceConfigResult) {
     if let Err(error) = result {
-        eprintln!("flamewm-wayland: libinput {what} not applied: {error:?}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: libinput {what} not applied: {error:?}");
     }
 }
 

@@ -50,13 +50,13 @@ pub fn init(
             if inserted.is_ok() {
                 CLIENT_GONE_WAKE.with(|slot| *slot.borrow_mut() = Some(ping));
             } else {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: client-gone wake not registered; idle inhibit may outlive a dead client"
                 );
             }
         }
         Err(error) => {
-            eprintln!("flamewm-wayland: client-gone wake not created: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: client-gone wake not created: {error}");
         }
     }
     IdleNotifierState::new(display, loop_handle)

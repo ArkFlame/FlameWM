@@ -187,7 +187,7 @@ impl State {
             // A refused map leaves the layer in no map: its tag still moves to the primary, and the
             // log names the surface so the lost panel is visible rather than silent.
             if let Err(error) = layer_map_for_output(&primary).map_layer(&layer) {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: layer surface {} left unmapped after {name} was removed: {error}",
                     layer.namespace()
                 );
@@ -403,7 +403,7 @@ impl State {
             crate::presentation_scale::logical_output_size((mode.size.w, mode.size.h), percent);
         self.output_size = (w, h).into();
         self.bump_stamp_generation();
-        eprintln!("flamewm-wayland: output scale {percent}% (logical {w}x{h})");
+        flamewm_api::diag_eprintln!("flamewm-wayland: output scale {percent}% (logical {w}x{h})");
         crate::presentation_scale::notify_scale_change(self, &before);
         self.request_redraw();
         true

@@ -118,13 +118,15 @@ impl HelperSurfaces {
         if let Some(surface) = self.close_handle() {
             let _span = crate::runtime::shell_span("shell.quick.close/ungrab/unmap").start();
             if let Err(error) = close_helper(runtime, surface) {
-                eprintln!("flamewm-quick-control: popup close during shutdown failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-quick-control: popup close during shutdown failed: {error}"
+                );
                 first_error = Some(UiBackendError::Renderer(error.to_string()));
             }
         }
         for surface in self.handles.iter_mut().filter_map(Option::take) {
             if let Err(error) = runtime.destroy(surface) {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-quick-control: surface destroy during shutdown failed: {error:?}"
                 );
                 if first_error.is_none() {
@@ -167,12 +169,12 @@ pub fn poll_supervisor_nonfatal(supervisor: &mut QuickControlSupervisor) {
     match supervisor.poll() {
         Ok(_) => {}
         Err(SupervisorError::RestartBudgetExhausted) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-shell: quick-control restart budget exhausted; continuing without helper"
             );
         }
         Err(error) => {
-            eprintln!("flamewm-shell: quick-control poll: {error}");
+            flamewm_api::diag_eprintln!("flamewm-shell: quick-control poll: {error}");
         }
     }
 }
@@ -197,7 +199,7 @@ pub fn open_via_supervisor_nonfatal(
         dock,
         scope: None,
     }) {
-        eprintln!("flamewm-shell: quick-control open failed (nonfatal): {error}");
+        flamewm_api::diag_eprintln!("flamewm-shell: quick-control open failed (nonfatal): {error}");
     }
 }
 
@@ -210,7 +212,9 @@ pub fn open_via_supervisor_scoped_nonfatal(
     match supervisor.open_scoped(request, scope) {
         Ok(()) => true,
         Err(error) => {
-            eprintln!("flamewm-shell: quick-control open failed (nonfatal): {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: quick-control open failed (nonfatal): {error}"
+            );
             false
         }
     }

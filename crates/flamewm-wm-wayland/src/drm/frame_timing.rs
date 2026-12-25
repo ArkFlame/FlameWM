@@ -302,7 +302,7 @@ pub fn record_flip(
         trace.record(seq, tv, path, deferred)
     });
     if let Some(line) = line {
-        eprintln!("flamewm-wayland: {line}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: {line}");
     }
 }
 

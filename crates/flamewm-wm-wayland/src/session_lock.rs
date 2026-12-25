@@ -69,7 +69,9 @@ impl State {
             program_is_launchable,
         );
         let Some(command) = plan else {
-            eprintln!("flamewm-wayland: lock shortcut ignored detail=no_lock_client");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: lock shortcut ignored detail=no_lock_client"
+            );
             return;
         };
         match tracked_lock_launch() {
@@ -214,7 +216,9 @@ impl SessionLockHandler for State {
         // global exists in practice. If a request ever arrives without it, the global is created
         // here instead of aborting the compositor (the release profile is `panic = "abort"`).
         if self.session_lock.is_none() {
-            eprintln!("flamewm-wayland: session lock global missing; creating it on demand");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: session lock global missing; creating it on demand"
+            );
         }
         let display = self.display.clone();
         self.session_lock
@@ -276,7 +280,7 @@ impl SessionLockHandler for State {
             if let Some(xwm) = self.xwm.as_mut() {
                 for target in [SelectionTarget::Clipboard, SelectionTarget::Primary] {
                     if let Err(error) = xwm.new_selection(target, Some(Vec::new())) {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: clearing the X11 selection for the lock failed: {error}"
                         );
                     }
@@ -758,7 +762,7 @@ pub fn spawn_lock_client_tracked(
                     let _ = child.wait();
                 }
                 Err(error) => {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-wayland: lock client {} did not start: {error}",
                         command.program
                     );
@@ -770,7 +774,9 @@ pub fn spawn_lock_client_tracked(
             }
         });
     if let Err(error) = spawned {
-        eprintln!("flamewm-wayland: lock client thread for {program} not started: {error}");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: lock client thread for {program} not started: {error}"
+        );
         // No reaper exists, so report the client as gone at once.
         exited.store(true, Ordering::Release);
         if let Some(wake) = &wake {

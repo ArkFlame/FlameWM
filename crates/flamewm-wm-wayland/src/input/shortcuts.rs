@@ -187,10 +187,14 @@ impl State {
             ACTION_DOCK_AUTO_HIDE_TOGGLE => match self.control.clone() {
                 Some(service) => service.toggle_dock_auto_hide(),
                 None => {
-                    eprintln!("flamewm-wayland: dock auto-hide toggle needs the control service");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: dock auto-hide toggle needs the control service"
+                    );
                 }
             },
-            other => eprintln!("flamewm-wayland: unhandled shortcut action {other}"),
+            other => {
+                flamewm_api::diag_eprintln!("flamewm-wayland: unhandled shortcut action {other}")
+            }
         }
     }
 
@@ -200,7 +204,9 @@ impl State {
         let Some(service) = self.control.clone() else {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
-                eprintln!("flamewm-wayland: media keys need the control service; ignoring them");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: media keys need the control service; ignoring them"
+                );
             });
             return;
         };
@@ -228,7 +234,9 @@ impl State {
                 Ok(PostAction::Continue)
             }) {
                 Ok(_) => backlight.borrow().mark_wake_armed(),
-                Err(error) => eprintln!("flamewm-wayland: backlight bus watch failed: {error}"),
+                Err(error) => flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: backlight bus watch failed: {error}"
+                ),
             }
         }
         // One absolute-deadline timeout chain, armed from the queued call's own deadline. A timer
@@ -256,7 +264,7 @@ impl State {
             }
         }) {
             backlight.borrow().release_timer();
-            eprintln!("flamewm-wayland: backlight timeout unavailable: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: backlight timeout unavailable: {error}");
         }
     }
 

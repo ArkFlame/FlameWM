@@ -74,7 +74,7 @@ impl DebugSlot {
         {
             return;
         }
-        eprintln!("flamewm-cursor-debug: {line}");
+        flamewm_api::diag_eprintln!("flamewm-cursor-debug: {line}");
         *last = Some((now, line));
     }
 }
@@ -384,7 +384,7 @@ impl Cursors {
             }
         }
         if missing > 0 {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: {missing} of {} standard cursor shapes missing from the theme; they fall back to the default arrow",
                 PREWARM_SHAPES.len()
             );
@@ -504,7 +504,7 @@ impl Cursors {
                 .iter()
                 .find_map(|theme| load(theme, wanted, self.size));
             if loaded.is_none() {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: cursor '{}' not in the cursor themes; using a fallback",
                     wanted.name()
                 );
@@ -514,7 +514,7 @@ impl Cursors {
             if !hit {
                 // Report the degraded outcome once, when the load actually missed; a cached
                 // miss used to repeat this stderr format and write on every frame and output.
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: cursor '{}' fell through to the builtin arrow",
                     wanted.name()
                 );
@@ -670,7 +670,7 @@ pub fn export_session_theme(saved_theme: Option<&str>, saved_size: u32) {
         .unwrap_or_else(|| PathBuf::from("/usr/bin"));
     let paths = flamewm_session_core::default_paths_from_home(bindir, home);
     let environment = cursor_env(&paths, &existing, saved_theme, saved_size);
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: cursor theme={} size={}",
         environment.get("XCURSOR_THEME").map_or("", String::as_str),
         environment.get("XCURSOR_SIZE").map_or("", String::as_str)

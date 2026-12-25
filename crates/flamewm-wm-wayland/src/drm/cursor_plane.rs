@@ -584,7 +584,7 @@ pub fn log_software_reason_once(output: &str, reason: &'static str) -> bool {
         return false;
     }
     seen.push((output.to_owned(), reason));
-    eprintln!("flamewm-wayland: cursor output={output} software reason={reason}");
+    flamewm_api::diag_eprintln!("flamewm-wayland: cursor output={output} software reason={reason}");
     true
 }
 
@@ -597,7 +597,7 @@ pub fn log_plane_move_error_once(output: &str, error: &dyn std::fmt::Display) ->
     if PLANE_MOVE_ERROR_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: cursor output={output} plane-move error={error}; using render path"
     );
     true

@@ -136,7 +136,9 @@ fn arm_calendar_midnight(
         // can re-arm. The tick alone cannot be that retry: an idle settled popup parks the
         // reactor with no timeout, so no tick follows until an unrelated event. Schedule
         // the retry on the reactor itself; a repeated failure re-schedules one second out.
-        eprintln!("flamewm-quick-control: calendar midnight registration failed: {error}");
+        flamewm_api::diag_eprintln!(
+            "flamewm-quick-control: calendar midnight registration failed: {error}"
+        );
         let retry_generation = {
             let mut host = state.borrow_mut();
             if host.calendar_midnight == generation {
@@ -158,7 +160,7 @@ fn arm_calendar_midnight(
                 arm_calendar_midnight(&retry_state, &retry_handle);
             }
         }) {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-quick-control: calendar midnight retry registration failed: {retry_error}"
             );
         }
@@ -196,7 +198,7 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
     let dispatcher = match flamewm_control_dbus::MutationDispatcher::start(BusKind::Session, 64) {
         Ok(dispatcher) => Some(dispatcher),
         Err(error) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-quick-control: mutation dispatcher unavailable; audio/network actions will be dropped: {}",
                 error.message
             );
@@ -397,7 +399,7 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                 && event.action.action != "scroll";
             if r2_probe {
                 R2_INGRESS.with(|c| c.set(Some(std::time::Instant::now())));
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "r2 route t_us={} action={} phase={:?} inside={} x={:.1} y={:.1} surface={:?} audio_open={} audio_tab={:?}",
                     r2_now_us(),
                     event.action.action,
@@ -420,7 +422,7 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                 &mut state.focus_pending_flag,
             );
             if r2_probe && state.system_reprojection_pending {
-                eprintln!("r2 flag t_us={} audio_tab={:?}", r2_now_us(), state.snapshot.audio_tab);
+                flamewm_api::diag_eprintln!("r2 flag t_us={} audio_tab={:?}", r2_now_us(), state.snapshot.audio_tab);
             }
             if state.snapshot.calendar != calendar_before {
                 // Data-only reprojection of the open calendar; no reopen or resize.
@@ -485,7 +487,7 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
     let shutdown = match run_result {
         Ok(()) => QuickControlShutdown::Completed,
         Err(error) => {
-            eprintln!("flamewm-quick-control: shutdown failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-quick-control: shutdown failed: {error}");
             QuickControlShutdown::Failed
         }
     };

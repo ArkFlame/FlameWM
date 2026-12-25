@@ -74,7 +74,7 @@ impl ResourceEmitter {
         ) {
             Ok(runner) => runner,
             Err(error) => {
-                eprintln!("flamewm: resource runner start failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm: resource runner start failed: {error}");
                 return None;
             }
         };

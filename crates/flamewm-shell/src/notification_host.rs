@@ -171,7 +171,9 @@ fn record_notifications_unavailable(cause: String) {
         true,
     );
     if let Err(error) = append_record(&log, &record) {
-        eprintln!("flamewm-shell: notification failure record write failed: {error}");
+        flamewm_api::diag_eprintln!(
+            "flamewm-shell: notification failure record write failed: {error}"
+        );
     }
 }
 
@@ -293,12 +295,14 @@ impl NotificationHost {
                 settings_projection::SurfaceKind::NotificationToast,
             )
         }) {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-shell: notification toast default projection failed (nonfatal): {error:?}"
             );
         }
         if let Err(error) = runtime.set_popup_backdrop(surface, Some(backdrop)) {
-            eprintln!("flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}"
+            );
         }
         Ok(Some(Self {
             provider,
@@ -340,7 +344,9 @@ impl NotificationHost {
             self.active_dirty = true;
             self.center_revision = None;
             if let Err(error) = self.tick(runtime, None) {
-                eprintln!("flamewm-shell: notification game-mode flush failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification game-mode flush failed: {error}"
+                );
             }
         }
     }
@@ -357,7 +363,9 @@ impl NotificationHost {
                 self.toggle_center(runtime);
             }
             if let Err(error) = runtime.hide(self.surface) {
-                eprintln!("flamewm-shell: notification hide on lock failed: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification hide on lock failed: {error:?}"
+                );
             }
             self.visible = None;
             self.game_deferred = true;
@@ -366,7 +374,9 @@ impl NotificationHost {
             self.active_dirty = true;
             self.center_revision = None;
             if let Err(error) = self.tick(runtime, None) {
-                eprintln!("flamewm-shell: notification unlock flush failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification unlock flush failed: {error}"
+                );
             }
         }
     }
@@ -424,7 +434,9 @@ impl NotificationHost {
             return;
         };
         if let Err(error) = runtime.set_popup_backdrop(center, Some(percents)) {
-            eprintln!("flamewm-shell: notification center backdrop failed (nonfatal): {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: notification center backdrop failed (nonfatal): {error:?}"
+            );
         }
     }
 
@@ -453,7 +465,7 @@ impl NotificationHost {
             }) {
                 // Partly written: forget the key so the next settings pass retries it.
                 self.settings_projected = None;
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-shell: notification center settings projection failed (nonfatal): {error:?}"
                 );
             }
@@ -466,7 +478,7 @@ impl NotificationHost {
             )
         }) {
             self.settings_projected = None;
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-shell: notification toast settings projection failed (nonfatal): {error:?}"
             );
         }
@@ -474,12 +486,16 @@ impl NotificationHost {
             self.surface,
             Some(settings_projection::surface_backdrop_percents(settings)),
         ) {
-            eprintln!("flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}"
+            );
         }
         self.apply_backdrop(runtime);
         if self.visible.is_some() {
             if let Err(error) = runtime.redraw(self.surface) {
-                eprintln!("flamewm-shell: notification toast redraw failed (nonfatal): {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification toast redraw failed (nonfatal): {error:?}"
+                );
             }
         }
         if self.center_open {
@@ -526,12 +542,14 @@ impl NotificationHost {
             self.toast_rect(),
             self.visible.is_some(),
         ) {
-            eprintln!("flamewm-shell: notification toast placement failed (nonfatal): {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: notification toast placement failed (nonfatal): {error:?}"
+            );
             return;
         }
         if let Some(center) = self.center {
             if let Err(error) = update(runtime, center, placement.center, self.center_open) {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-shell: notification center placement failed (nonfatal): {error:?}"
                 );
                 return;
@@ -632,7 +650,7 @@ impl NotificationHost {
                 }
             };
             if let Err(error) = outcome {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-shell: notification action failed: {}",
                     error.message
                 );
@@ -641,7 +659,7 @@ impl NotificationHost {
             return false;
         }
         if let Err(error) = self.tick(runtime, None) {
-            eprintln!("flamewm-shell: notification update failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-shell: notification update failed: {error}");
         }
         true
     }
@@ -658,18 +676,22 @@ impl NotificationHost {
             };
             let _ = runtime.ungrab_pointer(center);
             if let Err(error) = runtime.destroy(center) {
-                eprintln!("flamewm-shell: notification center teardown failed: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification center teardown failed: {error:?}"
+                );
             }
             // The toast returns now that the centre is closed.
             if let Err(error) = self.tick(runtime, None) {
-                eprintln!("flamewm-shell: notification update failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: notification update failed: {error}");
             }
             return;
         }
         let center = match self.create_center(runtime) {
             Ok(center) => center,
             Err(error) => {
-                eprintln!("flamewm-shell: notification center creation failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification center creation failed: {error}"
+                );
                 return;
             }
         };
@@ -681,16 +703,22 @@ impl NotificationHost {
             // reaches it. A refused grab leaves the centre open without that focus.
             if shown.is_ok() {
                 if let Err(error) = runtime.grab_pointer(center) {
-                    eprintln!("flamewm-shell: notification center focus grab failed: {error:?}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: notification center focus grab failed: {error:?}"
+                    );
                 }
             }
             shown
         };
         if let Err(error) = shown {
-            eprintln!("flamewm-shell: notification center toggle failed: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: notification center toggle failed: {error:?}"
+            );
             self.center = None;
             if let Err(destroy_error) = runtime.destroy(center) {
-                eprintln!("flamewm-shell: notification center teardown failed: {destroy_error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification center teardown failed: {destroy_error:?}"
+                );
             }
             return;
         }
@@ -701,11 +729,13 @@ impl NotificationHost {
         // centre keeps the last known ids; a queued provider update reprojects on the next tick.
         let active = self.center_open.then(|| self.provider.active());
         if let Err(error) = self.refresh_center(runtime, active.as_deref()) {
-            eprintln!("flamewm-shell: notification center update failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: notification center update failed: {error}"
+            );
         }
         // Hides the toast that the centre now covers.
         if let Err(error) = self.tick(runtime, None) {
-            eprintln!("flamewm-shell: notification update failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-shell: notification update failed: {error}");
         }
     }
 
@@ -749,7 +779,7 @@ impl NotificationHost {
                 settings_projection::SurfaceKind::NotificationCenter,
             )
         }) {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-shell: notification center settings projection failed (nonfatal): {error:?}"
             );
         }
@@ -760,12 +790,12 @@ impl NotificationHost {
     /// (the source application, its tasks, other sources, history) is touched.
     fn set_source_muted(&mut self, app_key: &str, muted: bool) {
         if !self.provider.set_app_muted(app_key, muted) {
-            eprintln!("flamewm-shell: notification mute list is full");
+            flamewm_api::diag_eprintln!("flamewm-shell: notification mute list is full");
             return;
         }
         if muted {
             if let Err(error) = self.provider.dismiss_app(app_key) {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-shell: closing muted notifications failed: {}",
                     error.message
                 );
@@ -782,9 +812,10 @@ impl NotificationHost {
         if command == Command::Clear {
             for notification in self.provider.active() {
                 if let Err(error) = self.provider.dismiss(notification.id) {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-shell: dismiss notification {} during clear all failed: {}",
-                        notification.id, error.message
+                        notification.id,
+                        error.message
                     );
                 }
             }
@@ -793,7 +824,9 @@ impl NotificationHost {
             self.center_revision = None;
             // Drain the batch of close updates and reproject both surfaces once.
             if let Err(error) = self.tick(runtime, None) {
-                eprintln!("flamewm-shell: notification clear all update failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification clear all update failed: {error}"
+                );
             }
             return;
         }
@@ -837,7 +870,7 @@ impl NotificationHost {
                     let closed = match self.provider.dismiss(id) {
                         Ok(closed) => closed,
                         Err(error) => {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "flamewm-shell: dismiss notification {id} from the centre failed: {}",
                                 error.message
                             );
@@ -847,7 +880,9 @@ impl NotificationHost {
                     self.provider.remove_history_entry(seq);
                     if closed {
                         if let Err(error) = self.tick(runtime, None) {
-                            eprintln!("flamewm-shell: notification update failed: {error}");
+                            flamewm_api::diag_eprintln!(
+                                "flamewm-shell: notification update failed: {error}"
+                            );
                         }
                     }
                 }
@@ -892,7 +927,9 @@ impl NotificationHost {
         // A command (dismiss, mute, clear) changes the active set: project against it.
         let active = self.provider.active();
         if let Err(error) = self.refresh_center(runtime, Some(&active)) {
-            eprintln!("flamewm-shell: notification center update failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: notification center update failed: {error}"
+            );
         }
     }
 
@@ -903,15 +940,17 @@ impl NotificationHost {
             Ok(true) => {
                 self.provider.remove_history_entry(seq);
                 if let Err(error) = self.tick(runtime, None) {
-                    eprintln!("flamewm-shell: notification update failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: notification update failed: {error}"
+                    );
                 }
             }
             Ok(false) => {
-                eprintln!("flamewm-shell: notification {id} is no longer active");
+                flamewm_api::diag_eprintln!("flamewm-shell: notification {id} is no longer active");
                 self.refresh_after_failed_center_action(runtime);
             }
             Err(error) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-shell: notification action failed: {}",
                     error.message
                 );
@@ -924,7 +963,9 @@ impl NotificationHost {
         self.center_revision = None;
         let active = self.provider.active();
         if let Err(error) = self.refresh_center(runtime, Some(&active)) {
-            eprintln!("flamewm-shell: notification center update failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: notification center update failed: {error}"
+            );
         }
     }
 
@@ -945,7 +986,9 @@ impl NotificationHost {
                 self.center_focus = Some(index);
                 // A focus move changes only the ring: reuse the projected row model.
                 if let Err(error) = self.focus_center(runtime) {
-                    eprintln!("flamewm-shell: notification center update failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: notification center update failed: {error}"
+                    );
                 }
             }
             notification_center::KeyAction::Dismiss { group, item } => {

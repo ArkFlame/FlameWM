@@ -78,7 +78,7 @@ pub(crate) fn install_from_env(state: &mut State) {
     let count = match parse_count(&text) {
         Ok(count) => count,
         Err(error) => {
-            eprintln!("flamewm-wayland: {VIRTUAL_OUTPUTS_ENV} ignored: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: {VIRTUAL_OUTPUTS_ENV} ignored: {error}");
             return;
         }
     };
@@ -134,7 +134,7 @@ pub(crate) fn install_from_env(state: &mut State) {
     // where they live until the loop thread exits.
     sync_layout(state, &added);
     VIRTUAL.with(|v| *v.borrow_mut() = added);
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: virtual outputs enabled ({VIRTUAL_OUTPUTS_ENV}={count}): {}",
         state.layout_outputs.join(",")
     );

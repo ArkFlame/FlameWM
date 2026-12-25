@@ -33,7 +33,9 @@ impl ShellLoop {
         if let Some(settings) = settings {
             let percents = crate::entry::settings_projection::surface_backdrop_percents(settings);
             if let Err(error) = runtime.set_popup_backdrop(self.surfaces.polkit, Some(percents)) {
-                eprintln!("flamewm-shell: polkit backdrop failed (nonfatal): {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: polkit backdrop failed (nonfatal): {error:?}"
+                );
             }
         }
         runtime.with_document(self.surfaces.polkit, |document| {
@@ -131,7 +133,7 @@ impl ShellLoop {
             if let Err(error) =
                 polkit_answer::start(&reactor, Rc::clone(&agent), Rc::clone(&dialog), submission)
             {
-                eprintln!("flamewm-shell: polkit answer failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-shell: polkit answer failed: {error}");
                 polkit_answer::finish_and_dismiss(&agent, &dialog, &cookie, AuthOutcome::Failed);
             }
         }

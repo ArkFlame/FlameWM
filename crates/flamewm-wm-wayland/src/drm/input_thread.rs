@@ -200,7 +200,9 @@ fn on_thread_exit(_state: &mut State, drm: &Rc<RefCell<Drm>>, retiring: &Cell<bo
     if retiring.get() {
         return;
     }
-    eprintln!("flamewm-wayland: libinput thread exited; input moves to the in-loop path");
+    flamewm_api::diag_eprintln!(
+        "flamewm-wayland: libinput thread exited; input moves to the in-loop path"
+    );
     drm.borrow_mut().fall_back_to_in_loop_input(drm);
 }
 
@@ -287,7 +289,7 @@ fn run(
     leds: LedState,
 ) {
     let realtime = flamewm_integrations_linux::realtime::boost_calling_thread_realtime();
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "flamewm-wayland: libinput thread {}",
         if realtime {
             "realtime"
@@ -306,7 +308,7 @@ fn run(
     let mut event_loop: EventLoop<Worker> = match EventLoop::try_new() {
         Ok(event_loop) => event_loop,
         Err(error) => {
-            eprintln!("flamewm-wayland: libinput thread event loop: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: libinput thread event loop: {error}");
             let _ = to_main.send(ToMain::SeatFailed);
             return;
         }
@@ -376,7 +378,7 @@ impl Worker {
             }
             Command::Resume => {
                 if self.lifecycle.resume() && self.libinput.resume().is_err() {
-                    eprintln!("flamewm-wayland: libinput thread resume failed");
+                    flamewm_api::diag_eprintln!("flamewm-wayland: libinput thread resume failed");
                 }
             }
             Command::Pointer(controls) => {

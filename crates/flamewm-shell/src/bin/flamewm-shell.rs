@@ -7,7 +7,7 @@ use rustix::process::getuid;
 fn main() {
     // Shell priority (KWin-style): the panel and dock main thread asks RealtimeKit for real-time,
     // then a nice boost, then keeps the default. Denial is logged, never fatal.
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "{}",
         flamewm_integrations_linux::realtime::boost_shell_thread().line()
     );

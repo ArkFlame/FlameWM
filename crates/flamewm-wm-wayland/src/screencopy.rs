@@ -568,7 +568,7 @@ pub fn serve(mut pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8]
                     copy.frame.ready(hi, lo, nsec);
                 }
                 Err(reason) => {
-                    eprintln!("flamewm-wayland: screencopy refused: {reason}");
+                    flamewm_api::diag_eprintln!("flamewm-wayland: screencopy refused: {reason}");
                     copy.frame.failed();
                 }
             }

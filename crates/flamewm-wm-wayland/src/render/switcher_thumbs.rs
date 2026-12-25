@@ -69,7 +69,9 @@ pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
         match capture_window(state, renderer, id) {
             Ok(Some(thumb)) => service.store_switcher_thumb(id, thumb),
             Ok(None) => {}
-            Err(error) => eprintln!("flamewm-wayland: switcher preview failed: {error}"),
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-wayland: switcher preview failed: {error}")
+            }
         }
     }
     // One publish for every preview stored in this pass.

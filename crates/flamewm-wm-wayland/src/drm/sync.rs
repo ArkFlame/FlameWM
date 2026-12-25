@@ -129,7 +129,7 @@ pub(crate) fn drain_pending_sources(handle: &LoopHandle<'static, State>, state: 
             if let Some(client) = &client {
                 State::client_compositor_state(client).blocker_cleared(state, &display);
             }
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: syncobj acquire source not armed, using implicit sync: {error}"
             );
         }
@@ -292,7 +292,7 @@ where
     let wait = fence.client_wait(Some(budget), false);
     let waited = already_waited.saturating_add(start.elapsed().as_millis());
     if let Err(ref error) = wait {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: EGL fence wait failed, degrading to implicit sync retry: {error}"
         );
     }
@@ -366,7 +366,7 @@ pub(super) fn log_fallback_once(logged: &AtomicBool, message: &str) -> bool {
     if logged.swap(true, Ordering::Relaxed) {
         return false;
     }
-    eprintln!("flamewm-wayland: {message}");
+    flamewm_api::diag_eprintln!("flamewm-wayland: {message}");
     true
 }
 

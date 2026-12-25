@@ -229,7 +229,7 @@ impl<T> Queue<T> {
     fn push(&self, item: T) {
         match self.0.lock() {
             Ok(mut queue) => queue.push_back(item),
-            Err(_) => eprintln!("flamewm-wayland: logind event queue poisoned"),
+            Err(_) => flamewm_api::diag_eprintln!("flamewm-wayland: logind event queue poisoned"),
         }
     }
 
@@ -493,7 +493,7 @@ fn acquire_sleep_inhibitor(bus: &dyn Bus) -> Option<OwnedFd> {
     match bus.inhibit_sleep(SLEEP_INHIBIT_WHO, SLEEP_INHIBIT_REASON) {
         Ok(fd) => Some(fd),
         Err(error) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: logind sleep inhibitor unavailable: {error} detail=fail_open"
             );
             None
@@ -509,7 +509,7 @@ impl Inner {
         self.controlled = false;
         // Best effort: this also runs from `Drop`, where a failure has nowhere useful to go.
         if let Err(error) = self.bus.release_control(&self.session_path) {
-            eprintln!("flamewm-wayland: logind ReleaseControl failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: logind ReleaseControl failed: {error}");
         }
     }
 }
@@ -567,7 +567,7 @@ fn resolve_session(bus: &dyn Bus, explicit: Option<&str>) -> Result<String, Logi
                 && let Ok(hinted) = bus.get_session(id)
                 && hinted != own
             {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: logind XDG_SESSION_ID={id} is {hinted} but this process belongs to {own}; using {own} detail=stale_session_hint"
                 );
             }
@@ -591,7 +591,7 @@ fn resolve_session(bus: &dyn Bus, explicit: Option<&str>) -> Result<String, Logi
             let uid = rustix::process::getuid().as_raw();
             match bus.session_uid(&path) {
                 Ok(owner) if owner == uid => {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm-wayland: logind session {path} from XDG_SESSION_ID={id} detail=hint_after_pid_failure"
                     );
                     Ok(path)
@@ -665,7 +665,9 @@ fn wait_for_active(bus: &dyn Bus, session_path: &str, wait: ActiveWait) -> bool 
         match bus.session_active(session_path) {
             Ok(true) => return true,
             Ok(false) => {}
-            Err(error) => eprintln!("flamewm-wayland: logind Active read failed: {error}"),
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-wayland: logind Active read failed: {error}")
+            }
         }
     }
     false
@@ -704,25 +706,35 @@ fn activate(
 ) -> bool {
     match bus.activate_session(session_path) {
         Ok(()) => {
-            eprintln!("flamewm-wayland: logind session {session_path} detail=activate_requested");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: logind session {session_path} detail=activate_requested"
+            );
         }
-        Err(error) => eprintln!("flamewm-wayland: logind Session.Activate failed: {error}"),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("flamewm-wayland: logind Session.Activate failed: {error}")
+        }
     }
     if let Some(vt) = vt {
         match bus.switch_to(seat_path, vt) {
-            Ok(()) => eprintln!(
+            Ok(()) => flamewm_api::diag_eprintln!(
                 "flamewm-wayland: logind session {session_path} detail=switched_to_vt{vt}"
             ),
             Err(error) => {
-                eprintln!("flamewm-wayland: logind Seat.SwitchTo({vt}) failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: logind Seat.SwitchTo({vt}) failed: {error}"
+                );
             }
         }
     }
     if wait_for_active(bus, session_path, wait) {
-        eprintln!("flamewm-wayland: logind session {session_path} detail=activated");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: logind session {session_path} detail=activated"
+        );
         true
     } else {
-        eprintln!("flamewm-wayland: logind session {session_path} detail=still_inactive");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: logind session {session_path} detail=still_inactive"
+        );
         false
     }
 }
@@ -740,7 +752,7 @@ fn is_own_session(bus: &dyn Bus, session_path: &str, uid: u32) -> Result<bool, L
     };
     match bus.session_uid(session_path) {
         Ok(owner) if owner == uid => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: logind session {session_path} detail=own_by_verified_hint pid_lookup_failed={pid_error}"
             );
             Ok(true)
@@ -852,7 +864,7 @@ impl LogindSession {
         match Self::new() {
             Ok(session) => Ok((session, "logind")),
             Err(error) if error.login1_unavailable() => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: logind unavailable ({error}); trying seatd detail=seat_fallback"
                 );
                 Self::new_seatd().map(|session| (session, "seatd"))
@@ -921,14 +933,16 @@ impl LogindSession {
         bus.subscribe_sleep(sleep.clone())?;
         // Fail open: a refused lock match only means lock requests go unseen, never a failed open.
         if let Err(error) = bus.subscribe_session_lock(&session_path, locks.clone()) {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: logind session lock signals unavailable: {error} detail=fail_open"
             );
         }
         // Held for the whole live session; the sleep handler releases it only around suspend.
         inner.borrow_mut().sleep_inhibitor = acquire_sleep_inhibitor(bus.as_ref());
         if let Some(note) = validated.note {
-            eprintln!("flamewm-wayland: logind session {session_path} detail={note}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: logind session {session_path} detail={note}"
+            );
         }
         // `TakeControl` only hands over the devices: the session has to be activated explicitly,
         // like libseat and wlroots' logind backend do. Fail closed when it still will not activate:
@@ -989,7 +1003,7 @@ impl LogindSession {
     /// Records a lost bus and starts the retry, or makes the failure terminal on a bus that cannot
     /// be re-made.
     fn bus_lost(&self, error: LogindError) {
-        eprintln!("flamewm-wayland: logind bus lost: {error} detail=bus_lost");
+        flamewm_api::diag_eprintln!("flamewm-wayland: logind bus lost: {error} detail=bus_lost");
         let mut inner = self.inner.borrow_mut();
         if inner.reconnect_bus.is_none() {
             inner.bus_error = Some(error);
@@ -1047,11 +1061,13 @@ impl LogindSession {
         match factory().and_then(|bus| self.reestablish(bus)) {
             Ok(()) => {
                 self.inner.borrow_mut().reconnect = None;
-                eprintln!("flamewm-wayland: logind bus reconnected detail=bus_reconnected");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: logind bus reconnected detail=bus_reconnected"
+                );
                 true
             }
             Err(error) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-wayland: logind bus reconnect failed: {error} detail=reconnect_retry"
                 );
                 if let Some(state) = self.inner.borrow_mut().reconnect.as_mut() {
@@ -1093,7 +1109,7 @@ impl LogindSession {
         bus.subscribe(&session_path, self.events.clone())?;
         bus.subscribe_sleep(self.sleep.clone())?;
         if let Err(error) = bus.subscribe_session_lock(&session_path, self.locks.clone()) {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: logind session lock signals unavailable after reconnect: {error} detail=fail_open"
             );
         }
@@ -1296,7 +1312,7 @@ impl LogindSession {
                 }
                 Event::Resume { major, minor, .. } => {
                     if !inner.paused_devices.remove(&(*major, *minor)) {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm-wayland: logind resume {major}:{minor} detail=resume_without_pause"
                         );
                     }

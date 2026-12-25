@@ -36,7 +36,7 @@ pub(crate) fn log_once(line: &str) {
     if let Ok(mut set) = seen.lock()
         && set.insert(line.to_owned())
     {
-        eprintln!("flamewm-wayland: {line}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: {line}");
     }
 }
 

@@ -36,7 +36,7 @@ pub(crate) fn enqueue_command(queue: &mut VecDeque<Command>, command: Command) {
 
 pub(crate) fn push_line(state: &mut ParentInput, line: &[u8]) {
     if line.len() > MAX_LINE_LEN {
-        eprintln!("flamewm-quick-control: overlong command line dropped");
+        flamewm_api::diag_eprintln!("flamewm-quick-control: overlong command line dropped");
         return;
     }
     let text = String::from_utf8_lossy(line);
@@ -46,7 +46,7 @@ pub(crate) fn push_line(state: &mut ParentInput, line: &[u8]) {
     }
     match decode_line(trimmed) {
         Ok(command) => enqueue_command(&mut state.queue, command),
-        Err(error) => eprintln!("flamewm-quick-control: bad command: {error}"),
+        Err(error) => flamewm_api::diag_eprintln!("flamewm-quick-control: bad command: {error}"),
     }
 }
 
@@ -80,7 +80,9 @@ pub(crate) fn drain_parent_fd(file: &mut std::fs::File, state: &Arc<Mutex<Parent
                         guard.pending.extend_from_slice(&buf[start..n]);
                         if guard.pending.len() > MAX_LINE_LEN {
                             guard.pending.clear();
-                            eprintln!("flamewm-quick-control: overlong command line dropped");
+                            flamewm_api::diag_eprintln!(
+                                "flamewm-quick-control: overlong command line dropped"
+                            );
                         }
                         break;
                     }

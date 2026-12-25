@@ -95,7 +95,8 @@ fn slot_from_load(loaded: Result<TitleFont, String>) -> FontSlot {
         Ok(font) => FontSlot::Loaded(font),
         Err(cause) => {
             static NO_FONT_LOG: std::sync::Once = std::sync::Once::new();
-            NO_FONT_LOG.call_once(|| eprintln!("{}", missing_font_notice(&cause)));
+            NO_FONT_LOG
+                .call_once(|| flamewm_api::diag_eprintln!("{}", missing_font_notice(&cause)));
             FontSlot::Missing
         }
     }
@@ -162,7 +163,7 @@ fn load() -> Result<TitleFont, String> {
                     cache: HashMap::new(),
                 });
             }
-            None => eprintln!(
+            None => flamewm_api::diag_eprintln!(
                 "{}",
                 flamewm_render_core::glyphs::family_fallback_notice(family)
             ),

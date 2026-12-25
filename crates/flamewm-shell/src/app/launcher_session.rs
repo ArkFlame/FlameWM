@@ -56,7 +56,9 @@ impl ShellLoop {
                 self.popup_session.commit(&transition);
                 self.apply_launcher_backdrop(runtime);
             }
-            Err(error) => eprintln!("flamewm-shell: launcher open refused: {error}"),
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-shell: launcher open refused: {error}")
+            }
         }
         Ok(())
     }
@@ -77,7 +79,9 @@ impl ShellLoop {
                 self.start_model.replace_applications(applications);
             }
             Ok(_) => {}
-            Err(error) => eprintln!("flamewm-shell: launcher app rescan failed: {error:?}"),
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-shell: launcher app rescan failed: {error:?}")
+            }
         }
     }
 
@@ -313,7 +317,9 @@ impl ShellLoop {
         };
         let surface = self.surfaces.launcher;
         if let Err(error) = self.set_popup_backdrop_cached(runtime, surface, percents) {
-            eprintln!("flamewm-shell: launcher backdrop failed (nonfatal): {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: launcher backdrop failed (nonfatal): {error:?}"
+            );
         }
     }
 }

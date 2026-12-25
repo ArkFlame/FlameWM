@@ -75,7 +75,7 @@ pub(super) fn spawn_app_shortcut(
         .spawn(move || {
             let result = create_app_shortcut(&app_id);
             if let Err(error) = &result {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-shell: create desktop shortcut for {}: {error}",
                     app_id.as_str()
                 );

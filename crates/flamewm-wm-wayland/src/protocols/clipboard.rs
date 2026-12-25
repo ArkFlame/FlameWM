@@ -390,7 +390,7 @@ impl State {
             }
         };
         if let Err(error) = requested {
-            eprintln!("flamewm-wayland: keep {ty:?} text: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: keep {ty:?} text: {error}");
             return;
         }
 
@@ -519,7 +519,9 @@ impl State {
         if let Some(xwm) = self.xwm.as_mut()
             && let Err(error) = xwm.new_selection(SelectionTarget::Clipboard, Some(offers.clone()))
         {
-            eprintln!("flamewm-wayland: clipboard history bridge to X11 failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: clipboard history bridge to X11 failed: {error}"
+            );
         }
         let seat = self.seat.clone();
         set_data_device_selection(&self.display, &seat, offers, ());
@@ -703,12 +705,14 @@ pub fn write_off_loop(bytes: Arc<Vec<u8>>, fd: OwnedFd) {
         Ok(true) => return,
         Ok(false) => {}
         Err(stop) => {
-            eprintln!("flamewm-wayland: paste write stopped: {stop:?}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: paste write stopped: {stop:?}");
             return;
         }
     }
     let Some(slot) = WriterSlot::acquire(&PASTE_WRITERS, MAX_PASTE_WRITERS) else {
-        eprintln!("flamewm-wayland: paste refused: {MAX_PASTE_WRITERS} writers already live");
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: paste refused: {MAX_PASTE_WRITERS} writers already live"
+        );
         return;
     };
     let spawned = std::thread::Builder::new()
@@ -717,13 +721,13 @@ pub fn write_off_loop(bytes: Arc<Vec<u8>>, fd: OwnedFd) {
             let _slot = slot;
             let mut offset = written;
             if let Err(stop) = write_rest(&fd, &bytes, &mut offset, deadline) {
-                eprintln!("flamewm-wayland: paste write stopped: {stop:?}");
+                flamewm_api::diag_eprintln!("flamewm-wayland: paste write stopped: {stop:?}");
             }
             // `fd` drops here, closing it on success, deadline or failure.
         });
     if let Err(error) = spawned {
         // The closure was dropped unrun: its slot and fd are released with it.
-        eprintln!("flamewm-wayland: paste writer not started: {error}");
+        flamewm_api::diag_eprintln!("flamewm-wayland: paste writer not started: {error}");
     }
 }
 

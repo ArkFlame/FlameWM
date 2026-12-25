@@ -304,7 +304,7 @@ pub(crate) fn on_vblank(seq: Option<u32>, lost: impl FnOnce() -> bool) {
         }
     });
     if let Some(line) = summary {
-        eprintln!("{line}");
+        flamewm_api::diag_eprintln!("{line}");
     }
 }
 

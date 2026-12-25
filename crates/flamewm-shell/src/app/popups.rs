@@ -44,7 +44,9 @@ impl ShellLoop {
                     self.quick_audio_open = false;
                     self.quick_kind_open = None;
                 } else {
-                    eprintln!("flamewm-shell: quick-control close failed (nonfatal): {message}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: quick-control close failed (nonfatal): {message}"
+                    );
                 }
             }
         }
@@ -81,7 +83,9 @@ impl ShellLoop {
             || take_context_menu_for_popup(&mut self.context_menu)
         {
             if let Err(error) = self.close_transients(runtime) {
-                eprintln!("flamewm-shell: close shell popup for quick popup failed: {error:?}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: close shell popup for quick popup failed: {error:?}"
+                );
                 return;
             }
         }
@@ -194,7 +198,7 @@ impl ShellLoop {
             Ok(()) => None,
             Err(diagnostic) => {
                 debug_assert!(false, "{diagnostic}");
-                eprintln!("flamewm-shell: popup open refused: {diagnostic}");
+                flamewm_api::diag_eprintln!("flamewm-shell: popup open refused: {diagnostic}");
                 Some(diagnostic)
             }
         }
