@@ -94,6 +94,45 @@ pub(crate) fn secondary_scale_slot(live_slots: &[usize]) -> usize {
         .unwrap_or(live_slots.len() + 1)
 }
 
+/// Whether a requested arrangement is one connected layout with no two screens overlapping.
+/// Only relative positions matter, so the caller need not put any screen at the origin.
+pub(crate) fn valid_arrangement(rects: &[Rect]) -> bool {
+    // Exclusive far corner, widened so a hostile D-Bus coordinate cannot overflow.
+    let bounds = |r: &Rect| {
+        let (x, y) = (i64::from(r.x), i64::from(r.y));
+        (x, y, x + i64::from(r.w), y + i64::from(r.h))
+    };
+    let meet = |a: &Rect, b: &Rect| {
+        let ((ax, ay, ar, ab), (bx, by, br, bb)) = (bounds(a), bounds(b));
+        let columns = ax < br && bx < ar;
+        let rows = ay < bb && by < ab;
+        let edge = (columns && (ab == by || bb == ay)) || (rows && (ar == bx || br == ax));
+        (columns && rows, edge)
+    };
+    if rects.is_empty() || rects.iter().any(|r| r.w <= 0 || r.h <= 0) {
+        return false;
+    }
+    if rects
+        .iter()
+        .enumerate()
+        .any(|(i, a)| rects[i + 1..].iter().any(|b| meet(a, b).0))
+    {
+        return false;
+    }
+    let mut reached = vec![0];
+    let mut next = 0;
+    while next < reached.len() {
+        let from = reached[next];
+        for i in 0..rects.len() {
+            if !reached.contains(&i) && meet(&rects[from], &rects[i]).1 {
+                reached.push(i);
+            }
+        }
+        next += 1;
+    }
+    reached.len() == rects.len()
+}
+
 /// Name, saved position and logical size of one driven output.
 pub(crate) type OutputPlace = (String, Option<(i32, i32)>, (i32, i32));
 
@@ -1192,5 +1231,29 @@ mod tests {
         assert_eq!(dismissed, ["stale-tag", "layer-menu"]);
         let none = popups_to_dismiss(vec![("p", "DP-1".to_owned(), "DP-1".to_owned())], "DP-2");
         assert_eq!(none.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod arrangement_validity_tests {
+    use super::{Rect, valid_arrangement};
+
+    fn pair(x: i32, y: i32) -> [Rect; 2] {
+        [Rect::new(0, 0, 1920, 1080), Rect::new(x, y, 1280, 720)]
+    }
+
+    #[test]
+    fn touching_screens_are_valid_on_every_side() {
+        for (x, y) in [(1920, 0), (-1280, 0), (0, 1080), (0, -720)] {
+            assert!(valid_arrangement(&pair(x, y)), "{x},{y}");
+        }
+    }
+
+    #[test]
+    fn overlap_gap_corner_contact_and_overflow_are_rejected() {
+        for (x, y) in [(0, 0), (1000, 0), (1921, 0), (1920, 1080), (i32::MAX, 0)] {
+            assert!(!valid_arrangement(&pair(x, y)), "{x},{y}");
+        }
+        assert!(!valid_arrangement(&[]));
     }
 }
