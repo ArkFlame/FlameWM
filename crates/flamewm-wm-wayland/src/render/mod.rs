@@ -975,7 +975,8 @@ fn managed_client_run_into(
         visible,
         nothing_above,
     } = projection;
-    let managed = state.model.get(id)?;
+    let managed = state.holds.presented(state.model.get(id)?);
+    let managed = &*managed;
     let radii = if managed.client_side {
         // The client draws its own rounded frame, but its backdrop must still leave
         // those corner squares transparent for the scene behind it to show through.
@@ -1696,12 +1697,19 @@ fn scene_elements_with(
                     SceneItem::Managed(id) => {
                         // Borrow, never clone: this runs once per visible window on every painted frame, and
                         // `Managed` carries a dozen rects and modes. Nothing below mutates the window model.
-                        let Some(managed) = state.model.get(id) else {
+                        let Some(model) = state.model.get(id) else {
                             return;
                         };
                         let Some(surface) = state.window_wl_surface(id) else {
                             return;
                         };
+                        let shown = state.holds.presented(model);
+                        let managed = &*shown;
+                        if !capture {
+                            state
+                                .holds
+                                .note_drawn(id, crate::geometry_hold::Geom::of(managed));
+                        }
                         let frame = managed.frame();
                         let frame_rect = client_backdrop_rect(frame, scale);
                         // `frame_rect` is exactly `client_backdrop_rect(frame, scale)`: reuse it instead
@@ -2827,7 +2835,10 @@ fn send_frame_callbacks(state: &State) {
             state
                 .model
                 .visible_top_first_iter()
-                .filter_map(|id| state.model.get(id).map(|managed| (id, managed.frame())))
+                .filter_map(|id| {
+                    let managed = state.model.get(id)?;
+                    Some((id, state.holds.presented(managed).frame()))
+                })
                 .filter(|(_, frame)| frame_reaches_output(*frame, scale, visible)),
         );
         // Steady-state frames with an unchanged window stack reuse the covered set outright.

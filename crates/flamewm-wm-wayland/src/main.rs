@@ -90,6 +90,7 @@ mod dnd_icon;
 mod drm;
 mod fatal_signal;
 mod font;
+mod geometry_hold;
 mod handlers;
 mod input;
 mod mode_lease_queue;

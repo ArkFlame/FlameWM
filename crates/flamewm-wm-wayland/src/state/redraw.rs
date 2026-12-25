@@ -1696,6 +1696,9 @@ impl State {
         {
             return None;
         }
+        if self.holds.is_held(id) {
+            return None;
+        }
         if self.window_stretch(id).is_some() {
             return None;
         }

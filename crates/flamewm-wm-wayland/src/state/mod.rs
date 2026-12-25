@@ -743,6 +743,8 @@ pub struct State {
     /// previous valid frame stays on screen instead of being rebuilt for a buffer that has not
     /// arrived yet.
     geometry_txn: GeometryTransaction,
+    /// Windows whose frame waits for the client to draw a new size.
+    pub(crate) holds: crate::geometry_hold::GeometryHolds,
     /// One bounded recovery timer for the outstanding geometry configure.
     geometry_timer_armed: Cell<bool>,
     /// Relative pointer reports since the last frame flush. Sent to the focus as one
@@ -1058,6 +1060,7 @@ impl State {
             pressed_hit: None,
             pending_configure: None,
             geometry_txn: GeometryTransaction::default(),
+            holds: Default::default(),
             geometry_timer_armed: Cell::new(false),
             relative_motion: RelativeCoalescer::default(),
             snap_preview: Default::default(),
@@ -1919,6 +1922,64 @@ impl State {
         }
     }
 
+    /// Keeps the drawn frame of `id` until the client answers with the new size.
+    fn hold_geometry(&mut self, id: WindowId) {
+        let Some(target) = self.model.get(id).map(crate::geometry_hold::Geom::of) else {
+            return;
+        };
+        let buffer = self.window_buffer_size(id);
+        if !self.holds.request(id, target, buffer, Instant::now()) {
+            return;
+        }
+        // Each request gets its own bound. A timer that cannot be installed means no hold.
+        let timer = smithay::reexports::calloop::timer::Timer::from_duration(
+            crate::geometry_hold::HOLD_TIMEOUT,
+        );
+        let inserted = self.loop_handle.insert_source(timer, |_, (), state| {
+            if state.holds.expire(Instant::now()) {
+                state.request_redraw();
+            }
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        });
+        if inserted.is_err() {
+            self.holds.forget(id);
+        }
+    }
+
+    fn window_buffer_size(&self, id: WindowId) -> Option<(i32, i32)> {
+        let surface = self.window_wl_surface(id)?;
+        smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |state| {
+            state.surface_size().map(|size| (size.w, size.h))
+        })
+        .flatten()
+    }
+
+    /// Shows a held window at its new geometry once its commit answers the request.
+    pub(crate) fn release_geometry_hold(&mut self, surface: &WlSurface) {
+        let Some(id) = self.window_for_surface(surface) else {
+            return;
+        };
+        if !self.holds.is_held(id) {
+            return;
+        }
+        let Some(current) = self.model.get(id).map(crate::geometry_hold::Geom::of) else {
+            return;
+        };
+        let acked = self.toplevel(id).map(|toplevel| {
+            with_states(toplevel.wl_surface(), |states| {
+                states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .and_then(|data| data.lock().ok())
+                    .is_some_and(|data| data.pending_configures().is_empty())
+            })
+        });
+        let buffer = self.window_buffer_size(id);
+        if self.holds.committed(id, acked, buffer, current) {
+            self.request_redraw();
+        }
+    }
+
     /// True when Smithay no longer lists the tracked serial as unacknowledged.
     fn geometry_configure_acked(&self, id: WindowId, serial: Option<u32>) -> bool {
         let Some(serial) = serial else {
@@ -2017,6 +2078,7 @@ impl State {
             // ConfigureWindow is an X round trip: a focus-only update (activated) leaves the
             // geometry untouched and must not send it again.
             if current != target {
+                self.hold_geometry(id);
                 let _ = window.configure(target);
             }
             // X11 has no configure ack; its final state is applied on this call.
@@ -2068,6 +2130,7 @@ impl State {
             surface.send_pending_configure()
         };
         if let Some(serial) = sent {
+            self.hold_geometry(id);
             self.note_geometry_configure(id, key, serial);
             true
         } else {

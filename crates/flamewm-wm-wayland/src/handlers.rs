@@ -392,6 +392,9 @@ impl CompositorHandler for State {
             with_renderer_surface_state(surface, |state| state.buffer_size().is_some())
                 .unwrap_or(false);
         on_commit_buffer_handler::<Self>(surface);
+        if !self.holds.is_empty() {
+            self.release_geometry_hold(surface);
+        }
         let has_buffer =
             with_renderer_surface_state(surface, |state| state.buffer_size().is_some())
                 .unwrap_or(false);
