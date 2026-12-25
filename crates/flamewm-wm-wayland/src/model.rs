@@ -573,6 +573,12 @@ impl WindowModel {
     /// orphaned on an index that no longer exists. Returns whether the visible workspace moved, so
     /// the caller can refocus.
     pub fn apply_workspace_plan(&mut self, plan: &flamewm_api::workspace::WorkspacePlan) -> bool {
+        let previous = self.current;
+        let active = plan
+            .old_to_new
+            .get(previous)
+            .copied()
+            .unwrap_or(plan.new_active);
         self.count = plan.new_count.clamp(1, MAX_WORKSPACES);
         for window in &mut self.windows {
             if let Some(target) = plan.old_to_new.get(window.workspace).copied() {
@@ -583,8 +589,8 @@ impl WindowModel {
                 window.workspace = plan.new_active.min(self.count - 1);
             }
         }
-        let previous = self.current;
-        self.current = plan.new_active.min(self.count - 1);
+        // The active workspace may have changed after the plan was constructed.
+        self.current = active.min(self.count - 1);
         self.bump_revision();
         self.current != previous
     }

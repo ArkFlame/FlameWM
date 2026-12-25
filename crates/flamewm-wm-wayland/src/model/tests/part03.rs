@@ -310,6 +310,29 @@ fn a_workspace_removal_carries_windows_through_the_plan_mapping() {
     }
 }
 
+#[test]
+fn workspace_removal_preserves_a_switch_that_happened_after_planning() {
+    use flamewm_api::workspace::{WorkspacePlan, WorkspacePlanKind};
+
+    let mut model = WindowModel::new(4);
+    let plan = WorkspacePlan {
+        kind: WorkspacePlanKind::Remove,
+        expected_revision: 7,
+        new_revision: 8,
+        old_count: 4,
+        new_count: 3,
+        requested_index: 1,
+        old_to_new: vec![0, 1, 1, 2],
+        new_active: 0,
+        new_last: None,
+        new_names: vec!["1".into(), "2".into(), "3".into()],
+    };
+    model.switch_workspace(3);
+    model.apply_workspace_plan(&plan);
+    assert_eq!(model.current_workspace(), 2);
+    assert_eq!(model.workspace_count(), 3);
+}
+
 /// Inserting a workspace shifts later windows up and leaves the visible one where the plan says.
 #[test]
 fn a_workspace_insert_shifts_later_windows() {

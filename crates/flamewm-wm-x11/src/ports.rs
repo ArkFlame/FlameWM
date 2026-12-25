@@ -676,13 +676,20 @@ impl WorkspacePort for X11Desktop {
     }
     fn apply_workspace_plan(&mut self, plan: &WorkspacePlan) -> FlameResult<()> {
         plan.validate()?;
+        if plan.expected_revision != workspace_generation() {
+            return Err(FlameError::stale("workspace topology changed"));
+        }
         if matches!(plan.kind, WorkspacePlanKind::Activate) {
             return self.activate_workspace(plan.new_active, plan.expected_revision);
         }
         // The WM observes these root writes as an external change and adopts the
         // topology, bumping the workspace generation once (see events.rs).
         invalidate_root_context();
-        flamewm_x11_desktop::apply_workspace_plan_to_root(&self.conn, self.root, plan)
+        flamewm_x11_desktop::apply_workspace_plan_to_root(&self.conn, self.root, plan)?;
+        // Fence subsequent requests immediately, before the WM processes the root
+        // PropertyNotify and adopts the new count. Adoption may advance it again.
+        crate::bump_workspace_generation();
+        Ok(())
     }
 }
 

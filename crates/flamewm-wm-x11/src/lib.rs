@@ -67,8 +67,8 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, Atom, AtomEnum, ConnectionExt, Window};
 use x11rb::rust_connection::RustConnection;
 
-/// Process-wide workspace revision fence. `Wm` advances it on desktop root
-/// property changes; `X11Desktop` is recreated whenever the platform host is
+/// Process-wide workspace topology revision fence. `Wm` advances it on count
+/// or desktop-name changes; `X11Desktop` is recreated whenever the platform host is
 /// rebuilt, so the counter must not live on the instance.
 static WORKSPACE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -76,8 +76,8 @@ static WORKSPACE_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// units. Normal clients set at most a few types; a multi-MB property is never fetched.
 const MAX_WINDOW_TYPE_ATOMS: u32 = 16;
 
-/// Advances the workspace revision fence. Called from the WM when
-/// _`NET_CURRENT_DESKTOP`, _`NET_NUMBER_OF_DESKTOPS`, or _`NET_DESKTOP_NAMES` change.
+/// Advances the workspace topology fence when `_NET_NUMBER_OF_DESKTOPS` or
+/// `_NET_DESKTOP_NAMES` change. Switching the active desktop preserves indices.
 pub(crate) fn bump_workspace_generation() -> u64 {
     WORKSPACE_GENERATION
         .fetch_add(1, Ordering::Relaxed)

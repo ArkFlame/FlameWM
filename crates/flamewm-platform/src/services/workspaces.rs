@@ -73,6 +73,11 @@ impl WorkspaceService {
         load_persisted_count(&self.count_path)
     }
 
+    /// Restores the persisted count if a queued backend plan could not be applied.
+    pub fn restore_count(&self, count: usize) -> FlameResult<()> {
+        persist_count(&self.count_path, count)
+    }
+
     pub fn snapshot<P: WorkspacePort>(&self, port: &P) -> FlameResult<WorkspaceSnapshot> {
         let snapshot = port.workspace_snapshot()?;
         snapshot.validate()?;
@@ -296,6 +301,24 @@ mod tests {
         let mut port = FakePort::with_count(4);
         service.remove(&mut port, 1, 0).expect("remove");
         assert_eq!(load_persisted_count(&count_store_path(&settings)), Some(3));
+    }
+
+    #[test]
+    fn removal_uses_current_active_workspace_without_invalidating_the_target() {
+        let service = WorkspaceService::new(PathBuf::new());
+        let mut port = FakePort::with_count(4);
+        let menu_revision = port.snapshot.as_ref().unwrap().revision;
+        port.snapshot.as_mut().unwrap().active_index = 2;
+        service.remove(&mut port, 1, menu_revision).expect("remove");
+        assert_eq!(port.applied[0].requested_index, 1);
+        assert_eq!(port.applied[0].new_active, 1);
+
+        // A subsequent topology change still invalidates the old menu target.
+        let error = service
+            .remove(&mut port, 1, menu_revision)
+            .expect_err("stale");
+        assert_eq!(error.code, ErrorCode::StaleRevision);
+        assert_eq!(port.applied.len(), 1);
     }
 
     #[test]

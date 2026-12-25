@@ -196,10 +196,20 @@ pub(super) const fn mirror_plan(full: bool, presenting: bool, structural: bool) 
     }
 }
 
+/// Workspace actions target indices. Switching the visible workspace leaves
+/// those indices intact, while changing the count invalidates them.
+fn workspace_revision_after(revision: u64, old: (usize, usize), new: (usize, usize)) -> u64 {
+    if old.0 == new.0 {
+        revision
+    } else {
+        revision.wrapping_add(1).max(1)
+    }
+}
+
 /// Reads the compositor state into the engine's mirror.
 ///
 /// `workspace_revision` is passed in (not derived) so the engine can advance it when the topology
-/// or the visible workspace moves; deriving it here would make the value depend on the observation
+/// changes; deriving it here would make the value depend on the observation
 /// point instead of the change.
 pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
     let outputs = display_outputs(state);
@@ -291,18 +301,16 @@ impl Service {
                 previous.display_revision.wrapping_add(1).max(1)
             };
         }
-        let workspace_moved = {
+        let revision = {
             let previous = self.mirror.borrow();
-            previous.workspace_count != next.workspace_count
-                || previous.active_workspace != next.active_workspace
+            workspace_revision_after(
+                self.workspace_revision.get(),
+                (previous.workspace_count, previous.active_workspace),
+                (next.workspace_count, next.active_workspace),
+            )
         };
-        if workspace_moved {
-            let revision = self.workspace_revision.get() + 1;
-            self.workspace_revision.set(revision);
-            // `workspace_revision` is the only mirror field derived from the previous mirror;
-            // everything else was built from the same state above.
-            next.workspace_revision = revision;
-        }
+        self.workspace_revision.set(revision);
+        next.workspace_revision = revision;
         let changed = *self.mirror.borrow() != next;
         if changed {
             *self.mirror.borrow_mut() = next;
@@ -549,6 +557,13 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_switch_publishes_without_invalidating_topology_actions() {
+        assert_eq!(workspace_revision_after(7, (4, 0), (4, 2)), 7);
+        assert_eq!(workspace_revision_after(7, (4, 2), (3, 1)), 8);
+        assert_eq!(workspace_revision_after(7, (3, 1), (4, 1)), 8);
+    }
 
     #[test]
     fn minimized_wins_over_mode() {
