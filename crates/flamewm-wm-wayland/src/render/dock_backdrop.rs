@@ -12,8 +12,8 @@
 //! the element stamp remains the authority. Opaque material captures nothing.
 
 use super::backdrop::{
-    BlurOutcome, ReducedReadback, issue_reduced_gpu, read_back_reduced, schedule_fence_poll,
-    start_blur,
+    BlurOutcome, ReadbackState, ReducedReadback, capture_retry_wait, defer_stalled_capture,
+    issue_reduced_gpu, read_back_reduced, schedule_fence_poll, start_blur,
 };
 use super::backing_element::RoundedMemoryElement;
 use super::*;
@@ -821,14 +821,14 @@ fn dock_capture_in_flight() -> bool {
     DOCK_PENDING.with_borrow(Option::is_some)
 }
 
-/// Fence state of a queued dock readback as `(queued, ready)`, read by the shared fence-poll timer.
-pub(super) fn dock_readback_state() -> (bool, bool) {
+/// Fence state of a queued dock readback, read by the shared fence-poll timer.
+pub(super) fn dock_readback_state(now: Instant) -> Option<ReadbackState> {
     DOCK_PENDING.with_borrow(|slot| match slot {
         Some(DockPending {
             stage: DockStage::Readback(readback),
             ..
-        }) => (true, readback.ready()),
-        _ => (false, false),
+        }) => Some(readback.poll_state(now)),
+        _ => None,
     })
 }
 
@@ -976,6 +976,16 @@ fn install_dock(state: &State, capture: DockCapture, blurred: Vec<u8>) {
 /// Maps a dock readback whose fence has signalled and hands its bytes to the blur. Runs on the render
 /// thread at the start of every dock refresh.
 fn advance_dock_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(), Box<dyn Error>> {
+    match dock_readback_state(Instant::now()) {
+        Some(ReadbackState::Expired) => {
+            // Dropping the mapping queues PBO cleanup on the renderer's owner thread.
+            DOCK_PENDING.with_borrow_mut(|slot| *slot = None);
+            defer_stalled_capture(state);
+            return Ok(());
+        }
+        Some(ReadbackState::Pending) => schedule_fence_poll(state),
+        _ => (),
+    }
     let taken = DOCK_PENDING.with_borrow_mut(|slot| match slot {
         Some(DockPending {
             stage: DockStage::Readback(readback),
@@ -1368,13 +1378,15 @@ pub(crate) fn refresh_dock_backdrops(
             scene: scene_stamp(&elements, region, scale),
             ..wanted
         };
-        if needs_capture(
-            &key,
-            decorations
-                .docks
-                .get(&site.site)
-                .map(|backing| &backing.key),
-        ) {
+        if capture_retry_wait(Instant::now()).is_none()
+            && needs_capture(
+                &key,
+                decorations
+                    .docks
+                    .get(&site.site)
+                    .map(|backing| &backing.key),
+            )
+        {
             // The render is queued now and blurred once its fence signals; the site's previous backing
             // stays on screen until that result is installed.
             let dims = (region.size.w.max(1) as usize, region.size.h.max(1) as usize);

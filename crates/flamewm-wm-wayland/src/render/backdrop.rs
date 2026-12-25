@@ -922,6 +922,7 @@ fn halve(
 /// Mapping before `sync` has signalled would block the render thread on the whole queued scene.
 pub(super) struct ReducedReadback {
     sync: SyncPoint,
+    issued: Instant,
     quarter: GlesMapping,
     /// Full-width rows left below the last whole 4-row block (output height not divisible by 4).
     bottom: Option<GlesMapping>,
@@ -934,6 +935,68 @@ impl ReducedReadback {
     pub(super) fn ready(&self) -> bool {
         self.sync.is_reached()
     }
+
+    /// A stalled fence must not keep the compositor polling indefinitely.
+    pub(super) fn poll_state(&self, now: Instant) -> ReadbackState {
+        readback_state(self.issued, now, || self.ready())
+    }
+}
+
+fn readback_state(issued: Instant, now: Instant, ready: impl FnOnce() -> bool) -> ReadbackState {
+    if now.saturating_duration_since(issued) >= READBACK_TIMEOUT {
+        ReadbackState::Expired
+    } else if ready() {
+        ReadbackState::Ready
+    } else {
+        ReadbackState::Pending
+    }
+}
+
+#[cfg(test)]
+mod readback_deadline_tests {
+    use super::{READBACK_TIMEOUT, ReadbackState, readback_state};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn ready_and_pending_fences_are_distinguished_before_deadline() {
+        let issued = Instant::now();
+        assert_eq!(
+            readback_state(issued, issued, || true),
+            ReadbackState::Ready
+        );
+        assert_eq!(
+            readback_state(issued, issued, || false),
+            ReadbackState::Pending
+        );
+    }
+
+    #[test]
+    fn stalled_fence_expires_without_querying_the_driver_again() {
+        let issued = Instant::now();
+        assert_eq!(
+            readback_state(issued, issued + READBACK_TIMEOUT, || panic!(
+                "expired fence queried"
+            )),
+            ReadbackState::Expired
+        );
+        assert_eq!(
+            readback_state(
+                issued,
+                (issued + READBACK_TIMEOUT)
+                    .checked_sub(Duration::from_nanos(1))
+                    .expect("deadline is after the previous nanosecond"),
+                || false
+            ),
+            ReadbackState::Pending
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadbackState {
+    Pending,
+    Ready,
+    Expired,
 }
 
 /// CPU copies of the readbacks, in the layout [`assemble_reduced`] reads.
@@ -1033,6 +1096,7 @@ pub(super) fn issue_reduced_gpu(
     REDUCE_TARGETS.set(Some(targets));
     Ok(ReducedReadback {
         sync,
+        issued: Instant::now(),
         quarter,
         bottom,
         right,
@@ -1202,10 +1266,39 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// Whether a fence-poll timer is armed, so a pending readback has at most one.
     static FENCE_POLL_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Suppress new GPU captures briefly after a stalled fence, across desktop and dock.
+    static CAPTURE_RETRY_AFTER: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// How often a pending readback's fence is polled. The fence is usually signalled within a frame.
-const FENCE_POLL_INTERVAL: Duration = Duration::from_millis(1);
+/// Poll at most once per half-frame, and abandon readbacks that cannot complete promptly.
+const FENCE_POLL_INTERVAL: Duration = Duration::from_millis(8);
+const READBACK_TIMEOUT: Duration = Duration::from_secs(1);
+const CAPTURE_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+pub(super) fn capture_retry_wait(now: Instant) -> Option<Duration> {
+    CAPTURE_RETRY_AFTER
+        .get()
+        .and_then(|until| until.checked_duration_since(now))
+}
+
+/// Retain the previous backdrop and wake the loop after the cooldown even when idle.
+pub(super) fn defer_stalled_capture(state: &State) {
+    if capture_retry_wait(Instant::now()).is_some() {
+        return;
+    }
+    CAPTURE_RETRY_AFTER.set(Some(Instant::now() + CAPTURE_RETRY_DELAY));
+    let armed = state.loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(CAPTURE_RETRY_DELAY),
+        |_, (), state| {
+            CAPTURE_RETRY_AFTER.set(None);
+            state.request_redraw();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    );
+    if armed.is_err() {
+        CAPTURE_RETRY_AFTER.set(None);
+    }
+}
 
 /// Whether the desktop capture may be taken and shown at all right now.
 fn capture_permitted(state: &State) -> bool {
@@ -1288,20 +1381,23 @@ pub(super) fn schedule_fence_poll(state: &State) {
     let armed = state.loop_handle.insert_source(
         smithay::reexports::calloop::timer::Timer::from_duration(FENCE_POLL_INTERVAL),
         |_, (), state| {
-            let (desktop_queued, desktop_ready) = PENDING_CAPTURE.with_borrow(|slot| match slot {
-                Some(PendingCapture::Readback { readback, .. }) => (true, readback.ready()),
-                _ => (false, false),
+            let now = Instant::now();
+            let desktop = PENDING_CAPTURE.with_borrow(|slot| match slot {
+                Some(PendingCapture::Readback { readback, .. }) => Some(readback.poll_state(now)),
+                _ => None,
             });
-            let (dock_queued, dock_ready) = super::dock_backdrop::dock_readback_state();
-            let queued = desktop_queued || dock_queued;
-            let ready = (!desktop_queued || desktop_ready) && (!dock_queued || dock_ready);
-            if queued && !ready {
+            let dock = super::dock_backdrop::dock_readback_state(now);
+            let actionable = [desktop, dock]
+                .into_iter()
+                .flatten()
+                .any(|status| status != ReadbackState::Pending);
+            if !actionable && (desktop.is_some() || dock.is_some()) {
                 return smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
                     FENCE_POLL_INTERVAL,
                 );
             }
             FENCE_POLL_ARMED.set(false);
-            if queued {
+            if actionable {
                 state.request_redraw();
             }
             smithay::reexports::calloop::timer::TimeoutAction::Drop
@@ -1315,6 +1411,21 @@ pub(super) fn schedule_fence_poll(state: &State) {
 /// Maps a queued readback whose fence has signalled and hands its bytes to the blur worker. The desktop
 /// it replaces stays on screen until the worker's result is installed.
 fn advance_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(), Box<dyn Error>> {
+    let expired = PENDING_CAPTURE.with_borrow(|slot| match slot {
+        Some(PendingCapture::Readback { readback, .. }) => {
+            readback.poll_state(Instant::now()) == ReadbackState::Expired
+        }
+        _ => false,
+    });
+    if expired {
+        // GlesMapping releases its PBO through Smithay's renderer cleanup queue on drop.
+        cancel_pending_capture();
+        defer_stalled_capture(state);
+        return Ok(());
+    }
+    if PENDING_CAPTURE.with_borrow(|slot| matches!(slot, Some(PendingCapture::Readback { .. }))) {
+        schedule_fence_poll(state);
+    }
     let taken = PENDING_CAPTURE.with_borrow_mut(|slot| match slot {
         Some(PendingCapture::Readback { readback, .. }) if readback.ready() => slot.take(),
         _ => None,
@@ -1967,6 +2078,9 @@ pub(crate) fn refresh_desktop_backdrop(
     }
     // A capture is already in flight. The stale desktop stays on screen until it lands.
     if PENDING_CAPTURE.with_borrow(Option::is_some) {
+        return Ok(());
+    }
+    if capture_retry_wait(Instant::now()).is_some() {
         return Ok(());
     }
     // Throttled: keep the stale capture and wake once the window reopens, so the final state lands.
