@@ -332,16 +332,20 @@ pub(crate) fn sync_menu(
                 .and_then(|id| state.model.items().find(|item| &item.id == id))
                 .map(|item| item.path.clone());
             let mode = state.wheel_mode;
-            // The wheel is authored in logical px, but its window and hit tests use the scaled
-            // extent: the document is scaled by the same percent, so a 328 px window clipped it.
+            // Same contract as the context menus: the wheel is authored in css px, its window is
+            // css x entry logical px, and its document is drawn at device x entry. The output scale
+            // is applied once, by the compositor to the whole window, so it must not size it here.
             let logical = convert_wheel::WHEEL_SIZE as i32;
-            let physical = scale_menu_px(logical, menu_grid.visual_scale_percent());
+            let window = scale_menu_px(logical, menu_grid.entry_scale_percent);
             let placed = clamp_menu_anchor(
                 menu_bounds,
-                Rect::new(menu_anchor.x, menu_anchor.y, physical, physical),
-                (physical, physical),
+                Rect::new(menu_anchor.x, menu_anchor.y, window, window),
+                (window, window),
             );
-            let scale = f32::from(menu_grid.visual_scale_percent()) / 100.0;
+            let scale = menu_document_scale(
+                flamewm_ui_x11::device_scale(),
+                menu_grid.entry_scale_percent,
+            );
             let settings = &state.settings;
             let accent = accent_color(settings);
             let backdrop = popup_backdrop(settings);

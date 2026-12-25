@@ -135,6 +135,31 @@ fn menu_document_scale_follows_the_entry_preference_not_the_output() {
 }
 
 #[test]
+fn convert_wheel_window_and_document_agree_at_entry_and_device_scales() {
+    let css = convert_wheel::WHEEL_SIZE as i32;
+    for device in [1.0, 1.25, 1.5] {
+        for entry in [100u16, 125, 150] {
+            // X window = logical px x device; the drawn wheel = css px x document scale.
+            let window_px = f64::from(scale_menu_px(css, entry)) * device;
+            let drawn_px = f64::from(css) * f64::from(menu_document_scale(device, entry));
+            assert!(
+                (window_px - drawn_px).abs() <= 0.5,
+                "device {device} entry {entry}: window {window_px} vs drawn {drawn_px}"
+            );
+        }
+    }
+    // A pointer at the wheel's centre (logical) lands on the document centre (css) at any entry.
+    for entry in [100u16, 125, 150] {
+        let centre = scale_menu_px(css, entry) as f32 / 2.0;
+        let local = wheel_css_px(centre, entry);
+        assert!(
+            (local - css as f32 / 2.0).abs() < 0.5,
+            "entry {entry}: centre at {local}"
+        );
+    }
+}
+
+#[test]
 fn every_entry_row_has_a_popup_node_and_a_routed_action() {
     for action in [
         EntryMenuAction::EmptyTrash,

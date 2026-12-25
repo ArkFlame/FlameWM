@@ -1124,6 +1124,7 @@ fn assemble_reduced(dims: (usize, usize), parts: &ReducedBytes) -> Result<Vec<u8
 /// One blur on the worker thread: the readback bytes in, the blurred capture out on `reply`.
 struct BlurJob {
     dims: (usize, usize),
+    scale: f64,
     blur_percent: u8,
     parts: ReducedBytes,
     reply: std::sync::mpsc::Sender<Vec<u8>>,
@@ -1144,8 +1145,12 @@ fn blur_worker() -> Option<&'static std::sync::mpsc::Sender<BlurJob>> {
                 .spawn(move || {
                     for job in rx {
                         if let Ok(stored) = assemble_reduced(job.dims, &job.parts) {
-                            let blurred =
-                                blur_reduced(stored, stored_size(job.dims), job.blur_percent);
+                            let blurred = blur_reduced(
+                                stored,
+                                stored_size(job.dims),
+                                job.scale,
+                                job.blur_percent,
+                            );
                             let _ = job.reply.send(blurred);
                         }
                         job.ping.ping();
@@ -1320,7 +1325,7 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(), Bo
     let started = Instant::now();
     let parts = read_back_reduced(renderer, &readback)?;
     drop(readback);
-    match start_blur(state, meta.dims, meta.blur_percent, parts)? {
+    match start_blur(state, meta.dims, meta.scale, meta.blur_percent, parts)? {
         BlurOutcome::Done(pixels) => {
             meta.cost += started.elapsed();
             install_capture(state, meta, pixels);
@@ -1346,6 +1351,7 @@ pub(super) enum BlurOutcome {
 pub(super) fn start_blur(
     state: &State,
     dims: (usize, usize),
+    scale: f64,
     blur_percent: u8,
     parts: ReducedBytes,
 ) -> Result<BlurOutcome, Box<dyn Error>> {
@@ -1354,6 +1360,7 @@ pub(super) fn start_blur(
         return Ok(BlurOutcome::Done(blur_reduced(
             stored,
             stored_size(dims),
+            scale,
             blur_percent,
         )));
     };
@@ -1363,6 +1370,7 @@ pub(super) fn start_blur(
     let (reply, result) = std::sync::mpsc::channel();
     let job = BlurJob {
         dims,
+        scale,
         blur_percent,
         parts,
         reply,
@@ -1414,10 +1422,21 @@ thread_local! {
     static BLUR_SCRATCH: std::cell::RefCell<BlurScratch> = std::cell::RefCell::new(BlurScratch::new());
 }
 
-/// Blurs a reduced capture by `blur_percent` of the surface blur radius. 100% is
-/// [`MAX_BLUR_RADIUS_PX`] at 1x, scaled to the reduced image.
-pub(super) fn blur_reduced(stored: Vec<u8>, (sw, sh): (usize, usize), blur_percent: u8) -> Vec<u8> {
-    let radius = MAX_BLUR_RADIUS_PX * f32::from(blur_percent) / 100.0 / DESKTOP_SCALE as f32;
+/// Blur radius in stored (1/[`DESKTOP_SCALE`]) texels for `blur_percent` on an output at `scale`.
+/// 100% is [`MAX_BLUR_RADIUS_PX`] logical px, so the blur covers the same logical extent on every
+/// output instead of half as much at 200%.
+fn desktop_blur_radius(blur_percent: u8, scale: f64) -> f32 {
+    MAX_BLUR_RADIUS_PX * scale as f32 * f32::from(blur_percent) / 100.0 / DESKTOP_SCALE as f32
+}
+
+/// Blurs a reduced capture by `blur_percent` of the surface blur radius, at the output's `scale`.
+pub(super) fn blur_reduced(
+    stored: Vec<u8>,
+    (sw, sh): (usize, usize),
+    scale: f64,
+    blur_percent: u8,
+) -> Vec<u8> {
+    let radius = desktop_blur_radius(blur_percent, scale);
     if radius < 0.5 {
         // Below the blur's minimum radius the frosted pass is only a full-image copy of the
         // crop with no tint, which is the stored pixels themselves. Return them without the
@@ -1741,13 +1760,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Blur kernel reach in output physical pixels. The capture is stored at 1/`DESKTOP_SCALE` (4) and
-/// blurred by a three-box Gaussian approximation: at the largest radius (`MAX_BLUR_RADIUS_PX` 24 ->
-/// 6 stored, sigma 3) the box radii are 2, 2 and 3, so a stored sample reads 7 texels away.
-/// Each stored texel averages a 4x4 source block, and the crop rounds one texel outward:
-/// `4 * (7 + 1) + 4 = 36`. A lower-scene change within this distance of a sampled rect can change
-/// the sampled pixels.
-pub(super) const DESKTOP_BLUR_MARGIN_PX: i32 = 36;
+/// Blur kernel reach in output physical pixels on an output at `scale`, for the largest blur (100%).
+/// The capture is stored at 1/`DESKTOP_SCALE` (4) and blurred by a three-box Gaussian approximation:
+/// at radius `r` stored texels the box radii sum to about `ceil(r) + 1`, so a stored sample reads
+/// that many texels away. Each stored texel averages a 4x4 source block, and the crop rounds one
+/// texel outward. At scale 1 (`r` = 6, box radii 2, 2, 3) this is `4 * (7 + 1) + 4 = 36`. The radius
+/// grows with the output scale, so the margin does too. A lower-scene change within this distance of
+/// a sampled rect can change the sampled pixels.
+pub(super) fn desktop_blur_margin_px(scale: f64) -> i32 {
+    let max_radius = desktop_blur_radius(100, scale).ceil() as i32;
+    DESKTOP_SCALE as i32 * (max_radius + 3)
+}
 
 /// Whether an unmanaged entry samples the desktop capture. Only an above, strutless, mapped
 /// surface (a menu or tooltip tile) does: a Dock blends its own `dock_backdrop` capture, a below
@@ -1759,8 +1782,8 @@ fn unmanaged_reads_desktop(below: bool, strut: bool, has_surface: bool) -> bool 
 }
 
 /// A rect the blurred desktop is read at, grown by the blur kernel reach on every side.
-fn sampled_region(rect: Rectangle<i32, Physical>) -> Rectangle<i32, Physical> {
-    let margin = DESKTOP_BLUR_MARGIN_PX;
+fn sampled_region(rect: Rectangle<i32, Physical>, scale: f64) -> Rectangle<i32, Physical> {
+    let margin = desktop_blur_margin_px(scale);
     Rectangle::new(
         (rect.loc.x - margin, rect.loc.y - margin).into(),
         (rect.size.w + 2 * margin, rect.size.h + 2 * margin).into(),
@@ -1789,7 +1812,7 @@ fn desktop_consumer_regions(state: &State, size: Size<i32, Physical>, regions: &
     let output = Rectangle::<i32, Physical>::new((0, 0).into(), size);
     let push_sampled = |rect: Rect, z: u32, regions: &mut Vec<Sampler>| {
         if let Some(clipped) =
-            sampled_region(client_backdrop_rect(rect, scale)).intersection(output)
+            sampled_region(client_backdrop_rect(rect, scale), scale).intersection(output)
             && clipped.size.w > 0
             && clipped.size.h > 0
         {
@@ -2038,7 +2061,7 @@ fn start_capture(
         // No GPU readback here: blur on this thread, as the capture did before.
         let stored = read_reduced_cpu(renderer, &mut texture, dims, clock)?;
         state.decorations.borrow_mut().scratch = Some((dims, texture));
-        let pixels = blur_reduced(stored, stored_size(dims), blur_percent);
+        let pixels = blur_reduced(stored, stored_size(dims), scale, blur_percent);
         meta.cost = started.elapsed();
         install_capture(state, meta, pixels);
     }
@@ -2612,7 +2635,8 @@ mod crop_tests {
 #[cfg(test)]
 mod consumer_region_tests {
     use super::{
-        DESKTOP_BLUR_MARGIN_PX, Physical, Rectangle, sampled_region, unmanaged_reads_desktop,
+        Physical, Rectangle, desktop_blur_margin_px, desktop_blur_radius, sampled_region,
+        unmanaged_reads_desktop,
     };
 
     #[test]
@@ -2635,11 +2659,32 @@ mod consumer_region_tests {
     #[test]
     fn a_sampled_rect_grows_by_the_blur_kernel_reach_on_every_side() {
         let rect = Rectangle::<i32, Physical>::new((100, 200).into(), (50, 20).into());
-        let grown = sampled_region(rect);
-        assert_eq!(grown.loc.x, 100 - DESKTOP_BLUR_MARGIN_PX);
-        assert_eq!(grown.loc.y, 200 - DESKTOP_BLUR_MARGIN_PX);
-        assert_eq!(grown.size.w, 50 + 2 * DESKTOP_BLUR_MARGIN_PX);
-        assert_eq!(grown.size.h, 20 + 2 * DESKTOP_BLUR_MARGIN_PX);
+        for scale in [1.0, 1.25, 2.0] {
+            let margin = desktop_blur_margin_px(scale);
+            let grown = sampled_region(rect, scale);
+            assert_eq!(grown.loc.x, 100 - margin);
+            assert_eq!(grown.loc.y, 200 - margin);
+            assert_eq!(grown.size.w, 50 + 2 * margin);
+            assert_eq!(grown.size.h, 20 + 2 * margin);
+        }
+    }
+
+    #[test]
+    fn scale_one_keeps_the_reach_derived_for_the_largest_radius() {
+        // 100% blur is 24 logical px = 6 stored texels at scale 1: reach 7 texels + 1 crop texel,
+        // 4 physical px each, plus the 4 px outward crop -> 36.
+        assert_eq!(desktop_blur_margin_px(1.0), 36);
+    }
+
+    #[test]
+    fn blur_radius_and_reach_scale_with_the_output() {
+        // The same logical blur covers the same logical extent at 200% as at 100%.
+        let at_one = desktop_blur_radius(100, 1.0);
+        assert_eq!(at_one, 6.0);
+        assert_eq!(desktop_blur_radius(100, 2.0), 2.0 * at_one);
+        assert_eq!(desktop_blur_radius(50, 2.0), at_one);
+        assert!(desktop_blur_margin_px(2.0) > desktop_blur_margin_px(1.0));
+        assert!(desktop_blur_margin_px(1.25) > desktop_blur_margin_px(1.0));
     }
 }
 
@@ -2889,7 +2934,7 @@ mod recapture_bench {
             drop(readback);
             let started = Instant::now();
             let stored = assemble_reduced(DIMS, &parts).expect("assembles");
-            let blurred = blur_reduced(stored, stored_size(DIMS), 100);
+            let blurred = blur_reduced(stored, stored_size(DIMS), 1.0, 100);
             std::hint::black_box(blurred);
             phase[4] = started.elapsed();
             if index >= WARMUP {
