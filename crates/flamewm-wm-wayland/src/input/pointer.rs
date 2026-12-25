@@ -455,6 +455,17 @@ pub(super) fn grab_detach_due(pointer: (f64, f64), location: (f64, f64)) -> bool
 type SurfaceFrame = ((f64, f64), Option<(f64, f64)>, (f64, f64));
 
 impl State {
+    /// Start a compositor-owned move or resize. A focused client may still own a pointer
+    /// constraint even if its keyboard focus did not change. Release it before the next
+    /// device report, while leaving persistent constraints available after the grab.
+    pub(crate) fn begin_pointer_grab(&mut self, grab: Grab) {
+        self.flush_relative_motion();
+        self.grab = Some(grab);
+        self.release_unwanted_pointer_constraint();
+        self.refresh_capture();
+        self.refresh_cursor_status();
+    }
+
     /// A Super grab of a fullscreen window detaches it (`Model::detach_fullscreen_borderless`) only
     /// once the pointer passes the drag threshold, then rebases the grab on the detached rect: the
     /// start rect, restore, anchors and resize edge are recomputed from it. Returns the grab to run
@@ -530,7 +541,7 @@ impl State {
             return false;
         };
         self.set_focus(Some(id));
-        self.grab = Some(grab);
+        self.begin_pointer_grab(grab);
         true
     }
 

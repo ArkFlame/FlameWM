@@ -1347,6 +1347,7 @@ impl State {
             self.refresh_window_outputs();
         }
         self.request_paint();
+        self.resolve_pointer_hover();
         true
     }
 

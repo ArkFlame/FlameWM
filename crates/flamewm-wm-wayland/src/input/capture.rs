@@ -192,6 +192,16 @@ pub(crate) const fn constraint_blocked_by_switcher(switcher_active: bool, clamp:
     switcher_active && clamp
 }
 
+/// A compositor grab always wins over client constraints, including when the optional
+/// hidden-cursor clamp is disabled. The switcher retains its existing compatibility policy.
+pub(crate) const fn constraint_blocked_by_interaction(
+    grab_active: bool,
+    switcher_active: bool,
+    clamp: bool,
+) -> bool {
+    grab_active || constraint_blocked_by_switcher(switcher_active, clamp)
+}
+
 /// A session lock holds the pointer while it is active or any lock surface exists. No window is
 /// captured then: windows behind the lock are unreachable and their pointer state must not leak.
 pub(crate) fn lock_blocks_capture(session_locked: bool, lock_surface_live: bool) -> bool {
@@ -247,7 +257,15 @@ impl State {
         surface: &WlSurface,
         window: Option<WindowId>,
     ) -> bool {
-        if constraint_blocked_by_switcher(self.switcher_active, clamp_enabled()) {
+        // Interactive move/resize belongs to the compositor, even when the client keeps
+        // keyboard focus. A client lock must not prevent the grab reaching a desktop edge.
+        if self.session_locked
+            || constraint_blocked_by_interaction(
+                self.grab.is_some(),
+                self.switcher_active,
+                clamp_enabled(),
+            )
+        {
             return false;
         }
         if !clamp_enabled() {
@@ -299,6 +317,9 @@ impl State {
     /// The client's cursor request as it is shown. A hidden image is shown only while a hidden-cursor
     /// owner exists (see `shows_hidden_cursor`); otherwise the desktop cursor is due.
     pub(crate) fn displayed_client_cursor(&self) -> CursorImageStatus {
+        if self.grab.is_some() {
+            return CursorImageStatus::default_named();
+        }
         let owner_present =
             !self.switcher_active && HIDDEN_CURSOR.with(|cell| cell.borrow().is_some());
         match &self.client_cursor_status {
@@ -472,7 +493,7 @@ impl State {
 
     fn compute_capture(&self) -> Option<Captured> {
         let locked = lock_blocks_capture(self.session_locked, self.lock_surface().is_some());
-        if self.switcher_active || locked {
+        if self.switcher_active || self.grab.is_some() || locked {
             return None;
         }
         let id = self.focused?;
@@ -534,6 +555,10 @@ impl State {
 
     /// The point the motion path uses. Nothing captured: one thread-local check, point unchanged.
     pub(crate) fn capture_clamped(&self, location: Point<f64, Logical>) -> Point<f64, Logical> {
+        // A cached capture can predate the grab. Never clamp compositor drag motion.
+        if self.grab.is_some() {
+            return location;
+        }
         if CAPTURED.with(|cell| cell.borrow().is_none()) {
             return location;
         }
@@ -780,6 +805,21 @@ mod tests {
             !pointer_hit_suppressed_for(false, false),
             "never-owner hover is untouched"
         );
+    }
+
+    #[test]
+    fn interactive_grab_blocks_constraints_until_it_ends() {
+        for clamp in [false, true] {
+            for switcher in [false, true] {
+                assert!(constraint_blocked_by_interaction(true, switcher, clamp));
+                assert_eq!(
+                    constraint_blocked_by_interaction(false, switcher, clamp),
+                    constraint_blocked_by_switcher(switcher, clamp),
+                );
+            }
+        }
+        assert!(!constraint_blocked_by_interaction(false, false, true));
+        assert!(!constraint_blocked_by_interaction(false, false, false));
     }
 
     #[test]

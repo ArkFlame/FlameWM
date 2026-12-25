@@ -86,6 +86,7 @@ impl State {
     /// Pointer button core shared by libinput and the virtual pointer. `button` is an evdev code,
     /// `time` is in milliseconds.
     pub(crate) fn on_button_raw(&mut self, button: u32, pressed: bool, time: u32) {
+        let had_pointer_grab = self.grab.is_some();
         self.end_keyboard_move();
         let Some(pointer) = self.seat.get_pointer() else {
             return;
@@ -301,7 +302,7 @@ impl State {
                 // drag threshold (`settle_fullscreen_grab`); a bare click leaves it fullscreen.
                 if let Some(managed) = self.model.get(id).cloned() {
                     consumed = true;
-                    self.grab = Some(if button == BTN_LEFT {
+                    self.begin_pointer_grab(if button == BTN_LEFT {
                         Grab::move_window(id, pointer_pos, &managed, false, false)
                     } else {
                         Grab::Resize {
@@ -328,7 +329,13 @@ impl State {
                     self.refresh_dock_struts();
                     if let Some(managed) = self.model.get(id).cloned() {
                         consumed = true;
-                        self.grab = Some(Grab::move_window(id, pointer_pos, &managed, true, false));
+                        self.begin_pointer_grab(Grab::move_window(
+                            id,
+                            pointer_pos,
+                            &managed,
+                            true,
+                            false,
+                        ));
                     }
                 }
                 Some(Hit::Resize(id)) => {
@@ -336,7 +343,7 @@ impl State {
                     if let Some(window) = self.model.get(id) {
                         let rect = window.rect;
                         consumed = true;
-                        self.grab = Some(Grab::Resize {
+                        let grab = Grab::Resize {
                             id,
                             pointer: pointer_pos,
                             // The client rect is the origin even for a top corner grabbed in the
@@ -346,7 +353,8 @@ impl State {
                             start: rect,
                             edge: resize_edge_at(window.frame(), rect, location.x, location.y),
                             client_owned: false,
-                        });
+                        };
+                        self.begin_pointer_grab(grab);
                     }
                 }
                 Some(Hit::Client(id)) => self.set_focus(Some(id)),
@@ -379,6 +387,11 @@ impl State {
                 },
             );
             pointer.frame(self);
+        }
+        if had_pointer_grab && !pressed && self.grab.is_none() {
+            // The client may still have a persistent constraint. Re-evaluate it after
+            // delivering the release, even if the pointer has not moved again.
+            self.resolve_pointer_hover();
         }
     }
 

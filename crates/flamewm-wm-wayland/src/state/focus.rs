@@ -392,15 +392,19 @@ impl State {
     pub fn refocus(&mut self) {
         // A pointer move or resize on a window that a shortcut just minimised or sent to another
         // workspace must end, or the hidden window keeps following the pointer until release.
-        if self.grab.is_some_and(|grab| {
+        let ended_grab = self.grab.is_some_and(|grab| {
             matches!(grab, Grab::Move { id, .. } | Grab::Resize { id, .. } if self.model.is_hidden(id))
-        }) {
+        });
+        if ended_grab {
             self.grab = None;
             self.refresh_cursor_status();
             self.snap_preview.hide();
         }
         let next = self.model.visible_top_first_iter().next();
         self.set_focus(next);
+        if ended_grab {
+            self.resolve_pointer_hover();
+        }
     }
 
     /// `focusFollowsMouse`: focuses the window under the pointer without raising it.

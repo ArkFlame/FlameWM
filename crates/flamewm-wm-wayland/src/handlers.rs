@@ -1271,7 +1271,7 @@ impl XdgShellHandler for State {
         };
         self.refresh_dock_struts();
         if let Some(managed) = self.model.get(id).cloned() {
-            self.grab = Some(Grab::move_window(
+            self.begin_pointer_grab(Grab::move_window(
                 id,
                 (self.pointer.x, self.pointer.y),
                 &managed,
@@ -1310,7 +1310,7 @@ impl XdgShellHandler for State {
         };
         if let Some(managed) = self.model.get(id).cloned() {
             self.set_focus(Some(id));
-            self.grab = Some(Grab::Resize {
+            self.begin_pointer_grab(Grab::Resize {
                 id,
                 pointer: (self.pointer.x, self.pointer.y),
                 start: managed.rect,
@@ -1461,9 +1461,10 @@ impl XdgShellHandler for State {
         self.toplevels.retain(|(wid, _)| *wid != id);
         self.foreign_toplevel_close(id);
         self.model.remove(id);
-        if self.grab.is_some_and(
+        let ended_grab = self.grab.is_some_and(
             |grab| matches!(grab, Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id),
-        ) {
+        );
+        if ended_grab {
             self.grab = None;
             self.refresh_cursor_status();
             self.snap_preview.hide();
@@ -1487,6 +1488,9 @@ impl XdgShellHandler for State {
             .is_some_and(|grab| grab.root == *surface.wl_surface())
         {
             self.dismiss_popup_grab();
+        }
+        if ended_grab {
+            self.resolve_pointer_hover();
         }
     }
 }
