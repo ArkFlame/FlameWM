@@ -82,6 +82,9 @@ pub struct PlatformHost<E: EnginePorts> {
     marquee: Option<DesktopMarquee>,
     /// `marquee` changed since the backend last took it.
     marquee_changed: bool,
+    /// Connected output IDs the persisted per-output scales were last applied against. A DRM
+    /// output that appears after startup is not in this set, so `display_snapshot` re-seeds.
+    scale_seed_outputs: std::collections::BTreeSet<OutputId>,
 }
 
 impl<E: EnginePorts> PlatformHost<E> {
@@ -107,6 +110,7 @@ impl<E: EnginePorts> PlatformHost<E> {
             marquee_overlay: false,
             marquee: None,
             marquee_changed: false,
+            scale_seed_outputs: std::collections::BTreeSet::new(),
         }
     }
 
@@ -258,6 +262,7 @@ impl<E: EnginePorts> PlatformHost<E> {
                 Err(error) => return Err(error),
             }
         }
+        self.scale_seed_outputs = displays::connected_output_ids(self.displays.cached());
         Ok(())
     }
 

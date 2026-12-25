@@ -2,11 +2,31 @@ use super::*;
 
 use flamewm_api::display::TopologyChange;
 
+/// The connected output IDs of a snapshot: the set the persisted scales were last seeded against.
+pub(super) fn connected_output_ids(
+    snapshot: Option<&DisplaySnapshot>,
+) -> std::collections::BTreeSet<OutputId> {
+    snapshot.map_or_else(std::collections::BTreeSet::new, |snapshot| {
+        snapshot
+            .outputs
+            .iter()
+            .filter(|output| output.connected)
+            .map(|output| output.id.clone())
+            .collect()
+    })
+}
+
 impl<E: EnginePorts> PlatformHost<E> {
     pub fn display_snapshot(&mut self) -> FlameResult<DisplaySnapshot> {
         let snapshot = self.displays.refresh(&mut self.engine)?.clone();
         // Native Wayland initializes its DRM outputs after the control host starts.
         self.archive_legacy_output_settings();
+        // Startup seeding ran against the placeholder output only. Re-seed when the connected set
+        // changes, before the snapshot is cached and published, so a late DRM output gets its scale.
+        if connected_output_ids(Some(&snapshot)) != self.scale_seed_outputs {
+            self.seed_persisted_shell_scales()?;
+            return Ok(self.displays.cached().cloned().unwrap_or(snapshot));
+        }
         Ok(snapshot)
     }
 
