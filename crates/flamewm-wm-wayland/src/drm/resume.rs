@@ -19,6 +19,7 @@ pub(super) fn kept_fd_resume(
     state.request_redraw();
     // A held frame rendered before the session was taken is stale after the compositor reset below.
     d.cancel_all_fence_watches();
+    super::commit_errno::reset_refusal_runs();
     for out in &mut d.surfaces {
         out.frames.wake(&mut out.flips);
         out.retry_attempts = 0;

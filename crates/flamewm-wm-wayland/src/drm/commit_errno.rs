@@ -224,6 +224,13 @@ pub(crate) fn note_queued() {
     NOT_MASTER_LOG_OPEN.store(true, Ordering::Relaxed);
 }
 
+/// Starts a resumed device with no busy run and a fresh `EACCES` log run. Refusals counted while the
+/// seat was away belong to that session, and would otherwise cut the first busy waits after resume.
+pub(crate) fn reset_refusal_runs() {
+    BUSY_RUN.store(0, Ordering::Relaxed);
+    NOT_MASTER_LOG_OPEN.store(true, Ordering::Relaxed);
+}
+
 /// Whether the commit path may still wait out this `EBUSY` on the paced retry.
 pub(crate) fn busy_wait_open() -> bool {
     busy_wait_allowed(BUSY_RUN.load(Ordering::Relaxed))
@@ -338,6 +345,18 @@ mod tests {
         // A busy wait never changes the device-wide in-fence policy.
         let start = FenceState::default();
         assert_eq!(start.after(CommitAction::WaitForVblank), start);
+    }
+
+    #[test]
+    fn resume_clears_a_busy_run_left_by_the_seat_we_were_away_from() {
+        let mut run = 0;
+        for _ in 0..MAX_BUSY_WAITS {
+            run = busy_run_after(run, CommitAction::WaitForVblank);
+        }
+        assert!(!busy_wait_allowed(run));
+        // The pure rule the resume path relies on: a fresh run starts from zero, so waits reopen.
+        assert!(busy_wait_allowed(0));
+        assert!(busy_run_after(0, CommitAction::NotMaster) > 0);
     }
 
     #[test]

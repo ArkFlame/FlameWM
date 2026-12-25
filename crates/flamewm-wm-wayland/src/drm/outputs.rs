@@ -9,6 +9,7 @@ use super::gamma::{
     lut_write_due, pack_lut,
 };
 use flamewm_api::blue_light::gamma_ramp;
+use flamewm_api::diag::Throttle;
 
 /// Power mechanism of one output, probed once when it comes up. The connector `DPMS` property is
 /// preferred: it blanks the panel without touching the CRTC. `ACTIVE` on the CRTC is the fallback.
@@ -650,6 +651,9 @@ pub(super) fn presentation_mode(mode: DrmMode) -> Mode {
 /// EDID blob or a stored mode that disappeared triggers a fresh selection, staged on the compositor
 /// first so a rejected mode leaves the old geometry untouched. `use_mode` is smithay's `TEST_ONLY`
 /// probe; the next paint commits it.
+/// At most one "mode reconcile rejected" line per interval, device-wide; see `reconcile_present_output`.
+static MODE_REJECT_LOG: Throttle = Throttle::new(Duration::from_secs(10));
+
 fn reconcile_present_output(d: &mut Drm, state: &mut State, index: usize) {
     let connector = d.surfaces[index].connector;
     let Ok(info) = d.device.get_connector(connector, false) else {
@@ -697,10 +701,14 @@ fn reconcile_present_output(d: &mut Drm, state: &mut State, index: usize) {
         }
     }
     let Some(drm_mode) = accepted else {
-        flamewm_api::diag_eprintln!(
-            "flamewm-wayland: output {} mode reconcile rejected",
-            d.surfaces[index].output.name()
-        );
+        // Every scan retries the probes, and while the seat is away each one fails with EACCES. The
+        // log is throttled so a paused device logs once per interval, not once per scan.
+        if let Some(skipped) = MODE_REJECT_LOG.admit(Instant::now()) {
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: output {} mode reconcile rejected (suppressed {skipped})",
+                d.surfaces[index].output.name()
+            );
+        }
         return;
     };
     d.surfaces[index].edid_blob = edid;
