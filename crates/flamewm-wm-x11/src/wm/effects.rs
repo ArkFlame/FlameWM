@@ -672,6 +672,10 @@ impl<C: Connection> Wm<'_, C> {
         let fullscreen_changed_during_drag = matches!(pre_session, InteractionSession::Move(_))
             && (placement == PlacementMode::Fullscreen)
                 != (next.placement.mode == PlacementMode::Fullscreen);
+        // Maximize drops the resize strips, so any maximize toggle (titlebar double-click, grip
+        // or keybind) re-syncs the frame's input children after the new placement is applied.
+        let maximized_changed = (placement == PlacementMode::Maximized)
+            != (next.placement.mode == PlacementMode::Maximized);
         let pointer = match event {
             FrameEvent::Press { pointer, .. }
             | FrameEvent::Motion { pointer }
@@ -728,6 +732,9 @@ impl<C: Connection> Wm<'_, C> {
         // Zero-X-configure fast path: controller already returned Noop.
         self.store_controller(client, &next);
         let result = self.execute_effects(client, &commit);
+        if result.is_ok() && maximized_changed {
+            self.sync_input_child_mapping(client)?;
+        }
         if result.is_ok() && drag_away_from_tiled {
             self.mark_windows();
             self.publish_window_state(client)?;

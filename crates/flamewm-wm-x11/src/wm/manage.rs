@@ -912,18 +912,23 @@ impl<C: Connection> Wm<'_, C> {
             // silently replace it.
             self.conn.shape_select_input(window, true)?;
             // Click-to-focus: a sync passive grab sees presses inside the client area;
-            // handle_client_press focuses and then replays the press to the client.
-            self.conn.grab_button(
-                false,
-                window,
-                EventMask::BUTTON_PRESS,
-                GrabMode::SYNC,
-                GrabMode::ASYNC,
-                x11rb::NONE,
-                x11rb::NONE,
-                ButtonIndex::ANY,
-                ModMask::ANY,
-            )?;
+            // handle_client_press focuses and then replays the press to the client. Only buttons
+            // 1-3 carry focus or drag semantics. Wheel presses (4-7) are left to flow straight to
+            // the window under the pointer, without freezing the pointer or focusing the client
+            // (#538, KWin forwards wheel to the surface under the pointer without focus change).
+            for button in [ButtonIndex::M1, ButtonIndex::M2, ButtonIndex::M3] {
+                self.conn.grab_button(
+                    false,
+                    window,
+                    EventMask::BUTTON_PRESS,
+                    GrabMode::SYNC,
+                    GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    button,
+                    ModMask::ANY,
+                )?;
+            }
             self.conn.configure_window(
                 window,
                 &ConfigureWindowAux::new()
@@ -1092,6 +1097,9 @@ impl<C: Connection> Wm<'_, C> {
                 self.clients
                     .get(&window)
                     .is_some_and(crate::client::ManagedClient::is_fullscreen),
+                self.clients
+                    .get(&window)
+                    .is_some_and(crate::client::ManagedClient::is_maximized),
             ) {
                 self.conn.map_window(xid)?;
             }
