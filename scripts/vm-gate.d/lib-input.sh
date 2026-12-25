@@ -20,11 +20,13 @@ kshot() {
   echo "shot $1"
 }
 
-# kmove <head 0|1> <x> <y>: absolute move to pixel (x,y) of head; QEMU scales 0..32767 over the head.
+# kmove <head 0|1> <x> <y>: absolute move to pixel (x,y) of head. The compositor spreads 0..32767
+# over the whole layout (head 0 left, head 1 right, both at the same scale).
 kmove() {
-  local h=$1 x=$2 y=$3 w h_
-  if [ "$h" = 0 ]; then w=$KAB_W1; h_=$KAB_H1; else w=$KAB_W2; h_=$KAB_H2; fi
-  local vx=$(( x * 32767 / (w - 1) )) vy=$(( y * 32767 / (h_ - 1) ))
+  local h=$1 x=$2 y=$3 off=0
+  if [ "$h" != 0 ]; then off=$KAB_W1; fi
+  local h_=$(( KAB_H1 > KAB_H2 ? KAB_H1 : KAB_H2 ))
+  local vx=$(( (off + x) * 32767 / (KAB_W1 + KAB_W2 - 1) )) vy=$(( y * 32767 / (h_ - 1) ))
   kq '{"execute":"input-send-event","arguments":{"events":[{"type":"abs","data":{"axis":"x","value":'"$vx"'}},{"type":"abs","data":{"axis":"y","value":'"$vy"'}}]}}' >/dev/null
   echo "move h$h ($x,$y) abs($vx,$vy)"
 }

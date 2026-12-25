@@ -75,7 +75,8 @@ boot_case() {
   {
     echo "layout=3"
     printf 'Virtual-1 mode=%s rate=60000 pos=0x0%s\n' "$HEAD0" "$P1"
-    printf 'Virtual-2 mode=%s rate=60000 pos=%sx0%s\n' "$HEAD1" "$W1" "$P2"
+    # Saved positions are logical, as Settings writes them.
+    printf 'Virtual-2 mode=%s rate=60000 pos=%sx0%s\n' "$HEAD1" "$(( W1 * 100 / scale ))" "$P2"
   } > "$RUN/in/config/display-order"
   printf '%s\n' "${VM_GATE_ENV:-}" | sed '/^$/d' > "$RUN/in/config/session.env"
   qemu-img create -q -f qcow2 -F raw -b "$CACHE/out/root.raw" "$RUN/root.qcow2"
