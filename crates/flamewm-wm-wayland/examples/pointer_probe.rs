@@ -4,7 +4,8 @@
 //! motion it receives, and optionally requests a pointer constraint. Output is one line per event
 //! on stdout, so a run can be checked with plain text matching. Environment:
 //! - `FLAMEWM_PROBE_CONSTRAINT`: `none` (default), `lock` or `confine`,
-//! - `FLAMEWM_PROBE_HOLD_MS` (default `15000`): how long the window stays mapped.
+//! - `FLAMEWM_PROBE_HOLD_MS` (default `15000`): how long the window stays mapped,
+//! - `FLAMEWM_PROBE_SIZE` (default `320x200`): the buffer size as `WxH`.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -26,6 +27,17 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 const WIDTH: i32 = 320;
 const HEIGHT: i32 = 200;
+
+/// `FLAMEWM_PROBE_SIZE=WxH`, or the default 320x200 when unset or malformed.
+fn probe_size() -> (i32, i32) {
+    std::env::var("FLAMEWM_PROBE_SIZE")
+        .ok()
+        .and_then(|raw| {
+            let (w, h) = raw.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((WIDTH, HEIGHT))
+}
 
 #[derive(Default)]
 struct App {
@@ -117,6 +129,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 println!("motion {surface_x:.2} {surface_y:.2}");
             }
             wl_pointer::Event::Leave { .. } => println!("leave"),
+            wl_pointer::Event::Button { button, state, .. } => {
+                println!("button {button} {state:?}");
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                println!("axis {axis:?} {value:.2}");
+            }
             _ => {}
         }
     }
@@ -193,6 +211,32 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
     }
 }
 
+/// Keyboard focus shows as the `activated` state (`xdg_toplevel::State::Activated`, value 4).
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
+    fn event(
+        _: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure { states, .. } = event {
+            let activated = states
+                .chunks_exact(4)
+                .any(|raw| u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]) == 4);
+            println!(
+                "focus {}",
+                if activated {
+                    "activated"
+                } else {
+                    "deactivated"
+                }
+            );
+        }
+    }
+}
+
 impl Dispatch<xdg_surface::XdgSurface, ()> for App {
     fn event(
         state: &mut Self,
@@ -221,7 +265,6 @@ ignore_events!(
     wl_shm_pool::WlShmPool,
     wl_buffer::WlBuffer,
     wl_surface::WlSurface,
-    xdg_toplevel::XdgToplevel,
     zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
     zwp_pointer_constraints_v1::ZwpPointerConstraintsV1
 );
@@ -261,8 +304,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     xdg.ack_configure(app.pending_serial.take().unwrap_or_default());
 
-    let stride = WIDTH * 4;
-    let len = (stride * HEIGHT) as usize;
+    let (width, height) = probe_size();
+    let stride = width * 4;
+    let len = (stride * height) as usize;
     let path = PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?)
         .join(format!("flame-probe-{}", std::process::id()));
     let mut file = OpenOptions::new()
@@ -273,9 +317,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::remove_file(&path)?;
     file.write_all(&vec![0x80u8; len])?;
     let pool = shm.create_pool(file.as_fd(), len as i32, &qh, ());
-    let buffer = pool.create_buffer(0, WIDTH, HEIGHT, stride, wl_shm::Format::Argb8888, &qh, ());
+    let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, &qh, ());
     surface.attach(Some(&buffer), 0, 0);
-    surface.damage_buffer(0, 0, WIDTH, HEIGHT);
+    surface.damage_buffer(0, 0, width, height);
     surface.commit();
 
     // Pointer objects arrive after the seat capabilities; wait briefly for them.
@@ -313,7 +357,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {}
     }
-    println!("probe mapped {WIDTH}x{HEIGHT} constraint={constraint}");
+    println!("probe mapped {width}x{height} constraint={constraint}");
 
     let end = Instant::now() + hold;
     while Instant::now() < end {

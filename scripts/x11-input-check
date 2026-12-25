@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Nested X11 input check for pointer routing: wheel to an unfocused window (#538) and edge clicks
+# on a maximized client (#547). A private Xvfb, private HOME/XDG and FlameWM run inside bwrap with
+# no host display, bus or network. Input is synthetic XTEST from the canary's xtest_input example.
+#
+#   FLAMEWM_BIN=<flamewm> XTEST_BIN=<xtest_input> scripts/x11-input-check wheel|edge
+#
+# Output is one line per measured fact; the exit status is 0 when the probe ran, not when it passed.
+set -u
+MODE=${1:-wheel}
+case "$MODE" in wheel | edge) ;; *) echo "usage: $0 wheel|edge" >&2; exit 2 ;; esac
+: "${FLAMEWM_BIN:?set FLAMEWM_BIN to a built flamewm binary}"
+: "${XTEST_BIN:?set XTEST_BIN to a built xtest_input example}"
+if [[ ${INPUT_CHECK_INNER:-} != 1 ]]; then
+  R="${INPUT_CHECK_DIR:-$HOME/.cache/flamewm-input-check}/run-$$"
+  mkdir -p "$R"
+  exec env INPUT_CHECK_INNER=1 INPUT_CHECK_DIR="$R" FLAMEWM_BIN="$FLAMEWM_BIN" XTEST_BIN="$XTEST_BIN" \
+    bwrap --dev-bind / / --tmpfs /tmp --unshare-pid --unshare-net --die-with-parent \
+    bash "$0" "$MODE"
+fi
+R=$INPUT_CHECK_DIR
+
+D=:732
+mkdir -p "$R/home/.config" "$R/home/.cache" "$R/run"
+chmod 700 "$R/run"
+export HOME="$R/home" XDG_CONFIG_HOME="$R/home/.config" XDG_CACHE_HOME="$R/home/.cache" \
+  XDG_DATA_HOME="$R/home/.local/share" XDG_RUNTIME_DIR="$R/run" FLAMEWM_CONFIG_DIR="$R/home/.config/flamewm" \
+  FLAMEWM_NO_AUTOSTART=1 DISPLAY="$D" DBUS_SESSION_BUS_ADDRESS="unix:path=$R/run/no-bus"
+unset WAYLAND_DISPLAY
+
+# Xvfb writes the display number once it accepts connections: a blocking read, not a poll.
+coproc XV { Xvfb "$D" -screen 0 1280x800x24 -nolisten tcp -displayfd 1 2>"$R/xvfb.log"; }
+read -r _ <&"${XV[0]}"
+"$FLAMEWM_BIN" >"$R/wm.log" 2>&1 &
+WM=$!
+pause() { read -r -t "$1" <> <(:) || :; }   # fixed one-shot settle time, never a loop
+pause 2
+
+active() { xprop -root _NET_ACTIVE_WINDOW | grep -o '0x[0-9a-f]*' | head -n1; }
+wmcheck=$(xprop -root _NET_SUPPORTING_WM_CHECK | grep -o '0x[0-9a-f]*' | head -n1)
+echo "mode=$MODE wm_check=${wmcheck:-none} wm_pid=$WM"
+click() { "$XTEST_BIN" "$D" click "$1" "$2" "${3:-1}" >/dev/null 2>&1; pause "${CLICK_PAUSE:-0.3}"; }
+
+xterm -geometry 40x10+700+100 -T focusme -e sleep 120 &
+TERM_PID=$!
+xev -geometry 300x200+50+100 >"$R/xev.out" 2>&1 &
+XEV_PID=$!
+pause 2
+xwininfo -root -tree >"$R/tree.txt" 2>/dev/null
+XEV_WIN=$(grep -m1 'Event Tester' "$R/tree.txt" | grep -o '0x[0-9a-f]*' | head -n1)
+echo "xev_window=${XEV_WIN:-missing}"
+
+if [[ $MODE == wheel ]]; then
+  # Focus the xterm (click its centre), then wheel over the unfocused xev window.
+  click 720 150 1
+  before=$(active)
+  echo "active before wheel=$before (xterm expected)"
+  for _ in 1 2 3; do click 200 180 4; done
+  after=$(active)
+  presses=$(grep -c 'ButtonPress' "$R/xev.out")
+  wheel4=$(grep -c 'button 4' "$R/xev.out")
+  echo "wheel over unfocused xev: button4_events_at_xev=$wheel4 buttonpress_total=$presses"
+  # Burst: 20 notches with no settle time, the case where a frozen press can stall the next one.
+  before_burst=$(grep -c 'ButtonPress' "$R/xev.out")
+  for _ in $(seq 20); do CLICK_PAUSE=0 click 200 180 4; done
+  pause 1
+  echo "burst of 20 wheel notches: presses_delivered=$(( $(grep -c 'ButtonPress' "$R/xev.out") - before_burst )) of 20 active=$(active)"
+  echo "active after wheel=$after (focus moved to xev: $([[ $after == "$XEV_WIN" ]] && echo yes || echo no))"
+  # Control: a plain click over xev must focus it and reach it.
+  click 200 180 1
+  echo "control click over xev: active=$(active) button1_events_at_xev=$(grep -c 'button 1' "$R/xev.out")"
+else
+  # Maximize the xev client via its titlebar (double-click), then probe the screen edge.
+  click 150 80 1
+  click 150 80 1
+  pause 1
+  echo "xev after titlebar double-click: $(xwininfo -id "$XEV_WIN" 2>/dev/null | grep -E 'Absolute upper-left|Width|Height' | tr -s ' ' | tr '\n' ' ')"
+  xwininfo -root -tree >"$R/tree-max.txt" 2>/dev/null
+  # Map state of the client's frame children: a resize strip still mapped here swallows edge clicks.
+  # Guard: an empty -id makes xwininfo wait for an interactive click, which would hang the run.
+  FRAME_WIN=$(xwininfo -id "$XEV_WIN" -tree 2>/dev/null | awk '/Parent window id/ {print $4}')
+  [[ $FRAME_WIN == 0x* ]] || FRAME_WIN=""
+  echo "frame parent of xev ($XEV_WIN): ${FRAME_WIN:-none}"
+  for child in $([[ -n $FRAME_WIN ]] && xwininfo -id "$FRAME_WIN" -children 2>/dev/null | awk '/^ +0x/ {print $1}'); do
+    echo "frame child $child $(xwininfo -id "$child" 2>/dev/null | awk -F': ' '/Map State/ {print $2}' | tr -d ' ') $(xwininfo -id "$child" 2>/dev/null | awk '/Absolute upper-left/ {print $4, $7}' | tr -d ',')"
+  done
+  echo "windows touching the top-left screen corner:"
+  grep -E '\+0\+0' "$R/tree-max.txt" | sed 's/^ *//' | cut -c1-140
+  # Screen corners and edges, then the client's own corners (xev reports its origin in `edge` output).
+  for p in "0 0" "1 0" "0 1" "1 1" "2 2" "0 40" "0 400" "1279 0" "0 799" "1279 799" \
+    "3 33" "4 34" "3 34" "4 33" "100 33" "3 100" "1276 33" "1275 34" "3 752" "1276 752" "640 790"; do
+    set -- $p
+    before=$(grep -c 'ButtonPress' "$R/xev.out")
+    click "$1" "$2" 1
+    after=$(grep -c 'ButtonPress' "$R/xev.out")
+    echo "edge click ($1,$2): reached_client=$([[ $after -gt $before ]] && echo yes || echo no)"
+  done
+fi
+
+echo "wm alive: $(kill -0 "$WM" 2>/dev/null && echo yes || echo NO)"
+grep -i -E 'panic|abort' "$R/wm.log" | head -n3 | cut -c1-160
+kill "$TERM_PID" "$XEV_PID" "$WM" "$XV_PID" 2>/dev/null
+exit 0
