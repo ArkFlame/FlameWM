@@ -10,14 +10,14 @@
     .tray-popup.notification-center-popup { box-sizing:border-box; width:100%; height:100%; gap:0px; }
     .nc-header { position:relative; height:40px; display:flex; flex-direction:row; align-items:center; gap:10px; }
     .nc-title { flex-grow:1; font-size:var(--fs-lg); font-weight:600; color:var(--text); }
-    .nc-clear { height:28px; padding:0px var(--sp-4); display:flex; align-items:center; justify-content:center; background:#ffffff1f; border-width:0px; border-radius:var(--r-pill); font-size:var(--fs-sm); font-weight:600; color:var(--text); }
+    .nc-clear { width:28px; height:28px; padding:0px; display:flex; align-items:center; justify-content:center; background:#ffffff1f; border-width:0px; border-radius:var(--r-pill); color:var(--text); }
+    .nc-clear .symbolic-icon { width:16px; height:16px; }
     .nc-toggles { height:48px; padding:6px 0px; display:flex; flex-direction:row; align-items:center; gap:10px; }
     .nc-toggle { flex:1; height:36px; display:flex; flex-direction:row; align-items:center; justify-content:space-between; padding:0px var(--sp-4); background:#ffffff14; border-width:0px; border-radius:var(--r-lg); font-size:var(--fs-md); color:var(--text); }
     .nc-toggle-state { font-size:var(--fs-sm); font-weight:600; color:var(--text); }
     .nc-muted { position:relative; margin:0px 0px 10px 0px; padding:8px var(--sp-4); background:#ffffff14; border-radius:16px; }
     .nc-muted-header { height:24px; display:flex; flex-direction:row; align-items:center; }
     .nc-muted-title { font-size:var(--fs-sm); font-weight:600; color:var(--text); }
-    .nc-muted-empty { height:28px; display:flex; align-items:center; font-size:var(--fs-sm); color:var(--text); }
     .nc-muted-row { position:relative; height:32px; display:flex; flex-direction:row; align-items:center; gap:var(--sp-3); }
     .nc-muted-name { flex-grow:1; font-size:var(--fs-sm); color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .nc-list { position:relative; height:0px; flex-grow:1; overflow-y:auto; }
@@ -51,14 +51,13 @@
   <section id="notification-center" class="tray-popup notification-center-popup" data-action="popup.surface">
     <div class="nc-header">
       <div id="nc-title" class="nc-title">Notifications</div>
-      <button id="nc-clear" class="nc-clear" data-action="notification.center.clear">Clear all</button>
+      <button id="nc-clear" class="nc-clear" data-action="notification.center.clear" aria-label="Clear all notifications" title="Clear all notifications"><img class="symbolic-icon" src="assets/breeze/edit-clear-history.svg" aria-hidden="true"></button>
     </div>
     <div class="nc-toggles">
       <button id="nc-dnd" class="nc-toggle" data-action="notification.center.dnd"><span class="nc-toggle-label">Do Not Disturb</span><span id="nc-dnd-state" class="nc-toggle-state">Off</span></button>
     </div>
     <section id="nc-muted" class="nc-muted" aria-labelledby="nc-muted-title">
       <div class="nc-muted-header"><span id="nc-muted-title" class="nc-muted-title">Muted applications</span></div>
-      <div id="nc-muted-empty" class="nc-muted-empty">No muted applications</div>
       <div id="nc-muted-1" class="nc-muted-row"><span id="nc-muted-1-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-1-unmute" class="nc-group-mute" data-action="notification.center.muted.1.unmute">Unmute</button><span id="nc-muted-1-focus" class="nc-focus-ring"></span></div>
       <div id="nc-muted-2" class="nc-muted-row"><span id="nc-muted-2-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-2-unmute" class="nc-group-mute" data-action="notification.center.muted.2.unmute">Unmute</button><span id="nc-muted-2-focus" class="nc-focus-ring"></span></div>
       <div id="nc-muted-3" class="nc-muted-row"><span id="nc-muted-3-name" class="nc-muted-name">&#8203;</span><button id="nc-muted-3-unmute" class="nc-group-mute" data-action="notification.center.muted.3.unmute">Unmute</button><span id="nc-muted-3-focus" class="nc-focus-ring"></span></div>

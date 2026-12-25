@@ -479,7 +479,8 @@ fn center_ids() -> &'static CenterIds {
 /// worst-case centre. An empty centre pushes 28 nodes but the fixed bound reserves 213, and the
 /// buffer is allocated and freed on every event.
 fn node_capacity(view: &CenterView, actions: impl Fn(&CenterItem) -> ActionState) -> usize {
-    // DND state, clear, empty, muted empty, each muted row's visibility, and a name per shown row.
+    // DND state, clear, empty, muted section visibility, each row's visibility and focus,
+    // and a name per shown row.
     let mut count = 4 + 2 * MAX_MUTED_SLOTS + view.muted_apps.len();
     for slot in 0..MAX_GROUP_SLOTS {
         let Some(group) = view.groups.get(slot) else {
@@ -521,7 +522,7 @@ fn project(
     out.push(text(ids.dnd_state, if view.dnd { "On" } else { "Off" }));
     out.push(visible(ids.clear, !view.groups.is_empty()));
     out.push(visible(ids.empty, view.groups.is_empty()));
-    out.push(visible("nc-muted-empty", view.muted_apps.is_empty()));
+    out.push(visible("nc-muted", !view.muted_apps.is_empty()));
     let first_muted = item_count(view);
     for (slot, (row, name)) in MUTED_ROWS.iter().enumerate() {
         let app = view.muted_apps.get(slot);
@@ -1335,6 +1336,34 @@ mod keyboard_tests {
             Some(KeyAction::UnmuteApp(0))
         );
         assert_eq!(key_action(&key("Return"), Some(1), &view), None);
+    }
+
+    #[test]
+    fn muted_section_appears_only_while_apps_are_muted() {
+        let mut view = CenterView::default();
+        assert!(nodes_with_focus(&view, None).contains(&visible("nc-muted", false)));
+        view.muted_apps.push(MutedApp {
+            app_key: "test.app".into(),
+            app_name: "Test app".into(),
+        });
+        let nodes = nodes_with_focus(&view, None);
+        assert!(nodes.contains(&visible("nc-muted", true)));
+        assert!(nodes.contains(&visible("nc-muted-1", true)));
+        view.muted_apps.clear();
+        assert!(nodes_with_focus(&view, None).contains(&visible("nc-muted", false)));
+    }
+
+    #[test]
+    fn clear_history_icon_has_visible_and_transparent_pixels() {
+        let svg = include_bytes!("../../../assets/web/breeze/edit-clear-history.svg");
+        assert!(flamewm_image_core::svg::uses_current_color_scheme(svg));
+        let image = flamewm_image_core::svg::render_icon(svg, 16, 16).unwrap();
+        assert!(image.pixels.chunks_exact(4).any(|pixel| pixel[3] > 128));
+        assert!(image.pixels.chunks_exact(4).any(|pixel| pixel[3] == 0));
+        let template = include_str!("../../../ui/shell/notification-center.html");
+        assert!(template
+            .contains("class=\"symbolic-icon\" src=\"assets/breeze/edit-clear-history.svg\""));
+        assert!(template.contains("aria-label=\"Clear all notifications\""));
     }
 
     // OBSERVABLE: Up/Down walk from a muted row to its neighbours instead of resetting to row 0.
