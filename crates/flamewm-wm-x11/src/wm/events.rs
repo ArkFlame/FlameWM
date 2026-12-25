@@ -334,7 +334,7 @@ impl<C: Connection> Wm<'_, C> {
                     eprintln!("flamewm: screenshot shortcut failed: {error:?}");
                 }
             }
-            ACTION_SESSION_LOCK => {
+            ACTION_SESSION_LOCK | ACTION_SESSION_LOCK_CTRL_ALT => {
                 if let Err(error) = flamewm_x11_desktop::start_lock_screen() {
                     eprintln!("flamewm: lock shortcut failed: {error:?}");
                 }

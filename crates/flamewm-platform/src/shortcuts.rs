@@ -5,9 +5,10 @@ use flamewm_api::shortcuts::{
     ACTION_FOCUS_RIGHT, ACTION_FOCUS_UP, ACTION_FULLSCREEN_ESCAPE, ACTION_KEYBOARD_MOVE,
     ACTION_KEYBOARD_RESIZE, ACTION_LAUNCHER, ACTION_MOVE_WINDOW_DOWN, ACTION_MOVE_WINDOW_LEFT,
     ACTION_MOVE_WINDOW_RIGHT, ACTION_MOVE_WINDOW_UP, ACTION_SCREENSHOT_FULL,
-    ACTION_SCREENSHOT_REGION, ACTION_SCREENSHOT_WINDOW, ACTION_SESSION_LOCK, ACTION_SHOW_DESKTOP,
-    ACTION_SHOW_DESKTOP_CTRL_ALT, ACTION_TILE_DOWN, ACTION_TILE_LEFT, ACTION_TILE_RIGHT,
-    ACTION_TILE_UP, ACTION_TOGGLE_START_MENU, ACTION_WINDOW_CLOSE, ACTION_WINDOW_CLOSE_CTRL_Q,
+    ACTION_SCREENSHOT_REGION, ACTION_SCREENSHOT_WINDOW, ACTION_SESSION_LOCK,
+    ACTION_SESSION_LOCK_CTRL_ALT, ACTION_SHOW_DESKTOP, ACTION_SHOW_DESKTOP_CTRL_ALT,
+    ACTION_TILE_DOWN, ACTION_TILE_LEFT, ACTION_TILE_RIGHT, ACTION_TILE_UP,
+    ACTION_TOGGLE_START_MENU, ACTION_WINDOW_CLOSE, ACTION_WINDOW_CLOSE_CTRL_Q,
     ACTION_WINDOW_CYCLE_NEXT, ACTION_WINDOW_CYCLE_PREV, ACTION_WINDOW_FLOAT,
     ACTION_WINDOW_FULLSCREEN, ACTION_WINDOW_MAXIMIZE, ACTION_WINDOW_MINIMIZE,
     ACTION_WINDOW_RESIZE_GROW, ACTION_WINDOW_RESIZE_SHRINK, ACTION_WINDOW_SWITCH,
@@ -91,7 +92,7 @@ pub const ACTION_FOCUS_PREV_MONITOR: &str = "FocusPrevMonitor";
 pub const ACTION_MOVE_WINDOW_NEXT_MONITOR: &str = "MoveWindowNextMonitor";
 pub const ACTION_MOVE_WINDOW_PREV_MONITOR: &str = "MoveWindowPrevMonitor";
 
-pub const ACTIONS: [&str; 83] = [
+pub const ACTIONS: [&str; 84] = [
     ACTION_TOGGLE_START_MENU,
     ACTION_LAUNCHER,
     ACTION_CLIPBOARD_HISTORY,
@@ -156,6 +157,7 @@ pub const ACTIONS: [&str; 83] = [
     ACTION_DOCK_AUTO_HIDE_TOGGLE,
     ACTION_FULLSCREEN_ESCAPE,
     ACTION_SESSION_LOCK,
+    ACTION_SESSION_LOCK_CTRL_ALT,
     ACTION_SCREENSHOT_FULL,
     ACTION_SCREENSHOT_REGION,
     ACTION_SCREENSHOT_WINDOW,
@@ -497,6 +499,10 @@ impl Default for ShortcutRegistry {
                 KeyBinding::assigned("Super+L"),
             ),
             (
+                ACTION_SESSION_LOCK_CTRL_ALT.to_owned(),
+                KeyBinding::assigned("Ctrl+Alt+L"),
+            ),
+            (
                 ACTION_VOLUME_UP.to_owned(),
                 KeyBinding::assigned("XF86AudioRaiseVolume"),
             ),
@@ -831,6 +837,50 @@ mod tests {
         assert_eq!(
             registry.binding(ACTION_SESSION_LOCK),
             Some(&KeyBinding::assigned("Ctrl+Super+K"))
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_l_is_a_second_configurable_lock_action() {
+        let mut registry = ShortcutRegistry::default();
+        assert_eq!(
+            registry.binding(ACTION_SESSION_LOCK_CTRL_ALT),
+            Some(&KeyBinding::assigned("Ctrl+Alt+L"))
+        );
+        assert!(ACTIONS.contains(&ACTION_SESSION_LOCK_CTRL_ALT));
+        assert_eq!(
+            registry.conflict_for(ACTION_SESSION_LOCK, "Ctrl+Alt+L"),
+            Some(ACTION_SESSION_LOCK_CTRL_ALT.to_owned())
+        );
+        registry
+            .set(ACTION_SESSION_LOCK_CTRL_ALT, "Ctrl+Super+K")
+            .expect("the second lock chord can be rebound");
+        assert_eq!(
+            registry.binding(ACTION_SESSION_LOCK),
+            Some(&KeyBinding::assigned("Super+L"))
+        );
+    }
+
+    #[test]
+    fn legacy_config_gains_ctrl_alt_l_unless_the_user_already_bound_it() {
+        let fresh = BTreeMap::from([(ACTION_WINDOW_CLOSE.to_owned(), "Ctrl+Super+Q".to_owned())]);
+        let effective = crate::services::shortcuts::effective_registry(&fresh, false)
+            .expect("legacy config is valid");
+        assert_eq!(
+            effective.binding(ACTION_SESSION_LOCK_CTRL_ALT),
+            Some(&KeyBinding::assigned("Ctrl+Alt+L"))
+        );
+
+        let taken = BTreeMap::from([(ACTION_WINDOW_CLOSE.to_owned(), "Ctrl+Alt+L".to_owned())]);
+        let effective = crate::services::shortcuts::effective_registry(&taken, false)
+            .expect("custom chord is valid");
+        assert_eq!(
+            effective.binding(ACTION_SESSION_LOCK_CTRL_ALT),
+            Some(&KeyBinding::unassigned())
+        );
+        assert_eq!(
+            effective.binding(ACTION_WINDOW_CLOSE),
+            Some(&KeyBinding::assigned("Ctrl+Alt+L"))
         );
     }
 
