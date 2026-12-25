@@ -180,6 +180,7 @@ ui/
 @exec scripts/slow-frames
 @exec scripts/shot-scenario
 @exec scripts/shot-nested
+@exec scripts/x11-input-check
 @exec scripts/anim-frame-bench
 @exec scripts/wayland-scale-shot
 @exec scripts/xwayland-minimize-check
