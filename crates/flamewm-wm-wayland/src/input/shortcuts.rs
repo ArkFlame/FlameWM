@@ -193,7 +193,7 @@ impl State {
                 }
             },
             other => {
-                flamewm_api::diag_eprintln!("flamewm-wayland: unhandled shortcut action {other}")
+                flamewm_api::diag_eprintln!("flamewm-wayland: unhandled shortcut action {other}");
             }
         }
     }

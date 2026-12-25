@@ -105,7 +105,7 @@ pub(crate) fn install_from_env(state: &mut State) {
             );
         }
         Err(error) => {
-            flamewm_api::diag_eprintln!("flamewm-wayland: {VIRTUAL_OUTPUTS_ENV} ignored: {error}")
+            flamewm_api::diag_eprintln!("flamewm-wayland: {VIRTUAL_OUTPUTS_ENV} ignored: {error}");
         }
     }
 }

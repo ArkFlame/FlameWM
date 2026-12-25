@@ -1106,7 +1106,7 @@ pub(super) fn build_output(
         Ok(true) => {}
         Ok(false) => {} // Not debounced yet: keep the default global feedback.
         Err(error) => {
-            flamewm_api::diag_eprintln!("flamewm-wayland: scanout feedback unavailable: {error}")
+            flamewm_api::diag_eprintln!("flamewm-wayland: scanout feedback unavailable: {error}");
         }
     }
     // The pointer path is decided once, by the first output that comes up: its cursor plane (if any)
@@ -1349,7 +1349,7 @@ fn install_offload_feedback(d: &Drm, out: &OutputSurface, identity: ScanoutOutpu
     ) {
         Ok(_) => {}
         Err(error) => {
-            flamewm_api::diag_eprintln!("flamewm-wayland: offload feedback unavailable: {error}")
+            flamewm_api::diag_eprintln!("flamewm-wayland: offload feedback unavailable: {error}");
         }
     }
 }

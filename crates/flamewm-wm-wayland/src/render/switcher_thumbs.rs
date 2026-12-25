@@ -70,7 +70,7 @@ pub fn serve_switcher_thumbs(state: &mut State, renderer: &mut GlowRenderer) {
             Ok(Some(thumb)) => service.store_switcher_thumb(id, thumb),
             Ok(None) => {}
             Err(error) => {
-                flamewm_api::diag_eprintln!("flamewm-wayland: switcher preview failed: {error}")
+                flamewm_api::diag_eprintln!("flamewm-wayland: switcher preview failed: {error}");
             }
         }
     }

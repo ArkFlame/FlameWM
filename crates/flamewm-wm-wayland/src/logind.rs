@@ -666,7 +666,7 @@ fn wait_for_active(bus: &dyn Bus, session_path: &str, wait: ActiveWait) -> bool 
             Ok(true) => return true,
             Ok(false) => {}
             Err(error) => {
-                flamewm_api::diag_eprintln!("flamewm-wayland: logind Active read failed: {error}")
+                flamewm_api::diag_eprintln!("flamewm-wayland: logind Active read failed: {error}");
             }
         }
     }
@@ -711,7 +711,7 @@ fn activate(
             );
         }
         Err(error) => {
-            flamewm_api::diag_eprintln!("flamewm-wayland: logind Session.Activate failed: {error}")
+            flamewm_api::diag_eprintln!("flamewm-wayland: logind Session.Activate failed: {error}");
         }
     }
     if let Some(vt) = vt {

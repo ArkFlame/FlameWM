@@ -550,7 +550,7 @@ pub(crate) fn refresh(
             *nodes = taken;
         }
         Err(error) => {
-            flamewm_api::diag_eprintln!("flamewm-wayland: multi_gpu pool unavailable: {error}")
+            flamewm_api::diag_eprintln!("flamewm-wayland: multi_gpu pool unavailable: {error}");
         }
     }
 }

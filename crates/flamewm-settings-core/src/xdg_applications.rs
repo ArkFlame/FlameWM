@@ -1401,13 +1401,8 @@ mod tests {
             data_dirs: vec![user_data, system_data],
             desktops: vec![],
         };
-        assert!(settings.installed_handlers("image/png").unwrap().is_empty());
-        assert!(
-            settings
-                .installed_handlers("image/jpeg")
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(settings.installed_handlers("image/png").unwrap(), []);
+        assert_eq!(settings.installed_handlers("image/jpeg").unwrap(), []);
         fs::remove_dir_all(root).unwrap();
     }
 

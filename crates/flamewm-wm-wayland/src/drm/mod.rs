@@ -3730,7 +3730,7 @@ impl Drm {
                     }
                 }
                 Err(error) => {
-                    flamewm_api::diag_eprintln!("flamewm-wayland: frame dump failed: {error}")
+                    flamewm_api::diag_eprintln!("flamewm-wayland: frame dump failed: {error}");
                 }
             }
         }
@@ -3791,7 +3791,7 @@ impl Drm {
                     }
                 }
                 Err(error) => {
-                    flamewm_api::diag_eprintln!("flamewm-wayland: device reset failed: {error}")
+                    flamewm_api::diag_eprintln!("flamewm-wayland: device reset failed: {error}");
                 }
             }
         }
@@ -4014,7 +4014,7 @@ impl Drm {
         }
         match closed {
             Some(detail) => {
-                flamewm_api::diag_eprintln!("flamewm-wayland: render gate closed detail={detail}")
+                flamewm_api::diag_eprintln!("flamewm-wayland: render gate closed detail={detail}");
             }
             None => flamewm_api::diag_eprintln!("flamewm-wayland: render gate open"),
         }
