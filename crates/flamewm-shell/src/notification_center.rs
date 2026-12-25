@@ -1353,6 +1353,19 @@ mod keyboard_tests {
         assert!(nodes_with_focus(&view, None).contains(&visible("nc-muted", false)));
     }
 
+    #[test]
+    fn clear_history_icon_has_visible_and_transparent_pixels() {
+        let svg = include_bytes!("../../../assets/web/breeze/edit-clear-history.svg");
+        assert!(flamewm_image_core::svg::uses_current_color_scheme(svg));
+        let image = flamewm_image_core::svg::render_icon(svg, 16, 16).unwrap();
+        assert!(image.pixels.chunks_exact(4).any(|pixel| pixel[3] > 128));
+        assert!(image.pixels.chunks_exact(4).any(|pixel| pixel[3] == 0));
+        let template = include_str!("../../../ui/shell/notification-center.html");
+        assert!(template
+            .contains("class=\"symbolic-icon\" src=\"assets/breeze/edit-clear-history.svg\""));
+        assert!(template.contains("aria-label=\"Clear all notifications\""));
+    }
+
     // OBSERVABLE: Up/Down walk from a muted row to its neighbours instead of resetting to row 0.
     // MUTATION: filtering focus to the notification rows only sends Down from row 2 to 0.
     #[test]
