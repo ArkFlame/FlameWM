@@ -12,6 +12,7 @@ use std::time::Instant;
 
 pub mod control;
 mod display_canvas;
+mod display_keep;
 mod display_layout;
 pub mod file_chooser;
 mod fixture_transport;
@@ -162,6 +163,8 @@ pub struct SettingsApplication<T: ControlTransport> {
     pending_arrangement: Option<display_layout::Arrangement>,
     /// Output rotated in the pending transaction; the WM snapshot does not report rotation.
     pending_rotation: Option<(flamewm_api::OutputId, flamewm_api::display::Rotation)>,
+    /// "Keep these display settings?" countdown for the pending display transaction.
+    keep_dialog: std::cell::RefCell<display_keep::KeepDialog>,
     /// Pointer drag on a canvas node, between press and release.
     canvas_drag: Option<display_canvas::CanvasDrag>,
     /// Live hint for the canvas status line while dragging.

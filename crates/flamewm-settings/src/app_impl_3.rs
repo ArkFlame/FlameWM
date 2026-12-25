@@ -896,9 +896,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         };
         document.visible("display-mode-overflow", total == 0)?;
         document.text("display-mode-overflow", note)?;
-        let pending = self.client.ui().pending_display_transaction.is_some();
-        document.visible("display-confirm", pending)?;
-        Ok(())
+        self.sync_keep_dialog(document)
     }
 
     /// Shows provider settings only while AI usage is enabled and highlights the refresh interval.

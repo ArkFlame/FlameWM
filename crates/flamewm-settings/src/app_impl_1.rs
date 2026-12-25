@@ -89,6 +89,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             monitor_drag: None,
             pending_arrangement: None,
             pending_rotation: None,
+            keep_dialog: Default::default(),
             canvas_drag: None,
             canvas_hint: None,
             canvas_snap: None,
@@ -2299,6 +2300,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 // that is now; a worker decides again when the reply lands, because a keep clicked
                 // before the begin's or rotation's reply finds no transaction pending here yet.
                 let persist = self.client.ui().pending_display_transaction.is_some();
+                self.keep_dialog.get_mut().keep();
                 self.submit_job(
                     SettingsJob::KeepDisplayMode {
                         now_ms: monotonic_now_ms(),
@@ -2310,6 +2312,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.pending_arrangement = None;
                 self.pending_rotation = None;
                 self.display_canvas = None;
+                self.keep_dialog.get_mut().revert();
                 self.submit_job(SettingsJob::RevertDisplayMode, JobFollow::None)?;
             }
             SettingsAction::OpenUri(uri) => self.start_open_uri(uri)?,
