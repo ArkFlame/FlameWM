@@ -172,6 +172,10 @@ pub struct AtomicDrmSurface {
     state: RwLock<State>,
     pending: RwLock<State>,
     pub(super) span: tracing::Span,
+    /// FlameWM patch: page flips request `DRM_MODE_PAGE_FLIP_ASYNC` (tearing) while this is set.
+    async_flip: AtomicBool,
+    /// FlameWM patch: the kernel refused an async flip (`EINVAL`). Latched, so every later flip stays on vsync.
+    async_refused: AtomicBool,
 }
 
 impl AtomicDrmSurface {
@@ -219,9 +223,21 @@ impl AtomicDrmSurface {
             state: RwLock::new(state),
             pending: RwLock::new(pending),
             span,
+            async_flip: AtomicBool::new(false),
+            async_refused: AtomicBool::new(false),
         };
 
         Ok(surface)
+    }
+
+    /// FlameWM patch: requests (or stops requesting) asynchronous page flips for later `page_flip`s.
+    pub fn set_async_flip(&self, requested: bool) {
+        self.async_flip.store(requested, Ordering::SeqCst);
+    }
+
+    /// FlameWM patch: whether the kernel has refused an asynchronous flip on this surface.
+    pub fn async_flip_refused(&self) -> bool {
+        self.async_refused.load(Ordering::SeqCst)
     }
 
     // we need a framebuffer to do test commits, which we use to verify our pending state.
@@ -881,23 +897,36 @@ impl AtomicDrmSurface {
         // If we would set anything here, that would require a modeset, this would fail,
         // indicating a problem in our assumptions.
         trace!(?planes, "Queueing page flip: {:?}", req);
-        let res = self
-            .fd
-            .atomic_commit(
-                if event {
-                    AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
-                } else {
-                    AtomicCommitFlags::NONBLOCK
-                },
-                req.build()?,
-            )
-            .map_err(|source| {
-                Error::Access(AccessError {
-                    errmsg: "Page flip commit failed",
-                    dev: self.fd.dev_path(),
-                    source,
-                })
-            });
+        let mut flags = if event {
+            AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK
+        } else {
+            AtomicCommitFlags::NONBLOCK
+        };
+        // FlameWM patch: an asynchronous (tearing) flip, only while requested and not refused before.
+        let asked_async =
+            self.async_flip.load(Ordering::SeqCst) && !self.async_refused.load(Ordering::SeqCst);
+        if asked_async {
+            flags |= AtomicCommitFlags::PAGE_FLIP_ASYNC;
+        }
+        let mut res = self.fd.atomic_commit(flags, req.build()?);
+        if asked_async
+            && matches!(&res, Err(source) if source.raw_os_error() == Some(libc::EINVAL))
+        {
+            // The kernel refused the async flag and queued nothing. Latch the refusal and queue the
+            // same frame on the vsync path, so a refused tearing request never drops a frame.
+            self.async_refused.store(true, Ordering::SeqCst);
+            warn!("kernel refused an async page flip; tearing is off for this surface");
+            res = self
+                .fd
+                .atomic_commit(flags & !AtomicCommitFlags::PAGE_FLIP_ASYNC, req.build()?);
+        }
+        let res = res.map_err(|source| {
+            Error::Access(AccessError {
+                errmsg: "Page flip commit failed",
+                dev: self.fd.dev_path(),
+                source,
+            })
+        });
 
         if res.is_ok() {
             for plane in planes.iter() {

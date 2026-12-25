@@ -159,8 +159,12 @@ use crate::StageStatus;
 use crate::StartupTiming;
 use crate::elapsed_ms;
 use crate::logind::{Event as LogindEvent, LogindSession, PauseKind};
+use crate::model::FullscreenIntent;
 use crate::output_layout::{ModeCandidate, select_mode};
 use crate::presentation_scale;
+use crate::protocols::tearing::{
+    FlipMode, TearingCachedState, TearingHint, TearingPolicy, TearingQuery, flip_mode,
+};
 mod init;
 pub use init::*;
 pub(crate) mod sync;
@@ -535,6 +539,41 @@ fn region_covers(region: &RegionAttributes, w: i32, h: i32) -> bool {
 /// Opacity of the top window's committed surface. The opaque region is in surface-local logical
 /// coordinates, so it is measured against the surface's own logical size (`surface_size`: the viewport
 /// destination, or the buffer's logical size), not the window frame. No known surface size means no cover.
+/// Asynchronous-flip decision for one frame that takes scanout (#556). Tearing needs a real requested
+/// fullscreen window on this output; the policy, single-output and kernel-refusal checks are the pure
+/// rules in `protocols::tearing`. Called only on scanned-out frames, so the scene walk costs nothing else.
+fn tearing_flip_mode(
+    state: &State,
+    output: &Output,
+    policy: TearingPolicy,
+    single_output: bool,
+    kernel_refused: bool,
+) -> FlipMode {
+    if policy == TearingPolicy::Disabled {
+        return FlipMode::Vsync;
+    }
+    let Some(top) = crate::scene::fullscreen_top_on(state, output) else {
+        return FlipMode::Vsync;
+    };
+    let hint = state
+        .window_wl_surface(top.id)
+        .map(|surface| {
+            with_states(&surface, |states| {
+                let mut guard = states.cached_state.get::<TearingCachedState>();
+                guard.current().hint
+            })
+        })
+        .unwrap_or(TearingHint::Vsync);
+    flip_mode(TearingQuery {
+        policy,
+        hint,
+        fullscreen: top.window.fullscreen_intent == FullscreenIntent::Requested,
+        unredirected: true,
+        single_output,
+        async_flip_supported: !kernel_refused,
+    })
+}
+
 fn surface_opaque(state: &State, id: crate::model::WindowId) -> bool {
     let Some(surface) = state.window_wl_surface(id) else {
         return false;
@@ -1618,6 +1657,9 @@ struct OutputSurface {
     /// Held scanout decision: a menu or notification over a fullscreen game does not drop the fast
     /// path or VRR for the frames it covers.
     scanout_hold: ScanoutHysteresis,
+    /// Asynchronous (tearing) page flip for the frame queued next (#556). Only a scanned-out frame whose
+    /// fullscreen surface asked for it under `FLAMEWM_TEARING`; set before each `queue_frame`.
+    async_flip: bool,
     /// Scheduled cursor update, latched at queue and retired at presentation.
     cursor_change: CursorChange,
     /// One-shot timer that wakes this output on the next vblank grid after a cursor update.
@@ -2323,6 +2365,7 @@ fn submit_held_frame(d: &mut Drm, index: usize, drm: &Rc<RefCell<Drm>>) -> bool 
         let Some(feedback) = out.held_feedback.take() else {
             return false;
         };
+        out.compositor.set_async_flip(out.async_flip);
         match out.compositor.queue_frame(Some(feedback.into_inner())) {
             Ok(()) => {
                 commit_errno::note_queued();
@@ -3995,6 +4038,9 @@ impl Drm {
         // per output from that output's fullscreen candidate.
         let cursor_path = state.cursors.path();
         let now = Instant::now();
+        // Tearing (#556) is per output; both inputs are the same for every output this pass.
+        let tearing_policy = state.tearing_policy;
+        let single_output = self.surfaces.len() == 1;
         for (index, out) in self.surfaces.iter_mut().enumerate() {
             // Recomputed on every pass: a stale wait must never reach the retry timer.
             out.pacing_until = None;
@@ -4124,6 +4170,15 @@ impl Drm {
             if scanout {
                 note_stats(|stats| stats.scanout_attempted += 1);
             }
+            // Asynchronous flip only for a scanned-out frame; any other frame goes back to vsync.
+            out.async_flip = scanout
+                && tearing_flip_mode(
+                    state,
+                    &out.output,
+                    tearing_policy,
+                    single_output,
+                    out.compositor.async_flip_refused(),
+                ) == FlipMode::Async;
             // VRR is per connector and only for an eligible frame. A failed capability probe is
             // retried next pass; `vrr_enabled` records what the compositor actually accepted.
             // A failed probe backs off (2, 4, 8 ... passes) instead of re-querying every pass.
@@ -4376,6 +4431,7 @@ impl Drm {
                                         let carried_in_fence = sync::in_fence_carried(&result);
                                         let submitted = {
                                             let submit_started = Instant::now();
+                                            out.compositor.set_async_flip(out.async_flip);
                                             let result = out
                                                 .compositor
                                                 .queue_frame(Some(feedback.into_inner()));

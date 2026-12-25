@@ -1194,6 +1194,7 @@ pub(super) fn build_output(
         plane_move_failed: false,
         scanout_rung: Some(rung),
         scanout_hold: ScanoutHysteresis::default(),
+        async_flip: false,
         frame_target: None,
         pacing: super::pacing::PacingState::default(),
         pacing_until: None,

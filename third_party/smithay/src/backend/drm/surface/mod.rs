@@ -439,6 +439,23 @@ impl DrmSurface {
         }
     }
 
+    /// FlameWM patch: requests asynchronous (tearing) page flips for later [`page_flip`](Self::page_flip)s.
+    /// Only the atomic path can tear; the legacy path ignores the request.
+    pub fn set_async_flip(&self, requested: bool) {
+        if let DrmSurfaceInternal::Atomic(surf) = &*self.internal {
+            surf.set_async_flip(requested);
+        }
+    }
+
+    /// FlameWM patch: `true` when the kernel refused asynchronous flips here, or they cannot be used at all
+    /// (legacy path). A refused surface never tears again.
+    pub fn async_flip_refused(&self) -> bool {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.async_flip_refused(),
+            DrmSurfaceInternal::Legacy(_) => true,
+        }
+    }
+
     /// Returns a set of available planes for this surface
     pub fn planes(&self) -> &Planes {
         &self.planes

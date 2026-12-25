@@ -76,3 +76,19 @@ and flushes. It does not map or unmap anything. FlameWM hides a minimized XWayla
 window stays mapped under XWayland. The existing `set_mapped(false)` would unmap the frame, and the resulting
 `UnmapNotify` reparents the window and calls `unmapped_window`, which FlameWM treats as unmanage. Hence the new method.
 Drop this patch if upstream smithay exposes a WM_STATE setter that does not remap.
+
+## Eighth patch: asynchronous (tearing) page flip (`src/backend/drm/surface/{atomic,mod}.rs`, `src/backend/drm/compositor/mod.rs`)
+
+Adds `set_async_flip(bool)` and `async_flip_refused()` on `AtomicDrmSurface`, `DrmSurface` and `DrmCompositor`. While
+the request is set, `AtomicDrmSurface::page_flip` ORs `DRM_MODE_PAGE_FLIP_ASYNC` into the non-test commit. The flag is
+never applied to modeset commits (`commit`), so only page flips can tear. If the kernel answers `EINVAL` to an async
+flip, the surface latches `async_refused`, logs one warning, and queues the same frame on the vsync path, so the frame is
+not dropped. The legacy path reports `async_flip_refused() == true` and ignores the request.
+
+FlameWM decides per frame (`drm/mod.rs`, `tearing_flip_mode`) and only requests async for a scanned-out frame whose
+fullscreen window (`FullscreenIntent::Requested`) committed `wp_tearing_control` `async`, on a single output, under
+`FLAMEWM_TEARING=hinted|forced`. The KWin baseline is `.vendor/kwin-master/src/backends/drm/drm_commit.cpp`
+(`PAGE_FLIP_ASYNC` on the commit). KWin first tests the commit with `TEST_ONLY`; this patch has no test step and falls
+back on the real commit's `EINVAL` instead. Unverified on real DRM: built and unit-tested only.
+
+Drop this patch when upstream smithay exposes an async page-flip request on `DrmCompositor`.

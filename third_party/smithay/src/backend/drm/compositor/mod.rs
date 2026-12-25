@@ -2810,6 +2810,19 @@ where
         self.surface.vrr_supported(conn).map_err(FrameError::DrmError)
     }
 
+    /// FlameWM patch: requests asynchronous (tearing) page flips for frames queued after this call.
+    /// The caller decides per frame; a kernel refusal falls back to vsync and latches
+    /// [`DrmCompositor::async_flip_refused`]. Modeset commits never tear.
+    pub fn set_async_flip(&mut self, requested: bool) {
+        self.surface.set_async_flip(requested);
+    }
+
+    /// FlameWM patch: `true` once the kernel refused an asynchronous flip on this compositor's surface
+    /// (or the surface cannot flip asynchronously at all). Tearing is then never requested again.
+    pub fn async_flip_refused(&self) -> bool {
+        self.surface.async_flip_refused()
+    }
+
     /// Returns if Variable Refresh Rate is currently enabled for frames composed by this [`DrmCompositor`].
     pub fn vrr_enabled(&self) -> bool {
         self.surface.vrr_enabled()
