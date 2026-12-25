@@ -382,6 +382,9 @@ impl SessionLockHandler for State {
             output_name,
             surface,
         });
+        // The lock request arrived before this surface existed. Give a stationary pointer
+        // to the new lock surface now, so it receives motion and can wake the screensaver.
+        self.resolve_pointer_hover();
     }
 }
 

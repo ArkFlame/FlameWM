@@ -39,6 +39,20 @@ pub(super) fn set(state: &mut State, transaction: TransactionId, placements: &[O
         );
         return;
     };
+    let rects: Vec<_> = targets
+        .iter()
+        .map(|(name, (x, y))| {
+            let size = state.output_rect_on(name);
+            crate::model::Rect::new(*x, *y, size.w, size.h)
+        })
+        .collect();
+    if !crate::output_layout::valid_arrangement(&rects) {
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: arrangement {} overlaps or separates screens; not applied",
+            transaction.0
+        );
+        return;
+    }
     let before = origins(state);
     move_outputs(state, &targets);
     *slot = Some(Pending {

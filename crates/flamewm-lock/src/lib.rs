@@ -15,7 +15,7 @@ pub mod power;
 pub mod present;
 #[cfg(feature = "x11")]
 pub mod preview;
-#[cfg(feature = "x11")]
+#[cfg(any(feature = "x11", feature = "wayland"))]
 pub mod ribbons;
 #[cfg(feature = "x11")]
 pub mod run;
@@ -31,5 +31,7 @@ pub mod view;
 pub mod wake;
 #[cfg(feature = "wayland")]
 pub mod wayland;
+#[cfg(feature = "wayland")]
+pub mod wayland_preview;
 #[cfg(feature = "x11")]
 pub mod x11;

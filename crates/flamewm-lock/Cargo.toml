@@ -21,7 +21,7 @@ flamewm-ui-document = { path = "../flamewm-ui-document" }
 rustix = { workspace = true }
 
 [features]
-default = ["x11"]
+default = ["x11", "wayland"]
 # X11 presentation (the `flamewm-lock` binary). A Wayland adapter enables the shared
 # core instead, which must build with this off.
 x11 = ["dep:flamewm-ui-x11"]
