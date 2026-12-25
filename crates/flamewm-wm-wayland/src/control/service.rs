@@ -368,6 +368,8 @@ impl Service {
         }
         if changed {
             state.bump_stamp_generation();
+            // The XWayland client scale is the largest output scale, so a secondary's change can move it.
+            state.sync_xwayland_client_scale();
             crate::presentation_scale::notify_scale_change(state, &before);
             state.request_redraw();
         }

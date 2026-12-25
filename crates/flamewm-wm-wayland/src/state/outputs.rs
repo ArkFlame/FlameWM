@@ -409,15 +409,24 @@ impl State {
         true
     }
 
-    /// Scale the `XWayland` clients render at (issue #501). Sharp mode runs `XWayland` at the output
-    /// scale, so each X pixel is a device pixel and X geometry is `logical * scale`; otherwise
-    /// `XWayland` stays at 1.0 and its buffers are upscaled. Every X/logical conversion uses this.
+    /// Scale the `XWayland` clients render at (issue #501). Sharp mode runs `XWayland` at one scale for
+    /// the whole X screen, so each X pixel is a device pixel and X geometry is `logical * scale`;
+    /// otherwise `XWayland` stays at 1.0 and its buffers are upscaled. Every X/logical conversion uses
+    /// this, so panels and struts follow it.
+    ///
+    /// The scale is the largest output scale, as `KWin` sets it (`Workspace::updateXwaylandScale`,
+    /// `.vendor/kwin-master/src/workspace.cpp:696`). The primary's scale alone left a 125% secondary's
+    /// X clients upscaled whenever the primary was at 100%.
     pub fn xwayland_client_scale(&self) -> f64 {
-        if xwayland_sharp_enabled() {
-            self.output_scale()
-        } else {
-            1.0
+        if !xwayland_sharp_enabled() {
+            return 1.0;
         }
+        largest_scale(
+            self.output_scale(),
+            self.output_handles
+                .iter()
+                .map(|handle| handle.current_scale().fractional_scale()),
+        )
     }
 
     /// Physical pixels of the scanned-out mode, the size desktop captures and offscreen targets use.
@@ -437,12 +446,26 @@ pub fn xwayland_sharp_enabled() -> bool {
         .get_or_init(|| std::env::var("FLAMEWM_XWAYLAND_SHARP").map_or(true, |value| value != "0"))
 }
 
+/// The largest of the primary's scale and every other output's scale: the `XWayland` client scale.
+fn largest_scale(primary: f64, others: impl Iterator<Item = f64>) -> f64 {
+    others.fold(primary, f64::max)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{cached_output_index, pointer_after_reflow};
+    use super::{cached_output_index, largest_scale, pointer_after_reflow};
     use crate::model::Rect;
 
     const PRIMARY: &str = "primary";
+
+    /// A 100% primary beside a 125% output must run `XWayland` at 125%, and the reverse order too.
+    #[test]
+    fn xwayland_scale_is_the_largest_output_scale_in_either_order() {
+        assert_eq!(largest_scale(1.0, [1.25].into_iter()), 1.25);
+        assert_eq!(largest_scale(1.25, [1.0].into_iter()), 1.25);
+        assert_eq!(largest_scale(1.0, [1.0, 1.5, 1.25].into_iter()), 1.5);
+        assert_eq!(largest_scale(1.25, std::iter::empty()), 1.25);
+    }
 
     /// Primary 1920x1080 at the origin, secondary 1280x1024 to its right.
     fn row_right() -> [Rect; 2] {
