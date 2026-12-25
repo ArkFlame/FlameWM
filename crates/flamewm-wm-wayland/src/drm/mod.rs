@@ -243,6 +243,11 @@ enum DirtyScope {
     Full,
 }
 
+/// Whether this pass owes outputs a frame: a redraw request, or a scene change it consumes.
+const fn owes_frames(redraw: bool, scene_dirty: bool) -> bool {
+    redraw || scene_dirty
+}
+
 /// Classifies one redraw request before any output is woken.
 ///
 /// A pure cursor repaint with a cached scene and no pending motion, lock, dump, readback or sync debt
@@ -3099,7 +3104,7 @@ impl Drm {
         // Coalesced: every request since the last paint becomes one frame. The scene flag is read
         // with it so only a pure cursor repaint is ever scoped to fewer outputs; motion applied
         // below is merged back into it.
-        let dirty = state.take_redraw();
+        let redraw = state.take_redraw();
         // The window whose pixel commits are the only scene request. Read before the scene flag is taken.
         let pixel_window = state.pixel_scene_window();
         // The root surface damage of the same pixel commits; taken here so each paint sees only its own.
@@ -3132,6 +3137,10 @@ impl Drm {
             }
             verdict
         };
+        // A taken scene change is owed to the outputs even without a redraw request: a paced request
+        // (`request_cursor_paint`) sets the scene flag first and the redraw flag only when its timer
+        // fires, so a vblank paint in between would otherwise consume the change and draw no output.
+        let dirty = owes_frames(redraw, scene_dirty);
         // The bounded damage of that scene paint. A scrub is a whole-scene refresh, so it keeps `None`
         // (every output owed). Read right after `take_scene_dirty`, which is what fills it.
         let scene_damage = if state.snap_preview.scrub_owed() {
@@ -5372,6 +5381,9 @@ mod tests {
         assert_eq!(pure(false, false, false), DirtyScope::Full);
         assert_eq!(pure(false, true, true), DirtyScope::Full);
         assert_eq!(dirty_scope(false, false, true, false), DirtyScope::Idle);
+        // A scene change consumed before its paced redraw request still reaches the outputs.
+        assert!(super::owes_frames(false, true));
+        assert!(!super::owes_frames(false, false));
         assert_eq!(dirty_scope(true, false, true, true), DirtyScope::Full);
     }
 
