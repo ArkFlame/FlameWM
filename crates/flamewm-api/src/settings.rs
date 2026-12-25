@@ -612,12 +612,11 @@ pub const POINTER_SPEED_MIN: i8 = -100;
 /// Inclusive upper bound of `pointerSpeed`; see [`POINTER_SPEED_MIN`].
 pub const POINTER_SPEED_MAX: i8 = 100;
 
-/// Default `pointerSpeed`: -20 (libinput -0.200), the Plasma reference session of issue #506.
-/// Restored after a regression to 0 (issue #506 triage); #518 asked for 0 with adaptive acceleration.
-pub const DEFAULT_POINTER_SPEED: i8 = -20;
+/// Default `pointerSpeed`: neutral libinput speed (#518).
+pub const DEFAULT_POINTER_SPEED: i8 = 0;
 
-/// Default `pointerRawInput`: true selects the flat acceleration profile of the #506 reference session.
-pub const DEFAULT_POINTER_RAW_INPUT: bool = true;
+/// Default `pointerRawInput`: false selects adaptive acceleration.
+pub const DEFAULT_POINTER_RAW_INPUT: bool = false;
 
 /// Inclusive bounds of `pointerScrollSpeed`, in percent. Plasma's `Scrolling speed` runs 0.1x to 20x.
 pub const POINTER_SCROLL_SPEED_MIN: u16 = 10;

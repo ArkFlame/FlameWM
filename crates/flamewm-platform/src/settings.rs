@@ -321,10 +321,10 @@ mod pointer_tests {
     }
 
     #[test]
-    fn defaults_match_the_plasma_reference_pointer() {
+    fn defaults_use_neutral_speed_and_adaptive_acceleration() {
         let defaults = ProductSettings::default();
-        assert_eq!(defaults.pointer_speed, -20);
-        assert!(defaults.pointer_raw_input);
+        assert_eq!(defaults.pointer_speed, 0);
+        assert!(!defaults.pointer_raw_input);
         assert!(defaults.pointer_tap_to_click);
         assert!(defaults.pointer_two_finger_scroll);
         assert!(!defaults.pointer_disable_while_typing);

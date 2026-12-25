@@ -138,10 +138,10 @@ mod default_tests {
     use super::*;
 
     #[test]
-    fn pointer_defaults_match_the_plasma_reference_session() {
+    fn pointer_defaults_are_neutral_and_adaptive() {
         let defaults = PointerControls::default();
-        assert_eq!(defaults.speed, -20);
-        assert!(defaults.raw_input);
+        assert_eq!(defaults.speed, 0);
+        assert!(!defaults.raw_input);
         assert_eq!(
             PointerControls::from_snapshot(&SettingsSnapshot::new(1)),
             defaults
