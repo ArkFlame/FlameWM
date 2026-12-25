@@ -1184,10 +1184,10 @@ pub fn build_elements_into(state: &State, renderer: &mut GlowRenderer, out: &mut
     scene_elements_walk_into(state, renderer, &mut decorations, false, out);
 }
 
-/// Build a DRM output's scene in layout coordinates at that output's scale.
+/// Build an output's scene in layout coordinates at that output's scale. Used by the DRM frame path
+/// and by the nested debug dump (`debug_outputs::dump_pngs`), so both paint one element list.
 /// Layer-shell origins are output-local and must be lifted into layout space
 /// before the native renderer translates the scene back to this output.
-#[cfg(feature = "drm")]
 pub(crate) fn build_elements_on_output(
     state: &State,
     renderer: &mut GlowRenderer,
@@ -1227,7 +1227,6 @@ pub(crate) fn build_elements_on_output(
 }
 
 /// Layer-shell geometry is relative to its output, unlike window geometry.
-#[cfg(feature = "drm")]
 fn layer_origin_on_layout(origin: Point<i32, Logical>, output: Rect) -> Point<i32, Logical> {
     (
         origin.x.saturating_add(output.x),
@@ -2246,6 +2245,8 @@ fn render_into(
             }
             None => dump_offscreen(backend.renderer(), &state.output, &elements, size, &path)?,
         }
+        // Same frame, every virtual output: `FLAMEWM_DEBUG_OUTPUT_DUMP=<dir>` writes `<dir>/<name>.png`.
+        crate::debug_outputs::dump_pngs(state, backend.renderer());
         state.dumped = true;
         if state.exit_after_dump {
             state.loop_signal.stop();
