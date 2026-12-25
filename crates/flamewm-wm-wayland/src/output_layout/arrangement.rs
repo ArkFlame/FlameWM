@@ -283,7 +283,8 @@ pub(crate) fn remap_pointer(old: &[Rect], new: &[Rect], point: (f64, f64)) -> (f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flamewm_session_core::display_layout::{Rotation, SavedLayout, SavedOutput};
+    use flamewm_api::display::Rotation;
+    use flamewm_session_core::display_layout::{SavedLayout, SavedOutput};
 
     #[test]
     fn restores_exact_connector_set_and_adapts_stale_sizes() {
