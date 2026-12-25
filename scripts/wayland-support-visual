@@ -49,7 +49,12 @@ if [[ -n "${CHECK_LOCK_CHORD:-}" ]]; then
     shot idle-ribbons
     xdotool mousemove_relative -- 30 0
     sleep 3
-    shot idle-woken
+    shot idle-after-motion
+    # A nested host may not forward synthetic pointer motion while locked.
+    # Also exercise the keyboard wake path without entering a password.
+    xdotool key space
+    sleep 3
+    shot idle-after-key
   fi
 else
   gdbus call --session --dest com.arkflame.FlameWM1 \
