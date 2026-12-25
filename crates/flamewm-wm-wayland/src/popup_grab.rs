@@ -48,6 +48,22 @@ pub(crate) fn press_dismisses_shell_start(
     pressed && !session_locked && !target_title.is_some_and(|t| SHELL_START_TITLES.contains(&t))
 }
 
+/// X11 titles of the shell's click-opened menus: Start and its flyout, the taskbar task menu and the
+/// desktop context menu. Each closes on Escape, so each takes the keyboard like an `xdg_popup` grab
+/// does (KWin leaves menus to the client's popup grab; these override-redirect windows have none).
+const SHELL_MENU_TITLES: [&str; 4] = [
+    "FlameWM start",
+    "FlameWM start flyout",
+    "FlameWM task menu",
+    "FlameWM desktop menu",
+];
+
+/// Whether a newly mapped override-redirect window with `title` takes the keyboard while a managed
+/// window is focused. Other popups (launcher, OSD, notifications) leave the focused window its keys.
+pub(crate) fn menu_takes_keyboard(title: &str) -> bool {
+    SHELL_MENU_TITLES.contains(&title)
+}
+
 /// Whether any live popup other than `except` is still tracked under `root`.
 fn has_live_popups(root: &WlSurface, except: Option<&WlSurface>) -> bool {
     PopupManager::popups_for_surface(root)
@@ -175,6 +191,26 @@ impl State {
         self.set_keyboard_focus_with_x11(None, None);
     }
 
+    /// Hands keyboard focus back to the focused managed window after a menu that took it has closed.
+    /// A no-op when the window already holds the keyboard, so user focus changes made meanwhile stay.
+    pub(crate) fn return_focus_from_menu(&mut self) {
+        let Some(id) = self.focused else {
+            return;
+        };
+        let Some(surface) = self.window_wl_surface(id) else {
+            return;
+        };
+        let holds = self
+            .seat
+            .get_keyboard()
+            .is_some_and(|keyboard| keyboard.current_focus().as_ref() == Some(&surface));
+        if holds {
+            return;
+        }
+        let x11 = self.x11_window(id).cloned();
+        self.set_keyboard_focus_with_x11(Some(surface), x11);
+    }
+
     /// Removes the popup keyboard grab and hands focus back to the focused window. The grab's own
     /// focus handling would otherwise leave keys on a popup that no longer exists.
     fn restore_keyboard_focus(&mut self) {
@@ -194,11 +230,29 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::{press_dismisses_grab, press_dismisses_shell_start};
+    use super::{menu_takes_keyboard, press_dismisses_grab, press_dismisses_shell_start};
 
     #[test]
     fn outside_press_under_grab_dismisses() {
         assert!(press_dismisses_grab(true, true, false));
+    }
+
+    #[test]
+    fn shell_menus_take_keyboard_over_a_focused_window() {
+        assert!(menu_takes_keyboard("FlameWM start"));
+        assert!(menu_takes_keyboard("FlameWM start flyout"));
+        assert!(menu_takes_keyboard("FlameWM task menu"));
+        assert!(menu_takes_keyboard("FlameWM desktop menu"));
+    }
+
+    #[test]
+    fn other_popups_and_client_windows_never_steal_a_focused_keyboard() {
+        assert!(!menu_takes_keyboard("FlameWM launcher"));
+        assert!(!menu_takes_keyboard("FlameWM clipboard history"));
+        assert!(!menu_takes_keyboard("FlameWM OSD"));
+        assert!(!menu_takes_keyboard("FlameWM panel"));
+        assert!(!menu_takes_keyboard("Terminal"));
+        assert!(!menu_takes_keyboard(""));
     }
 
     #[test]

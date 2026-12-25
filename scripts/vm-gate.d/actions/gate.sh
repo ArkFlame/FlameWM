@@ -42,7 +42,11 @@ for h in 0 1; do
   d=$(fr_diff_pm "$start" "$cat" 250 $((cy - 150 > 0 ? cy - 150 : 0)) 320 300)
   if [ "$d" -ge 30 ]; then fr_result PASS "category-h$h" "submenu changed=${d}pm"; else fr_result FAIL "category-h$h" "submenu did not open, changed=${d}pm"; fi
 
-  # Dismiss with Escape; the start panel region must return to the idle state.
+  # Dismiss with Escape; the start panel region must return to the idle state. The Utilities flyout
+  # is open, and Escape closes the flyout before Start (route.rs: "a second Escape closes Start"), so
+  # the first press only closes the flyout. A single press here left Start visible by design.
+  kkey esc
+  kpause 1
   kkey esc
   kpause 1
   kshot "closed-h$h" >/dev/null
