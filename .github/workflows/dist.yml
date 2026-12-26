@@ -1,6 +1,12 @@
 name: Distribution build
 
 on:
+  # Cache warm-up: GitHub lets a run restore only caches from its own ref or the default branch, so
+  # tag builds can reuse the caches only when main saves them. Pushes to main that change a cache
+  # input run arch and deb (not cpak or collect) and save the caches for release tags to restore.
+  push:
+    branches: [main]
+    paths: [Cargo.lock, packaging/target-baseline.toml, packaging/debian/builder.Dockerfile, .github/workflows/dist.yml]
   workflow_dispatch:
     inputs:
       push_cpak:
@@ -32,6 +38,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+      # Cargo target (build-arch points FLAMEWM_CARGO_TARGET_DIR here). Restored before the build step, whose
+      # chown hands the files to the builder user. Only main saves; tags restore its caches.
+      - name: Restore the Cargo target cache
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .target/arch-cargo
+          key: arch-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arch-cargo-${{ runner.os }}-
+      - name: Restore and save the Cargo target cache (main)
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .target/arch-cargo
+          key: arch-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arch-cargo-${{ runner.os }}-
       - name: Build the Arch package
         run: |
           useradd -m builder
@@ -52,10 +74,29 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Cargo cache root for build-deb (a relative CARGO_TARGET_DIR resolves under the checkout). It is kept
+      # apart from .target/dist, so only build products and cache markers are saved, never old .deb files.
+      # Only main saves; tags restore its caches.
+      - name: Restore the Cargo target cache
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .target/deb-cargo
+          key: deb-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packaging/target-baseline.toml', 'packaging/debian/builder.Dockerfile') }}
+          restore-keys: deb-cargo-${{ runner.os }}-
+      - name: Restore and save the Cargo target cache (main)
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .target/deb-cargo
+          key: deb-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'packaging/target-baseline.toml', 'packaging/debian/builder.Dockerfile') }}
+          restore-keys: deb-cargo-${{ runner.os }}-
       # ./scripts/build-deb reads packaging/target-baseline.toml and re-executes
       # itself inside that pinned container image, so the job needs no host apt
-      # list, Rust toolchain or cache step.
+      # list or Rust toolchain.
       - name: Build the Debian package in the baseline container
+        env:
+          CARGO_TARGET_DIR: .target/deb-cargo
         run: ./scripts/build-deb
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -66,6 +107,8 @@ jobs:
           if-no-files-found: error
 
   cpak:
+    # Skipped on the main warm-up run (see `on:`); tag and manual runs build it as before.
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
