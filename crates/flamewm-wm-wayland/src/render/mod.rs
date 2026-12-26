@@ -1549,8 +1549,7 @@ fn scene_elements_with(
     let veil = if !capture && state.blue_light_veil_for(output) {
         let size = output
             .current_mode()
-            .map(|mode| mode.size)
-            .unwrap_or_else(|| state.physical_output_size());
+            .map_or_else(|| state.physical_output_size(), |mode| mode.size);
         Some(Elem::Solid(stable_solid(
             SolidKey::BlueLight(output.name(), size.w, size.h),
             Rectangle::new(visible.loc, (size.w, size.h).into()),
