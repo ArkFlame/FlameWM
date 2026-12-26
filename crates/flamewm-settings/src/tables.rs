@@ -154,7 +154,7 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 19] = [
         key: "screensaverAfterLockMinutes",
         unit: ValueUnit::Count,
         step: 1,
-        minimum: 0,
+        minimum: 1,
         maximum: 60,
     },
     IntegerStepper {

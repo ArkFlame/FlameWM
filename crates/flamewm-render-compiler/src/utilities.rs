@@ -769,12 +769,13 @@ mod tests {
     /// Re-pinned for the later Settings layout fixes (content-edge and close-button work).
     /// Re-pinned for the second lock shortcut row (#583).
     /// Re-pinned for the Resolution and Refresh rate rows on the Displays page.
+    /// Re-pinned for the Screensaver page switch and mode-dependent rows.
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_014_841, 0x8a0e_e768_b982_e81c)
+            (1_015_530, 0xe155_9043_8352_96d3)
         );
     }
 

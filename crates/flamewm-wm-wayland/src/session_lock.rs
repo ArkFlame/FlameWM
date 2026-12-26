@@ -325,6 +325,8 @@ impl SessionLockHandler for State {
         drain_pending_copies(&mut self.screencopy_pending, crate::screencopy::fail);
         self.refresh_cursor_status();
         self.foreign_toplevel_lock_changed();
+        // The screensaver may turn the displays off sooner while locked.
+        crate::idle_notify::reschedule_idle_timer(self);
         // Last: the cover and lock state are in place and a repaint is requested, so the frame that
         // reaches each output is a covered one. Two flips per output cover a DRM pipeline whose first
         // completion can belong to a frame queued before the lock; a swap-chain backend completes the
@@ -351,6 +353,7 @@ impl SessionLockHandler for State {
         // A lock may have replaced the pointer; show the themed one again afterwards.
         self.cursor_status = CursorImageStatus::default_named();
         self.sync_host_cursor();
+        crate::idle_notify::reschedule_idle_timer(self);
     }
 
     fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {

@@ -484,10 +484,10 @@ fn taskbar_and_screensaver_actions_parse_to_their_exact_typed_targets() {
         })
     );
     assert_action!(
-        "settings.screensaver.mode.none",
+        "settings.screensaver.mode.off",
         Ok(SettingsAction::TextSelect {
             key: "screensaverMode",
-            value: "none"
+            value: "off"
         })
     );
     assert_action!(

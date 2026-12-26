@@ -514,7 +514,7 @@ fn screensaver_defaults_match_contract_and_write_nothing() {
     assert_eq!(
         defaults.screensaver(),
         ScreensaverSettings {
-            mode: ScreensaverMode::Ribbons,
+            mode: ScreensaverMode::Off,
             after_lock: Duration::from_secs(60),
             num_ribbons: 6,
             ribbon_width_px: 11.0,
@@ -542,7 +542,7 @@ fn legacy_file_without_screensaver_keys_loads_defaults() {
 #[test]
 fn screensaver_round_trips_non_default_values() {
     let parsed = load(
-        "revision=2\nscreensaverMode=none\nscreensaverAfterLockMinutes=0\n\
+        "revision=2\nscreensaverMode=ribbons\nscreensaverAfterLockMinutes=0\n\
              screensaverNumRibbons=12\nscreensaverRibbonWidthTenths=280\n\
              screensaverSpanMonitors=true\nscreensaverDisplayOffMinutes=240\n",
     )
@@ -550,7 +550,7 @@ fn screensaver_round_trips_non_default_values() {
     assert_eq!(
         parsed.screensaver(),
         ScreensaverSettings {
-            mode: ScreensaverMode::None,
+            mode: ScreensaverMode::Ribbons,
             after_lock: Duration::ZERO,
             num_ribbons: 12,
             ribbon_width_px: 28.0,
@@ -559,8 +559,15 @@ fn screensaver_round_trips_non_default_values() {
         }
     );
     let text = assert_round_trip(&parsed);
-    assert!(text.contains("screensaverMode=none\n"));
+    assert!(text.contains("screensaverMode=ribbons\n"));
     assert!(text.contains("screensaverSpanMonitors=true\n"));
+}
+
+/// The spelling older releases wrote still loads.
+#[test]
+fn legacy_none_mode_loads_as_screen_off() {
+    let old = load("revision=2\nscreensaverMode=none\n").expect("legacy mode");
+    assert_eq!(old.screensaver().mode, ScreensaverMode::Off);
 }
 
 #[test]

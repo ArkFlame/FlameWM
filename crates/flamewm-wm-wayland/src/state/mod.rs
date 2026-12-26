@@ -787,6 +787,8 @@ pub struct State {
     pub output_power: flamewm_wm_wayland::output_power::PowerRegistry,
     /// Idle display-off delay (`idleDisplayOffMinutes`); `None` leaves the feature off.
     pub idle_off_after: Option<std::time::Duration>,
+    /// The screensaver's display-off delay, which applies only while the session is locked.
+    pub locked_off_after: Option<std::time::Duration>,
     /// Idle auto-lock delay (`lockTimeoutMinutes`); `None` leaves manual lock only.
     pub idle_lock_after: Option<std::time::Duration>,
     /// Set once auto-lock has taken hold for this idle episode; input clears it.
@@ -1117,6 +1119,21 @@ impl State {
             idle_off_after: flamewm_wm_wayland::output_power::idle_off_after(
                 crate::control::startup_settings()
                     .map_or(0, |settings| settings.effective().idle_display_off_minutes),
+            ),
+            locked_off_after: flamewm_wm_wayland::output_power::idle_off_after(
+                crate::control::startup_settings().map_or(0, |settings| {
+                    let saver = settings.effective();
+                    let ribbons = saver.screensaver_mode.as_str() == "ribbons";
+                    match (
+                        saver.screensaver_enabled,
+                        saver.screensaver_after_lock_minutes,
+                    ) {
+                        (false, _) | (_, 0) => 0,
+                        (true, after) if !ribbons => after,
+                        (true, _) if saver.screensaver_display_off_minutes == 0 => 0,
+                        (true, after) => after + saver.screensaver_display_off_minutes,
+                    }
+                }),
             ),
             idle_lock_after: flamewm_wm_wayland::output_power::idle_lock_after(
                 crate::control::startup_settings()

@@ -1,5 +1,5 @@
 //! Lock-screen idle state machine: Visible, then Ribbons (animated) or straight to
-//! `DisplayOff` (mode `none`), then `DisplayOff`. Pure: no clock, X, or DPMS access.
+//! `DisplayOff` (mode `off`), then `DisplayOff`. Pure: no clock, X, or DPMS access.
 //!
 //! Timing: a `0` value means "never". `screensaverAfterLockMinutes` counts idle time
 //! since the last input; `screensaverDisplayOffMinutes` counts time spent in Ribbons.
@@ -154,13 +154,13 @@ mod tests {
 
     #[test]
     fn mode_none_goes_straight_to_display_off() {
-        let mut saver = Screensaver::new(config(SaverMode::None, 1, 5));
+        let mut saver = Screensaver::new(config(SaverMode::Off, 1, 5));
         assert_eq!(saver.tick(minute()), Some(Phase::DisplayOff));
     }
 
     #[test]
     fn zero_after_lock_means_never() {
-        for mode in [SaverMode::Ribbons, SaverMode::None] {
+        for mode in [SaverMode::Ribbons, SaverMode::Off] {
             let mut saver = Screensaver::new(config(mode, 0, 1));
             assert_eq!(saver.tick(Duration::from_secs(10_000)), None);
             assert_eq!(saver.phase(), Phase::Visible);
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn wake_from_display_off_is_consumed() {
-        let mut saver = Screensaver::new(config(SaverMode::None, 1, 0));
+        let mut saver = Screensaver::new(config(SaverMode::Off, 1, 0));
         saver.tick(minute());
         assert!(saver.input());
         assert_eq!(saver.phase(), Phase::Visible);

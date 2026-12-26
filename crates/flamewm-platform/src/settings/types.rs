@@ -108,15 +108,33 @@ impl ResourceSchedulerPrefs {
     }
 }
 
-/// Lock-screen idle action after the Ribbons screensaver (`screensaverMode`).
+/// What the screensaver does while the session is locked (`screensaverMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreensaverMode {
     Ribbons,
-    /// Turn the display off while locked.
-    None,
+    /// Turn the displays off.
+    Off,
 }
 
-wire_enum!(ScreensaverMode { Ribbons => "ribbons", None => "none" });
+impl ScreensaverMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ribbons => "ribbons",
+            Self::Off => "off",
+        }
+    }
+
+    /// `none` is how older releases spelled `off`; a stored file must keep loading.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "ribbons" => Some(Self::Ribbons),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
 
 /// Night Light timing (`nightShiftMode`). `Manual` uses `nightShiftStart`..`nightShiftEnd`;
 /// `Sunset` follows local sunset to sunrise at the weather location (`flamewm_api::blue_light_sun`).

@@ -2,6 +2,8 @@
 
 - Automatic weather location can fall back to IP2Location.io when the first two lookup services fail (#620).
 
+- Screensaver settings: an "Enable screen saver" switch (on by default) and a new default mode, "Screen off". Only the options the chosen mode uses are shown.
+
 ## 0.2.68
 
 ### Displays
