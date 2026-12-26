@@ -1444,6 +1444,7 @@ fn collect_occluders(elements: &[Elem], scale: f64, occluders: &mut Vec<Rectangl
             Elem::Surface(surface) => surface.opaque_regions(scale.into()),
             Elem::Rounded(rounded) => rounded.opaque_regions(scale.into()),
             Elem::Memory(_)
+            | Elem::BlueLight(_)
             | Elem::Backing(_)
             | Elem::Translucent(_)
             | Elem::_GenericCatcher(_) => continue,

@@ -61,7 +61,9 @@ impl RenderElement<GlowRenderer> for BlueLightElement {
             // RGB = source * destination; preserve destination alpha.
             gl.blend_func_separate(glow::DST_COLOR, glow::ZERO, glow::ZERO, glow::ONE);
         })?;
-        let result = self.0.draw(frame, src, dst, damage, opaque);
+        let result = <SolidColorRenderElement as RenderElement<GlowRenderer>>::draw(
+            &self.0, frame, src, dst, damage, opaque,
+        );
         frame.with_context(|gl| unsafe {
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
         })?;
