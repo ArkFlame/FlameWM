@@ -27,7 +27,7 @@ const RTKIT_TIMEOUT: Duration = Duration::from_millis(500);
 /// `SCHED_RR` priority asked of `RealtimeKit`. Deliberately low: it only has to beat ordinary work.
 pub const REALTIME_PRIORITY: u32 = 5;
 /// Nice value asked for when real-time is refused. A boost, not a real-time class.
-pub const SHELL_NICE: i32 = -10;
+pub const SHELL_NICE: i32 = -15;
 /// `oom_score_adj` of the shell: the OOM killer picks launched programs before the desktop.
 pub const SHELL_OOM_SCORE_ADJ: i32 = -900;
 /// `RLIMIT_RTTIME` ceiling, in microseconds, for a real-time shell. The kernel counts real-time CPU
@@ -189,6 +189,9 @@ pub fn boost_calling_thread_realtime() -> bool {
 #[must_use]
 pub fn boost_shell_thread() -> Boost {
     let tid = u64::try_from(gettid().as_raw_nonzero().get()).unwrap_or(0);
+    // `RealtimeKit` refuses real-time to a process with no `RLIMIT_RTTIME`, so the opt-in
+    // watchdog must be installed before asking.
+    let guarded = rttime_watchdog_enabled() && install_rttime_guard();
     let pump = BusPump::connect(BusKind::System).ok();
     let (realtime_ok, high_ok) = match pump.as_ref() {
         Some(pump) => {
@@ -216,8 +219,7 @@ pub fn boost_shell_thread() -> Boost {
         // A refused direct call is the `Denied` rung, reported by the line; nothing else to do.
         let _ = setpriority_process(Some(gettid()), SHELL_NICE);
     }
-    let rttime_guard =
-        rung == Rung::Realtime && rttime_watchdog_enabled() && install_rttime_guard();
+    let rttime_guard = rung == Rung::Realtime && guarded;
     let oom_shield = write_oom_score_adj(SHELL_OOM_SCORE_ADJ).is_ok();
     Boost {
         rung,
