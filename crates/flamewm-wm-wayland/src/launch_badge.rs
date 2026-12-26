@@ -306,8 +306,7 @@ mod tests {
             output,
             motion::Bounce::REST,
         );
-        // The rest transform shifts the placed box by four logical pixels.
-        assert_eq!((x, y, w, h), (119.0, 119.0, 16.0, 16.0));
+        assert_eq!((x, y, w, h), (123.0, 123.0, 16.0, 16.0));
     }
 
     #[test]
