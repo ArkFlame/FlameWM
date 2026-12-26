@@ -33,8 +33,8 @@ use flamewm_api::resource_status::StatusPublisher;
 use flamewm_api::session::{SessionAction, SessionCapabilities};
 use flamewm_api::shortcuts::KeyBinding;
 use flamewm_api::system::{
-    AudioSnapshot, OutputBrightnessLevel, OutputBrightnessSnapshot, ServiceAvailability, SystemAction,
-    SystemSnapshot,
+    AudioSnapshot, OutputBrightnessLevel, OutputBrightnessSnapshot, ServiceAvailability,
+    SystemAction, SystemSnapshot,
 };
 use flamewm_api::window::{WindowSnapshot, WindowState};
 use flamewm_api::workspace::{WorkspacePlan, WorkspacePlanKind, WorkspaceSnapshot};
@@ -232,6 +232,8 @@ pub struct Service {
     _audio_ping: Option<Ping>,
     /// Panel backlight owner shared with the system action handler.
     backlight: Rc<RefCell<BacklightProvider>>,
+    /// Output brightness writes queued by the system action handler; `turn` applies them to `State`.
+    output_brightness_writes: Rc<RefCell<Vec<flamewm_api::system::OutputBrightnessAction>>>,
     /// `NetworkManager` system-bus provider; an absent bus publishes `Unavailable`, never devices.
     network: Rc<RefCell<NetworkManagerSlot>>,
     /// `BlueZ` facade shared with the action handler and the bus drain (same owner as X11).

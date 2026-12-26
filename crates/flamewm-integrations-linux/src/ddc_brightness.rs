@@ -219,6 +219,9 @@ mod tests {
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
             }
         }
-        assert!(seen.contains(&1) && seen.contains(&2), "both reached the runner: {seen:?}");
+        assert!(
+            seen.contains(&1) && seen.contains(&2),
+            "both reached the runner: {seen:?}"
+        );
     }
 }

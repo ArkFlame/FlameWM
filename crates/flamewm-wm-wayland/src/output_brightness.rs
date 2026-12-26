@@ -9,11 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use flamewm_api::output_brightness::{is_panel_connector, step_percent};
+use flamewm_api::output_brightness::{clamp_percent, is_panel_connector, step_percent};
 use flamewm_integrations_linux::ddc_brightness::{DDC_PROGRAM, DdcWriter, ddc_bus, run_ddcutil};
-use flamewm_integrations_linux::output_brightness_store::{
-    OutputBrightnessStore, default_path,
-};
+use flamewm_integrations_linux::output_brightness_store::{OutputBrightnessStore, default_path};
 
 use crate::state::State;
 
@@ -88,6 +86,13 @@ impl OutputBrightness {
     /// through the worker; every other output picks the level up on its next paint.
     pub fn step(&mut self, connector: &str, up: bool) -> u8 {
         let percent = step_percent(self.store.level(connector), up);
+        self.set(connector, percent)
+    }
+
+    /// Sets `connector` to an absolute `percent` (the Settings slider) and returns the stored level.
+    /// Shares the store, persistence and DDC path with [`Self::step`].
+    pub fn set(&mut self, connector: &str, percent: u8) -> u8 {
+        let percent = clamp_percent(percent);
         if self.store.set(connector, percent) {
             self.revision += 1;
             self.persist();
@@ -176,8 +181,24 @@ impl State {
     /// Steps the brightness of one external output and asks for a paint so the gain takes effect.
     pub(crate) fn step_output_brightness(&mut self, connector: &str, up: bool) {
         self.output_brightness.step(connector, up);
-        // Like an intensity write: force the cached scene's exact stamp compare so the veil dim
-        // is rebuilt at the new level.
+        self.output_brightness_changed();
+    }
+
+    /// Applies an absolute level from the Settings slider. Panels keep the backlight path, and a
+    /// connector outside the layout is refused, so the store only ever holds real outputs.
+    pub(crate) fn set_output_brightness(&mut self, connector: &str, percent: u8) {
+        if is_panel_connector(connector)
+            || !self.layout_outputs.iter().any(|name| name == connector)
+        {
+            return;
+        }
+        self.output_brightness.set(connector, percent);
+        self.output_brightness_changed();
+    }
+
+    /// A level moved: force the cached scene's exact stamp compare so the veil dim is rebuilt at
+    /// the new level, then paint so the gain takes effect.
+    fn output_brightness_changed(&self) {
         self.bump_stamp_generation();
         self.request_redraw();
     }
@@ -234,7 +255,11 @@ mod veil_tests {
         let after = brightness.revision();
         assert_eq!(after, before + 1);
         brightness.record_lut("HDMI-A-1", true);
-        assert_eq!(brightness.revision(), after, "an unchanged routing must not bump");
+        assert_eq!(
+            brightness.revision(),
+            after,
+            "an unchanged routing must not bump"
+        );
         brightness.record_lut("HDMI-A-1", false);
         assert_eq!(brightness.veil_dim_percent("HDMI-A-1"), 60);
         assert_eq!(brightness.revision(), after + 1);

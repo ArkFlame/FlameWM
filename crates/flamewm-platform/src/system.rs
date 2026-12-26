@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::system::{
     AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioTarget,
-    AudioVolumeAction, BrightnessAction, BrightnessSnapshot, MediaSnapshot, OutputBrightnessSnapshot, NetworkSnapshot,
-    PowerSnapshot, ServiceAvailability, SystemAction, SystemSnapshot,
+    AudioVolumeAction, BrightnessAction, BrightnessSnapshot, MediaSnapshot, NetworkSnapshot,
+    OutputBrightnessSnapshot, PowerSnapshot, ServiceAvailability, SystemAction, SystemSnapshot,
 };
 pub use flamewm_api::system::{BASE_VOLUME_PERCENT, MAX_VOLUME_PERCENT, volume_cap_percent};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
@@ -465,6 +465,14 @@ impl SystemService {
                     return Err(FlameError::stale("stale backlight generation"));
                 }
             }
+            SystemAction::SetOutputBrightness(action) => {
+                if action.percent > MAX_BRIGHTNESS_PERCENT {
+                    return Err(FlameError::new(
+                        ErrorCode::InvalidArgument,
+                        "output brightness percent must be in 0..=100",
+                    ));
+                }
+            }
             SystemAction::ForgetWifiProfile { profile_path, .. }
             | SystemAction::SetWifiProfileAutoconnect { profile_path, .. }
                 if !self
@@ -737,6 +745,7 @@ fn bypasses_revision_fence(action: &SystemAction) -> bool {
             | SystemAction::SetDefaultOutput(_)
             | SystemAction::SetDefaultInput(_)
             | SystemAction::SetBrightness(_)
+            | SystemAction::SetOutputBrightness(_)
             | SystemAction::SetPowerProfile(_)
             | SystemAction::BluetoothDevice(_)
             | SystemAction::BatteryMenuOpened

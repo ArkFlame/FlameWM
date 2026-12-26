@@ -1,8 +1,9 @@
 use super::*;
 use flamewm_api::settings::SettingValue;
 use flamewm_api::system::{
-    AudioSnapshot, BrightnessAction, BrightnessSnapshot, MediaSnapshot, OutputBrightnessLevel, OutputBrightnessSnapshot, NetworkAccessPointSnapshot,
-    NetworkKind, NetworkSnapshot, PlaybackState, ServiceAvailability, VpnProfileSnapshot,
+    AudioSnapshot, BrightnessAction, BrightnessSnapshot, MediaSnapshot, NetworkAccessPointSnapshot,
+    NetworkKind, NetworkSnapshot, OutputBrightnessAction, OutputBrightnessLevel,
+    OutputBrightnessSnapshot, PlaybackState, ServiceAvailability, VpnProfileSnapshot,
 };
 
 #[test]
@@ -828,6 +829,33 @@ fn brightness_action_round_trips_and_rejects_a_percent_above_100() {
         IFACE_SYSTEM,
         "SetBrightness",
         vec![WireValue::U32(101), WireValue::U64(4), WireValue::U64(9)],
+    );
+    assert_eq!(
+        decode_call(&out_of_range).expect_err("out of range").code,
+        ErrorCode::InvalidArgument
+    );
+}
+
+#[test]
+fn output_brightness_action_round_trips_and_rejects_a_percent_above_100() {
+    let request = ControlRequest::SystemAction {
+        action: SystemAction::SetOutputBrightness(OutputBrightnessAction {
+            connector: "HDMI-A-1".to_owned(),
+            percent: 40,
+        }),
+        expected_revision: 0,
+    };
+    let call = assert_request_round_trip(&request);
+    assert_eq!(call.member, "SetOutputBrightness");
+
+    let out_of_range = WireCall::new(
+        IFACE_SYSTEM,
+        "SetOutputBrightness",
+        vec![
+            WireValue::String("HDMI-A-1".to_owned()),
+            WireValue::U32(101),
+            WireValue::U64(0),
+        ],
     );
     assert_eq!(
         decode_call(&out_of_range).expect_err("out of range").code,

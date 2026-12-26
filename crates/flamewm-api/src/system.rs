@@ -382,6 +382,13 @@ pub struct BrightnessAction {
     pub generation: u64,
 }
 
+/// Brightness of one external output, by connector. Absolute, so it carries no generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputBrightnessAction {
+    pub connector: String,
+    pub percent: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSnapshot {
     pub availability: ServiceAvailability,
@@ -565,6 +572,8 @@ pub enum SystemAction {
     SetDefaultOutput(AudioDefaultOutputAction),
     SetDefaultInput(AudioDefaultInputAction),
     SetBrightness(BrightnessAction),
+    /// Absolute level of one external output that dims in software or on its own controls.
+    SetOutputBrightness(OutputBrightnessAction),
     SetPowerProfile(PowerProfile),
     BluetoothDevice(BluetoothDeviceAction),
     VpnConnection(VpnConnectionAction),
@@ -689,6 +698,9 @@ impl core::fmt::Debug for SystemAction {
                 f.debug_tuple("SetDefaultInput").field(action).finish()
             }
             Self::SetBrightness(action) => f.debug_tuple("SetBrightness").field(action).finish(),
+            Self::SetOutputBrightness(action) => {
+                f.debug_tuple("SetOutputBrightness").field(action).finish()
+            }
             Self::SetPowerProfile(profile) => {
                 f.debug_tuple("SetPowerProfile").field(profile).finish()
             }

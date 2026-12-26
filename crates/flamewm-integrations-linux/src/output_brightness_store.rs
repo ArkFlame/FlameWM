@@ -160,7 +160,10 @@ mod tests {
     #[test]
     fn save_then_load_restores_levels_and_missing_file_is_default() {
         let path = temp_file("output-brightness");
-        assert_eq!(OutputBrightnessStore::load(&path), OutputBrightnessStore::default());
+        assert_eq!(
+            OutputBrightnessStore::load(&path),
+            OutputBrightnessStore::default()
+        );
         let mut store = OutputBrightnessStore::default();
         store.set("HDMI-A-1", 35);
         store.save(&path).expect("save");
