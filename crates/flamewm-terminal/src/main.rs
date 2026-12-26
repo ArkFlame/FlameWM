@@ -295,7 +295,7 @@ fn run() -> Result<(), String> {
             sync_tier!(app, document, event_tier);
             // The title follows the focused pane's foreground job, so it is checked on every event, visible or not.
             if let Some(title) = app.take_window_title() {
-                document.set_window_title(&title);
+                document.window_title(&title);
             }
             if changed && event_visible.get() {
                 if app.presentation_held(Instant::now()) {
@@ -351,7 +351,7 @@ fn run() -> Result<(), String> {
             );
             // Program output (a `cd` and its new prompt, an OSC title) arrives on this path.
             if let Some(title) = app.take_window_title() {
-                document.set_window_title(&title);
+                document.window_title(&title);
             }
             committed
         },

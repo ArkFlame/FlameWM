@@ -1074,7 +1074,7 @@ fn sync_window_title(
     if shown.as_path() != folder {
         *shown = folder.to_path_buf();
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        document.set_window_title(&flamewm_explorer::window_title::window_title(
+        document.window_title(&flamewm_explorer::window_title::window_title(
             folder,
             home.as_deref(),
         ));

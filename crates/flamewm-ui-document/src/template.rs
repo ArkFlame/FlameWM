@@ -65,7 +65,7 @@ impl<'a> UiDocumentView<'a> {
 
     /// Sets the window title shown by the WM and taskbar (`_NET_WM_NAME` and `WM_NAME`). The X11 loop
     /// writes it after this callback returns, and only when the text differs from the title already set.
-    pub fn set_window_title(&mut self, title: &str) {
+    pub fn window_title(&mut self, title: &str) {
         self.document.request_window_title(title);
     }
 
