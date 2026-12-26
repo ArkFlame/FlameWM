@@ -1,3 +1,7 @@
+## Unreleased
+
+- Fixed: the taskbar date could stay blank until midnight after a screen was slept or reconnected.
+
 ## 0.2.68
 
 ### Displays
