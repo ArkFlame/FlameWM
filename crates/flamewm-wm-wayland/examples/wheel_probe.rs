@@ -118,6 +118,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         match event {
             wl_pointer::Event::Enter { .. } => println!("enter {}", state.name),
             wl_pointer::Event::Leave { .. } => println!("leave {}", state.name),
+            wl_pointer::Event::Motion { .. } => println!("motion {}", state.name),
             wl_pointer::Event::Axis { axis, value, .. } => {
                 println!("axis {} {axis:?} {value:.2}", state.name);
             }
@@ -282,9 +283,73 @@ fn run_scroll() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `scrollmove`: the virtual pointer walks `FLAMEWM_WHEEL_STEPS` motion reports from the point, one
+/// wheel notch after every `FLAMEWM_WHEEL_EVERY` of them, each report in its own frame, as a mouse
+/// does when the wheel turns during a move. It prints `sent_axis i` for each notch.
+fn run_scroll_move() -> Result<(), Box<dyn std::error::Error>> {
+    let (x, y) = env_pair("FLAMEWM_WHEEL_POINT", (100, 100));
+    let (ex, ey) = env_pair("FLAMEWM_WHEEL_EXTENT", (1280, 800));
+    let steps: u32 = env_or("FLAMEWM_WHEEL_STEPS", 40);
+    let every: u32 = env_or("FLAMEWM_WHEEL_EVERY", 5);
+    let value: f64 = env_or("FLAMEWM_WHEEL_VALUE", 15.0);
+    // FLAMEWM_WHEEL_REL=1 sends relative motion (zwlr `motion`, as libinput's deltas do) instead of
+    // absolute; FLAMEWM_WHEEL_INTERVAL_US sets the gap between reports (1000 ~ a 1 kHz mouse).
+    let relative: bool = env_or("FLAMEWM_WHEEL_REL", 0u32) == 1;
+    let interval = Duration::from_micros(env_or("FLAMEWM_WHEEL_INTERVAL_US", 8000u64));
+    let conn = Connection::connect_to_env()?;
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut app = App::default();
+    roundtrip(&mut queue, &mut app)?;
+    roundtrip(&mut queue, &mut app)?;
+    let manager = app
+        .vp_manager
+        .clone()
+        .ok_or("no zwlr_virtual_pointer_manager_v1")?;
+    let seat = app.seat.clone().ok_or("no wl_seat")?;
+    let vp = manager.create_virtual_pointer(Some(&seat), &qh, ());
+    let mut time = 1u32;
+    if relative {
+        // Park the pointer on the window first; relative deltas then move it from there.
+        vp.motion_absolute(time, x, y, ex, ey);
+        vp.frame();
+        time += 1;
+        roundtrip(&mut queue, &mut app)?;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for step in 0..steps {
+        if relative {
+            // Alternate +/-2 so the pointer stays inside the target window for the whole run.
+            vp.motion(time, if step % 2 == 0 { 2.0 } else { -2.0 }, 0.0);
+        } else {
+            vp.motion_absolute(time, x + 2 * step, y, ex, ey);
+        }
+        vp.frame();
+        time += 1;
+        if step % every == every - 1 {
+            vp.axis(
+                time,
+                wayland_client::protocol::wl_pointer::Axis::VerticalScroll,
+                value,
+            );
+            vp.frame();
+            println!("sent_axis {step}");
+            time += 1;
+        }
+        roundtrip(&mut queue, &mut app)?;
+        std::thread::sleep(interval);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    roundtrip(&mut queue, &mut app)?;
+    println!("moved_scrolled steps={steps} every={every}");
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::var("FLAMEWM_WHEEL_MODE").as_deref() {
         Ok("scroll") => run_scroll(),
+        Ok("scrollmove") => run_scroll_move(),
         _ => run_window(),
     }
 }

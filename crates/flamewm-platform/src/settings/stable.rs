@@ -158,6 +158,7 @@ stable_settings! {
     (false, taskbar, "start.startInAllPrograms", start_in_all_programs),
     (false, taskbar, "start.showSearchBox", start_show_search_box),
     (false, taskbar, "taskbarBatteryOnlyWhenRelevant", taskbar_battery_only_when_relevant),
+    (false, taskbar, "taskbarHideBatteryPercentageWhenIdle", taskbar_hide_battery_percentage_when_idle),
     (false, taskbar, "taskbarActivities", taskbar_activities),
     (false, taskbar, "taskbarSeparate", taskbar_separate),
     (false, weather, "weatherEnabled", weather_enabled),

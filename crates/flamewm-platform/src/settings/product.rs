@@ -174,6 +174,8 @@ pub struct ProductSettings {
     /// `start.showSearchBox`: keep the search field visible before the first keystroke.
     pub start_show_search_box: bool,
     pub taskbar_battery_only_when_relevant: bool,
+    /// Hide the tray percentage while Full or Not charging; Charging, Discharging and Unknown keep it.
+    pub taskbar_hide_battery_percentage_when_idle: bool,
     /// `taskbarActivities`: show the running-window area; off also forbids minimizing.
     pub taskbar_activities: bool,
     /// `taskbarSeparate`: one rounded background per element instead of a unified bar.
@@ -484,6 +486,7 @@ impl Default for ProductSettings {
             start_in_all_programs: false,
             start_show_search_box: false,
             taskbar_battery_only_when_relevant: false,
+            taskbar_hide_battery_percentage_when_idle: true,
             taskbar_activities: true,
             taskbar_separate: false,
             weather_enabled: true,

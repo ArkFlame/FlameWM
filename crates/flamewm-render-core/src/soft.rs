@@ -7,6 +7,10 @@
 use crate::pixels::{
     PixelBackend, PixelOp, RoundedRect, apply_ops_copied, apply_ops_in_place, paints_in_place,
 };
+use std::collections::HashMap;
+
+const EDGE_SAMPLES: usize = 4;
+const MAX_CACHED_EDGES: usize = 4096;
 
 /// Largest frame scratch retained between paints; a bigger frame is released instead, so a
 /// one-off huge surface cannot pin its bytes for the life of the process.
@@ -21,12 +25,26 @@ pub struct SoftPixels {
     frame: Vec<u8>,
     /// Retained clip-sized buffer for the clipped fill and backdrop helpers, reused the same way.
     region: Vec<u8>,
+    /// Opt-in for small controls that need smooth rounded edges.
+    antialias: bool,
+    /// Device-space corner boundaries, keyed by radius and row from the corner.
+    edges: HashMap<(u32, u32), [f64; EDGE_SAMPLES]>,
 }
 
 impl SoftPixels {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables subpixel coverage for rounded fills and strokes. The default retains the
+    /// faster whole-pixel rasterization used by existing callers.
+    #[must_use]
+    pub fn antialiased() -> Self {
+        Self {
+            antialias: true,
+            ..Self::default()
+        }
     }
 
     /// Paints `ops` onto `pixels` in order.
@@ -74,6 +92,17 @@ impl PixelBackend for SoftPixels {
         hole: Option<RoundedRect>,
         color: [u8; 4],
     ) -> Result<(), String> {
+        if self.antialias && (outer.radius > 0 || hole.is_some_and(|r| r.radius > 0)) {
+            return fill_rounded_rect_aa(
+                pixels,
+                width,
+                height,
+                outer,
+                hole,
+                color,
+                &mut self.edges,
+            );
+        }
         fill_rounded_rect_cpu(pixels, width, height, outer, hole, color)
     }
 
@@ -254,9 +283,219 @@ fn fill_span_solid(span: &mut [u8], color: [u8; 4]) {
     }
 }
 
+/// Horizontal intervals at subscanline centres. The cached inset depends only on
+/// the device radius and the distance from the nearest vertical edge.
+fn aa_intervals(
+    rect: RoundedRect,
+    y: i64,
+    edges: &mut HashMap<(u32, u32), [f64; EDGE_SAMPLES]>,
+) -> Option<[(f64, f64); EDGE_SAMPLES]> {
+    let row = u32::try_from(y - i64::from(rect.y)).ok()?;
+    if row >= rect.height {
+        return None;
+    }
+    let radius = rect.radius;
+    let corner_row = row.min(rect.height - 1 - row);
+    let offsets = if radius == 0 || corner_row >= radius {
+        [0.0; EDGE_SAMPLES]
+    } else {
+        if edges.len() >= MAX_CACHED_EDGES && !edges.contains_key(&(radius, corner_row)) {
+            edges.clear();
+        }
+        let mut offsets = *edges.entry((radius, corner_row)).or_insert_with(|| {
+            let r = f64::from(radius);
+            std::array::from_fn(|sample| {
+                let dy = r - (f64::from(corner_row) + (sample as f64 + 0.5) / EDGE_SAMPLES as f64);
+                r - (r * r - dy * dy).max(0.0).sqrt()
+            })
+        });
+        if row != corner_row {
+            offsets.reverse();
+        }
+        offsets
+    };
+    let left = f64::from(rect.x);
+    let right = left + f64::from(rect.width);
+    Some(offsets.map(|inset| (left + inset, right - inset)))
+}
+
+/// Antialias only the boundaries of the rounded control, preserving the original
+/// source-over color in its interior and the destination inside a stroke's hole.
+fn fill_rounded_rect_aa(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    outer: RoundedRect,
+    hole: Option<RoundedRect>,
+    color: [u8; 4],
+    edges: &mut HashMap<(u32, u32), [f64; EDGE_SAMPLES]>,
+) -> Result<(), String> {
+    if pixels.len() != width as usize * height as usize * 4 {
+        return Err("pixel buffer does not match its size".to_owned());
+    }
+    if color[3] == 0 {
+        return Ok(());
+    }
+    let outer = outer.normalized();
+    let hole = hole.map(RoundedRect::normalized);
+    let x0 = i64::from(outer.x).clamp(0, i64::from(width));
+    let x1 = (i64::from(outer.x) + i64::from(outer.width)).clamp(x0, i64::from(width));
+    let y0 = i64::from(outer.y).clamp(0, i64::from(height));
+    let y1 = (i64::from(outer.y) + i64::from(outer.height)).clamp(y0, i64::from(height));
+    for y in y0..y1 {
+        let Some(outer_row) = aa_intervals(outer, y, edges) else {
+            continue;
+        };
+        let hole_row = hole.and_then(|rect| aa_intervals(rect, y, edges));
+        // Coverage can only change in pixels containing a sampled boundary. Split at
+        // those pixels so the straight interior is blended as a single span.
+        let mut cuts = [0i64; 2 + EDGE_SAMPLES * 8];
+        cuts[0] = x0;
+        cuts[1] = x1;
+        let mut count = 2;
+        for (a, b) in outer_row.iter().chain(hole_row.iter().flatten()) {
+            for edge in [*a, *b] {
+                cuts[count] = (edge.floor() as i64).clamp(x0, x1);
+                cuts[count + 1] = (edge.ceil() as i64).clamp(x0, x1);
+                count += 2;
+            }
+        }
+        cuts[..count].sort_unstable();
+        for pair in cuts[..count].windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if start == end {
+                continue;
+            }
+            let left = start as f64;
+            let right = left + 1.0;
+            let mut coverage = 0.0;
+            for sample in 0..EDGE_SAMPLES {
+                let (a, b) = outer_row[sample];
+                let a = a.max(left);
+                let b = b.min(right);
+                let mut span = (b - a).max(0.0);
+                if let Some(inner) = hole_row {
+                    let (c, d) = inner[sample];
+                    span -= (b.min(d) - a.max(c)).max(0.0);
+                }
+                coverage += span.max(0.0);
+            }
+            let alpha = (f64::from(color[3]) * coverage / EDGE_SAMPLES as f64).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let base = y as usize * width as usize * 4;
+            let span = &mut pixels[base + start as usize * 4..base + end as usize * 4];
+            let mut covered_color = color;
+            covered_color[3] = alpha;
+            if alpha == 255 {
+                fill_span_solid(span, covered_color);
+            } else {
+                blend_span_direct(span, covered_color, f32::from(alpha) / 255.0);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antialiased_round_controls_have_partial_symmetric_edges() {
+        let rect = RoundedRect {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 12,
+            radius: 6,
+        };
+        let mut painter = SoftPixels::antialiased();
+        let mut pixels = vec![0; 12 * 12 * 4];
+        painter
+            .paint(
+                &mut pixels,
+                12,
+                12,
+                &[PixelOp::FillRoundedRect {
+                    outer: rect,
+                    hole: None,
+                    color: [255, 255, 255, 255],
+                }],
+            )
+            .expect("paint");
+        let alpha = |x: usize, y: usize| pixels[(y * 12 + x) * 4 + 3];
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 0 && p[3] < 255)
+        );
+        for y in 0..12 {
+            for x in 0..12 {
+                assert_eq!(alpha(x, y), alpha(11 - x, y));
+                assert_eq!(alpha(x, y), alpha(x, 11 - y));
+            }
+        }
+        assert_eq!(alpha(0, 0), 0);
+        assert_eq!(alpha(6, 6), 255);
+        let cached = painter.edges.len();
+        pixels.fill(0);
+        painter
+            .paint(
+                &mut pixels,
+                12,
+                12,
+                &[PixelOp::FillRoundedRect {
+                    outer: rect,
+                    hole: None,
+                    color: [255, 255, 255, 255],
+                }],
+            )
+            .expect("repaint");
+        assert_eq!(painter.edges.len(), cached);
+    }
+
+    #[test]
+    fn antialiased_stroke_preserves_the_hole_and_clips_to_frame() {
+        let outer = RoundedRect {
+            x: -1,
+            y: -1,
+            width: 14,
+            height: 14,
+            radius: 7,
+        };
+        let hole = RoundedRect {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 12,
+            radius: 6,
+        };
+        let mut pixels = vec![0; 12 * 12 * 4];
+        SoftPixels::antialiased()
+            .paint(
+                &mut pixels,
+                12,
+                12,
+                &[PixelOp::FillRoundedRect {
+                    outer,
+                    hole: Some(hole),
+                    color: [255, 255, 255, 255],
+                }],
+            )
+            .expect("paint");
+        assert_eq!(pixels[(6 * 12 + 6) * 4 + 3], 0);
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[3] > 0 && p[3] < 255)
+        );
+    }
 
     /// The pre-table per-pixel rule, kept as the reference for the lookup-table path.
     fn blend_span_reference(span: &mut [u8], color: [u8; 4], alpha: f32) {

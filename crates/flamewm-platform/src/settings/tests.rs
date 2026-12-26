@@ -1539,6 +1539,7 @@ fn taskbar_widget_defaults_match_contract_and_write_nothing() {
     assert!(defaults.taskbar_show_clock);
     assert!(defaults.taskbar_show_workspaces);
     assert!(!defaults.taskbar_battery_only_when_relevant);
+    assert!(defaults.taskbar_hide_battery_percentage_when_idle);
     let text = ConfigStore::serialize(&defaults);
     for key in [
         "taskbarShowWeather",
@@ -1549,6 +1550,7 @@ fn taskbar_widget_defaults_match_contract_and_write_nothing() {
         "taskbarShowClock",
         "taskbarShowWorkspaces",
         "taskbarBatteryOnlyWhenRelevant",
+        "taskbarHideBatteryPercentageWhenIdle",
     ] {
         assert!(!text.contains(key), "{key} must not be written at default");
     }
@@ -1560,9 +1562,10 @@ fn taskbar_widget_keys_round_trip_off_and_on_defaults() {
         "revision=2\ntaskbarShowWeather=false\ntaskbarShowVolume=false\n\
              taskbarShowNetwork=false\ntaskbarShowBattery=false\ntaskbarShowBatteryPercentage=false\n\
              taskbarShowClock=false\ntaskbarShowWorkspaces=false\n\
-             taskbarBatteryOnlyWhenRelevant=true\n",
+             taskbarBatteryOnlyWhenRelevant=true\ntaskbarHideBatteryPercentageWhenIdle=false\n",
     )
     .expect("valid taskbar widget settings");
+    assert!(!parsed.taskbar_hide_battery_percentage_when_idle);
     assert!(!parsed.taskbar_show_weather);
     assert!(!parsed.taskbar_show_volume);
     assert!(!parsed.taskbar_show_network);
@@ -1576,6 +1579,7 @@ fn taskbar_widget_keys_round_trip_off_and_on_defaults() {
     assert!(text.contains("taskbarShowBatteryPercentage=false\n"));
     assert!(text.contains("taskbarShowClock=false\n"));
     assert!(text.contains("taskbarBatteryOnlyWhenRelevant=true\n"));
+    assert!(text.contains("taskbarHideBatteryPercentageWhenIdle=false\n"));
 
     let explicit_on = load("revision=2\ntaskbarShowWeather=true\ntaskbarShowClock=true\n")
         .expect("explicit default-on values");

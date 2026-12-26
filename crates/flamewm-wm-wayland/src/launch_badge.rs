@@ -292,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn bounce_rect_at_rest_sits_offset_from_the_pointer() {
+    fn bounce_rect_at_rest_applies_the_icon_transform() {
         let output = crate::model::Rect {
             x: 0,
             y: 0,
@@ -306,7 +306,8 @@ mod tests {
             output,
             motion::Bounce::REST,
         );
-        assert_eq!((x, y, w, h), (123.0, 123.0, 16.0, 16.0));
+        // Placement starts at (123, 123); the resting icon transform shifts it by (-4, -4).
+        assert_eq!((x, y, w, h), (119.0, 119.0, 16.0, 16.0));
     }
 
     #[test]
