@@ -472,6 +472,7 @@ pub(crate) fn capture_bounds(
 
 /// Device rect of a layout-space logical `rect` in the desktop capture's texel frame (see
 /// [`capture_origin`]). A rect on another output lands outside the primary-sized capture.
+#[cfg(test)]
 pub(crate) fn capture_local_rect(
     rect: Rect,
     primary: Rect,
