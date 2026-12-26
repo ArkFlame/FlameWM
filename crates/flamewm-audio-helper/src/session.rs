@@ -26,8 +26,14 @@ pub trait Backend {
     fn set_mute(&self, action: AudioMuteAction) -> FlameResult<()>;
     fn set_default_output(&self, action: AudioDefaultOutputAction) -> FlameResult<()>;
     fn set_default_input(&self, action: AudioDefaultInputAction) -> FlameResult<()>;
-    /// Periodic work on the serve thread while no request arrives (persistent sessions only).
+    /// Work due on the serve thread while no request arrives (persistent sessions only). Runs when
+    /// [`Backend::tick_after`] elapses or when the request source is woken.
     fn tick(&self) {}
+    /// Time until the backend next needs [`Backend::tick`] on its own, or `None` when it needs none:
+    /// the serve thread then sleeps until a request or a wake-up, with no periodic wake-ups.
+    fn tick_after(&self) -> Option<Duration> {
+        None
+    }
     fn wait_until_ready(&self, limit: Duration) -> bool {
         wait_until_ready(self, limit)
     }
@@ -57,15 +63,13 @@ pub fn wait_until_ready(backend: &(impl Backend + ?Sized), limit: Duration) -> b
 pub trait Requests {
     fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError>;
     fn recv(&self) -> Result<String, RecvTimeoutError>;
-    /// Waits up to `period` for a request: `Ok(None)` when the period passes with none, so the
-    /// serve loop can run [`Backend::tick`]. The default never ticks.
-    fn recv_tick(&self, _period: Duration) -> Result<Option<String>, RecvTimeoutError> {
+    /// Waits for a request, or until `period` passes (`Some`) or a wake-up arrives, and returns
+    /// `Ok(None)` for either so the serve loop can run [`Backend::tick`]. `None` waits without a
+    /// deadline. The default ignores both and never returns `Ok(None)`.
+    fn recv_tick(&self, _period: Option<Duration>) -> Result<Option<String>, RecvTimeoutError> {
         self.recv().map(Some)
     }
 }
-
-/// How often a persistent session runs [`Backend::tick`] while no request arrives.
-pub const TICK_PERIOD: Duration = Duration::from_millis(100);
 
 impl Requests for Receiver<String> {
     fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError> {
@@ -88,7 +92,7 @@ pub fn serve(
     loop {
         let request = match idle {
             Some(timeout) => requests.recv_timeout(timeout).map(Some),
-            None => requests.recv_tick(TICK_PERIOD),
+            None => requests.recv_tick(backend.tick_after()),
         };
         let line = match request {
             Ok(Some(line)) => line,
@@ -251,6 +255,43 @@ mod tests {
             None,
             Duration::ZERO,
         );
+    }
+
+    /// A backend with nothing pending must not ask the request source to wake on a period: an idle
+    /// helper sleeps until a request, a Pulse change or a settings write.
+    #[test]
+    fn idle_backend_waits_without_a_period() {
+        struct PeriodRecorder {
+            periods: RefCell<Vec<Option<Duration>>>,
+        }
+        impl Requests for PeriodRecorder {
+            fn recv_timeout(&self, _: Duration) -> Result<String, RecvTimeoutError> {
+                panic!("persistent sessions must not expire while idle");
+            }
+
+            fn recv(&self) -> Result<String, RecvTimeoutError> {
+                Err(RecvTimeoutError::Disconnected)
+            }
+
+            fn recv_tick(
+                &self,
+                period: Option<Duration>,
+            ) -> Result<Option<String>, RecvTimeoutError> {
+                self.periods.borrow_mut().push(period);
+                Err(RecvTimeoutError::Disconnected)
+            }
+        }
+        let requests = PeriodRecorder {
+            periods: RefCell::new(Vec::new()),
+        };
+        serve(
+            &FakeBackend::default(),
+            &requests,
+            &|_| {},
+            None,
+            Duration::ZERO,
+        );
+        assert_eq!(*requests.periods.borrow(), vec![None]);
     }
 
     fn feed(lines: &[&str]) -> Receiver<String> {

@@ -127,23 +127,10 @@ impl ShellLoop {
         }
     }
 
-    /// Consumes a pending progress repaint when the gate admits it. A held change keeps its wake
-    /// deadline in the reactor slot, so the final value lands without polling.
-    pub(super) fn take_task_progress_due(&mut self, now: std::time::Instant) -> bool {
-        if !self.task_progress_pending {
-            return false;
-        }
-        match self.task_progress_gate.decide(now) {
-            progress_gate::PaintDecision::Now => {
-                self.task_progress_pending = false;
-                self.task_progress_deadline = None;
-                true
-            }
-            progress_gate::PaintDecision::Wait(deadline) => {
-                self.task_progress_deadline = Some(deadline);
-                false
-            }
-        }
+    /// Consumes a pending progress repaint. Changes that arrive before the next repaint merge into
+    /// that one repaint through the pending flag, so no timer holds a change back.
+    pub(super) fn take_task_progress_due(&mut self) -> bool {
+        std::mem::take(&mut self.task_progress_pending)
     }
 
     /// Late bus attach after a degraded start: panels and start get the bootstrap, then settings.

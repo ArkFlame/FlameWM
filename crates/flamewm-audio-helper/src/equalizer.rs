@@ -42,6 +42,9 @@ const SETTLE: Duration = Duration::from_millis(200);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(8);
+/// While a filter process runs, how often its exit is checked. The process has no event the helper
+/// can wait on, so this is the one periodic wake-up left, and only while a filter is loaded.
+const OWNER_CHECK: Duration = Duration::from_secs(1);
 
 /// State read by the pulse callback and by request handlers.
 struct Shared {
@@ -107,6 +110,32 @@ impl Equalizer {
     pub fn tick(&self, pulse: &PulseAdapter) {
         let mut runner = self.runner();
         self.reconcile(pulse, &mut runner, Instant::now());
+    }
+
+    /// The next moment a reconcile pass is needed without any Pulse event or settings change: the
+    /// settle and start deadlines of a running filter, the retry after a failed start, and a slow
+    /// check that the filter process is still alive. `None` when nothing is pending, so an idle
+    /// helper sleeps. Deadlines already passed are not returned: the pass that saw them has run.
+    pub fn tick_after(&self, now: Instant) -> Option<Duration> {
+        let runner = self.runner();
+        let mut next: Option<Instant> = None;
+        let mut due = |at: Instant| {
+            if at > now {
+                next = Some(next.map_or(at, |earliest| earliest.min(at)));
+            }
+        };
+        if runner.owner.is_some() {
+            due(now + OWNER_CHECK);
+            if let Some(changed) = runner.args_changed_at {
+                due(changed + SETTLE);
+            }
+            if let Some(started) = runner.started_at {
+                due(started + START_TIMEOUT);
+            }
+        } else if let Some(retry) = runner.retry_at {
+            due(retry);
+        }
+        next.map(|at| at - now)
     }
 
     /// Puts the default back on the real output and removes the filter, before the helper exits.
@@ -446,6 +475,25 @@ mod tests {
             ],
             ..AudioSnapshot::default()
         }
+    }
+
+    /// With nothing loaded, pending or retrying, the equalizer asks for no tick at all.
+    #[test]
+    fn idle_equalizer_needs_no_tick() {
+        let equalizer = Equalizer::new(None);
+        assert_eq!(equalizer.tick_after(Instant::now()), None);
+    }
+
+    /// A failed start is retried at its deadline, not on a fixed tick before it.
+    #[test]
+    fn retry_deadline_is_the_only_wake_up() {
+        let equalizer = Equalizer::new(None);
+        let now = Instant::now();
+        equalizer.runner().retry_at = Some(now + Duration::from_secs(3));
+        let after = equalizer.tick_after(now).expect("retry is pending");
+        assert_eq!(after, Duration::from_secs(3));
+        // Once the deadline has passed its pass has run; it is not returned again.
+        assert_eq!(equalizer.tick_after(now + Duration::from_secs(3)), None);
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! Compositor state: protocol globals, the window model and the glue that keeps smithay
 //! toplevels in step with the pure `model::WindowModel`.
 
-pub(crate) mod build_budget;
 pub(crate) mod component_reload;
 mod focus;
 mod frame_pacing;
@@ -840,9 +839,6 @@ pub struct State {
     /// phase-latency sample. `Some` only while profiling is enabled; consumed once by the paint
     /// that sets the scene dirty flag, so an unrelated later paint cannot emit a stale sample.
     pub(crate) phase_action_at: Cell<Option<Instant>>,
-    /// Rolling one-second allowance for tty full-scene builds (`drm::BuildBudget`). Read and written
-    /// only by the tty paint, which owns `State` mutably there.
-    pub build_budget: build_budget::BuildBudget,
     /// Last nested-window paint, and whether a paced redraw timer is already armed for it.
     winit_frame_at: Cell<Option<std::time::Instant>>,
     winit_frame_armed: Cell<bool>,
@@ -1161,7 +1157,6 @@ impl State {
             scene_dirty: Cell::new(true),
             stamp_generation: Cell::new(1),
             phase_action_at: Cell::new(None),
-            build_budget: build_budget::BuildBudget::default(),
             winit_frame_at: Cell::new(None),
             winit_frame_armed: Cell::new(false),
             mirror_dirty: Cell::new(true),
