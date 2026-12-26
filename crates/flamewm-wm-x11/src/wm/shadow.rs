@@ -318,7 +318,7 @@ impl ShadowScene {
         membership: u64,
         backdrop: u64,
         geometry: Option<u64>,
-        now: std::time::Instant,
+        _now: std::time::Instant,
     ) -> u64 {
         self.next_dragging.sort_unstable();
         self.next_dragging.dedup();
@@ -472,7 +472,11 @@ mod content_refresh_tests {
         // 10 ms after the last refresh, still inside the old 33 ms window: refreshes at once.
         scene.content_changed = true;
         let g2 = scene.advance_at(1, 2, Some(3), t + MS(10));
-        assert_eq!(g2, g1.wrapping_add(1), "a settled present is never held back");
+        assert_eq!(
+            g2,
+            g1.wrapping_add(1),
+            "a settled present is never held back"
+        );
         assert!(!scene.content_changed);
         assert_eq!(scene.stats.content_refreshes, 2);
     }

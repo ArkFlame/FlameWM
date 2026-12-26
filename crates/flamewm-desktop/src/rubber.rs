@@ -585,6 +585,7 @@ enum BusOutcome {
 #[derive(Default)]
 pub(crate) struct MarqueeLink {
     /// The bus link, opened off the UI thread (see [`BandBus`]).
+    #[cfg_attr(test, allow(dead_code))] // only the non-test sender reads it
     bus: BandBus,
     /// `None` until a definitive reply, and again after a send failure. `Some(false)` is a definitive
     /// "no" from the compositor. A failed or timed-out probe never sets it (see `ensure_capable`).
@@ -881,12 +882,11 @@ impl MarqueeLink {
         let Some(answer) = pending.take() else {
             return;
         };
-        self.bus = match answer {
-            Ok(pump) => BandBus::Ready(flamewm_control_dbus::ControlClient::from_pump(pump)),
-            Err(_) => {
-                self.note_send_failure();
-                BandBus::Idle
-            }
+        self.bus = if let Ok(pump) = answer {
+            BandBus::Ready(flamewm_control_dbus::ControlClient::from_pump(pump))
+        } else {
+            self.note_send_failure();
+            BandBus::Idle
         };
     }
 
@@ -1056,6 +1056,7 @@ pub(super) fn normalized_selection_rect(start: Point, end: Point, bounds: Rect) 
 
 #[cfg(test)]
 mod marquee_wire_tests {
+    use super::rubber_tests::{CountingDoc, link_with};
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -1289,7 +1290,10 @@ mod marquee_wire_tests {
             refuse_sends: 1,
             ..MarqueeLink::default()
         };
-        assert!(!link.sync_at(Some(rect(0)), t0), "a refused Begin is not delivered");
+        assert!(
+            !link.sync_at(Some(rect(0)), t0),
+            "a refused Begin is not delivered"
+        );
         assert_eq!(link.send_failures, 1);
         assert!(
             link.sync_at(Some(rect(1)), t0 + Duration::from_millis(20)),
@@ -1317,8 +1321,15 @@ mod marquee_wire_tests {
         paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 60, 60))).expect("move");
         assert_eq!(link.log.len(), 1, "no bus traffic after the hand-over");
         paint_overlay(&mut document, &mut link, None).expect("release");
-        assert_eq!(link.gesture_bus, None, "release clears the latch for the next drag");
-        assert_eq!(link.log.len(), 1, "release sends no End: the band never reached the bus");
+        assert_eq!(
+            link.gesture_bus, None,
+            "release clears the latch for the next drag"
+        );
+        assert_eq!(
+            link.log.len(),
+            1,
+            "release sends no End: the band never reached the bus"
+        );
     }
 
     #[test]
@@ -1327,8 +1338,14 @@ mod marquee_wire_tests {
         let mut link = link_with(true);
         link.unavailable_sends = 1;
         paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 50, 50))).expect("begin");
-        assert_eq!(document.writes, 3, "the node shows the drag while the bus connects");
-        assert_eq!(link.send_failures, 0, "an unopened connection is not a refusal");
+        assert_eq!(
+            document.writes, 3,
+            "the node shows the drag while the bus connects"
+        );
+        assert_eq!(
+            link.send_failures, 0,
+            "an unopened connection is not a refusal"
+        );
         assert_eq!(link.capable, Some(true), "the capability is not re-probed");
     }
 
@@ -1479,8 +1496,8 @@ mod rubber_tests {
     /// Counts document mutations, including no-op calls, so a motion that settles can be
     /// distinguished from one that still rewrites every tile.
     #[derive(Default)]
-    struct CountingDoc {
-        writes: usize,
+    pub(super) struct CountingDoc {
+        pub(super) writes: usize,
         /// Background (fill) writes of any kind. Selection is outline-only, so this stays zero.
         fills: usize,
     }
@@ -1562,7 +1579,7 @@ mod rubber_tests {
         }
     }
 
-    fn link_with(capable: bool) -> MarqueeLink {
+    pub(super) fn link_with(capable: bool) -> MarqueeLink {
         MarqueeLink {
             capable: Some(capable),
             ..MarqueeLink::default()

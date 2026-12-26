@@ -938,9 +938,7 @@ fn readback_state(issued: Instant, now: Instant, ready: impl FnOnce() -> bool) -
 
 #[cfg(test)]
 mod readback_deadline_tests {
-    use super::{
-        DESKTOP_SCALE, READBACK_TIMEOUT, ReadbackState, can_reduce_gpu, readback_state,
-    };
+    use super::{DESKTOP_SCALE, READBACK_TIMEOUT, ReadbackState, can_reduce_gpu, readback_state};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1288,12 +1286,6 @@ fn capture_permitted(state: &State, output: &smithay::output::Output) -> bool {
 /// Whether a capture is in flight for the output `name`.
 fn pending_for(name: &str) -> bool {
     PENDING_CAPTURE.with_borrow(|slots| slots.iter().any(|slot| slot.meta().name == name))
-}
-
-/// Whether a desktop capture of any output is queued or blurring, so the translucent titlebars may
-/// still show the desktop from before the latest change beneath them.
-pub(super) fn desktop_capture_in_flight() -> bool {
-    PENDING_CAPTURE.with_borrow(|slots| !slots.is_empty())
 }
 
 /// Drops the capture in flight for the output `name`. A queued readback's mapping is released by its own
@@ -1712,7 +1704,6 @@ pub(super) fn take_scratch<T>(
         _ => None,
     }
 }
-
 
 /// One stamp entry per mapped surface under the desktop layers and below-unmanaged windows,
 /// in scene order, read straight from surface state. A render element reports the same rect

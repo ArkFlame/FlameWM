@@ -640,17 +640,14 @@ fn tray_battery_button_follows_power_bucket_on_real_artifact() {
     let glyphs = glyph_node_ids("tray-battery-");
     let avail = ServiceAvailability::Available;
     let cases: [(PowerSnapshot, Option<&str>); 14] = [
-        (
-            power_snapshot(avail, true, 87, PowerState::Unknown),
-            Some("tray-battery-090"),
-        ),
+        (power_snapshot(avail, true, 87, PowerState::Unknown), None),
         (
             power_snapshot(avail, true, 45, PowerState::Discharging),
             Some("tray-battery-050"),
         ),
         (
             power_snapshot(avail, true, 45, PowerState::Unknown),
-            Some("tray-battery-050"),
+            None,
         ),
         (
             power_snapshot(avail, true, 15, PowerState::Discharging),
@@ -693,10 +690,7 @@ fn tray_battery_button_follows_power_bucket_on_real_artifact() {
             power_snapshot(avail, true, 80, PowerState::Discharging),
             Some("tray-battery-080"),
         ),
-        (
-            power_snapshot(avail, true, 100, PowerState::Full),
-            Some("tray-battery-100"),
-        ),
+        (power_snapshot(avail, true, 100, PowerState::Full), None),
         (
             power_snapshot(avail, false, 45, PowerState::Discharging),
             None,
@@ -768,7 +762,7 @@ fn tray_battery_button_follows_power_bucket_on_real_artifact() {
 }
 
 // REGRESSION: the tray battery matrix over state x percent x presence. The
-// button shows iff present and state != Unknown; exactly one glyph is
+// button shows iff present and charging, discharging or critically low; exactly one glyph is
 // lit, and only the Charging case may light a `-charging` node.
 // MUTATION: light the plain glyph while charging, or drop the charging
 // hide rule at 80%.
@@ -793,7 +787,9 @@ fn battery_tray_matrix_shows_one_glyph_and_charging_variant_only_while_charging(
             for present in [true, false] {
                 let power = power_snapshot(ServiceAvailability::Available, present, percent, state);
                 let charging = state == PowerState::Charging;
-                let visible = present;
+                let idle = matches!(state, PowerState::Full | PowerState::Unknown)
+                    || (state == PowerState::Empty && percent > 10);
+                let visible = present && !idle;
                 let mut document = decode_panel();
                 project_battery_tray(&mut document, &power, TaskbarItems::default())
                     .expect("tray battery projects");
@@ -1001,6 +997,7 @@ fn battery_percentage_hides_in_full_and_not_charging_only_when_idle_hiding_is_on
             &power,
             TaskbarItems {
                 battery_percentage_hide_when_idle: hide_when_idle,
+                battery_only_when_relevant: false,
                 ..TaskbarItems::default()
             },
         )

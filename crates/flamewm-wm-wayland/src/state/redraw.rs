@@ -1615,10 +1615,6 @@ fn note_scene_request() {
     SCENE_LOG.with(|log| log.set(merge_scene_request(log.get(), context)));
 }
 
-fn mark_scene_mixed() {
-    SCENE_LOG.with(|log| log.set(PixelScene::Mixed));
-}
-
 fn reset_scene_log() {
     SCENE_LOG.with(|log| log.set(PixelScene::Clean));
 }

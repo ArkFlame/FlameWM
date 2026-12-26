@@ -51,15 +51,17 @@ impl BatteryGlyph {
 }
 
 /// Tray visibility: the `taskbarShowBattery` setting, service available, and a
-/// battery present. With `only_when_relevant`, Unknown and Full are hidden, but
-/// Empty remains visible as a critical battery state. Without it every state shows.
+/// battery present. With `only_when_relevant`, Full and "Not charging" are hidden, but
+/// Empty at 10% or less remains visible as a critical state. Without it every state shows.
 /// Charging shows the charging glyph; the rest show the normal glyph.
 #[must_use]
 pub fn tray_visible(power: &PowerSnapshot, enabled: bool, only_when_relevant: bool) -> bool {
     enabled
         && power.available == ServiceAvailability::Available
         && power.present
-        && !(only_when_relevant && matches!(power.state, PowerState::Unknown | PowerState::Full))
+        && !(only_when_relevant
+            && (matches!(power.state, PowerState::Unknown | PowerState::Full)
+                || (power.state == PowerState::Empty && power.percent > 10)))
 }
 
 /// Tray percentage text: the `taskbarShowBatteryPercentage` setting, and with
@@ -182,6 +184,8 @@ mod tests {
         assert!(!tray_visible(&power(PowerState::Unknown, 40), true, true));
         // Fully charged is not actionable information: hide it while relevant-only.
         assert!(!tray_visible(&power(PowerState::Full, 100), true, true));
+        assert!(!tray_visible(&power(PowerState::Empty, 80), true, true));
+        assert!(tray_visible(&power(PowerState::Empty, 5), true, true));
         // Without the setting the same state stays visible.
         assert!(tray_visible(&power(PowerState::Full, 100), true, false));
     }

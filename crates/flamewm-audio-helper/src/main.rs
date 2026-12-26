@@ -378,10 +378,10 @@ fn main() -> ExitCode {
         wake,
         equalizer: Arc::clone(&equalizer),
     };
-    if let Some(path) = &settings_path {
-        if let Err(error) = watch_settings(path, Arc::clone(&requests)) {
-            eprintln!("flamewm-audio-helper: equalizer settings are not watched: {error}");
-        }
+    if let Some(path) = &settings_path
+        && let Err(error) = watch_settings(path, Arc::clone(&requests))
+    {
+        eprintln!("flamewm-audio-helper: equalizer settings are not watched: {error}");
     }
     let lines = Arc::clone(&requests);
     thread::spawn(move || {

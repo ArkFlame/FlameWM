@@ -790,7 +790,7 @@ impl Default for TaskbarItems {
             battery: true,
             battery_percentage: true,
             battery_percentage_hide_when_idle: true,
-            battery_only_when_relevant: false,
+            battery_only_when_relevant: true,
             clock: true,
             workspaces: true,
             desktop_button: true,

@@ -3664,6 +3664,7 @@ impl Drm {
         }
         // One output-mode lookup serves both the backdrop capture and the screencopy readback.
         let output_size = state.physical_output_size();
+        #[allow(clippy::single_match_else)] // two large arms read better as a match
         let scene = match (
             scene_build(cached.is_some(), scene_dirty && !fast_used),
             cached,
@@ -3729,23 +3730,17 @@ impl Drm {
                     if out.output == state.output {
                         continue;
                     }
-                    if let Err(error) = render::refresh_output_backdrop(
-                        state,
-                        &mut self.renderer,
-                        &out.output,
-                    ) {
+                    if let Err(error) =
+                        render::refresh_output_backdrop(state, &mut self.renderer, &out.output)
+                    {
                         flamewm_api::diag_eprintln!(
                             "flamewm-wayland: desktop backdrop failed on {}: {error}",
                             out.output.name()
                         );
                     }
                 }
-                if let Err(error) =
-                    render::refresh_dock_backdrops(state, &mut self.renderer)
-                {
-                    flamewm_api::diag_eprintln!(
-                        "flamewm-wayland: dock backdrop failed: {error}"
-                    );
+                if let Err(error) = render::refresh_dock_backdrops(state, &mut self.renderer) {
+                    flamewm_api::diag_eprintln!("flamewm-wayland: dock backdrop failed: {error}");
                 }
                 let cursor_len = cursor.len();
                 let mut elements = cursor;

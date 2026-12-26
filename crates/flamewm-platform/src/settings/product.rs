@@ -485,7 +485,7 @@ impl Default for ProductSettings {
             start_show_all_programs_button: false,
             start_in_all_programs: false,
             start_show_search_box: false,
-            taskbar_battery_only_when_relevant: false,
+            taskbar_battery_only_when_relevant: true,
             taskbar_hide_battery_percentage_when_idle: true,
             taskbar_activities: true,
             taskbar_separate: false,

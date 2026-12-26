@@ -12,8 +12,8 @@
 //! the element stamp remains the authority. Opaque material captures nothing.
 
 use super::backdrop::{
-    BlurOutcome, ReadbackState, ReducedReadback,
-    issue_reduced_gpu, read_back_reduced, schedule_fence_poll, start_blur,
+    BlurOutcome, ReadbackState, ReducedReadback, issue_reduced_gpu, read_back_reduced,
+    schedule_fence_poll, start_blur,
 };
 use super::backing_element::RoundedMemoryElement;
 use super::*;
@@ -1388,12 +1388,6 @@ impl Decorations {
         scale: f64,
     ) -> Option<Elem> {
         self.backing_element(BackdropSite::Window(id), renderer, rect, scale)
-    }
-
-    /// Whether a window has a captured backing at all. The refresh replaces it in place, so a present
-    /// backing may be stale; a missing one means the window's first backdrop is still to land.
-    pub(super) fn window_backing_present(&self, id: WindowId) -> bool {
-        self.docks.contains_key(&BackdropSite::Window(id))
     }
 
     /// The reduced capture drawn at `rect`'s size: the GPU filter upscales it and the clip program

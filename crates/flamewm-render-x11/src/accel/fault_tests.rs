@@ -121,9 +121,8 @@ fn an_open_that_reports_no_device_fails_once_and_is_not_retried() {
     install_slot(GpuSlot::Opening(receiver));
     sender.send(None).expect("the slot still listens");
     let open = || -> GpuSlot { panic!("a failed slot is not opened again") };
-    let mut op = |_: &mut dyn PixelBackend| -> Result<(), String> {
-        panic!("a failed slot runs no GPU op")
-    };
+    let mut op =
+        |_: &mut dyn PixelBackend| -> Result<(), String> { panic!("a failed slot runs no GPU op") };
     assert!(!try_gpu_with(&mut op, RenderAcceleration::Gpu, &open));
     GPU.with(|cell| assert!(matches!(cell.borrow().slot, GpuSlot::Failed)));
     assert!(!try_gpu_with(&mut op, RenderAcceleration::Gpu, &open));
@@ -140,9 +139,8 @@ fn an_open_whose_worker_died_fails_the_slot_without_blocking() {
     drop(sender);
     install_slot(GpuSlot::Opening(receiver));
     let open = || -> GpuSlot { panic!("a dead open is not retried on the paint path") };
-    let mut op = |_: &mut dyn PixelBackend| -> Result<(), String> {
-        panic!("a dead open runs no GPU op")
-    };
+    let mut op =
+        |_: &mut dyn PixelBackend| -> Result<(), String> { panic!("a dead open runs no GPU op") };
     assert!(!try_gpu_with(&mut op, RenderAcceleration::Gpu, &open));
     GPU.with(|cell| assert!(matches!(cell.borrow().slot, GpuSlot::Failed)));
     reset_slot();

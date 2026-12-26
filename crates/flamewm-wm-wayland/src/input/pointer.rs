@@ -1154,6 +1154,19 @@ impl State {
         locked
     }
 
+    /// Whether this report would send the pending relative batch before joining it (age bound or new
+    /// surface). The caller then flushes the whole motion batch first: a relative-only frame followed by
+    /// an absolute-only one makes `Xwayland` switch pointer devices, and clients drop a scroll step.
+    pub(crate) fn relative_batch_due(&mut self, time_usec: u64) -> bool {
+        if !self.relative_motion.is_pending() {
+            return false;
+        }
+        let constrained = self.motion_constraint();
+        let target = self.relative_target_for(constrained);
+        self.relative_motion
+            .must_send_before(target.as_ref(), device_msec(time_usec))
+    }
+
     /// Arms the age bound for the batch that a report just started. The timer flushes the batch after
     /// `RELATIVE_MAX_AGE_MS` of loop time whether or not a paint or another report follows, so raw
     /// delta delivery never waits for the render loop. It requests no paint: it only sends the batch.
@@ -1222,7 +1235,7 @@ impl State {
 
     /// Like `flush_relative_motion`, but leaves the frame open: the absolute motion of the same report
     /// follows in that frame. libinput delivers one report as relative and absolute motion together,
-    /// and KWin sends both in one `wl_pointer.frame`. Xwayland routes a frame by whether it carries
+    /// and `KWin` sends both in one `wl_pointer.frame`. `Xwayland` routes a frame by whether it carries
     /// relative data, so a split frame makes it switch between its pointer and relative-pointer
     /// devices, and each switch is a `DeviceChanged` for the client. `close_open_relative_frame`
     /// emits the frame if no absolute motion follows.
@@ -2952,7 +2965,7 @@ mod relative_order_tests {
     fn relative_batch_sends_the_exact_libinput_microseconds() {
         let pointer = include_str!("pointer.rs");
         let drm = include_str!("../drm/input.rs");
-        let flush = body_of(pointer, "pub(crate) fn flush_relative_motion(");
+        let flush = body_of(pointer, "fn flush_relative_motion_with_frame(");
         assert!(flush.contains("RELATIVE_UTIME_USEC.with(Cell::get)"));
         assert!(
             !flush.contains("* 1000"),

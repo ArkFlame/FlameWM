@@ -154,7 +154,7 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
         // able to re-enable one indicator without resetting the others.
         members: &[
             ("taskbarNotificationsOnlyWhenRelevant", B(true)),
-            ("taskbarBatteryOnlyWhenRelevant", B(false)),
+            ("taskbarBatteryOnlyWhenRelevant", B(true)),
             ("taskbarShowClock", B(true)),
             ("taskbarShowWorkspaces", B(true)),
             ("taskbarShowDesktopButton", B(true)),

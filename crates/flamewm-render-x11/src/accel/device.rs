@@ -114,6 +114,7 @@ pub(crate) fn open_gpu() -> GpuSlot {
 
 /// The chain with the helper spawn injectable, run to completion on the calling thread. Fault tests
 /// fail each tier without a GPU child; production runs [`open_chain`] on a worker via [`open_gpu`].
+#[cfg(test)]
 pub(crate) fn open_gpu_with(
     spawn: &dyn Fn(helper::GpuMode) -> Result<OpenedGpu, String>,
 ) -> GpuSlot {

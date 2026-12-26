@@ -70,7 +70,7 @@ impl ShellLoop {
     pub(crate) fn refresh_dynamic(
         &mut self,
         runtime: &mut SurfaceRuntime,
-        now: std::time::Instant,
+        _now: std::time::Instant,
     ) -> flamewm_shell::runtime::ChangedDomains {
         use flamewm_shell::runtime::ProjectionKind;
         let changed = self.shell.reconcile_dirty();

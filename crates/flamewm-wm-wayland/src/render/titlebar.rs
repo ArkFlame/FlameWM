@@ -527,7 +527,6 @@ impl Decorations {
         );
     }
 
-
     /// Blurred desktop of output `name` under a `w` x `h` titlebar at `origin`, clamped to the output
     /// edges. `origin` and `w`/`h` are logical; each logical pixel samples the physical capture at `scale`.
     pub(super) fn crop(
