@@ -553,6 +553,11 @@ fn integer_slider_maps_text_to_snapped_in_range_values() {
     assert_eq!(integer_slider_from_text("300", speed), Ok(100));
     assert!(integer_slider_from_text("fast", speed).is_err());
 
+    let temperature = integer_slider("slider.blue-light").expect("temperature slider");
+    assert_eq!(integer_slider_from_text("0", temperature), Ok(6500));
+    assert_eq!(integer_slider_from_text("100", temperature), Ok(1000));
+    assert_eq!(integer_slider_from_text("50", temperature), Ok(3800));
+
     let scroll = integer_slider("slider.pointer-scroll").expect("pointer scroll slider");
     assert_eq!(integer_slider_from_text("0", scroll), Ok(10));
     assert_eq!(integer_slider_from_text("100", scroll), Ok(1000));

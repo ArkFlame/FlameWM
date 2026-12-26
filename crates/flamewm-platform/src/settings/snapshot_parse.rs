@@ -183,6 +183,10 @@ impl ConfigStore {
                 }
             }
         }
+        if seen_keys.contains("blueLightFilter") && !seen_keys.contains("blueLightTemperatureK") {
+            snapshot.blue_light_temperature_k =
+                flamewm_api::blue_light::legacy_kelvin(snapshot.blue_light_filter);
+        }
         if has_legacy_taskbar_surface_key && !has_surface_key {
             snapshot.surface_color.clone_from(&snapshot.taskbar_color);
             snapshot.surface_opacity = snapshot.taskbar_opacity;

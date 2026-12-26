@@ -118,6 +118,10 @@ impl ProductSettings {
         clamp!(surface_opacity, self.surface_opacity.min(100));
         clamp!(surface_blur_percent, self.surface_blur_percent.min(100));
         clamp!(blue_light_filter, self.blue_light_filter.min(100));
+        clamp!(
+            blue_light_temperature_k,
+            ((self.blue_light_temperature_k.clamp(1000, 6500) + 50) / 100) * 100
+        );
         let minutes_per_day =
             u16::try_from(flamewm_api::blue_light::MINUTES_PER_DAY).unwrap_or(u16::MAX);
         clamp!(
@@ -371,6 +375,11 @@ impl ProductSettings {
         }
         if self.blue_light_filter > 100 {
             return invalid("blueLightFilter must be 0..100");
+        }
+        if !(1000..=6500).contains(&self.blue_light_temperature_k)
+            || self.blue_light_temperature_k % 100 != 0
+        {
+            return invalid("blueLightTemperatureK must be 1000..6500 in steps of 100");
         }
         let minutes_per_day =
             u16::try_from(flamewm_api::blue_light::MINUTES_PER_DAY).unwrap_or(u16::MAX);

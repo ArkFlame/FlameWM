@@ -11,6 +11,8 @@ use crate::settings::{SettingValue, SettingsSnapshot, boolean_value};
 
 /// Key of the filter intensity (0..=100). `0` is neutral; `100` is the warmest step.
 pub const BLUE_LIGHT_FILTER_KEY: &str = "blueLightFilter";
+/// Kelvin setting. The legacy percentage remains readable for older configurations.
+pub const BLUE_LIGHT_TEMPERATURE_KEY: &str = "blueLightTemperatureK";
 
 /// Key of the Night Shift master switch.
 pub const NIGHT_SHIFT_KEY: &str = "nightShift";
@@ -31,7 +33,7 @@ pub const NIGHT_SHIFT_MODE_KEY: &str = "nightShiftMode";
 pub const WEATHER_LOCATION_KEY: &str = "weatherLocation";
 
 /// Default intensity: a visible but gentle warm shift.
-pub const DEFAULT_INTENSITY: u8 = 40;
+pub const DEFAULT_INTENSITY: u8 = 36;
 
 /// Default schedule window, 21:00 to 07:00, the common desktop-night range.
 pub const DEFAULT_START_MINUTES: u32 = 21 * 60;
@@ -121,8 +123,8 @@ impl BlueLightConfig {
     pub fn from_snapshot(snapshot: &SettingsSnapshot) -> Self {
         let defaults = Self::default();
         BlueLightConfig {
-            intensity: percent_value(snapshot, BLUE_LIGHT_FILTER_KEY)
-                .map_or(defaults.intensity, |value| value.min(100)),
+            intensity: temperature_from_snapshot(snapshot)
+                .map_or(defaults.intensity, intensity_for_kelvin),
             night_shift: boolean_value(snapshot, NIGHT_SHIFT_KEY).unwrap_or(defaults.night_shift),
             schedule: boolean_value(snapshot, NIGHT_SHIFT_SCHEDULE_KEY)
                 .unwrap_or(defaults.schedule),
@@ -291,13 +293,68 @@ fn seconds_to_boundary(now_minutes: u32, start: u32, end: u32) -> u32 {
 /// exactly neutral (every channel at 1000) so an off filter can never tint the output.
 #[must_use]
 pub fn channel_permille(intensity: u8) -> (u32, u32, u32) {
-    let intensity = u32::from(intensity.min(100));
-    // Warmth 0..=1000. Red keeps full scale; green loses up to 18% and blue up to 45%, the
-    // range a 6500K -> ~3400K shift needs without turning white into orange.
-    let red = 1000;
-    let green = 1000 - (intensity * 180) / 100;
-    let blue = 1000 - (intensity * 450) / 100;
-    (red, green, blue)
+    let [r, g, b] = temperature_gains(kelvin_for_intensity(intensity));
+    let scale = |gain: f64| (gain * 1000.0).round() as u32;
+    (scale(r), scale(g), scale(b))
+}
+
+/// Neutral and warm endpoints of the legacy intensity control.
+pub const NEUTRAL_KELVIN: u16 = 6500;
+pub const MIN_KELVIN: u16 = 1000;
+pub const DEFAULT_KELVIN: u16 = 4500;
+pub const KELVIN_STEP: u16 = 100;
+
+/// Preserve the old control's 6500–3000 K range when converting saved percentages.
+#[must_use]
+pub fn kelvin_for_intensity(intensity: u8) -> u16 {
+    NEUTRAL_KELVIN - ((u16::from(intensity.min(100)) * 55 + 50) / 100) * 100
+}
+
+/// Encode a 100 K slider position for the existing compact render-state cache.
+#[must_use]
+pub fn intensity_for_kelvin(kelvin: u16) -> u8 {
+    let steps = (NEUTRAL_KELVIN - kelvin.clamp(MIN_KELVIN, NEUTRAL_KELVIN) + 50) / 100;
+    ((steps * 100 + 27) / 55) as u8
+}
+
+/// Legacy percentages represented 6500–3000 K. Round to the new 100 K grid.
+#[must_use]
+pub fn legacy_kelvin(percent: u8) -> u16 {
+    let kelvin = NEUTRAL_KELVIN - u16::from(percent.min(100)) * 35;
+    ((kelvin + 50) / 100 * 100).clamp(MIN_KELVIN, NEUTRAL_KELVIN)
+}
+
+/// Prefer the new setting; fall back to the legacy percentage for old clients.
+#[must_use]
+pub fn temperature_from_snapshot(snapshot: &SettingsSnapshot) -> Option<u16> {
+    let current = match snapshot.values.get(BLUE_LIGHT_TEMPERATURE_KEY) {
+        Some(SettingValue::Integer(value)) => u16::try_from(*value)
+            .ok()
+            .filter(|k| (MIN_KELVIN..=NEUTRAL_KELVIN).contains(k) && k % KELVIN_STEP == 0),
+        _ => None,
+    };
+    current.or_else(|| percent_value(snapshot, BLUE_LIGHT_FILTER_KEY).map(legacy_kelvin))
+}
+
+/// Approximate black-body white point, normalized to the neutral display white.
+/// Gains operate on encoded channel values and are not a monitor calibration.
+#[must_use]
+pub fn temperature_gains(kelvin: u16) -> [f64; 3] {
+    fn white(kelvin: u16) -> [f64; 3] {
+        let t = f64::from(kelvin.clamp(MIN_KELVIN, NEUTRAL_KELVIN)) / 100.0;
+        let green = 99.470_802_586_1 * t.ln() - 161.119_568_166_1;
+        let blue = if t >= 66.0 {
+            255.0
+        } else if t <= 19.0 {
+            0.0
+        } else {
+            138.517_731_223_1 * (t - 10.0).ln() - 305.044_792_730_7
+        };
+        [255.0, green.clamp(0.0, 255.0), blue.clamp(0.0, 255.0)]
+    }
+    let neutral = white(NEUTRAL_KELVIN);
+    let target = white(kelvin);
+    std::array::from_fn(|i| (target[i] / neutral[i]).min(1.0))
 }
 
 /// Settings key of the compositor colour filter, shared with the Wayland session.
@@ -344,49 +401,6 @@ pub fn gamma_ramp(size: usize, intensity: u8, invert: bool) -> (Vec<u16>, Vec<u1
     (scale(red), scale(green), scale(blue))
 }
 
-/// Premultiplied-free RGBA for a compositor that can only blend an overlay.
-///
-/// Wayland has no output gamma ramp exposed through Smithay, so the compositor warms the frame by
-/// covering it with an amber veil instead of recolouring the scanout. This is an approximation,
-/// not a colourimetric calibration: it lifts the black level toward amber, where a real gamma ramp
-/// would keep blacks black. It is the honest option that still works on every Wayland backend, and
-/// the intensity curve matches [`channel_permille`]'s warmth so both sessions feel the same.
-///
-/// `0` intensity returns `[0.0, 0.0, 0.0, 0.0]`, so an off filter never tints the output.
-/// Amber tint of the veil as `[R, G, B]`: full red, a little green, no blue, which is what a
-/// 3400K-ish look reads as. Used by [`overlay_rgba`].
-pub const VEIL_TINT: [f32; 3] = [1.0, 0.62, 0.18];
-
-/// Veil opacity added per intensity step, so intensity 100 is alpha 0.25.
-/// The alpha curve is `intensity / 400`, kept as an exact f64 quotient: the f32 product
-/// `40 * 0.0025f32` rounds to just below `0.1`, which moved the first LUT entry from 6554 to 6553.
-const VEIL_ALPHA_DIVISOR: f64 = 400.0;
-
-/// Exact veil opacity for `intensity`, clamped to `0..=100`. The single source of the veil alpha curve.
-#[must_use]
-pub(crate) fn veil_alpha_exact(intensity: u8) -> f64 {
-    f64::from(intensity.min(100)) / VEIL_ALPHA_DIVISOR
-}
-
-/// Veil opacity for `intensity` as used by the overlay pass.
-#[must_use]
-pub(crate) fn veil_alpha(intensity: u8) -> f32 {
-    veil_alpha_exact(intensity) as f32
-}
-
-#[must_use]
-pub fn overlay_rgba(intensity: u8) -> [f32; 4] {
-    if intensity == 0 {
-        return [0.0, 0.0, 0.0, 0.0];
-    }
-    [
-        VEIL_TINT[0],
-        VEIL_TINT[1],
-        VEIL_TINT[2],
-        veil_alpha(intensity),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,11 +418,12 @@ mod tests {
     #[test]
     fn invert_composes_with_the_warmth_after_flipping() {
         let (red, green, blue) = gamma_ramp(3, 100, true);
-        // Full warmth at 100: red unscaled, green x0.82, blue x0.55. The middle level is 32767,
-        // flipped to 32768 by the integer ramp step.
+        let (r, g, b) = channel_permille(100);
+        let scale = |level: u32, gain: u32| (u64::from(level) * u64::from(gain) / 1000) as u16;
         assert_eq!(red, vec![u16::MAX, 32_768, 0]);
-        assert_eq!(green, vec![53_738, 26_869, 0]);
-        assert_eq!(blue, vec![36_044, 18_022, 0]);
+        assert_eq!(r, 1000);
+        assert_eq!(green, vec![scale(65535, g), scale(32768, g), 0]);
+        assert_eq!(blue, vec![scale(65535, b), scale(32768, b), 0]);
         // Invert with no warmth is the exact mirror of the linear ramp.
         let (mirror, _, _) = gamma_ramp(3, 0, true);
         assert_eq!(mirror, vec![u16::MAX, 32_768, 0]);
@@ -719,7 +734,7 @@ mod tests {
         assert_eq!(
             config,
             BlueLightConfig {
-                intensity: 75,
+                intensity: intensity_for_kelvin(legacy_kelvin(75)),
                 night_shift: true,
                 schedule: true,
                 start_minutes: 1_320,
@@ -742,25 +757,33 @@ mod tests {
     }
 
     #[test]
-    fn the_overlay_is_off_at_zero_and_warmer_with_intensity() {
-        assert_eq!(overlay_rgba(0), [0.0, 0.0, 0.0, 0.0]);
-        let half = overlay_rgba(50);
-        let full = overlay_rgba(100);
-        assert_eq!(half[0], 1.0);
-        assert!(half[2] < half[1], "the veil must be amber, not white");
-        assert!(full[3] > half[3], "more intensity is a stronger veil");
-        assert!(full[3] < 0.3, "even full strength must not hide the screen");
-        assert_eq!(overlay_rgba(250), full, "out-of-range values are clamped");
+    fn kelvin_grid_round_trips_and_preserves_black() {
+        assert_eq!(temperature_gains(6500), [1.0; 3]);
+        for kelvin in (MIN_KELVIN..=NEUTRAL_KELVIN).step_by(usize::from(KELVIN_STEP)) {
+            let intensity = intensity_for_kelvin(kelvin);
+            assert_eq!(kelvin_for_intensity(intensity), kelvin);
+            let (red, green, blue) = gamma_ramp(8, intensity, false);
+            assert_eq!((red[0], green[0], blue[0]), (0, 0, 0));
+        }
+        let mut snapshot = SettingsSnapshot::new(1);
+        snapshot
+            .values
+            .insert(BLUE_LIGHT_FILTER_KEY.into(), SettingValue::Percent(100));
+        snapshot.values.insert(
+            BLUE_LIGHT_TEMPERATURE_KEY.into(),
+            SettingValue::Integer(4500),
+        );
+        assert_eq!(temperature_from_snapshot(&snapshot), Some(4500));
     }
 
     #[test]
     fn hardware_ramp_full_scale_is_the_x11_curve() {
-        // At full intensity the top entry is full scale for red and the X11 warmth for the rest:
-        // green 1000 - 180 and blue 1000 - 450 permille. Black (entry 0) stays black.
+        // Hardware ramps preserve black and use the same channel gains as software rendering.
         let (red, green, blue) = gamma_ramp(256, 100, false);
+        let (_, g, b) = channel_permille(100);
         assert_eq!(red[255], u16::MAX);
-        assert_eq!(green[255], 53738);
-        assert_eq!(blue[255], 36044);
+        assert_eq!(green[255], (65535 * g / 1000) as u16);
+        assert_eq!(blue[255], (65535 * b / 1000) as u16);
         assert_eq!((red[0], green[0], blue[0]), (0, 0, 0));
         for ramp in [&red, &green, &blue] {
             assert!(ramp.windows(2).all(|pair| pair[0] <= pair[1]));

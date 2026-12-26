@@ -43,6 +43,8 @@ pub(crate) enum ValueUnit {
     Count,
     /// Whole percent.
     Percent,
+    /// Colour temperature in kelvin.
+    Kelvin,
     /// Whole pixels.
     Pixels,
     /// Tenths of a pixel, shown with one decimal.
@@ -56,6 +58,7 @@ impl ValueUnit {
         match self {
             Self::Count => value.to_string(),
             Self::Percent => format!("{value}%"),
+            Self::Kelvin => format!("{value} K"),
             Self::Pixels => format!("{value} px"),
             Self::TenthsPixels => format!("{:.1} px", value as f64 / 10.0),
             Self::ClockMinutes => {

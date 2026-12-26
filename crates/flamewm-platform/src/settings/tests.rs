@@ -11,6 +11,23 @@ fn assert_round_trip(parsed: &ProductSettings) -> String {
     text
 }
 
+#[test]
+fn night_light_migrates_legacy_percent_and_prefers_kelvin_on_reload() {
+    for percent in [0_u8, 40, 100] {
+        let parsed = load(&format!("revision=2\nblueLightFilter={percent}\n"))
+            .expect("legacy Night Light settings");
+        assert_eq!(
+            parsed.blue_light_temperature_k,
+            flamewm_api::blue_light::legacy_kelvin(percent)
+        );
+        assert_round_trip(&parsed);
+    }
+    let parsed = load("revision=2\nblueLightFilter=100\nblueLightTemperatureK=4500\n")
+        .expect("explicit Kelvin setting");
+    assert_eq!(parsed.blue_light_temperature_k, 4500);
+    assert_round_trip(&parsed);
+}
+
 /// Each line, set on an otherwise default file, must be rejected as `InvalidArgument`.
 fn assert_rejected<S: AsRef<str>>(lines: &[S]) {
     for line in lines {
