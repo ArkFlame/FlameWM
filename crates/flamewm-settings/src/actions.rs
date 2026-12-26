@@ -145,6 +145,8 @@ pub(crate) enum SettingsAction {
     DisplaySlot(usize),
     OutputPage(PageStep),
     ModePage(PageStep),
+    DisplayResolutionStep(PageStep),
+    DisplayRefreshStep(PageStep),
     DisplayBegin(ModeId),
     DisplayScale(u16),
     /// Makes the selected output primary, as a revertible WM transaction.
@@ -1009,6 +1011,14 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         "settings.display.outputs.next" => Ok(SettingsAction::OutputPage(PageStep::Next)),
         "settings.display.modes.prev" => Ok(SettingsAction::ModePage(PageStep::Prev)),
         "settings.display.modes.next" => Ok(SettingsAction::ModePage(PageStep::Next)),
+        "settings.display.resolution.prev" => {
+            Ok(SettingsAction::DisplayResolutionStep(PageStep::Prev))
+        }
+        "settings.display.resolution.next" => {
+            Ok(SettingsAction::DisplayResolutionStep(PageStep::Next))
+        }
+        "settings.display.refresh.prev" => Ok(SettingsAction::DisplayRefreshStep(PageStep::Prev)),
+        "settings.display.refresh.next" => Ok(SettingsAction::DisplayRefreshStep(PageStep::Next)),
         _ => Err(format!("unknown settings action '{action}'")),
     }
 }

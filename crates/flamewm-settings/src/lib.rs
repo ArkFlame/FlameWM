@@ -14,6 +14,7 @@ pub mod control;
 mod display_canvas;
 mod display_keep;
 mod display_layout;
+mod display_steps;
 pub mod file_chooser;
 mod fixture_transport;
 pub mod runtime;
