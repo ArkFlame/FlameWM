@@ -502,7 +502,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 .iter()
                 .any(|gate| matches!(self.setting_value(gate), Some(SettingValue::Boolean(false))))
             {
-                current = "none".to_owned();
+                "none".clone_into(&mut current);
             }
             for value in values {
                 let id = animation_style_node(key, value);
