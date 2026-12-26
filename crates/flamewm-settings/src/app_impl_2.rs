@@ -591,14 +591,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 )
             }
             HotkeyOperation::Clear => {
-                self.submit_job(
-                    SettingsJob::BeginHotkeyCapture(action.to_owned()),
-                    JobFollow::None,
-                )?;
-                self.submit_job(
-                    SettingsJob::CommitHotkeyCapture("Escape".to_owned()),
-                    JobFollow::None,
-                )
+                self.submit_job(SettingsJob::ClearHotkey(action.to_owned()), JobFollow::None)
             }
             HotkeyOperation::Reset => {
                 self.submit_job(SettingsJob::ResetHotkey(action.to_owned()), JobFollow::None)

@@ -44,15 +44,30 @@ impl<E: EnginePorts> PlatformHost<E> {
         self.persist_shortcut(checkpoint, action, None)
     }
 
-    /// Persists one hotkey entry after its grabs committed. If persistence fails, the checkpoint
-    /// registry and grabs are restored so the WM and the settings file never diverge.
+    /// Persists the requested entry and any displaced owners together after grabs commit.
+    /// If persistence fails, restore the checkpoint registry and grabs.
     fn persist_shortcut(
         &mut self,
         checkpoint: (ShortcutRegistry, u64),
         action: &str,
         binding: Option<&str>,
     ) -> FlameResult<()> {
-        let Err(error) = self.settings.persist_hotkey(action, binding) else {
+        let mut changes = Vec::new();
+        for (other, previous) in checkpoint.0.bindings() {
+            if other != action
+                && previous.is_assigned()
+                && self
+                    .shortcuts
+                    .binding(other)
+                    .is_some_and(|now| !now.is_assigned())
+            {
+                // A transferred chord must remain unassigned for its old owner on restart,
+                // including when that owner previously had an explicit override.
+                changes.push((other.as_str(), Some("")));
+            }
+        }
+        changes.push((action, binding));
+        let Err(error) = self.settings.persist_hotkeys(&changes) else {
             return Ok(());
         };
         if let Err(restore_error) = self.shortcuts.restore(&mut self.engine, checkpoint) {

@@ -554,6 +554,14 @@ impl ShortcutRegistry {
             .get(action)
             .cloned()
             .ok_or_else(|| FlameError::new(ErrorCode::NotFound, "unknown shortcut action"))?;
+        if let Some(binding) = default.0.as_deref()
+            && let Some(owner) = self.conflict_for(action, binding)
+        {
+            return Err(FlameError::new(
+                ErrorCode::Conflict,
+                format!("default shortcut is already assigned to {owner}"),
+            ));
+        }
         self.bindings.insert(action.to_owned(), default);
         Ok(())
     }
@@ -813,6 +821,27 @@ mod tests {
         assert_eq!(
             registry.binding(ACTION_WORKSPACE_LEFT),
             Some(&KeyBinding::unassigned())
+        );
+    }
+
+    #[test]
+    fn reset_rejects_a_default_owned_by_another_action() {
+        let mut registry = ShortcutRegistry::default();
+        registry
+            .set(ACTION_WORKSPACE_RIGHT, "Ctrl+Super+Left")
+            .expect("move the default to another action");
+        let before = registry.clone();
+        let error = registry
+            .reset_one(ACTION_WORKSPACE_LEFT)
+            .expect_err("reset must not steal another action's binding");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(registry, before);
+
+        registry.clear(ACTION_WORKSPACE_RIGHT).unwrap();
+        registry.reset_one(ACTION_WORKSPACE_LEFT).unwrap();
+        assert_eq!(
+            registry.binding(ACTION_WORKSPACE_LEFT),
+            Some(&KeyBinding::assigned("Ctrl+Super+Left"))
         );
     }
 
