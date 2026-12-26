@@ -491,9 +491,19 @@ impl<T: ControlTransport> SettingsApplication<T> {
     ) -> Result<(), String> {
         let accent = self.accent()?;
         for (key, values) in ANIMATION_STYLE_ROWS {
-            let Ok(current) = self.text_setting(key) else {
+            let Ok(mut current) = self.text_setting(key) else {
                 continue;
             };
+            // A legacy disabled switch is represented by the None segment.
+            if matches!(
+                self.setting_value("animationsEnabled"),
+                Some(SettingValue::Boolean(false))
+            ) || animation_style_gates(key)
+                .iter()
+                .any(|gate| matches!(self.setting_value(gate), Some(SettingValue::Boolean(false))))
+            {
+                current = "none".to_owned();
+            }
             for value in values {
                 let id = animation_style_node(key, value);
                 highlight_segment(document, &id, current == *value, accent)?;
@@ -748,23 +758,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 "a11y-shake-locate-on",
                 "a11y-shake-locate-off",
             ),
-            ("animationsEnabled", "anim-global-on", "anim-global-off"),
-            ("startAnimationEnabled", "anim-start-on", "anim-start-off"),
-            (
-                "windowOpenAnimationEnabled",
-                "anim-window-on",
-                "anim-window-off",
-            ),
-            (
-                "minimizeAnimationEnabled",
-                "anim-minimize-on",
-                "anim-minimize-off",
-            ),
-            (
-                "maximizeAnimationEnabled",
-                "anim-maximize-on",
-                "anim-maximize-off",
-            ),
             ("lockShowDate", "lock-date-on", "lock-date-off"),
             ("lockShowUsername", "lock-username-on", "lock-username-off"),
             (
@@ -805,18 +798,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
             document.visible(off_id, enabled == Some(false))?;
             // The visible twin reports the live state; the off twin keeps its static aria-checked="false".
             document.attribute(on_id, "aria-checked", &checked.to_string())?;
-        }
-        let animations_enabled = !matches!(
-            self.setting_value("animationsEnabled"),
-            Some(SettingValue::Boolean(false))
-        );
-        for id in [
-            "animation-speed-setting",
-            "animation-start-settings",
-            "animation-window-settings",
-            "animation-minmax-settings",
-        ] {
-            document.visible(id, animations_enabled)?;
         }
         for (key, on_id, off_id, default) in SETTING_TWINS {
             let enabled = match self.setting_value(key) {

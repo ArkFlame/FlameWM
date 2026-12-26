@@ -332,7 +332,7 @@ pub(crate) fn integer_choice_action(
 }
 
 /// Keys that `settings.toggle.<key>` may flip, in no particular order.
-pub(crate) const TOGGLE_KEYS: [&str; 93] = [
+pub(crate) const TOGGLE_KEYS: [&str; 87] = [
     "adaptivePriorityEnabled",
     "gameModeQuotasEnabled",
     "taskbar.enabled",
@@ -356,11 +356,6 @@ pub(crate) const TOGGLE_KEYS: [&str; 93] = [
     "organizeDownloads",
     "fontBold",
     "textShadow",
-    "animationsEnabled",
-    "startAnimationEnabled",
-    "windowOpenAnimationEnabled",
-    "minimizeAnimationEnabled",
-    "maximizeAnimationEnabled",
     "lockShowDate",
     "lockShowUsername",
     "taskbarShowSeconds",
@@ -418,7 +413,6 @@ pub(crate) const TOGGLE_KEYS: [&str; 93] = [
     "surfaceCustom",
     "glassCustom",
     "cursorCustom",
-    "minimizeMaximizeCustom",
     "lockBackgroundCustom",
     "lockClockCustom",
     "screensaverEnabled",
