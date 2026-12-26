@@ -1,6 +1,28 @@
 use super::*;
 
 impl ShellRuntime {
+    /// A removal from an old menu must never target a possibly different workspace.
+    #[must_use]
+    pub fn workspace_removal_is_stale(
+        &self,
+        action: &str,
+        menu: Option<&ContextMenuState>,
+    ) -> bool {
+        if action.strip_prefix("workspace.menu.")
+            != Some(crate::taskbar::context_menu::WORKSPACE_ROW_REMOVE)
+        {
+            return false;
+        }
+        let Some(menu) = menu else { return false };
+        let ContextMenuKind::Workspace { index } = &menu.kind else {
+            return false;
+        };
+        self.snapshot
+            .workspaces
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.revision != menu.revision || *index >= snapshot.count)
+    }
+
     /// Maps a pager cell action (`workspace-{k}` / `workspace.{k}`) to the
     /// activation control for the workspace the live snapshot places in cell
     /// `k`. Cells are column-major and count-dependent, so an empty cell (or a

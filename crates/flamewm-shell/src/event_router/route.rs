@@ -963,6 +963,14 @@ impl ShellLoop {
             self.shell.dispatch("context.menu.close");
             return Ok(true);
         }
+        if self
+            .shell
+            .workspace_removal_is_stale(action, self.context_menu.as_ref())
+        {
+            flamewm_shell::control_actions::notify_stale_workspace_removal();
+            self.shell.dispatch("context.menu.close");
+            return Ok(true);
+        }
         if let Some(request) = self
             .shell
             .context_menu_request_for_action(action, self.context_menu.as_ref())

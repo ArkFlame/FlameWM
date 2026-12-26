@@ -53,8 +53,20 @@ fn persist_count(path: &Path, count: usize) -> FlameResult<()> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
-    quarantine_before_save(path, |text| parse_count(text).is_some()).map_err(FlameError::io)?;
-    write_atomic_text(path, &format!("{WORKSPACE_COUNT_KEY}={count}\n")).map_err(FlameError::io)
+    quarantine_before_save(path, |text| parse_count(text).is_some())
+        .map_err(workspace_save_error)?;
+    write_atomic_text(path, &format!("{WORKSPACE_COUNT_KEY}={count}\n"))
+        .map_err(workspace_save_error)
+}
+
+fn workspace_save_error(error: std::io::Error) -> FlameError {
+    let message = if error.kind() == std::io::ErrorKind::StorageFull {
+        "Cannot save workspace changes because the disk is full. Free disk space and try again."
+            .to_owned()
+    } else {
+        format!("Cannot save workspace changes: {error}")
+    };
+    FlameError::new(ErrorCode::IoFailure, message)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +313,31 @@ mod tests {
         let mut port = FakePort::with_count(4);
         service.remove(&mut port, 1, 0).expect("remove");
         assert_eq!(load_persisted_count(&count_store_path(&settings)), Some(3));
+    }
+
+    #[test]
+    fn failed_workspace_save_does_not_change_live_workspaces() {
+        let dir = scratch_dir("remove-save-failure");
+        let file = dir.join("not-a-directory");
+        fs::write(&file, b"preserve").expect("fixture");
+        let service = WorkspaceService::new(file.join("workspaces.conf"));
+        let mut port = FakePort::with_count(6);
+        let before = port.snapshot.clone();
+        let error = service.remove(&mut port, 5, 0).expect_err("save must fail");
+        assert_eq!(error.code, ErrorCode::IoFailure);
+        assert!(error.message.contains("Cannot save workspace changes"));
+        assert_eq!(port.snapshot, before);
+        assert_eq!(port.applied, Vec::<WorkspacePlan>::new());
+        assert_eq!(fs::read(&file).expect("fixture survives"), b"preserve");
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn workspace_disk_full_error_explains_how_to_retry() {
+        let error = workspace_save_error(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert_eq!(error.code, ErrorCode::IoFailure);
+        assert!(error.message.contains("disk is full"));
+        assert!(error.message.contains("Free disk space"));
     }
 
     #[test]
