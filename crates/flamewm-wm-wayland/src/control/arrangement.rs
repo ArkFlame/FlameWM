@@ -1,5 +1,5 @@
-//! Revertible native output arrangements, projected during the control turn and applied
-//! together to the compositor immediately after that turn.
+//! Revertible native output transactions (arrangement and primary), projected during the control
+//! turn and applied together to the compositor immediately after that turn.
 use super::*;
 
 fn current_placements(mirror: &Mirror) -> Vec<OutputPlacement> {
@@ -117,16 +117,30 @@ fn project(mirror: &mut Mirror, placements: &[OutputPlacement]) -> FlameResult<(
 }
 
 impl WaylandDesktop {
-    pub(super) fn begin_arrangement(
-        &self,
-        placements: &[OutputPlacement],
-    ) -> FlameResult<TransactionId> {
+    fn ensure_idle(&self) -> FlameResult<()> {
         if self.pending_arrangement.borrow().is_some() {
             return Err(FlameError::new(
                 ErrorCode::Busy,
                 "display transaction already pending",
             ));
         }
+        Ok(())
+    }
+
+    /// Takes the next transaction id. Called only once a request has been validated, so a refused
+    /// request does not consume an id.
+    fn next_transaction(&self) -> TransactionId {
+        let transaction = TransactionId(self.next_display_transaction.get());
+        self.next_display_transaction
+            .set(transaction.0.wrapping_add(1).max(1));
+        transaction
+    }
+
+    pub(super) fn begin_arrangement(
+        &self,
+        placements: &[OutputPlacement],
+    ) -> FlameResult<TransactionId> {
+        self.ensure_idle()?;
         let mut mirror = self.mirror.borrow_mut();
         if !mirror.connector_output_ids {
             return Err(FlameError::unsupported(
@@ -135,15 +149,98 @@ impl WaylandDesktop {
         }
         let before = current_placements(&mirror);
         project(&mut mirror, placements)?;
-        let transaction = TransactionId(self.next_display_transaction.get());
-        self.next_display_transaction
-            .set(transaction.0.wrapping_add(1).max(1));
+        let transaction = self.next_transaction();
         let status = Rc::new(Cell::new(ArrangementStatus::Queued));
-        *self.pending_arrangement.borrow_mut() = Some((transaction, before, Rc::clone(&status)));
+        *self.pending_arrangement.borrow_mut() = Some(PendingDisplay {
+            id: transaction,
+            change: PendingChange::Arrangement {
+                before,
+                status: Rc::clone(&status),
+            },
+        });
         self.commands
             .borrow_mut()
             .push(Command::SetOutputArrangement(placements.to_vec(), status));
         Ok(transaction)
+    }
+
+    /// Makes `output` the primary display. The reported primary moves at once; the compositor
+    /// records the same choice on its next turn and reports it rejected if it cannot.
+    pub(super) fn begin_primary(&self, output: &OutputId) -> FlameResult<TransactionId> {
+        self.ensure_idle()?;
+        let mut mirror = self.mirror.borrow_mut();
+        if !mirror.connector_output_ids {
+            return Err(FlameError::unsupported(
+                "nested output primary is controlled by the host",
+            ));
+        }
+        let target = mirror
+            .outputs
+            .iter()
+            .find(|candidate| candidate.id == *output && candidate.connected)
+            .ok_or_else(|| FlameError::not_found("display output not found"))?;
+        if target.primary {
+            return Err(FlameError::new(
+                ErrorCode::Conflict,
+                "display output is already primary",
+            ));
+        }
+        let connector = target.connector.clone();
+        let previous = mirror
+            .outputs
+            .iter()
+            .find(|candidate| candidate.primary)
+            .map(|candidate| (candidate.id.clone(), candidate.connector.clone()));
+        for candidate in &mut mirror.outputs {
+            candidate.primary = candidate.id == *output;
+        }
+        mirror.display_revision = mirror.display_revision.wrapping_add(1).max(1);
+        let transaction = self.next_transaction();
+        let status = Rc::new(Cell::new(ArrangementStatus::Queued));
+        *self.pending_arrangement.borrow_mut() = Some(PendingDisplay {
+            id: transaction,
+            change: PendingChange::Primary {
+                previous,
+                status: Rc::clone(&status),
+            },
+        });
+        self.commands
+            .borrow_mut()
+            .push(Command::SetPreferredPrimary(connector, status));
+        Ok(transaction)
+    }
+
+    /// Projects the pre-transaction state back onto the mirror. Returns the compositor command that
+    /// restores it when `to_compositor` is set; a refused change never reached the compositor, so
+    /// it passes `false` and gets no command.
+    fn restore_before(
+        &self,
+        change: &PendingChange,
+        to_compositor: bool,
+    ) -> FlameResult<Option<Command>> {
+        let mut mirror = self.mirror.borrow_mut();
+        let queued = || Rc::new(Cell::new(ArrangementStatus::Queued));
+        match change {
+            PendingChange::Arrangement { before, .. } => {
+                // A disconnected output makes rollback invalid; never move only a subset.
+                let placements = restored_placements(&mirror, before)?;
+                project(&mut mirror, &placements)?;
+                Ok(to_compositor.then(|| Command::SetOutputArrangement(placements, queued())))
+            }
+            PendingChange::Primary { previous, .. } => {
+                for candidate in &mut mirror.outputs {
+                    candidate.primary =
+                        previous.as_ref().is_some_and(|(id, _)| *id == candidate.id);
+                }
+                mirror.display_revision = mirror.display_revision.wrapping_add(1).max(1);
+                Ok(previous
+                    .as_ref()
+                    .filter(|_| to_compositor)
+                    .map(|(_, connector)| {
+                        Command::SetPreferredPrimary(connector.clone(), queued())
+                    }))
+            }
+        }
     }
 
     pub(super) fn finish_arrangement(
@@ -152,51 +249,35 @@ impl WaylandDesktop {
         keep: bool,
     ) -> FlameResult<()> {
         let mut pending = self.pending_arrangement.borrow_mut();
-        let Some((id, before, status)) = pending.as_ref() else {
+        let Some(current) = pending.as_ref().filter(|current| current.id == transaction) else {
             return Err(FlameError::not_found("display transaction not found"));
         };
-        if *id != transaction {
-            return Err(FlameError::not_found("display transaction not found"));
-        }
+        let status = current.change.status();
         if keep {
-            match status.get() {
+            match status {
                 ArrangementStatus::Queued => {
                     return Err(FlameError::new(
                         ErrorCode::Busy,
-                        "output arrangement has not been applied yet",
+                        "display change has not been applied yet",
                     ));
                 }
-                ArrangementStatus::Rejected => {
+                ArrangementStatus::Rejected(reason) => {
                     return Err(FlameError::new(
                         ErrorCode::Conflict,
-                        "output arrangement was rejected",
+                        format!("display change was refused by the compositor: {reason}"),
                     ));
                 }
                 ArrangementStatus::Applied => {}
             }
-        } else if status.get() != ArrangementStatus::Rejected {
-            // A disconnected output makes rollback invalid; never move only a subset.
-            let result = (|| {
-                let mut mirror = self.mirror.borrow_mut();
-                let placements = restored_placements(&mirror, before)?;
-                project(&mut mirror, &placements)?;
-                Ok(placements)
-            })();
-            let placements = match result {
-                Ok(placements) => placements,
-                Err(error) => {
-                    *pending = None;
-                    return Err(error);
-                }
-            };
-            self.commands
-                .borrow_mut()
-                .push(Command::SetOutputArrangement(
-                    placements,
-                    Rc::new(Cell::new(ArrangementStatus::Queued)),
-                ));
+            *pending = None;
+            return Ok(());
         }
+        let refused = matches!(status, ArrangementStatus::Rejected(_));
+        let restored = self.restore_before(&current.change, !refused);
         *pending = None;
+        if let Some(command) = restored? {
+            self.commands.borrow_mut().push(command);
+        }
         Ok(())
     }
 }

@@ -228,6 +228,25 @@ fn orientation_applies_through_transaction_and_reverts() {
 }
 
 #[test]
+fn free_form_arrangements_apply_without_an_output_at_origin() {
+    // Both fixture outputs are 1920x1080. Each case is connected and has a monitor on the top and
+    // left edges, but none of them needs the 0,0 corner to be taken by a monitor placed there.
+    let cases = [
+        // Second output below the first, shifted 200px right: partial edge contact.
+        vec![place("DP-A", 0, 0), place("DP-B", 200, 1080)],
+        // Second output above the first, shifted 176px right; the first moved down.
+        vec![place("DP-A", 0, 1080), place("DP-B", 176, 0)],
+    ];
+    for placements in cases {
+        let mut port = TopologyPort::new();
+        let mut service = DisplayService::default();
+        let change = TopologyChange::SetArrangement(placements.clone());
+        let _ = begin(&mut port, &mut service, &change).expect("free-form arrangement");
+        assert_eq!(port.applied, vec![change]);
+    }
+}
+
+#[test]
 fn arrangement_rejects_bad_layouts_without_applying() {
     let cases = [
         (vec![place("DP-A", 0, 0)], "missing output"),
@@ -244,6 +263,10 @@ fn arrangement_rejects_bad_layouts_without_applying() {
             "no 0,0 anchor",
         ),
         (vec![place("DP-A", 0, 0), place("DP-B", 1000, 0)], "overlap"),
+        (
+            vec![place("DP-A", 0, 0), place("DP-B", 1920, 1080)],
+            "diagonal corner only",
+        ),
         (
             vec![place("DP-A", 0, 0), place("DP-B", 1920, 2000)],
             "no edge contact",

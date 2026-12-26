@@ -218,8 +218,9 @@ impl DisplayPort for WaylandDesktop {
     fn apply_topology(&mut self, change: &TopologyChange) -> FlameResult<TransactionId> {
         match change {
             TopologyChange::SetArrangement(placements) => self.begin_arrangement(placements),
-            _ => Err(FlameError::unsupported(
-                "this output topology operation is not supported",
+            TopologyChange::SetPrimary(output) => self.begin_primary(output),
+            TopologyChange::SetOrientation { .. } => Err(FlameError::unsupported(
+                "display rotation is not available on the Wayland compositor yet",
             )),
         }
     }

@@ -719,7 +719,7 @@ fn rejected_arrangement_cannot_be_kept_and_can_be_retired() {
         }]))
         .expect("begin arrangement");
     if let Some(Command::SetOutputArrangement(_, status)) = desktop.commands.borrow().last() {
-        status.set(ArrangementStatus::Rejected);
+        status.set(ArrangementStatus::Rejected("test refusal"));
     }
     assert!(desktop.keep_mode(transaction).is_err());
     desktop
@@ -730,6 +730,155 @@ fn rejected_arrangement_cannot_be_kept_and_can_be_retired() {
         1,
         "rejected apply needs no rollback command"
     );
+}
+
+/// The layout the user runs: a 1920x1080 panel at 125% (1536x864 logical) is the primary at the
+/// origin, and a 1360x768 HDMI monitor at 100% sits to its right.
+fn user_layout_desktop() -> (WaylandDesktop, OutputId, OutputId) {
+    use flamewm_api::Rect;
+
+    let panel = OutputId::new("wayland-eDP-1");
+    let hdmi = OutputId::new("wayland-HDMI-A-1");
+    let desktop = WaylandDesktop {
+        mirror: Rc::new(RefCell::new(Mirror {
+            connector_output_ids: true,
+            outputs: vec![
+                output_snapshot(&panel, "eDP-1", true, Rect::new(0, 0, 1536, 864)),
+                output_snapshot(&hdmi, "HDMI-A-1", false, Rect::new(1536, 0, 1360, 768)),
+            ],
+            work_areas: vec![
+                (panel.clone(), Rect::new(0, 0, 1536, 824)),
+                (hdmi.clone(), Rect::new(1536, 0, 1360, 738)),
+            ],
+            ..Mirror::default()
+        })),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        staged_shortcuts: RefCell::new(None),
+        pending_arrangement: RefCell::new(None),
+        next_display_transaction: Cell::new(1),
+    };
+    (desktop, panel, hdmi)
+}
+
+/// Marks the newest queued native command as applied, as the compositor does on its next turn.
+fn apply_queued_native_command(desktop: &WaylandDesktop) {
+    match desktop.commands.borrow().last() {
+        Some(
+            Command::SetOutputArrangement(_, status) | Command::SetPreferredPrimary(_, status),
+        ) => {
+            status.set(ArrangementStatus::Applied);
+        }
+        other => panic!("expected a native display command, got {other:?}"),
+    }
+}
+
+fn primary_connector(desktop: &WaylandDesktop) -> String {
+    let snapshot = desktop.display_snapshot().expect("display snapshot");
+    let primaries: Vec<_> = snapshot.outputs.iter().filter(|o| o.primary).collect();
+    assert_eq!(primaries.len(), 1, "exactly one primary is reported");
+    primaries[0].connector.clone()
+}
+
+#[test]
+fn primary_switch_on_the_user_layout_is_applied_kept_and_reverted() {
+    use flamewm_api::display::TopologyChange;
+
+    let (mut desktop, panel, hdmi) = user_layout_desktop();
+    assert_eq!(primary_connector(&desktop), "eDP-1");
+
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetPrimary(hdmi.clone()))
+        .expect("switching primary to the HDMI monitor is supported");
+    assert_eq!(primary_connector(&desktop), "HDMI-A-1");
+    assert!(
+        desktop.keep_mode(transaction).is_err(),
+        "cannot keep before the compositor applies the primary"
+    );
+    apply_queued_native_command(&desktop);
+    desktop.keep_mode(transaction).expect("keep the primary");
+    assert_eq!(primary_connector(&desktop), "HDMI-A-1");
+
+    let second = desktop
+        .apply_topology(&TopologyChange::SetPrimary(panel.clone()))
+        .expect("switch back");
+    apply_queued_native_command(&desktop);
+    desktop.revert_mode(second).expect("revert the primary");
+    assert_eq!(
+        primary_connector(&desktop),
+        "HDMI-A-1",
+        "revert restores HDMI"
+    );
+    assert!(
+        matches!(
+            desktop.commands.borrow().last(),
+            Some(Command::SetPreferredPrimary(connector, _)) if connector == "HDMI-A-1"
+        ),
+        "revert queues the compositor restore of the previous primary"
+    );
+}
+
+#[test]
+fn refused_primary_switch_says_why_and_leaves_the_layout_alone() {
+    use flamewm_api::display::TopologyChange;
+
+    let (mut desktop, _panel, hdmi) = user_layout_desktop();
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetPrimary(hdmi))
+        .expect("begin primary switch");
+    if let Some(Command::SetPreferredPrimary(_, status)) = desktop.commands.borrow().last() {
+        status.set(ArrangementStatus::Rejected(
+            "the chosen monitor is no longer connected",
+        ));
+    }
+    let error = desktop
+        .keep_mode(transaction)
+        .expect_err("a refused primary cannot be kept");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error.to_string().contains("no longer connected"),
+        "the keep error names the refusal: {error}"
+    );
+    desktop
+        .revert_mode(transaction)
+        .expect("retire the refused primary");
+    assert_eq!(primary_connector(&desktop), "eDP-1");
+}
+
+#[test]
+fn user_layout_swap_puts_the_hdmi_monitor_at_the_origin() {
+    use flamewm_api::Rect;
+    use flamewm_api::display::{OutputPlacement, TopologyChange};
+
+    let (mut desktop, panel, hdmi) = user_layout_desktop();
+    // HDMI moves to the origin and the panel goes to its right, edge to edge at x = 1360.
+    let swapped = vec![
+        OutputPlacement {
+            output: hdmi.clone(),
+            x: 0,
+            y: 0,
+        },
+        OutputPlacement {
+            output: panel.clone(),
+            x: 1360,
+            y: 0,
+        },
+    ];
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetArrangement(swapped))
+        .expect("the swapped layout is accepted");
+    apply_queued_native_command(&desktop);
+    desktop.keep_mode(transaction).expect("keep the swap");
+    let snapshot = desktop.display_snapshot().expect("display snapshot");
+    let geometry = |id: &OutputId| {
+        snapshot
+            .outputs
+            .iter()
+            .find(|o| o.id == *id)
+            .expect("output present")
+            .geometry
+    };
+    assert_eq!(geometry(&hdmi), Rect::new(0, 0, 1360, 768));
+    assert_eq!(geometry(&panel), Rect::new(1360, 0, 1536, 864));
 }
 
 #[test]
