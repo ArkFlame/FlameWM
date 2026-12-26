@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn compiled_application_appearance_selector_is_addressable_and_labelled() {
         let mut document = document().expect("settings artifact must decode");
-        assert!(HTML.contains("Applies to newly opened applications."));
+        assert!(!HTML.contains("Applies to newly opened applications."));
         for (id, action, label) in [
             (
                 "appearance-apps-dark",
@@ -875,6 +875,31 @@ mod tests {
         }
         assert!(HTML.contains("class=\"settings-inline-error is-error\""));
         assert!(HTML.contains("class=\"setting-block is-pending\" id=\"display-confirm\""));
+    }
+
+    #[test]
+    fn settings_omit_redundant_subtitles() {
+        // Display, animation and hotkey pages are owned by their focused changes.
+        let mut html = HTML.to_owned();
+        for page in ["displays", "animations", "hotkeys"] {
+            let start = html
+                .find(&format!("<section id=\"page-{page}\""))
+                .expect("page");
+            let end =
+                start + html[start..].find("</section>").expect("section end") + "</section>".len();
+            html.replace_range(start..end, "");
+        }
+        for copy in [
+            "class=\"page-subtitle\"",
+            "<div class=\"setting-note\">",
+            "Selected: ",
+            "Changes are reversible",
+            "Panels and new windows open on the primary display",
+            "Dims this monitor in software",
+            "Stretch fills the output",
+        ] {
+            assert!(!html.contains(copy), "redundant Settings copy: {copy}");
+        }
     }
 
     #[test]

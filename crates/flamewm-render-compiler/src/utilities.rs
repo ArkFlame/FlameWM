@@ -771,12 +771,13 @@ mod tests {
     /// Re-pinned for the Resolution and Refresh rate rows on the Displays page.
     /// Re-pinned for the Screensaver page switch and mode-dependent rows.
     /// Re-pinned for the Settings slider rows (#629).
+    /// Re-pinned for removal of redundant Settings copy (#635).
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_020_376, 0xd667_83f4_b602_e484)
+            (988_222, 0x31b1_b7fb_96be_28d6)
         );
     }
 
