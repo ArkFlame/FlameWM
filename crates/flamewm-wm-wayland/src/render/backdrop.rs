@@ -8,7 +8,8 @@ use smithay::backend::renderer::utils::{
     DamageSnapshot, RendererSurfaceStateUserData, SurfaceView,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Physical, Rectangle};
+use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
+use smithay::utils::{Physical, Point, Rectangle};
 use smithay::wayland::compositor::{TraversalAction, with_states, with_surface_tree_downward};
 
 /// Masks a straight-RGBA popup tile to the popup's rounded silhouette: every pixel outside the arc
@@ -729,6 +730,8 @@ pub(super) struct DesktopBackdrop {
     /// Output size the capture stands for; the pixels are stored at [`stored_size`] of it.
     pub(super) width: usize,
     pub(super) height: usize,
+    /// Layout-space physical origin of the captured output: texel (0,0) is this device point.
+    pub(super) origin: Point<i32, Physical>,
     /// Stamp of every surface the capture drew (a superset: see `collect_desktop_stamp`).
     /// Each entry is the surface's physical rect and its commit at capture time. A wallpaper
     /// repaint, a surface added or removed, or damage that reaches a consumer region changes
@@ -1251,6 +1254,8 @@ fn blur_worker() -> Option<&'static std::sync::mpsc::Sender<BlurJob>> {
 struct CaptureMeta {
     dims: (usize, usize),
     scale: f64,
+    /// Layout-space physical origin the capture was rendered from (`capture_origin`).
+    origin: Point<i32, Physical>,
     blur_percent: u8,
     /// Stamp of the scene the capture drew, so a later commit that changed it still forces a recapture.
     commits: Vec<StampEntry>,
@@ -1366,7 +1371,7 @@ fn cancel_pending_capture() {
 /// Replaces the desktop capture with a finished one and records the settings it was made with.
 fn install_capture(state: &State, meta: CaptureMeta, pixels: Vec<u8>) {
     let mut decorations = state.decorations.borrow_mut();
-    decorations.set_desktop(meta.dims, meta.commits, pixels);
+    decorations.set_desktop(meta.dims, meta.origin, meta.commits, pixels);
     if let Some(desktop) = decorations.desktop.as_mut() {
         desktop
             .pending_damage
@@ -1938,9 +1943,10 @@ pub(super) fn titlebar_reads_desktop(alpha: u8, flat: bool) -> bool {
 fn desktop_consumer_regions(state: &State, size: Size<i32, Physical>, regions: &mut Vec<Sampler>) {
     use crate::scene::SceneItem;
     let scale = state.output_scale();
-    // The capture is one output-sized texture: a sampled rect wholly outside it is never
-    // read, so listing it only turned unrelated damage there into a false recapture.
-    let output = Rectangle::<i32, Physical>::new((0, 0).into(), size);
+    // The capture is one primary-sized texture covering the primary output. A sampled rect wholly
+    // outside it is never read, so listing it only turned unrelated damage there into a false
+    // recapture. Layout-space: the primary output sits at its own origin, not at (0, 0).
+    let output = capture_bounds(state.output_rect(), scale, size);
     let push_sampled = |rect: Rect, z: u32, regions: &mut Vec<Sampler>| {
         if let Some(clipped) =
             sampled_region(client_backdrop_rect(rect, scale), scale).intersection(output)
@@ -2024,12 +2030,14 @@ pub(crate) fn refresh_desktop_backdrop(
         return Ok(());
     }
     let scale = state.output_scale();
+    let origin = capture_origin(state.output_rect(), scale);
     let blur_percent = DESKTOP_BLUR_PERCENT.load(std::sync::atomic::Ordering::Relaxed);
     // A capture in flight for another size or setting would not fit the output: drop it.
     let stale = PENDING_CAPTURE.with_borrow(|slot| {
         slot.as_ref().is_some_and(|pending| {
             let meta = pending.meta();
             meta.dims != dims
+                || meta.origin != origin
                 || meta.scale.to_bits() != scale.to_bits()
                 || meta.blur_percent != blur_percent
         })
@@ -2056,6 +2064,7 @@ pub(crate) fn refresh_desktop_backdrop(
                     return false;
                 };
                 if (desktop.width, desktop.height) != dims
+                    || desktop.origin != origin
                     || !desktop
                         .pending_damage
                         .capture_key_matches(scale, blur_percent)
@@ -2140,10 +2149,22 @@ fn start_capture(
     clock: &mut PhaseClock,
 ) -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
-    let elements = {
+    // The scene is in layout space, so it is shifted by the primary's origin: the texture is the
+    // primary, and texel (0, 0) is its top-left. Same relocation the DRM path applies per output.
+    let origin = capture_origin(state.output_rect(), scale);
+    let elements: Vec<RelocateRenderElement<Elem>> = {
         let mut decorations = state.decorations.borrow_mut();
         desktop_elements(state, renderer, &mut decorations)
-    };
+    }
+    .into_iter()
+    .map(|element| {
+        RelocateRenderElement::from_element(
+            element,
+            (-origin.x, -origin.y),
+            Relocate::Relative,
+        )
+    })
+    .collect();
     clock.split("elements");
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
     let reused = take_scratch(&mut state.decorations.borrow_mut().scratch, dims);
@@ -2185,6 +2206,7 @@ fn start_capture(
     let mut meta = CaptureMeta {
         dims,
         scale,
+        origin,
         blur_percent,
         commits,
         cost: Duration::ZERO,

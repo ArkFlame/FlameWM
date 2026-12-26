@@ -388,15 +388,24 @@ struct CropRegion {
 
 /// The crop region of a `rect` bar in a capture stored at `stored` texels, or `None` when the bar
 /// lies outside the capture.
-fn desktop_crop_region(stored: (usize, usize), rect: Rect, scale: f64) -> Option<CropRegion> {
+fn desktop_crop_region(
+    stored: (usize, usize),
+    rect: Rect,
+    scale: f64,
+    // Layout-space physical origin of the capture (`super::capture_origin`).
+    capture_origin: Point<i32, smithay::utils::Physical>,
+) -> Option<CropRegion> {
     let (sw, sh) = stored;
-    let src = super::backing_element::source_rect(
+    let mut src = super::backing_element::source_rect(
         (rect.x, rect.y),
         rect.w.max(1) as usize,
         TITLEBAR_HEIGHT as usize,
         scale,
         DESKTOP_SCALE,
     );
+    // The bar's texels are layout-space; the capture's first texel is the primary's origin.
+    src.loc.x -= f64::from(capture_origin.x) / DESKTOP_SCALE as f64;
+    src.loc.y -= f64::from(capture_origin.y) / DESKTOP_SCALE as f64;
     let x0 = (src.loc.x.floor() as i64 - 1).clamp(0, sw as i64) as usize;
     let y0 = (src.loc.y.floor() as i64 - 1).clamp(0, sh as i64) as usize;
     let x1 = ((src.loc.x + src.size.w).ceil() as i64 + 1).clamp(0, sw as i64) as usize;
@@ -486,6 +495,7 @@ impl Decorations {
     pub(super) fn set_desktop(
         &mut self,
         size: (usize, usize),
+        origin: Point<i32, Physical>,
         commits: Vec<StampEntry>,
         pixels: Vec<u8>,
     ) {
@@ -500,6 +510,7 @@ impl Decorations {
         self.desktop = Some(DesktopBackdrop {
             width: size.0,
             height: size.1,
+            origin,
             commits,
             pending_damage: PendingDamage::default(),
             generation,
@@ -691,7 +702,7 @@ impl Decorations {
         let desktop = self.desktop.as_ref()?;
         let generation = desktop.generation;
         let stored = stored_size((desktop.width, desktop.height));
-        let region = desktop_crop_region(stored, rect, scale)?;
+        let region = desktop_crop_region(stored, rect, scale, desktop.origin)?;
         let part = self.parts.get_mut(&window)?;
         // The upload holds the same pixels while it came from this capture and still holds every
         // texel this crop samples, wherever the bar now sits. Then the bar only takes a new sampling
@@ -783,13 +794,14 @@ impl Decorations {
         {
             return None;
         }
-        let key = (
-            device.loc.x,
-            device.loc.y,
-            device.size.w,
-            device.size.h,
-            radius,
+        // The capture is a texel frame of the primary output, so the popup's device rect is shifted
+        // by the capture origin before it crops. The element itself stays at its layout position.
+        let capture_origin = self.desktop.as_ref()?.origin;
+        let texel = (
+            device.loc.x - capture_origin.x,
+            device.loc.y - capture_origin.y,
         );
+        let key = (texel.0, texel.1, device.size.w, device.size.h, radius);
         if !self.surfaces.contains_key(&key) {
             // Bounded: a menu moved around leaves stale rects behind, so start over when full.
             if self.surfaces.len() >= 32 {
@@ -797,7 +809,7 @@ impl Decorations {
             }
             // The capture is physical, so the device rect is sampled 1:1 (scale 1).
             let (w, h) = (device.size.w as usize, device.size.h as usize);
-            let mut pixels = self.crop((device.loc.x, device.loc.y), w, h, 1.0)?;
+            let mut pixels = self.crop(texel, w, h, 1.0)?;
             let bytes = if radius > 0 {
                 super::backdrop::round_popup_rgba(&mut pixels, w, h, radius);
                 premultiplied_argb_bytes(&pixels)
@@ -1738,11 +1750,11 @@ mod crop_stamp_tests {
     fn moving_bar_changes_its_texels_but_not_when_it_stays_put() {
         let rect = Rect::new(0, 0, 100, TITLEBAR_HEIGHT);
         let stored = (100, 100);
-        let here = desktop_crop_region(stored, rect, 1.0).expect("bar inside capture");
-        let again = desktop_crop_region(stored, rect, 1.0).expect("bar inside capture");
+        let here = desktop_crop_region(stored, rect, 1.0, (0, 0).into()).expect("bar inside capture");
+        let again = desktop_crop_region(stored, rect, 1.0, (0, 0).into()).expect("bar inside capture");
         assert_eq!(here.origin, again.origin);
         assert_eq!(here.size, again.size);
-        let moved = desktop_crop_region(stored, Rect::new(40, 0, 100, TITLEBAR_HEIGHT), 1.0)
+        let moved = desktop_crop_region(stored, Rect::new(40, 0, 100, TITLEBAR_HEIGHT), 1.0, (0, 0).into())
             .expect("moved bar inside capture");
         assert_ne!(here.origin, moved.origin);
     }
@@ -1750,6 +1762,40 @@ mod crop_stamp_tests {
     #[test]
     fn bar_outside_the_capture_has_no_crop() {
         let far = Rect::new(1_000_000, 0, 100, TITLEBAR_HEIGHT);
-        assert!(desktop_crop_region((100, 100), far, 1.0).is_none());
+        assert!(desktop_crop_region((100, 100), far, 1.0, (0, 0).into()).is_none());
+    }
+
+    /// Texel origin of a bar's crop: the layout texel minus the capture origin / DESKTOP_SCALE.
+    /// Primary right of a 100% head: origin physical (1700,0), bar at logical (1400,100), 125%.
+    /// Texel x = (1400*1.25 - 1700)/4 = 12.5 (floor 12, minus the one-texel margin) -> 11.
+    #[test]
+    fn bar_crop_is_relative_to_a_primary_that_is_not_at_the_origin() {
+        let stored = (480, 270);
+        let bar = Rect::new(1400, 100, 300, TITLEBAR_HEIGHT);
+        let region = desktop_crop_region(stored, bar, 1.25, (1700, 0).into()).expect("inside");
+        assert_eq!(region.origin, (11, 30));
+    }
+
+    /// Primary below a 100% head: origin physical (0,960). Bar at logical (100,800), 125%.
+    /// Texel y = (800*1.25 - 960)/4 = 10 (about 9.97) -> floor 9, minus the margin -> 8.
+    #[test]
+    fn bar_crop_is_relative_to_a_primary_below_the_origin() {
+        let stored = (480, 270);
+        let bar = Rect::new(100, 800, 300, TITLEBAR_HEIGHT);
+        let region = desktop_crop_region(stored, bar, 1.25, (0, 960).into()).expect("inside");
+        assert_eq!(region.origin, (30, 8));
+    }
+
+    /// A bar at logical y=1000 is texel row ~312, past the 270-row capture when the origin is
+    /// ignored. Subtracting the primary's origin (960) brings it back to row ~71: the crop reads
+    /// the primary's own pixels instead of falling off the texture.
+    #[test]
+    fn bar_below_the_primary_origin_is_cropped_only_after_subtracting_it() {
+        let stored = (480, 270);
+        let bar = Rect::new(100, 1000, 300, TITLEBAR_HEIGHT);
+        assert!(desktop_crop_region(stored, bar, 1.25, (0, 0).into()).is_none());
+        let region = desktop_crop_region(stored, bar, 1.25, (0, 960).into()).expect("inside");
+        assert!(region.origin.1 < 270, "row {} must be inside the capture", region.origin.1);
+        assert_eq!(region.origin.1, 71);
     }
 }

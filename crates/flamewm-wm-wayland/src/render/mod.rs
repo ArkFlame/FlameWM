@@ -449,6 +449,39 @@ pub(crate) fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Phy
     Rectangle::new(origin, (end.x - origin.x, end.y - origin.y).into())
 }
 
+/// Layout-space physical origin of the desktop capture: the primary output's top-left. The capture
+/// texture is one primary-sized frame, so a layout-space device point minus this origin is a texel
+/// of it. It is the same origin the scene is relocated by when the capture is rendered
+/// (`backdrop::start_capture`), so the two always agree.
+pub(crate) fn capture_origin(primary: Rect, scale: f64) -> Point<i32, Physical> {
+    physical_point(primary.x, primary.y, scale)
+}
+
+/// Layout-space physical rect the desktop capture covers: the primary output, `size` physical px.
+/// A consumer rect outside it has no texel to read.
+pub(crate) fn capture_bounds(
+    primary: Rect,
+    scale: f64,
+    size: Size<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    Rectangle::new(capture_origin(primary, scale), size)
+}
+
+/// Device rect of a layout-space logical `rect` in the desktop capture's texel frame (see
+/// [`capture_origin`]). A rect on another output lands outside the primary-sized capture.
+pub(crate) fn capture_local_rect(
+    rect: Rect,
+    primary: Rect,
+    scale: f64,
+) -> Rectangle<i32, Physical> {
+    let device = client_backdrop_rect(rect, scale);
+    let origin = capture_origin(primary, scale);
+    Rectangle::new(
+        (device.loc.x - origin.x, device.loc.y - origin.y).into(),
+        device.size,
+    )
+}
+
 /// The extent the frame body covers: the client's committed size when it is smaller than the
 /// configured rect. A cell-grid client (foot at 125%) draws its grid and leaves the rest of the
 /// configured rect empty; a body painted to the configured extent showed an opaque band below and
@@ -3792,5 +3825,7 @@ mod callback_scratch_tests {
     }
 }
 
+#[cfg(test)]
+mod capture_frame_tests;
 #[cfg(test)]
 mod surface_backdrop_tests;
