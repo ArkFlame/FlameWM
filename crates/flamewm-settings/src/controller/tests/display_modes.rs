@@ -105,6 +105,10 @@ fn display_confirmation_keep_revert_and_errors_track_pending_state() {
         });
         transport
             .responses
+            .push_back(Ok(ControlResponse::Displays(pending.clone())));
+        // Confirmation re-reads the authoritative transaction before resolving it.
+        transport
+            .responses
             .push_back(Ok(ControlResponse::Displays(pending)));
         if expected_pending {
             transport.responses.push_back(response);
@@ -134,12 +138,44 @@ fn display_confirmation_keep_revert_and_errors_track_pending_state() {
                 .is_some(),
             expected_pending
         );
-        if !expected_pending {
-            assert_eq!(document.visible.get("display-confirm"), Some(&false));
-        }
         assert!(
-            matches!(requests.borrow().get(1), Some(ControlRequest::KeepDisplayMode { transaction: flamewm_api::TransactionId(21), now_ms }) if action.ends_with("keep") && *now_ms >= before && *now_ms <= after)
-                || matches!(requests.borrow().get(1), Some(ControlRequest::RevertDisplayMode { transaction: flamewm_api::TransactionId(21) }) if action.ends_with("revert"))
+            matches!(requests.borrow().get(2), Some(ControlRequest::KeepDisplayMode { transaction: flamewm_api::TransactionId(21), now_ms }) if action.ends_with("keep") && *now_ms >= before && *now_ms <= after)
+                || matches!(requests.borrow().get(2), Some(ControlRequest::RevertDisplayMode { transaction: flamewm_api::TransactionId(21) }) if action.ends_with("revert"))
+        );
+    }
+}
+
+#[test]
+fn stale_parent_confirmation_does_not_resolve_a_newer_display_change() {
+    for action in ["settings.display.keep", "settings.display.revert"] {
+        let (requests, mut transport) = recording_transport();
+        let mut initial = two_mode_display_snapshot();
+        initial.pending = Some(flamewm_api::display::PendingModeChange {
+            transaction: flamewm_api::TransactionId(21),
+            output: OutputId::new("HDMI-1"),
+            mode: ModeId(8),
+            deadline_ms: 5_000,
+        });
+        let mut newer = initial.clone();
+        newer.pending.as_mut().unwrap().transaction = flamewm_api::TransactionId(22);
+        transport.responses.extend([
+            Ok(ControlResponse::Displays(initial)),
+            Ok(ControlResponse::Displays(newer)),
+        ]);
+        let mut application = displays_application(transport);
+        let mut document = ProbeDocument::default();
+        assert!(
+            application
+                .handle_action(&release(action), &mut document)
+                .is_err()
+        );
+        assert!(requests.borrow().iter().all(|request| !matches!(
+            request,
+            ControlRequest::KeepDisplayMode { .. } | ControlRequest::RevertDisplayMode { .. }
+        )));
+        assert_eq!(
+            application.client().ui().pending_display_transaction,
+            Some(flamewm_api::TransactionId(22))
         );
     }
 }

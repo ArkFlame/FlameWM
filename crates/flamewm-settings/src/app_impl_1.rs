@@ -89,7 +89,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             monitor_drag: None,
             pending_arrangement: None,
             pending_rotation: None,
-            keep_dialog: Default::default(),
+            display_prompt: None,
             canvas_drag: None,
             canvas_hint: None,
             canvas_snap: None,
@@ -1243,6 +1243,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // Control-worker replies adopt the state their jobs left, in queue order.
         let (job_changed, job_errors) = self.poll_settings_jobs();
         completion_errors.extend(job_errors);
+        if let Err(error) = self.poll_display_prompt() {
+            completion_errors.push(error);
+        }
         if !self.obscured {
             if job_changed {
                 // A job reply can move the display pages, the shortcuts or the cursor theme. `settle`
@@ -1445,8 +1448,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
             // With no canvas edit left to discard, Escape declines the pending Keep/Revert change,
             // the same call as the Revert button.
             "Escape" if self.client.ui().pending_display_transaction.is_some() => {
-                self.pending_arrangement = None;
-                self.submit_job(SettingsJob::RevertDisplayMode, JobFollow::None)?;
+                if let Some(transaction) = self.client.ui().pending_display_transaction {
+                    self.resolve_display_prompt(transaction, false)?;
+                }
                 Ok(true)
             }
             _ => Ok(false),
@@ -1584,7 +1588,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 expected_generation: canvas.generation(),
                 now_ms: monotonic_now_ms(),
             },
-            JobFollow::Arrangement(canvas.arrangement()),
+            JobFollow::Arrangement(
+                canvas.arrangement(),
+                crate::display_prompt::confirmation_deadline(),
+            ),
         )
     }
 
@@ -2383,24 +2390,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
             SettingsAction::DisplayPrimary => self.set_primary_display()?,
             SettingsAction::DisplayRotation(rotation) => self.set_display_rotation(rotation)?,
             SettingsAction::DisplayKeep => {
-                // Whether the kept layout is saved is decided when the keep runs. Without a worker
-                // that is now; a worker decides again when the reply lands, because a keep clicked
-                // before the begin's or rotation's reply finds no transaction pending here yet.
-                let persist = self.client.ui().pending_display_transaction.is_some();
-                self.keep_dialog.get_mut().keep();
-                self.submit_job(
-                    SettingsJob::KeepDisplayMode {
-                        now_ms: monotonic_now_ms(),
-                    },
-                    JobFollow::KeepDisplay { persist },
-                )?;
+                if let Some(transaction) = self.client.ui().pending_display_transaction {
+                    self.resolve_display_prompt(transaction, true)?;
+                }
             }
             SettingsAction::DisplayRevert => {
-                self.pending_arrangement = None;
-                self.pending_rotation = None;
                 self.display_canvas = None;
-                self.keep_dialog.get_mut().revert();
-                self.submit_job(SettingsJob::RevertDisplayMode, JobFollow::None)?;
+                if let Some(transaction) = self.client.ui().pending_display_transaction {
+                    self.resolve_display_prompt(transaction, false)?;
+                }
             }
             SettingsAction::OpenUri(uri) => self.start_open_uri(uri)?,
         }

@@ -841,6 +841,12 @@ pub enum SettingsJob {
         rotation: Rotation,
         now_ms: u64,
     },
+    /// Resolve only the transaction that the user was actually shown.
+    ResolveDisplayConfirmation {
+        transaction: TransactionId,
+        keep: bool,
+        now_ms: u64,
+    },
     KeepDisplayMode {
         now_ms: u64,
     },
@@ -937,11 +943,9 @@ fn run_job<T: ControlTransport>(
         } => {
             client.refresh_displays()?;
             check_generation(client, expected_generation)?;
-            // Moving outputs cannot change the physical mode. Keep a successful placement
-            // immediately so the mode-change safety timer cannot undo it 15 seconds later.
-            // The separate Keep call also lets the native backend reject a failed apply.
-            client.set_display_arrangement(placements, now_ms)?;
-            client.keep_display_mode(now_ms)
+            client
+                .set_display_arrangement(placements, now_ms)
+                .map(|_| ())
         }
         SettingsJob::SetPrimaryDisplay { output, now_ms } => {
             maybe_refresh(refresh_first, || client.refresh_displays())?;
@@ -959,6 +963,25 @@ fn run_job<T: ControlTransport>(
         }
         SettingsJob::KeepDisplayMode { now_ms } => client.keep_display_mode(now_ms),
         SettingsJob::RevertDisplayMode => client.revert_display_mode(),
+        SettingsJob::ResolveDisplayConfirmation {
+            transaction,
+            keep,
+            now_ms,
+        } => {
+            client.refresh_displays()?;
+            if client.ui.pending_display_transaction != Some(transaction) {
+                return Err(ControlError {
+                    name: "com.arkflame.FlameWM1.Error.StaleRevision",
+                    code: flamewm_api::ErrorCode::StaleRevision,
+                    message: "display confirmation is no longer current".to_owned(),
+                });
+            }
+            if keep {
+                client.keep_display_mode(now_ms)
+            } else {
+                client.revert_display_mode()
+            }
+        }
         SettingsJob::BeginHotkeyCapture(action) => {
             maybe_refresh(refresh_first, || client.refresh_shortcuts())?;
             client.begin_hotkey_capture(action)

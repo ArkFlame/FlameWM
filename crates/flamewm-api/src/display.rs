@@ -1,5 +1,8 @@
 use crate::{ModeId, OutputId, Rect, Size, TransactionId};
 
+/// Time allowed to confirm a reversible display change before the WM restores it.
+pub const DISPLAY_CONFIRM_TIMEOUT_MS: u64 = 15_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayMode {
     pub id: ModeId,

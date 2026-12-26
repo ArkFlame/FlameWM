@@ -107,7 +107,6 @@ mod tests {
         "display-output-name-3",
         "display-output-size-3",
         "display-canvas-status",
-        "display-selected-title",
         "display-selected-resolution",
         "display-scale-value",
         "display-brightness-value",
@@ -874,7 +873,7 @@ mod tests {
             );
         }
         assert!(HTML.contains("class=\"settings-inline-error is-error\""));
-        assert!(HTML.contains("class=\"setting-block is-pending\" id=\"display-confirm\""));
+        assert!(!HTML.contains("id=\"display-confirm\""));
     }
 
     #[test]

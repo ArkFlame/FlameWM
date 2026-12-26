@@ -16,12 +16,16 @@ fn main() {
 
     let ui = root.join("ui/settings.html");
     let css = root.join("ui/settings.css");
+    let confirmation_ui = root.join("ui/display-confirmation.html");
+    let confirmation_css = root.join("ui/display-confirmation.css");
     let web = root.join("assets/web");
     let breeze = root.join("assets/web/breeze");
     let branding = root.join("assets/branding");
 
     println!("cargo:rerun-if-changed={}", ui.display());
     println!("cargo:rerun-if-changed={}", css.display());
+    println!("cargo:rerun-if-changed={}", confirmation_ui.display());
+    println!("cargo:rerun-if-changed={}", confirmation_css.display());
     println!(
         "cargo:rerun-if-changed={}",
         root.join("ui/settings-accessibility.css").display()
@@ -55,6 +59,10 @@ fn main() {
     fs::create_dir_all(&staged_assets).expect("create staged settings assets");
     fs::copy(&ui, staged_ui.join("settings.html")).expect("stage settings UI");
     fs::copy(&css, staged_ui.join("settings.css")).expect("stage settings CSS");
+    fs::copy(&confirmation_ui, staged_ui.join("display-confirmation.html"))
+        .expect("stage display confirmation UI");
+    fs::copy(&confirmation_css, staged_ui.join("display-confirmation.css"))
+        .expect("stage display confirmation CSS");
     fs::copy(
         root.join("ui/settings-accessibility.css"),
         staged_ui.join("settings-accessibility.css"),
@@ -101,4 +109,16 @@ fn main() {
         encode(&compiled.document).expect("encode settings UI"),
     )
     .expect("write settings UI");
+
+    let confirmation = compile_file(
+        &staged_ui.join("display-confirmation.html"),
+        &[],
+        CompileOptions::default(),
+    )
+    .unwrap_or_else(|error| panic!("failed to compile {}: {error}", confirmation_ui.display()));
+    fs::write(
+        out_dir.join("flamewm-display-confirmation.rwr"),
+        encode(&confirmation.document).expect("encode display confirmation UI"),
+    )
+    .expect("write display confirmation UI");
 }
