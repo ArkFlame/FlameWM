@@ -117,6 +117,24 @@ fn project(mirror: &mut Mirror, placements: &[OutputPlacement]) -> FlameResult<(
 }
 
 impl WaylandDesktop {
+    /// Forget the baseline after hotplug. An unapplied command must not run later.
+    pub(super) fn discard_arrangement(&self, transaction: TransactionId) -> FlameResult<()> {
+        let mut pending = self.pending_arrangement.borrow_mut();
+        let Some(current) = pending.as_ref().filter(|current| current.id == transaction) else {
+            return Err(FlameError::not_found("display transaction not found"));
+        };
+        let status = match &current.change {
+            PendingChange::Arrangement { status, .. } | PendingChange::Primary { status, .. } => {
+                status
+            }
+        };
+        if status.get() == ArrangementStatus::Queued {
+            status.set(ArrangementStatus::Rejected("display transaction discarded"));
+        }
+        *pending = None;
+        Ok(())
+    }
+
     fn ensure_idle(&self) -> FlameResult<()> {
         if self.pending_arrangement.borrow().is_some() {
             return Err(FlameError::new(

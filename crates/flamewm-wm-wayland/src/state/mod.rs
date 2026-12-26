@@ -666,12 +666,11 @@ pub struct State {
     pub(crate) dock_reserve: Option<(ReserveEdge, i32)>,
     pub damage: OutputDamageTracker,
     pub model: WindowModel,
-    /// Resolved blue-light intensity (0..=100). The compositor has no output gamma ramp through
-    /// Smithay, so it paints the shared amber veil at this strength; see `flamewm_api::blue_light`.
+    /// Resolved blue-light intensity (0..=100).
     pub blue_light_intensity: u8,
-    /// Set per paint when every warm output takes the hardware gamma table (V16-121 stage 3); the
-    /// shared veil element is then not built. Always false with `FLAMEWM_GAMMA_LUT=0`.
-    pub blue_light_veil_suppressed: bool,
+    /// Outputs currently using a hardware gamma table. Other outputs need the software veil.
+    /// The DRM backend updates this before building each frame.
+    pub blue_light_lut_outputs: Vec<Output>,
     /// Smithay toplevels keyed by the model identifier.
     pub toplevels: Vec<(WindowId, ToplevelSurface)>,
     /// Layer-shell surfaces created and not yet destroyed, mapped or not (for the per-client cap).
@@ -913,7 +912,35 @@ pub struct State {
     pub(crate) drm_syncobj_device: Option<smithay::backend::drm::DrmDeviceFd>,
 }
 
+fn blue_light_veil_required<T: PartialEq>(intensity: u8, lut_outputs: &[T], output: &T) -> bool {
+    intensity > 0 && !lut_outputs.contains(output)
+}
+
+#[cfg(test)]
+mod blue_light_tests {
+    use super::blue_light_veil_required;
+
+    #[test]
+    fn mixed_outputs_never_receive_both_lut_and_veil() {
+        let mut lut_outputs = vec!["HDMI-A-1"];
+        assert!(!blue_light_veil_required(100, &lut_outputs, &"HDMI-A-1"));
+        assert!(blue_light_veil_required(100, &lut_outputs, &"VGA-1"));
+        lut_outputs.clear();
+        assert!(blue_light_veil_required(100, &lut_outputs, &"HDMI-A-1"));
+        assert!(!blue_light_veil_required(0, &lut_outputs, &"HDMI-A-1"));
+    }
+}
+
 impl State {
+    /// Whether this output needs a software tint for the current intensity.
+    pub(crate) fn blue_light_veil_for(&self, output: &Output) -> bool {
+        blue_light_veil_required(
+            self.blue_light_intensity,
+            &self.blue_light_lut_outputs,
+            output,
+        )
+    }
+
     pub fn new(
         display: DisplayHandle,
         loop_signal: LoopSignal,
@@ -1028,7 +1055,7 @@ impl State {
             damage,
             model,
             blue_light_intensity: 0,
-            blue_light_veil_suppressed: false,
+            blue_light_lut_outputs: Vec::new(),
             toplevels: Vec::new(),
             layer_surfaces: Vec::new(),
             surface_window_cache: RefCell::default(),

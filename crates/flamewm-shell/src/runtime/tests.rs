@@ -1198,6 +1198,40 @@ fn workspace_context_menu_opens_for_the_cell_workspace_only() {
     assert!(runtime.controls.is_empty(), "empty cell opens nothing");
 }
 
+// REGRESSION: secondary clicks must retain the one-based pager cell ID all
+// the way to the removal request. Cells are column-major in the markup.
+#[test]
+fn workspace_context_remove_targets_the_clicked_cell() {
+    let snapshot = ShellSnapshot {
+        workspaces: Some(workspace_snapshot(6, 0)),
+        ..ShellSnapshot::default()
+    };
+    let mut runtime = ShellRuntime::new(snapshot);
+    for (cell, index) in [(1, 0), (2, 3), (3, 1), (4, 4), (5, 2), (6, 5)] {
+        for action in [format!("workspace.{cell}"), format!("workspace-{cell}")] {
+            let parsed = crate::taskbar::workspaces::cell_from_action(&action).unwrap();
+            runtime.open_workspace_context_at_cell(parsed, None);
+            let Some(ShellControl::OpenContextMenu(menu)) = runtime.controls.front() else {
+                panic!("expected workspace menu for {action}");
+            };
+            assert_eq!(menu.kind, ContextMenuKind::Workspace { index });
+            assert_eq!(
+                runtime.context_menu_request_for_action("workspace.menu.remove", Some(menu)),
+                Some(ControlRequest::RemoveWorkspace {
+                    index,
+                    expected_revision: 1,
+                }),
+                "{action}"
+            );
+            runtime.controls.clear();
+        }
+    }
+    assert_eq!(
+        crate::taskbar::workspaces::cell_from_action("workspace.menu.remove"),
+        None
+    );
+}
+
 #[test]
 fn task_slot_context_menu_follows_the_shown_panel_output() {
     let mut runtime = ShellRuntime::new(task_slot_snapshot(&["B", "B"]));

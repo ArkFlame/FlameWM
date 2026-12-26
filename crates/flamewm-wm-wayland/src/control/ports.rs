@@ -215,6 +215,10 @@ impl DisplayPort for WaylandDesktop {
         self.finish_arrangement(transaction, false)
     }
 
+    fn discard_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
+        self.discard_arrangement(transaction)
+    }
+
     fn apply_topology(&mut self, change: &TopologyChange) -> FlameResult<TransactionId> {
         match change {
             TopologyChange::SetArrangement(placements) => self.begin_arrangement(placements),

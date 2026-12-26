@@ -333,8 +333,9 @@ fn lsblk_query_asks_for_partition_identity_columns() {
         "TYPE",
         "TRAN",
         "RM",
+        "HOTPLUG",
         "PARTTYPE",
-        "PARTFLAGS",
+        "MAJ:MIN",
     ] {
         assert!(
             LSBLK_COLUMNS.split(',').any(|name| name == column),
@@ -380,8 +381,9 @@ fn firmware_recovery_and_container_partitions_are_rejected_by_partition_type() {
 }
 
 #[test]
-fn boot_attribute_flags_and_reserved_labels_are_rejected() {
-    // PARTFLAGS bit 2 marks a GPT legacy-BIOS-bootable partition; 0x80 is the MBR active flag.
+fn boot_flags_do_not_hide_data_partitions_but_reserved_labels_do() {
+    // The MBR active flag (0x80) and the GPT legacy-BIOS bit (0x4) are boot hints, not firmware
+    // identity: data partitions carry them too, so only the type and the reserved labels decide.
     let sample = r#"{"blockdevices":[
         {"name":"sda","type":"disk","children":[
             {"name":"sda1","fstype":"ext4","label":"","size":1073741824,"type":"part","partflags":"0x4"},
@@ -390,26 +392,68 @@ fn boot_attribute_flags_and_reserved_labels_are_rejected() {
             {"name":"sda4","fstype":"ntfs","label":"System Reserved","size":1073741824,"type":"part"},
             {"name":"sda5","fstype":"ntfs","label":"Media","size":1073741824,"type":"part","partflags":"0x8000000000000000"},
             {"name":"sda6","fstype":"ext4","label":"Work","size":1073741824,"type":"part","parttype":"0x83"}]}]}"#;
+    let names: Vec<String> = parse_lsblk(sample)
+        .into_iter()
+        .map(|device| device.device)
+        .collect();
+    assert_eq!(names, ["/dev/sda1", "/dev/sda2", "/dev/sda5", "/dev/sda6"]);
+}
+
+/// The SD card of the Ventoy layout as lsblk reports it: an MBR disk with the exFAT data partition
+/// (`0x7`, active flag set) and the VTOYEFI helper (`0xef`). The card is `TRAN=mmc` with `RM=0`.
+const VENTOY_SD_LSBLK: &str = r#"{"blockdevices":[
+    {"name":"mmcblk0","maj:min":"179:0","type":"disk","tran":"mmc","rm":false,"hotplug":true,"pttype":"dos",
+     "children":[
+        {"name":"mmcblk0p1","maj:min":"179:1","fstype":"exfat","label":"Sandisk","size":127830851584,"type":"part",
+         "tran":"mmc","rm":false,"hotplug":true,"parttype":"0x7","partflags":"0x80","mountpoint":null},
+        {"name":"mmcblk0p2","maj:min":"179:2","fstype":"vfat","label":"VTOYEFI","size":33554432,"type":"part",
+         "tran":"mmc","rm":false,"hotplug":true,"parttype":"0xef","mountpoint":null}]}]}"#;
+
+#[test]
+fn ventoy_sd_card_lists_the_data_partition_and_hides_the_efi_helper() {
+    assert_eq!(
+        parse_lsblk(VENTOY_SD_LSBLK),
+        vec![BlockDevice {
+            device: "/dev/mmcblk0p1".into(),
+            label: "Sandisk".into(),
+            removable: true
+        }]
+    );
+}
+
+#[test]
+fn udisks_hint_hides_helper_partitions_that_the_type_rules_would_miss() {
+    // A helper partition with no ESP type and no reserved label is hidden only by udisks2's verdict.
+    let sample = r#"{"blockdevices":[
+        {"name":"sdc","type":"disk","rm":true,"children":[
+            {"name":"sdc1","maj:min":"8:33","type":"part","fstype":"vfat","label":"HELPER","size":134217728,"parttype":"0x0c"},
+            {"name":"sdc2","maj:min":"8:34","type":"part","fstype":"exfat","label":"Data","size":67108864000,"parttype":"0x07"}]}]}"#;
+    assert_eq!(parse_lsblk(sample).len(), 2);
+    let hidden = parse_lsblk_with(sample, |maj_min| maj_min == "8:33");
+    assert_eq!(
+        hidden,
+        vec![BlockDevice {
+            device: "/dev/sdc2".into(),
+            label: "Data".into(),
+            removable: true
+        }]
+    );
+}
+
+#[test]
+fn internal_sata_partitions_are_not_removable_media() {
+    // HOTPLUG=0 and RM=0 on SATA: listed with the drive glyph, never as removable media.
+    let sample = r#"{"blockdevices":[
+        {"name":"sdb","type":"disk","tran":"sata","rm":false,"hotplug":false,"children":[
+            {"name":"sdb1","type":"part","fstype":"ext4","label":"Spare","size":500000000000,"tran":"sata","rm":false,"hotplug":false}]}]}"#;
     assert_eq!(
         parse_lsblk(sample),
-        vec![
-            BlockDevice {
-                device: "/dev/sda5".into(),
-                label: "Media".into(),
-                removable: false
-            },
-            BlockDevice {
-                device: "/dev/sda6".into(),
-                label: "Work".into(),
-                removable: false
-            },
-        ]
+        vec![BlockDevice {
+            device: "/dev/sdb1".into(),
+            label: "Spare".into(),
+            removable: false
+        }]
     );
-    assert_eq!(
-        part_flags_bits("0x8000000000000000"),
-        Some(0x8000_0000_0000_0000)
-    );
-    assert_eq!(part_flags_bits("garbage"), None);
 }
 
 #[test]

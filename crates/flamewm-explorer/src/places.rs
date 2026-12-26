@@ -2,8 +2,8 @@
 //! removable devices from mountinfo + sysfs, and `UDisks2` mount/unmount/eject via `udisksctl`.
 pub use flamewm_integrations_linux::removable_mounts::udisks_action;
 use flamewm_integrations_linux::removable_mounts::{
-    self, by_uuid_dir, is_removable_in, mounted_block_devices, run_bounded, unescape_mount,
-    uuid_blocks, valid_device_path,
+    self, by_uuid_dir, is_removable_in, mounted_block_devices, run_bounded, udev_data_dir,
+    udisks_ignored_in, unescape_mount, uuid_blocks, valid_device_path,
 };
 use std::fs;
 use std::io::{self, Write};
@@ -197,8 +197,9 @@ pub struct BlockDevice {
     pub device: String,
     /// Filesystem label, or the kernel name when the filesystem has none.
     pub label: String,
-    /// True when `lsblk` marks the drive (or its transport) removable. An internal data partition is
-    /// listed but is not removable media, so the sidebar does not present it as one.
+    /// True when `lsblk` marks the drive removable: the `RM` flag, a hotplug bus or an MMC transport
+    /// (SD cards). An internal data partition is listed but is not removable media, so the sidebar
+    /// does not present it as one.
     pub removable: bool,
 }
 
@@ -378,10 +379,11 @@ impl JsonParser<'_> {
 const MIN_DEVICE_BYTES: f64 = (64u64 << 20) as f64;
 
 /// `lsblk` columns. Beyond the base set this asks for the identity columns that decide whether a
-/// partition is user storage: `TYPE`/`TRAN`/`RM` describe the device, and `PARTTYPE`/`PARTFLAGS`
-/// carry the partition-table identity (GPT type GUID or MBR type byte, plus the attribute flags) so a
-/// firmware or recovery partition is rejected by what it *is*, not only by what it is labelled.
-pub const LSBLK_COLUMNS: &str = "NAME,FSTYPE,MOUNTPOINT,LABEL,SIZE,TYPE,TRAN,RM,PARTTYPE,PARTFLAGS";
+/// partition is user storage: `TYPE`/`TRAN`/`RM`/`HOTPLUG` describe the device, `PARTTYPE` carries the
+/// partition-table identity (GPT type GUID or MBR type byte) so a firmware or recovery partition is
+/// rejected by what it *is*, and `MAJ:MIN` names the udev record that udisks2 annotates.
+pub const LSBLK_COLUMNS: &str =
+    "NAME,FSTYPE,MOUNTPOINT,LABEL,SIZE,TYPE,TRAN,RM,HOTPLUG,PARTTYPE,MAJ:MIN";
 /// Columns every lsblk since 2.2x understands; used when the extended query is rejected.
 pub const LSBLK_COLUMNS_LEGACY: &str = "NAME,FSTYPE,MOUNTPOINT,LABEL,SIZE";
 
@@ -436,15 +438,17 @@ const SYSTEM_PART_LABELS: [&str; 6] = [
 /// removable media, whatever its other partitions look like.
 const BOOT_MOUNT_POINTS: [&str; 4] = ["/boot", "/boot/efi", "/boot/efi2", "/efi"];
 
-/// A GPT attribute flag with this bit set marks a "legacy BIOS bootable" partition.
-const GPT_BIOS_BOOT_FLAG: u64 = 0x4;
-/// The MBR "active/boot" indicator as `lsblk` reports it in `PARTFLAGS`.
-const MBR_BOOT_FLAG: u64 = 0x80;
-
 /// Unmounted filesystems from `lsblk -J` output, on internal and removable disks alike. Partitions are listed one
 /// by one; a disk without partitions is listed itself. Mounted, swap, encryption/RAID/LVM members, unformatted,
 /// tiny nodes, firmware/recovery partitions and disks that hold the boot chain are skipped.
+#[must_use]
 pub fn parse_lsblk(text: &str) -> Vec<BlockDevice> {
+    parse_lsblk_with(text, |_| false)
+}
+
+/// [`parse_lsblk`] with udisks2's verdict on each node. `udisks_hidden` gets the node's `MAJ:MIN`
+/// (`179:2`) and answers true when udisks2 hides it (`UDISKS_IGNORE`, Solid's `HintIgnore`).
+pub fn parse_lsblk_with(text: &str, udisks_hidden: impl Fn(&str) -> bool) -> Vec<BlockDevice> {
     let Some(root) = Json::parse(text) else {
         return Vec::new();
     };
@@ -462,24 +466,28 @@ pub fn parse_lsblk(text: &str) -> Vec<BlockDevice> {
             partitions.iter().collect()
         };
         let disk_removable = node_removable(disk);
-        out.extend(
-            nodes
-                .into_iter()
-                .filter_map(|node| unmounted_filesystem(node, disk_removable)),
-        );
+        out.extend(nodes.into_iter().filter_map(|node| {
+            let hidden = udisks_hidden(node_text(node, "maj:min"));
+            unmounted_filesystem(node, disk_removable, hidden)
+        }));
     }
     out
 }
 
-/// True when `lsblk` marks a node removable, either as a boolean, a `"1"`/`"0"` string or a number.
+/// True when `lsblk` marks a node as removable media. The `RM` flag, or a hotplug bus, counts: SD and
+/// MMC cards (`TRAN=mmc`) report `RM=0` and are removable. Older lsblk without `RM` falls back to USB.
 fn node_removable(node: &Json) -> bool {
-    match node.get("rm") {
-        Some(Json::Bool(removable)) => *removable,
-        Some(Json::Str(value)) => matches!(value.as_str(), "1" | "true"),
-        Some(Json::Num(value)) => *value != 0.0,
-        // Older lsblk without RM: a USB transport is removable media.
-        _ => node_text(node, "tran").eq_ignore_ascii_case("usb"),
-    }
+    let flag = |value: &Json| match value {
+        Json::Bool(removable) => *removable,
+        Json::Str(text) => matches!(text.as_str(), "1" | "true"),
+        Json::Num(number) => *number != 0.0,
+        Json::Null | Json::Arr(_) | Json::Obj(_) => false,
+    };
+    let transport = node_text(node, "tran");
+    let removable_flag = node
+        .get("rm")
+        .map_or_else(|| transport.eq_ignore_ascii_case("usb"), flag);
+    removable_flag || node.get("hotplug").is_some_and(flag) || transport.eq_ignore_ascii_case("mmc")
 }
 
 /// Text value of a JSON object key, or `""` when it is absent or not a string.
@@ -522,28 +530,16 @@ fn holds_boot_mount(disk: &Json, partitions: &[Json]) -> bool {
     own.into_iter().chain(children).any(is_boot_mount)
 }
 
-/// Parses a `PARTFLAGS` hex value (`0x80`, `0x4`, `0x8000000000000000`) into its bits.
-fn part_flags_bits(flags: &str) -> Option<u64> {
-    let hex = flags
-        .trim()
-        .strip_prefix("0x")
-        .or_else(|| flags.trim().strip_prefix("0X"))?;
-    u64::from_str_radix(hex, 16).ok()
-}
-
 /// True for a partition that is firmware, recovery, swap or a container member by partition-table
-/// identity: type GUID, MBR type byte, boot attribute or a reserved-type label.
+/// identity (type GUID or MBR type byte) or by a reserved-type label. Boot attribute flags are not
+/// consulted: the MBR active flag is set on ordinary data partitions (Ventoy's exFAT partition
+/// carries `0x80`), and udisks2 decides on the type, not the flag.
 fn is_system_partition(node: &Json) -> bool {
     let part_type = node_text(node, "parttype");
     if SYSTEM_PART_TYPES
         .iter()
         .chain(SYSTEM_PART_TYPES_MBR.iter())
         .any(|known| part_type.eq_ignore_ascii_case(known))
-    {
-        return true;
-    }
-    if let Some(bits) = part_flags_bits(node_text(node, "partflags"))
-        && (bits & GPT_BIOS_BOOT_FLAG != 0 || bits == MBR_BOOT_FLAG)
     {
         return true;
     }
@@ -562,7 +558,11 @@ fn is_mapped_device(name: &str) -> bool {
         || name.starts_with("drbd")
 }
 
-fn unmounted_filesystem(node: &Json, disk_removable: bool) -> Option<BlockDevice> {
+fn unmounted_filesystem(
+    node: &Json,
+    disk_removable: bool,
+    hidden_by_udisks: bool,
+) -> Option<BlockDevice> {
     let name = node.get("name")?.text()?;
     // Device-mapper/MD nodes are assembled volumes, not a partition of a drive to offer or eject.
     if is_mapped_device(name) {
@@ -600,9 +600,9 @@ fn unmounted_filesystem(node: &Json, disk_removable: bool) -> Option<BlockDevice
     if size.is_some_and(|bytes| bytes < MIN_DEVICE_BYTES) {
         return None;
     }
-    // Firmware, recovery, swap and container partitions are identified by their partition type,
-    // MBR type byte and boot/read-only flags before any label is considered.
-    if is_system_partition(node) {
+    // udisks2 hides its helper partitions (ESP, VTOYEFI) with HintIgnore; the type and label rules
+    // below cover the same partitions when udev has not annotated the device.
+    if hidden_by_udisks || is_system_partition(node) {
         return None;
     }
     let mounted = !mount_points(node).is_empty();
@@ -654,7 +654,8 @@ pub fn unmounted_devices() -> Option<Vec<BlockDevice>> {
         Err(LsblkFailure::Rejected) => lsblk_output(LSBLK_COLUMNS_LEGACY).ok(),
         Err(LsblkFailure::Unavailable) => None,
     };
-    text.map(|text| parse_lsblk(&text))
+    let udev = udev_data_dir();
+    text.map(|text| parse_lsblk_with(&text, |maj_min| udisks_ignored_in(&udev, maj_min)))
 }
 
 fn lsblk_output(columns: &str) -> Result<String, LsblkFailure> {
