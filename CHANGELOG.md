@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Explorer: holding Shift while the context menu is open turns "Move to Trash" into "Delete permanently" (live, and when the menu opens with Shift held); the click asks the same confirmation as Shift+Delete.
+
 ## 0.2.72
 
 - The battery percentage is hidden when the battery is full or not charging (on by default; Settings, Taskbar).

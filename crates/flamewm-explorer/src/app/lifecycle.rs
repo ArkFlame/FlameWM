@@ -129,6 +129,7 @@ impl ExplorerApp {
             device_watch: None,
             context_place: None,
             context_field: false,
+            menu_shift: Default::default(),
             field_drag: false,
             field_click: None,
             trash_base,
@@ -208,6 +209,10 @@ impl ExplorerApp {
     pub(crate) fn focus_lost(&mut self) {
         if self.rubber.take().is_some() {
             self.model.tab_mut().band_cancel();
+        }
+        // The Shift release may have happened while another window had focus: count Shift as up.
+        if self.menu_shift.focus_lost() {
+            super::projection::note_state_change();
         }
     }
     /// Relists once for every directory change deferred by a cover, a running job, an open dialog or a

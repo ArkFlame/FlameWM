@@ -333,7 +333,10 @@ impl ExplorerApp {
             self.context = None;
             return;
         }
-        if self.busy && ["paste", "duplicate", "trash", "newfolder", "rename"].contains(&cmd) {
+        if self.busy
+            && ["paste", "duplicate", "trash", "delete_permanent", "newfolder", "rename"]
+                .contains(&cmd)
+        {
             self.model.status = "File operation already in progress".into();
             self.context = None;
             return;
@@ -449,6 +452,8 @@ impl ExplorerApp {
                 }
             }
             "trash" => self.request_trash(paths),
+            // The Move to Trash row while Shift is held: the same confirmation as Shift+Delete.
+            "delete_permanent" => self.confirm_delete(),
             "terminal" => {
                 let directory = self.target_directory();
                 self.spawn_terminal(directory);
