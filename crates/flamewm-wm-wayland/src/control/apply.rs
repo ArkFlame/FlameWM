@@ -46,7 +46,7 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
         Command::LaunchApplication(launch) => state.spawn_application(&launch),
         Command::SwitchWorkspace(index) => {
             if state.model.switch_workspace(index) {
-                state.refocus();
+                state.refocus_holding_grab();
             }
         }
         Command::MoveToWorkspace(id, target) => {

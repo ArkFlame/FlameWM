@@ -487,7 +487,8 @@ pub(super) fn project_panel_scoped_reporting(
             &mut icon_cache.tray,
         )?;
     }
-    if scope.task_slots && scope.pager && scope.tray && scope.geometry {
+    // Every geometry pass can follow a rebuild from the template, which leaves the clock blank.
+    if scope.geometry {
         crate::projection::project_clock(document)?;
     }
     Ok(scope.task_slots || scope.pager || scope.geometry || tray_changed)
@@ -497,6 +498,21 @@ pub(super) fn project_panel_scoped_reporting(
 mod tests {
     use super::*;
     use crate::async_projection::tests::*;
+
+    // REGRESSION: a panel rebuilt when a screen returns gets a geometry pass, not a full one. The
+    // minute tick writes only the time, so the date stayed blank until the next midnight.
+    #[test]
+    fn geometry_scope_fills_the_clock_date() {
+        use crate::runtime::ChangedDomains;
+        let _guard = icon_test_lock().lock();
+        let snapshot = ShellSnapshot::default();
+        let changed = ChangedDomains {
+            panels: true,
+            ..ChangedDomains::default()
+        };
+        let doc = project_changed(PanelView::first(&snapshot), changed);
+        assert!(doc.texts.contains_key("clock-date"), "date written");
+    }
 
     #[test]
     fn windows_scope_projects_task_slots_only() {
@@ -829,10 +845,13 @@ mod tests {
             doc.visible.contains_key("workspace-1"),
             "geometry owns pager count"
         );
-        // The only label geometry owns is the "+N" overflow count, derived from the slot split.
+        // Geometry owns the "+N" overflow count and refills the clock, which a rebuild blanks.
         assert!(
-            doc.texts.keys().all(|key| key == "task-overflow-label"),
-            "geometry writes only the overflow count label: {:?}",
+            doc.texts.keys().all(|key| matches!(
+                key.as_str(),
+                "task-overflow-label" | "clock-time" | "clock-date"
+            )),
+            "geometry writes only the overflow count and clock: {:?}",
             doc.texts.keys().collect::<Vec<_>>()
         );
         assert!(doc.images.is_empty(), "geometry writes no icons");

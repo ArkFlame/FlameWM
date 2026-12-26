@@ -980,6 +980,12 @@ fn output_scene_origin(rect: crate::model::Rect, scale: f64) -> Point<i32, Physi
     render::physical_point(rect.x, rect.y, scale)
 }
 
+/// [`output_scene_origin`] of the primary output, when it is not at the layout's top-left.
+fn primary_scene_origin(state: &State) -> Option<Point<i32, Physical>> {
+    let origin = output_scene_origin(state.output_rect(), state.output_scale());
+    (origin.x != 0 || origin.y != 0).then_some(origin)
+}
+
 /// Move a layout-space element into the framebuffer coordinates of one output.
 fn output_scene_element<E: smithay::backend::renderer::element::Element>(
     element: E,
@@ -3818,14 +3824,31 @@ impl Drm {
         // Screencopy readback shares the frame's elements; it runs before the dump so a dump
         // request and a capture of the same frame see identical pixels.
         let primary_output = state.output.clone();
-        render::serve_screencopy_frame(
-            state,
-            &mut self.renderer,
-            &primary_output,
-            elements,
-            scene.cursor_len,
-            output_size,
-        );
+        // What the main screen shows, in its own framebuffer coordinates (see the draw pass).
+        let shifted: Option<Vec<_>> = primary_scene_origin(state).map(|origin| {
+            elements
+                .iter()
+                .map(|element| output_scene_element(element, origin))
+                .collect()
+        });
+        match &shifted {
+            None => render::serve_screencopy_frame(
+                state,
+                &mut self.renderer,
+                &primary_output,
+                elements,
+                scene.cursor_len,
+                output_size,
+            ),
+            Some(local) => render::serve_screencopy_frame(
+                state,
+                &mut self.renderer,
+                &primary_output,
+                local,
+                scene.cursor_len,
+                output_size,
+            ),
+        }
         render::serve_switcher_thumbs(state, &mut self.renderer);
 
         // `FLAMEWM_WAYLAND_DUMP`: one readback of the primary output. Taking the path makes a set
@@ -3836,7 +3859,15 @@ impl Drm {
                 flamewm_api::diag_eprintln!("flamewm-wayland: dump skipped: no output surface");
                 return;
             };
-            match render::dump_offscreen(&mut self.renderer, &first.output, elements, size, &path) {
+            let dumped = match &shifted {
+                None => {
+                    render::dump_offscreen(&mut self.renderer, &first.output, elements, size, &path)
+                }
+                Some(local) => {
+                    render::dump_offscreen(&mut self.renderer, &first.output, local, size, &path)
+                }
+            };
+            match dumped {
                 Ok(()) => {
                     state.dumped = true;
                     if state.exit_after_dump {
@@ -4775,7 +4806,18 @@ impl Drm {
                     // Lock elements are already output-local and use the output's own scale.
                     render_and_record!(&mut self.renderer, lock);
                 } else if out.output == state.output {
-                    render_and_record!(&mut self.renderer, elements);
+                    match primary_scene_origin(state) {
+                        None => render_and_record!(&mut self.renderer, elements),
+                        // A layout with another screen higher or further left puts this one away from
+                        // the top-left: its picture must not move with it.
+                        Some(origin) => {
+                            let local: Vec<_> = elements
+                                .iter()
+                                .map(|element| output_scene_element(element, origin))
+                                .collect();
+                            render_and_record!(&mut self.renderer, &local);
+                        }
+                    }
                 } else {
                     // The retained scene belongs to the primary output. A secondary has its own
                     // layer map, fullscreen visibility and scale, so build it for this output.

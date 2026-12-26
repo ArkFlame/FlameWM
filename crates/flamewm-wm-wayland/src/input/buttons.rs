@@ -177,7 +177,8 @@ impl State {
             }) = self.grab
             {
                 // Explicit desktop switches leave the window on its source until release.
-                // Edge crossings already transfer it, so this is a no-op for that path.
+                // The same holds for an edge crossing: this is the only place the window moves.
+                let mut switched = false;
                 if let Some(target) = self.model.get(id).and_then(|window| {
                     flamewm_window_core::desktop_edge::release_workspace(
                         window.workspace,
@@ -185,6 +186,7 @@ impl State {
                         activated,
                     )
                 }) {
+                    switched = true;
                     self.model.move_to_workspace(id, target);
                     self.set_focus(Some(id));
                 }
@@ -198,7 +200,7 @@ impl State {
                 // A touchpad tap drifts: a release inside the double-click slop is a click, and
                 // a release that completes a double click wins over an activated move. Only a
                 // release beyond the slop moves the window.
-                let dragged = !within_double_click_slop(pointer, release);
+                let dragged = switched || !within_double_click_slop(pointer, release);
                 let completes = titlebar
                     && completes_double_click(
                         self.last_title_click,
