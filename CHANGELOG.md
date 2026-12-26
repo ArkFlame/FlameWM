@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Fixed: moving, hiding or focusing a window waited for the client's next commit before repainting, so the old place could stay on screen until the client answered (up to 150 ms). Those changes now repaint at once.
+
 ## 0.2.70
 
 - The taskbar volume icon follows the level: muted, low, medium and high.
