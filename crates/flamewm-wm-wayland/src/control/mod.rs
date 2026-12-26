@@ -32,7 +32,10 @@ use flamewm_api::ports::{
 use flamewm_api::resource_status::StatusPublisher;
 use flamewm_api::session::{SessionAction, SessionCapabilities};
 use flamewm_api::shortcuts::KeyBinding;
-use flamewm_api::system::{AudioSnapshot, ServiceAvailability, SystemAction, SystemSnapshot};
+use flamewm_api::system::{
+    AudioSnapshot, OutputBrightnessLevel, OutputBrightnessSnapshot, ServiceAvailability, SystemAction,
+    SystemSnapshot,
+};
 use flamewm_api::window::{WindowSnapshot, WindowState};
 use flamewm_api::workspace::{WorkspacePlan, WorkspacePlanKind, WorkspaceSnapshot};
 use flamewm_api::{
@@ -108,6 +111,10 @@ pub struct Mirror {
     pub pointer: (i32, i32),
     /// Titles and app ids are redacted from published snapshots while the session is locked.
     pub session_locked: bool,
+    /// Revision of the stored output brightness levels; a key press rebuilds the mirror on it.
+    pub output_brightness_revision: u64,
+    /// Brightness of each non-panel output, for the system snapshot.
+    pub output_levels: Vec<OutputBrightnessLevel>,
 }
 
 impl Mirror {

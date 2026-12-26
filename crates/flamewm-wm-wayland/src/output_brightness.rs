@@ -26,6 +26,8 @@ pub struct OutputBrightness {
     ddc: Option<DdcWriter>,
     /// DDC bus per connector, resolved on first use. `None` records that the output has no DDC link.
     buses: BTreeMap<String, Option<u32>>,
+    /// Advances on every stored level change. The control mirror rebuilds its level list on it.
+    revision: u64,
 }
 
 impl OutputBrightness {
@@ -44,6 +46,7 @@ impl OutputBrightness {
             path,
             ddc,
             buses: BTreeMap::new(),
+            revision: 0,
         }
     }
 
@@ -82,12 +85,22 @@ impl OutputBrightness {
     pub fn step(&mut self, connector: &str, up: bool) -> u8 {
         let percent = step_percent(self.store.level(connector), up);
         if self.store.set(connector, percent) {
+            self.revision += 1;
             self.persist();
         }
         if let (Some(bus), Some(ddc)) = (self.bus(connector), self.ddc.as_ref()) {
             ddc.submit(bus, percent);
         }
         percent
+    }
+
+    /// Stored level of `connector`, 100 when none was ever set.
+    pub fn level(&self, connector: &str) -> u8 {
+        self.store.level(connector)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     fn persist(&self) {
