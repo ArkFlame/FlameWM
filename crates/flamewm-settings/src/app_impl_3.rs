@@ -154,7 +154,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // The selected monitor is already highlighted in the canvas. Only show feedback
         // while a drag needs it, such as a blocked drop or a snap target.
         document.visible("display-canvas-status", self.canvas_hint.is_some())?;
-        document.text("display-canvas-status", self.canvas_hint.clone().unwrap_or_default())
+        document.text(
+            "display-canvas-status",
+            self.canvas_hint.clone().unwrap_or_default(),
+        )
     }
 
     /// The selected output's connector when its brightness is software-controlled. A panel answers

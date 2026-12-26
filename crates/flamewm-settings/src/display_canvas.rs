@@ -489,7 +489,6 @@ mod tests {
             Rect::new(1920, 0, 1280, 720)
         );
     }
-
 }
 
 #[cfg(test)]

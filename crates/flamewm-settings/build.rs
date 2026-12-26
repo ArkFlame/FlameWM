@@ -59,10 +59,16 @@ fn main() {
     fs::create_dir_all(&staged_assets).expect("create staged settings assets");
     fs::copy(&ui, staged_ui.join("settings.html")).expect("stage settings UI");
     fs::copy(&css, staged_ui.join("settings.css")).expect("stage settings CSS");
-    fs::copy(&confirmation_ui, staged_ui.join("display-confirmation.html"))
-        .expect("stage display confirmation UI");
-    fs::copy(&confirmation_css, staged_ui.join("display-confirmation.css"))
-        .expect("stage display confirmation CSS");
+    fs::copy(
+        &confirmation_ui,
+        staged_ui.join("display-confirmation.html"),
+    )
+    .expect("stage display confirmation UI");
+    fs::copy(
+        &confirmation_css,
+        staged_ui.join("display-confirmation.css"),
+    )
+    .expect("stage display confirmation CSS");
     fs::copy(
         root.join("ui/settings-accessibility.css"),
         staged_ui.join("settings-accessibility.css"),
