@@ -182,10 +182,10 @@ pub(crate) fn ring_fast() -> bool {
 }
 
 /// Whether the next paint must be a full scene paint. Only the cursor-slice ring needs a scrub:
-/// it can leave a ghost edge once it is hidden or a paint that showed it was deferred. The
-/// kill-switch ring lives in the scene, so every change already repaints it.
-pub(crate) const fn scrub_due(fast: bool, ring_ended: bool, deferred_while_visible: bool) -> bool {
-    fast && (ring_ended || deferred_while_visible)
+/// it can leave a ghost edge once it is hidden. The kill-switch ring lives in the scene, so every
+/// change already repaints it.
+pub(crate) const fn scrub_due(fast: bool, ring_ended: bool) -> bool {
+    fast && ring_ended
 }
 
 /// One exact-path strip: a buffer positioned from the ring's origin.
@@ -499,18 +499,13 @@ impl SnapPreview {
         self.scrub_owed = false;
     }
 
-    /// Called when a paint that showed the ring was deferred: the next paint must be full.
-    pub fn defer_scrub(&mut self) {
-        self.scrub_owed |= scrub_due(self.fast, false, self.is_visible());
-    }
-
     /// Hides the preview while retaining its bounded paint cache for the next show. A fast ring
     /// that ends owes one full scrub paint so no ghost edge survives in the cursor-only frames.
     pub fn hide(&mut self) -> bool {
         if self.shown.take().is_none() {
             return false;
         }
-        self.scrub_owed |= scrub_due(self.fast, true, false);
+        self.scrub_owed |= scrub_due(self.fast, true);
         true
     }
 
@@ -773,17 +768,10 @@ mod tests {
     }
 
     #[test]
-    fn scrub_is_owed_only_by_a_fast_ring_ending_or_deferring() {
-        assert!(scrub_due(true, true, false), "a fast ring ending scrubs");
-        assert!(
-            scrub_due(true, false, true),
-            "a deferred visible paint scrubs"
-        );
-        assert!(!scrub_due(true, false, false));
-        assert!(
-            !scrub_due(false, true, true),
-            "the kill switch never scrubs"
-        );
+    fn scrub_is_owed_only_by_a_fast_ring_ending() {
+        assert!(scrub_due(true, true), "a fast ring ending scrubs");
+        assert!(!scrub_due(true, false));
+        assert!(!scrub_due(false, true), "the kill switch never scrubs");
     }
 
     #[test]
@@ -803,32 +791,6 @@ mod tests {
             "hiding again changes nothing and owes nothing"
         );
         assert!(!preview.scrub_owed());
-    }
-
-    #[test]
-    fn kill_switch_ring_never_owes_a_scrub() {
-        let mut preview = SnapPreview {
-            fast: false,
-            ..SnapPreview::default()
-        };
-        preview.show(FRAME);
-        preview.hide();
-        preview.show(FRAME);
-        preview.defer_scrub();
-        assert!(!preview.scrub_owed());
-    }
-
-    #[test]
-    fn deferred_visible_paint_owes_a_scrub() {
-        let mut preview = SnapPreview {
-            fast: true,
-            ..SnapPreview::default()
-        };
-        preview.defer_scrub();
-        assert!(!preview.scrub_owed(), "nothing visible, nothing to scrub");
-        preview.show(FRAME);
-        preview.defer_scrub();
-        assert!(preview.scrub_owed());
     }
 
     #[test]

@@ -16,6 +16,7 @@ path = "src/main.rs"
 flamewm-api = { path = "../flamewm-api" }
 flamewm-integrations-linux = { path = "../flamewm-integrations-linux", features = ["pulse-audio"] }
 flamewm-equalizer = { path = "../flamewm-equalizer" }
+inotify = { workspace = true }
 
 [lints]
 workspace = true

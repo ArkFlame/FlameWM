@@ -765,6 +765,7 @@ dependencies = [
  "flamewm-api",
  "flamewm-equalizer",
  "flamewm-integrations-linux",
+ "inotify",
 ]
 
 [[package]]

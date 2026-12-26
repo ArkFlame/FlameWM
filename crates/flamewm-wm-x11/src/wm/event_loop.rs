@@ -191,7 +191,6 @@ where
         let wait = wm.transition_wait(wait);
         let wait = wm.deferred_chrome_wait(wait);
         let wait = wm.resize_deferred_wait(wait);
-        let wait = wm.shadow_content_wait(wait);
         // One clock read for every deadline cap below instead of one per owner.
         let now = std::time::Instant::now();
         let wait = hot_corner::hot_corner_wait(wm.hot_corner.deadline, now, wait);

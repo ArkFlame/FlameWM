@@ -242,8 +242,6 @@ pub(super) struct ShadowScene {
     /// The desktop presented new pixels. Consumed by the first quiet turn, which bumps the
     /// generation so every ring is re-shaded from the new content once.
     pub(super) content_changed: bool,
-    /// When the last present-triggered refresh ran; the rate limit spaces the next one.
-    last_content_bump: Option<std::time::Instant>,
     /// Work counters; logged per change under `FLAMEWM_SHADOW_DIAG=1`.
     pub(super) stats: ShadowStats,
 }
@@ -259,47 +257,18 @@ pub(super) struct ShadowStats {
     pub(super) moved: u64,
     /// Shadows re-stacked beneath the lowest frame.
     pub(super) restacked: u64,
-    /// Present-triggered content refreshes that ran (rate-limited to `CONTENT_MIN_INTERVAL`).
+    /// Present-triggered content refreshes that ran.
     pub(super) content_refreshes: u64,
-    /// Turns a present was held back by the rate limit.
-    pub(super) content_skipped: u64,
     /// Ring re-shades timed, and their total wall time in nanoseconds.
     pub(super) reshades: u64,
     pub(super) reshade_nanos: u64,
 }
 
-/// Minimum spacing of present-triggered content refreshes: about 30 Hz per desktop.
-const CONTENT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
-
-/// What the present-triggered content policy does on one turn. The reshade trigger and the reactor
-/// wake cap both come from `content_refresh`, so a capped refresh always has a wake at its due time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContentRefresh {
-    /// Nothing pending, or frames are moving (the flag waits for the settle).
-    Idle,
-    /// Pending on a quiet turn and due: re-shade now.
-    Refresh,
-    /// Pending on a quiet turn but capped: the trailing refresh is due after this delay.
-    WaitFor(std::time::Duration),
-}
-
-fn content_refresh(
-    pending: bool,
-    quiet: bool,
-    last: Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> ContentRefresh {
-    if !pending || !quiet {
-        return ContentRefresh::Idle;
-    }
-    match last {
-        Some(at) if now.saturating_duration_since(at) < CONTENT_MIN_INTERVAL => {
-            ContentRefresh::WaitFor(
-                CONTENT_MIN_INTERVAL.saturating_sub(now.saturating_duration_since(at)),
-            )
-        }
-        _ => ContentRefresh::Refresh,
-    }
+/// Whether a present-triggered content refresh runs on this turn. Pending content waits for a quiet
+/// turn (the flag waits for the settle) and then re-shades at once: no minimum spacing, so each
+/// settled turn pays for exactly one re-shade, however soon after the last one it lands.
+fn content_refresh_due(pending: bool, quiet: bool) -> bool {
+    pending && quiet
 }
 
 /// Set once from `FLAMEWM_SHADOW_DIAG=1`; diagnostics are silent otherwise.
@@ -343,7 +312,7 @@ impl ShadowScene {
         self.advance_at(membership, backdrop, geometry, std::time::Instant::now())
     }
 
-    /// `advance` with the clock injected, so the content rate limit is testable without sleeping.
+    /// `advance` with the clock injected, so the tests need no sleep.
     fn advance_at(
         &mut self,
         membership: u64,
@@ -373,23 +342,13 @@ impl ShadowScene {
         }
         // Desktop content (widgets, wallpaper) that changed under the rings. Only a quiet turn may
         // consume it: a gesture or flight must not re-shade, and the flag waits for the settle.
-        match content_refresh(
-            self.content_changed,
-            geometry.is_some(),
-            self.last_content_bump,
-            now,
-        ) {
-            ContentRefresh::Refresh => {
-                self.content_changed = false;
-                self.last_content_bump = Some(now);
-                self.stats.content_refreshes += 1;
-                if shadow_diag_enabled() {
-                    eprintln!("flamewm: shadow content refresh stats={:?}", self.stats);
-                }
-                bump = true;
+        if content_refresh_due(self.content_changed, geometry.is_some()) {
+            self.content_changed = false;
+            self.stats.content_refreshes += 1;
+            if shadow_diag_enabled() {
+                eprintln!("flamewm: shadow content refresh stats={:?}", self.stats);
             }
-            ContentRefresh::WaitFor(_) => self.stats.content_skipped += 1,
-            ContentRefresh::Idle => {}
+            bump = true;
         }
         std::mem::swap(&mut self.dragging, &mut self.next_dragging);
         self.next_dragging.clear();
@@ -486,7 +445,7 @@ mod scratch_equivalence_tests {
 
 #[cfg(test)]
 mod content_refresh_tests {
-    use super::{CONTENT_MIN_INTERVAL, ContentRefresh, ShadowScene, content_refresh};
+    use super::{ShadowScene, content_refresh_due};
     use crate::frame::shadow::{ShadowAction, ShadowState, plan_shadow};
     use crate::geometry::Rect;
     use std::time::{Duration, Instant};
@@ -494,40 +453,14 @@ mod content_refresh_tests {
     const MS: fn(u64) -> Duration = Duration::from_millis;
 
     #[test]
-    fn idle_unless_pending_and_quiet() {
-        let t = Instant::now();
-        assert_eq!(content_refresh(false, true, None, t), ContentRefresh::Idle);
-        assert_eq!(content_refresh(true, false, None, t), ContentRefresh::Idle);
-        assert_eq!(
-            content_refresh(true, false, Some(t), t),
-            ContentRefresh::Idle
-        );
+    fn due_only_when_pending_and_quiet() {
+        assert!(!content_refresh_due(false, true));
+        assert!(!content_refresh_due(true, false));
+        assert!(content_refresh_due(true, true));
     }
 
     #[test]
-    fn trailing_refresh_is_due_exactly_at_the_cap() {
-        let t = Instant::now();
-        assert_eq!(
-            content_refresh(true, true, Some(t), t + MS(10)),
-            ContentRefresh::WaitFor(MS(23))
-        );
-        assert_eq!(
-            content_refresh(
-                true,
-                true,
-                Some(t),
-                t + CONTENT_MIN_INTERVAL.saturating_sub(MS(1))
-            ),
-            ContentRefresh::WaitFor(MS(1))
-        );
-        assert_eq!(
-            content_refresh(true, true, Some(t), t + MS(33)),
-            ContentRefresh::Refresh
-        );
-    }
-
-    #[test]
-    fn capped_present_is_refreshed_by_the_wake_at_the_cap() {
+    fn settled_presents_each_refresh_at_once_with_no_spacing() {
         let mut scene = ShadowScene::default();
         let t = Instant::now();
         let g0 = scene.advance_at(1, 2, Some(3), t);
@@ -536,21 +469,10 @@ mod content_refresh_tests {
         assert_eq!(g1, g0.wrapping_add(1));
         assert!(!scene.content_changed);
 
+        // 10 ms after the last refresh, still inside the old 33 ms window: refreshes at once.
         scene.content_changed = true;
-        let capped = scene.advance_at(1, 2, Some(3), t + MS(10));
-        assert_eq!(capped, g1, "capped present must not bump the generation");
-        assert!(
-            scene.content_changed,
-            "pending flag survives until the cap expires"
-        );
-        assert_eq!(scene.stats.content_skipped, 1);
-
-        let trailing = scene.advance_at(1, 2, Some(3), t + MS(33));
-        assert_eq!(
-            trailing,
-            g1.wrapping_add(1),
-            "trailing refresh fires at the cap"
-        );
+        let g2 = scene.advance_at(1, 2, Some(3), t + MS(10));
+        assert_eq!(g2, g1.wrapping_add(1), "a settled present is never held back");
         assert!(!scene.content_changed);
         assert_eq!(scene.stats.content_refreshes, 2);
     }
@@ -726,26 +648,6 @@ impl<C: Connection> Wm<'_, C> {
         }
         self.shadow_scene.wanted_scratch = wanted;
         Ok(())
-    }
-
-    /// Wake the reactor when a rate-limited present refresh becomes due. Only capped while the
-    /// limit holds the refresh back, so it never spins once the interval has passed.
-    pub(super) fn shadow_content_wait(
-        &self,
-        wait: Option<std::time::Duration>,
-    ) -> Option<std::time::Duration> {
-        let scene = &self.shadow_scene;
-        match content_refresh(
-            scene.content_changed,
-            !self.shadow_motion(),
-            scene.last_content_bump,
-            std::time::Instant::now(),
-        ) {
-            ContentRefresh::WaitFor(remaining) => {
-                Some(wait.map_or(remaining, |w| w.min(remaining)))
-            }
-            ContentRefresh::Idle | ContentRefresh::Refresh => wait,
-        }
     }
 
     /// Something is flying: a gesture is activated or an animation runs. Geometry is only

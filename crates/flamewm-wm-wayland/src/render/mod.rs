@@ -2028,7 +2028,7 @@ pub fn render_frame(state: &mut State) {
     // byte-identical frame. Consume the scene flag and skip that paint: every path that changes
     // pixels calls `request_paint`/`request_redraw` and sets it again. A dump arms its own scene
     // flag through `request_redraw`, and the lock screen never takes this path.
-    // A fast ring that ended or was deferred owes one full scrub paint (`snap_preview::scrub_due`).
+    // A fast ring that ended owes one full scrub paint (`snap_preview::scrub_due`).
     // Nested pointer refocus: a map, unmap, move or relayout under a still cursor re-resolves focus
     // and owes a scene paint when the hover target changed. Idle frames stop at one compare.
     if state.refocus_under_cursor() {

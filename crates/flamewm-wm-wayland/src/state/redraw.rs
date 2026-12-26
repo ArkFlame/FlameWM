@@ -583,17 +583,6 @@ impl State {
         }
     }
 
-    /// Defers a full-scene build that the tty build budget refused. The scene change stays owed
-    /// (`scene_dirty` is set again, so nothing is dropped) and the paced timer wakes the loop after
-    /// `wait` to try the build again.
-    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
-    pub(crate) fn defer_scene_build(&self, wait: Duration) {
-        self.scene_dirty.set(true);
-        note_scene_damage(SceneDamage::Full);
-        mark_scene_mixed();
-        self.arm_resize_paint_timer(wait);
-    }
-
     /// True when the host window draws the pointer itself: a named theme cursor (or none). Client
     /// cursor surfaces stay software-drawn. Pointer motion then needs no frame at all.
     pub fn host_draws_pointer_status(status: &CursorImageStatus) -> bool {
@@ -850,8 +839,8 @@ pub(crate) fn consume_scene_boundary(
 }
 
 /// Pure rule for a resize paint timer wake. Repaints only when the trailing gate slot is due
-/// (`remaining` reached zero, so `take_due` will return it) or a deferred scene build is owed
-/// (`scene_dirty`, set by `defer_scene_build`). Any other wake, such as a ticking retry while a
+/// (`remaining` reached zero, so `take_due` will return it) or a scene build is owed
+/// (`scene_dirty`: a scene change the next paint has not built). Any other wake, such as a ticking retry while a
 /// client still owes an ack, repaints nothing.
 pub(crate) fn resize_timer_repaints(remaining: Option<Duration>, scene_owed: bool) -> bool {
     scene_owed || remaining.is_some_and(|left| left.is_zero())

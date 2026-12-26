@@ -77,7 +77,7 @@ impl ShellLoop {
         if changed.panels {
             self.refresh_task_progress();
         }
-        let progress_changed = self.take_task_progress_due(now);
+        let progress_changed = self.take_task_progress_due();
         let mut projection_changed = changed;
         if progress_changed || changed.panels || changed.applications {
             projection_changed.windows = true;

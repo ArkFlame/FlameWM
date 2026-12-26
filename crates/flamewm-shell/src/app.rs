@@ -49,7 +49,6 @@ mod launcher_session;
 mod panels;
 mod polkit_session;
 mod popups;
-mod progress_gate;
 mod quick_popups;
 mod settings;
 mod slow_op;
@@ -245,8 +244,6 @@ pub(crate) struct ShellLoop {
         Option<flamewm_integrations_linux::launcher_entry::LauncherEntryProvider>,
     task_progress: Vec<flamewm_api::panels::TaskProgressEntry>,
     task_progress_pending: bool,
-    task_progress_gate: progress_gate::ProgressPaintGate,
-    task_progress_deadline: Option<Instant>,
     /// Shell-side record that the audio popup was last opened and not yet
     /// closed by the shell. Drives the tray-volume toggle decision.
     pub(crate) quick_audio_open: bool,
@@ -425,8 +422,6 @@ impl ShellLoop {
             launcher_entry_provider: None,
             task_progress: Vec::new(),
             task_progress_pending: false,
-            task_progress_gate: progress_gate::ProgressPaintGate::default(),
-            task_progress_deadline: None,
             task_icon_prime_armed: true,
             wheel_unmute_sent: None,
             game_mode: flamewm_shell::game_mode::GameMode::default(),

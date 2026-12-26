@@ -9,6 +9,7 @@ mod session;
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -23,6 +24,7 @@ use flamewm_api::system::{
 use flamewm_equalizer::settings;
 use flamewm_integrations_linux::audio_protocol::{AudioRequest, encode_snapshot, parse_request};
 use flamewm_integrations_linux::pulse::PulseAdapter;
+use inotify::{Inotify, WatchMask};
 
 use equalizer::Equalizer;
 use session::{Backend, READY_WAIT, Requests, serve};
@@ -65,6 +67,10 @@ impl Backend for AudioBackend {
         self.equalizer.tick(&self.adapter);
     }
 
+    fn tick_after(&self) -> Option<Duration> {
+        self.equalizer.tick_after(Instant::now())
+    }
+
     fn set_default_input(&self, action: AudioDefaultInputAction) -> FlameResult<()> {
         self.adapter.set_default_input(action)
     }
@@ -96,6 +102,8 @@ struct QueueState {
     lines: VecDeque<String>,
     closed: bool,
     receiver_closed: bool,
+    /// Set by [`RequestQueue::wake`]; ends the next wait with no request so a tick runs.
+    woken: bool,
 }
 
 #[derive(Default)]
@@ -156,14 +164,47 @@ impl RequestQueue {
         }
         self.changed.notify_all();
     }
+
+    /// Ends the serve thread's current wait with `Ok(None)`, so it runs a tick. Sent when Pulse
+    /// reports a change or the settings file was written; a wake while busy is kept for the next wait.
+    fn wake(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.woken = true;
+        self.changed.notify_all();
+    }
 }
 
 impl Requests for RequestQueue {
-    fn recv_tick(&self, period: Duration) -> Result<Option<String>, RecvTimeoutError> {
-        match self.recv_timeout(period) {
-            Ok(line) => Ok(Some(line)),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+    fn recv_tick(&self, period: Option<Duration>) -> Result<Option<String>, RecvTimeoutError> {
+        let deadline = period.map(|period| Instant::now() + period);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(line) = state.lines.pop_front() {
+                self.changed.notify_one();
+                return Ok(Some(line));
+            }
+            if state.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            if std::mem::take(&mut state.woken) {
+                return Ok(None);
+            }
+            state = match deadline {
+                None => self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    self.changed
+                        .wait_timeout(state, deadline - now)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
         }
     }
 
@@ -266,6 +307,32 @@ fn publication_order(snapshot: &AudioSnapshot) -> (u64, u64, u64, usize) {
     )
 }
 
+/// Wakes `requests` whenever the settings file is written or replaced. The shell is the only writer
+/// and does not send a request, so the helper watches the directory instead of polling the file.
+fn watch_settings(path: &Path, requests: Arc<RequestQueue>) -> io::Result<()> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other("settings path has no directory"));
+    };
+    let name = name.to_owned();
+    let mut inotify = Inotify::init()?;
+    inotify.watches().add(
+        dir,
+        WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::CREATE | WatchMask::DELETE,
+    )?;
+    thread::spawn(move || {
+        let mut buffer = [0_u8; 1024];
+        while let Ok(events) = inotify.read_events_blocking(&mut buffer) {
+            if events
+                .into_iter()
+                .any(|event| event.name == Some(name.as_os_str()))
+            {
+                requests.wake();
+            }
+        }
+    });
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let stdout: Stdout = Arc::new(Mutex::new(Emitter {
         out: io::stdout(),
@@ -275,7 +342,10 @@ fn main() -> ExitCode {
     let publisher = Arc::clone(&stdout);
     let wake = Arc::new((Mutex::new(()), Condvar::new()));
     let callback_wake = Arc::clone(&wake);
-    let equalizer = Equalizer::new(settings::default_path());
+    let requests = Arc::new(RequestQueue::default());
+    let callback_requests = Arc::clone(&requests);
+    let settings_path = settings::default_path();
+    let equalizer = Equalizer::new(settings_path.clone());
     let callback_equalizer = Arc::clone(&equalizer);
     let adapter = match PulseAdapter::connect(move |snapshot| {
         {
@@ -286,6 +356,8 @@ fn main() -> ExitCode {
             callback_wake.1.notify_all();
         }
         publish(&publisher, &callback_equalizer.view(snapshot));
+        // A sink or default change may be what the equalizer is waiting for: reconcile now.
+        callback_requests.wake();
     }) {
         Ok(adapter) => adapter,
         Err(error) => {
@@ -306,7 +378,11 @@ fn main() -> ExitCode {
         wake,
         equalizer: Arc::clone(&equalizer),
     };
-    let requests = Arc::new(RequestQueue::default());
+    if let Some(path) = &settings_path {
+        if let Err(error) = watch_settings(path, Arc::clone(&requests)) {
+            eprintln!("flamewm-audio-helper: equalizer settings are not watched: {error}");
+        }
+    }
     let lines = Arc::clone(&requests);
     thread::spawn(move || {
         for line in io::stdin().lock().lines() {
