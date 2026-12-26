@@ -55,9 +55,11 @@ fn hotkey_rows_expose_capture_none_and_default_actions() {
             let action = format!("settings.hotkey.{}{suffix}", row.slot);
             assert!(actions.contains(&action.as_str()), "missing {action}");
             let parsed = crate::parse_action(&action).expect("valid hotkey action");
-            assert!(matches!(parsed, crate::SettingsAction::Hotkey(target, actual)
+            assert!(
+                matches!(parsed, crate::SettingsAction::Hotkey(target, actual)
                 if target == row.action && std::mem::discriminant(&actual) == std::mem::discriminant(&operation)),
-                "incorrect hotkey action: {action}");
+                "incorrect hotkey action: {action}"
+            );
         }
     }
 }

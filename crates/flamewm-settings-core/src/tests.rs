@@ -341,7 +341,9 @@ fn hotkey_mutations_refresh_settings_revision_for_next_apply() {
         .apply_setting("wallpaper", SettingValue::Text("a.png".to_owned()))
         .expect("apply after set");
 
-    client.clear_hotkey("ToggleStartMenu").expect("clear binding");
+    client
+        .clear_hotkey("ToggleStartMenu")
+        .expect("clear binding");
     client
         .apply_setting("wallpaper", SettingValue::Text("b.png".to_owned()))
         .expect("apply after clear");
