@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Fixed: switching back from another VT no longer shows the volume OSD. A default sink that disappears, returns, or is replaced (VT switch, session resume, server reconnect) starts a new baseline; real volume and mute changes on the same sink still show.
+
 ## 0.2.70
 
 - The taskbar volume icon follows the level: muted, low, medium and high.
