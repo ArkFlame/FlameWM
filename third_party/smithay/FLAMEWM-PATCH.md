@@ -92,3 +92,24 @@ fullscreen window (`FullscreenIntent::Requested`) committed `wp_tearing_control`
 back on the real commit's `EINVAL` instead. Unverified on real DRM: built and unit-tested only.
 
 Drop this patch when upstream smithay exposes an async page-flip request on `DrmCompositor`.
+
+## Ninth patch: opt-in DRM render timing (`src/backend/drm/compositor/mod.rs`)
+
+Set `FLAMEWM_DRM_RENDER_TIMING=1` before starting the Wayland compositor to emit
+`FLAMEWM-DRM-RENDER` lines for successful `render_frame` calls taking at least 16 ms. The first
+slow call is reported at most once per ten seconds per rendering thread. The default path does
+not read clocks or emit these lines. This is diagnostic instrumentation for #631 and does not
+change frame scheduling or input handling.
+
+The wall-time stages are `acquire` for swapchain acquisition and framebuffer export, `assign`
+for visible-element and plane assignment including internal plane tests and cursor handling,
+`atomic` for the final compatibility test and fallback plus stale-plane cleanup, `draw` for
+framebuffer binding and primary rendering or direct-scanout cleanup, and `finalize` for the
+remaining frame bookkeeping. `primary_swapchain` indicates that the primary swapchain was
+selected, even if no drawing was needed. The output name is included when available. A slow
+call may be skipped by the shared per-thread rate limit, and failed calls do not report. These
+times cannot distinguish CPU work from driver or GPU waits and do not measure scanout latency.
+Use existing session `slow-frame` and kernel logs to correlate the observations.
+
+Drop this patch when upstream exposes equivalent bounded stage diagnostics or when #631 no longer
+needs this investigation.
