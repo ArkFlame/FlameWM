@@ -159,6 +159,7 @@ pub(crate) fn project_snapshot(
             )?;
             match kind {
                 QuickControlKind::Audio => {
+                    crate::projection::project_equalizer(document, &snapshot.equalizer.view())?;
                     // Only the dragged row is optimistic: its audio snapshot carries the
                     // pending percent while every other field stays confirmed.
                     let optimistic_shell = optimistic_audio(snapshot).map(|audio| {

@@ -763,6 +763,7 @@ name = "flamewm-audio-helper"
 version = "0.2.72"
 dependencies = [
  "flamewm-api",
+ "flamewm-equalizer",
  "flamewm-integrations-linux",
 ]
 
@@ -874,6 +875,10 @@ version = "0.2.72"
 dependencies = [
  "rustix 1.1.6",
 ]
+
+[[package]]
+name = "flamewm-equalizer"
+version = "0.2.72"
 
 [[package]]
 name = "flamewm-explorer"
@@ -1149,6 +1154,7 @@ dependencies = [
  "flamewm-dbus-reactor",
  "flamewm-debug",
  "flamewm-desktop-core",
+ "flamewm-equalizer",
  "flamewm-image-core",
  "flamewm-integrations-linux",
  "flamewm-platform",
