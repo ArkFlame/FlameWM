@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Added: `flamewm-equalizer` crate: qmmp-compatible 10-band equalizer model, presets, persisted settings and PipeWire filter-chain graph (not yet wired into the shell).
+
 ## 0.2.71
 
 - Fixed: after activating, minimizing, maximizing or moving a window to another desktop, the screen could update up to 150 ms late.

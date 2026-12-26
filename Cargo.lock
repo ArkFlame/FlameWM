@@ -876,6 +876,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "flamewm-equalizer"
+version = "0.2.71"
+
+[[package]]
 name = "flamewm-explorer"
 version = "0.2.71"
 dependencies = [
