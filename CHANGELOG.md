@@ -623,6 +623,10 @@ Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo o
 - Startup: integrations (D-Bus, Pulse), application catalog and bad bundled fonts degrade instead of aborting; corrupt settings are quarantined on X11 and Wayland; staged failure records for the reactor, icons, wake fds and Wayland core stages.
 - Tools: `flamewm-doctor` diagnoses missing libraries, session files, portals and PAM with apt fix lines; `docs/INSTALL.md` troubleshooting; goal and ledger in `docs/goals/`.
 
+## Unreleased — window titles follow the folder and the command
+
+- Feature: the Terminal and Explorer windows update their title at runtime, as Konsole and Dolphin do. The Terminal shows `<tab title> — FlameWM Terminal`, where the tab title is the user's rename, else the program's OSC 0/2 title, else `%d : %n` (directory, `~` for home, then the foreground program). The Explorer shows its folder as a path with `~` for home: `~/Documents — FlameWM Explorer`. The title is read on existing events only, and the window property is written only when the text changes. `WM_CLASS` is unchanged, so taskbar grouping and icons are unaffected.
+
 ## Unreleased — Wayland session stops poisoning shared KDE/keyring environment
 
 - Fix: the Wayland wrapper pushed `KDE_FULL_SESSION=`, `KDE_SESSION_VERSION=` and `KDE_SESSION_UID=` (empty) into the shared D-Bus and systemd user environment, and on exit "restored" absent keys as empty. Present-but-empty KDE variables break presence checks (Chromium/Electron secret-storage selection, yt-dlp, KWallet/ksecretd discovery) in every other session sharing that manager. The wrapper now only drops them from its own environment and never writes them, or any empty value, to the shared managers, so an existing Plasma/ksecretd session keeps its own values. Reference: freedesktop `dbus-update-activation-environment` cannot unset, so the only safe write is a known value.

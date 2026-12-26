@@ -311,6 +311,14 @@ impl PtyProcess {
         }
     }
 
+    /// The process group that owns the terminal, `None` when the master is closed or the query fails.
+    #[must_use]
+    pub fn foreground_group(&self) -> Option<u32> {
+        let master = self.master.as_ref()?;
+        let group = rustix::termios::tcgetpgrp(master).ok()?;
+        u32::try_from(group.as_raw_nonzero().get()).ok()
+    }
+
     /// The master read side, owned by the reader thread. Returns `None` after the first call.
     pub fn take_reader(&mut self) -> Option<File> {
         self.reader.take()

@@ -33,6 +33,7 @@ pub mod search;
 pub mod thumbs;
 pub mod trash;
 pub mod view;
+pub mod window_title;
 
 pub use preview::Preview;
 

@@ -53,6 +53,7 @@ fn test_app() -> App {
     let (_peer, wake) = UnixStream::pair().expect("socket pair");
     let mut app = App {
         tabs: Vec::new(),
+        window_title: String::new(),
         frame_rows: Vec::new(),
         scroll: crate::scroll::ScrollGlide::default(),
         scroll_timer: None,
