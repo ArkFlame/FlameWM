@@ -73,14 +73,18 @@ fn canvas_renders_one_positioned_node_per_output_with_selection_and_labels() {
 }
 
 #[test]
-fn pointer_drag_previews_snap_then_release_commits_one_keep_revert_arrangement() {
+fn pointer_drag_previews_snap_then_release_keeps_one_arrangement() {
     let (requests, mut transport) = recording_transport();
-    // Page load, then the keep-time topology refresh inside the arrangement job. Press, drag and
-    // the canvas build read the cached mirror and send nothing.
+    // Page load, the pre-apply refresh, the transaction, Keep, and the post-Keep snapshot.
+    let mut applied = two_output_snapshot();
+    applied.generation += 1;
+    applied.outputs[1].geometry.y = 100;
     transport.responses.extend([
         Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Transaction(flamewm_api::TransactionId(40))),
+        Ok(ControlResponse::Unit),
+        Ok(ControlResponse::Displays(applied)),
     ]);
     let mut application = displays_application(transport);
     let mut document = ProbeDocument::default();
@@ -151,15 +155,22 @@ fn pointer_drag_previews_snap_then_release_commits_one_keep_revert_arrangement()
         ),
         ("HDMI-1", 1920, 100)
     );
-    assert_eq!(
-        application.client().ui().pending_display_transaction,
-        Some(flamewm_api::TransactionId(40))
-    );
+    assert_eq!(application.client().ui().pending_display_transaction, None);
     assert!(
-        application.pending_arrangement.is_some(),
-        "the kept order is persisted only after keep"
+        application.pending_arrangement.is_none(),
+        "the automatically kept order is saved"
     );
-    assert_eq!(document.texts["display-canvas-status"], "HDMI-1 at 1920, 0");
+    assert!(requests.borrow().iter().any(|request| matches!(
+        request,
+        ControlRequest::KeepDisplayMode {
+            transaction: flamewm_api::TransactionId(40),
+            ..
+        }
+    )));
+    assert_eq!(
+        document.texts["display-canvas-status"],
+        "HDMI-1 at 1920, 100"
+    );
 }
 
 #[test]
@@ -296,12 +307,17 @@ fn escape_during_pointer_drag_restores_the_node_and_sends_nothing() {
 #[test]
 fn return_key_keeps_a_nudged_layout_as_one_arrangement_request() {
     let (requests, mut transport) = recording_transport();
-    // Page load, then the keep-time topology refresh inside the arrangement job, then the transaction.
+    // Page load, pre-apply refresh, transaction, Keep and refreshed snapshot.
     // The nudge builds the canvas from the cached mirror and sends nothing.
+    let mut applied = two_output_snapshot();
+    applied.generation += 1;
+    applied.outputs[0].geometry.y = 16;
     transport.responses.extend([
         Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Transaction(flamewm_api::TransactionId(41))),
+        Ok(ControlResponse::Unit),
+        Ok(ControlResponse::Displays(applied)),
     ]);
     let mut application = displays_application(transport);
     application

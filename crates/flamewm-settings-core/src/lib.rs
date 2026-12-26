@@ -604,7 +604,7 @@ impl<T: ControlTransport> SettingsClient<T> {
         Ok(transaction)
     }
 
-    /// Starts the WM-owned arrangement transaction; keep/revert follow the mode path.
+    /// Starts the WM-owned arrangement transaction.
     pub fn set_display_arrangement(
         &mut self,
         placements: Vec<OutputPlacement>,
@@ -937,9 +937,11 @@ fn run_job<T: ControlTransport>(
         } => {
             client.refresh_displays()?;
             check_generation(client, expected_generation)?;
-            client
-                .set_display_arrangement(placements, now_ms)
-                .map(|_| ())
+            // Moving outputs cannot change the physical mode. Keep a successful placement
+            // immediately so the mode-change safety timer cannot undo it 15 seconds later.
+            // The separate Keep call also lets the native backend reject a failed apply.
+            client.set_display_arrangement(placements, now_ms)?;
+            client.keep_display_mode(now_ms)
         }
         SettingsJob::SetPrimaryDisplay { output, now_ms } => {
             maybe_refresh(refresh_first, || client.refresh_displays())?;

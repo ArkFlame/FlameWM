@@ -475,8 +475,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return Ok(());
         };
         let expected_generation = snapshot.generation;
-        // The WM applies the placements in a keep/revert transaction (15 s deadline).
-        // The order is persisted only when the user keeps it.
+        // The worker keeps valid placements immediately and saves the resulting layout.
         self.submit_job(
             SettingsJob::SetDisplayArrangement {
                 placements: display_layout::placements(&layout),
