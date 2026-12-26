@@ -1479,9 +1479,29 @@ fn append_blue_light_veil<T>(out: &mut Vec<T>, veil: Option<T>) {
     out.extend(veil);
 }
 
+/// Smithay solid colors use premultiplied RGBA.
+fn blue_light_color(intensity: u8) -> [f32; 4] {
+    let [red, green, blue, alpha] = flamewm_api::blue_light::overlay_rgba(intensity);
+    [red * alpha, green * alpha, blue * alpha, alpha]
+}
+
 #[cfg(test)]
 mod blue_light_order_tests {
-    use super::append_blue_light_veil;
+    use super::{append_blue_light_veil, blue_light_color};
+
+    #[test]
+    fn veil_color_is_premultiplied_for_smithay() {
+        assert_eq!(blue_light_color(0), [0.0; 4]);
+        for intensity in [1, 40, 50, 100] {
+            let [r, g, b, a] = blue_light_color(intensity);
+            let [red, green, blue, alpha] = flamewm_api::blue_light::overlay_rgba(intensity);
+            assert_eq!(a, alpha);
+            assert!((r - red * alpha).abs() < f32::EPSILON);
+            assert!((g - green * alpha).abs() < f32::EPSILON);
+            assert!((b - blue * alpha).abs() < f32::EPSILON);
+            assert!(r <= a && g <= a && b <= a);
+        }
+    }
 
     #[test]
     fn veil_precedes_opaque_windows_and_preserves_cursor() {
@@ -1534,7 +1554,7 @@ fn scene_elements_with(
         Some(Elem::Solid(stable_solid(
             SolidKey::BlueLight(output.name(), size.w, size.h),
             Rectangle::new(visible.loc, (size.w, size.h).into()),
-            flamewm_api::blue_light::overlay_rgba(state.blue_light_intensity),
+            blue_light_color(state.blue_light_intensity),
         )))
     } else {
         None
