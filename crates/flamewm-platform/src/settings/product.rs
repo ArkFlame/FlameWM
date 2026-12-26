@@ -216,6 +216,8 @@ pub struct ProductSettings {
     /// `blueLightFilter` percent (0..=100): warmth of the blue-light filter. `0` is neutral and the
     /// filter is off; the shared maths lives in `flamewm_api::blue_light`.
     pub blue_light_filter: u8,
+    /// Night Shift white point in kelvin, on the 100 K grid.
+    pub blue_light_temperature_k: u16,
     /// `nightShift`: enables the blue-light filter, all day or on the schedule below.
     pub night_shift: bool,
     /// `nightShiftSchedule`: when true the filter follows `nightShiftStart`..`nightShiftEnd`.
@@ -504,7 +506,8 @@ impl Default for ProductSettings {
             surface_color: flamewm_api::settings_groups::DEFAULT_SURFACE_COLOR.to_owned(),
             surface_opacity: flamewm_api::settings_groups::DEFAULT_SURFACE_OPACITY,
             surface_blur_percent: 70,
-            blue_light_filter: flamewm_api::blue_light::DEFAULT_INTENSITY,
+            blue_light_filter: 40,
+            blue_light_temperature_k: flamewm_api::blue_light::DEFAULT_KELVIN,
             night_shift: false,
             night_shift_schedule: false,
             night_shift_start: 21 * 60,

@@ -1,6 +1,6 @@
 //! Bounded Settings display arrangement. Geometry planning is pure. The WM owns the
 //! native `RandR` effect: Settings sends typed placements through the control
-//! keep/revert transaction, and persists the order only after the user keeps it.
+//! keep/revert transaction, and persists the confirmed native positions.
 use std::collections::BTreeSet;
 
 use flamewm_api::display::{DisplaySnapshot, OutputPlacement, OutputSnapshot, Rotation};
@@ -214,6 +214,10 @@ pub fn persist_kept(
     snapshot: &DisplaySnapshot,
     rotation: Option<(&OutputId, Rotation)>,
 ) -> Result<(), String> {
+    // The visual fixture simulates outputs and must never overwrite the user's real layout.
+    if std::env::var_os(crate::fixture_transport::FIXTURE_ENV).is_some() {
+        return Ok(());
+    }
     // The WM snapshot cannot report every saved fact (it reports rotation as normal), so the
     // previous layout fills those fields instead of erasing them on an unrelated keep.
     let store = flamewm_session_core::display_layout::load_store();
@@ -278,7 +282,7 @@ pub fn saved_layout(
             mode: mode_size,
             refresh_millihz,
             rotation,
-            position: Some((placed.after.x, placed.after.y)),
+            position: Some((output.geometry.x, output.geometry.y)),
             primary,
         });
     }

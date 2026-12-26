@@ -100,6 +100,7 @@ stable_settings! {
     (false, taskbar, "surfaceColor", surface_color),
     (false, taskbar, "surfaceOpacity", surface_opacity),
     (false, taskbar, "blueLightFilter", blue_light_filter),
+    (true, taskbar, "blueLightTemperatureK", blue_light_temperature_k),
     (false, taskbar, "nightShift", night_shift),
     (false, taskbar, "nightShiftSchedule", night_shift_schedule),
     (false, taskbar, "nightShiftStart", night_shift_start),

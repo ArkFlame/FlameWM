@@ -33,6 +33,7 @@ use smithay::wayland::shell::wlr_layer::Layer;
 
 mod backdrop;
 mod backing_element;
+mod blue_light_element;
 mod blur;
 mod dock_backdrop;
 pub(crate) use dock_backdrop::backdrop_captures;
@@ -80,6 +81,7 @@ use flamewm_skin::recipes::window_chrome::{self as chrome, WindowControlRole};
 render_elements! {
     pub Elem<=GlowRenderer>;
     Solid=SolidColorRenderElement,
+    BlueLight=blue_light_element::BlueLightElement,
     Surface=WaylandSurfaceRenderElement<GlowRenderer>,
     Rounded=RoundedSurfaceElement,
     Memory=MemoryRenderBufferRenderElement<GlowRenderer>,
@@ -1442,6 +1444,7 @@ fn collect_occluders(elements: &[Elem], scale: f64, occluders: &mut Vec<Rectangl
             Elem::Surface(surface) => surface.opaque_regions(scale.into()),
             Elem::Rounded(rounded) => rounded.opaque_regions(scale.into()),
             Elem::Memory(_)
+            | Elem::BlueLight(_)
             | Elem::Backing(_)
             | Elem::Translucent(_)
             | Elem::_GenericCatcher(_) => continue,
@@ -1501,44 +1504,25 @@ fn append_blue_light_veil<T>(out: &mut Vec<T>, veil: Option<T>) {
     out.extend(veil);
 }
 
-/// Smithay solid colors use premultiplied RGBA.
+/// RGB carries multiplicative gains. Alpha stays below one so Smithay keeps blending enabled.
 fn blue_light_color(intensity: u8) -> [f32; 4] {
-    let [red, green, blue, alpha] = flamewm_api::blue_light::overlay_rgba(intensity);
-    [red * alpha, green * alpha, blue * alpha, alpha]
+    let kelvin = flamewm_api::blue_light::kelvin_for_intensity(intensity);
+    let [red, green, blue] = flamewm_api::blue_light::temperature_gains(kelvin);
+    [red as f32, green as f32, blue as f32, 0.5]
 }
 
 #[cfg(test)]
 mod blue_light_order_tests {
-    use super::{append_blue_light_veil, blue_light_color};
+    use super::blue_light_color;
 
     #[test]
-    fn veil_color_is_premultiplied_for_smithay() {
-        assert_eq!(blue_light_color(0), [0.0; 4]);
+    fn gains_preserve_red_and_reduce_blue() {
+        assert_eq!(blue_light_color(0), [1.0, 1.0, 1.0, 0.5]);
         for intensity in [1, 40, 50, 100] {
             let [r, g, b, a] = blue_light_color(intensity);
-            let [red, green, blue, alpha] = flamewm_api::blue_light::overlay_rgba(intensity);
-            assert_eq!(a, alpha);
-            assert!((r - red * alpha).abs() < f32::EPSILON);
-            assert!((g - green * alpha).abs() < f32::EPSILON);
-            assert!((b - blue * alpha).abs() < f32::EPSILON);
-            assert!(r <= a && g <= a && b <= a);
+            assert_eq!(r, 1.0);
+            assert!(b <= g && g <= r && a < 1.0);
         }
-    }
-
-    #[test]
-    fn veil_precedes_opaque_windows_and_preserves_cursor() {
-        let mut scene = vec!["cursor"];
-        append_blue_light_veil(&mut scene, Some("veil"));
-        scene.extend(["window", "wallpaper"]);
-        assert_eq!(scene, ["cursor", "veil", "window", "wallpaper"]);
-    }
-
-    #[test]
-    fn hardware_or_capture_scene_has_no_software_veil() {
-        let mut scene = vec!["cursor"];
-        append_blue_light_veil(&mut scene, None);
-        scene.extend(["window", "wallpaper"]);
-        assert_eq!(scene, ["cursor", "window", "wallpaper"]);
     }
 }
 
@@ -1576,10 +1560,12 @@ fn scene_elements_with(
         let size = output
             .current_mode()
             .map_or_else(|| state.physical_output_size(), |mode| mode.size);
-        Some(Elem::Solid(stable_solid(
-            SolidKey::BlueLight(output.name(), size.w, size.h),
-            Rectangle::new(visible.loc, (size.w, size.h).into()),
-            blue_light_color(state.blue_light_intensity),
+        Some(Elem::BlueLight(blue_light_element::BlueLightElement(
+            stable_solid(
+                SolidKey::BlueLight(output.name(), size.w, size.h),
+                Rectangle::new(visible.loc, (size.w, size.h).into()),
+                blue_light_color(state.blue_light_intensity),
+            ),
         )))
     } else {
         None

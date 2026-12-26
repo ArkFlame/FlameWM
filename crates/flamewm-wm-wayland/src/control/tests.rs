@@ -7,6 +7,40 @@ use super::settings::*;
 use super::*;
 
 #[test]
+fn removing_an_empty_workspace_invalidates_publication_after_reservation() {
+    use flamewm_platform::workspace::WorkspacePlanner;
+
+    let mut desktop = WaylandDesktop {
+        mirror: Rc::new(RefCell::new(Mirror {
+            workspace_count: 4,
+            active_workspace: 0,
+            workspace_revision: 7,
+            ..Mirror::default()
+        })),
+        commands: Rc::new(RefCell::new(Vec::new())),
+        staged_shortcuts: RefCell::new(None),
+        pending_arrangement: RefCell::new(None),
+        next_display_transaction: Cell::new(1),
+    };
+    let generation = Cell::new(12);
+    let published_generation = Some(generation.get());
+    let pending = Cell::new(false);
+    let plan = WorkspacePlanner::remove(&desktop.workspace_snapshot().unwrap(), 3).unwrap();
+    desktop.apply_workspace_plan(&plan).unwrap();
+    let mut model = crate::model::WindowModel::new(4);
+    // The active workspace does not move and there are no windows to
+    // otherwise invalidate the mirror.
+    assert!(!model.apply_workspace_plan(&plan));
+    let mirror = desktop.mirror.borrow();
+    assert_eq!(mirror.workspace_count, model.workspace_count());
+    assert_eq!(mirror.active_workspace, model.current_workspace());
+    assert_eq!(mirror.workspace_revision, plan.new_revision);
+    invalidate_mirror_generation(&generation, &pending);
+    assert_ne!(published_generation, Some(generation.get()));
+    assert!(pending.get());
+}
+
+#[test]
 fn queued_workspace_plans_reserve_topology_before_the_next_request() {
     use flamewm_platform::workspace::WorkspacePlanner;
 

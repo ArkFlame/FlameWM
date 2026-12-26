@@ -79,6 +79,36 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .slider-rail { position:absolute; left:0px; top:5.5px; width:180px; height:4px; border-radius:999px; background:var(--track); }
 .slider-fill { position:absolute; left:0px; top:5.5px; width:0px; height:4px; border-radius:999px; background:var(--accent); }
 .slider-thumb { position:absolute; left:0px; top:0.5px; width:14px; height:14px; border-radius:7px; background:#ffffff; }
+#blue-light-track .slider-rail { background:#ffffff; }
+#blue-light-fill { background:transparent; }
+.temp-band { position:absolute; top:0px; width:15px; height:4px; }
+/* Shared white-point gains sampled every 500 K from 1000 to 6500 K. */
+.temp-b0 { left:0px; background:#ff4400; }
+.temp-b1 { left:15px; background:#ff6d00; }
+.temp-b2 { left:30px; background:#ff890e; }
+.temp-b3 { left:45px; background:#ffa047; }
+.temp-b4 { left:60px; background:#ffb270; }
+.temp-b5 { left:75px; background:#ffc190; }
+.temp-b6 { left:90px; background:#ffcfa9; }
+.temp-b7 { left:105px; background:#ffdabf; }
+.temp-b8 { left:120px; background:#ffe5d2; }
+.temp-b9 { left:135px; background:#ffeee3; }
+.temp-b10 { left:150px; background:#fff7f2; }
+.temp-b11 { left:165px; background:#ffffff; }
+.temp-tick { position:absolute; top:0px; width:1px; height:4px; background:#ffffff; }
+.temp-t0 { left:0px; }
+.temp-t1 { left:16px; }
+.temp-t2 { left:32px; }
+.temp-t3 { left:48px; }
+.temp-t4 { left:64px; }
+.temp-t5 { left:80px; }
+.temp-t6 { left:96px; }
+.temp-t7 { left:112px; }
+.temp-t8 { left:128px; }
+.temp-t9 { left:144px; }
+.temp-t10 { left:160px; }
+.temp-t11 { left:179px; }
+.temp-sample { width:20px; height:20px; border:1px solid var(--control-edge); border-radius:6px; background:#ffdabf; }
 .step-button { width:30px; height:30px; display:flex; align-items:center; justify-content:center; border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); font-size:var(--font-xl); }
 .value-pill { min-width:58px; height:30px; padding:0 8px; display:flex; align-items:center; justify-content:center; border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); }
 .status-token { min-height:25px; padding:5px 8px; display:flex; align-items:center; justify-content:center; color:var(--muted); border:1px solid var(--line); border-radius:var(--radius-xl); background:var(--control); font-size:var(--font-xs); white-space:nowrap; }

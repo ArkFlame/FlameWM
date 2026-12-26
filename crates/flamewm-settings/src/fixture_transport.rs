@@ -60,6 +60,7 @@ pub fn connect() -> Result<SettingsTransport, String> {
 /// Fake display state and the recorded topology requests, in arrival order.
 pub struct FixtureDisplays {
     snapshot: DisplaySnapshot,
+    pending_placements: Option<Vec<OutputPlacement>>,
     log: Option<PathBuf>,
     records: Vec<Value>,
     next_transaction: u64,
@@ -85,6 +86,7 @@ impl FixtureDisplays {
                 outputs,
                 pending: None,
             },
+            pending_placements: None,
             log: root.get("log").and_then(Value::as_str).map(PathBuf::from),
             records: Vec::new(),
             next_transaction: 1,
@@ -100,6 +102,7 @@ impl FixtureDisplays {
                 expected_generation,
                 ..
             } => {
+                self.pending_placements = Some(placements.clone());
                 self.record(json!({
                     "op": "set_display_arrangement",
                     "expected_generation": expected_generation,
@@ -109,10 +112,25 @@ impl FixtureDisplays {
             }
             ControlRequest::KeepDisplayMode { transaction, .. } => {
                 self.record(json!({"op": "keep_display_mode", "transaction": transaction.0}));
+                if let Some(placements) = self.pending_placements.take() {
+                    for placement in placements {
+                        if let Some(output) = self
+                            .snapshot
+                            .outputs
+                            .iter_mut()
+                            .find(|output| output.id == placement.output)
+                        {
+                            output.geometry.x = placement.x;
+                            output.geometry.y = placement.y;
+                        }
+                    }
+                    self.snapshot.generation = self.snapshot.generation.saturating_add(1);
+                }
                 Some(ControlResponse::Unit)
             }
             ControlRequest::RevertDisplayMode { transaction } => {
                 self.record(json!({"op": "revert_display_mode", "transaction": transaction.0}));
+                self.pending_placements = None;
                 Some(ControlResponse::Unit)
             }
             _ => None,

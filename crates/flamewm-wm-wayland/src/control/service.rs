@@ -413,10 +413,13 @@ impl Service {
         // cap or budget stops us, the bus fd is level-triggered and `on_ready` re-arms a backlog
         // wake after a full pass, so the next loop iteration re-polls without waiting for traffic.
         let started = Instant::now();
+        let mut applied_commands = false;
         let (mut busy, _capped) = drain_bus_passes(
             || {
-                let mut host = self.host.borrow_mut();
-                match self.server.on_ready(&mut *host, self.now_ms()) {
+                let visited = match self
+                    .server
+                    .on_ready(&mut *self.host.borrow_mut(), self.now_ms())
+                {
                     Ok(visited) => visited,
                     Err(error) => {
                         flamewm_api::diag_eprintln!(
@@ -424,12 +427,18 @@ impl Service {
                         );
                         0
                     }
-                }
+                };
+                // A reply can let a client immediately send Keep for an arrangement. Apply
+                // this pass's native commands before dispatching the next bus pass so Keep
+                // cannot observe the arrangement still queued.
+                applied_commands |= self.apply_queued_commands(state);
+                visited
             },
             || started.elapsed(),
             MAX_BUS_PASSES_PER_TURN,
             BUS_TURN_BUDGET,
         );
+        busy |= applied_commands;
         // Clipboard requests from this turn's bus traffic; applied on the compositor, never on the bus.
         let clipboard = self.host.borrow_mut().take_clipboard_request();
         if let Some(request) = clipboard {
@@ -508,8 +517,10 @@ impl Service {
             self.server.flush_before_logout();
         }
         let mut rejected_plan = false;
+        let mut processed_plan = false;
         for command in commands.drain(..) {
             if let Command::ApplyWorkspacePlan(plan) = &command {
+                processed_plan = true;
                 // The live model can differ from the snapshot used to construct a queued
                 // plan. Fence each plan against the result of preceding commands.
                 if rejected_plan
@@ -548,6 +559,13 @@ impl Service {
                     .wrapping_add(1)
                     .max(1),
             );
+        }
+        // The port reserves count/revision in the mirror before queuing a
+        // plan. Once applied, that mirror can already match the live model,
+        // so sync alone cannot detect that clients still need a snapshot.
+        // Also invalidate after rejection to reconcile any reservation.
+        if processed_plan {
+            invalidate_mirror_generation(&self.mirror_generation, &self.publish_pending);
         }
         had_commands
     }

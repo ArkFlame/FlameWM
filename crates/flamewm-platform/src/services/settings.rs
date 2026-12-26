@@ -450,7 +450,12 @@ fn apply_change(
     value: Option<&SettingValue>,
 ) -> FlameResult<()> {
     if let Some(row) = stable_setting(key) {
-        return (row.set)(settings, default_settings(), value, key);
+        (row.set)(settings, default_settings(), value, key)?;
+        if key == "blueLightFilter" {
+            settings.blue_light_temperature_k =
+                flamewm_api::blue_light::legacy_kelvin(settings.blue_light_filter);
+        }
+        return Ok(());
     }
     if key.starts_with("scale.") {
         let output = key.trim_start_matches("scale.");

@@ -302,6 +302,20 @@ fn valid_arrangement_moves_outputs_and_reverts_on_rollback() {
     assert_eq!(port.outputs[1].geometry.y, 0);
 }
 
+#[test]
+fn kept_arrangement_survives_the_old_confirmation_deadline() {
+    let mut port = TopologyPort::new();
+    let mut service = DisplayService::default();
+    let change = TopologyChange::SetArrangement(vec![place("DP-A", 0, 0), place("DP-B", 0, 1080)]);
+    let transaction = begin(&mut port, &mut service, &change).expect("arrangement");
+    service.keep(&mut port, transaction, 101).expect("keep");
+    assert!(!service.tick(&mut port, 15_101).expect("tick"));
+    assert!(!service.tick(&mut port, 60_000).expect("later tick"));
+    assert_eq!(port.outputs[1].geometry.x, 0);
+    assert_eq!(port.outputs[1].geometry.y, 1080);
+    assert_eq!(port.reverted, [] as [flamewm_api::TransactionId; 0]);
+}
+
 fn check_arrangement(
     snapshot: &DisplaySnapshot,
     placements: &[OutputPlacement],
