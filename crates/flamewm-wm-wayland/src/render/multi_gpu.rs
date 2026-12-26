@@ -603,9 +603,9 @@ where
 
     // The lock cover, cursor and compositor-drawn chrome are Glow elements. An empty result tells
     // the caller to use the unchanged Glow path instead of presenting a half-empty frame.
-    // The blue-light veil is a Glow solid pushed last by the Glow path; offload frames would lose it.
+    // Offload frames cannot include the software blue-light veil.
     if state.session_locked
-        || (state.blue_light_intensity > 0 && !state.blue_light_veil_suppressed)
+        || state.blue_light_veil_for(output)
         || !matches!(
             &state.cursor_status,
             smithay::input::pointer::CursorImageStatus::Hidden

@@ -374,19 +374,16 @@ pub(crate) fn glass_flat() -> bool {
     GLASS_FLAT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Exact blue-light veil key for the winit scene cache: the intensity plus the
-/// veil-suppressed flag, in disjoint lanes so the packing is injective. The veil element's
+/// Exact blue-light veil key for the primary scene cache: intensity and veil presence.
 /// colour is a pure function of the intensity (`flamewm_api::blue_light::overlay_rgba`), and
 /// the settings mirror writes the intensity straight into `State` with no model-revision or
 /// stamp-generation bump, so the reuse gate compares this key exactly (the `flat` backstop
 /// precedent) instead of trusting that every write also funnels through `scene_dirty`.
 ///
-/// The intensity (`u8` today) occupies the low lane and the suppressed flag sits at bit 32,
-/// so no intensity bit can ever alias the flag: an `OR` at bit 8 would be invisible whenever
-/// the intensity itself had bit 8 set.
+/// The intensity and presence flag occupy disjoint lanes.
 fn blue_light_stamp(state: &State) -> u64 {
     u64::from(state.blue_light_intensity)
-        | if state.blue_light_veil_suppressed {
+        | if state.blue_light_veil_for(&state.output) {
             1u64 << 32
         } else {
             0
@@ -1476,6 +1473,33 @@ fn scene_elements_walk_into(
     });
 }
 
+/// Add the veil before scene traversal, preserving the existing cursor prefix.
+/// Smithay expects front-to-back element order.
+fn append_blue_light_veil<T>(out: &mut Vec<T>, veil: Option<T>) {
+    out.extend(veil);
+}
+
+#[cfg(test)]
+mod blue_light_order_tests {
+    use super::append_blue_light_veil;
+
+    #[test]
+    fn veil_precedes_opaque_windows_and_preserves_cursor() {
+        let mut scene = vec!["cursor"];
+        append_blue_light_veil(&mut scene, Some("veil"));
+        scene.extend(["window", "wallpaper"]);
+        assert_eq!(scene, ["cursor", "veil", "window", "wallpaper"]);
+    }
+
+    #[test]
+    fn hardware_or_capture_scene_has_no_software_veil() {
+        let mut scene = vec!["cursor"];
+        append_blue_light_veil(&mut scene, None);
+        scene.extend(["window", "wallpaper"]);
+        assert_eq!(scene, ["cursor", "window", "wallpaper"]);
+    }
+}
+
 /// Shared element body. `walk` drives one append callback either from an owned item list (capture)
 /// or from the scene visitor (paint); both paths therefore emit identical elements in identical order.
 fn scene_elements_with(
@@ -1501,6 +1525,21 @@ fn scene_elements_with(
         target.map_or_else(|| state.output_rect(), |(_, rect, _)| rect),
         scale,
     );
+    let output = target.map_or(&state.output, |(output, _, _)| output);
+    let veil = if !capture && state.blue_light_veil_for(output) {
+        let size = output
+            .current_mode()
+            .map(|mode| mode.size)
+            .unwrap_or_else(|| state.physical_output_size());
+        Some(Elem::Solid(stable_solid(
+            SolidKey::BlueLight(output.name(), size.w, size.h),
+            Rectangle::new(visible.loc, (size.w, size.h).into()),
+            flamewm_api::blue_light::overlay_rgba(state.blue_light_intensity),
+        )))
+    } else {
+        None
+    };
+    append_blue_light_veil(out, veil);
     // Opaque areas already drawn in front of the current item. The traversal is front to back, so
     // a window whose frame fits inside one of these is fully hidden and needs no element work.
     // The bounded buffer is reused across frames: clearing keeps its capacity, and the list is
@@ -1859,24 +1898,6 @@ fn scene_elements_with(
             out.append(&mut *popup_tiles);
             if marquee_pending {
                 marquee_elements(renderer, out);
-            }
-            if state.blue_light_intensity > 0 && !state.blue_light_veil_suppressed {
-                // The amber veil covers the whole output and sits last, so it warms every layer the
-                // compositor draws, including docks and XWayland clients. This is the Wayland stand-in for
-                // the X11 gamma ramp: Smithay exposes no DRM gamma, and an overlay is the only honest
-                // cross-backend option (see `flamewm_api::blue_light::overlay_rgba`).
-                let size = target
-                    .and_then(|(output, _, _)| output.current_mode().map(|mode| mode.size))
-                    .unwrap_or_else(|| state.physical_output_size());
-                out.push(Elem::Solid(stable_solid(
-                    SolidKey::BlueLight(
-                        target.map_or_else(|| state.output.name(), |(output, _, _)| output.name()),
-                        size.w,
-                        size.h,
-                    ),
-                    Rectangle::new(visible.loc, (size.w, size.h).into()),
-                    flamewm_api::blue_light::overlay_rgba(state.blue_light_intensity),
-                )));
             }
         });
     });
