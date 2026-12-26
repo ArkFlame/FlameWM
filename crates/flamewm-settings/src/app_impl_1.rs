@@ -1132,7 +1132,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             && event.modifiers.is_empty()
             && let Ok(current) = self.integer_setting(slider.key)
             && let Some(target) = stepped_slider_key_target(
-                &if matches!(slider.unit, ValueUnit::Kelvin) {
+                if matches!(slider.unit, ValueUnit::Kelvin) {
                     match event.key.as_str() {
                         "Left" | "Up" => "Right",
                         "Right" | "Down" => "Left",
