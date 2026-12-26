@@ -192,6 +192,16 @@ where
     B::PointerMotionEvent: PointerMotionEvent<B>,
 {
     let is_motion = matches!(event, InputEvent::PointerMotion { .. });
+    if crate::input_trace::enabled()
+        && let InputEvent::PointerAxis { event: axis } = &event
+    {
+        use smithay::backend::input::{Axis, Event as _, PointerAxisEvent as _};
+        crate::input_trace::arrival(
+            axis.time_msec(),
+            axis.amount(Axis::Vertical),
+            axis.amount(Axis::Horizontal),
+        );
+    }
     // Classified on the whole event, before the match moves it, through the shared activity rule.
     let counts_activity = crate::input::activity::counts_as_activity_event(&event);
     sync_pointer_controls(state, drm);

@@ -116,6 +116,7 @@ mod marquee;
 mod model;
 mod output_brightness;
 mod output_layout;
+mod input_trace;
 mod pointer_stats;
 mod popup_grab;
 mod presentation;
