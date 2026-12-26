@@ -1075,7 +1075,9 @@ impl ShellLoop {
             self.close_quick_control_nonfatal();
             return self.apply_controls(runtime);
         }
-        if let Some(cell) = slot_of(action, "workspace.") {
+        // Pager cells are one-based IDs, unlike the zero-based task slots
+        // returned by `slot_of`. Preserve the cell ID for the topology lookup.
+        if let Some(cell) = workspace_cell_for_secondary_action(action) {
             let Some(pointer) = self.surfaces.root_pointer_for_output(
                 runtime,
                 &interaction.output,
