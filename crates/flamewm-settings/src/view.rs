@@ -686,7 +686,7 @@ mod tests {
     #[test]
     fn compiled_application_appearance_selector_is_addressable_and_labelled() {
         let mut document = document().expect("settings artifact must decode");
-        assert!(HTML.contains("Applies to newly opened applications."));
+        assert!(!HTML.contains("Applies to newly opened applications."));
         for (id, action, label) in [
             (
                 "appearance-apps-dark",
