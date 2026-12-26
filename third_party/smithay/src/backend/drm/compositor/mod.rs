@@ -124,12 +124,14 @@
 //! }
 //! ```
 use std::{
+    cell::Cell,
     collections::HashMap,
     fmt::Debug,
     io::ErrorKind,
     os::unix::io::{AsFd, OwnedFd},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use drm::{
@@ -183,6 +185,98 @@ use super::{
 
 mod elements;
 mod frame_result;
+
+// FlameWM diagnostic extension. Disabled unless explicitly requested. The normal path takes no
+// timestamps and never logs. Report only slow successful frames, at most once per ten seconds.
+struct RenderTiming {
+    start: Instant,
+    last: Instant,
+    stages: [Duration; 4],
+    next: usize,
+}
+
+thread_local! {
+    static LAST_SLOW_RENDER: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+impl RenderTiming {
+    fn start() -> Option<Self> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var("FLAMEWM_DRM_RENDER_TIMING").is_ok_and(|v| v == "1")
+        }) {
+            return None;
+        }
+        let now = Instant::now();
+        Some(Self {
+            start: now,
+            last: now,
+            stages: [Duration::ZERO; 4],
+            next: 0,
+        })
+    }
+
+    fn mark(timing: &mut Option<Self>) {
+        if let Some(timing) = timing {
+            let now = Instant::now();
+            timing.stages[timing.next] = now.saturating_duration_since(timing.last);
+            timing.next += 1;
+            timing.last = now;
+        }
+    }
+
+    fn should_report(total: Duration, since_last: Option<Duration>) -> bool {
+        let cooled_down = match since_last {
+            Some(elapsed) => elapsed >= Duration::from_secs(10),
+            None => true,
+        };
+        total >= Duration::from_millis(16) && cooled_down
+    }
+
+    fn report(self, output: &OutputModeSource, elements: usize, primary_swapchain: bool) {
+        let now = Instant::now();
+        let total = now.saturating_duration_since(self.start);
+        if !Self::should_report(total, None) {
+            return;
+        }
+        let due = LAST_SLOW_RENDER.with(|last| {
+            let since_last = last.get().map(|previous| now.saturating_duration_since(previous));
+            if !Self::should_report(total, since_last) {
+                return false;
+            }
+            last.set(Some(now));
+            true
+        });
+        if due {
+            let [acquire, assign, atomic, draw] = self.stages;
+            let finalize = now.saturating_duration_since(self.last);
+            let output_name = match output {
+                OutputModeSource::Auto(output) => output.name(),
+                OutputModeSource::Static { .. } => "static".to_owned(),
+            };
+            eprintln!(
+                "FLAMEWM-DRM-RENDER output={:?} total_us={} acquire_us={} assign_us={} atomic_us={} draw_us={} finalize_us={} elements={} primary_swapchain={}",
+                output_name,
+                total.as_micros(), acquire.as_micros(), assign.as_micros(), atomic.as_micros(),
+                draw.as_micros(), finalize.as_micros(), elements, primary_swapchain,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod render_timing_tests {
+    use super::{Duration, RenderTiming};
+
+    #[test]
+    fn slow_render_reports_are_rate_limited() {
+        let slow = Duration::from_millis(16);
+        assert!(!RenderTiming::should_report(Duration::from_millis(15), None));
+        assert!(RenderTiming::should_report(slow, None));
+        assert!(!RenderTiming::should_report(slow, Some(Duration::from_secs(9))));
+        assert!(RenderTiming::should_report(slow, Some(Duration::from_secs(10))));
+    }
+}
 
 use elements::*;
 pub use frame_result::*;
@@ -1693,6 +1787,7 @@ where
         R: Renderer + Bind<Dmabuf>,
         R::TextureId: Texture + 'static,
     {
+        let mut timing = RenderTiming::start();
         let mut clear_color = clear_color.into();
 
         if !self.surface.is_active() {
@@ -1764,6 +1859,7 @@ where
             .get::<CachedDrmFramebuffer<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>()
             .unwrap()
             .clone();
+        RenderTiming::mark(&mut timing);
 
         let mut opaque_regions: Vec<Rectangle<i32, Physical>> = std::mem::take(&mut self.opaque_regions);
         std::mem::swap(&mut self.previous_element_states, &mut self.element_states);
@@ -2067,6 +2163,7 @@ where
         self.previous_element_states.clear();
         opaque_regions.clear();
         self.opaque_regions = opaque_regions;
+        RenderTiming::mark(&mut timing);
 
         let previous_state = self
             .pending_frame
@@ -2164,6 +2261,7 @@ where
             .plane_buffer(self.surface.plane())
             .map(|config| matches!(config.buffer, ScanoutBuffer::Swapchain(_)))
             .unwrap_or(false);
+        RenderTiming::mark(&mut timing);
 
         if render {
             trace!(
@@ -2343,6 +2441,7 @@ where
             let _ = renderer.cleanup_texture_cache();
         }
 
+        RenderTiming::mark(&mut timing);
         let primary_plane_element = if render {
             let (slot, sync) = {
                 let primary_plane_state = next_frame_state.plane_state(self.surface.plane()).unwrap();
@@ -2410,6 +2509,9 @@ where
             self.next_frame = Some(next_frame);
         }
 
+        if let Some(timing) = timing {
+            timing.report(&self.output_mode_source, elements.len(), render);
+        }
         Ok(frame_reference)
     }
 
