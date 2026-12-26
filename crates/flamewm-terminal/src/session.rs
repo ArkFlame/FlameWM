@@ -297,6 +297,47 @@ impl Session {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         stat_is_pty_child(&stat, pid, std::process::id(), self.pty.tty_dev()).then_some(cwd)
     }
+
+    /// Working directory and program name of the foreground job (Konsole's `%d` and `%n`): the process group
+    /// that owns the terminal, else the shell itself. Read from `/proc` on the existing output and input events only.
+    #[must_use]
+    pub fn foreground_process(&self) -> Option<(std::path::PathBuf, String)> {
+        let shell = self.pty.id();
+        let tty = self.pty.tty_dev();
+        self.pty
+            .foreground_group()
+            .filter(|&group| group != shell)
+            .and_then(|group| session_process(group, shell, tty))
+            .or_else(|| session_process(shell, shell, tty))
+    }
+}
+
+/// Working directory and `comm` of `pid`, when `/proc/<pid>/stat` still places it in the shell's session on
+/// the PTY. The identity is checked again after the reads, so a pid reused in between yields `None`.
+fn session_process(pid: u32, shell: u32, tty: Option<u64>) -> Option<(std::path::PathBuf, String)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    if !stat_in_pty_session(&stat, shell, tty) {
+        return None;
+    }
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat_in_pty_session(&stat, shell, tty).then(|| (cwd, name.trim_end().to_owned()))
+}
+
+/// Whether `/proc/<pid>/stat` belongs to the session `shell` leads on the controlling tty `tty`. Foreground jobs
+/// are not the terminal's direct children, so this uses the session and tty fields rather than ancestry.
+fn stat_in_pty_session(stat: &str, shell: u32, tty: Option<u64>) -> bool {
+    let Some((_, _, session)) = stat_ppid_pgrp_session(stat) else {
+        return false;
+    };
+    let Some(tty_nr) = stat_fields_after_state(stat)
+        .and_then(|mut fields| fields.nth(3))
+        .and_then(|token| token.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    session == shell && tty.is_some_and(|dev| tty_nr == dev)
 }
 
 /// Reports `Exited` when the reader thread ends for any reason, including a panic (Drop runs while unwinding),

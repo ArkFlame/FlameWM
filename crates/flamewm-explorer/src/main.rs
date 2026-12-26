@@ -1064,6 +1064,23 @@ fn initial_settings() -> Option<SettingsSnapshot> {
     }
 }
 /// Packaged asset root for the default wallpaper: the installed share directory, else the source tree (same rule as the desktop).
+/// Sets the window title to `folder` when it differs from the folder `shown` holds; the title is built only on a change.
+fn sync_window_title(
+    document: &mut flamewm_ui_document::UiDocumentView<'_>,
+    folder: &Path,
+    shown: &RefCell<PathBuf>,
+) {
+    let mut shown = shown.borrow_mut();
+    if shown.as_path() != folder {
+        *shown = folder.to_path_buf();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        document.set_window_title(&flamewm_explorer::window_title::window_title(
+            folder,
+            home.as_deref(),
+        ));
+    }
+}
+
 pub fn main() {
     if let Err(error) = run() {
         eprintln!("flamewm-explorer: {error}");
@@ -1271,6 +1288,9 @@ fn run() -> Result<(), String> {
                 }) as Box<dyn FnMut() -> UiWakeDrain>,
             )
         });
+    // Folder last shown in the window title, shared by the event and wake paths; the title is rebuilt only on a change.
+    let event_shown_folder = Rc::new(RefCell::new(PathBuf::new()));
+    let wake_shown_folder = Rc::clone(&event_shown_folder);
     let tick_clear = Arc::clone(&search_tick_pending);
     let outcome = run_with_controller_events_role_and_two_readable_fds(
         doc,
@@ -1313,268 +1333,278 @@ fn run() -> Result<(), String> {
                 UiControllerEvent::FocusLost => "explorer.event.other",
                 UiControllerEvent::FocusGained => "explorer.event.other",
             });
-            match event {
-                UiControllerEvent::Action(action) => {
-                    let rubber_before = app.rubber;
-                    let scroll_origin_before = app.scroll_origin;
-                    let band_before = app.model.tab().band_epoch;
-                    // Selection flags of the painted rows as they stand before a rubber step (see `project_rubber_step`).
-                    // Only a Motion that changes the band's window rows can flip a selection, so only it takes the
-                    // whole-window flag scan; a corner move inside the same rows skips it (same clamp `event` applies).
-                    let rubber_rows_move = matches!(action.phase, UiActionPhase::Motion)
-                        && app.rubber_rows_move(action.x, action.y);
-                    let marquee_before = if rubber_rows_move {
-                        Some((
-                            app.marquee_selected_slots(),
-                            app.model.tab().selected_paths.len(),
-                        ))
-                    } else {
-                        None
-                    };
-                    // Sidebar and breadcrumb boxes come from the layout engine; read them once per pointer event of a row drag.
-                    if app.row_drag.is_some()
-                        && matches!(action.phase, UiActionPhase::Motion | UiActionPhase::Release)
-                    {
-                        app.refresh_drop_zones(&*document);
-                    }
-                    // A row drag already past the threshold: remember the drop target so a motion that only
-                    // moves the ghost can skip the whole-window projection below.
-                    let ghost_drag_before = action.phase == UiActionPhase::Motion
-                        && app.row_drag.as_ref().is_some_and(|drag| drag.dragging);
-                    let drop_before = if ghost_drag_before {
-                        app.drop_folder.clone()
-                    } else {
-                        None
-                    };
-                    app.event(action);
-                    // Before the early returns below: the drag must start while the button is still down.
-                    if let Some(paths) = app.file_drag_out.take()
-                        && let Err(error) = document.begin_file_drag(paths)
-                    {
-                        app.model.status = error;
-                    }
-                    app.sync_scroll();
-                    // A wheel notch during a glide only moves the target: the next frame tick projects the burst, so
-                    // N notches cost one relayout per frame instead of N.
-                    if action.action == "scroll" && app.glide.is_animating(Instant::now()) {
-                        return Ok(());
-                    }
-                    // Motion of a running row drag over the same drop target, origin and list moves only the
-                    // ghost (`project_drag_ghost`); a target, origin, list or drag-state change projects in full.
-                    if ghost_drag_before
-                        && !app.list_dirty
-                        && app.scroll_origin == scroll_origin_before
-                        && app.drop_folder == drop_before
-                        && app.row_drag.as_ref().is_some_and(|drag| drag.dragging)
-                        && app.chooser.is_none()
-                        && app.rubber.is_none()
-                        && app.col_drag.is_none()
-                        && app.scroll_drag.is_none()
-                        && !app.glide.is_animating(Instant::now())
-                    {
-                        return app.project_drag_ghost(document);
-                    }
-                    // A hover is a pointer position, not a state change: the Explorer paints no hover
-                    // state, so every pointer move over a row would otherwise re-project the whole window.
-                    let pointer_drag = app.row_drag.is_some()
-                        || app.rubber.is_some()
-                        || app.col_drag.is_some()
-                        || app.scroll_drag.is_some();
-                    if hover_skips_projection(action.phase, app.list_dirty, pointer_drag) {
-                        return Ok(());
-                    }
-                    // A thumb drag step that clamps to the origin already shown moves nothing: `set_origin`
-                    // stores the new origin at once, so an equal origin means rows, thumb and glide are
-                    // already right. A real step (origin differs) falls through to the full projection.
-                    if action.phase == UiActionPhase::Motion
-                        && app.scroll_drag.is_some()
-                        // The chooser thumb drag shares `scroll_drag` but pages through `chooser_set_page`
-                        // and never touches `scroll_origin`, so it must always project.
-                        && app.chooser.is_none()
-                        && app.row_drag.is_none()
-                        && app.rubber.is_none()
-                        && app.col_drag.is_none()
-                        && !app.list_dirty
-                        && app.scroll_origin == scroll_origin_before
-                        && !app.glide.is_animating(Instant::now())
-                    {
-                        return Ok(());
-                    }
-                    // A rubber drag changes only the overlay and the rows it crosses (selection is live).
-                    if rubber_motion_only(
-                        action.phase,
-                        app.list_dirty,
-                        app.rubber.is_some(),
-                        app.row_drag.is_some()
+            // The body keeps its early returns; the title below is synced after every event whichever path it took.
+            let result = (|| -> Result<(), String> {
+                match event {
+                    UiControllerEvent::Action(action) => {
+                        let rubber_before = app.rubber;
+                        let scroll_origin_before = app.scroll_origin;
+                        let band_before = app.model.tab().band_epoch;
+                        // Selection flags of the painted rows as they stand before a rubber step (see `project_rubber_step`).
+                        // Only a Motion that changes the band's window rows can flip a selection, so only it takes the
+                        // whole-window flag scan; a corner move inside the same rows skips it (same clamp `event` applies).
+                        let rubber_rows_move = matches!(action.phase, UiActionPhase::Motion)
+                            && app.rubber_rows_move(action.x, action.y);
+                        let marquee_before = if rubber_rows_move {
+                            Some((
+                                app.marquee_selected_slots(),
+                                app.model.tab().selected_paths.len(),
+                            ))
+                        } else {
+                            None
+                        };
+                        // Sidebar and breadcrumb boxes come from the layout engine; read them once per pointer event of a row drag.
+                        if app.row_drag.is_some()
+                            && matches!(action.phase, UiActionPhase::Motion | UiActionPhase::Release)
+                        {
+                            app.refresh_drop_zones(&*document);
+                        }
+                        // A row drag already past the threshold: remember the drop target so a motion that only
+                        // moves the ghost can skip the whole-window projection below.
+                        let ghost_drag_before = action.phase == UiActionPhase::Motion
+                            && app.row_drag.as_ref().is_some_and(|drag| drag.dragging);
+                        let drop_before = if ghost_drag_before {
+                            app.drop_folder.clone()
+                        } else {
+                            None
+                        };
+                        app.event(action);
+                        // Before the early returns below: the drag must start while the button is still down.
+                        if let Some(paths) = app.file_drag_out.take()
+                            && let Err(error) = document.begin_file_drag(paths)
+                        {
+                            app.model.status = error;
+                        }
+                        app.sync_scroll();
+                        // A wheel notch during a glide only moves the target: the next frame tick projects the burst, so
+                        // N notches cost one relayout per frame instead of N.
+                        if action.action == "scroll" && app.glide.is_animating(Instant::now()) {
+                            return Ok(());
+                        }
+                        // Motion of a running row drag over the same drop target, origin and list moves only the
+                        // ghost (`project_drag_ghost`); a target, origin, list or drag-state change projects in full.
+                        if ghost_drag_before
+                            && !app.list_dirty
+                            && app.scroll_origin == scroll_origin_before
+                            && app.drop_folder == drop_before
+                            && app.row_drag.as_ref().is_some_and(|drag| drag.dragging)
+                            && app.chooser.is_none()
+                            && app.rubber.is_none()
+                            && app.col_drag.is_none()
+                            && app.scroll_drag.is_none()
+                            && !app.glide.is_animating(Instant::now())
+                        {
+                            return app.project_drag_ghost(document);
+                        }
+                        // A hover is a pointer position, not a state change: the Explorer paints no hover
+                        // state, so every pointer move over a row would otherwise re-project the whole window.
+                        let pointer_drag = app.row_drag.is_some()
+                            || app.rubber.is_some()
                             || app.col_drag.is_some()
-                            || app.scroll_drag.is_some(),
-                    ) {
-                        // A motion held by the band frame gate paints nothing; the trailing RubberFlush wake does.
-                        if app.rubber_deferred {
+                            || app.scroll_drag.is_some();
+                        if hover_skips_projection(action.phase, app.list_dirty, pointer_drag) {
                             return Ok(());
                         }
-                        // Sub-pixel pointer moves clamp to the same rubber corners: the overlay is already right.
-                        let band_changed = app.model.tab().band_epoch != band_before;
-                        if app.rubber == rubber_before && !band_changed {
+                        // A thumb drag step that clamps to the origin already shown moves nothing: `set_origin`
+                        // stores the new origin at once, so an equal origin means rows, thumb and glide are
+                        // already right. A real step (origin differs) falls through to the full projection.
+                        if action.phase == UiActionPhase::Motion
+                            && app.scroll_drag.is_some()
+                            // The chooser thumb drag shares `scroll_drag` but pages through `chooser_set_page`
+                            // and never touches `scroll_origin`, so it must always project.
+                            && app.chooser.is_none()
+                            && app.row_drag.is_none()
+                            && app.rubber.is_none()
+                            && app.col_drag.is_none()
+                            && !app.list_dirty
+                            && app.scroll_origin == scroll_origin_before
+                            && !app.glide.is_animating(Instant::now())
+                        {
                             return Ok(());
                         }
-                        if !band_changed {
-                            return app.project_rubber(document);
+                        // A rubber drag changes only the overlay and the rows it crosses (selection is live).
+                        if rubber_motion_only(
+                            action.phase,
+                            app.list_dirty,
+                            app.rubber.is_some(),
+                            app.row_drag.is_some()
+                                || app.col_drag.is_some()
+                                || app.scroll_drag.is_some(),
+                        ) {
+                            // A motion held by the band frame gate paints nothing; the trailing RubberFlush wake does.
+                            if app.rubber_deferred {
+                                return Ok(());
+                            }
+                            // Sub-pixel pointer moves clamp to the same rubber corners: the overlay is already right.
+                            let band_changed = app.model.tab().band_epoch != band_before;
+                            if app.rubber == rubber_before && !band_changed {
+                                return Ok(());
+                            }
+                            if !band_changed {
+                                return app.project_rubber(document);
+                            }
+                            // Rows joined or left the band: repaint only the rows whose selection flipped, the count and the overlay.
+                            if let Some((before, count_before)) = marquee_before {
+                                return app.project_rubber_step(document, &before, count_before);
+                            }
                         }
-                        // Rows joined or left the band: repaint only the rows whose selection flipped, the count and the overlay.
-                        if let Some((before, count_before)) = marquee_before {
-                            return app.project_rubber_step(document, &before, count_before);
+                    }
+                    UiControllerEvent::Key(key) => {
+                        app.key(key);
+                        app.sync_scroll();
+                        if app.close_requested {
+                            app.close_requested = false;
+                            document.request_close();
                         }
                     }
-                }
-                UiControllerEvent::Key(key) => {
-                    app.key(key);
-                    app.sync_scroll();
-                    if app.close_requested {
-                        app.close_requested = false;
-                        document.request_close();
+                    // Settled client size: sizes, scroll window and rows all follow from `window` in project.
+                    UiControllerEvent::Resized { width, height } => {
+                        // Held sizes are projected by the trailing ResizeFlush wake, not on every event.
+                        if !app.resize(*width, *height) {
+                            return Ok(());
+                        }
                     }
-                }
-                // Settled client size: sizes, scroll window and rows all follow from `window` in project.
-                UiControllerEvent::Resized { width, height } => {
-                    // Held sizes are projected by the trailing ResizeFlush wake, not on every event.
-                    if !app.resize(*width, *height) {
-                        return Ok(());
+                    UiControllerEvent::Drag(UiDragEvent::Drop {
+                        payload: flamewm_ui_x11::DropPayload::ArkExtract { service, path },
+                        ..
+                    }) => app.ark_drop(service.clone(), path.clone()),
+                    UiControllerEvent::Drag(UiDragEvent::Drop { paths, x, y, .. }) => {
+                        app.external_drop(paths.clone(), *x, *y);
                     }
+                    // Enter/over/leave do not change the list layout.
+                    UiControllerEvent::Drag(_) => {}
+                    UiControllerEvent::Visibility { obscured } => app.visibility(*obscured),
+                    UiControllerEvent::FocusLost => app.focus_lost(),
+                    UiControllerEvent::FocusGained => {}
                 }
-                UiControllerEvent::Drag(UiDragEvent::Drop {
-                    payload: flamewm_ui_x11::DropPayload::ArkExtract { service, path },
-                    ..
-                }) => app.ark_drop(service.clone(), path.clone()),
-                UiControllerEvent::Drag(UiDragEvent::Drop { paths, x, y, .. }) => {
-                    app.external_drop(paths.clone(), *x, *y);
+                // A row dragged out of the window starts the XDND drag here, once the event is handled.
+                if let Some(paths) = app.file_drag_out.take()
+                    && let Err(error) = document.begin_file_drag(paths)
+                {
+                    app.model.status = error;
                 }
-                // Enter/over/leave do not change the list layout.
-                UiControllerEvent::Drag(_) => {}
-                UiControllerEvent::Visibility { obscured } => app.visibility(*obscured),
-                UiControllerEvent::FocusLost => app.focus_lost(),
-                UiControllerEvent::FocusGained => {}
-            }
-            // A row dragged out of the window starts the XDND drag here, once the event is handled.
-            if let Some(paths) = app.file_drag_out.take()
-                && let Err(error) = document.begin_file_drag(paths)
-            {
-                app.model.status = error;
-            }
-            // A dialog that just closed (or any event that ended a blocker) releases its deferred relist.
-            app.relist_deferred_if_idle();
-            app.list_dirty = false;
-            app.project(document)
+                // A dialog that just closed (or any event that ended a blocker) releases its deferred relist.
+                app.relist_deferred_if_idle();
+                app.list_dirty = false;
+                app.project(document)
+            })();
+            sync_window_title(document, app.model.tab().path(), &event_shown_folder);
+            result
         },
         move |document| {
             let mut app = wake_app.borrow_mut();
-            let root = flamewm_api::paths::workspace_packaged_root();
-            // The startup answer arrives after the first frame; a live signal reuses this path.
-            let mut snapshot_changed = match settings_rx.try_recv() {
-                Ok(snapshot) if startup_settings_apply(wake_live_seen.get()) => {
+            let result = (|| -> Result<(), String> {
+                let root = flamewm_api::paths::workspace_packaged_root();
+                // The startup answer arrives after the first frame; a live signal reuses this path.
+                let mut snapshot_changed = match settings_rx.try_recv() {
+                    Ok(snapshot) if startup_settings_apply(wake_live_seen.get()) => {
+                        app.theme = ExplorerTheme::from_snapshot(&snapshot);
+                        app.apply_double_click(&snapshot);
+                        app.apply_icon_theme(&snapshot);
+                        document
+                            .request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
+                        true
+                    }
+                    _ => false,
+                };
+                if let Some(snapshot) = wake_snapshots.borrow_mut().take() {
+                    wake_live_seen.set(true);
                     app.theme = ExplorerTheme::from_snapshot(&snapshot);
                     app.apply_double_click(&snapshot);
                     app.apply_icon_theme(&snapshot);
-                    document
-                        .request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
-                    true
+                    document.request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
+                    snapshot_changed = true;
                 }
-                _ => false,
-            };
-            if let Some(snapshot) = wake_snapshots.borrow_mut().take() {
-                wake_live_seen.set(true);
-                app.theme = ExplorerTheme::from_snapshot(&snapshot);
-                app.apply_double_click(&snapshot);
-                app.apply_icon_theme(&snapshot);
-                document.request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
-                snapshot_changed = true;
-            }
-            // Every X wake (a pure window move included) lands here. Project only when something this
-            // closure owns changed: a worker message, a settings snapshot, the list origin, or a running glide.
-            let mut changed = snapshot_changed;
-            let mut rubber_flush = false;
-            loop {
-                match results.try_recv() {
-                    Ok(WorkerResult::RubberFlush) => rubber_flush = true,
-                    Ok(message) => {
-                        // Clear before the app reads search results, so a tick claimed after this point is sent again.
-                        if matches!(message, WorkerResult::SearchTick) {
-                            tick_clear.store(false, Ordering::Release);
-                        }
-                        app.wake(message);
-                        changed = true;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        // No worker can report again: a stuck busy flag would block every later action.
-                        if app.busy {
-                            app.busy = false;
-                            app.model.status = "File worker stopped".into();
+                // Every X wake (a pure window move included) lands here. Project only when something this
+                // closure owns changed: a worker message, a settings snapshot, the list origin, or a running glide.
+                let mut changed = snapshot_changed;
+                let mut rubber_flush = false;
+                loop {
+                    match results.try_recv() {
+                        Ok(WorkerResult::RubberFlush) => rubber_flush = true,
+                        Ok(message) => {
+                            // Clear before the app reads search results, so a tick claimed after this point is sent again.
+                            if matches!(message, WorkerResult::SearchTick) {
+                                tick_clear.store(false, Ordering::Release);
+                            }
+                            app.wake(message);
                             changed = true;
                         }
-                        break;
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            // No worker can report again: a stuck busy flag would block every later action.
+                            if app.busy {
+                                app.busy = false;
+                                app.model.status = "File worker stopped".into();
+                                changed = true;
+                            }
+                            break;
+                        }
                     }
                 }
-            }
-            for rx in std::mem::take(&mut app.ark_extracts) {
-                match rx.try_recv() {
-                    Ok(Ok(report)) => {
-                        app.busy = false;
-                        app.model.status =
-                            format!("Extracted {} item(s) from Ark", report.created.len());
-                        app.scan();
-                    }
-                    Ok(Err(flamewm_explorer::dndext::ExtractError::Cancelled)) => {
-                        app.busy = false;
-                        app.cancel = CancellationToken::new();
-                        app.model.status =
-                            "Extraction cancelled; no partial files were left".into();
-                    }
-                    Ok(Err(error)) => {
-                        app.busy = false;
-                        app.cancel = CancellationToken::new();
-                        app.model.status = format!("Ark extraction failed: {error:?}");
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => app.ark_extracts.push(rx),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        app.busy = false;
-                        app.model.status = "Ark extraction ended unexpectedly".into();
+                for rx in std::mem::take(&mut app.ark_extracts) {
+                    match rx.try_recv() {
+                        Ok(Ok(report)) => {
+                            app.busy = false;
+                            app.model.status =
+                                format!("Extracted {} item(s) from Ark", report.created.len());
+                            app.scan();
+                        }
+                        Ok(Err(flamewm_explorer::dndext::ExtractError::Cancelled)) => {
+                            app.busy = false;
+                            app.cancel = CancellationToken::new();
+                            app.model.status =
+                                "Extraction cancelled; no partial files were left".into();
+                        }
+                        Ok(Err(error)) => {
+                            app.busy = false;
+                            app.cancel = CancellationToken::new();
+                            app.model.status = format!("Ark extraction failed: {error:?}");
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => app.ark_extracts.push(rx),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            app.busy = false;
+                            app.model.status = "Ark extraction ended unexpectedly".into();
+                        }
                     }
                 }
-            }
-            app.resume_deferred_transfer();
-            app.sync_scroll();
-            // A batch or operation that just finished (even one that completed nothing) releases its deferred relist.
-            app.relist_deferred_if_idle();
-            changed |= std::mem::take(&mut app.list_dirty);
-            // Trailing edge of the band gate: apply the held point. Only the band's rows and overlay repaint
-            // (a full projection would relayout the window at frame rate); a same-wake change projects in full.
-            if rubber_flush {
-                let before = app.marquee_selected_slots();
-                let count_before = app.model.tab().selected_paths.len();
-                let epoch_before = app.model.tab().band_epoch;
-                if app.flush_rubber_band(Instant::now()) && !changed && !app.hidden.is_hidden() {
-                    return if app.model.tab().band_epoch == epoch_before {
-                        app.project_rubber(document)
-                    } else {
-                        app.project_rubber_step(document, &before, count_before)
-                    };
+                app.resume_deferred_transfer();
+                app.sync_scroll();
+                // A batch or operation that just finished (even one that completed nothing) releases its deferred relist.
+                app.relist_deferred_if_idle();
+                changed |= std::mem::take(&mut app.list_dirty);
+                // Trailing edge of the band gate: apply the held point. Only the band's rows and overlay repaint
+                // (a full projection would relayout the window at frame rate); a same-wake change projects in full.
+                if rubber_flush {
+                    let before = app.marquee_selected_slots();
+                    let count_before = app.model.tab().selected_paths.len();
+                    let epoch_before = app.model.tab().band_epoch;
+                    if app.flush_rubber_band(Instant::now()) && !changed && !app.hidden.is_hidden() {
+                        return if app.model.tab().band_epoch == epoch_before {
+                            app.project_rubber(document)
+                        } else {
+                            app.project_rubber_step(document, &before, count_before)
+                        };
+                    }
                 }
-            }
-            // A covered window paints nothing: worker results stay in the model, and the uncover
-            // projection (`UiControllerEvent::Visibility`) paints them once. Thumbnail completions and
-            // glide ticks would otherwise re-project a hidden window on every decode.
-            if app.hidden.is_hidden() {
-                return Ok(());
-            }
-            if changed {
-                return app.project(document);
-            }
-            // A glide frame moves the rows only: no text, icon or chrome relayout.
-            if app.glide.is_animating(Instant::now()) {
-                return app.project_rows(document, false);
-            }
-            Ok(())
+                // A covered window paints nothing: worker results stay in the model, and the uncover
+                // projection (`UiControllerEvent::Visibility`) paints them once. Thumbnail completions and
+                // glide ticks would otherwise re-project a hidden window on every decode.
+                if app.hidden.is_hidden() {
+                    return Ok(());
+                }
+                if changed {
+                    return app.project(document);
+                }
+                // A glide frame moves the rows only: no text, icon or chrome relayout.
+                if app.glide.is_animating(Instant::now()) {
+                    return app.project_rows(document, false);
+                }
+                Ok(())
+            })();
+            // A wake can change the folder (a finished worker, a deferred navigation), so the title is synced here too.
+            sync_window_title(document, app.model.tab().path(), &wake_shown_folder);
+            result
         },
     );
     // Closing the window cancels a running transfer and waits for its staging

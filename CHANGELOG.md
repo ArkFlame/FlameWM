@@ -9,6 +9,8 @@
 - Fixed: removing a workspace did not reach the taskbar.
 - The desktop asks for a higher scheduling priority under load. The opt-in real-time mode (`FLAMEWM_RTTIME_WATCHDOG=1`) now works.
 - Opt-in timing of slow render stages (`FLAMEWM_DRM_RENDER_TIMING=1`) to investigate pointer lag (#631).
+- Terminal and Files window titles show the current folder (and command), like Konsole and Dolphin.
+- The launch icon beside the pointer was remade after KDE: it bounces and is drawn with real transparency (Wayland).
 
 ## 0.2.69
 
@@ -635,10 +637,6 @@ Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo o
 - Startup: integrations (D-Bus, Pulse), application catalog and bad bundled fonts degrade instead of aborting; corrupt settings are quarantined on X11 and Wayland; staged failure records for the reactor, icons, wake fds and Wayland core stages.
 - Tools: `flamewm-doctor` diagnoses missing libraries, session files, portals and PAM with apt fix lines; `docs/INSTALL.md` troubleshooting; goal and ledger in `docs/goals/`.
 
-## Unreleased — Launch feedback bounces like KDE's, drawn by the Wayland compositor
-
-- Change: the launching app's icon now bounces beside the pointer while a launch is pending, ported from KWin's `startupfeedback` (500 ms squeeze and lift, icon at cursor size / 1.5, offset from the pointer and clamped to the output). On Wayland the compositor draws it with per-pixel alpha, follows the pointer in the same paint, and hides it over a fullscreen window on the pointer's output. The shell no longer draws its X11 badge in a Wayland session. `reducedMotion` shows a static icon, read from the startup settings, so it takes effect after the next compositor start. The X11 session keeps the shell badge unchanged.
-- Known limit: a Wayland window carries no startup ID, so any new window ends every pending launch, not only its own.
 
 ## Unreleased — Wayland session stops poisoning shared KDE/keyring environment
 

@@ -187,6 +187,29 @@ pub(super) fn set_window_identity(
             };
         }
     }
+    set_net_wm_name(display, window, title);
+}
+
+/// Sets the title the WM, taskbar and task switcher read: ICCCM `WM_NAME` (STRING) and EWMH
+/// `_NET_WM_NAME` (UTF8_STRING). Creation sets `WM_NAME` through `XStoreName`; this is the runtime path.
+pub(crate) fn set_window_title(display: *mut Display, window: Window, title: &str) {
+    const XA_WM_NAME: Atom = 39;
+    const XA_STRING: Atom = 31;
+    unsafe {
+        replace_property(
+            display,
+            window,
+            XA_WM_NAME,
+            XA_STRING,
+            8,
+            title.as_ptr(),
+            title.len() as c_int,
+        )
+    };
+    set_net_wm_name(display, window, title);
+}
+
+fn set_net_wm_name(display: *mut Display, window: Window, title: &str) {
     let net_wm_name = intern_atom(display, "_NET_WM_NAME");
     let utf8_string = intern_atom(display, "UTF8_STRING");
     if net_wm_name != 0 && utf8_string != 0 {
@@ -226,6 +249,21 @@ fn set_overlay_above_state(display: *mut Display, window: Window) {
             2,
         )
     };
+}
+
+impl X11App {
+    /// Applies the title the UI requested (see `RuntimeDocument::request_window_title`). The properties are
+    /// written only when the text differs from the title this window already shows.
+    pub(crate) fn apply_window_title_request(&mut self, document: &mut RuntimeDocument) {
+        let Some(title) = document.take_window_title() else {
+            return;
+        };
+        if title == self.window_title {
+            return;
+        }
+        set_window_title(self.display, self.window, &title);
+        self.window_title = title;
+    }
 }
 
 pub(super) fn set_window_role(display: *mut Display, window: Window, role: X11WindowRole) {

@@ -117,6 +117,7 @@ impl X11App {
             }
             // A backdrop requested in this reactor turn is installed before the paint gate below.
             self.apply_window_backdrop_request(document);
+            self.apply_window_title_request(document);
             // Pending geometry request (if any) is applied before the damage
             // gate so the resized window repaints in this same wake.
             let requested = geometry.take();
@@ -141,6 +142,9 @@ impl X11App {
             // SAFETY: The caller owns the live X11 display and app resources.
             unsafe { self.event_loop(document, on_action)? };
             self.single_event = false;
+            // An X event can change the title (a click on a tab, a key that changes folder); the loop may block
+            // before the next turn, so the request is applied here as well.
+            self.apply_window_title_request(document);
             // A UI request made while handling that event starts its modal XDND drag here.
             unsafe { self.start_pending_file_drag() };
             // The event may have opened a menu: arm before the next wake.
