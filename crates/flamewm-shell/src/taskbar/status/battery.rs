@@ -63,11 +63,16 @@ pub fn tray_visible(power: &PowerSnapshot, enabled: bool, only_when_relevant: bo
 }
 
 /// Tray percentage text: the `taskbarShowBatteryPercentage` setting, and with
-/// `hide_when_idle` also hidden in Full and "Not charging" (Empty). Charging,
-/// Discharging and Unknown always keep it, so an unknown state never loses it.
+/// `hide_when_idle` also hidden in Full and "Not charging" (Empty, or Unknown as
+/// sysfs reports it). Charging and Discharging always keep it.
 #[must_use]
 pub fn percent_visible(power: &PowerSnapshot, show_percent: bool, hide_when_idle: bool) -> bool {
-    show_percent && !(hide_when_idle && matches!(power.state, PowerState::Full | PowerState::Empty))
+    show_percent
+        && !(hide_when_idle
+            && matches!(
+                power.state,
+                PowerState::Full | PowerState::Empty | PowerState::Unknown
+            ))
 }
 
 /// Battery energy flow for the menu label. Battery power only, never system
@@ -183,17 +188,13 @@ mod tests {
 
     #[test]
     fn percent_hidden_only_in_full_and_not_charging_when_idle_hiding_is_on() {
-        for state in [PowerState::Full, PowerState::Empty] {
+        for state in [PowerState::Full, PowerState::Empty, PowerState::Unknown] {
             assert!(
                 !percent_visible(&power(state, 100), true, true),
                 "{state:?}"
             );
         }
-        for state in [
-            PowerState::Charging,
-            PowerState::Discharging,
-            PowerState::Unknown,
-        ] {
+        for state in [PowerState::Charging, PowerState::Discharging] {
             assert!(percent_visible(&power(state, 60), true, true), "{state:?}");
         }
     }
