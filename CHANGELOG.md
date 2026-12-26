@@ -1,3 +1,23 @@
+## 0.2.68
+
+### Displays
+- Any screen can be the primary, and layouts can be placed freely; overlapping or disconnected arrangements are refused with a reason.
+- Resolution and Refresh rate controls on the Displays page, with the usual keep-or-revert confirmation.
+- Per-monitor brightness, with a software dim for screens without a backlight; the volume and brightness overlay follows the pointer's screen (#612).
+- Each screen gets its own blur background, and blur is sampled correctly when the primary screen is not on the left.
+
+### Windows, input and desktop
+- Every scroll wheel report reaches the application as it arrives.
+- A window's frame and content change size in the same frame.
+- Fixed workspace moves and switches that could be lost or applied out of order.
+- SD/MMC cards are listed and mounted in Explorer.
+- Logging out no longer freezes while applications close, and the screen colour is restored.
+
+### Known issues
+- With the default sharp XWayland scaling at 125%, the Start menu can float above the taskbar, may not open on a second screen, and some X11 windows are larger than their frame. Setting `FLAMEWM_XWAYLAND_SHARP=0` avoids this, at the cost of softer X11 text.
+- Screen recording through the ScreenCast portal (OBS) is not available yet.
+- Turning a single screen on or off from Settings is not available yet.
+
 ## 0.2.67
 
 - Fixed: with the blue light filter on, the Wayland session retried a failing colour-table write on every frame, causing flicker, freezes and a lagging mouse (Intel 262145-entry tables).
