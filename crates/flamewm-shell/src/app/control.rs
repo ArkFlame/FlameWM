@@ -173,6 +173,15 @@ impl ShellLoop {
             ) || self.surfaces.input_output(context.source_surface).as_ref()
                 != Some(&context.output)
             {
+                crate::input_trace::trace!(
+                    "fence drop requested_is_origin={} display_gen_same={} panels_rev_same={} source_on_origin={} ctx_rev={} cur_rev={}",
+                    requested.as_ref() == Some(&context.output),
+                    context.display_generation == snapshot.displays.generation,
+                    context.panels_revision == snapshot.panels.revision,
+                    self.surfaces.input_output(context.source_surface).as_ref() == Some(&context.output),
+                    context.panels_revision,
+                    snapshot.panels.revision,
+                );
                 return None;
             }
         }
@@ -489,16 +498,19 @@ impl ShellLoop {
                         continue;
                     }
                     let Some(output) = state.output.clone() else {
+                        crate::input_trace::trace!("open drop no_output kind_status={}", matches!(state.kind, flamewm_shell::ContextMenuKind::StatusIndicator { .. } | flamewm_shell::ContextMenuKind::StatusDisableConfirm { .. }));
                         continue;
                     };
                     let Some(target) =
                         self.select_control_target(Some(output), state.interaction.as_ref())
                     else {
+                        crate::input_trace::trace!("open drop select_control_target_none");
                         continue;
                     };
                     // C04: task/shell context menus invalidate the helper
                     // anchor. F10: refuse when edge/geometry is inconsistent.
-                    if self.refuse_popup_on_inconsistent_geometry().is_some() {
+                    if let Some(reason) = self.refuse_popup_on_inconsistent_geometry() {
+                        crate::input_trace::trace!("open drop refused_geometry reason={reason}");
                         continue;
                     }
                     let started = Instant::now();

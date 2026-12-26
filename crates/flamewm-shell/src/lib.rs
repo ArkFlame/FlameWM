@@ -3,6 +3,7 @@
 pub mod assistant_popover;
 pub mod async_projection;
 pub mod bus_offline;
+pub(crate) mod input_trace;
 pub mod calendar;
 pub mod clipboard_list;
 pub mod control_actions;
