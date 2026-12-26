@@ -1,5 +1,10 @@
 ## Unreleased
 
+## 0.2.72
+
+- The battery percentage is hidden when the battery is full or not charging (on by default; Settings, Taskbar).
+- Opt-in wheel trace (`FLAMEWM_INPUT_TRACE=1` or a `~/.config/flamewm/input-trace` file) to investigate scrolling lost while the pointer moves.
+
 ## 0.2.71
 
 - Fixed: after activating, minimizing, maximizing or moving a window to another desktop, the screen could update up to 150 ms late.

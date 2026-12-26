@@ -108,6 +108,7 @@ mod fullscreen_stretch;
 mod health;
 #[path = "protocols/idle_notify.rs"]
 mod idle_notify;
+mod input_trace;
 mod lock_cover;
 mod lock_global;
 #[cfg_attr(not(feature = "drm"), allow(dead_code))]

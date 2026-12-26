@@ -978,6 +978,9 @@ impl State {
         let previous = pointer.current_focus();
         let client_location = client.unwrap_or(location);
         let same_surface = previous.as_ref() == focus.as_ref().map(|(surface, _)| surface);
+        if !same_surface && crate::input_trace::enabled() {
+            crate::input_trace::focus_change(previous.as_ref(), focus.as_ref().map(|(s, _)| s));
+        }
         // The focus origin is part of what smithay holds: a window that moved under a stationary
         // pointer keeps the same client point but has new local coordinates, so it must be sent.
         let origin = focus.as_ref().map(|(_, origin)| (origin.x, origin.y));
@@ -1891,6 +1894,9 @@ impl State {
         if self.locked_focus().is_none() {
             let target = self.target_for(location);
             self.deliver_pointer_focus(location, target.focus, target.client_point, frame.time);
+        }
+        if crate::input_trace::enabled() {
+            crate::input_trace::forward(pointer.current_focus().as_ref());
         }
         pointer.axis(self, frame);
         pointer.frame(self);
