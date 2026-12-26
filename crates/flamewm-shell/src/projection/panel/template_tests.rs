@@ -992,7 +992,7 @@ fn battery_percentage_hides_in_full_and_not_charging_only_when_idle_hiding_is_on
         (PowerState::Full, false, true),
         (PowerState::Charging, true, true),
         (PowerState::Discharging, true, true),
-        (PowerState::Unknown, true, true),
+        (PowerState::Unknown, true, false),
     ] {
         let power = power_snapshot(ServiceAvailability::Available, true, 100, state);
         let mut recorded = crate::test_recorder::Recording::new(&mut document);
