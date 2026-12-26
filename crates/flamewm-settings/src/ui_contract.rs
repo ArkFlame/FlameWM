@@ -167,6 +167,10 @@ struct ScriptedTransport {
 
 impl ControlTransport for ScriptedTransport {
     fn call(&mut self, request: ControlRequest) -> Result<ControlResponse, ControlError> {
+        // Brightness levels are an unscripted side read; they never consume a scripted reply.
+        if matches!(request, ControlRequest::GetSystem) {
+            return Ok(ControlResponse::System(Default::default()));
+        }
         self.requests.borrow_mut().push(request);
         // Unscripted calls answer with a wrong-shape reply, so the controller reports an error.
         Ok(self.responses.pop_front().unwrap_or(ControlResponse::Pong))

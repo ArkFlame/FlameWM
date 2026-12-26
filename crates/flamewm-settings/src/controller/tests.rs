@@ -94,6 +94,10 @@ impl ControlTransport for RecordingTransport {
         &mut self,
         request: ControlRequest,
     ) -> Result<ControlResponse, flamewm_control_core::ControlError> {
+        // Brightness levels are an unscripted side read; they never consume a scripted reply.
+        if matches!(request, ControlRequest::GetSystem) {
+            return Ok(ControlResponse::System(Default::default()));
+        }
         self.requests.borrow_mut().push(request);
         self.responses
             .pop_front()

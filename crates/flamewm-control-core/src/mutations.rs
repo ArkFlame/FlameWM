@@ -98,6 +98,8 @@ pub fn retryable_system_action(
         SystemAction::SetBrightness(brightness) => {
             brightness.generation == snapshot.brightness.generation
         }
+        // An absolute level of a compositor-owned output: nothing to go stale against.
+        SystemAction::SetOutputBrightness(_) => true,
         SystemAction::ConnectWifi { generation, .. }
         | SystemAction::SubmitNetworkSecret { generation, .. }
         | SystemAction::CancelNetworkSecret { generation, .. }

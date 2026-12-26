@@ -100,6 +100,7 @@ impl Default for ShellSnapshot {
             session: SessionCapabilities::default(),
             system: Rc::new(SystemSnapshot {
                 power_profiles: Default::default(),
+                output_brightness: Default::default(),
                 revision: 0,
                 network: Default::default(),
                 media: Default::default(),

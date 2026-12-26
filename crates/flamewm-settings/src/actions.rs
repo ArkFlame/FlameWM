@@ -195,6 +195,8 @@ pub(crate) enum SettingsAction {
     AnimationSpeedSlider,
     /// Drag-only selected output scale slider; only Release changes runtime scale.
     DisplayScaleSlider,
+    /// Drag-only brightness slider of the selected external output; only Release writes the level.
+    DisplayBrightnessSlider,
     /// Drag-only glass slider in `GLASS_SLIDERS`; the value arrives as event text, see
     /// `handle_glass_slider_drag`.
     GlassSlider,
@@ -642,6 +644,9 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
     }
     if action == DISPLAY_SCALE_SLIDER {
         return Ok(SettingsAction::DisplayScaleSlider);
+    }
+    if action == DISPLAY_BRIGHTNESS_SLIDER {
+        return Ok(SettingsAction::DisplayBrightnessSlider);
     }
     if let Some(direction) = action
         .strip_prefix("settings.selection-opacity.")

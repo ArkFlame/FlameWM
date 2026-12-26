@@ -161,6 +161,63 @@ impl<T: ControlTransport> SettingsApplication<T> {
         document.text("display-canvas-status", text)
     }
 
+    /// The selected output's connector when its brightness is software-controlled. A panel answers
+    /// `None`: its backlight belongs to the panel path, not this slider.
+    pub(crate) fn selected_brightness_connector(&self) -> Option<String> {
+        self.selected_display()
+            .map(|output| output.connector.clone())
+            .filter(|connector| !flamewm_api::output_brightness::is_panel_connector(connector))
+    }
+
+    /// Brightness slider of the selected external output. The preview wins during a drag; otherwise
+    /// the WM's last published level shows. Without a target the slider reads as disabled.
+    pub(crate) fn sync_display_brightness(
+        &self,
+        document: &mut impl UiDocumentAccess,
+        preview: Option<u8>,
+    ) -> Result<(), String> {
+        let value = preview.or_else(|| {
+            self.selected_brightness_connector()
+                .and_then(|connector| self.client.output_brightness_percent(&connector))
+        });
+        let Some(value) = value else {
+            document.text("display-brightness-value", "\u{200b}".to_owned())?;
+            document.attribute("display-brightness-track", "aria-disabled", "true")?;
+            document.attribute(
+                "display-brightness-track",
+                "aria-valuetext",
+                "No external display selected",
+            )?;
+            document.size(
+                "display-brightness-fill",
+                0.0,
+                GLASS_SLIDER_TRACK_HEIGHT as f32,
+            )?;
+            return document.position("display-brightness-thumb", 0.0, DISPLAY_SCALE_THUMB_TOP);
+        };
+        document.text("display-brightness-value", format!("{value}%"))?;
+        document.attribute("display-brightness-track", "aria-disabled", "false")?;
+        document.attribute(
+            "display-brightness-track",
+            "aria-valuenow",
+            &value.to_string(),
+        )?;
+        document.attribute(
+            "display-brightness-track",
+            "aria-valuetext",
+            &format!("{value}%"),
+        )?;
+        let floor = flamewm_api::output_brightness::BRIGHTNESS_FLOOR_PERCENT;
+        let ratio = f32::from(value.clamp(floor, 100) - floor) / f32::from(100 - floor);
+        let thumb = ratio * GLASS_SLIDER_TRAVEL as f32;
+        document.size(
+            "display-brightness-fill",
+            thumb + (GLASS_SLIDER_THUMB / 2.0) as f32,
+            GLASS_SLIDER_TRACK_HEIGHT as f32,
+        )?;
+        document.position("display-brightness-thumb", thumb, DISPLAY_SCALE_THUMB_TOP)
+    }
+
     pub(crate) fn sync_display_scale(
         &self,
         document: &mut impl UiDocumentAccess,
