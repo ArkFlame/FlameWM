@@ -394,7 +394,7 @@ fn asynchronous_native_revisions_do_not_revert_the_projected_arrangement() {
         snapshot.pending.as_ref().map(|p| p.transaction),
         Some(transaction)
     );
-    assert!(port.reverted.is_empty());
+    assert_eq!(port.reverted, []);
     service
         .keep(&mut port, transaction, 101)
         .expect("keep swap");
@@ -410,7 +410,7 @@ fn a_new_output_during_confirmation_discards_without_restoring_old_layout() {
     let error = service.refresh(&mut port).expect_err("hotplug reported");
     assert_eq!(error.code, ErrorCode::Conflict);
     assert!(service.cached().and_then(|s| s.pending.as_ref()).is_none());
-    assert!(port.reverted.is_empty());
+    assert_eq!(port.reverted, []);
     assert!(port.baseline.is_none());
     assert!(service.keep(&mut port, transaction, 101).is_err());
 }
