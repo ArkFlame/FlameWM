@@ -32,9 +32,10 @@ pub(crate) fn pointer_after_reflow(
 }
 
 impl State {
-    /// Makes the output at the layout origin the compositor's own one. The primary framebuffer is
-    /// drawn in layout coordinates, so [`Self::output`] must stay at (0, 0) whichever screen the
-    /// user moves there; the user's chosen primary screen is kept separately and is not changed.
+    /// Makes the output at the layout origin the compositor's own one, when a monitor sits there.
+    /// Each output renders the layout relocated by its own origin, so a free-form layout with no
+    /// monitor at (0, 0) keeps the current anchor and its layout coordinates. The user's chosen
+    /// primary screen is kept separately and is not changed.
     pub(crate) fn anchor_to_origin(&mut self) {
         let Some(index) = self
             .pointer_layout
@@ -119,13 +120,12 @@ impl State {
         // The command may have waited in the queue while an output changed mode or scale.
         // Validate against the current logical sizes before changing the pointer or any output.
         let new_layout: Vec<_> = layout.iter().map(|(_, _, _, new)| *new).collect();
+        // Free-form layouts are accepted: any connected, non-overlapping set whose top and left
+        // edges each have a monitor. No single monitor has to sit exactly at (0, 0).
         if !crate::output_layout::valid_arrangement(&new_layout) {
-            return Err("the monitors must form one connected layout without overlap");
-        }
-        // One screen must sit at (0, 0): the compositor's own framebuffer is drawn from there
-        // (see `anchor_to_origin`), so a layout with an empty top-left corner cannot be shown.
-        if !new_layout.iter().any(|rect| rect.x == 0 && rect.y == 0) {
-            return Err("one monitor must sit at the top-left origin (0, 0)");
+            return Err(
+                "the monitors must form one connected layout without overlap, starting at the top-left",
+            );
         }
         let windows: Vec<_> = self
             .model

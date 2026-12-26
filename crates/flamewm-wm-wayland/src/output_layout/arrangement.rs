@@ -400,4 +400,40 @@ mod tests {
         ]));
         assert_eq!(repair_arrangement(&[panel, hdmi]), Some(vec![panel, hdmi]));
     }
+
+    #[test]
+    fn free_form_user_layouts_are_valid() {
+        let panel = Rect::new(0, 0, 1536, 864);
+        // HDMI-A-1 placed below the panel and shifted 200px right: partial edge contact.
+        let below_offset = Rect::new(200, 864, 1360, 768);
+        assert!(valid_arrangement(&[panel, below_offset]));
+        // HDMI-A-1 placed below the panel, flush with its left edge.
+        assert!(valid_arrangement(&[panel, Rect::new(0, 864, 1360, 768)]));
+        // HDMI-A-1 above the panel, shifted 176px right: the panel moved down so the top edge is HDMI.
+        assert!(valid_arrangement(&[
+            Rect::new(0, 768, 1536, 864),
+            Rect::new(176, 0, 1360, 768)
+        ]));
+        // An L-shape: no output at (0, 0) but both edges covered.
+        let right = Rect::new(1536, 0, 1360, 768);
+        let lower = Rect::new(0, 864, 1536, 864);
+        assert!(valid_arrangement(&[panel, right, lower]));
+    }
+
+    #[test]
+    fn free_form_layouts_still_reject_gaps_overlap_and_missing_edges() {
+        let panel = Rect::new(0, 0, 1536, 864);
+        // Diagonal only: shares a corner, no edge segment.
+        assert!(!valid_arrangement(&[
+            panel,
+            Rect::new(1536, 864, 1360, 768)
+        ]));
+        // Overlapping by 100px.
+        assert!(!valid_arrangement(&[panel, Rect::new(1436, 0, 1360, 768)]));
+        // Nothing on the left edge.
+        assert!(!valid_arrangement(&[
+            Rect::new(100, 0, 1536, 864),
+            Rect::new(1636, 0, 1360, 768)
+        ]));
+    }
 }
