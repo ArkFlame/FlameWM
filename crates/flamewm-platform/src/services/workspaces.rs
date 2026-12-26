@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::IoFailure);
         assert!(error.message.contains("Cannot save workspace changes"));
         assert_eq!(port.snapshot, before);
-        assert!(port.applied.is_empty());
+        assert_eq!(port.applied, Vec::<WorkspacePlan>::new());
         assert_eq!(fs::read(&file).expect("fixture survives"), b"preserve");
         fs::remove_dir_all(dir).expect("cleanup");
     }
