@@ -3,6 +3,9 @@
 - Placing one monitor higher or lower than the other no longer shifts the picture on the main screen; it only changes where the pointer crosses between them.
 - The brightness overlay now shows on screens dimmed in software.
 - Dragging a window to another workspace now moves it when you release the button, not while you are still dragging.
+- Automatic weather location can fall back to IP2Location.io when the first two lookup services fail (#620).
+
+- Screensaver settings: an "Enable screen saver" switch (on by default) and a new default mode, "Screen off". Only the options the chosen mode uses are shown.
 
 ## 0.2.68
 

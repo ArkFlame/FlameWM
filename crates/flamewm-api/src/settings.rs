@@ -262,6 +262,32 @@ pub fn lock_timeout_minutes(snapshot: &SettingsSnapshot) -> u16 {
     minutes_setting(snapshot, "lockTimeoutMinutes", LOCK_TIMEOUT_MINUTES_MAX)
 }
 
+/// Minutes after locking at which the screensaver turns the displays off; zero is never. With
+/// ribbons that is after the animation has had its own time on screen.
+#[must_use]
+pub fn screensaver_display_off_minutes(snapshot: &SettingsSnapshot) -> u16 {
+    let enabled = !matches!(
+        snapshot.values.get("screensaverEnabled"),
+        Some(SettingValue::Boolean(false))
+    );
+    let minutes = |key, default, max| setting_integer(snapshot, key, default).clamp(0, max) as u16;
+    let after = minutes("screensaverAfterLockMinutes", 1, 60);
+    if !enabled || after == 0 {
+        return 0;
+    }
+    let ribbons = matches!(
+        snapshot.values.get("screensaverMode"),
+        Some(SettingValue::Text(mode)) if mode == "ribbons"
+    );
+    if !ribbons {
+        return after;
+    }
+    match minutes("screensaverDisplayOffMinutes", 20, 240) {
+        0 => 0,
+        off => after.saturating_add(off),
+    }
+}
+
 /// A whole-minute setting clamped to `0..=max`. Missing, ill-typed or negative values read as zero.
 fn minutes_setting(snapshot: &SettingsSnapshot, key: &str, max: u16) -> u16 {
     let minutes = setting_integer(snapshot, key, 0).clamp(0, i64::from(max));

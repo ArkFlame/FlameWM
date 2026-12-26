@@ -1279,6 +1279,7 @@ mod tests {
     fn saver_waits_for_idle_and_waking_input_is_consumed() {
         use super::{Duration, LockClient};
         let mut client = LockClient::new(Box::new(|_, _, _| Err("unused".into())));
+        client.settings.saver.mode = crate::settings::SaverMode::Ribbons;
         client.settings.saver.after_lock_minutes = 1;
         let start = client.last_activity;
         client.advance_saver(start + Duration::from_secs(59));

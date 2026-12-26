@@ -472,6 +472,13 @@ impl Service {
         let idle_after = flamewm_wm_wayland::output_power::idle_off_after(
             flamewm_api::settings::idle_display_off_minutes(&snapshot),
         );
+        let locked_off = flamewm_wm_wayland::output_power::idle_off_after(
+            flamewm_api::settings::screensaver_display_off_minutes(&snapshot),
+        );
+        if state.locked_off_after != locked_off {
+            state.locked_off_after = locked_off;
+            crate::idle_notify::reschedule_idle_timer(state);
+        }
         let lock_after = flamewm_wm_wayland::output_power::idle_lock_after(
             flamewm_api::settings::lock_timeout_minutes(&snapshot),
         );

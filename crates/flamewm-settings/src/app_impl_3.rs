@@ -416,6 +416,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
             let parent = *group != "outline" || outlines;
             document.visible(body, parent && self.group_custom(group))?;
         }
+        // The screensaver page shows only what the chosen mode uses.
+        let saver = self.bool_setting("screensaverEnabled");
+        let ribbons = saver && self.text_setting("screensaverMode").as_deref() == Ok("ribbons");
+        document.visible("screensaver-custom-body", saver)?;
+        document.visible("screensaver-ribbons-rows", ribbons)?;
+        document.visible("screensaver-ribbons-card", ribbons)?;
         for (target, key) in COLOR_TARGETS {
             let Ok(value) = self.text_setting(key) else {
                 continue;
@@ -691,7 +697,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             mode.as_deref(),
             &[
                 ("ribbons", "screensaver-mode-ribbons"),
-                ("none", "screensaver-mode-none"),
+                ("off", "screensaver-mode-off"),
             ],
             accent,
         )?;

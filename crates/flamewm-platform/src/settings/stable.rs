@@ -45,7 +45,7 @@ stable_settings! {
     (false, windows, "minimizeMaximizeCustom", minimize_maximize_custom),
     (false, lock, "lockBackgroundCustom", lock_background_custom),
     (false, lock, "lockClockCustom", lock_clock_custom),
-    (false, screensaver, "screensaverCustom", screensaver_custom),
+    (false, screensaver, "screensaverEnabled", screensaver_enabled),
     (false, windows, "windowsCustom", windows_custom),
     (false, taskbar, "panelCustom", panel_custom),
     (false, taskbar, "itemsCustom", items_custom),

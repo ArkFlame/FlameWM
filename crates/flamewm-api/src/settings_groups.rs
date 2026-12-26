@@ -122,16 +122,6 @@ pub static SWITCH_GROUPS: &[SwitchGroup] = &[
         ],
     },
     SwitchGroup {
-        name: "screensaver",
-        switch: "screensaverCustom",
-        members: &[
-            ("screensaverMode", T("ribbons")),
-            ("screensaverAfterLockMinutes", I(1)),
-            ("screensaverDisplayOffMinutes", I(20)),
-            ("idleDisplayOffMinutes", I(0)),
-        ],
-    },
-    SwitchGroup {
         name: "windows",
         switch: "windowsCustom",
         members: &[
@@ -267,7 +257,6 @@ static GROUP_SWITCH_LOOKUP: &[(&str, &str)] = &[
     ("minimizeMaximize", "minimizeMaximizeCustom"),
     ("outline", "customWindowOutline"),
     ("panel", "panelCustom"),
-    ("screensaver", "screensaverCustom"),
     ("surface", "surfaceCustom"),
     ("windows", "windowsCustom"),
 ];
