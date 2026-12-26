@@ -1927,7 +1927,8 @@ impl SceneCache {
 /// so the packing is injective. The veil element's colour is a pure function of the intensity
 /// (`flamewm_api::blue_light::overlay_rgba`), so both lanes must be compared exactly: the
 /// generation bump on an intensity write only forces the exact compare, it does not itself
-/// prove the cached veil colour still matches.
+/// prove the cached veil colour still matches. Bits 33 and up carry the output-brightness
+/// revision, which moves on every level or gamma-routing change behind the overlay dim.
 fn drm_blue_light_stamp(state: &State) -> u64 {
     u64::from(state.blue_light_intensity)
         | if state.blue_light_veil_suppressed {
@@ -1935,6 +1936,7 @@ fn drm_blue_light_stamp(state: &State) -> u64 {
         } else {
             0
         }
+        | (state.output_brightness.revision() & 0x3fff_ffff) << 33
 }
 
 /// Owned snapshot of the managed stack in `model.managed()` (bottom-to-top) order, stamped
@@ -3046,6 +3048,10 @@ impl Drm {
                 gain,
             ) == gamma::BlueLightPath::Lut;
             every_warm_output_on_lut &= out.blue_light_lut;
+            // An output whose table does not carry its gain gets the overlay dim instead.
+            state
+                .output_brightness
+                .record_lut(&out.output.name(), out.blue_light_lut);
         }
         let veil_suppressed =
             state.blue_light_intensity > 0 && !self.surfaces.is_empty() && every_warm_output_on_lut;

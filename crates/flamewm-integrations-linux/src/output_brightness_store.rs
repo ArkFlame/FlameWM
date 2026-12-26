@@ -21,6 +21,13 @@ pub struct OutputBrightnessStore {
 }
 
 impl OutputBrightnessStore {
+    /// Every stored level, in connector order.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, u8)> + '_ {
+        self.levels
+            .iter()
+            .map(|(connector, level)| (connector.as_str(), *level))
+    }
+
     /// Level of `connector`, or [`DEFAULT_PERCENT`] when it was never set.
     #[must_use]
     pub fn level(&self, connector: &str) -> u8 {

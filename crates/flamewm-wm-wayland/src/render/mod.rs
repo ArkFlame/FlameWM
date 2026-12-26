@@ -159,6 +159,8 @@ enum SolidKey {
     LockCover(String, i32, i32),
     /// The blue-light veil of an output, keyed by its connector and physical size.
     BlueLight(String, i32, i32),
+    /// The brightness overlay dim of an output without a gamma table, keyed like the veil.
+    VeilDim(String, i32, i32),
     /// One letterbox bar of a fitted fullscreen window, by its index in `window_letterbox_bars`.
     Letterbox(WindowId, u8),
 }
@@ -391,6 +393,7 @@ fn blue_light_stamp(state: &State) -> u64 {
         } else {
             0
         }
+        | (state.output_brightness.revision() & 0x3fff_ffff) << 33
 }
 
 /// Title and control ink for the titlebar material this backend paints now.
@@ -1860,14 +1863,14 @@ fn scene_elements_with(
             if marquee_pending {
                 marquee_elements(renderer, out);
             }
+            let size = target
+                .and_then(|(output, _, _)| output.current_mode().map(|mode| mode.size))
+                .unwrap_or_else(|| state.physical_output_size());
             if state.blue_light_intensity > 0 && !state.blue_light_veil_suppressed {
                 // The amber veil covers the whole output and sits last, so it warms every layer the
                 // compositor draws, including docks and XWayland clients. This is the Wayland stand-in for
                 // the X11 gamma ramp: Smithay exposes no DRM gamma, and an overlay is the only honest
                 // cross-backend option (see `flamewm_api::blue_light::overlay_rgba`).
-                let size = target
-                    .and_then(|(output, _, _)| output.current_mode().map(|mode| mode.size))
-                    .unwrap_or_else(|| state.physical_output_size());
                 out.push(Elem::Solid(stable_solid(
                     SolidKey::BlueLight(
                         target.map_or_else(|| state.output.name(), |(output, _, _)| output.name()),
@@ -1877,6 +1880,21 @@ fn scene_elements_with(
                     Rectangle::new(visible.loc, (size.w, size.h).into()),
                     flamewm_api::blue_light::overlay_rgba(state.blue_light_intensity),
                 )));
+            }
+            // An output whose gamma table cannot carry its brightness gain dims through a black
+            // overlay at (100 - level)%, so the frame scales by level/100 on that output only.
+            // The store check keeps the name lookup off the frame when no output is dimmed.
+            if state.output_brightness.any_veil_dim() {
+                let connector =
+                    target.map_or_else(|| state.output.name(), |(output, _, _)| output.name());
+                let dim = state.output_brightness.veil_dim_percent(&connector);
+                if dim > 0 {
+                    out.push(Elem::Solid(stable_solid(
+                        SolidKey::VeilDim(connector, size.w, size.h),
+                        Rectangle::new(visible.loc, (size.w, size.h).into()),
+                        [0.0, 0.0, 0.0, f32::from(dim) / 100.0],
+                    )));
+                }
             }
         });
     });

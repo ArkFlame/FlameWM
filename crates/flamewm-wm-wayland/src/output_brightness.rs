@@ -6,7 +6,7 @@
 //! curve. Levels persist per connector. Nothing here polls: the file is written on a changed key press
 //! and each bus is resolved once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use flamewm_api::output_brightness::{is_panel_connector, step_percent};
@@ -28,6 +28,9 @@ pub struct OutputBrightness {
     buses: BTreeMap<String, Option<u32>>,
     /// Advances on every stored level change. The control mirror rebuilds its level list on it.
     revision: u64,
+    /// Outputs whose CRTC gamma table carried their gain on the last paint. Those outputs need no
+    /// overlay; every other output dims through `veil_dim_percent`.
+    lut_carried: BTreeSet<String>,
 }
 
 impl OutputBrightness {
@@ -47,6 +50,7 @@ impl OutputBrightness {
             ddc,
             buses: BTreeMap::new(),
             revision: 0,
+            lut_carried: BTreeSet::new(),
         }
     }
 
@@ -103,6 +107,44 @@ impl OutputBrightness {
         self.revision
     }
 
+    /// Records whether `connector`'s gamma table carried its gain on this paint. A change bumps the
+    /// revision, which the scene cache's stamp includes, so the cached veil is rebuilt.
+    pub fn record_lut(&mut self, connector: &str, carried: bool) {
+        let changed = if carried {
+            self.lut_carried.insert(connector.to_owned())
+        } else {
+            self.lut_carried.remove(connector)
+        };
+        if changed {
+            self.revision += 1;
+        }
+    }
+
+    /// Black overlay, in percent, that dims `connector` when its gain is not on the gamma table.
+    /// Reads the DDC bus cache, so `gamma_gain` must have resolved `connector` first (the paint loop
+    /// does, before the render reads this).
+    /// Panels dim through the backlight, DDC monitors through their own controls, and a table
+    /// carrying the gain needs no overlay: those all answer 0.
+    #[must_use]
+    pub fn veil_dim_percent(&self, connector: &str) -> u8 {
+        if is_panel_connector(connector) || self.buses.get(connector).is_some_and(Option::is_some) {
+            return 0;
+        }
+        if self.lut_carried.contains(connector) {
+            return 0;
+        }
+        100 - self.store.level(connector)
+    }
+
+    /// Whether any output may need the overlay. The offload path draws Glow-only solids, so it
+    /// falls back to Glow while this holds.
+    #[must_use]
+    pub fn any_veil_dim(&self) -> bool {
+        self.store
+            .entries()
+            .any(|(connector, _)| self.veil_dim_percent(connector) > 0)
+    }
+
     fn persist(&self) {
         let Some(path) = &self.path else {
             return;
@@ -134,6 +176,67 @@ impl State {
     /// Steps the brightness of one external output and asks for a paint so the gain takes effect.
     pub(crate) fn step_output_brightness(&mut self, connector: &str, up: bool) {
         self.output_brightness.step(connector, up);
+        // Like an intensity write: force the cached scene's exact stamp compare so the veil dim
+        // is rebuilt at the new level.
+        self.bump_stamp_generation();
         self.request_redraw();
+    }
+}
+
+#[cfg(test)]
+mod veil_tests {
+    use super::*;
+
+    fn with_level(connector: &str, percent: u8) -> OutputBrightness {
+        let mut brightness = OutputBrightness {
+            store: OutputBrightnessStore::default(),
+            path: None,
+            ddc: None,
+            buses: BTreeMap::new(),
+            revision: 0,
+            lut_carried: BTreeSet::new(),
+        };
+        brightness.store.set(connector, percent);
+        brightness
+    }
+
+    #[test]
+    fn veil_only_output_dims_by_the_complement_of_its_level() {
+        let brightness = with_level("HDMI-A-1", 40);
+        assert_eq!(brightness.veil_dim_percent("HDMI-A-1"), 60);
+        assert!(brightness.any_veil_dim());
+    }
+
+    #[test]
+    fn full_level_output_needs_no_overlay() {
+        let brightness = with_level("HDMI-A-1", 100);
+        assert_eq!(brightness.veil_dim_percent("HDMI-A-1"), 0);
+        assert!(!brightness.any_veil_dim());
+    }
+
+    #[test]
+    fn panel_and_ddc_outputs_never_take_the_overlay() {
+        let mut brightness = with_level("eDP-1", 60);
+        brightness.store.set("DP-2", 30);
+        brightness.buses.insert("DP-2".to_owned(), Some(7));
+        assert_eq!(brightness.veil_dim_percent("eDP-1"), 0);
+        assert_eq!(brightness.veil_dim_percent("DP-2"), 0);
+        assert!(!brightness.any_veil_dim());
+    }
+
+    #[test]
+    fn gamma_table_carrying_the_gain_drops_the_overlay_and_bumps_once() {
+        let mut brightness = with_level("HDMI-A-1", 40);
+        let before = brightness.revision();
+        brightness.record_lut("HDMI-A-1", true);
+        assert_eq!(brightness.veil_dim_percent("HDMI-A-1"), 0);
+        assert!(!brightness.any_veil_dim());
+        let after = brightness.revision();
+        assert_eq!(after, before + 1);
+        brightness.record_lut("HDMI-A-1", true);
+        assert_eq!(brightness.revision(), after, "an unchanged routing must not bump");
+        brightness.record_lut("HDMI-A-1", false);
+        assert_eq!(brightness.veil_dim_percent("HDMI-A-1"), 60);
+        assert_eq!(brightness.revision(), after + 1);
     }
 }
