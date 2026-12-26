@@ -1,8 +1,9 @@
 //! Desktop switching while a window is dragged into an outer screen edge, shared by the X11 and
 //! Wayland WMs. Timings are `KWin`'s `ScreenEdges` defaults: a 75 ms dwell (`ElectricBorderDelay`),
 //! a 350 ms cooldown between switches (`ElectricBorderCooldown`) and a 30 px reset distance
-//! (`DISTANCE_RESET`, `.vendor/kwin-master/src/screenedge.cpp`). Only the outer boundary of the
-//! whole layout counts, never a monitor seam. Pure state: the caller owns the clock and the timer.
+//! (`DISTANCE_RESET`, `.vendor/kwin-master/src/screenedge.cpp`). An edge is a side of the output
+//! under the pointer that no other output continues past, so a monitor seam never counts and a
+//! shorter monitor's bottom still does. Pure state: the caller owns the clock and the timer.
 
 use std::time::{Duration, Instant};
 
@@ -191,9 +192,58 @@ pub fn neighbour_edge_at(
     current: usize,
     count: usize,
 ) -> Option<DragEdge> {
+    neighbour_edge_in_layout(x, y, [area], current, count)
+}
+
+/// The output in `outputs` that holds `(x, y)`, if any.
+#[must_use]
+pub fn output_at(x: i32, y: i32, outputs: impl IntoIterator<Item = Area>) -> Option<Area> {
+    outputs.into_iter().find(|area| contains(*area, x, y))
+}
+
+/// [`neighbour_edge_at`] for a layout of several outputs. Only the output under `(x, y)` is
+/// measured, and each of its sides counts as an edge unless another output continues past it. A
+/// seam between two monitors is never an edge, while a shorter monitor's bottom is still reached
+/// at its own bottom row (the layout's bounding box is not an edge).
+#[must_use]
+pub fn neighbour_edge_in_layout<I>(
+    x: i32,
+    y: i32,
+    outputs: I,
+    current: usize,
+    count: usize,
+) -> Option<DragEdge>
+where
+    I: IntoIterator<Item = Area>,
+    I::IntoIter: Clone,
+{
+    let outputs = outputs.into_iter();
+    let area = output_at(x, y, outputs.clone())?;
     edge_at_where(x, y, area, |side| {
         grid_target(current, count, side).is_some()
+            && !continues_past(x, y, area, side, outputs.clone())
     })
+}
+
+fn contains(area: Area, x: i32, y: i32) -> bool {
+    x >= area.x && x < area.right() && y >= area.y && y < area.bottom()
+}
+
+/// Whether another output holds the pixel just outside `area` on `side`, beside `(x, y)`.
+fn continues_past(
+    x: i32,
+    y: i32,
+    area: Area,
+    side: DragEdge,
+    outputs: impl IntoIterator<Item = Area>,
+) -> bool {
+    let (px, py) = match side {
+        DragEdge::Left => (area.x.saturating_sub(1), y),
+        DragEdge::Right => (area.right(), y),
+        DragEdge::Top => (x, area.y.saturating_sub(1)),
+        DragEdge::Bottom => (x, area.bottom()),
+    };
+    outputs.into_iter().any(|other| contains(other, px, py))
 }
 
 /// An explicit desktop switch during a move changes membership only when the move is released.
@@ -429,5 +479,49 @@ mod tests {
         assert_eq!(x, DRAG_EDGE_INSET_PX);
         let (x, _) = arrival_point(0, 500, SCREEN, DragEdge::Left, 300);
         assert_eq!(x, 1919 - DRAG_EDGE_INSET_PX);
+    }
+
+    /// Two monitors side by side, top-aligned: eDP-1 1536x864 at the origin and HDMI-A-1 1360x768
+    /// to its right. The layout's bounding box is 2896x864, so its bottom is lower than HDMI's.
+    const EDP: Area = Area::new(0, 0, 1536, 864);
+    const HDMI: Area = Area::new(1536, 0, 1360, 768);
+
+    fn two_monitors(x: i32, y: i32, count: usize) -> Option<DragEdge> {
+        neighbour_edge_in_layout(x, y, [EDP, HDMI], 0, count)
+    }
+
+    #[test]
+    fn shorter_monitor_bottom_switches_desktop_at_its_own_bottom_row() {
+        // Four desktops: desktop 0 has the row below at desktop 2.
+        assert_eq!(two_monitors(2000, 767, 4), Some(DragEdge::Bottom));
+        assert_eq!(two_monitors(2000, 763, 4), Some(DragEdge::Bottom));
+        assert_eq!(two_monitors(2000, 762, 4), None);
+        assert_eq!(two_monitors(2000, 0, 4), Some(DragEdge::Top));
+    }
+
+    #[test]
+    fn taller_monitor_bottom_switches_desktop_and_seam_is_never_an_edge() {
+        assert_eq!(two_monitors(100, 863, 4), Some(DragEdge::Bottom));
+        assert_eq!(two_monitors(100, 0, 4), Some(DragEdge::Top));
+        // Seam: HDMI continues past eDP's right side above y = 768, so no edge there.
+        assert_eq!(two_monitors(1535, 300, 4), None);
+        // Below HDMI's bottom, eDP's right side borders nothing and switches desktop.
+        assert_eq!(two_monitors(1535, 800, 4), Some(DragEdge::Right));
+        assert_eq!(two_monitors(2895, 300, 4), Some(DragEdge::Right));
+    }
+
+    #[test]
+    fn dead_space_below_the_shorter_monitor_is_not_an_output() {
+        assert_eq!(two_monitors(2000, 800, 4), None);
+        // A single desktop has no row below, so the bottom edge holds nothing.
+        assert_eq!(two_monitors(2000, 767, 1), None);
+    }
+
+    #[test]
+    fn arrival_from_the_shorter_monitor_bottom_lands_on_its_top_inset() {
+        assert_eq!(
+            arrival_point(2000, 767, HDMI, DragEdge::Bottom, 200),
+            (2000, DRAG_EDGE_INSET_PX)
+        );
     }
 }
