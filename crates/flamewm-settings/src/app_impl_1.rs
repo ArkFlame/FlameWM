@@ -1132,7 +1132,19 @@ impl<T: ControlTransport> SettingsApplication<T> {
             && event.modifiers.is_empty()
             && let Ok(current) = self.integer_setting(slider.key)
             && let Some(target) = stepped_slider_key_target(
-                &event.key,
+                &if matches!(slider.unit, ValueUnit::Kelvin) {
+                    match event.key.as_str() {
+                        "Left" | "Up" => "Right",
+                        "Right" | "Down" => "Left",
+                        "Home" => "End",
+                        "End" => "Home",
+                        "PageUp" => "PageDown",
+                        "PageDown" => "PageUp",
+                        key => key,
+                    }
+                } else {
+                    &event.key
+                },
                 current,
                 slider.minimum,
                 slider.maximum,

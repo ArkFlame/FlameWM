@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use crate::tables::ValueUnit;
 use flamewm_settings_core::{DISPLAY_SCALE_MIN, DISPLAY_SCALE_STEP};
-use flamewm_ui_x11::UiDocumentAccess;
+use flamewm_ui_x11::{UiColor, UiDocumentAccess};
 
 pub(crate) const ANIMATION_SPEED_SLIDER: &str = "slider.animation-speed";
 
@@ -19,7 +19,7 @@ pub(crate) struct GlassSlider {
     pub(crate) slug: &'static str,
 }
 
-pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
+pub(crate) static GLASS_SLIDERS: [GlassSlider; 16] = [
     GlassSlider {
         action: "slider.glass-opacity",
         key: "glassOpacityPercent",
@@ -91,14 +91,6 @@ pub(crate) static GLASS_SLIDERS: [GlassSlider; 17] = [
         minimum: 0,
         maximum: 100,
         slug: "accent-opacity",
-    },
-    GlassSlider {
-        action: "slider.blue-light",
-        key: "blueLightFilter",
-        unit: ValueUnit::Percent,
-        minimum: 0,
-        maximum: 100,
-        slug: "blue-light",
     },
     GlassSlider {
         action: "slider.window-outline-opacity",
@@ -225,6 +217,11 @@ pub(crate) fn project_slider(
     } else {
         0.0
     };
+    let ratio = if matches!(unit, ValueUnit::Kelvin) {
+        1.0 - ratio
+    } else {
+        ratio
+    };
     let fill = ratio.clamp(0.0, 1.0) * GLASS_SLIDER_TRAVEL;
     let fill_width = (fill + GLASS_SLIDER_THUMB / 2.0).min(GLASS_SLIDER_TRACK_WIDTH);
     let label = unit.label(value);
@@ -239,6 +236,20 @@ pub(crate) fn project_slider(
     document.attribute(&id, "aria-valuemax", &maximum.to_string())?;
     document.attribute(&id, "aria-valuenow", &value.to_string())?;
     document.attribute(&id, "aria-valuetext", &label)?;
+    if matches!(unit, ValueUnit::Kelvin) {
+        let kelvin = u16::try_from(value).unwrap_or(flamewm_api::blue_light::DEFAULT_KELVIN);
+        let [r, g, b] = flamewm_api::blue_light::temperature_gains(kelvin);
+        let byte = |gain: f64| (gain * 255.0).round() as u8;
+        document.background(
+            "blue-light-sample",
+            UiColor {
+                r: byte(r),
+                g: byte(g),
+                b: byte(b),
+                a: 255,
+            },
+        )?;
+    }
     id.clear();
     let _ = write!(id, "{slug}-fill");
     document.size(&id, fill_width as f32, GLASS_SLIDER_TRACK_HEIGHT as f32)?;
@@ -285,7 +296,16 @@ pub(crate) struct IntegerSlider {
 
 /// Mouse & Touchpad sliders: pointer speed `-100..100` in steps of 5, scroll speed `10%..1000%` in
 /// steps of 10. Plasma's own scroll range runs to 2000%; the setting still accepts that.
-pub(crate) static INTEGER_SLIDERS: [IntegerSlider; 2] = [
+pub(crate) static INTEGER_SLIDERS: [IntegerSlider; 3] = [
+    IntegerSlider {
+        action: "slider.blue-light",
+        key: "blueLightTemperatureK",
+        unit: ValueUnit::Kelvin,
+        minimum: 1000,
+        maximum: 6500,
+        step: 100,
+        slug: "blue-light",
+    },
     IntegerSlider {
         action: "slider.pointer-speed",
         key: "pointerSpeed",
@@ -322,6 +342,11 @@ pub(crate) fn integer_slider_from_text(text: &str, slider: &IntegerSlider) -> Re
         return Err(format!("invalid {} slider value '{text}'", slider.key));
     }
     let span = (slider.maximum - slider.minimum) as f64;
+    let percent = if matches!(slider.unit, ValueUnit::Kelvin) {
+        100.0 - percent
+    } else {
+        percent
+    };
     let steps = (percent.clamp(0.0, 100.0) / 100.0 * span / slider.step as f64).round() as i64;
     let raw = slider.minimum + steps * slider.step;
     Ok(raw.clamp(slider.minimum, slider.maximum))
