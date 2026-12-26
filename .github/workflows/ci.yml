@@ -18,31 +18,76 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  # Pull requests that touch only Markdown outside docs/ and ui/ skip the Cargo and cpak jobs. Pushes
+  # to main always run everything. docs/ and ui/ stay on the code path: a test reads
+  # ui/../docs/UI_UTILITIES_SPEC.md, and the guard job reads docs/ regardless.
+  changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      # HEAD^1 of a pull_request merge commit is the base branch, so one commit of history is enough.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [[ "$EVENT" == pull_request ]] && git rev-parse -q --verify HEAD^1 >/dev/null; then
+            # Docs-only means every path is a .md file outside docs/ and ui/ (ui/ tests read docs/).
+            non_code="$(git diff --name-only HEAD^1 HEAD | grep -vP '^(?!(docs|ui)/).*\.md$' || true)"
+            [[ -n "$non_code" ]] || code=false
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "code=$code"
+
+  # Static guards: stdlib-only Python, no native deps or toolchain needed. Runs in its own job, in
+  # parallel with the Cargo jobs, so it adds no time to them; it still fails the PR on a breach.
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # Static guards run first: stdlib-only Python, no native deps or toolchain
-      # needed, so an architecture-boundary breach fails before the expensive
-      # Cargo jobs even start.
       - name: Architecture boundary guard
         run: |
           python3 -I tools/architecture_guard.py
           python3 -I -m unittest discover -s tools -p 'test_architecture_guard*.py' -q
+
+  check:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # CI compiles from the restored cache, so incremental data only adds write I/O and cache size.
+      CARGO_INCREMENTAL: 0
+      # mold links the many test binaries faster than GNU ld. Set once for the job so every step
+      # shares one set of build fingerprints.
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install native build dependencies
         run: |
           sudo apt-get update
           # --all-features enables flamewm-wm-wayland/drm, whose libseat-sys build script needs libseat.pc.
           # Keep this list in step with scripts/install-deps-ubuntu.sh and packaging/debian/builder.Dockerfile.
+          # mold is linker tooling, not a build dependency; it rides this apt call to avoid a second one.
           sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev libpulse-dev \
             libx11-dev libxi-dev libxft-dev libxkbcommon-dev libinput-dev libseat-dev libsystemd-dev \
-            libgbm-dev libdrm-dev libudev-dev libwayland-dev fonts-ibm-plex fonts-freefont-ttf
+            libgbm-dev libdrm-dev libudev-dev libwayland-dev fonts-ibm-plex fonts-freefont-ttf mold
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: nightly
           components: rustfmt, clippy
+      # The workspace sets [build] target-dir = ".target" (.cargo/config.toml), so the default
+      # cache path "target" never exists; without this mapping the cache held only the registry.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> .target"
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace --all-targets
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -70,6 +115,8 @@ jobs:
   # Builds the cpak image (no push) and runs its smoke test and ldd gate, so packaging breaks in PRs,
   # not at release time. Job cap matches arch.yml: fat LTO links OOM at the default parallelism.
   cpak:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
