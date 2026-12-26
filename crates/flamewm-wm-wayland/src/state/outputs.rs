@@ -18,6 +18,17 @@ fn cached_output_index(names: &[String], handles: usize, name: &str) -> Option<u
         .filter(|&index| index < handles)
 }
 
+/// Retain the currently reported primary when the framebuffer anchor moves. A saved
+/// preference that is still connected already supplies a stable primary.
+fn primary_to_preserve<'a>(
+    preferred: Option<&str>,
+    anchor: &'a str,
+    connected: &[String],
+) -> Option<&'a str> {
+    let preferred_connected = preferred.is_some_and(|name| connected.iter().any(|n| n == name));
+    (!preferred_connected && connected.iter().any(|name| name == anchor)).then_some(anchor)
+}
+
 /// Pointer after a layout change. Uses the same layout-aware clamp as pointer motion, so a point on
 /// any output (secondary or at a negative origin) stays put. Only a point outside the whole layout
 /// moves, to the nearest pixel on it. With no stored layout the primary output is the layout.
@@ -49,6 +60,16 @@ impl State {
         };
         if output == self.output {
             return;
+        }
+        // The framebuffer anchor may move when the layout is swapped. Preserve the
+        // previously reported default primary until the user explicitly changes it.
+        // Otherwise the native snapshot changes primary as a side effect of the move.
+        if let Some(primary) = primary_to_preserve(
+            self.preferred_primary.as_deref(),
+            &self.primary_name,
+            &self.layout_outputs,
+        ) {
+            self.preferred_primary = Some(primary.to_owned());
         }
         let rect = self.pointer_layout[index];
         self.adopt_anchor(output, (rect.w, rect.h));
@@ -618,7 +639,24 @@ pub fn xwayland_sharp_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{cached_output_index, pointer_after_reflow};
+    use super::{cached_output_index, pointer_after_reflow, primary_to_preserve};
+
+    #[test]
+    fn reanchoring_keeps_the_reported_primary() {
+        let connected = ["eDP-1".to_owned(), "DP-1".to_owned()];
+        // No saved primary, or a saved monitor that is unplugged, uses the old anchor.
+        assert_eq!(
+            primary_to_preserve(None, "eDP-1", &connected),
+            Some("eDP-1")
+        );
+        assert_eq!(
+            primary_to_preserve(Some("HDMI-1"), "eDP-1", &connected),
+            Some("eDP-1")
+        );
+        // An explicitly selected connected primary remains authoritative.
+        assert_eq!(primary_to_preserve(Some("DP-1"), "eDP-1", &connected), None);
+        assert_eq!(primary_to_preserve(None, "HDMI-1", &connected), None);
+    }
     use crate::model::Rect;
 
     const PRIMARY: &str = "primary";

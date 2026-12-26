@@ -370,7 +370,7 @@ fn revert_before_deadline_restores_previous_mode_on_the_right_output() {
 }
 
 #[test]
-fn output_disconnect_refresh_clears_pending_without_native_revert() {
+fn output_disconnect_refresh_discards_native_transaction_without_revert() {
     let mut port = TwoOutputPort::new();
     let mut service = DisplayService::default();
     begin_on(&mut port, &mut service, "DP-B", 112, 0).expect("begin");
@@ -382,13 +382,14 @@ fn output_disconnect_refresh_clears_pending_without_native_revert() {
         port.reverted.is_empty(),
         "no revert against the missing output"
     );
+    assert!(port.pending.is_none(), "native transaction was retired");
     assert_eq!(service.cached().and_then(|s| s.pending.as_ref()), None);
     assert!(!service.tick(&mut port, 15_000).expect("nothing pending"));
     assert_eq!(port.reverted, []);
 }
 
 #[test]
-fn output_disconnect_at_deadline_surfaces_error_without_native_revert() {
+fn output_disconnect_at_deadline_discards_without_native_revert() {
     let mut port = TwoOutputPort::new();
     let mut service = DisplayService::default();
     begin_on(&mut port, &mut service, "DP-B", 112, 0).expect("begin");
@@ -402,6 +403,7 @@ fn output_disconnect_at_deadline_surfaces_error_without_native_revert() {
         port.reverted.is_empty(),
         "no revert against the missing output"
     );
+    assert!(port.pending.is_none(), "native transaction was retired");
     assert_eq!(service.cached().and_then(|s| s.pending.as_ref()), None);
     assert!(
         !service
@@ -411,10 +413,11 @@ fn output_disconnect_at_deadline_surfaces_error_without_native_revert() {
 }
 
 #[test]
-fn topology_jump_with_refused_revert_is_retired_once() {
+fn changed_layout_with_refused_revert_is_retired_once() {
     let mut port = TwoOutputPort::new();
     let mut service = DisplayService::default();
     begin_on(&mut port, &mut service, "DP-B", 112, 0).expect("begin");
+    port.outputs[0].current = ModeId(2);
     port.bump_generation(10);
     port.fail_revert = true;
 
