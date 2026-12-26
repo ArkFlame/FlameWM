@@ -313,7 +313,7 @@ fn kept_arrangement_survives_the_old_confirmation_deadline() {
     assert!(!service.tick(&mut port, 60_000).expect("later tick"));
     assert_eq!(port.outputs[1].geometry.x, 0);
     assert_eq!(port.outputs[1].geometry.y, 1080);
-    assert!(port.reverted.is_empty());
+    assert_eq!(port.reverted, [] as [flamewm_api::TransactionId; 0]);
 }
 
 fn check_arrangement(
