@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::system::{
     AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioTarget,
-    AudioVolumeAction, BrightnessAction, BrightnessSnapshot, MediaSnapshot, NetworkSnapshot,
+    AudioVolumeAction, BrightnessAction, BrightnessSnapshot, MediaSnapshot, OutputBrightnessSnapshot, NetworkSnapshot,
     PowerSnapshot, ServiceAvailability, SystemAction, SystemSnapshot,
 };
 pub use flamewm_api::system::{BASE_VOLUME_PERCENT, MAX_VOLUME_PERCENT, volume_cap_percent};
@@ -293,6 +293,10 @@ impl SystemService {
             return false;
         }
         self.apply(|s| &mut s.brightness, update)
+    }
+
+    pub fn update_output_brightness(&mut self, update: OutputBrightnessSnapshot) -> bool {
+        self.apply(|s| &mut s.output_brightness, update)
     }
 
     pub fn update_audio(&mut self, update: AudioSnapshot) -> bool {

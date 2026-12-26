@@ -156,6 +156,35 @@ pub(crate) fn access_point_snapshot(
     })
 }
 
+/// Absent output-brightness keys (older peers) decode to the default snapshot.
+pub(crate) fn output_brightness_snapshot(
+    dict: &WireDict,
+) -> Result<OutputBrightnessSnapshot, ControlError> {
+    let pointer_connector = match dict.get("outputBrightnessPointer") {
+        Some(WireValue::String(connector)) => Some(connector.clone()),
+        _ => None,
+    };
+    let levels = match dict.get("outputBrightnessLevels") {
+        Some(value) => required_array(value, "outputBrightnessLevels")?
+            .iter()
+            .map(|item| {
+                let level = required_dict(item, "outputBrightnessLevel")?;
+                let percent = dict_u32(level, "percent")?;
+                Ok(OutputBrightnessLevel {
+                    connector: dict_string(level, "connector")?.to_owned(),
+                    percent: u8::try_from(percent)
+                        .map_err(|_| invalid("output brightness exceeds u8"))?,
+                })
+            })
+            .collect::<Result<Vec<_>, ControlError>>()?,
+        None => Vec::new(),
+    };
+    Ok(OutputBrightnessSnapshot {
+        pointer_connector,
+        levels,
+    })
+}
+
 /// Absent brightness keys (older peers) decode to the default snapshot.
 pub(crate) fn brightness_snapshot(dict: &WireDict) -> Result<BrightnessSnapshot, ControlError> {
     if dict.get("brightnessAvailability").is_none() {
@@ -381,6 +410,7 @@ pub(crate) fn system_snapshot(dict: &WireDict) -> Result<SystemSnapshot, Control
         power_profiles: power_profiles_snapshot(dict)?,
         bluetooth: bluetooth_snapshot(dict)?,
         brightness: brightness_snapshot(dict)?,
+        output_brightness: output_brightness_snapshot(dict)?,
         audio: AudioSnapshot {
             availability: parse_availability(dict_string(dict, "audioAvailability")?)?,
             generation: dict_u64(dict, "audioGeneration")?,

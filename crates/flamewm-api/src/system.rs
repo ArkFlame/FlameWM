@@ -361,6 +361,21 @@ pub struct BrightnessSnapshot {
     pub percent: u8,
 }
 
+/// Brightness of the outputs the WM dims in software or over DDC/CI (panels stay on
+/// `BrightnessSnapshot`), plus the connector under the pointer. The OSD shows the pointer output's
+/// level; Settings draws one slider per entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputBrightnessSnapshot {
+    pub pointer_connector: Option<String>,
+    pub levels: Vec<OutputBrightnessLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputBrightnessLevel {
+    pub connector: String,
+    pub percent: u8,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrightnessAction {
     pub percent: u8,
@@ -498,6 +513,7 @@ pub struct SystemSnapshot {
     pub power: PowerSnapshot,
     pub power_profiles: PowerProfilesSnapshot,
     pub brightness: BrightnessSnapshot,
+    pub output_brightness: OutputBrightnessSnapshot,
     pub bluetooth: BluetoothSnapshot,
 }
 

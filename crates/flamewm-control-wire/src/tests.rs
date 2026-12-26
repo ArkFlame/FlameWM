@@ -1,7 +1,7 @@
 use super::*;
 use flamewm_api::settings::SettingValue;
 use flamewm_api::system::{
-    AudioSnapshot, BrightnessAction, BrightnessSnapshot, MediaSnapshot, NetworkAccessPointSnapshot,
+    AudioSnapshot, BrightnessAction, BrightnessSnapshot, MediaSnapshot, OutputBrightnessLevel, OutputBrightnessSnapshot, NetworkAccessPointSnapshot,
     NetworkKind, NetworkSnapshot, PlaybackState, ServiceAvailability, VpnProfileSnapshot,
 };
 
@@ -512,6 +512,13 @@ fn system_fixture() -> SystemSnapshot {
         revision: 11,
         power_profiles: Default::default(),
         bluetooth: Default::default(),
+        output_brightness: OutputBrightnessSnapshot {
+            pointer_connector: Some("HDMI-A-1".to_owned()),
+            levels: vec![OutputBrightnessLevel {
+                connector: "HDMI-A-1".to_owned(),
+                percent: 40,
+            }],
+        },
         network: NetworkSnapshot {
             availability: ServiceAvailability::Available,
             generation: 3,

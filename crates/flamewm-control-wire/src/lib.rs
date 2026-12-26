@@ -18,7 +18,7 @@ use flamewm_api::shell_bootstrap::ShellBootstrapSnapshot;
 use flamewm_api::shortcuts::{KeyBinding, ShortcutSnapshot};
 use flamewm_api::system::{
     AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioStreamSnapshot,
-    AudioTarget, AudioVolumeAction, BrightnessAction, BrightnessSnapshot, MediaSnapshot,
+    AudioTarget, AudioVolumeAction, BrightnessAction, BrightnessSnapshot, MediaSnapshot, OutputBrightnessLevel, OutputBrightnessSnapshot,
     NetworkAccessPointSnapshot, NetworkKind, NetworkSecretRequestSnapshot, NetworkSnapshot,
     PlaybackState, PowerSnapshot, PowerState, ServiceAvailability, SystemAction, SystemSnapshot,
     VpnProfileSnapshot, WifiProfileSnapshot,
