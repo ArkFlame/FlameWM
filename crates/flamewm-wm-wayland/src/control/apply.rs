@@ -96,11 +96,32 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
         // are stopped first, while the compositor still answers; only this deliberate path does it.
         Command::Logout => {
             super::session::record_intentional_logout();
-            flamewm_applications::session_teardown::stop_launched_apps();
-            state.loop_signal.stop();
+            stop_apps_then_loop(state.loop_signal.clone());
         }
     }
     if !geometry_command || !state.geometry_transaction_pending() {
         state.request_redraw();
+    }
+}
+
+/// Stops launched apps off the compositor thread, then ends the loop. The loop keeps serving
+/// Wayland and `XWayland` meanwhile, so apps can exit at once and the watchdog stays fed. A second
+/// request while one runs is ignored.
+fn stop_apps_then_loop(signal: smithay::reexports::calloop::LoopSignal) {
+    static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STOPPING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let done = signal.clone();
+    let worker = std::thread::Builder::new()
+        .name("flamewm-logout".into())
+        .spawn(move || {
+            flamewm_applications::session_teardown::stop_launched_apps();
+            done.stop();
+            done.wakeup();
+        });
+    if let Err(error) = worker {
+        flamewm_api::diag_eprintln!("flamewm-wayland: logout worker failed: {error}");
+        signal.stop();
     }
 }

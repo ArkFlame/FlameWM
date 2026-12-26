@@ -297,7 +297,7 @@ chain_stage_presented() {
 chain_reap_owned() {
     local i pid left
     local -a pids=()
-    chain_cleanup "${FLAMEWM_SESSION_CLEANUP_GRACE_S:-3}"
+    chain_cleanup "${FLAMEWM_SESSION_CLEANUP_GRACE_S:-1}"
     # chain_descendants walks every /proc entry, so re-scan every 0.5 s and only check
     # the known pids in between: the same 5 s bound, a fraction of the /proc reads.
     for (( i = 0; i < 50; i++ )); do
@@ -670,7 +670,7 @@ chain_recover() { # last-rc
 chain_finish() { # rc
     CHAIN_PHASE="teardown"
     chain_arm_deadline 30
-    chain_cleanup "${FLAMEWM_SESSION_CLEANUP_GRACE_S:-3}"
+    chain_cleanup "${FLAMEWM_SESSION_CLEANUP_GRACE_S:-1}"
     if [[ -n "$CHAIN_WATCHDOG_PID" ]]; then
         kill -TERM "$CHAIN_WATCHDOG_PID" 2>/dev/null || :
         CHAIN_WATCHDOG_PID=""

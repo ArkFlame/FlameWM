@@ -496,6 +496,8 @@ pub fn finish(handle: &DrmHandle) {
         );
         return;
     };
+    // While still DRM master: a night-light table left behind tints the TTY and the greeter.
+    d.reset_blue_light();
     d.quiesce();
     if let Err(error) = d.session.release_control() {
         flamewm_api::diag_eprintln!("flamewm-wayland: logind ReleaseControl failed: {error}");

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 
 /// Time launched applications get to exit after `SIGTERM` before their groups are `SIGKILL`ed.
-pub const LOGOUT_GRACE: Duration = Duration::from_secs(20);
+pub const LOGOUT_GRACE: Duration = Duration::from_secs(5);
 /// How often the stop checks whether the groups have emptied. Bounded by [`LOGOUT_GRACE`].
 const POLL: Duration = Duration::from_millis(50);
 

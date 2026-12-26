@@ -2854,6 +2854,21 @@ impl Drm {
         Ok(())
     }
 
+    /// Returns every CRTC with a night-light table to the identity ramp.
+    pub(super) fn reset_blue_light(&mut self) {
+        for surface in &self.surfaces {
+            if surface
+                .blue_light
+                .applied
+                .is_some_and(|intensity| intensity > 0)
+                && let Err(step) =
+                    outputs::gamma_commit(&self.device, surface.crtc, surface.gamma, None)
+            {
+                flamewm_api::diag_eprintln!("flamewm-wayland: gamma reset failed at {step}");
+            }
+        }
+    }
+
     /// Stops every device exactly once and forgets all in-flight frames. Idempotent: a second
     /// pause before a resume does not suspend twice, which makes it safe from both the pause
     /// handler and [`finish`].
