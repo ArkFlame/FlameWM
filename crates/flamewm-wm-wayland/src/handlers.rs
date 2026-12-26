@@ -1461,6 +1461,7 @@ impl XdgShellHandler for State {
         self.toplevels.retain(|(wid, _)| *wid != id);
         self.foreign_toplevel_close(id);
         self.model.remove(id);
+        self.holds.forget(id);
         let ended_grab = self.grab.is_some_and(
             |grab| matches!(grab, Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id),
         );
