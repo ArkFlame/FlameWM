@@ -164,7 +164,7 @@ fn pointer_drag_previews_snap_then_release_requests_confirmation() {
             ..
         }
     )));
-    assert!(document.texts["display-canvas-status"].is_empty());
+    assert_eq!(document.texts["display-canvas-status"], "");
 }
 
 #[test]
@@ -230,7 +230,7 @@ fn arrow_key_nudges_the_selected_output_into_a_pending_layout() {
     application
         .sync_display_canvas(&mut document)
         .expect("projects");
-    assert!(document.texts["display-canvas-status"].is_empty());
+    assert_eq!(document.texts["display-canvas-status"], "");
 }
 
 #[test]
@@ -277,7 +277,7 @@ fn escape_during_pointer_drag_restores_the_node_and_sends_nothing() {
         )
         .expect("escape");
     assert!(application.canvas_drag.is_none(), "escape ends the drag");
-    assert!(document.texts["display-canvas-status"].is_empty());
+    assert_eq!(document.texts["display-canvas-status"], "");
     application
         .handle_action(
             &pointer(
