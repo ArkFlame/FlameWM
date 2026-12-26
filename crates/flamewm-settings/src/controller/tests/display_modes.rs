@@ -271,10 +271,22 @@ fn display_steppers_begin_the_neighbouring_mode_and_hide_dead_arrows() {
         .expect("display select");
 
     // At the lowest refresh rate and the largest resolution, the matching arrows are hidden.
-    assert_eq!(document.visible.get("display-refresh-prev-off"), Some(&true));
-    assert_eq!(document.visible.get("display-refresh-next-off"), Some(&false));
-    assert_eq!(document.visible.get("display-resolution-prev-off"), Some(&true));
-    assert_eq!(document.visible.get("display-resolution-next-off"), Some(&false));
+    assert_eq!(
+        document.visible.get("display-refresh-prev-off"),
+        Some(&true)
+    );
+    assert_eq!(
+        document.visible.get("display-refresh-next-off"),
+        Some(&false)
+    );
+    assert_eq!(
+        document.visible.get("display-resolution-prev-off"),
+        Some(&true)
+    );
+    assert_eq!(
+        document.visible.get("display-resolution-next-off"),
+        Some(&false)
+    );
     assert!(document.texts["display-selected-resolution"].contains("1920 x 1080"));
 
     // The dead arrow sends nothing; the live arrow begins the 144 Hz mode.
