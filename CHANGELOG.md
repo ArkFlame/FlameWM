@@ -1,5 +1,13 @@
 ## Unreleased
 
+## 0.2.73
+
+- Desktop equalizer in the volume popup: the qmmp presets (including earphones), ten sliders and custom presets.
+- Explorer: holding Shift in the context menu turns "Move to Trash" into "Delete permanently".
+- A newly shown window waits briefly (at most 100 ms) for its backdrop.
+- Less taskbar work during fast pointer movement, smoother lock screen controls, display confirmation in its own window, and errors when a workspace removal cannot be saved.
+- The opt-in input trace now also logs taskbar menu clicks.
+
 ## 0.2.72
 
 - The battery percentage is hidden when the battery is full or not charging (on by default; Settings, Taskbar).

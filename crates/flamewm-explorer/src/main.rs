@@ -973,6 +973,8 @@ struct ExplorerApp {
     context_place: Option<usize>,
     /// The open context menu was summoned on the active path/search field: it offers only text commands.
     context_field: bool,
+    /// Shift as the context menu sees it: relabels Move to Trash and tells a click which delete it asks for.
+    menu_shift: flamewm_explorer::shift_delete::MenuShift,
     /// A left press in the active text field is held: pointer motion extends the selection.
     field_drag: bool,
     /// Previous left press in the active text field, for double-click word selection.

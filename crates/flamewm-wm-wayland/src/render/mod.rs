@@ -510,6 +510,61 @@ fn window_backdrop_rect(rect: Rect, surface: &WlSurface) -> Rect {
     body_extent(rect, drawn_surface_size(surface))
 }
 
+/// How long a window's first presentation waits for the backdrop its frame blurs, or `None` to present
+/// it now. Only a window with client pixels waits, and only while its own backing or a desktop capture
+/// is still in flight. A window with nothing to wait for shows at once.
+fn first_show_wait(
+    state: &State,
+    decorations: &Decorations,
+    id: WindowId,
+    managed: &Managed,
+    surface: &WlSurface,
+    window_backdrop: bool,
+) -> Option<std::time::Duration> {
+    if !state.holds.first_show_pending(id) {
+        return None;
+    }
+    let has_pixels =
+        smithay::backend::renderer::utils::with_renderer_surface_state(surface, |data| {
+            data.buffer_size().is_some()
+        })
+        .unwrap_or(false);
+    if !has_pixels {
+        return None;
+    }
+    // Dock captures are single-slot and may queue behind another site, so a missing backing is itself
+    // "not ready": judging by an in-flight capture would release the window before its own capture starts.
+    let waits_for_backing = window_backdrop && !decorations.window_backing_present(id);
+    let reads_desktop =
+        managed.decorated() && backdrop::titlebar_reads_desktop(titlebar_fill().1, glass_flat());
+    let waits_for_desktop = reads_desktop && backdrop::desktop_capture_in_flight();
+    state.holds.gate_first_show(
+        id,
+        !(waits_for_backing || waits_for_desktop),
+        std::time::Instant::now(),
+    )
+}
+
+/// Queues the one wake that repaints when a held window's deadline passes, so a window is presented
+/// even when no other frame is coming. A wake that cannot be queued releases its claim, and the next
+/// held frame retries.
+fn arm_show_wake(state: &State, wait: std::time::Duration) {
+    if !state.holds.claim_show_wake() {
+        return;
+    }
+    let armed = state.loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(wait),
+        |_, (), state| {
+            state.holds.show_wake_fired();
+            state.request_redraw();
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    );
+    if armed.is_err() {
+        state.holds.show_wake_fired();
+    }
+}
+
 /// Solid frame body in the window material, painted under a client that may not fill its rect.
 ///
 /// The body is cut out of the rounded corner squares (`radii`: top-left, top-right, bottom-right,
@@ -1855,6 +1910,32 @@ fn scene_elements_with(
                         {
                             return;
                         }
+                        let window_backdrop = !capture
+                            && sampled_backdrops
+                            && window_needs_backdrop(
+                                true,
+                                false,
+                                DockMaterial {
+                                    opacity: managed.material.0,
+                                    blur: managed.material.1,
+                                },
+                                glass_flat(),
+                            );
+                        // A first presentation waits for the backdrop it blurs, so it never lands over a
+                        // stale or missing one. Judged before any element of this window is pushed.
+                        if !capture
+                            && let Some(wait) = first_show_wait(
+                                state,
+                                &*decorations,
+                                id,
+                                managed,
+                                &surface,
+                                window_backdrop,
+                            )
+                        {
+                            arm_show_wake(state, wait);
+                            return;
+                        }
                         let first = out.len();
                         let mut dl = stage_timers::Lap::detail(!capture);
                         // Front-to-back list: the outline comes first in this window's group, so the ring
@@ -1870,17 +1951,6 @@ fn scene_elements_with(
                             );
                         }
                         dl.mark(stage_timers::Stage::Outline);
-                        let window_backdrop = !capture
-                            && sampled_backdrops
-                            && window_needs_backdrop(
-                                true,
-                                false,
-                                DockMaterial {
-                                    opacity: managed.material.0,
-                                    blur: managed.material.1,
-                                },
-                                glass_flat(),
-                            );
                         // The client run is shared with the game fast path (`managed_client_run_into`), so its
                         // element order and wrappers stay identical to what a fast-path rebuild emits.
                         let run_start = out.len();

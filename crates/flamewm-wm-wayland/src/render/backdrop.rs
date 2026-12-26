@@ -1371,6 +1371,12 @@ fn pending_for(name: &str) -> bool {
     PENDING_CAPTURE.with_borrow(|slots| slots.iter().any(|slot| slot.meta().name == name))
 }
 
+/// Whether a desktop capture of any output is queued or blurring, so the translucent titlebars may
+/// still show the desktop from before the latest change beneath them.
+pub(super) fn desktop_capture_in_flight() -> bool {
+    PENDING_CAPTURE.with_borrow(|slots| !slots.is_empty())
+}
+
 /// Drops the capture in flight for the output `name`. A queued readback's mapping is released by its own
 /// `Drop`, and a blur still running finds its reply channel closed and discards its result.
 fn cancel_pending_capture(name: &str) {

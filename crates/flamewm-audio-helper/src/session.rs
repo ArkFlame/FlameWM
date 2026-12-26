@@ -26,6 +26,8 @@ pub trait Backend {
     fn set_mute(&self, action: AudioMuteAction) -> FlameResult<()>;
     fn set_default_output(&self, action: AudioDefaultOutputAction) -> FlameResult<()>;
     fn set_default_input(&self, action: AudioDefaultInputAction) -> FlameResult<()>;
+    /// Periodic work on the serve thread while no request arrives (persistent sessions only).
+    fn tick(&self) {}
     fn wait_until_ready(&self, limit: Duration) -> bool {
         wait_until_ready(self, limit)
     }
@@ -55,7 +57,15 @@ pub fn wait_until_ready(backend: &(impl Backend + ?Sized), limit: Duration) -> b
 pub trait Requests {
     fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError>;
     fn recv(&self) -> Result<String, RecvTimeoutError>;
+    /// Waits up to `period` for a request: `Ok(None)` when the period passes with none, so the
+    /// serve loop can run [`Backend::tick`]. The default never ticks.
+    fn recv_tick(&self, _period: Duration) -> Result<Option<String>, RecvTimeoutError> {
+        self.recv().map(Some)
+    }
 }
+
+/// How often a persistent session runs [`Backend::tick`] while no request arrives.
+pub const TICK_PERIOD: Duration = Duration::from_millis(100);
 
 impl Requests for Receiver<String> {
     fn recv_timeout(&self, timeout: Duration) -> Result<String, RecvTimeoutError> {
@@ -77,11 +87,15 @@ pub fn serve(
     let mut first = true;
     loop {
         let request = match idle {
-            Some(timeout) => requests.recv_timeout(timeout),
-            None => requests.recv(),
+            Some(timeout) => requests.recv_timeout(timeout).map(Some),
+            None => requests.recv_tick(TICK_PERIOD),
         };
         let line = match request {
-            Ok(line) => line,
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                backend.tick();
+                continue;
+            }
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
         };
         let mut ack_published = false;

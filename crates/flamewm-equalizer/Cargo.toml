@@ -1,0 +1,15 @@
+[package]
+name = "flamewm-equalizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Global desktop equalizer: qmmp-compatible presets, filter maths, PipeWire filter-chain graph"
+publish = false
+
+# Dependency-free on purpose. The filter maths is a port of the qmmp/XMMS IIR design; the PipeWire
+# graph is emitted as SPA JSON for `pw-cli load-module`, so no libpipewire is linked.
+
+[lints]
+workspace = true

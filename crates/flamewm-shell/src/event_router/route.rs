@@ -424,6 +424,25 @@ impl ShellLoop {
                 }
             }
         }
+        if crate::input_trace::enabled()
+            && (self.context_menu.is_some()
+                || action.starts_with("status.")
+                || action == OUTSIDE_RELEASE_ACTION)
+        {
+            let scale = runtime.surface_ui_scale(event.surface).unwrap_or(1.0);
+            let rect = runtime.surface_device_rect(event.surface).ok();
+            crate::input_trace::trace!(
+                "route action={} phase={:?} inside={} x={:.1} y={:.1} scale={scale} surface_dev={:?} output={:?} menu_open={}",
+                action,
+                event.action.phase,
+                event.action.inside,
+                event.action.x,
+                event.action.y,
+                rect.map(|r| (r.x, r.y, r.width, r.height)),
+                self.surfaces.input_output(event.surface),
+                self.context_menu.is_some(),
+            );
+        }
         let decision = outside_release_decision(
             action,
             event.action.phase == ActionPhase::Release,
@@ -478,7 +497,14 @@ impl ShellLoop {
                 }
                 return Ok(());
             }
-            if self.activate_menu_row(runtime, action)? {
+            let handled = self.activate_menu_row(runtime, action)?;
+            crate::input_trace::trace!(
+                "row action={} handled={} menu_open={}",
+                action,
+                handled,
+                self.context_menu.is_some()
+            );
+            if handled {
                 return self.apply_controls(runtime);
             }
         }

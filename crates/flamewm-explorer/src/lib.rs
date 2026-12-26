@@ -30,6 +30,7 @@ pub mod refresh;
 pub mod scan_gate;
 pub mod scroll;
 pub mod search;
+pub mod shift_delete;
 pub mod thumbs;
 pub mod trash;
 pub mod view;

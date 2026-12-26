@@ -12,6 +12,7 @@ pub mod effect_deps;
 pub mod focus_keys;
 pub mod game_mode;
 pub mod icon_loader;
+pub(crate) mod input_trace;
 pub mod launcher;
 #[cfg(test)]
 pub(crate) mod test_recorder;

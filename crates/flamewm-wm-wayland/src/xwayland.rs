@@ -2506,6 +2506,7 @@ impl State {
             // because the focus-loss path below clears `focused` first and never sees it leave.
             self.release_mode_lease(id, crate::mode_lease_queue::EndReason::Exit);
             self.model.remove(id);
+            self.holds.forget(id);
             self.titles.remove(&id);
             let ended_grab = self.grab.is_some_and(
                 |grab| matches!(grab, Grab::Move { id: g, .. } | Grab::Resize { id: g, .. } if g == id),
