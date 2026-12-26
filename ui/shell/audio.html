@@ -7,12 +7,14 @@
   <link rel="stylesheet" href="flamewm.css">
   <style>
     body { margin:0px; }
-    .tray-popup.audio-popup { position:absolute; left:0px; top:0px; width:459px; height:460px; padding:0px; gap:0px; display:flex; flex-direction:column; border-radius:24px; background:transparent; }
-    .audio-header { height:48px; }
-    .audio-tabs { height:44px; padding:var(--sp-2) 14px 6px 14px; display:flex; flex-direction:row; gap:var(--sp-2); }
+    .tray-popup.audio-popup { position:absolute; left:0px; top:0px; width:459px; height:460px; box-sizing:border-box; padding:14px; gap:0px; display:flex; flex-direction:column; border-radius:24px; background:transparent; }
+    .audio-eq-button { position:relative; width:28px; height:28px; padding:0px; display:flex; flex-direction:row; align-items:flex-end; justify-content:center; gap:2px; background:transparent; border-width:0px; border-radius:var(--r-pill); }
+    .audio-eq-button:hover { background:var(--entry-hover); }
+    .audio-eq-bar { width:3px; border-radius:2px; background:#f1f2f3; }
+    .audio-tabs { height:44px; padding:var(--sp-2) 0px 6px 0px; display:flex; flex-direction:row; gap:var(--sp-2); }
     .audio-tab { flex:1; height:34px; padding:0px; display:flex; align-items:center; justify-content:center; background:#ffffff1a; border-width:0px; border-radius:var(--r-pill); font-size:var(--fs-md); font-weight:600; color:#f0f0f0; }
-    .audio-list { position:relative; height:336px; overflow-y:auto; }
-    .audio-group { position:relative; width:431px; height:96px; margin:0px 14px 8px 14px; background:#ffffff14; border-radius:18px; }
+    .audio-list { position:relative; height:324px; overflow-y:auto; }
+    .audio-group { position:relative; width:431px; height:96px; margin:0px 0px 8px 0px; background:#ffffff14; border-radius:18px; }
     .audio-slot-label { position:absolute; left:16px; top:10px; width:312px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:14px; font-weight:600; color:var(--text); }
     .audio-slot-subtitle { position:absolute; left:16px; top:28px; width:399px; font-size:11px; color:#b9bdc1; }
     .audio-row-icon { position:absolute; left:16px; top:44px; width:20px; height:20px; }
@@ -25,10 +27,34 @@
     .audio-default { position:absolute; left:390px; top:6px; width:28px; height:28px; padding:0px; display:flex; align-items:center; justify-content:center; background:transparent; border-width:0px; border-radius:var(--r-pill); }
     .audio-default:hover { background:var(--entry-hover); }
     .audio-default-icon { position:absolute; left:4px; top:4px; width:20px; height:20px; }
-    .audio-separator { position:absolute; left:14px; right:14px; bottom:0px; height:0px; background:transparent; }
+    .audio-separator { position:absolute; left:0px; right:0px; bottom:0px; height:0px; background:transparent; }
     .audio-empty { position:absolute; left:58px; top:24px; font-size:var(--fs-sm); color:var(--text); }
-    .audio-footer { position:relative; height:32px; display:flex; flex-direction:row; align-items:center; padding:0px 14px; }
-    .audio-footer-sep { position:absolute; left:14px; right:14px; top:0px; height:1px; background:#42474b; }
+    .audio-footer { position:relative; height:32px; display:flex; flex-direction:row; align-items:center; padding:0px; }
+    .audio-footer-sep { position:absolute; left:0px; right:0px; top:0px; height:1px; background:#42474b; }
+    .audio-eq { position:relative; width:431px; height:360px; margin-top:8px; display:flex; flex-direction:column; gap:8px; }
+    .eq-controls { display:flex; flex-direction:column; gap:8px; }
+    .eq-switch-button { display:flex; padding:0px; margin-left:8px; background:transparent; border-width:0px; }
+    .eq-card { position:relative; width:431px; background:#ffffff14; border-radius:18px; }
+    .eq-toggle-row { height:40px; display:flex; flex-direction:row; align-items:center; padding:0px 16px; }
+    .eq-toggle-label { flex-grow:1; font-size:14px; font-weight:600; color:var(--text); }
+    .eq-state-label { width:28px; margin-right:8px; font-size:var(--fs-sm); color:#b9bdc1; display:flex; justify-content:flex-end; }
+    .eq-switch-track { position:relative; width:39px; height:19px; box-sizing:border-box; border:1px solid transparent; border-radius:var(--r-pill); background:#42474b; }
+    .eq-switch-knob { position:absolute; left:2px; top:2px; width:15px; height:15px; border-radius:var(--r-pill); background:#ffffff; }
+    .eq-preset-row { height:44px; display:flex; flex-direction:row; align-items:center; gap:6px; padding:0px 8px; }
+    .eq-step { width:28px; height:28px; padding:0px; display:flex; align-items:center; justify-content:center; background:transparent; border-width:0px; border-radius:var(--r-pill); font-size:18px; color:#f1f2f3; }
+    .eq-step:hover { background:var(--entry-hover); }
+    .eq-preset-name { flex-grow:1; min-width:0px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; display:flex; align-items:center; justify-content:center; font-size:14px; font-weight:600; color:var(--text); }
+    .eq-action { height:28px; padding:0px 12px; display:flex; align-items:center; justify-content:center; background:#ffffff1a; border-width:0px; border-radius:var(--r-pill); font-size:var(--fs-sm); font-weight:600; color:#f0f0f0; }
+    .eq-action:hover { background:var(--entry-hover); }
+    .eq-danger { color:#ff8a8a; }
+    .eq-bands { height:244px; }
+    .eq-band { position:absolute; top:0px; width:40px; height:244px; }
+    .eq-band-value { position:absolute; left:0px; top:6px; width:40px; display:flex; align-items:center; justify-content:center; font-size:11px; color:#f0f0f0; }
+    .eq-lane { position:absolute; left:0px; top:32px; width:40px; height:180px; }
+    .eq-track { position:absolute; left:17px; top:0px; width:6px; height:180px; box-sizing:border-box; background:#ffffff33; border-radius:3px; }
+    .eq-fill { position:absolute; left:17px; top:90px; width:6px; background:#ffffff; border-radius:3px; }
+    .eq-thumb { position:absolute; left:13px; top:83px; width:14px; height:14px; box-sizing:border-box; border:1px solid #00000059; border-radius:7px; background:#ffffff; }
+    .eq-freq { position:absolute; left:0px; top:220px; width:40px; display:flex; align-items:center; justify-content:center; font-size:11px; color:#b9bdc1; }
     .audio-raise-label { flex-grow:1; font-size:var(--fs-sm); color:var(--text); }
     .audio-raise-track { position:relative; width:39px; height:19px; box-sizing:border-box; border:1px solid transparent; border-radius:var(--r-pill); background:#42474b; }
     .audio-raise-knob { position:absolute; left:2px; top:2px; width:15px; height:15px; border-radius:var(--r-pill); background:#ffffff; }
@@ -37,9 +63,28 @@
 <body class="popup-body">
   <section id="audio-popup" class="tray-popup audio-popup" data-action="popup.surface">
     <div class="audio-header popup-header">
-      <div class="popup-header-title">Audio Volume</div>
+      <div id="audio-title" class="popup-header-title">Audio Volume</div>
+      <button id="audio-eq-open" class="audio-eq-button" data-action="audio.eq.open" aria-label="Equalizer"><span class="audio-eq-bar" style="height:10px"></span><span class="audio-eq-bar" style="height:18px"></span><span class="audio-eq-bar" style="height:12px"></span><span class="audio-eq-bar" style="height:20px"></span></button>
     </div>
-    <div class="audio-tabs">
+    <div id="audio-eq" class="audio-eq">
+      <div class="eq-card eq-toggle-row"><span class="eq-toggle-label">Equalizer</span><span id="eq-state-label" class="eq-state-label">Off</span><button id="eq-enabled" class="eq-switch-button" data-action="eq.toggle" aria-label="Enable equalizer"><span id="eq-switch-track" class="eq-switch-track"><span id="eq-switch-knob" class="eq-switch-knob"></span></span></button></div>
+      <div id="eq-controls" class="eq-controls">
+        <div class="eq-card eq-preset-row"><button id="eq-preset-prev" class="eq-step" data-action="eq.preset.prev" aria-label="Previous preset">&#8249;</button><span id="eq-preset-name" class="eq-preset-name">Default</span><button id="eq-preset-next" class="eq-step" data-action="eq.preset.next" aria-label="Next preset">&#8250;</button><button id="eq-save" class="eq-action" data-action="eq.save">Save</button><button id="eq-delete" class="eq-action eq-danger" data-action="eq.delete">Delete</button></div>
+        <div class="eq-card eq-bands">
+          <div id="eq-band-0" class="eq-band" style="left:15.5px"><div id="eq-band-0-value" class="eq-band-value">0</div><div id="eq-band-0-lane" class="eq-lane" data-action="eq.band.0.set"><div class="eq-track"></div><div id="eq-band-0-fill" class="eq-fill"></div><div id="eq-band-0-thumb" class="eq-thumb"></div></div><div class="eq-freq">60</div></div>
+          <div id="eq-band-1" class="eq-band" style="left:55.5px"><div id="eq-band-1-value" class="eq-band-value">0</div><div id="eq-band-1-lane" class="eq-lane" data-action="eq.band.1.set"><div class="eq-track"></div><div id="eq-band-1-fill" class="eq-fill"></div><div id="eq-band-1-thumb" class="eq-thumb"></div></div><div class="eq-freq">170</div></div>
+          <div id="eq-band-2" class="eq-band" style="left:95.5px"><div id="eq-band-2-value" class="eq-band-value">0</div><div id="eq-band-2-lane" class="eq-lane" data-action="eq.band.2.set"><div class="eq-track"></div><div id="eq-band-2-fill" class="eq-fill"></div><div id="eq-band-2-thumb" class="eq-thumb"></div></div><div class="eq-freq">310</div></div>
+          <div id="eq-band-3" class="eq-band" style="left:135.5px"><div id="eq-band-3-value" class="eq-band-value">0</div><div id="eq-band-3-lane" class="eq-lane" data-action="eq.band.3.set"><div class="eq-track"></div><div id="eq-band-3-fill" class="eq-fill"></div><div id="eq-band-3-thumb" class="eq-thumb"></div></div><div class="eq-freq">600</div></div>
+          <div id="eq-band-4" class="eq-band" style="left:175.5px"><div id="eq-band-4-value" class="eq-band-value">0</div><div id="eq-band-4-lane" class="eq-lane" data-action="eq.band.4.set"><div class="eq-track"></div><div id="eq-band-4-fill" class="eq-fill"></div><div id="eq-band-4-thumb" class="eq-thumb"></div></div><div class="eq-freq">1k</div></div>
+          <div id="eq-band-5" class="eq-band" style="left:215.5px"><div id="eq-band-5-value" class="eq-band-value">0</div><div id="eq-band-5-lane" class="eq-lane" data-action="eq.band.5.set"><div class="eq-track"></div><div id="eq-band-5-fill" class="eq-fill"></div><div id="eq-band-5-thumb" class="eq-thumb"></div></div><div class="eq-freq">3k</div></div>
+          <div id="eq-band-6" class="eq-band" style="left:255.5px"><div id="eq-band-6-value" class="eq-band-value">0</div><div id="eq-band-6-lane" class="eq-lane" data-action="eq.band.6.set"><div class="eq-track"></div><div id="eq-band-6-fill" class="eq-fill"></div><div id="eq-band-6-thumb" class="eq-thumb"></div></div><div class="eq-freq">6k</div></div>
+          <div id="eq-band-7" class="eq-band" style="left:295.5px"><div id="eq-band-7-value" class="eq-band-value">0</div><div id="eq-band-7-lane" class="eq-lane" data-action="eq.band.7.set"><div class="eq-track"></div><div id="eq-band-7-fill" class="eq-fill"></div><div id="eq-band-7-thumb" class="eq-thumb"></div></div><div class="eq-freq">12k</div></div>
+          <div id="eq-band-8" class="eq-band" style="left:335.5px"><div id="eq-band-8-value" class="eq-band-value">0</div><div id="eq-band-8-lane" class="eq-lane" data-action="eq.band.8.set"><div class="eq-track"></div><div id="eq-band-8-fill" class="eq-fill"></div><div id="eq-band-8-thumb" class="eq-thumb"></div></div><div class="eq-freq">14k</div></div>
+          <div id="eq-band-9" class="eq-band" style="left:375.5px"><div id="eq-band-9-value" class="eq-band-value">0</div><div id="eq-band-9-lane" class="eq-lane" data-action="eq.band.9.set"><div class="eq-track"></div><div id="eq-band-9-fill" class="eq-fill"></div><div id="eq-band-9-thumb" class="eq-thumb"></div></div><div class="eq-freq">16k</div></div>
+        </div>
+      </div>
+    </div>
+    <div id="audio-tabs-row" class="audio-tabs">
       <button id="audio-tab-devices" class="audio-tab" data-action="audio.tab.devices">Devices</button>
       <button id="audio-tab-apps" class="audio-tab" data-action="audio.tab.apps">Applications</button>
     </div>
@@ -94,7 +139,7 @@
         <div class="audio-separator"></div>
       </div>
     </div>
-    <div class="audio-footer">
+    <div id="audio-footer" class="audio-footer">
       <div class="audio-footer-sep"></div>
       <span class="audio-raise-label">Raise maximum volume</span>
       <div id="audio-raise-track" class="audio-raise-track" data-action="audio.raise.toggle"><div id="audio-raise-knob" class="audio-raise-knob"></div></div>

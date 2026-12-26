@@ -78,8 +78,8 @@ mod usage;
 mod weather;
 
 pub use audio::{
-    project_audio_focus, project_audio_full, project_audio_icons, reset_audio_projection_cache,
-    AudioIcons,
+    project_audio_focus, project_audio_full, project_audio_icons, project_equalizer,
+    reset_audio_projection_cache, AudioIcons, EqualizerView, EQ_LANE_HEIGHT, EQ_LANE_TOP,
 };
 pub use bluetooth::project_bluetooth;
 pub use calendar::project_calendar;

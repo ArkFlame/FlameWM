@@ -1,4 +1,5 @@
 use super::*;
+use super::equalizer;
 
 /// Minimum spacing between repeated Bluetooth discovery starts for one outstanding
 /// request. The requested flag alone used to suppress every repeat, which also hid a
@@ -471,6 +472,9 @@ pub fn route_helper_event(
                 snapshot.audio_drag_slot = Some(slot);
                 let request = audio_pointer_request(snapshot, slot, event.action.x);
                 audio_volume_write(snapshot, dispatcher, slot, request);
+            } else if let Some(band) = equalizer::band_command(action) {
+                snapshot.equalizer.begin_drag(band, event.action.y);
+                *reprojection = true;
             }
         }
         ActionPhase::Motion => {
@@ -478,10 +482,14 @@ pub fn route_helper_event(
                 let request = audio_pointer_request(snapshot, slot, event.action.x);
                 audio_volume_write(snapshot, dispatcher, slot, request);
             }
+            if snapshot.equalizer.drag_to(event.action.y) {
+                *reprojection = true;
+            }
         }
         ActionPhase::Release => {
             audio_drag_flush(snapshot, dispatcher);
             snapshot.audio_drag_slot = None;
+            snapshot.equalizer.end_drag();
         }
         ActionPhase::Hover => {}
     }
@@ -493,6 +501,11 @@ pub fn route_helper_event(
                 }
             }
             "audio.raise.toggle" => toggle_audio_raise(snapshot, dispatcher),
+            "audio.eq.open" | "eq.toggle" | "eq.preset.prev" | "eq.preset.next" | "eq.save"
+            | "eq.delete" => {
+                snapshot.equalizer.apply_action(action);
+                *reprojection = true;
+            }
             "network.filter.clear" => snapshot.network_query.filter.clear(),
             "network.filter.focus" | "network.secret.focus" | "weather.location.focus" => {}
             value if value.starts_with("weather.location.pick.") => {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::taskbar::status::audio::{AUDIO_THUMB_SIZE, AUDIO_TRACK_HEIGHT, AUDIO_TRACK_WIDTH};
+use flamewm_equalizer::dsp::{BAND_COUNT, GAIN_LIMIT_DB};
 
 thread_local! {
     /// Digest of the audio model this thread projected last. The quick-control
@@ -218,6 +219,78 @@ pub fn project_audio_full(
 /// early-returns on an unchanged digest, so a repeat paint with the same
 /// focus writes nothing and a focus move touches only the previous and
 /// current targets. A rows/accent change or first paint repaints all.
+/// Surface y of the top of the equalizer sliders' lane, and its height. The host maps pointer
+/// positions to dB with the same numbers (see `quick_controls::host::equalizer`).
+pub const EQ_LANE_TOP: f32 = 186.0;
+pub const EQ_LANE_HEIGHT: f32 = 180.0;
+
+/// Equalizer section of the audio popup, as the host computed it from its settings.
+pub struct EqualizerView<'a> {
+    pub open: bool,
+    pub enabled: bool,
+    /// Preset name, or `Custom` while the sliders differ from every saved preset.
+    pub preset: &'a str,
+    pub bands: [i8; BAND_COUNT],
+    /// Save applies to unsaved sliders only; Delete to a saved custom preset only.
+    pub can_save: bool,
+    pub can_delete: bool,
+}
+
+/// Shows either the volume tabs and list, or the equalizer, and writes the sliders.
+pub fn project_equalizer(
+    document: &mut impl UiDocumentAccess,
+    eq: &EqualizerView<'_>,
+) -> Result<(), String> {
+    let title = if eq.open { "Equalizer" } else { "Audio Volume" };
+    document.text("audio-title", title.to_owned())?;
+    document.visible("audio-tabs-row", !eq.open)?;
+    document.visible("audio-list", !eq.open)?;
+    document.visible("audio-footer", !eq.open)?;
+    document.visible("audio-eq", eq.open)?;
+    document.toggle("eq-switch-track", "eq-switch-knob", eq.enabled)?;
+    document.text(
+        "eq-state-label",
+        if eq.enabled { "On" } else { "Off" }.to_owned(),
+    )?;
+    document.visible("eq-controls", eq.enabled)?;
+    document.text("eq-preset-name", eq.preset.to_owned())?;
+    document.visible("eq-save", eq.can_save)?;
+    document.visible("eq-delete", eq.can_delete)?;
+    for (index, db) in eq.bands.iter().enumerate() {
+        project_equalizer_band(document, index, *db)?;
+    }
+    Ok(())
+}
+
+fn project_equalizer_band(
+    document: &mut impl UiDocumentAccess,
+    index: usize,
+    db: i8,
+) -> Result<(), String> {
+    const TRACK_WIDTH: f32 = 6.0;
+    const THUMB_SIZE: f32 = 14.0;
+    const TRACK_LEFT: f32 = 17.0;
+    const THUMB_LEFT: f32 = 13.0;
+    let centre = EQ_LANE_HEIGHT / 2.0;
+    let per_db = centre / f32::from(GAIN_LIMIT_DB);
+    let shown = f32::from(db);
+    let knob = centre - shown * per_db;
+    let (fill_top, fill_height) = if db >= 0 {
+        (knob, centre - knob)
+    } else {
+        (centre, knob - centre)
+    };
+    let value = if db == 0 { "0".to_owned() } else { format!("{db:+}") };
+    document.text(&format!("eq-band-{index}-value"), value)?;
+    document.position(&format!("eq-band-{index}-fill"), TRACK_LEFT, fill_top)?;
+    document.size(&format!("eq-band-{index}-fill"), TRACK_WIDTH, fill_height)?;
+    document.position(
+        &format!("eq-band-{index}-thumb"),
+        THUMB_LEFT,
+        knob - THUMB_SIZE / 2.0,
+    )
+}
+
 pub fn project_audio_focus(
     document: &mut impl UiDocumentAccess,
     focus: Option<usize>,
@@ -1097,19 +1170,24 @@ mod audio_list_css_tests {
         let body = &css[start..start + css[start..].find('}').expect("rule end")];
         assert!(!body.contains("max-height"), "{body}");
         assert!(include_str!("../../../../ui/shell/audio.html")
-            .contains(".audio-list { position:relative; height:336px;"));
+            .contains(".audio-list { position:relative; height:324px;"));
     }
 
     /// The volume popup has no Back button: it closes only, so nothing is stranded behind it. Its
-    /// title is the shared popup header, the same one the Wi-Fi popup uses.
+    /// title is the shared popup header, the same one the Wi-Fi popup uses, and the equalizer
+    /// button sits in that header.
     #[test]
     fn audio_header_is_the_shared_title_without_back_button() {
         let html = include_str!("../../../../ui/shell/audio.html");
         assert!(!html.contains("audio-back"), "back button must be removed");
         assert!(!html.contains("audio.back"), "back action must be removed");
         assert!(
-            html.contains(r#"<div class="popup-header-title">Audio Volume</div>"#),
+            html.contains(r#"<div id="audio-title" class="popup-header-title">Audio Volume</div>"#),
             "title must use the shared header"
+        );
+        assert!(
+            html.contains(r#"data-action="audio.eq.open""#),
+            "equalizer button must open the equalizer"
         );
     }
 }
@@ -1162,7 +1240,63 @@ mod audio_render_tests {
             0,
         )
         .expect("every projected audio id must be a valid target");
+        // The host always projects the equalizer section, closed by default; a fresh document
+        // would otherwise lay it out in the flow.
+        project_equalizer(
+            &mut document,
+            &EqualizerView {
+                open: false,
+                enabled: false,
+                preset: "Default",
+                bands: [0; BAND_COUNT],
+                can_save: false,
+                can_delete: false,
+            },
+        )
+        .expect("every equalizer id must be a valid target");
         document
+    }
+
+    /// The equalizer view paints its switch, preset row and ten sliders. Each fill is as tall as
+    /// its dB offset from the zero line, so the drawn curve matches the stored one.
+    #[test]
+    fn equalizer_view_paints_sliders_at_their_db_offsets() {
+        let out_dir = std::env::var_os("FLAMEWM_AUDIO_SHOT_DIR").map(std::path::PathBuf::from);
+        let bands = [6, 4, 2, 0, -2, -2, 0, 2, 4, 6];
+        let mut document = popup(50);
+        project_equalizer(
+            &mut document,
+            &EqualizerView {
+                open: true,
+                enabled: true,
+                preset: "Rock",
+                bands,
+                can_save: false,
+                can_delete: true,
+            },
+        )
+        .expect("every equalizer id must be a valid target");
+        let centre = EQ_LANE_HEIGHT / 2.0;
+        let per_db = centre / 20.0;
+        let up = rect_of(&document, "eq-band-0-fill");
+        let down = rect_of(&document, "eq-band-4-fill");
+        let up_lane = rect_of(&document, "eq-band-0-lane");
+        let down_lane = rect_of(&document, "eq-band-4-lane");
+        assert!((up.3 - 6.0 * per_db).abs() < 0.01, "+6 dB fill height {}", up.3);
+        assert!((down.3 - 2.0 * per_db).abs() < 0.01, "-2 dB fill height {}", down.3);
+        assert!(
+            (up.1 + up.3 - (up_lane.1 + centre)).abs() < 0.01,
+            "boost fill must end at the zero line"
+        );
+        assert!(
+            (down.1 - (down_lane.1 + centre)).abs() < 0.01,
+            "cut fill must start at the zero line"
+        );
+        let frame =
+            flamewm_ui_x11::test_support::paint_popup_software(document, VIEWPORT, BACKDROP);
+        if let Some(dir) = &out_dir {
+            std::fs::write(dir.join("eq-open.rgba"), &frame).expect("write shot");
+        }
     }
 
     /// Open the projected native surface on an isolated X11 display for visual review.

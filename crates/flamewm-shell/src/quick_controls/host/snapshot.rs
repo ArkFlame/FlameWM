@@ -58,6 +58,7 @@ pub struct QuickControlSnapshot {
     pub audio_settings: AudioSettings,
     /// Audio row whose slider holds the pointer (press..release).
     pub audio_drag_slot: Option<usize>,
+    pub(crate) equalizer: super::equalizer::EqualizerUi,
     /// When the last audio drag write was handed to the mutation queue (30 ms write gate).
     pub audio_drag_sent_at: Option<std::time::Instant>,
     /// Newest drag value held back by the write gate; sent on the next due motion or on release.
@@ -127,6 +128,7 @@ impl QuickControlSnapshot {
             audio_tab: AudioTab::default(),
             audio_settings: AudioSettings::default(),
             audio_drag_slot: None,
+            equalizer: super::equalizer::EqualizerUi::load(),
             audio_drag_sent_at: None,
             audio_drag_pending: None,
             audio_scroll_offset: 0,

@@ -1153,6 +1153,7 @@ dependencies = [
  "flamewm-dbus-reactor",
  "flamewm-debug",
  "flamewm-desktop-core",
+ "flamewm-equalizer",
  "flamewm-image-core",
  "flamewm-integrations-linux",
  "flamewm-platform",
