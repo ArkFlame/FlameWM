@@ -4,6 +4,7 @@
 //! its owner closes stdin. The connection stays subscribed while idle so
 //! device hotplug updates reach the window manager without a user action.
 
+mod equalizer;
 mod session;
 
 use std::collections::VecDeque;
@@ -20,8 +21,10 @@ use flamewm_api::system::{
     AudioVolumeAction, MAX_VOLUME_PERCENT, ServiceAvailability,
 };
 use flamewm_integrations_linux::audio_protocol::{AudioRequest, encode_snapshot, parse_request};
+use flamewm_equalizer::settings;
 use flamewm_integrations_linux::pulse::PulseAdapter;
 
+use equalizer::Equalizer;
 use session::{Backend, READY_WAIT, Requests, serve};
 
 /// Stdout plus the last block actually written. Every publish path (subscription callback,
@@ -38,11 +41,12 @@ type Stdout = Arc<Mutex<Emitter>>;
 struct AudioBackend {
     adapter: PulseAdapter,
     wake: Arc<(Mutex<()>, Condvar)>,
+    equalizer: Arc<Equalizer>,
 }
 
 impl Backend for AudioBackend {
     fn snapshot(&self) -> AudioSnapshot {
-        self.adapter.snapshot()
+        self.equalizer.view(self.adapter.snapshot())
     }
 
     fn set_volume(&self, action: AudioVolumeAction) -> FlameResult<()> {
@@ -54,7 +58,11 @@ impl Backend for AudioBackend {
     }
 
     fn set_default_output(&self, action: AudioDefaultOutputAction) -> FlameResult<()> {
-        self.adapter.set_default_output(action)
+        self.equalizer.default_output(&self.adapter, action)
+    }
+
+    fn tick(&self) {
+        self.equalizer.tick(&self.adapter);
     }
 
     fn set_default_input(&self, action: AudioDefaultInputAction) -> FlameResult<()> {
@@ -151,6 +159,14 @@ impl RequestQueue {
 }
 
 impl Requests for RequestQueue {
+    fn recv_tick(&self, period: Duration) -> Result<Option<String>, RecvTimeoutError> {
+        match self.recv_timeout(period) {
+            Ok(line) => Ok(Some(line)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+        }
+    }
+
     fn recv(&self) -> Result<String, RecvTimeoutError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
@@ -259,6 +275,8 @@ fn main() -> ExitCode {
     let publisher = Arc::clone(&stdout);
     let wake = Arc::new((Mutex::new(()), Condvar::new()));
     let callback_wake = Arc::clone(&wake);
+    let equalizer = Equalizer::new(settings::default_path());
+    let callback_equalizer = Arc::clone(&equalizer);
     let adapter = match PulseAdapter::connect(move |snapshot| {
         {
             let _guard = callback_wake
@@ -267,7 +285,7 @@ fn main() -> ExitCode {
                 .unwrap_or_else(PoisonError::into_inner);
             callback_wake.1.notify_all();
         }
-        publish(&publisher, &snapshot);
+        publish(&publisher, &callback_equalizer.view(snapshot));
     }) {
         Ok(adapter) => adapter,
         Err(error) => {
@@ -283,7 +301,11 @@ fn main() -> ExitCode {
         }
     };
 
-    let adapter = AudioBackend { adapter, wake };
+    let adapter = AudioBackend {
+        adapter,
+        wake,
+        equalizer: Arc::clone(&equalizer),
+    };
     let requests = Arc::new(RequestQueue::default());
     let lines = Arc::clone(&requests);
     thread::spawn(move || {
@@ -305,6 +327,8 @@ fn main() -> ExitCode {
         None,
         READY_WAIT,
     );
+    // Stdin closed: put the default back on the real output and remove the filter before exiting.
+    equalizer.shutdown(&adapter.adapter);
     requests.close(true);
     ExitCode::SUCCESS
 }

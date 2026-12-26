@@ -48,6 +48,12 @@ impl Owner {
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
+
+    /// Whether the `pw-cli` process has exited, for example because `PipeWire` went away. A process
+    /// that cannot be queried counts as exited, so the caller restarts it rather than trusting it.
+    pub fn has_exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
 }
 
 impl Drop for Owner {

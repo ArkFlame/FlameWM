@@ -763,6 +763,7 @@ name = "flamewm-audio-helper"
 version = "0.2.72"
 dependencies = [
  "flamewm-api",
+ "flamewm-equalizer",
  "flamewm-integrations-linux",
 ]
 
@@ -877,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-equalizer"
-version = "0.2.71"
+version = "0.2.72"
 
 [[package]]
 name = "flamewm-explorer"
