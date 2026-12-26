@@ -385,4 +385,19 @@ mod tests {
             vec![Rect::new(0, 0, 1000, 800), Rect::new(1000, 0, 1000, 800)]
         );
     }
+
+    /// The user's monitors: a 1920x1080 panel at 125% (1536x864 logical) and a 1360x768 HDMI
+    /// monitor at 100%. Every arrangement of the pair that the settings page can produce is one
+    /// edge-connected layout, with the origin screen first.
+    #[test]
+    fn user_layout_pair_is_valid_in_both_orders() {
+        let panel = Rect::new(0, 0, 1536, 864);
+        let hdmi = Rect::new(1536, 0, 1360, 768);
+        assert!(valid_arrangement(&[panel, hdmi]));
+        assert!(valid_arrangement(&[
+            Rect::new(0, 0, 1360, 768),
+            Rect::new(1360, 0, 1536, 864)
+        ]));
+        assert_eq!(repair_arrangement(&[panel, hdmi]), Some(vec![panel, hdmi]));
+    }
 }

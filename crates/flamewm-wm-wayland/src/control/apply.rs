@@ -70,16 +70,25 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             state.request_redraw();
         }
         Command::SetOutputArrangement(placements, status) => {
-            let applied = state.set_output_arrangement(&placements);
-            status.set(if applied {
-                ArrangementStatus::Applied
-            } else {
-                ArrangementStatus::Rejected
-            });
-            if !applied {
-                flamewm_api::diag_eprintln!(
-                    "flamewm-wayland: output layout changed before arrangement could be applied"
-                );
+            match state.set_output_arrangement(&placements) {
+                Ok(()) => status.set(ArrangementStatus::Applied),
+                Err(reason) => {
+                    status.set(ArrangementStatus::Rejected(reason));
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: output arrangement refused: {reason}"
+                    );
+                }
+            }
+        }
+        Command::SetPreferredPrimary(connector, status) => {
+            match state.set_preferred_primary(&connector) {
+                Ok(()) => status.set(ArrangementStatus::Applied),
+                Err(reason) => {
+                    status.set(ArrangementStatus::Rejected(reason));
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: primary display refused: {reason}"
+                    );
+                }
             }
         }
         Command::SwitchWithWindow { id, target } => {
