@@ -385,6 +385,24 @@ pub fn by_uuid_dir() -> PathBuf {
     PathBuf::from("/dev/disk/by-uuid")
 }
 
+/// udev's per-device database: one `b<major>:<minor>` record per block device.
+#[must_use]
+pub fn udev_data_dir() -> PathBuf {
+    PathBuf::from("/run/udev/data")
+}
+
+/// True when udev's record for the block device `maj_min` (`179:2`) carries `UDISKS_IGNORE=1`.
+/// udisks2 sets that on the partitions it hides (EFI system, Ventoy's VTOYEFI), and Solid reads it
+/// as `HintIgnore`. A missing or unreadable record, or a malformed number, answers false.
+#[must_use]
+pub fn udisks_ignored_in(data_dir: &Path, maj_min: &str) -> bool {
+    let well_formed =
+        maj_min.contains(':') && maj_min.bytes().all(|b| b.is_ascii_digit() || b == b':');
+    well_formed
+        && fs::read_to_string(data_dir.join(format!("b{maj_min}")))
+            .is_ok_and(|text| text.lines().any(|line| line == "E:UDISKS_IGNORE=1"))
+}
+
 /// Removable filesystems present now, with their mount state. Pure: the caller supplies every input.
 pub fn removable_devices(
     pairs: &[(String, String)],
@@ -654,5 +672,33 @@ mod tests {
         assert!(killed, "the kill is sent before the call returns");
         assert!(started.elapsed() < Duration::from_secs(5));
         drop(sender);
+    }
+
+    #[test]
+    fn udisks_ignore_is_read_from_the_udev_record_of_one_device() {
+        let dir = std::env::temp_dir().join(format!("flamewm-udev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // The VTOYEFI record as udisks2 annotates it, and the exFAT data partition without the flag.
+        fs::write(
+            dir.join("b179:2"),
+            "S:disk/by-label/VTOYEFI\nI:20912254203\nE:ID_FS_LABEL=VTOYEFI\nE:UDISKS_IGNORE=1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("b179:1"),
+            "S:disk/by-label/Sandisk\nE:ID_FS_LABEL=Sandisk\nE:ID_PART_ENTRY_TYPE=0x7\n",
+        )
+        .unwrap();
+        // A flag spelled differently, and a record that only mentions the key, do not count.
+        fs::write(dir.join("b8:1"), "E:UDISKS_IGNORE=0\nE:UDISKS_IGNORE_X=1\n").unwrap();
+        assert!(udisks_ignored_in(&dir, "179:2"));
+        assert!(!udisks_ignored_in(&dir, "179:1"));
+        assert!(!udisks_ignored_in(&dir, "8:1"));
+        // No record, or a number that cannot name a device record, answers false.
+        assert!(!udisks_ignored_in(&dir, "179:9"));
+        assert!(!udisks_ignored_in(&dir, "../179:2"));
+        assert!(!udisks_ignored_in(&dir, ""));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
