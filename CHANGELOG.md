@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Feature: opt-in wheel trace. `FLAMEWM_INPUT_TRACE=1` or a `flamewm/input-trace` file under `$XDG_CONFIG_HOME` logs only axis events (libinput arrival, seat forward with the focused surface id, and focus changes within 200 ms of a scroll), capped at 100 lines per second. Read at startup; off by default with no per-event cost.
+
 ## 0.2.71
 
 - Fixed: after activating, minimizing, maximizing or moving a window to another desktop, the screen could update up to 150 ms late.
