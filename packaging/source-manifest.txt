@@ -34,6 +34,7 @@ ui/
 @exec scripts/wayland-support-visual
 @exec scripts/check-package-matrix
 @exec scripts/ci-local
+@exec scripts/check-changed
 @exec scripts/perf/scoped-scenarios
 @exec scripts/perf/e2e-bench
 @exec scripts/perf/build-input-helper

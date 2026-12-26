@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Fast local check for what this change touches. CI (scripts/lint, .github/workflows/ci.yml) still
+# runs the whole workspace; this never replaces it.
+#
+#   scripts/check-changed                rustfmt --check, clippy -D warnings and tests for the changed
+#                                        packages and their reverse dependencies; the layout golden test
+#                                        (flamewm-render-core) when ui/ changes; the registry check for
+#                                        new executables
+#   scripts/check-changed --plan         print base, changed files, packages and the registry check; build nothing
+#   scripts/check-changed --fmt-only     rustfmt --check of the changed packages (pre-push hook)
+#   scripts/check-changed --touches-guard
+#                                        exit 0 when the change reaches tools/architecture_guard.py inputs
+#
+# "Changed" = everything since merge-base(HEAD, origin/main), plus staged, unstaged and untracked files.
+# Override the base with FLAMEWM_CHECK_BASE=<ref>. A change to a workspace manifest (Cargo.toml,
+# Cargo.lock, rust-toolchain.toml, .cargo/config.toml) selects every package.
+#
+# Env: CARGO_TARGET_DIR (default $HOME/.cache/flamewm-check/target, shared by all worktrees on this host),
+#      CARGO_BUILD_JOBS (default 4), RUST_TEST_THREADS (default 2).
+# --all-features enables the drm feature, which needs libseat.pc: set PKG_CONFIG_PATH if the host lacks it.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+cd "$ROOT"
+
+mode=verify
+case "${1:-}" in
+  "") ;;
+  --plan) mode=plan ;;
+  --fmt-only) mode=fmt ;;
+  --touches-guard) mode=guard ;;
+  -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+  *) echo "check-changed: unknown option: $1" >&2; exit 2 ;;
+esac
+
+# Inputs read by tools/architecture_guard.py: crates, ui pages, the guard's own tables and the perf tools it names.
+GUARD_INPUTS='^(crates/|ui/|tools/architecture_guard|tools/test_architecture_guard|tools/performance_|tools/profile_summary\.py$|docs/ARCHITECTURE_EXCEPTIONS\.toml$|Cargo\.toml$|\.gitignore$|scripts/xephyr$)'
+WORKSPACE_MANIFESTS='^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/config\.toml)$'
+
+base="${FLAMEWM_CHECK_BASE:-}"
+if [ -z "$base" ]; then
+  base="$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || echo HEAD)"
+fi
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+changed="$tmp/changed"
+{
+  git diff --name-only --no-renames "$base" --
+  git ls-files --others --exclude-standard
+} | sort -u | sed '/^$/d' > "$changed"
+
+if [ "$mode" = guard ]; then
+  grep -Eq "$GUARD_INPUTS" "$changed"
+  exit $?
+fi
+
+# Workspace members from manifests only: no resolution, no network.
+meta="$(cargo metadata --no-deps --format-version 1)"
+
+# $1: file of root-relative paths. Output: workspace packages owning them (the longest manifest dir wins).
+# Paths are compared against cargo's own workspace_root, so symlinked checkouts cannot silently select nothing.
+owners() {
+  jq -r --rawfile files "$1" '
+    .workspace_root as $root
+    | (.packages | map({name, dir: (.manifest_path | rtrimstr("/Cargo.toml"))})) as $pk
+    | ($files | split("\n") | map(select(length > 0))) as $f
+    | $f[] as $x
+    | ($root + "/" + $x) as $abs
+    | ([ $pk[] | . as $p | select($abs | startswith($p.dir + "/")) ] | max_by(.dir | length) | .name) // empty
+  ' <<<"$meta" | sort -u
+}
+
+# Stdin: package names. Output: those packages plus every workspace package that depends on them, transitively.
+with_reverse_deps() {
+  local seed
+  seed="$(sed '/^$/d' | jq -R . | jq -sc .)"
+  jq -r --argjson seed "$seed" '
+    .packages as $pk
+    | def grow($s):
+        ([ $pk[] | select(any(.dependencies[]; .name as $d | $s | any(. == $d))) | .name ] + $s | unique) as $n
+        | if $n == $s then $s else grow($n) end;
+      grow($seed)[]
+  ' <<<"$meta" | sort -u
+}
+
+all_members() {
+  jq -r '.packages[].name' <<<"$meta" | sort -u
+}
+
+selected="$tmp/selected"
+if grep -Eq "$WORKSPACE_MANIFESTS" "$changed"; then
+  all_members > "$selected"
+else
+  owners "$changed" | with_reverse_deps > "$selected"
+  if grep -q '^ui/' "$changed"; then
+    # The layout golden (flamewm-render-core/tests/layout_snapshot.rs) covers every ui/**/*.html page, and
+    # crates whose sources name a ui/ path read the same pages.
+    echo flamewm-render-core >> "$selected"
+    grep -rl --include='*.rs' 'ui/' crates > "$tmp/ui-users" || true
+    owners "$tmp/ui-users" >> "$selected"
+    sort -u -o "$selected" "$selected"
+  fi
+fi
+mapfile -t packages < "$selected"
+
+ui_changed=no
+grep -q '^ui/' "$changed" && ui_changed=yes
+
+# A new executable must be registered as `@exec <path>` in packaging/source-manifest.txt, or the source archive refuses it.
+new_exec=()
+manifest_missing=()
+while IFS= read -r f; do
+  [ -x "$f" ] && [ -f "$f" ] || continue
+  git cat-file -e "$base:$f" 2>/dev/null && continue
+  new_exec+=("$f")
+  grep -qxF "@exec $f" packaging/source-manifest.txt || manifest_missing+=("$f")
+done < "$changed"
+
+if [ "$mode" = plan ]; then
+  echo "base:            $base"
+  echo "changed:         $(wc -l < "$changed") files"
+  echo "packages:        ${#packages[@]} of $(all_members | wc -l): ${packages[*]:-none}"
+  echo "ui/ changed:     $ui_changed"
+  echo "new executables: ${new_exec[*]:-none}"
+  if [ "${#manifest_missing[@]}" -gt 0 ]; then
+    echo "unregistered:    ${manifest_missing[*]}"
+  fi
+  exit 0
+fi
+
+if [ "${#manifest_missing[@]}" -gt 0 ]; then
+  for f in "${manifest_missing[@]}"; do
+    echo "check-changed: new executable $f is not registered; add '@exec $f' to packaging/source-manifest.txt" >&2
+  done
+  exit 1
+fi
+
+if [ "${#packages[@]}" -eq 0 ]; then
+  echo "check-changed: no Rust package affected (base $base); Python tools and shell acceptance scripts are not run here"
+  exit 0
+fi
+
+# shellcheck source=scripts/lib/rust-toolchain.sh
+. "$ROOT/scripts/lib/rust-toolchain.sh"
+flamewm_select_toolchain check-changed
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/flamewm-check/target}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
+
+pargs=()
+for p in "${packages[@]}"; do pargs+=(-p "$p"); done
+echo "check-changed: ${#packages[@]} packages (ui/ changed: $ui_changed): ${packages[*]}"
+
+cargo fmt "${pargs[@]}" -- --check
+if [ "$mode" = fmt ]; then
+  echo "OK check-changed fmt (${#packages[@]} packages)"
+  exit 0
+fi
+cargo clippy "${pargs[@]}" --all-targets --all-features -- -D warnings
+cargo test "${pargs[@]}" --all-targets --all-features
+echo "OK check-changed (${#packages[@]} packages; full workspace is CI's job: scripts/lint)"
