@@ -142,6 +142,8 @@ pub struct ApplicationSpawn {
     pub working_dir: Option<PathBuf>,
     pub env: Vec<(&'static str, &'static str)>,
     pub startup_id: Option<String>,
+    /// Icon name the feedback badge shows for `startup_id`; empty when there is no feedback.
+    pub feedback_icon: String,
     /// A GUI launch: a clean exit without an adopted window is reported as a failed launch.
     pub expects_window: bool,
 }

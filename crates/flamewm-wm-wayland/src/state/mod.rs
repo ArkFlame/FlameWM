@@ -753,6 +753,8 @@ pub struct State {
     pub(crate) relative_motion: RelativeCoalescer<WlSurface>,
     /// Rounded snap-target preview, shown only while a move grab targets a snap; hidden on release.
     pub snap_preview: crate::snap_preview::SnapPreview,
+    /// The icon bouncing beside the pointer while an application launch is pending.
+    pub launch_badge: RefCell<crate::launch_badge::LaunchBadge>,
     /// The desktop selection rubber band the desktop client asked for over the control bus.
     pub desktop_marquee: crate::marquee::MarqueeLayer,
     /// `showContentWhileDragging`: live window move (true) or a landing outline only (false).
@@ -1096,6 +1098,7 @@ impl State {
             geometry_timer_armed: Cell::new(false),
             relative_motion: RelativeCoalescer::default(),
             snap_preview: Default::default(),
+            launch_badge: RefCell::new(Default::default()),
             desktop_marquee: Default::default(),
             show_content_while_dragging,
             snap_preview_enabled,
@@ -1229,12 +1232,13 @@ impl State {
                     }
                     // A launch that exits non-zero withdraws its feedback now, as X11 does.
                     if !status.success() {
-                        if let Some(id) = live.startup_id.take() {
-                            flamewm_applications::cancel_startup_feedback(&id);
-                        }
+                        self.withdraw_feedback(live.startup_id.take().as_deref());
                     } else if let Some(baseline) = live.window_baseline.take() {
                         // A clean exit of a GUI launch is judged by the window that must follow it.
                         self.await_launch_window(&live.program, baseline, live.startup_id.take());
+                    } else if let Some(id) = live.startup_id.take() {
+                        // A non-window launch has nothing left to show once its process is gone.
+                        self.launch_badge.borrow_mut().finish(&id);
                     }
                     false
                 }

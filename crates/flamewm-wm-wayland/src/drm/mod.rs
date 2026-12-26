@@ -3495,6 +3495,8 @@ impl Drm {
         let pointer_next = pointer_snapshot(state, cursor.as_slice());
         // The snap ring rides right after the cursor, so a ring move is a cursor-only paint.
         render::append_snap_preview(state, &mut self.renderer, &mut cursor);
+        // The launch badge rides with the cursor too; a bounce is therefore a cursor-only paint.
+        render::append_launch_badge(state, &mut self.renderer, &mut cursor);
         let cached = self.scene.take();
         // Same rule as `scene_build`: a cached scene and no scene change makes this a cursor-only paint.
         let cursor_only = cached.is_some() && !scene_dirty;
@@ -3508,10 +3510,13 @@ impl Drm {
             let path = state.cursors.path();
             // Only a pass with no overlay, marquee or game fast candidate may clear a dirty flag here: those
             // outputs are woken by the loop above for reasons this plan does not see.
+            // A bouncing launch badge changes pixels every frame, so a plane move would leave it stale.
+            let badge_shown = state.launch_badge.borrow().is_visible();
             let clear_ok = fast_window.is_none()
                 && snap_now.is_empty()
                 && !snap_drawn_any()
                 && marquee_now.is_empty()
+                && !badge_shown
                 && MARQUEE_OUTPUTS.with(|cell| cell.borrow().is_empty());
             let paused = self.paused;
             for (index, out) in self.surfaces.iter_mut().enumerate() {
@@ -3589,6 +3594,7 @@ impl Drm {
                         screencopy_pending: !state.screencopy_pending.is_empty(),
                         scale_matches: effective_scale == output_scale,
                         failed: out.plane_move_failed,
+                        badge_visible: badge_shown,
                     };
                     if cursor_plane::plane_move_may_bypass(gates, path, &plan) {
                         let local = cursor_plane::output_local_origin(
