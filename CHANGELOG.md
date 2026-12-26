@@ -1,3 +1,7 @@
+## Unreleased
+
+- Automatic weather location can fall back to IP2Location.io when the first two lookup services fail (#620).
+
 ## 0.2.68
 
 ### Displays
