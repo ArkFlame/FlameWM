@@ -58,7 +58,8 @@ impl State {
         let y = self.pointer.y.floor() as i32;
         let current = self.model.current_workspace();
         let count = self.model.workspace_count();
-        let Some(side) = neighbour_edge_in_layout(x, y, self.desktop_edge_outputs(), current, count)
+        let Some(side) =
+            neighbour_edge_in_layout(x, y, self.desktop_edge_outputs(), current, count)
         else {
             self.desktop_edge_disarm();
             return None;

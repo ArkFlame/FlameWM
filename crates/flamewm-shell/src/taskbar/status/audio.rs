@@ -429,8 +429,13 @@ fn default_endpoint_of_kind(
 /// level change on the same sink from a different sink becoming the default.
 #[must_use]
 pub fn default_sink_level(snapshot: &AudioSnapshot) -> Option<(&str, u8, bool)> {
-    default_endpoint_of_kind(snapshot, AudioEndpointKind::Sink)
-        .map(|endpoint| (endpoint.name.as_str(), endpoint.volume_percent, endpoint.muted))
+    default_endpoint_of_kind(snapshot, AudioEndpointKind::Sink).map(|endpoint| {
+        (
+            endpoint.name.as_str(),
+            endpoint.volume_percent,
+            endpoint.muted,
+        )
+    })
 }
 
 /// Resolve a stable endpoint/stream row id into one revision-fenced action.
