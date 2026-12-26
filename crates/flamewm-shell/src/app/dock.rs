@@ -1623,7 +1623,11 @@ impl ShellLoop {
         // deliberately make `dock_idle` false, so checking it here used to run a complete
         // sync on every motion. The normal tick owns their progress and domain changes.
         if changed {
-            self.sync_dock(runtime, flamewm_shell::runtime::ChangedDomains::default(), false);
+            self.sync_dock(
+                runtime,
+                flamewm_shell::runtime::ChangedDomains::default(),
+                false,
+            );
             self.publish_wake(now);
         }
     }
@@ -1804,9 +1808,12 @@ impl ShellLoop {
             return self.apply_controls(runtime);
         }
         let inside_dock = event.action.phase == ActionPhase::Hover
-            && self.dock_last.as_ref().map_or(event.action.inside, |state| {
-                pointer_in_dock_bar(event.action.inside, x, y, state.0.bar)
-            });
+            && self
+                .dock_last
+                .as_ref()
+                .map_or(event.action.inside, |state| {
+                    pointer_in_dock_bar(event.action.inside, x, y, state.0.bar)
+                });
         if event.action.phase == ActionPhase::Hover {
             self.dock_pointer(runtime, PointerSurface::Dock, inside_dock);
         }
