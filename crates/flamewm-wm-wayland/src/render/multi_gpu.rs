@@ -603,10 +603,9 @@ where
 
     // The lock cover, cursor and compositor-drawn chrome are Glow elements. An empty result tells
     // the caller to use the unchanged Glow path instead of presenting a half-empty frame.
-    // The blue-light veil and the brightness overlay dim are Glow solids pushed last by the Glow
-    // path; offload frames would lose them.
+    // Offload frames cannot include the software blue-light veil or the brightness overlay dim.
     if state.session_locked
-        || (state.blue_light_intensity > 0 && !state.blue_light_veil_suppressed)
+        || state.blue_light_veil_for(output)
         || state.output_brightness.any_veil_dim()
         || !matches!(
             &state.cursor_status,

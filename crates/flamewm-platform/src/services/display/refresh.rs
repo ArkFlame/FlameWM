@@ -3,7 +3,6 @@ use super::*;
 impl DisplayService {
     pub fn refresh<P: DisplayPort>(&mut self, port: &mut P) -> FlameResult<&DisplaySnapshot> {
         let mut fresh = port.display_snapshot()?;
-        let raw_generation = fresh.generation;
         let pending_output_missing = self.coordinator.pending_output_missing(
             fresh
                 .outputs
@@ -13,16 +12,23 @@ impl DisplayService {
         );
         // Surfaced after the cache is updated so the pending transaction is never left live.
         let mut surfaced: Option<FlameError> = None;
-        if pending_output_missing {
-            // The pending output vanished: there is nothing to revert against. Retire the
-            // transaction without a native call and report the disconnect.
+        if pending_output_missing || self.coordinator.output_set_changed(&fresh.outputs) {
+            // A hotplug invalidates the saved native baseline. Retire both owners without
+            // restoring CRTCs or positions that may no longer exist.
             let transaction = self.pending_transaction()?;
             self.coordinator.revert(transaction)?;
-            surfaced = Some(FlameError::new(
-                ErrorCode::NotFound,
-                "display output disconnected; pending mode change cleared",
-            ));
-        } else if self.coordinator.topology_is_stale(raw_generation) {
+            surfaced = Some(match port.discard_mode(transaction) {
+                Err(error) => error,
+                Ok(()) => FlameError::new(
+                    if pending_output_missing {
+                        ErrorCode::NotFound
+                    } else {
+                        ErrorCode::Conflict
+                    },
+                    "display outputs changed; pending display change cleared",
+                ),
+            });
+        } else if self.coordinator.topology_is_stale(&fresh.outputs) {
             // Retire before crossing the native boundary so a refused revert cannot retry on
             // every refresh.
             let transaction = self.pending_transaction()?;

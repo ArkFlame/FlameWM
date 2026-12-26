@@ -1,5 +1,27 @@
 use super::*;
 
+// REGRESSION: secondary-click routing must preserve the pager cell's
+// one-based ID. `slot_of` would decrement it and target a different workspace.
+#[test]
+fn secondary_workspace_actions_preserve_pager_cell_ids() {
+    for cell in 1..=6 {
+        assert_eq!(
+            workspace_cell_for_secondary_action(&format!("workspace.{cell}")),
+            Some(cell)
+        );
+        assert_eq!(
+            workspace_cell_for_secondary_action(&format!("workspace-{cell}")),
+            Some(cell)
+        );
+    }
+    assert_eq!(workspace_cell_for_secondary_action("workspace.0"), None);
+    assert_eq!(
+        workspace_cell_for_secondary_action("workspace.menu.remove"),
+        None
+    );
+    assert_eq!(workspace_cell_for_secondary_action("task.slot.1"), None);
+}
+
 #[test]
 fn app_shortcut_worker_propagates_the_failure_and_completes() {
     // An id absent from every catalog must surface as the worker's Err, not vanish or hang.

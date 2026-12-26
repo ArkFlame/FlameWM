@@ -8,7 +8,8 @@ use smithay::backend::renderer::utils::{
     DamageSnapshot, RendererSurfaceStateUserData, SurfaceView,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Physical, Rectangle};
+use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
+use smithay::utils::{Physical, Point, Rectangle};
 use smithay::wayland::compositor::{TraversalAction, with_states, with_surface_tree_downward};
 
 /// Masks a straight-RGBA popup tile to the popup's rounded silhouette: every pixel outside the arc
@@ -729,6 +730,8 @@ pub(super) struct DesktopBackdrop {
     /// Output size the capture stands for; the pixels are stored at [`stored_size`] of it.
     pub(super) width: usize,
     pub(super) height: usize,
+    /// Layout-space physical origin of the captured output: texel (0,0) is this device point.
+    pub(super) origin: Point<i32, Physical>,
     /// Stamp of every surface the capture drew (a superset: see `collect_desktop_stamp`).
     /// Each entry is the surface's physical rect and its commit at capture time. A wallpaper
     /// repaint, a surface added or removed, or damage that reaches a consumer region changes
@@ -1249,8 +1252,13 @@ fn blur_worker() -> Option<&'static std::sync::mpsc::Sender<BlurJob>> {
 
 /// Settings and bookkeeping of one capture, kept while it is in flight and installed when it lands.
 struct CaptureMeta {
+    /// Output the capture stands for; its name keys the slot the capture is installed into.
+    name: String,
+    output: smithay::output::Output,
     dims: (usize, usize),
     scale: f64,
+    /// Layout-space physical origin the capture was rendered from (`capture_origin`).
+    origin: Point<i32, Physical>,
     blur_percent: u8,
     /// Stamp of the scene the capture drew, so a later commit that changed it still forces a recapture.
     commits: Vec<StampEntry>,
@@ -1258,7 +1266,7 @@ struct CaptureMeta {
     cost: Duration,
 }
 
-/// The one capture in flight. The desktop it replaces stays on screen until this one is installed.
+/// A capture in flight, one per output. The desktop it replaces stays on screen until it is installed.
 enum PendingCapture {
     /// Queued GPU readback, not yet mapped.
     Readback {
@@ -1281,8 +1289,8 @@ impl PendingCapture {
 }
 
 thread_local! {
-    static PENDING_CAPTURE: std::cell::RefCell<Option<PendingCapture>> =
-        const { std::cell::RefCell::new(None) };
+    static PENDING_CAPTURE: std::cell::RefCell<Vec<PendingCapture>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The calloop ping the blur worker wakes the render loop with. Registered on first use.
     static CAPTURE_PING: std::cell::RefCell<Option<smithay::reexports::calloop::ping::Ping>> =
         const { std::cell::RefCell::new(None) };
@@ -1350,24 +1358,31 @@ pub(super) fn defer_stalled_capture(state: &State) {
     }
 }
 
-/// Whether the desktop capture may be taken and shown at all right now.
-fn capture_permitted(state: &State) -> bool {
-    let covered =
-        !state.session_locked && !glass_flat() && crate::scene::backdrop_hidden_by_cover(state);
+/// Whether the desktop capture of `output` may be taken and shown at all right now.
+fn capture_permitted(state: &State, output: &smithay::output::Output) -> bool {
+    let covered = !state.session_locked
+        && !glass_flat()
+        && crate::scene::backdrop_hidden_by_cover_on(state, output);
     desktop_capture_allowed(state.session_locked, glass_flat(), covered)
 }
 
-/// Drops the capture in flight. A queued readback's mapping is released by its own `Drop`, and a blur
-/// still running finds its reply channel closed and discards its result.
-fn cancel_pending_capture() {
-    PENDING_CAPTURE.with_borrow_mut(|slot| *slot = None);
+/// Whether a capture is in flight for the output `name`.
+fn pending_for(name: &str) -> bool {
+    PENDING_CAPTURE.with_borrow(|slots| slots.iter().any(|slot| slot.meta().name == name))
 }
 
-/// Replaces the desktop capture with a finished one and records the settings it was made with.
+/// Drops the capture in flight for the output `name`. A queued readback's mapping is released by its own
+/// `Drop`, and a blur still running finds its reply channel closed and discards its result.
+fn cancel_pending_capture(name: &str) {
+    PENDING_CAPTURE.with_borrow_mut(|slots| slots.retain(|slot| slot.meta().name != name));
+}
+
+/// Replaces the desktop capture of the meta's output with a finished one and records the settings it
+/// was made with.
 fn install_capture(state: &State, meta: CaptureMeta, pixels: Vec<u8>) {
     let mut decorations = state.decorations.borrow_mut();
-    decorations.set_desktop(meta.dims, meta.commits, pixels);
-    if let Some(desktop) = decorations.desktop.as_mut() {
+    decorations.set_desktop(&meta.name, meta.dims, meta.origin, meta.commits, pixels);
+    if let Some(desktop) = decorations.desktops.get_mut(&meta.name) {
         desktop
             .pending_damage
             .set_capture_key(meta.scale, meta.blur_percent);
@@ -1396,29 +1411,39 @@ fn capture_ping(state: &State) -> Option<smithay::reexports::calloop::ping::Ping
 /// Installs a blur the worker has finished. Runs on the render loop. A result that the lock, flat glass
 /// or an opaque cover no longer allows is dropped, so a locked session never shows the old desktop.
 fn finish_pending_capture(state: &mut State) {
-    let received = PENDING_CAPTURE.with_borrow_mut(|slot| {
-        let received = match slot.as_ref() {
-            Some(PendingCapture::Blur { result, .. }) => result.try_recv(),
-            _ => return None,
-        };
-        match received {
-            Ok(pixels) => match slot.take() {
-                Some(PendingCapture::Blur { meta, .. }) => Some(Ok((meta, pixels))),
-                _ => None,
-            },
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                *slot = None;
-                Some(Err(()))
+    let mut landed = Vec::new();
+    let mut lost = false;
+    PENDING_CAPTURE.with_borrow_mut(|slots| {
+        let mut index = 0;
+        while index < slots.len() {
+            let received = match &slots[index] {
+                PendingCapture::Blur { result, .. } => result.try_recv(),
+                PendingCapture::Readback { .. } => {
+                    index += 1;
+                    continue;
+                }
+            };
+            match received {
+                Ok(pixels) => {
+                    if let PendingCapture::Blur { meta, .. } = slots.swap_remove(index) {
+                        landed.push((meta, pixels));
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => index += 1,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    slots.swap_remove(index);
+                    lost = true;
+                }
             }
         }
     });
-    match received {
-        Some(Ok((meta, pixels))) if capture_permitted(state) => {
+    for (meta, pixels) in landed {
+        if capture_permitted(state, &meta.output) {
             install_capture(state, meta, pixels);
         }
-        Some(Err(())) => defer_failed_desktop_capture(state, "blur worker disconnected"),
-        _ => (),
+    }
+    if lost {
+        defer_failed_desktop_capture(state, "blur worker disconnected");
     }
     state.request_redraw();
 }
@@ -1434,16 +1459,21 @@ pub(super) fn schedule_fence_poll(state: &State) {
         smithay::reexports::calloop::timer::Timer::from_duration(FENCE_POLL_INTERVAL),
         |_, (), state| {
             let now = Instant::now();
-            let desktop = PENDING_CAPTURE.with_borrow(|slot| match slot {
-                Some(PendingCapture::Readback { readback, .. }) => Some(readback.poll_state(now)),
-                _ => None,
-            });
+            // Every queued readback is one pending capture (one per output).
+            let (desktop_any, desktop_actionable) =
+                PENDING_CAPTURE.with_borrow(|slots| {
+                    slots.iter().fold((false, false), |(any, actionable), slot| match slot {
+                        PendingCapture::Readback { readback, .. } => (
+                            true,
+                            actionable || readback.poll_state(now) != ReadbackState::Pending,
+                        ),
+                        PendingCapture::Blur { .. } => (any, actionable),
+                    })
+                });
             let dock = super::dock_backdrop::dock_readback_state(now);
-            let actionable = [desktop, dock]
-                .into_iter()
-                .flatten()
-                .any(|status| status != ReadbackState::Pending);
-            if !actionable && (desktop.is_some() || dock.is_some()) {
+            let actionable =
+                desktop_actionable || dock.is_some_and(|status| status != ReadbackState::Pending);
+            if !actionable && (desktop_any || dock.is_some()) {
                 return smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
                     FENCE_POLL_INTERVAL,
                 );
@@ -1462,25 +1492,36 @@ pub(super) fn schedule_fence_poll(state: &State) {
 
 /// Maps a queued readback whose fence has signalled and hands its bytes to the blur worker. The desktop
 /// it replaces stays on screen until the worker's result is installed.
-fn advance_readback(renderer: &mut GlowRenderer, state: &State) {
-    let expired = PENDING_CAPTURE.with_borrow(|slot| match slot {
-        Some(PendingCapture::Readback { readback, .. }) => {
-            readback.poll_state(Instant::now()) == ReadbackState::Expired
-        }
-        _ => false,
+fn advance_readback(renderer: &mut GlowRenderer, state: &State, name: &str) {
+    let now = Instant::now();
+    // The readback this output has in flight, if any: its fence state decides what happens next.
+    let status = PENDING_CAPTURE.with_borrow(|slots| {
+        slots.iter().find_map(|slot| match slot {
+            PendingCapture::Readback { readback, meta } if meta.name == name => {
+                Some(readback.poll_state(now))
+            }
+            _ => None,
+        })
     });
-    if expired {
-        // GlesMapping releases its PBO through Smithay's renderer cleanup queue on drop.
-        cancel_pending_capture();
-        defer_failed_desktop_capture(state, "readback fence expired");
-        return;
+    match status {
+        None => return,
+        Some(ReadbackState::Expired) => {
+            // GlesMapping releases its PBO through Smithay's renderer cleanup queue on drop.
+            cancel_pending_capture(name);
+            defer_failed_desktop_capture(state, "readback fence expired");
+            return;
+        }
+        Some(ReadbackState::Pending) => {
+            schedule_fence_poll(state);
+            return;
+        }
+        Some(ReadbackState::Ready) => {}
     }
-    if PENDING_CAPTURE.with_borrow(|slot| matches!(slot, Some(PendingCapture::Readback { .. }))) {
-        schedule_fence_poll(state);
-    }
-    let taken = PENDING_CAPTURE.with_borrow_mut(|slot| match slot {
-        Some(PendingCapture::Readback { readback, .. }) if readback.ready() => slot.take(),
-        _ => None,
+    let taken = PENDING_CAPTURE.with_borrow_mut(|slots| {
+        let index = slots.iter().position(
+            |slot| matches!(slot, PendingCapture::Readback { meta, .. } if meta.name == name),
+        )?;
+        Some(slots.swap_remove(index))
     });
     let Some(PendingCapture::Readback { readback, mut meta }) = taken else {
         return;
@@ -1497,8 +1538,7 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State) {
         }
         Ok(BlurOutcome::Queued(result)) => {
             meta.cost += started.elapsed();
-            PENDING_CAPTURE
-                .with_borrow_mut(|slot| *slot = Some(PendingCapture::Blur { result, meta }));
+            PENDING_CAPTURE.with_borrow_mut(|slots| slots.push(PendingCapture::Blur { result, meta }));
         }
         Err(error) => defer_failed_desktop_capture(state, error),
     }
@@ -1716,12 +1756,28 @@ pub(super) fn desktop_elements(
     state: &State,
     renderer: &mut GlowRenderer,
     decorations: &mut Decorations,
+    target: &CaptureTarget,
 ) -> Vec<Elem> {
+    let mut out: Vec<Elem> = Vec::new();
+    let scene_target = (!target.primary).then_some((&target.output, target.rect, target.scale));
     // Filtered lazily: the intermediate `items` Vec is gone, one allocation per capture build.
-    let items = crate::scene::front_to_back(state)
-        .into_iter()
-        .filter(|item| captures_for_desktop(capture_role(state, item)));
-    scene_elements(state, renderer, decorations, items, true)
+    scene_elements_with(
+        state,
+        renderer,
+        decorations,
+        true,
+        &mut out,
+        scene_target,
+        |append| {
+            walk_target::<()>(state, target, |item| {
+                if captures_for_desktop(capture_role(state, &item)) {
+                    append(item);
+                }
+                None
+            });
+        },
+    );
+    out
 }
 
 /// Takes the cached capture texture when it matches `dims`. A mismatched slot is cleared, so a
@@ -1764,24 +1820,22 @@ pub(super) fn schedule_desktop_wake(state: &State, wait: Duration) {
 /// and commit, so this checks the desktop cache without importing textures or building
 /// elements. It is a superset of the captured elements: an extra entry only costs one
 /// recapture, never a stale capture.
-fn collect_desktop_stamp(state: &State, out: &mut Vec<DesktopStampEntry>) {
+fn collect_desktop_stamp(state: &State, target: &CaptureTarget, out: &mut Vec<DesktopStampEntry>) {
     use crate::scene::SceneItem;
-    let scale = state.output_scale();
+    let scale = target.scale;
     // Positions count every scene item, consumers included, so they match the consumer walk.
     let mut z = 0u32;
-    crate::scene::walk_front_to_back::<()>(state, |item| {
+    walk_target::<()>(state, target, |item| {
         let this = z;
         z += 1;
         if !captures_for_desktop(capture_role(state, &item)) {
             return None;
         }
         match item {
-            SceneItem::Layer { surface, .. } => {
-                if let Some(geometry) = layer_map_for_output(&state.output).layer_geometry(&surface)
-                {
-                    let origin = physical_point(geometry.loc.x, geometry.loc.y, scale);
-                    collect_tree_stamp(surface.wl_surface(), origin.to_f64(), scale, this, out);
-                }
+            // The walk already reports the layer's layout origin (its geometry on this output).
+            SceneItem::Layer { surface, origin } => {
+                let origin = physical_point(origin.x, origin.y, scale);
+                collect_tree_stamp(surface.wl_surface(), origin.to_f64(), scale, this, out);
             }
             SceneItem::Unmanaged(index) => {
                 if let Some(surface) = state.unmanaged[index].surface.wl_surface() {
@@ -1884,11 +1938,80 @@ thread_local! {
     /// nothing. Only the rect and commit of each entry outlive the frame in `DesktopBackdrop`.
     static DESKTOP_STAMP: std::cell::RefCell<Vec<DesktopStampEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// The desktop capture's damage tracker, kept across captures. With age 0 it always
-    /// damages the whole output, so no damage state carries between captures; only its
-    /// buffers are reused. Keyed by output and size so a hotplug or resize starts clean.
-    static DESKTOP_TRACKER: std::cell::RefCell<Option<DesktopTracker>> =
-        const { std::cell::RefCell::new(None) };
+    /// The desktop captures' damage trackers, one per output, kept across captures. With age 0 each always
+    /// damages the whole output, so no damage state carries between captures; only its buffers are
+    /// reused. Keyed by output and size so a hotplug or resize starts clean.
+    static DESKTOP_TRACKER: std::cell::RefCell<HashMap<String, DesktopTracker>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// The output a desktop capture stands for: its layout rect, scale and physical mode size, and the
+/// scene it is drawn from. The primary keeps the shared scene walk; a secondary walks its own output
+/// and lifts its layer origins, as its own scene build does, so its capture matches what it shows.
+pub(super) struct CaptureTarget {
+    output: smithay::output::Output,
+    name: String,
+    rect: Rect,
+    scale: f64,
+    size: Size<i32, Physical>,
+    primary: bool,
+}
+
+impl CaptureTarget {
+    /// The primary output, captured at the physical `size` the caller renders it at.
+    fn primary(state: &State, size: Size<i32, Physical>) -> Self {
+        Self {
+            output: state.output.clone(),
+            name: state.output.name(),
+            rect: state.output_rect(),
+            scale: state.output_scale(),
+            size,
+            primary: true,
+        }
+    }
+
+    /// A secondary output (or the primary, when it is the one named), at its own scale and mode size.
+    fn on(state: &State, output: &smithay::output::Output) -> Self {
+        Self {
+            output: output.clone(),
+            name: output.name(),
+            rect: state.output_rect_of_handle(output),
+            scale: output.current_scale().fractional_scale(),
+            size: output
+                .current_mode()
+                .map_or_else(|| state.physical_output_size(), |mode| mode.size),
+            primary: *output == state.output,
+        }
+    }
+
+    /// Layout-space physical origin of the capture: texel (0, 0) of its stored pixels.
+    fn origin(&self) -> Point<i32, Physical> {
+        capture_origin(self.rect, self.scale)
+    }
+}
+
+/// Visits the scene items a capture of `target` is drawn from, front to back. The primary uses the
+/// shared walk. A secondary walks its own output with layer origins lifted to layout space, the same
+/// lift `build_elements_on_output` applies to that output's scene.
+fn walk_target<T>(
+    state: &State,
+    target: &CaptureTarget,
+    mut visit: impl FnMut(crate::scene::SceneItem) -> Option<T>,
+) -> Option<T> {
+    if target.primary {
+        return crate::scene::walk_front_to_back(state, visit);
+    }
+    let rect = target.rect;
+    crate::scene::walk_front_to_back_on(state, &target.output, move |item| {
+        let item = match item {
+            crate::scene::SceneItem::Layer { surface, origin } => crate::scene::SceneItem::Layer {
+                surface,
+                origin: layer_origin_on_layout(origin, rect),
+            },
+            other => other,
+        };
+        visit(item)
+    })
 }
 
 /// Blur kernel reach in output physical pixels on an output at `scale`, for the largest blur (100%).
@@ -1935,12 +2058,13 @@ pub(super) fn titlebar_reads_desktop(alpha: u8, flat: bool) -> bool {
 /// made its own hover damage invalidate the desktop capture on every commit. A managed window's
 /// client area is likewise not sampled by its titlebar, which sits above it, so only the bar rect
 /// is listed. A desktop commit outside all these regions changes no pixel any consumer shows.
-fn desktop_consumer_regions(state: &State, size: Size<i32, Physical>, regions: &mut Vec<Sampler>) {
+fn desktop_consumer_regions(state: &State, target: &CaptureTarget, regions: &mut Vec<Sampler>) {
     use crate::scene::SceneItem;
-    let scale = state.output_scale();
-    // The capture is one output-sized texture: a sampled rect wholly outside it is never
-    // read, so listing it only turned unrelated damage there into a false recapture.
-    let output = Rectangle::<i32, Physical>::new((0, 0).into(), size);
+    let scale = target.scale;
+    // The capture is one texture covering its own output. A sampled rect wholly outside it is never
+    // read, so listing it only turned unrelated damage there into a false recapture. Layout-space: the
+    // output sits at its own origin, not at (0, 0).
+    let output = capture_bounds(target.rect, scale, target.size);
     let push_sampled = |rect: Rect, z: u32, regions: &mut Vec<Sampler>| {
         if let Some(clipped) =
             sampled_region(client_backdrop_rect(rect, scale), scale).intersection(output)
@@ -1956,7 +2080,7 @@ fn desktop_consumer_regions(state: &State, size: Size<i32, Physical>, regions: &
     // Each reader carries its scene position, from the same front-to-back walk the stamp uses, so a
     // surface above a reader can never dirty what the reader shows.
     let mut z = 0u32;
-    crate::scene::walk_front_to_back::<()>(state, |item| {
+    walk_target::<()>(state, target, |item| {
         let this = z;
         z += 1;
         match item {
@@ -2006,56 +2130,85 @@ pub(crate) fn refresh_desktop_backdrop(
     renderer: &mut GlowRenderer,
     size: Size<i32, Physical>,
 ) -> Result<(), Box<dyn Error>> {
+    refresh_capture(state, renderer, &CaptureTarget::primary(state, size))
+}
+
+/// [`refresh_desktop_backdrop`] for a secondary output: its own capture, rendered from its own scene at
+/// its own scale. An output with no translucent reader keeps no capture and costs nothing here.
+pub(crate) fn refresh_output_backdrop(
+    state: &State,
+    renderer: &mut GlowRenderer,
+    output: &smithay::output::Output,
+) -> Result<(), Box<dyn Error>> {
+    refresh_capture(state, renderer, &CaptureTarget::on(state, output))
+}
+
+/// Captures and blurs the desktop of one output when its cached capture is missing, its size changed, or
+/// desktop-layer damage reaches a region one of its consumers shows. Each output has its own capture slot,
+/// its own readback and its own consumers, so a secondary output never reads the primary's pixels.
+fn refresh_capture(
+    state: &State,
+    renderer: &mut GlowRenderer,
+    target: &CaptureTarget,
+) -> Result<(), Box<dyn Error>> {
+    let name = target.name.as_str();
     // The blur only shows under window chrome and override-redirect surfaces, so a desktop with no
     // such reader drops the capture instead of recapturing. A locked session, flat glass (no
     // translucent material) and an opaque fullscreen cover all leave the capture without a reader.
-    if !capture_permitted(state) {
-        cancel_pending_capture();
-        state.decorations.borrow_mut().drop_desktop();
+    if !capture_permitted(state, &target.output) {
+        cancel_pending_capture(name);
+        state.decorations.borrow_mut().drop_desktop(name);
         return Ok(());
     }
     let mut clock = PhaseClock::start();
-    let dims = (size.w.max(1) as usize, size.h.max(1) as usize);
+    let dims = (
+        target.size.w.max(1) as usize,
+        target.size.h.max(1) as usize,
+    );
     if !can_reduce_gpu(dims) {
         // There is no complete reduction block. Drop a differently sized backing and
         // let the normal unblurred surface render until the output grows again.
-        cancel_pending_capture();
-        state.decorations.borrow_mut().drop_desktop();
+        cancel_pending_capture(name);
+        state.decorations.borrow_mut().drop_desktop(name);
         return Ok(());
     }
-    let scale = state.output_scale();
+    let scale = target.scale;
+    let origin = target.origin();
     let blur_percent = DESKTOP_BLUR_PERCENT.load(std::sync::atomic::Ordering::Relaxed);
     // A capture in flight for another size or setting would not fit the output: drop it.
-    let stale = PENDING_CAPTURE.with_borrow(|slot| {
-        slot.as_ref().is_some_and(|pending| {
+    let stale = PENDING_CAPTURE.with_borrow(|slots| {
+        slots.iter().any(|pending| {
             let meta = pending.meta();
-            meta.dims != dims
-                || meta.scale.to_bits() != scale.to_bits()
-                || meta.blur_percent != blur_percent
+            meta.name == name
+                && (meta.dims != dims
+                    || meta.origin != origin
+                    || meta.scale.to_bits() != scale.to_bits()
+                    || meta.blur_percent != blur_percent)
         })
     });
     if stale {
-        cancel_pending_capture();
+        cancel_pending_capture(name);
     }
-    advance_readback(renderer, state);
+    advance_readback(renderer, state, name);
     // The cache check comes first: building elements imports textures and allocates, and a
     // steady frame only needs to compare a stamp.
     let cached = DESKTOP_CONSUMERS.with(|consumers| {
         let mut consumer_regions = consumers.borrow_mut();
         consumer_regions.clear();
-        desktop_consumer_regions(state, size, &mut consumer_regions);
+        desktop_consumer_regions(state, target, &mut consumer_regions);
         let cached = if consumer_regions.is_empty() {
             None
         } else {
             Some(DESKTOP_STAMP.with(|slot| {
                 let mut stamp = slot.borrow_mut();
                 stamp.clear();
-                collect_desktop_stamp(state, &mut stamp);
+                collect_desktop_stamp(state, target, &mut stamp);
                 let mut decorations = state.decorations.borrow_mut();
-                let Some(desktop) = decorations.desktop.as_mut() else {
+                let Some(desktop) = decorations.desktops.get_mut(name) else {
                     return false;
                 };
                 if (desktop.width, desktop.height) != dims
+                    || desktop.origin != origin
                     || !desktop
                         .pending_damage
                         .capture_key_matches(scale, blur_percent)
@@ -2092,19 +2245,19 @@ pub(crate) fn refresh_desktop_backdrop(
         cached
     });
     let Some(cached) = cached else {
-        cancel_pending_capture();
-        state.decorations.borrow_mut().drop_desktop();
+        cancel_pending_capture(name);
+        state.decorations.borrow_mut().drop_desktop(name);
         return Ok(());
     };
     clock.split("commits");
     if cached {
         // The desktop on screen matches the scene again, so a capture still in flight would only
         // replace it with an older picture.
-        cancel_pending_capture();
+        cancel_pending_capture(name);
         return Ok(());
     }
-    // A capture is already in flight. The stale desktop stays on screen until it lands.
-    if PENDING_CAPTURE.with_borrow(Option::is_some) {
+    // A capture is already in flight for this output. The stale desktop stays on screen until it lands.
+    if pending_for(name) {
         return Ok(());
     }
     if capture_retry_wait(Instant::now()).is_some() || desktop_retry_wait(Instant::now()).is_some()
@@ -2115,13 +2268,12 @@ pub(crate) fn refresh_desktop_backdrop(
     let wait = state
         .decorations
         .borrow()
-        .recapture_wait(dims, Instant::now());
+        .recapture_wait(name, dims, Instant::now());
     if let Some(wait) = wait {
         schedule_desktop_wake(state, wait);
         return Ok(());
     }
-    if let Err(error) = start_capture(renderer, state, size, dims, scale, blur_percent, &mut clock)
-    {
+    if let Err(error) = start_capture(renderer, state, target, dims, blur_percent, &mut clock) {
         defer_failed_desktop_capture(state, error);
     }
     clock.report(dims.1);
@@ -2133,42 +2285,56 @@ pub(crate) fn refresh_desktop_backdrop(
 fn start_capture(
     renderer: &mut GlowRenderer,
     state: &State,
-    size: Size<i32, Physical>,
+    target: &CaptureTarget,
     dims: (usize, usize),
-    scale: f64,
     blur_percent: u8,
     clock: &mut PhaseClock,
 ) -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
-    let elements = {
+    let name = target.name.as_str();
+    // The scene is in layout space, so it is shifted by the output's origin: the texture is that output,
+    // and texel (0, 0) is its top-left. Same relocation the DRM path applies per output.
+    let origin = target.origin();
+    let elements: Vec<RelocateRenderElement<Elem>> = {
         let mut decorations = state.decorations.borrow_mut();
-        desktop_elements(state, renderer, &mut decorations)
-    };
+        desktop_elements(state, renderer, &mut decorations, target)
+    }
+    .into_iter()
+    .map(|element| {
+        RelocateRenderElement::from_element(
+            element,
+            (-origin.x, -origin.y),
+            Relocate::Relative,
+        )
+    })
+    .collect();
     clock.split("elements");
+    let size = target.size;
     let buffer_size: Size<i32, Buffer> = Size::from((size.w, size.h));
-    let reused = take_scratch(&mut state.decorations.borrow_mut().scratch, dims);
+    let mut scratch = state.decorations.borrow_mut().scratch.remove(name);
+    let reused = take_scratch(&mut scratch, dims);
     let mut texture: GlesTexture = match reused {
         Some(texture) => texture,
         None => renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?,
     };
     clock.split("texture");
-    let mut tracker = DESKTOP_TRACKER.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        match slot.take() {
-            Some((tracked, output, tracker)) if tracked == dims && output == state.output => {
+    let mut tracker = DESKTOP_TRACKER.with(|slots| {
+        let mut slots = slots.borrow_mut();
+        match slots.remove(name) {
+            Some((tracked, output, tracker)) if tracked == dims && output == target.output => {
                 tracker
             }
             // Sized to the bound texture (`size`), not the output mode, so the whole target repaints.
             _ => OutputDamageTracker::new(
                 size,
-                state.output.current_scale().fractional_scale(),
-                state.output.current_transform(),
+                target.output.current_scale().fractional_scale(),
+                target.output.current_transform(),
             ),
         }
     });
     {
-        let mut target = renderer.bind(&mut texture)?;
-        let rendered = tracker.render_output(renderer, &mut target, 0, &elements, CLEAR)?;
+        let mut bound = renderer.bind(&mut texture)?;
+        let rendered = tracker.render_output(renderer, &mut bound, 0, &elements, CLEAR)?;
         clock.gpu_wait(&rendered.sync);
     }
     clock.split("render");
@@ -2179,28 +2345,37 @@ fn start_capture(
             .map(|entry| (entry.rect, entry.commit))
             .collect()
     });
-    DESKTOP_TRACKER.with(|slot| {
-        *slot.borrow_mut() = Some((dims, state.output.clone(), tracker));
+    DESKTOP_TRACKER.with(|slots| {
+        slots
+            .borrow_mut()
+            .insert(name.to_owned(), (dims, target.output.clone(), tracker));
     });
     let mut meta = CaptureMeta {
+        name: name.to_owned(),
+        output: target.output.clone(),
         dims,
-        scale,
+        scale: target.scale,
+        origin,
         blur_percent,
         commits,
         cost: Duration::ZERO,
     };
     let readback = issue_reduced_gpu(renderer, &mut texture, dims);
     // GL orders queued readbacks ahead of later renders into this texture.
-    state.decorations.borrow_mut().scratch = Some((dims, texture));
+    state
+        .decorations
+        .borrow_mut()
+        .scratch
+        .insert(name.to_owned(), (dims, texture));
     match readback {
         Ok(readback) => {
             meta.cost = started.elapsed();
             let ready = readback.ready();
-            PENDING_CAPTURE.with_borrow_mut(|slot| {
-                *slot = Some(PendingCapture::Readback { readback, meta });
+            PENDING_CAPTURE.with_borrow_mut(|slots| {
+                slots.push(PendingCapture::Readback { readback, meta });
             });
             if ready {
-                advance_readback(renderer, state);
+                advance_readback(renderer, state, name);
             } else {
                 schedule_fence_poll(state);
             }

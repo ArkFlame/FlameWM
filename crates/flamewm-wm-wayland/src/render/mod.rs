@@ -51,7 +51,7 @@ pub(crate) mod multi_gpu;
 #[cfg(feature = "multi-gpu")]
 pub(crate) fn offload_scene_safe(state: &crate::state::State) -> bool {
     let decorations = state.decorations.borrow();
-    decorations.desktop.is_none()
+    decorations.desktops.is_empty()
         && decorations.surfaces.is_empty()
         && decorations.docks.is_empty()
         && decorations.rings.is_empty()
@@ -376,19 +376,16 @@ pub(crate) fn glass_flat() -> bool {
     GLASS_FLAT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Exact blue-light veil key for the winit scene cache: the intensity plus the
-/// veil-suppressed flag, in disjoint lanes so the packing is injective. The veil element's
+/// Exact blue-light veil key for the primary scene cache: intensity and veil presence.
 /// colour is a pure function of the intensity (`flamewm_api::blue_light::overlay_rgba`), and
 /// the settings mirror writes the intensity straight into `State` with no model-revision or
 /// stamp-generation bump, so the reuse gate compares this key exactly (the `flat` backstop
 /// precedent) instead of trusting that every write also funnels through `scene_dirty`.
 ///
-/// The intensity (`u8` today) occupies the low lane and the suppressed flag sits at bit 32,
-/// so no intensity bit can ever alias the flag: an `OR` at bit 8 would be invisible whenever
-/// the intensity itself had bit 8 set.
+/// The intensity and presence flag occupy disjoint lanes.
 fn blue_light_stamp(state: &State) -> u64 {
     u64::from(state.blue_light_intensity)
-        | if state.blue_light_veil_suppressed {
+        | if state.blue_light_veil_for(&state.output) {
             1u64 << 32
         } else {
             0
@@ -453,6 +450,39 @@ pub(crate) fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Phy
     let origin = physical_point(rect.x, rect.y, scale);
     let end = physical_point(rect.x + rect.w, rect.y + rect.h, scale);
     Rectangle::new(origin, (end.x - origin.x, end.y - origin.y).into())
+}
+
+/// Layout-space physical origin of the desktop capture: the primary output's top-left. The capture
+/// texture is one primary-sized frame, so a layout-space device point minus this origin is a texel
+/// of it. It is the same origin the scene is relocated by when the capture is rendered
+/// (`backdrop::start_capture`), so the two always agree.
+pub(crate) fn capture_origin(primary: Rect, scale: f64) -> Point<i32, Physical> {
+    physical_point(primary.x, primary.y, scale)
+}
+
+/// Layout-space physical rect the desktop capture covers: the primary output, `size` physical px.
+/// A consumer rect outside it has no texel to read.
+pub(crate) fn capture_bounds(
+    primary: Rect,
+    scale: f64,
+    size: Size<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    Rectangle::new(capture_origin(primary, scale), size)
+}
+
+/// Device rect of a layout-space logical `rect` in the desktop capture's texel frame (see
+/// [`capture_origin`]). A rect on another output lands outside the primary-sized capture.
+pub(crate) fn capture_local_rect(
+    rect: Rect,
+    primary: Rect,
+    scale: f64,
+) -> Rectangle<i32, Physical> {
+    let device = client_backdrop_rect(rect, scale);
+    let origin = capture_origin(primary, scale);
+    Rectangle::new(
+        (device.loc.x - origin.x, device.loc.y - origin.y).into(),
+        device.size,
+    )
 }
 
 /// The extent the frame body covers: the client's committed size when it is smaller than the
@@ -1325,21 +1355,6 @@ fn marquee_slot_at(item: &crate::scene::SceneItem, state: &State) -> bool {
     }
 }
 
-/// Elements for `items` in front-to-back order. `capture` builds the scene under a Dock backdrop:
-/// it produces no backdrop elements, so a translucent surface never captures another one.
-/// Owned result for callers that cannot append into an existing buffer.
-fn scene_elements(
-    state: &State,
-    renderer: &mut GlowRenderer,
-    decorations: &mut Decorations,
-    items: impl IntoIterator<Item = crate::scene::SceneItem>,
-    capture: bool,
-) -> Vec<Elem> {
-    let mut out: Vec<Elem> = Vec::new();
-    scene_elements_into(state, renderer, decorations, items, capture, &mut out);
-    out
-}
-
 /// Largest element capacity kept in the pooled scene buffer; a bigger one is dropped on return so a
 /// one-off dense scene does not pin its allocation for the rest of the session.
 const MAX_SCENE_BUFFER_CAPACITY: usize = 256;
@@ -1479,6 +1494,53 @@ fn scene_elements_walk_into(
     });
 }
 
+/// Add the veil before scene traversal, preserving the existing cursor prefix.
+/// Smithay expects front-to-back element order.
+fn append_blue_light_veil<T>(out: &mut Vec<T>, veil: Option<T>) {
+    out.extend(veil);
+}
+
+/// Smithay solid colors use premultiplied RGBA.
+fn blue_light_color(intensity: u8) -> [f32; 4] {
+    let [red, green, blue, alpha] = flamewm_api::blue_light::overlay_rgba(intensity);
+    [red * alpha, green * alpha, blue * alpha, alpha]
+}
+
+#[cfg(test)]
+mod blue_light_order_tests {
+    use super::{append_blue_light_veil, blue_light_color};
+
+    #[test]
+    fn veil_color_is_premultiplied_for_smithay() {
+        assert_eq!(blue_light_color(0), [0.0; 4]);
+        for intensity in [1, 40, 50, 100] {
+            let [r, g, b, a] = blue_light_color(intensity);
+            let [red, green, blue, alpha] = flamewm_api::blue_light::overlay_rgba(intensity);
+            assert_eq!(a, alpha);
+            assert!((r - red * alpha).abs() < f32::EPSILON);
+            assert!((g - green * alpha).abs() < f32::EPSILON);
+            assert!((b - blue * alpha).abs() < f32::EPSILON);
+            assert!(r <= a && g <= a && b <= a);
+        }
+    }
+
+    #[test]
+    fn veil_precedes_opaque_windows_and_preserves_cursor() {
+        let mut scene = vec!["cursor"];
+        append_blue_light_veil(&mut scene, Some("veil"));
+        scene.extend(["window", "wallpaper"]);
+        assert_eq!(scene, ["cursor", "veil", "window", "wallpaper"]);
+    }
+
+    #[test]
+    fn hardware_or_capture_scene_has_no_software_veil() {
+        let mut scene = vec!["cursor"];
+        append_blue_light_veil(&mut scene, None);
+        scene.extend(["window", "wallpaper"]);
+        assert_eq!(scene, ["cursor", "window", "wallpaper"]);
+    }
+}
+
 /// Shared element body. `walk` drives one append callback either from an owned item list (capture)
 /// or from the scene visitor (paint); both paths therefore emit identical elements in identical order.
 fn scene_elements_with(
@@ -1493,8 +1555,9 @@ fn scene_elements_with(
     use crate::scene::SceneItem;
 
     let scale = target.map_or_else(|| state.output_scale(), |(_, _, scale)| scale);
-    // Captured backdrop textures currently belong to the primary output. Never sample them
-    // in a secondary scene: the primary's pixels and scale do not describe this output.
+    // Docks and window backdrops sample the primary-only dock pipeline, so only the primary's scene
+    // reads them. Titlebars and popup tiles sample their own output's desktop capture (see
+    // `Decorations::desktops`), so every output's scene reads those.
     let sampled_backdrops = target.is_none();
     let mut hovered_button = None;
     // Physical area this output shows. A managed window whose whole frame misses it (another
@@ -1504,6 +1567,43 @@ fn scene_elements_with(
         target.map_or_else(|| state.output_rect(), |(_, rect, _)| rect),
         scale,
     );
+    let output = target.map_or(&state.output, |(output, _, _)| output);
+    // The capture this scene's translucent tiles sample: named by its output, absent while capturing
+    // (a capture never samples a capture).
+    let backdrop_name = (!capture).then(|| output.name());
+    let veil = if !capture && state.blue_light_veil_for(output) {
+        let size = output
+            .current_mode()
+            .map_or_else(|| state.physical_output_size(), |mode| mode.size);
+        Some(Elem::Solid(stable_solid(
+            SolidKey::BlueLight(output.name(), size.w, size.h),
+            Rectangle::new(visible.loc, (size.w, size.h).into()),
+            blue_light_color(state.blue_light_intensity),
+        )))
+    } else {
+        None
+    };
+    append_blue_light_veil(out, veil);
+    // An output whose gamma table cannot carry its brightness gain dims through a black overlay at
+    // (100 - level)%. It sits beside the blue veil, in front of the windows it dims. The store check
+    // keeps the name lookup off the frame when no output is dimmed.
+    let dim = if !capture && state.output_brightness.any_veil_dim() {
+        let connector = output.name();
+        let percent = state.output_brightness.veil_dim_percent(&connector);
+        (percent > 0).then(|| {
+            let size = output
+                .current_mode()
+                .map_or_else(|| state.physical_output_size(), |mode| mode.size);
+            Elem::Solid(stable_solid(
+                SolidKey::VeilDim(connector, size.w, size.h),
+                Rectangle::new(visible.loc, (size.w, size.h).into()),
+                [0.0, 0.0, 0.0, f32::from(percent) / 100.0],
+            ))
+        })
+    } else {
+        None
+    };
+    out.extend(dim);
     // Opaque areas already drawn in front of the current item. The traversal is front to back, so
     // a window whose frame fits inside one of these is fully hidden and needs no element work.
     // The bounded buffer is reused across frames: clearing keeps its capacity, and the list is
@@ -1650,11 +1750,13 @@ fn scene_elements_with(
                             );
                             match unmanaged_backdrop_tile(
                                 entry.below,
-                                capture || !sampled_backdrops,
+                                capture,
                                 glass_flat(),
                                 entry.strut.is_some(),
                                 radius,
                             ) {
+                                // Docks are primary-only: a secondary scene leaves its strip unblurred.
+                                BackdropTile::Dock if !sampled_backdrops => {}
                                 BackdropTile::Dock => {
                                     // The blurred scene is only needed under the bar, not the strip.
                                     let bar = entry.visible_rect();
@@ -1673,12 +1775,15 @@ fn scene_elements_with(
                                     ));
                                 }
                                 BackdropTile::Popup(radius) => {
-                                    popup_tiles.extend(decorations.surface_backdrop(
-                                        renderer,
-                                        rect,
-                                        scale,
-                                        u32::from(radius),
-                                    ));
+                                    if let Some(name) = backdrop_name.as_deref() {
+                                        popup_tiles.extend(decorations.surface_backdrop(
+                                            renderer,
+                                            name,
+                                            rect,
+                                            scale,
+                                            u32::from(radius),
+                                        ));
+                                    }
                                 }
                                 BackdropTile::None => {}
                             }
@@ -1840,11 +1945,11 @@ fn scene_elements_with(
                             }
                             // The blurred desktop goes beneath the bar (front-to-back order: after it).
                             // Never while capturing: the backdrop would sample the previous capture into itself.
-                            if let Some(backdrop) = (!capture && sampled_backdrops)
-                                .then(|| {
-                                    decorations.titlebar_backdrop(renderer, id, titlebar, scale)
+                            if let Some(backdrop) = backdrop_name
+                                .as_deref()
+                                .and_then(|name| {
+                                    decorations.titlebar_backdrop(renderer, name, id, titlebar, scale)
                                 })
-                                .flatten()
                             {
                                 out.push(backdrop);
                             }
@@ -1862,39 +1967,6 @@ fn scene_elements_with(
             out.append(&mut *popup_tiles);
             if marquee_pending {
                 marquee_elements(renderer, out);
-            }
-            let size = target
-                .and_then(|(output, _, _)| output.current_mode().map(|mode| mode.size))
-                .unwrap_or_else(|| state.physical_output_size());
-            if state.blue_light_intensity > 0 && !state.blue_light_veil_suppressed {
-                // The amber veil covers the whole output and sits last, so it warms every layer the
-                // compositor draws, including docks and XWayland clients. This is the Wayland stand-in for
-                // the X11 gamma ramp: Smithay exposes no DRM gamma, and an overlay is the only honest
-                // cross-backend option (see `flamewm_api::blue_light::overlay_rgba`).
-                out.push(Elem::Solid(stable_solid(
-                    SolidKey::BlueLight(
-                        target.map_or_else(|| state.output.name(), |(output, _, _)| output.name()),
-                        size.w,
-                        size.h,
-                    ),
-                    Rectangle::new(visible.loc, (size.w, size.h).into()),
-                    flamewm_api::blue_light::overlay_rgba(state.blue_light_intensity),
-                )));
-            }
-            // An output whose gamma table cannot carry its brightness gain dims through a black
-            // overlay at (100 - level)%, so the frame scales by level/100 on that output only.
-            // The store check keeps the name lookup off the frame when no output is dimmed.
-            if state.output_brightness.any_veil_dim() {
-                let connector =
-                    target.map_or_else(|| state.output.name(), |(output, _, _)| output.name());
-                let dim = state.output_brightness.veil_dim_percent(&connector);
-                if dim > 0 {
-                    out.push(Elem::Solid(stable_solid(
-                        SolidKey::VeilDim(connector, size.w, size.h),
-                        Rectangle::new(visible.loc, (size.w, size.h).into()),
-                        [0.0, 0.0, 0.0, f32::from(dim) / 100.0],
-                    )));
-                }
             }
         });
     });
@@ -3770,5 +3842,7 @@ mod callback_scratch_tests {
     }
 }
 
+#[cfg(test)]
+mod capture_frame_tests;
 #[cfg(test)]
 mod surface_backdrop_tests;

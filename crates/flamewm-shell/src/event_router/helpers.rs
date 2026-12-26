@@ -57,6 +57,12 @@ pub(super) fn slot_of(action: &str, prefix: &str) -> Option<usize> {
         .and_then(|slot| slot.checked_sub(1))
 }
 
+/// Secondary clicks use the pager's one-based cell ID, which the workspace
+/// topology resolves to a workspace index when opening the menu.
+pub(super) fn workspace_cell_for_secondary_action(action: &str) -> Option<usize> {
+    flamewm_shell::taskbar::workspaces::cell_from_action(action).filter(|cell| *cell > 0)
+}
+
 /// A release keeps the press-captured task target while a drag owns it; a
 /// release inside a task slot also keeps it for the click path.
 pub(super) fn release_keeps_task_press(

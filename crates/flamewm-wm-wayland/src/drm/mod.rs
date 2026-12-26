@@ -262,6 +262,31 @@ fn dirty_scope(redraw: bool, scene_dirty: bool, cached: bool, pending: bool) -> 
     DirtyScope::Cursor
 }
 
+/// A global effect changes pixels on every output, regardless of a concurrent
+/// window-local damage rectangle.
+fn paint_damage_with_global_effect(
+    global: bool,
+    damage: Option<crate::state::SceneDamage>,
+) -> Option<crate::state::SceneDamage> {
+    if global { None } else { damage }
+}
+
+#[cfg(test)]
+mod global_effect_damage_tests {
+    use super::paint_damage_with_global_effect;
+    use crate::state::{SceneDamage, scene_owed_to_output};
+
+    #[test]
+    fn global_effect_cannot_be_limited_to_one_output() {
+        let damage = Some(SceneDamage::Rect((10, 10, 20, 20)));
+        let global = paint_damage_with_global_effect(true, damage);
+        assert!(scene_owed_to_output(true, global, (0, 0, 100, 100)));
+        assert!(scene_owed_to_output(true, global, (100, 0, 100, 100)));
+        let local = paint_damage_with_global_effect(false, damage);
+        assert!(!scene_owed_to_output(true, local, (100, 0, 100, 100)));
+    }
+}
+
 /// Splits queued screencopy copies into those an awake output can still serve and those whose output is
 /// asleep. No paint draws a dark output, so a copy for one would park until its wake. The second list is
 /// failed by the caller through `screencopy::fail`, the same path a locked session takes.
@@ -1204,10 +1229,8 @@ fn scanout_candidate(
         ),
         unfiltered: state.colour_filter == crate::colour_filter::ColourFilter::None
             && state.zoom_level <= ZOOM_LEVEL_MIN,
-        // The veil is one shared scene element drawn over every output unless every warm output is on
-        // its hardware table. A per-output table flag alone would leave the veil over this output, so
-        // scanout is gated on the shared veil state.
-        blue_light_off: state.blue_light_intensity == 0 || state.blue_light_veil_suppressed,
+        // Hardware gamma also applies to direct scanout; a software veil does not.
+        blue_light_off: !state.blue_light_veil_for(output),
         no_switcher_overlay: !switcher_over_surface,
         // A software pointer is a scene element (`CursorPath::Software`), so it blocks scanout only while it
         // is actually drawn on this output. The hardware plane and a hidden pointer both leave the buffer clean.
@@ -1931,7 +1954,7 @@ impl SceneCache {
 /// revision, which moves on every level or gamma-routing change behind the overlay dim.
 fn drm_blue_light_stamp(state: &State) -> u64 {
     u64::from(state.blue_light_intensity)
-        | if state.blue_light_veil_suppressed {
+        | if state.blue_light_veil_for(&state.output) {
             1u64 << 32
         } else {
             0
@@ -2976,13 +2999,9 @@ impl Drm {
         if fail_pending_when_gated(gate, || state.fail_pending_dmabufs())
             || self.surfaces.is_empty()
         {
-            // No output is painted, so no output can be on the hardware table with the veil dropped.
-            // A true-to-false flip here is invisible to the next paint's `veil_changed` compare
-            // when the recomputed value is also false, so owe that paint a scene rebuild (and
-            // bump the stamp generation, mirroring the mirror intensity write) instead of
-            // letting it trust the veil-free cached scene.
-            if state.blue_light_veil_suppressed {
-                state.blue_light_veil_suppressed = false;
+            // Rebuild the scene after resuming, when hardware tables may have been reset.
+            if !state.blue_light_lut_outputs.is_empty() {
+                state.blue_light_lut_outputs.clear();
                 state.bump_stamp_generation();
                 state.request_paint();
             }
@@ -3031,10 +3050,16 @@ impl Drm {
         sync::drain_pending_sources(&self.handle, state);
         // Temporary-mode lease requests from the focus and fullscreen paths (G19), default-off.
         self.apply_mode_leases(state);
-        // Blue-light path per output (V16-121 stage 3), settled before any element is built. The
-        // veil is one shared scene element, so it is suppressed only when every warm output is on
-        // the hardware table.
-        let mut every_warm_output_on_lut = true;
+        // Settle the hardware path before building each output's scene. An output with a
+        // working LUT must never also receive the software veil used by another output.
+        let mut veil_changed = false;
+        let previous_count = state.blue_light_lut_outputs.len();
+        state.blue_light_lut_outputs.retain(|output| {
+            self.surfaces
+                .iter()
+                .any(|surface| &surface.output == output)
+        });
+        veil_changed |= previous_count != state.blue_light_lut_outputs.len();
         for out in &mut self.surfaces {
             // A failed write stays failed until a rescan or resume resets the state: clearing it
             // here retried on every paint and flooded the CRTC with commits (EBUSY stalls).
@@ -3047,33 +3072,34 @@ impl Drm {
                 state.blue_light_intensity,
                 gain,
             ) == gamma::BlueLightPath::Lut;
-            every_warm_output_on_lut &= out.blue_light_lut;
+            let index = state
+                .blue_light_lut_outputs
+                .iter()
+                .position(|output| output == &out.output);
+            match (state.blue_light_intensity > 0 && out.blue_light_lut, index) {
+                (true, None) => {
+                    state.blue_light_lut_outputs.push(out.output.clone());
+                    veil_changed = true;
+                }
+                (false, Some(index)) => {
+                    state.blue_light_lut_outputs.swap_remove(index);
+                    veil_changed = true;
+                }
+                _ => {}
+            }
             // An output whose table does not carry its gain gets the overlay dim instead.
             state
                 .output_brightness
                 .record_lut(&out.output.name(), out.blue_light_lut);
         }
-        let veil_suppressed =
-            state.blue_light_intensity > 0 && !self.surfaces.is_empty() && every_warm_output_on_lut;
-        let veil_changed = veil_suppressed != state.blue_light_veil_suppressed;
         if veil_changed {
-            state.blue_light_veil_suppressed = veil_suppressed;
-            // The suppressed flag is a lane of the cached scene's veil. Bump like the mirror
-            // intensity write so the generation fast path cannot skip the exact compare (which
-            // now rows the whole packed stamp, intensity included); `veil_changed` also sets
-            // `scene_dirty` below, and the fast-path filter there refuses the pixel splice.
+            // Invalidate cached scenes when an output changes between LUT and veil.
             state.bump_stamp_generation();
+            // Preserve full damage if every output is deferred and the scene is re-owed.
+            state.request_paint();
         }
-        // The cached scene's packed veil stamp against the state just settled: true on a flip
-        // paint, on any intensity write, and on every paced retry until a build lands, so the
-        // defer path below cannot draw the stale veil while its debt is re-owed with
-        // `veil_changed` already false. An intensity step on the same suppressed lane sets
-        // this too: the cached veil element's colour is baked from the build-time intensity,
-        // so a same-lane step is stale as well (the V25-02z gap). The intensity itself has no
-        // per-frame cadence: `resolve_at` is binary (configured intensity inside the schedule
-        // window, 0 outside, no interpolation) at minute granularity, re-evaluated on control
-        // bus turns and written only on change, so stamp changes arrive at most at the two
-        // daily schedule boundaries plus explicit user settings changes (V25-02y).
+        // The cached primary scene must also be rebuilt on intensity changes, including
+        // changes that occur while a paced rebuild is still pending.
         let veil_stale = self
             .scene
             .as_ref()
@@ -3166,11 +3192,10 @@ impl Drm {
         let dirty = owes_frames(redraw, scene_dirty);
         // The bounded damage of that scene paint. A scrub is a whole-scene refresh, so it keeps `None`
         // (every output owed). Read right after `take_scene_dirty`, which is what fills it.
-        let scene_damage = if state.snap_preview.scrub_owed() {
-            None
-        } else {
-            state.paint_scene_damage()
-        };
+        let scene_damage = paint_damage_with_global_effect(
+            state.snap_preview.scrub_owed() || veil_changed || veil_stale,
+            state.paint_scene_damage(),
+        );
         // Game fast path candidate: a pixel-only request for a window whose client run the cached scene holds,
         // with every gate open, and whose rect overlaps an output. The final decision is made where the cached
         // scene is taken; a fallback wakes every output, so skipping an output here never hides a frame.
@@ -3348,7 +3373,9 @@ impl Drm {
             let out_rect = (output_rect.x, output_rect.y, output_rect.w, output_rect.h);
             let scene_skip =
                 scene_dirty && !crate::state::scene_owed_to_output(true, scene_damage, out_rect);
-            if scene_skip && !affected && !owed {
+            // An output may still owe an earlier global effect while its previous
+            // flip is in flight. A later bounded paint must not clear that debt.
+            if scene_skip && !affected && !owed && !out.frames.dirty {
                 // An output that waits on a deferred or watched frame keeps its owed repaint: its
                 // retry or fence timer plans from `dirty`, so clearing it here would strand that frame.
                 // UNBUILT (V18): static fix from the frame-lifecycle scout.
@@ -3704,6 +3731,21 @@ impl Drm {
                             flamewm_api::diag_eprintln!(
                                 "flamewm-wayland: desktop backdrop failed: {error}"
                             );
+                        }
+                        // Each secondary output has its own capture, drawn from its own scene in the
+                        // draw pass. Outputs with no translucent reader drop theirs and cost nothing.
+                        for out in &self.surfaces {
+                            if out.output == state.output {
+                                continue;
+                            }
+                            if let Err(error) =
+                                render::refresh_output_backdrop(state, &mut self.renderer, &out.output)
+                            {
+                                flamewm_api::diag_eprintln!(
+                                    "flamewm-wayland: desktop backdrop failed on {}: {error}",
+                                    out.output.name()
+                                );
+                            }
                         }
                         if let Err(error) =
                             render::refresh_dock_backdrops(state, &mut self.renderer)
