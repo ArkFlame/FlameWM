@@ -110,6 +110,7 @@ mod tests {
         "display-selected-title",
         "display-selected-resolution",
         "display-scale-value",
+        "display-brightness-value",
         "icon-theme-selected-name",
         "selection-opacity-value",
         "snap-opacity-value",

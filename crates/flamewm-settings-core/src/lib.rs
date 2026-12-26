@@ -7,6 +7,9 @@ use flamewm_api::display::{DisplayMode, DisplaySnapshot, OutputPlacement, Rotati
 use flamewm_api::panels::PanelsSnapshot;
 use flamewm_api::settings::{SettingValue, SettingsChange, SettingsSnapshot, SettingsTransaction};
 use flamewm_api::shortcuts::ShortcutSnapshot;
+use flamewm_api::system::{
+    OutputBrightnessAction, OutputBrightnessLevel, SystemAction, SystemSnapshot,
+};
 use flamewm_api::{ModeId, OutputId, PanelEdge, TransactionId};
 use flamewm_control_core::{ControlError, ControlRequest, ControlResponse};
 use flamewm_ui_core::IconRole;
@@ -147,6 +150,8 @@ pub struct SettingsClient<T: ControlTransport> {
     displays: Option<DisplaySnapshot>,
     shortcuts: Option<ShortcutSnapshot>,
     panels: Option<PanelsSnapshot>,
+    /// Last `GetSystem` read. Only the output brightness levels are read from it.
+    system: Option<SystemSnapshot>,
 }
 
 impl<T: ControlTransport> SettingsClient<T> {
@@ -159,6 +164,7 @@ impl<T: ControlTransport> SettingsClient<T> {
             displays: None,
             shortcuts: None,
             panels: None,
+            system: None,
         }
     }
 
@@ -194,6 +200,7 @@ impl<T: ControlTransport> SettingsClient<T> {
     pub fn refresh_all(&mut self) -> Result<(), ControlError> {
         self.refresh_settings()?;
         self.refresh_displays()?;
+        self.refresh_system()?;
         self.refresh_shortcuts()?;
         self.refresh_panels()?;
         Ok(())
@@ -217,6 +224,55 @@ impl<T: ControlTransport> SettingsClient<T> {
         self.ui.pending_display_transaction =
             snapshot.pending.as_ref().map(|pending| pending.transaction);
         self.displays = Some(snapshot);
+        Ok(())
+    }
+
+    /// Output brightness level the WM last published for `connector`; `None` before the first read
+    /// or for a connector the WM does not list.
+    #[must_use]
+    pub fn output_brightness_percent(&self, connector: &str) -> Option<u8> {
+        self.system
+            .as_ref()?
+            .output_brightness
+            .levels
+            .iter()
+            .find(|level| level.connector == connector)
+            .map(|level| level.percent)
+    }
+
+    pub fn refresh_system(&mut self) -> Result<(), ControlError> {
+        let ControlResponse::System(snapshot) = self.transport.call(ControlRequest::GetSystem)?
+        else {
+            return Err(unexpected_response("system snapshot"));
+        };
+        self.system = Some(snapshot);
+        Ok(())
+    }
+
+    /// Sets one external output's software brightness. The WM applies it on its next turn, so the
+    /// cached level moves now and the next `refresh_system` confirms it.
+    pub fn set_output_brightness(
+        &mut self,
+        connector: &str,
+        percent: u8,
+    ) -> Result<(), ControlError> {
+        expect_unit(self.transport.call(ControlRequest::SystemAction {
+            action: SystemAction::SetOutputBrightness(OutputBrightnessAction {
+                connector: connector.to_owned(),
+                percent,
+            }),
+            expected_revision: 0,
+        })?)?;
+        if let Some(system) = self.system.as_mut() {
+            let levels = &mut system.output_brightness.levels;
+            match levels.iter_mut().find(|level| level.connector == connector) {
+                Some(level) => level.percent = percent,
+                None => levels.push(OutputBrightnessLevel {
+                    connector: connector.to_owned(),
+                    percent,
+                }),
+            }
+        }
         Ok(())
     }
 
@@ -756,6 +812,10 @@ pub enum SettingsJob {
         output: OutputId,
         percent: u16,
     },
+    SetOutputBrightness {
+        connector: String,
+        percent: u8,
+    },
     SetPanelEdge {
         output: OutputId,
         edge: PanelEdge,
@@ -852,6 +912,9 @@ fn run_job<T: ControlTransport>(
             select_job_output(client, &output)?;
             client.set_shell_scale(percent)
         }
+        SettingsJob::SetOutputBrightness { connector, percent } => {
+            client.set_output_brightness(&connector, percent)
+        }
         SettingsJob::SetPanelEdge { output, edge } => {
             maybe_refresh(refresh_first, || client.refresh_panels())?;
             client.set_panel_edge(output, edge)
@@ -912,7 +975,10 @@ fn run_job<T: ControlTransport>(
             client.reset_hotkey(action)
         }
         SettingsJob::RefreshSettings => client.refresh_settings(),
-        SettingsJob::RefreshDisplays => client.refresh_displays(),
+        SettingsJob::RefreshDisplays => {
+            client.refresh_displays()?;
+            client.refresh_system()
+        }
         SettingsJob::RefreshShortcuts => client.refresh_shortcuts(),
         SettingsJob::RefreshPanels => client.refresh_panels(),
     }

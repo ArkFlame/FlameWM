@@ -114,6 +114,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             token_revision: std::cell::Cell::new(None),
             section_revisions: std::cell::RefCell::new(std::collections::HashMap::new()),
             scale_drag: None,
+            brightness_drag: None,
             scale_slider_focused: false,
             font_scan: None,
             font_scan_job: None,
@@ -190,6 +191,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         if event.action == DISPLAY_SCALE_SLIDER {
             return self.handle_display_scale_drag(event, document);
+        }
+        if event.action == DISPLAY_BRIGHTNESS_SLIDER {
+            return self.handle_display_brightness_drag(event, document);
         }
         if event.action == ANIMATION_SPEED_SLIDER {
             return self.handle_animation_speed_drag(event, document);
@@ -328,6 +332,62 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     /// Drag preview is display-local and never persists until the pointer releases,
     /// including release outside the original slider bounds.
+    /// Drags the selected external output's brightness. Motion previews on the track, and release
+    /// submits one absolute level. A panel, or no selection, has no target, so a press does nothing.
+    pub(crate) fn handle_display_brightness_drag(
+        &mut self,
+        event: &UiActionEvent,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        if event.button != 1 {
+            return Ok(());
+        }
+        match event.phase {
+            UiActionPhase::Press => {
+                let Some(connector) = self.selected_brightness_connector() else {
+                    return Ok(());
+                };
+                let level = self
+                    .client
+                    .output_brightness_percent(&connector)
+                    .unwrap_or(100);
+                self.brightness_drag = Some((connector, level));
+            }
+            UiActionPhase::Motion | UiActionPhase::Release => {
+                let Some((connector, _)) = self.brightness_drag.clone() else {
+                    return Ok(());
+                };
+                let Some(text) = event.text.as_deref() else {
+                    if event.phase == UiActionPhase::Release {
+                        self.brightness_drag = None;
+                        return self.settle(document);
+                    }
+                    return Ok(());
+                };
+                let percent = match display_brightness_from_slider(text) {
+                    Ok(percent) => percent,
+                    Err(error) if event.phase == UiActionPhase::Release => {
+                        self.brightness_drag = None;
+                        return self.settle_slider_release(Err(error), document);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if event.phase == UiActionPhase::Release {
+                    self.brightness_drag = None;
+                    let write = self.submit_job(
+                        SettingsJob::SetOutputBrightness { connector, percent },
+                        JobFollow::None,
+                    );
+                    return self.settle_slider_release(write, document);
+                }
+                self.brightness_drag = Some((connector, percent));
+                self.sync_display_brightness(document, Some(percent))?;
+            }
+            UiActionPhase::Hover => {}
+        }
+        Ok(())
+    }
+
     pub(crate) fn handle_display_scale_drag(
         &mut self,
         event: &UiActionEvent,
@@ -2192,6 +2252,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             // Value is applied from the drag text in `handle_animation_speed_drag`.
             SettingsAction::AnimationSpeedSlider
             | SettingsAction::DisplayScaleSlider
+            | SettingsAction::DisplayBrightnessSlider
             | SettingsAction::GlassSlider
             | SettingsAction::IntegerSlider => {}
             SettingsAction::SearchFocus => {

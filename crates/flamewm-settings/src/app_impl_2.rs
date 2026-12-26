@@ -1410,6 +1410,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             }
             self.sync_display_scale(document, None)?;
         }
+        self.sync_display_brightness(document, None)?;
         self.sync_display_modes(document)?;
         self.keyed_section(
             "toggles",

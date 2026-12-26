@@ -97,6 +97,11 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 #display-scale-thumb { top:9px; }
 
 #display-scale-value { min-width:52px; }
+#display-brightness-track { cursor:ew-resize; height:32px; }
+#display-brightness-track .slider-rail { top:14px; }
+#display-brightness-fill { top:13px; }
+#display-brightness-thumb { top:9px; }
+#display-brightness-value { min-width:52px; }
 .scale-buttons { display:flex; gap:var(--space-xs); }
 .scale-buttons button { min-width:44px; height:30px; padding:0 4px; font-size:var(--font-base); display:flex; align-items:center; justify-content:center; white-space:nowrap; border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); }
 .mode-block { flex-direction:column; align-items:stretch; gap:var(--space-md); }
