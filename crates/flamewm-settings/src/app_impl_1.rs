@@ -2349,6 +2349,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 let pages = page_count(self.client.display_mode_count(), DISPLAY_MODE_SLOTS);
                 self.pages.mode_page = step_page(self.pages.mode_page, step, pages);
             }
+            SettingsAction::DisplayResolutionStep(step) => {
+                self.step_display_mode(crate::display_steps::resolution_step, step)?;
+            }
+            SettingsAction::DisplayRefreshStep(step) => {
+                self.step_display_mode(crate::display_steps::refresh_step, step)?;
+            }
             SettingsAction::DisplayBegin(mode) => self.begin_display_mode(mode)?,
             SettingsAction::DisplayScale(percent) => {
                 let output = self

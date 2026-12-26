@@ -1933,7 +1933,13 @@ fn physical_rect_key(rect: Rectangle<i32, Physical>) -> StampRect {
     (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
 }
 
-type DesktopTracker = ((usize, usize), smithay::output::Output, OutputDamageTracker);
+/// A capture's damage tracker, reused only while the output, its size, scale and transform hold: a
+/// tracker built before the scale applied keeps drawing the scene at the old scale.
+type DesktopTracker = (
+    dock_backdrop::TrackerKey,
+    smithay::output::Output,
+    OutputDamageTracker,
+);
 
 thread_local! {
     /// Stamp of the desktop scene, reused by every cache check so a steady frame allocates
@@ -2313,10 +2319,17 @@ fn start_capture(
         None => renderer.create_buffer(Fourcc::Abgr8888, buffer_size)?,
     };
     clock.split("texture");
+    let tracker_key = dock_backdrop::tracker_key(
+        (size.w, size.h),
+        target.output.current_scale().fractional_scale(),
+        target.output.current_transform(),
+    );
     let mut tracker = DESKTOP_TRACKER.with(|slots| {
         let mut slots = slots.borrow_mut();
         match slots.remove(name) {
-            Some((tracked, output, tracker)) if tracked == dims && output == target.output => {
+            Some((tracked, output, tracker))
+                if tracked == tracker_key && output == target.output =>
+            {
                 tracker
             }
             // Sized to the bound texture (`size`), not the output mode, so the whole target repaints.
@@ -2341,9 +2354,10 @@ fn start_capture(
             .collect()
     });
     DESKTOP_TRACKER.with(|slots| {
-        slots
-            .borrow_mut()
-            .insert(name.to_owned(), (dims, target.output.clone(), tracker));
+        slots.borrow_mut().insert(
+            name.to_owned(),
+            (tracker_key, target.output.clone(), tracker),
+        );
     });
     let mut meta = CaptureMeta {
         name: name.to_owned(),

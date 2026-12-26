@@ -1806,7 +1806,7 @@ mod crop_stamp_tests {
         assert!(desktop_crop_region((100, 100), far, 1.0, (0, 0).into()).is_none());
     }
 
-    /// Texel origin of a bar's crop: the layout texel minus the capture origin / DESKTOP_SCALE.
+    /// Texel origin of a bar's crop: the layout texel minus the capture origin / `DESKTOP_SCALE`.
     /// Primary right of a 100% head: origin physical (1700,0), bar at logical (1400,100), 125%.
     /// Texel x = (1400*1.25 - 1700)/4 = 12.5 (floor 12, minus the one-texel margin) -> 11.
     #[test]

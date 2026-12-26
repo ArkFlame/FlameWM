@@ -919,12 +919,42 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
     }
 
+    /// Projects the resolution and refresh-rate steppers of the selected output. A stepper hides
+    /// the arrow that has no neighbour, so no visible control does nothing.
+    fn sync_display_steps(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
+        let (resolution, refresh) = match self.selected_display() {
+            Some(output) => (
+                crate::display_steps::resolution_view(&output.modes, output.current_mode),
+                crate::display_steps::refresh_view(&output.modes, output.current_mode),
+            ),
+            None => (
+                crate::display_steps::StepView::blank(),
+                crate::display_steps::StepView::blank(),
+            ),
+        };
+        project_pager(
+            document,
+            &RESOLUTION_PAGER,
+            resolution.index,
+            resolution.count,
+            resolution.label,
+        )?;
+        project_pager(
+            document,
+            &REFRESH_PAGER,
+            refresh.index,
+            refresh.count,
+            refresh.label,
+        )
+    }
+
     /// Projects the selected output's mode slots, overflow count and the
     /// Keep/Revert confirmation row from the authoritative display snapshot.
     pub(crate) fn sync_display_modes(
         &self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
+        self.sync_display_steps(document)?;
         let slots = self.client.display_mode_page(self.pages.mode_page);
         let current = self.selected_display().map(|output| output.current_mode);
         for slot in 0..DISPLAY_MODE_SLOTS {
