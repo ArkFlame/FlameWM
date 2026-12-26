@@ -23,10 +23,12 @@ const ZONEINFO_ROOT: &str = "/usr/share/zoneinfo";
 
 type ProviderParser = fn(&str) -> Result<IpFix, WeatherError>;
 
-/// Providers in fallback order. `ipwho.is` carries the country name; `ipinfo.io` the code only.
-const PROVIDERS: [(&str, ProviderParser); 2] = [
+/// Providers in fallback order. `ipwho.is` carries the country name; `ipinfo.io` the code only;
+/// `api.ip2location.io` carries the country name and coordinates without an IANA zone name.
+const PROVIDERS: [(&str, ProviderParser); 3] = [
     ("https://ipwho.is/", parse_ipwho),
     ("https://ipinfo.io/json", parse_ipinfo),
+    ("https://api.ip2location.io/", parse_ip2location),
 ];
 
 /// One validated IP-geolocation answer.
@@ -100,6 +102,24 @@ pub fn parse_ipinfo(body: &str) -> Result<IpFix, WeatherError> {
     })
 }
 
+
+/// Parses `api.ip2location.io` (`city_name`, `country_name`, `latitude`, `longitude`).
+/// IP2Location.io returns `time_zone` as a UTC offset rather than an IANA zone name, so
+/// `time_zone` is left `None`.
+pub fn parse_ip2location(body: &str) -> Result<IpFix, WeatherError> {
+    let root = json::parse(body)?;
+    if root.optional("error")?.is_some() {
+        return Err(WeatherError::Parse("lookup refused"));
+    }
+    let latitude = number_field(root.field("latitude")?)?;
+    let longitude = number_field(root.field("longitude")?)?;
+    let name = text_field(root.field("city_name")?)?;
+    let country = text_field(root.field("country_name")?)?;
+    Ok(IpFix {
+        location: WeatherLocation::new(name, latitude, longitude, Some(country))?,
+        time_zone: None,
+    })
+}
 /// Tries each provider in order and returns the first valid answer. When all fail, the
 /// last error is returned. Only the response body is parsed; URLs are never logged.
 pub fn lookup_with(http: &impl HttpGet) -> Result<IpFix, WeatherError> {
@@ -276,6 +296,7 @@ mod tests {
 
     const IPWHO: &str = r#"{"ip":"1.2.3.4","success":true,"city":"Buenos Aires","country":"Argentina","latitude":-34.6131499,"longitude":-58.3772348,"timezone":{"id":"America/Argentina/Buenos_Aires","abbr":"-03"}}"#;
     const IPINFO: &str = r#"{"ip":"1.2.3.4","city":"Buenos Aires","country":"AR","loc":"-34.6131,-58.3772","timezone":"America/Argentina/Buenos_Aires"}"#;
+    const IP2LOCATION: &str = r#"{"ip":"8.8.8.8","country_code":"US","country_name":"United States of America","region_name":"California","city_name":"Mountain View","latitude":37.38605,"longitude":-122.08385,"zip_code":"94043","time_zone":"-08:00","asn":"15169","as":"Google LLC","is_proxy":false}"#;
 
     #[test]
     fn ipwho_fixture_parses_location_and_zone() {
@@ -287,6 +308,20 @@ mod tests {
             fix.time_zone.as_deref(),
             Some("America/Argentina/Buenos_Aires")
         );
+    }
+
+    #[test]
+    fn ip2location_fixture_parses_location_without_iana_zone() {
+        let fix = parse_ip2location(IP2LOCATION).expect("fixture");
+        assert_eq!(fix.location.name, "Mountain View");
+        assert_eq!(
+            fix.location.country.as_deref(),
+            Some("United States of America")
+        );
+        assert!((fix.location.latitude - 37.38605).abs() < 1e-6);
+        assert!((fix.location.longitude + 122.08385).abs() < 1e-6);
+        assert_eq!(fix.time_zone, None);
+        assert!(parse_ip2location(r#"{"error":{"error_code":10001,"error_message":"Invalid IP"}}"#).is_err());
     }
 
     #[test]
@@ -333,8 +368,21 @@ mod tests {
             Some("AR")
         );
 
-        let both_down = Canned(BTreeMap::new());
-        assert_eq!(lookup_with(&both_down), Err(WeatherError::Transport));
+        let third_fallback = Canned(BTreeMap::from([
+            ("https://ipwho.is/", Err(WeatherError::Transport)),
+            ("https://ipinfo.io/json", Err(WeatherError::Transport)),
+            ("https://api.ip2location.io/", Ok(IP2LOCATION.to_owned())),
+        ]));
+        let ip2l = lookup_with(&third_fallback).expect("third fallback");
+        assert_eq!(ip2l.location.name, "Mountain View");
+        assert_eq!(
+            ip2l.location.country.as_deref(),
+            Some("United States of America")
+        );
+        assert_eq!(ip2l.time_zone, None);
+
+        let all_down = Canned(BTreeMap::new());
+        assert_eq!(lookup_with(&all_down), Err(WeatherError::Transport));
 
         let first_wins = Canned(BTreeMap::from([
             ("https://ipwho.is/", Ok(IPWHO.to_owned())),
