@@ -878,6 +878,28 @@ mod tests {
     }
 
     #[test]
+    fn settings_omit_redundant_subtitles() {
+        // Display, animation and hotkey pages are owned by their focused changes.
+        let mut html = HTML.to_owned();
+        for page in ["displays", "animations", "hotkeys"] {
+            let start = html.find(&format!("<section id=\"page-{page}\"")).expect("page");
+            let end = start + html[start..].find("</section>").expect("section end") + "</section>".len();
+            html.replace_range(start..end, "");
+        }
+        for copy in [
+            "class=\"page-subtitle\"",
+            "<div class=\"setting-note\">",
+            "Selected: ",
+            "Changes are reversible",
+            "Panels and new windows open on the primary display",
+            "Dims this monitor in software",
+            "Stretch fills the output",
+        ] {
+            assert!(!html.contains(copy), "redundant Settings copy: {copy}");
+        }
+    }
+
+    #[test]
     fn settings_css_uses_no_unsupported_pseudo_states_or_attribute_selectors() {
         // `:focus-visible` is supported (ui/base/base.css uses it and the settings document
         // compiles); plain `:focus` is not. Strip the supported form before the substring scan.
