@@ -80,12 +80,19 @@ thread_local! {
     static PENDING_WORKSPACE_REMOVALS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
+const STALE_WORKSPACE_REMOVAL: &str = "The workspace list changed. Open the menu again and retry.";
+
 fn workspace_removal_failure(code: Option<ErrorCode>, detail: &str) -> String {
     if code == Some(ErrorCode::StaleRevision) {
-        "The workspace list changed. Open the menu again and retry.".to_owned()
+        STALE_WORKSPACE_REMOVAL.to_owned()
     } else {
         detail.to_owned()
     }
+}
+
+/// Report a removal rejected locally because the workspace menu is out of date.
+pub fn notify_stale_workspace_removal() {
+    notify_workspace_removal_failure(STALE_WORKSPACE_REMOVAL);
 }
 
 fn notify_workspace_removal_failure(message: &str) {

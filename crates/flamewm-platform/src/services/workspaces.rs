@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_full_error_explains_how_to_retry() {
+    fn workspace_disk_full_error_explains_how_to_retry() {
         let error = workspace_save_error(std::io::Error::from(std::io::ErrorKind::StorageFull));
         assert_eq!(error.code, ErrorCode::IoFailure);
         assert!(error.message.contains("disk is full"));
