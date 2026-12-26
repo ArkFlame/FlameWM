@@ -10,6 +10,7 @@ use super::gamma::{
 };
 use flamewm_api::blue_light::gamma_ramp;
 use flamewm_api::diag::Throttle;
+use flamewm_api::output_brightness::scale_curves;
 
 /// Power mechanism of one output, probed once when it comes up. The connector `DPMS` property is
 /// preferred: it blanks the panel without touching the CRTC. `ACTIVE` on the CRTC is the fallback.
@@ -266,27 +267,35 @@ pub(super) fn gamma_commit(
 }
 
 /// Settles one output's blue-light path for this paint (V16-121 stage 3). The table is written only
-/// when the intensity changes. The curve is the X11 one (`gamma_ramp`), so both sessions warm the
-/// same way and black stays black. A failed write is logged with its step and remembered: the
-/// output then takes the veil and the table is cleared back to identity, best effort, so a stale
-/// tint is never left behind.
+/// when the intensity or the brightness gain changes. The curve is the X11 one (`gamma_ramp`), so both
+/// sessions warm the same way and black stays black. The brightness gain scales that curve after the
+/// warmth, so the two compose. A failed write is logged with its step and remembered: the output then
+/// takes the veil and the table is cleared back to identity, best effort, so a stale tint is never
+/// left behind.
 pub(super) fn sync_blue_light(
     device: &DrmDevice,
     crtc: crtc::Handle,
     gamma: GammaProps,
     lut: &mut BlueLightLut,
     intensity: u8,
+    gain: u8,
 ) -> BlueLightPath {
     let has_props = gamma.lut.is_some() && gamma.size >= 2;
     if decide_blue_light_path(gamma_lut_enabled(), has_props, lut.failed) == BlueLightPath::Lut
-        && lut_write_due(*lut, intensity)
+        && lut_write_due(*lut, intensity, gain)
     {
-        let curves = (intensity > 0).then(|| {
+        // Identity (no warmth, full brightness) is the reset: clear the table rather than write a ramp.
+        let curves = (intensity > 0 || gain < 100).then(|| {
             let (red, green, blue) = gamma_ramp(gamma.size as usize, intensity, false);
-            [red, green, blue]
+            let mut curves = [red, green, blue];
+            scale_curves(&mut curves, gain);
+            curves
         });
         match gamma_commit(device, crtc, gamma, curves.as_ref()) {
-            Ok(()) => lut.applied = Some(intensity),
+            Ok(()) => {
+                lut.applied = Some(intensity);
+                lut.gain = gain;
+            }
             Err(step) => {
                 flamewm_api::diag_eprintln!(
                     "flamewm-wayland: blue light LUT not applied to crtc {crtc:?} (step {step}); \

@@ -113,6 +113,7 @@ mod lock_global;
 mod logind;
 mod marquee;
 mod model;
+mod output_brightness;
 mod output_layout;
 mod pointer_stats;
 mod popup_grab;

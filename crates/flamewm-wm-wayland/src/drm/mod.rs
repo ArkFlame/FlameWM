@@ -2854,13 +2854,13 @@ impl Drm {
         Ok(())
     }
 
-    /// Returns every CRTC with a night-light table to the identity ramp.
+    /// Returns every CRTC with a night-light or brightness table to the identity ramp.
     pub(super) fn reset_blue_light(&mut self) {
         for surface in &self.surfaces {
             if surface
                 .blue_light
                 .applied
-                .is_some_and(|intensity| intensity > 0)
+                .is_some_and(|intensity| intensity > 0 || surface.blue_light.gain < 100)
                 && let Err(step) =
                     outputs::gamma_commit(&self.device, surface.crtc, surface.gamma, None)
             {
@@ -3036,12 +3036,14 @@ impl Drm {
         for out in &mut self.surfaces {
             // A failed write stays failed until a rescan or resume resets the state: clearing it
             // here retried on every paint and flooded the CRTC with commits (EBUSY stalls).
+            let gain = state.output_brightness.gamma_gain(&out.output.name());
             out.blue_light_lut = outputs::sync_blue_light(
                 &self.device,
                 out.crtc,
                 out.gamma,
                 &mut out.blue_light,
                 state.blue_light_intensity,
+                gain,
             ) == gamma::BlueLightPath::Lut;
             every_warm_output_on_lut &= out.blue_light_lut;
         }
