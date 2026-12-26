@@ -1,4 +1,4 @@
-//! Launch-feedback motion, ported from KDE KWin's `startupfeedback` effect (`BouncingFeedback`):
+//! Launch-feedback motion, ported from KDE `KWin`'s `startupfeedback` effect (`BouncingFeedback`):
 //! the launching application's icon sits beside the pointer, squeezes and lifts through a 500 ms
 //! bounce, and stays inside the output it is on. Pure maths: no toolkit and no clock. Callers pass
 //! the elapsed time and receive logical-pixel geometry, which they scale to device pixels.
@@ -6,7 +6,7 @@
 use std::f64::consts::PI;
 use std::time::Duration;
 
-/// One bounce cycle (KWin `BOUNCE_DURATION`).
+/// One bounce cycle (`KWin` `BOUNCE_DURATION`).
 pub const BOUNCE_DURATION: Duration = Duration::from_millis(500);
 
 /// Phase of the bounce in `0..1`, wrapping every [`BOUNCE_DURATION`].
@@ -16,7 +16,7 @@ pub fn bounce_phase(elapsed: Duration) -> f64 {
     (elapsed.as_secs_f64() % period) / period
 }
 
-/// KWin's squeeze in the 64-unit bounce space: `cos²((t − ¼)π)·24 − 12`, from −12 to 12.
+/// `KWin`'s squeeze in the 64-unit bounce space: `cos²((t − ¼)π)·24 − 12`, from −12 to 12.
 #[must_use]
 pub fn squeeze(phase: f64) -> f64 {
     ((phase - 0.25) * PI).cos().powi(2) * 24.0 - 12.0
@@ -51,7 +51,7 @@ pub fn bounce(phase: f64) -> Bounce {
     }
 }
 
-/// Icon edge in logical pixels for a pointer of `cursor_size`: KWin's `cursorSize / 1.5`, truncated,
+/// Icon edge in logical pixels for a pointer of `cursor_size`: `KWin`'s `cursorSize / 1.5`, truncated,
 /// with 16 px when that is zero.
 #[must_use]
 pub fn icon_side(cursor_size: u32) -> f64 {
@@ -60,7 +60,7 @@ pub fn icon_side(cursor_size: u32) -> f64 {
 }
 
 /// Distance from the pointer to the icon's untransformed top-left corner, before the output clamp
-/// (KWin `feedbackOffset`: 8, 16, 24 or 32 for the cursor size band, plus 7).
+/// (`KWin` `feedbackOffset`: 8, 16, 24 or 32 for the cursor size band, plus 7).
 #[must_use]
 pub fn offset(cursor_size: u32) -> f64 {
     match cursor_size {
@@ -72,7 +72,7 @@ pub fn offset(cursor_size: u32) -> f64 {
 }
 
 /// Logical top-left of the icon's untransformed box. The box starts at the pointer plus [`offset`].
-/// If it would cross the output edge, it moves back inside by a quarter offset, as KWin does. The
+/// If it would cross the output edge, it moves back inside by a quarter offset, as `KWin` does. The
 /// bounce lift is applied last and is never clamped. `output` is `(x, y, width, height)`.
 #[must_use]
 pub fn placement(
@@ -102,7 +102,7 @@ pub fn placement(
     (pointer.0 + dx, pointer.1 + dy + bounce.lift)
 }
 
-/// Logical rect `(x, y, width, height)` the icon is drawn at. This is KWin's transform: scale by the
+/// Logical rect `(x, y, width, height)` the icon is drawn at. This is `KWin`'s transform: scale by the
 /// bounce, then translate by `(−bw/16, −bh/16)` in scaled space. So icon point `p` lands at
 /// `origin + (p + t)·s`.
 #[must_use]

@@ -1,5 +1,5 @@
 //! Launch feedback on the Wayland compositor: the launching application's icon beside the pointer,
-//! bouncing while the launch is pending. The motion is KWin's default `startupfeedback` bounce, ported
+//! bouncing while the launch is pending. The motion is `KWin`'s default `startupfeedback` bounce, ported
 //! in `flamewm_applications::launch_feedback::motion`.
 //!
 //! The badge is a memory element in the topmost pointer prefix, next to the cursor and the drag icon,
@@ -9,7 +9,7 @@
 //! A launch ends when its window opens (the global window count passes the count taken at spawn), when
 //! its child exits without a window, or after `TIMEOUT`. Wayland windows carry no startup ID, so the
 //! window-count check cannot tell which launch opened a window. Any new window ends every pending launch
-//! started before it. Shell-hosted windows and the XWayland path behave the same way.
+//! started before it. Shell-hosted windows and the `XWayland` path behave the same way.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
@@ -89,7 +89,7 @@ impl LaunchBadge {
         self.still = still;
         let side = motion::icon_side(cursor_size).round() as u32;
         if icon != self.icon_name || side != self.side {
-            self.icon_name = icon.to_owned();
+            icon.clone_into(&mut self.icon_name);
             self.side = side;
             let physical = (f64::from(side) * scale).round().max(1.0) as u32;
             self.request(Request {
