@@ -51,7 +51,7 @@ pub(crate) mod multi_gpu;
 #[cfg(feature = "multi-gpu")]
 pub(crate) fn offload_scene_safe(state: &crate::state::State) -> bool {
     let decorations = state.decorations.borrow();
-    decorations.desktop.is_none()
+    decorations.desktops.is_empty()
         && decorations.surfaces.is_empty()
         && decorations.docks.is_empty()
         && decorations.rings.is_empty()
@@ -1352,21 +1352,6 @@ fn marquee_slot_at(item: &crate::scene::SceneItem, state: &State) -> bool {
     }
 }
 
-/// Elements for `items` in front-to-back order. `capture` builds the scene under a Dock backdrop:
-/// it produces no backdrop elements, so a translucent surface never captures another one.
-/// Owned result for callers that cannot append into an existing buffer.
-fn scene_elements(
-    state: &State,
-    renderer: &mut GlowRenderer,
-    decorations: &mut Decorations,
-    items: impl IntoIterator<Item = crate::scene::SceneItem>,
-    capture: bool,
-) -> Vec<Elem> {
-    let mut out: Vec<Elem> = Vec::new();
-    scene_elements_into(state, renderer, decorations, items, capture, &mut out);
-    out
-}
-
 /// Largest element capacity kept in the pooled scene buffer; a bigger one is dropped on return so a
 /// one-off dense scene does not pin its allocation for the rest of the session.
 const MAX_SCENE_BUFFER_CAPACITY: usize = 256;
@@ -1567,8 +1552,9 @@ fn scene_elements_with(
     use crate::scene::SceneItem;
 
     let scale = target.map_or_else(|| state.output_scale(), |(_, _, scale)| scale);
-    // Captured backdrop textures currently belong to the primary output. Never sample them
-    // in a secondary scene: the primary's pixels and scale do not describe this output.
+    // Docks and window backdrops sample the primary-only dock pipeline, so only the primary's scene
+    // reads them. Titlebars and popup tiles sample their own output's desktop capture (see
+    // `Decorations::desktops`), so every output's scene reads those.
     let sampled_backdrops = target.is_none();
     let mut hovered_button = None;
     // Physical area this output shows. A managed window whose whole frame misses it (another
@@ -1579,6 +1565,9 @@ fn scene_elements_with(
         scale,
     );
     let output = target.map_or(&state.output, |(output, _, _)| output);
+    // The capture this scene's translucent tiles sample: named by its output, absent while capturing
+    // (a capture never samples a capture).
+    let backdrop_name = (!capture).then(|| output.name());
     let veil = if !capture && state.blue_light_veil_for(output) {
         let size = output
             .current_mode()
@@ -1738,11 +1727,13 @@ fn scene_elements_with(
                             );
                             match unmanaged_backdrop_tile(
                                 entry.below,
-                                capture || !sampled_backdrops,
+                                capture,
                                 glass_flat(),
                                 entry.strut.is_some(),
                                 radius,
                             ) {
+                                // Docks are primary-only: a secondary scene leaves its strip unblurred.
+                                BackdropTile::Dock if !sampled_backdrops => {}
                                 BackdropTile::Dock => {
                                     // The blurred scene is only needed under the bar, not the strip.
                                     let bar = entry.visible_rect();
@@ -1761,12 +1752,15 @@ fn scene_elements_with(
                                     ));
                                 }
                                 BackdropTile::Popup(radius) => {
-                                    popup_tiles.extend(decorations.surface_backdrop(
-                                        renderer,
-                                        rect,
-                                        scale,
-                                        u32::from(radius),
-                                    ));
+                                    if let Some(name) = backdrop_name.as_deref() {
+                                        popup_tiles.extend(decorations.surface_backdrop(
+                                            renderer,
+                                            name,
+                                            rect,
+                                            scale,
+                                            u32::from(radius),
+                                        ));
+                                    }
                                 }
                                 BackdropTile::None => {}
                             }
@@ -1928,11 +1922,11 @@ fn scene_elements_with(
                             }
                             // The blurred desktop goes beneath the bar (front-to-back order: after it).
                             // Never while capturing: the backdrop would sample the previous capture into itself.
-                            if let Some(backdrop) = (!capture && sampled_backdrops)
-                                .then(|| {
-                                    decorations.titlebar_backdrop(renderer, id, titlebar, scale)
+                            if let Some(backdrop) = backdrop_name
+                                .as_deref()
+                                .and_then(|name| {
+                                    decorations.titlebar_backdrop(renderer, name, id, titlebar, scale)
                                 })
-                                .flatten()
                             {
                                 out.push(backdrop);
                             }
