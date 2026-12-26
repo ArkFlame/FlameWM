@@ -379,3 +379,52 @@ fn stale_generation_is_rejected_before_apply() {
     assert_eq!(error.code, ErrorCode::StaleRevision);
     assert_eq!(port.applied, []);
 }
+
+#[test]
+fn asynchronous_native_revisions_do_not_revert_the_projected_arrangement() {
+    let mut port = TopologyPort::new();
+    let mut service = DisplayService::default();
+    let change = TopologyChange::SetArrangement(vec![place("DP-A", 1920, 0), place("DP-B", 0, 0)]);
+    let transaction = begin(&mut port, &mut service, &change).expect("apply swap");
+    // Native timestamps may jump, and output enumeration may change after the queued apply.
+    port.generation += 1000;
+    port.outputs.reverse();
+    let snapshot = service.refresh(&mut port).expect("native snapshot");
+    assert_eq!(
+        snapshot.pending.as_ref().map(|p| p.transaction),
+        Some(transaction)
+    );
+    assert!(port.reverted.is_empty());
+    service
+        .keep(&mut port, transaction, 101)
+        .expect("keep swap");
+}
+
+#[test]
+fn a_new_output_during_confirmation_discards_without_restoring_old_layout() {
+    let mut port = TopologyPort::new();
+    let mut service = DisplayService::default();
+    let transaction = begin(&mut port, &mut service, &primary_b()).expect("apply primary");
+    port.outputs.push(output("DP-C", 3840, false));
+    port.generation += 500;
+    let error = service.refresh(&mut port).expect_err("hotplug reported");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(service.cached().and_then(|s| s.pending.as_ref()).is_none());
+    assert!(port.reverted.is_empty());
+    assert!(port.baseline.is_none());
+    assert!(service.keep(&mut port, transaction, 101).is_err());
+}
+
+#[test]
+fn keep_rechecks_the_native_layout_before_committing() {
+    let mut port = TopologyPort::new();
+    let mut service = DisplayService::default();
+    let transaction = begin(&mut port, &mut service, &primary_b()).expect("apply primary");
+    port.outputs[0].geometry.y = 10;
+    let error = service
+        .keep(&mut port, transaction, 101)
+        .expect_err("stale keep");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(port.reverted, vec![transaction]);
+    assert!(service.cached().and_then(|s| s.pending.as_ref()).is_none());
+}

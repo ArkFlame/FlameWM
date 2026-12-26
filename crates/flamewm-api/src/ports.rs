@@ -198,6 +198,12 @@ pub trait DisplayPort {
     fn apply_mode(&mut self, output: &OutputId, mode: ModeId) -> FlameResult<TransactionId>;
     fn keep_mode(&mut self, transaction: TransactionId) -> FlameResult<()>;
     fn revert_mode(&mut self, transaction: TransactionId) -> FlameResult<()>;
+    /// Retire a transaction after physical outputs change, without restoring stale native state.
+    /// Synchronous backends can release the saved baseline exactly as for Keep. Backends with
+    /// queued changes must also cancel any unapplied command.
+    fn discard_mode(&mut self, transaction: TransactionId) -> FlameResult<()> {
+        self.keep_mode(transaction)
+    }
     /// Applies a primary, rotation or layout change as a revertible native transaction. Keep and
     /// revert go through `keep_mode`/`revert_mode`. Backends without topology control keep the refusal.
     fn apply_topology(&mut self, _change: &TopologyChange) -> FlameResult<TransactionId> {

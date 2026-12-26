@@ -15,6 +15,15 @@ impl DisplayService {
                 "display mode confirmation deadline expired; previous mode restored",
             ));
         }
+        // A native change can occur after the last published snapshot and before Keep.
+        // Refresh first so a stale layout is rolled back using the normal retirement path.
+        self.refresh(port)?;
+        if self.pending_id() != Some(transaction) {
+            return Err(FlameError::new(
+                ErrorCode::Conflict,
+                "display topology changed before confirmation",
+            ));
+        }
         let (product_generation, scales) = self.product_generation_and_scales();
         port.keep_mode(transaction)?;
         self.coordinator.keep(transaction)?;

@@ -772,6 +772,23 @@ fn apply_queued_native_command(desktop: &WaylandDesktop) {
     }
 }
 
+#[test]
+fn discarded_queued_arrangement_cannot_be_applied_later() {
+    let (mut desktop, _, hdmi) = user_layout_desktop();
+    let transaction = desktop
+        .apply_topology(&TopologyChange::SetPrimary(hdmi))
+        .expect("queue primary");
+    desktop
+        .discard_mode(transaction)
+        .expect("discard transaction");
+    assert!(desktop.pending_arrangement.borrow().is_none());
+    assert!(matches!(
+        desktop.commands.borrow().last(),
+        Some(Command::SetPreferredPrimary(_, status))
+            if matches!(status.get(), ArrangementStatus::Rejected(_))
+    ));
+}
+
 fn primary_connector(desktop: &WaylandDesktop) -> String {
     let snapshot = desktop.display_snapshot().expect("display snapshot");
     let primaries: Vec<_> = snapshot.outputs.iter().filter(|o| o.primary).collect();

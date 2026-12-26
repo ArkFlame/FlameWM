@@ -121,6 +121,7 @@ impl DisplayService {
                 return Err(error);
             }
         };
+        self.coordinator.expect_outputs(&post.outputs);
         self.engine_generation = post.generation;
         restore_shell_scales(&mut post, &scale_by_output);
         post.generation = product_generation.saturating_add(1).max(1);

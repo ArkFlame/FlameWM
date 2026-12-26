@@ -69,7 +69,9 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             }
             state.request_redraw();
         }
-        Command::SetOutputArrangement(placements, status) => {
+        Command::SetOutputArrangement(placements, status)
+            if status.get() == ArrangementStatus::Queued =>
+        {
             match state.set_output_arrangement(&placements) {
                 Ok(()) => status.set(ArrangementStatus::Applied),
                 Err(reason) => {
@@ -80,7 +82,9 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
                 }
             }
         }
-        Command::SetPreferredPrimary(connector, status) => {
+        Command::SetPreferredPrimary(connector, status)
+            if status.get() == ArrangementStatus::Queued =>
+        {
             match state.set_preferred_primary(&connector) {
                 Ok(()) => status.set(ArrangementStatus::Applied),
                 Err(reason) => {
@@ -91,6 +95,7 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
                 }
             }
         }
+        Command::SetOutputArrangement(..) | Command::SetPreferredPrimary(..) => {}
         Command::SwitchWithWindow { id, target } => {
             // Both halves move in one turn with nothing rendered between them, so the window and
             // the visible workspace never disagree.
