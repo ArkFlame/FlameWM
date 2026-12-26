@@ -141,8 +141,12 @@ pub(super) fn validate_arrangement<'a>(
             output.geometry.height,
         ));
     }
-    if !rects.iter().any(|rect| rect.x == 0 && rect.y == 0) {
-        return Err(invalid("arrangement must anchor one output at 0,0"));
+    // The layout is normalised to its bounding box, so its top and left edges each touch an output.
+    // No single output has to sit exactly at 0,0: an L-shaped layout starts at two different monitors.
+    if !rects.iter().any(|rect| rect.x == 0) || !rects.iter().any(|rect| rect.y == 0) {
+        return Err(invalid(
+            "arrangement must start at x=0 and y=0; its top and left edges need a monitor",
+        ));
     }
     for (index, rect) in rects.iter().enumerate() {
         for other in &rects[index + 1..] {
@@ -152,15 +156,29 @@ pub(super) fn validate_arrangement<'a>(
                 return Err(invalid("arrangement outputs overlap"));
             }
         }
-        if rects.len() > 1
-            && !rects
-                .iter()
-                .any(|other| other != rect && touches(rect, other))
-        {
-            return Err(invalid("arrangement leaves an output disconnected"));
-        }
+    }
+    if !is_connected(&rects) {
+        return Err(invalid("arrangement leaves an output disconnected"));
     }
     Ok(())
+}
+
+/// Whether every rectangle is reachable from the first through shared edge segments.
+fn is_connected(rects: &[Rect]) -> bool {
+    let mut seen = vec![false; rects.len()];
+    let mut stack = vec![0];
+    if let Some(first) = seen.first_mut() {
+        *first = true;
+    }
+    while let Some(current) = stack.pop() {
+        for (next, rect) in rects.iter().enumerate() {
+            if !seen[next] && touches(&rects[current], rect) {
+                seen[next] = true;
+                stack.push(next);
+            }
+        }
+    }
+    seen.iter().all(|&reached| reached)
 }
 
 /// Half-open `[start, end)` extent computed in i64 so `start + len` never overflows i32 inputs.

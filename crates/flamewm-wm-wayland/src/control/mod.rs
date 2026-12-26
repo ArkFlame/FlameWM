@@ -122,18 +122,41 @@ impl Mirror {
 }
 
 /// Writes queued by the engine during a D-Bus turn and applied to `State` afterwards.
+/// What the compositor reports for a queued native display command. `Rejected` keeps the reason,
+/// so the keep error can say why the layout was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrangementStatus {
     Queued,
     Applied,
-    Rejected,
+    Rejected(&'static str),
 }
 
-type PendingArrangement = (
-    TransactionId,
-    Vec<OutputPlacement>,
-    Rc<Cell<ArrangementStatus>>,
-);
+/// A native display transaction waiting for keep or revert.
+struct PendingDisplay {
+    id: TransactionId,
+    change: PendingChange,
+}
+
+enum PendingChange {
+    Arrangement {
+        before: Vec<OutputPlacement>,
+        status: Rc<Cell<ArrangementStatus>>,
+    },
+    /// `previous` is the output that was primary before the change, with its connector name for
+    /// the compositor's restore; `None` when no output was reported primary.
+    Primary {
+        previous: Option<(OutputId, String)>,
+        status: Rc<Cell<ArrangementStatus>>,
+    },
+}
+
+impl PendingChange {
+    fn status(&self) -> ArrangementStatus {
+        match self {
+            Self::Arrangement { status, .. } | Self::Primary { status, .. } => status.get(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -166,6 +189,8 @@ pub enum Command {
     ScreensaverPreview,
     /// Move native outputs together after the control turn.
     SetOutputArrangement(Vec<OutputPlacement>, Rc<Cell<ArrangementStatus>>),
+    /// Makes the named connector the reported primary output after the control turn.
+    SetPreferredPrimary(String, Rc<Cell<ArrangementStatus>>),
     /// Ends the compositor from inside its event loop. The session wrapper supervises it, so its
     /// exit is what returns the VT to the greeter.
     Logout,
@@ -177,7 +202,7 @@ pub struct WaylandDesktop {
     commands: Rc<RefCell<Vec<Command>>>,
     /// Bindings prepared but not yet committed: the shell stages one edit set, then commits it.
     staged_shortcuts: RefCell<Option<BTreeMap<String, KeyBinding>>>,
-    pending_arrangement: RefCell<Option<PendingArrangement>>,
+    pending_arrangement: RefCell<Option<PendingDisplay>>,
     next_display_transaction: Cell<u64>,
 }
 

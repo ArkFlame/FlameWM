@@ -32,9 +32,10 @@ pub(crate) fn pointer_after_reflow(
 }
 
 impl State {
-    /// Makes the output at the layout origin the compositor's own one. The primary framebuffer is
-    /// drawn in layout coordinates, so [`Self::output`] must stay at (0, 0) whichever screen the
-    /// user moves there; the user's chosen primary screen is kept separately and is not changed.
+    /// Makes the output at the layout origin the compositor's own one, when a monitor sits there.
+    /// Each output renders the layout relocated by its own origin, so a free-form layout with no
+    /// monitor at (0, 0) keeps the current anchor and its layout coordinates. The user's chosen
+    /// primary screen is kept separately and is not changed.
     pub(crate) fn anchor_to_origin(&mut self) {
         let Some(index) = self
             .pointer_layout
@@ -62,24 +63,44 @@ impl State {
         self.bump_stamp_generation();
     }
 
+    /// Makes the named connector the output the shell reports as primary. The compositor's own
+    /// framebuffer stays at the layout origin; only the reported choice and its saved flag move.
+    pub(crate) fn set_preferred_primary(&mut self, connector: &str) -> Result<(), &'static str> {
+        if !self.drm_layout_initialized {
+            return Err("the display layout is not ready yet");
+        }
+        if !self.layout_outputs.iter().any(|name| name == connector) {
+            return Err("the chosen monitor is no longer connected");
+        }
+        if self.preferred_primary.as_deref() == Some(connector) {
+            return Ok(());
+        }
+        self.preferred_primary = Some(connector.to_owned());
+        self.bump_stamp_generation();
+        self.request_full_redraw();
+        Ok(())
+    }
+
     /// Apply a complete logical arrangement to native outputs. Validate the entire set before
-    /// changing any output so a hotplug cannot leave a partially moved layout.
+    /// changing any output so a hotplug cannot leave a partially moved layout. On refusal the
+    /// reason says which check failed.
     pub(crate) fn set_output_arrangement(
         &mut self,
         placements: &[flamewm_api::display::OutputPlacement],
-    ) -> bool {
+    ) -> Result<(), &'static str> {
+        const STALE: &str = "the monitor set changed; refresh the layout and try again";
         if !self.drm_layout_initialized
             || placements.len() != self.layout_outputs.len()
             || self.output_handles.len() != self.layout_outputs.len()
             || self.pointer_layout.len() != self.layout_outputs.len()
         {
-            return false;
+            return Err(STALE);
         }
         let mut layout = Vec::with_capacity(self.layout_outputs.len());
         for (index, name) in self.layout_outputs.iter().enumerate() {
             let id = flamewm_api::OutputId::new(crate::output_layout::connector_output_key(name));
             let Some(placement) = placements.iter().find(|placement| placement.output == id) else {
-                return false;
+                return Err(STALE);
             };
             let old = self.pointer_layout[index];
             if placement.x < 0
@@ -87,11 +108,11 @@ impl State {
                 || placement.x.checked_add(old.w).is_none()
                 || placement.y.checked_add(old.h).is_none()
             {
-                return false;
+                return Err("a monitor position is outside the supported range");
             }
             let output = self.output_handle(name);
             if output.name() != *name {
-                return false;
+                return Err(STALE);
             }
             let new = Rect::new(placement.x, placement.y, old.w, old.h);
             layout.push((name.clone(), output, old, new));
@@ -99,12 +120,12 @@ impl State {
         // The command may have waited in the queue while an output changed mode or scale.
         // Validate against the current logical sizes before changing the pointer or any output.
         let new_layout: Vec<_> = layout.iter().map(|(_, _, _, new)| *new).collect();
-        // One screen must sit at (0, 0): the compositor's own framebuffer is drawn from there
-        // (see `anchor_to_origin`), so a layout with an empty top-left corner cannot be shown.
-        if !crate::output_layout::valid_arrangement(&new_layout)
-            || !new_layout.iter().any(|rect| rect.x == 0 && rect.y == 0)
-        {
-            return false;
+        // Free-form layouts are accepted: any connected, non-overlapping set whose top and left
+        // edges each have a monitor. No single monitor has to sit exactly at (0, 0).
+        if !crate::output_layout::valid_arrangement(&new_layout) {
+            return Err(
+                "the monitors must form one connected layout without overlap, starting at the top-left",
+            );
         }
         let windows: Vec<_> = self
             .model
@@ -146,7 +167,7 @@ impl State {
         }
         self.refresh_window_outputs();
         self.request_full_redraw();
-        true
+        Ok(())
     }
 
     /// Bounds a dragged window may roam in: the whole output layout, so a move can cross onto a

@@ -1708,9 +1708,9 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
                     y: rect.y,
                 })
                 .collect();
-            if !state.set_output_arrangement(&placements) {
+            if let Err(reason) = state.set_output_arrangement(&placements) {
                 flamewm_api::diag_eprintln!(
-                    "flamewm-wayland: saved output arrangement could not be restored"
+                    "flamewm-wayland: saved output arrangement could not be restored: {reason}"
                 );
             }
         }
