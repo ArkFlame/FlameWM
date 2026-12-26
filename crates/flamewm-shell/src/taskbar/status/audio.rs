@@ -424,12 +424,18 @@ fn default_endpoint_of_kind(
         .find(|endpoint| endpoint.is_default && endpoint.kind == kind)
 }
 
-/// Live `(volume_percent, muted)` of the default output sink, allocation-free: the volume OSD
-/// reads it on every shell turn and only needs those two fields.
+/// Live `(sink name, volume_percent, muted)` of the default output sink, allocation-free: the
+/// volume OSD reads it on every shell turn. The name identifies the sink, so the OSD can tell a
+/// level change on the same sink from a different sink becoming the default.
 #[must_use]
-pub fn default_sink_level(snapshot: &AudioSnapshot) -> Option<(u8, bool)> {
-    default_endpoint_of_kind(snapshot, AudioEndpointKind::Sink)
-        .map(|endpoint| (endpoint.volume_percent, endpoint.muted))
+pub fn default_sink_level(snapshot: &AudioSnapshot) -> Option<(&str, u8, bool)> {
+    default_endpoint_of_kind(snapshot, AudioEndpointKind::Sink).map(|endpoint| {
+        (
+            endpoint.name.as_str(),
+            endpoint.volume_percent,
+            endpoint.muted,
+        )
+    })
 }
 
 /// Resolve a stable endpoint/stream row id into one revision-fenced action.
