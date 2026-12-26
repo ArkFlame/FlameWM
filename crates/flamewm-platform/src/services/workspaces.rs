@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use flamewm_api::ports::WorkspacePort;
 use flamewm_api::safe_config::{load_or_default, quarantine_before_save};
 use flamewm_api::workspace::{
-    WorkspacePlan, WorkspaceSnapshot, MAX_WORKSPACES, WORKSPACE_COUNT_KEY,
+    MAX_WORKSPACES, WORKSPACE_COUNT_KEY, WorkspacePlan, WorkspaceSnapshot,
 };
 use flamewm_api::{ErrorCode, FlameError, FlameResult, WindowRef};
 
