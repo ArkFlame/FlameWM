@@ -46,6 +46,7 @@ The screenshots come from an isolated FlameWM session on a private Xvfb display,
 - X11 window management, workspaces, desktop icons, wallpapers and panels.
 - Settings, widgets, notifications, screenshots, audio controls and built-in apps.
 - Optional features include ARK AI and weather.
+- Automatic weather location (opt-in) asks ipwho.is, then ipinfo.io, then IP2Location.io. FlameWM uses IP2Location.io [IP geolocation](https://www.ip2location.io) web service.
 - Wayland runs native Wayland and XWayland clients, with DRM/KMS and nested backends. See [`docs/WAYLAND_PLAN.md`](docs/WAYLAND_PLAN.md).
 - Some display features and the Dock are incomplete; see [`docs/WINDOW_MANAGEMENT.md`](docs/WINDOW_MANAGEMENT.md) and [`docs/DOCK_DESIGN.md`](docs/DOCK_DESIGN.md).
 
