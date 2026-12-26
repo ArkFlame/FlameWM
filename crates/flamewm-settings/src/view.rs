@@ -110,6 +110,7 @@ mod tests {
         "display-selected-title",
         "display-selected-resolution",
         "display-scale-value",
+        "display-brightness-value",
         "icon-theme-selected-name",
         "selection-opacity-value",
         "snap-opacity-value",
@@ -167,6 +168,7 @@ mod tests {
         "taskbar-output-3",
         "display-output-page-label",
         "display-mode-page-label",
+        "display-refresh-page-label",
         "taskbar-output-page-label",
         "hotkey-key-start",
         "hotkey-key-left",
@@ -755,6 +757,16 @@ mod tests {
         ("display-output-next", "settings.display.outputs.next"),
         ("display-mode-prev", "settings.display.modes.prev"),
         ("display-mode-next", "settings.display.modes.next"),
+        (
+            "display-resolution-prev",
+            "settings.display.resolution.prev",
+        ),
+        (
+            "display-resolution-next",
+            "settings.display.resolution.next",
+        ),
+        ("display-refresh-prev", "settings.display.refresh.prev"),
+        ("display-refresh-next", "settings.display.refresh.next"),
         ("taskbar-output-prev", "settings.display.outputs.prev"),
         ("taskbar-output-next", "settings.display.outputs.next"),
     ];
@@ -764,6 +776,10 @@ mod tests {
         "display-output-next-off",
         "display-mode-prev-off",
         "display-mode-next-off",
+        "display-resolution-prev-off",
+        "display-resolution-next-off",
+        "display-refresh-prev-off",
+        "display-refresh-next-off",
         "taskbar-output-prev-off",
         "taskbar-output-next-off",
     ];
@@ -771,6 +787,7 @@ mod tests {
     const PAGER_LABEL_IDS: &[&str] = &[
         "display-output-page-label",
         "display-mode-page-label",
+        "display-refresh-page-label",
         "taskbar-output-page-label",
     ];
 

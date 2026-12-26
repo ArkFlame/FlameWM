@@ -361,10 +361,32 @@ pub struct BrightnessSnapshot {
     pub percent: u8,
 }
 
+/// Brightness of the outputs the WM dims in software or over DDC/CI (panels stay on
+/// `BrightnessSnapshot`), plus the connector under the pointer. The OSD shows the pointer output's
+/// level; Settings draws one slider per entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputBrightnessSnapshot {
+    pub pointer_connector: Option<String>,
+    pub levels: Vec<OutputBrightnessLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputBrightnessLevel {
+    pub connector: String,
+    pub percent: u8,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrightnessAction {
     pub percent: u8,
     pub generation: u64,
+}
+
+/// Brightness of one external output, by connector. Absolute, so it carries no generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputBrightnessAction {
+    pub connector: String,
+    pub percent: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -498,6 +520,7 @@ pub struct SystemSnapshot {
     pub power: PowerSnapshot,
     pub power_profiles: PowerProfilesSnapshot,
     pub brightness: BrightnessSnapshot,
+    pub output_brightness: OutputBrightnessSnapshot,
     pub bluetooth: BluetoothSnapshot,
 }
 
@@ -549,6 +572,8 @@ pub enum SystemAction {
     SetDefaultOutput(AudioDefaultOutputAction),
     SetDefaultInput(AudioDefaultInputAction),
     SetBrightness(BrightnessAction),
+    /// Absolute level of one external output that dims in software or on its own controls.
+    SetOutputBrightness(OutputBrightnessAction),
     SetPowerProfile(PowerProfile),
     BluetoothDevice(BluetoothDeviceAction),
     VpnConnection(VpnConnectionAction),
@@ -673,6 +698,9 @@ impl core::fmt::Debug for SystemAction {
                 f.debug_tuple("SetDefaultInput").field(action).finish()
             }
             Self::SetBrightness(action) => f.debug_tuple("SetBrightness").field(action).finish(),
+            Self::SetOutputBrightness(action) => {
+                f.debug_tuple("SetOutputBrightness").field(action).finish()
+            }
             Self::SetPowerProfile(profile) => {
                 f.debug_tuple("SetPowerProfile").field(profile).finish()
             }

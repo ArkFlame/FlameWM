@@ -15,7 +15,7 @@ use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_cons
 use crate::cursor_warp::{local_inside, warp_accepted};
 
 /// Sub-step fraction carried per axis (`[horizontal, vertical]`) from one wheel report to the next.
-/// Each report still goes out as its own frame, as KWin forwards it (`PointerInputRedirection::
+/// Each report still goes out as its own frame, as `KWin` forwards it (`PointerInputRedirection::
 /// processAxis`); only the fraction outlives the frame that produced it.
 #[derive(Default)]
 struct StepResidual([f64; 2]);

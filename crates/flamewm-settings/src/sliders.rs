@@ -343,6 +343,23 @@ pub(crate) fn display_scale_from_slider(text: &str) -> Result<u16, String> {
     Ok(DISPLAY_SCALE_MIN + ticks * DISPLAY_SCALE_STEP)
 }
 
+pub(crate) const DISPLAY_BRIGHTNESS_SLIDER: &str = "slider.display-brightness";
+
+/// Maps the brightness track percent (0..=100) to an output level. The floor is the policy's, so a
+/// drag to the far left never asks for a fully black monitor.
+pub(crate) fn display_brightness_from_slider(text: &str) -> Result<u8, String> {
+    let fraction: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid display brightness slider value '{text}'"))?;
+    if !fraction.is_finite() {
+        return Err("display brightness slider requires a finite number".to_owned());
+    }
+    Ok(flamewm_api::output_brightness::clamp_percent(
+        fraction.clamp(0.0, 100.0).round() as u8,
+    ))
+}
+
 // One authority for the speed bounds: the motion policy that consumes the value.
 pub(crate) const ANIMATION_SPEED_MIN: i64 = flamewm_api::motion::MIN_SPEED;
 pub(crate) const ANIMATION_SPEED_MAX: i64 = flamewm_api::motion::MAX_SPEED;

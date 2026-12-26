@@ -301,6 +301,21 @@ pub(crate) fn system_action_request(
                 required_u64(&call.args[2], "expectedRevision")?,
             )
         }
+        "SetOutputBrightness" => {
+            expect_arity(call, 3)?;
+            let percent = u8::try_from(required_u32(&call.args[1], "percent")?)
+                .map_err(|_| invalid("percent exceeds u8"))?;
+            if percent > 100 {
+                return Err(invalid("percent must be in 0..=100"));
+            }
+            (
+                SystemAction::SetOutputBrightness(OutputBrightnessAction {
+                    connector: required_string(&call.args[0], "connector")?.to_owned(),
+                    percent,
+                }),
+                required_u64(&call.args[2], "expectedRevision")?,
+            )
+        }
         _ => {
             return Err(ControlError {
                 name: flamewm_control_core::error_name(ErrorCode::NotFound),
@@ -494,6 +509,13 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
             vec![
                 WireValue::U32(u32::from(action.percent)),
                 WireValue::U64(action.generation),
+            ],
+        ),
+        SystemAction::SetOutputBrightness(action) => (
+            "SetOutputBrightness",
+            vec![
+                WireValue::String(action.connector.clone()),
+                WireValue::U32(u32::from(action.percent)),
             ],
         ),
     };

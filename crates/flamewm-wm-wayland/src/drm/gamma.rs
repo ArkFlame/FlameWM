@@ -72,14 +72,17 @@ pub(super) const fn decide_blue_light_path(
 pub(super) struct BlueLightLut {
     /// Intensity currently in the hardware table, or `None` when it is unknown.
     pub(super) applied: Option<u8>,
+    /// Software brightness gain (percent) baked into that table; 100 is no gain.
+    pub(super) gain: u8,
     /// Set by the first failed commit; the output then stays on the veil until it is rescanned.
     pub(super) failed: bool,
 }
 
-/// True when the table must be rewritten for `intensity`: once per change, never per frame, and
-/// never after a failure (that would be a retry storm). An unknown table is always rewritten.
-pub(super) const fn lut_write_due(state: BlueLightLut, intensity: u8) -> bool {
-    !state.failed && !matches!(state.applied, Some(applied) if applied == intensity)
+/// True when the table must be rewritten for `intensity` and `gain`: once per change, never per frame,
+/// and never after a failure (that would be a retry storm). An unknown table is always rewritten.
+pub(super) const fn lut_write_due(state: BlueLightLut, intensity: u8, gain: u8) -> bool {
+    !state.failed
+        && !matches!(state.applied, Some(applied) if applied == intensity && state.gain == gain)
 }
 
 /// Packs the three per-channel curves (index = input code) into LUT entries. `None` when the
@@ -227,21 +230,46 @@ mod tests {
         let fresh = BlueLightLut::default();
         assert_eq!(fresh.applied, None);
         assert!(
-            lut_write_due(fresh, 0),
+            lut_write_due(fresh, 0, 100),
             "unknown table at identity is still rewritten"
         );
-        assert!(lut_write_due(fresh, 40));
+        assert!(lut_write_due(fresh, 40, 100));
         let applied = BlueLightLut {
             applied: Some(40),
+            gain: 100,
             failed: false,
         };
         assert!(
-            !lut_write_due(applied, 40),
+            !lut_write_due(applied, 40, 100),
             "same intensity is not rewritten"
         );
         assert!(
-            lut_write_due(applied, 0),
+            lut_write_due(applied, 0, 100),
             "clearing back to identity is a write"
+        );
+    }
+
+    #[test]
+    fn brightness_gain_is_part_of_the_table_identity() {
+        let at_full = BlueLightLut {
+            applied: Some(0),
+            gain: 100,
+            failed: false,
+        };
+        assert!(!lut_write_due(at_full, 0, 100));
+        assert!(
+            lut_write_due(at_full, 0, 60),
+            "a brightness change rewrites the table"
+        );
+        let dimmed = BlueLightLut {
+            applied: Some(0),
+            gain: 60,
+            failed: false,
+        };
+        assert!(!lut_write_due(dimmed, 0, 60));
+        assert!(
+            lut_write_due(dimmed, 0, 100),
+            "returning to full brightness clears the table"
         );
     }
 
@@ -249,29 +277,32 @@ mod tests {
     fn a_table_left_by_a_crashed_run_is_cleared_at_zero() {
         let stale = BlueLightLut::default();
         assert!(
-            lut_write_due(stale, 0),
+            lut_write_due(stale, 0, 100),
             "intensity 0 must clear a leftover table"
         );
         let known_identity = BlueLightLut {
             applied: Some(0),
+            gain: 100,
             failed: false,
         };
-        assert!(!lut_write_due(known_identity, 0));
+        assert!(!lut_write_due(known_identity, 0, 100));
     }
 
     #[test]
     fn a_failed_output_is_never_rewritten() {
         let failed = BlueLightLut {
             applied: Some(0),
+            gain: 100,
             failed: true,
         };
-        assert!(!lut_write_due(failed, 40));
-        assert!(!lut_write_due(failed, 0));
+        assert!(!lut_write_due(failed, 40, 100));
+        assert!(!lut_write_due(failed, 0, 100));
         let failed_unknown = BlueLightLut {
             applied: None,
+            gain: 100,
             failed: true,
         };
-        assert!(!lut_write_due(failed_unknown, 0));
+        assert!(!lut_write_due(failed_unknown, 0, 100));
     }
 
     #[test]

@@ -145,6 +145,8 @@ pub(crate) enum SettingsAction {
     DisplaySlot(usize),
     OutputPage(PageStep),
     ModePage(PageStep),
+    DisplayResolutionStep(PageStep),
+    DisplayRefreshStep(PageStep),
     DisplayBegin(ModeId),
     DisplayScale(u16),
     /// Makes the selected output primary, as a revertible WM transaction.
@@ -195,6 +197,8 @@ pub(crate) enum SettingsAction {
     AnimationSpeedSlider,
     /// Drag-only selected output scale slider; only Release changes runtime scale.
     DisplayScaleSlider,
+    /// Drag-only brightness slider of the selected external output; only Release writes the level.
+    DisplayBrightnessSlider,
     /// Drag-only glass slider in `GLASS_SLIDERS`; the value arrives as event text, see
     /// `handle_glass_slider_drag`.
     GlassSlider,
@@ -643,6 +647,9 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
     if action == DISPLAY_SCALE_SLIDER {
         return Ok(SettingsAction::DisplayScaleSlider);
     }
+    if action == DISPLAY_BRIGHTNESS_SLIDER {
+        return Ok(SettingsAction::DisplayBrightnessSlider);
+    }
     if let Some(direction) = action
         .strip_prefix("settings.selection-opacity.")
         .and_then(step)
@@ -1004,6 +1011,14 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         "settings.display.outputs.next" => Ok(SettingsAction::OutputPage(PageStep::Next)),
         "settings.display.modes.prev" => Ok(SettingsAction::ModePage(PageStep::Prev)),
         "settings.display.modes.next" => Ok(SettingsAction::ModePage(PageStep::Next)),
+        "settings.display.resolution.prev" => {
+            Ok(SettingsAction::DisplayResolutionStep(PageStep::Prev))
+        }
+        "settings.display.resolution.next" => {
+            Ok(SettingsAction::DisplayResolutionStep(PageStep::Next))
+        }
+        "settings.display.refresh.prev" => Ok(SettingsAction::DisplayRefreshStep(PageStep::Prev)),
+        "settings.display.refresh.next" => Ok(SettingsAction::DisplayRefreshStep(PageStep::Next)),
         _ => Err(format!("unknown settings action '{action}'")),
     }
 }

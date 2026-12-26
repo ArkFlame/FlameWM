@@ -440,6 +440,28 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
         "brightnessPercent".to_owned(),
         WireValue::U32(u32::from(snapshot.brightness.percent)),
     );
+    if let Some(connector) = &snapshot.output_brightness.pointer_connector {
+        out.insert(
+            "outputBrightnessPointer".to_owned(),
+            WireValue::String(connector.clone()),
+        );
+    }
+    out.insert(
+        "outputBrightnessLevels".to_owned(),
+        WireValue::Array(
+            snapshot
+                .output_brightness
+                .levels
+                .iter()
+                .map(|level| {
+                    WireValue::Dict(dict_of([
+                        ("connector", WireValue::String(level.connector.clone())),
+                        ("percent", WireValue::U32(u32::from(level.percent))),
+                    ]))
+                })
+                .collect(),
+        ),
+    );
     out.insert(
         "audioAvailability".to_owned(),
         WireValue::String(availability_name(snapshot.audio.availability).to_owned()),

@@ -18,6 +18,26 @@ fr_diff_pm() {
   echo $(( ae * 1000 / ($5 * $6) ))
 }
 
+# fr_changed_box <a.png> <b.png> x y w h: absolute "X Y W H" of the box around the pixels that changed
+# inside the region (8% fuzz, as fr_diff_pm), or nothing when no pixel changed. A popup's footprint is
+# measured inside its own box, so a dark menu over a dark wallpaper is not diluted by the rest of the region.
+fr_changed_box() {
+  local g="${5}x${6}+${3}+${4}" t box ae
+  [ -s "$1" ] && [ -s "$2" ] || return 0
+  t=$(mktemp -d) || return 0
+  magick "$1" -crop "$g" +repage "$t/a.png"
+  magick "$2" -crop "$g" +repage "$t/b.png"
+  ae=$(magick compare -metric AE -fuzz 8% "$t/a.png" "$t/b.png" null: 2>&1); ae=${ae%% *}; ae=${ae%%.*}
+  if [ "${ae:-0}" -gt 0 ] 2>/dev/null; then
+    box=$(magick "$t/a.png" "$t/b.png" -compose difference -composite -colorspace gray -threshold 8% -format '%@' info: 2>/dev/null)
+    # WxH+X+Y, parsed by expansion (no regex): W, H, then X and Y relative to the region.
+    local bw=${box%%x*} rest=${box#*x} bh bx by
+    bh=${rest%%+*}; rest=${rest#*+}; bx=${rest%%+*}; by=${rest#*+}
+    case "$bw$bh$bx$by" in *[!0-9]*|'') ;; *) echo "$(( $3 + bx )) $(( $4 + by )) $bw $bh";; esac
+  fi
+  rm -rf "$t"
+}
+
 # fr_mean_pm <png> x y w h: mean luminance inside the region, per mille.
 fr_mean_pm() {
   local v

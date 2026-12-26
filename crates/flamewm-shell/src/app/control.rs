@@ -791,31 +791,47 @@ impl ShellLoop {
     }
 }
 
-/// Output rect and UI scale for the shell's active output: the shown panel's output, else the
-/// snapshot's primary, connected or first output. Falls back to the work area at 100%.
+/// Output rect and UI scale for the OSD: the output under the pointer when the WM reports one, else
+/// the shown panel's output, else the snapshot's primary, connected or first output. Falls back to
+/// the work area at 100%.
 pub(super) fn active_output_target(
     surfaces: &ShellSurfaces,
     snapshot: &ShellSnapshot,
 ) -> (flamewm_api::Rect, f32) {
-    let panel = surfaces.placement().output.clone();
-    let panel = flamewm_shell::osd::OsdOutput {
-        geometry: panel.geometry,
-        scale_percent: panel.shell_scale_percent,
-        primary: panel.primary,
-        connected: panel.connected,
-    };
-    let outputs = snapshot
-        .displays
-        .outputs
-        .iter()
-        .map(|output| flamewm_shell::osd::OsdOutput {
+    let osd_output =
+        |output: &flamewm_api::display::OutputSnapshot| flamewm_shell::osd::OsdOutput {
             geometry: output.geometry,
             scale_percent: output.shell_scale_percent,
             primary: output.primary,
             connected: output.connected,
+        };
+    let pointer = snapshot
+        .system
+        .output_brightness
+        .pointer_connector
+        .as_deref()
+        .and_then(|connector| {
+            snapshot
+                .displays
+                .outputs
+                .iter()
+                .find(|output| output.connector == connector)
         })
+        .map(osd_output);
+    let panel = surfaces.placement().output.clone();
+    let preferred = pointer.or(Some(flamewm_shell::osd::OsdOutput {
+        geometry: panel.geometry,
+        scale_percent: panel.shell_scale_percent,
+        primary: panel.primary,
+        connected: panel.connected,
+    }));
+    let outputs = snapshot
+        .displays
+        .outputs
+        .iter()
+        .map(osd_output)
         .collect::<Vec<_>>();
-    match flamewm_shell::osd::target_output(Some(panel), &outputs) {
+    match flamewm_shell::osd::target_output(preferred, &outputs) {
         Some(target) => (target.geometry, f32::from(target.scale_percent) / 100.0),
         None => (surfaces.work_area(), 1.0),
     }

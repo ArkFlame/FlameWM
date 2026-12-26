@@ -240,16 +240,28 @@ fn close_hover_is_local_to_control_and_keeps_alpha_corners() {
 fn desktop_capture_replaces_the_stamp_and_clears_pending_damage() {
     let commit = |n: usize| CommitCounter::from(n);
     let mut cache = Decorations::default();
-    cache.set_desktop((4, 3), vec![((0, 0, 4, 3), commit(1))], vec![0; 4]);
+    cache.set_desktop(
+        "A",
+        (4, 3),
+        (0, 0).into(),
+        vec![((0, 0, 4, 3), commit(1))],
+        vec![0; 4],
+    );
     cache
-        .desktop
-        .as_mut()
+        .desktops
+        .get_mut("A")
         .expect("capture")
         .pending_damage
         .add(Rectangle::new((1, 1).into(), (2, 2).into()));
     // Wallpaper repaint: same surface and size, one surface committed again.
-    cache.set_desktop((4, 3), vec![((0, 0, 4, 3), commit(8))], vec![0; 4]);
-    let desktop = cache.desktop.as_ref().expect("capture");
+    cache.set_desktop(
+        "A",
+        (4, 3),
+        (0, 0).into(),
+        vec![((0, 0, 4, 3), commit(8))],
+        vec![0; 4],
+    );
+    let desktop = cache.desktops.get("A").expect("capture");
     assert_eq!(desktop.commits, vec![((0, 0, 4, 3), commit(8))]);
     assert_eq!(
         desktop.pending_damage,
@@ -257,23 +269,76 @@ fn desktop_capture_replaces_the_stamp_and_clears_pending_damage() {
         "a capture consumes the damage ignored since the last one"
     );
     // Output resized: the next wait check drops the throttle and recaptures.
-    assert_eq!(cache.recapture_wait((5, 3), Instant::now()), None);
+    assert_eq!(cache.recapture_wait("A", (5, 3), Instant::now()), None);
 }
 
 #[test]
 fn idle_desktop_drops_the_output_sized_capture() {
     let commit = |n: usize| CommitCounter::from(n);
     let mut cache = Decorations::default();
-    cache.set_desktop((4, 3), vec![((0, 0, 4, 3), commit(1))], vec![0; 4]);
-    cache.drop_desktop();
+    cache.set_desktop(
+        "A",
+        (4, 3),
+        (0, 0).into(),
+        vec![((0, 0, 4, 3), commit(1))],
+        vec![0; 4],
+    );
+    cache.drop_desktop("A");
     assert!(
-        cache.desktop.is_none(),
+        cache.desktops.is_empty(),
         "idle capture must not stay resident"
     );
     assert_eq!(
-        cache.recapture_wait((4, 3), Instant::now()),
+        cache.recapture_wait("A", (4, 3), Instant::now()),
         None,
         "next use recaptures"
+    );
+}
+
+#[test]
+fn each_output_keeps_its_own_capture() {
+    let mut cache = Decorations::default();
+    cache.set_desktop("A", (4, 3), (0, 0).into(), Vec::new(), vec![0; 4]);
+    cache.set_desktop("B", (2, 2), (4, 0).into(), Vec::new(), vec![0; 4]);
+    let a = cache.desktops["A"].generation;
+    let b = cache.desktops["B"].generation;
+    assert_ne!(a, b, "generations name one capture across outputs");
+    // Dropping B leaves A's capture (and its generation) untouched.
+    cache.drop_desktop("B");
+    assert!(cache.desktops.contains_key("A"));
+    assert_eq!(cache.desktops["A"].generation, a);
+    assert!(!cache.desktops.contains_key("B"));
+    // With no capture left for B, its next use recaptures at once.
+    assert_eq!(cache.recapture_wait("B", (2, 2), Instant::now()), None);
+}
+
+#[test]
+fn replacing_a_capture_drops_only_its_own_popup_tiles() {
+    let mut cache = Decorations::default();
+    cache.set_desktop("A", (4, 3), (0, 0).into(), Vec::new(), vec![0; 4]);
+    cache.set_desktop("B", (4, 3), (4, 0).into(), Vec::new(), vec![0; 4]);
+    let gen_a = cache.desktops["A"].generation;
+    let gen_b = cache.desktops["B"].generation;
+    let tile = || {
+        MemoryRenderBuffer::from_slice(
+            &[0; 4],
+            Fourcc::Argb8888,
+            (1, 1),
+            1,
+            Transform::Normal,
+            None,
+        )
+    };
+    cache.surfaces.insert((gen_a, 0, 0, 1, 1, 0), tile());
+    cache.surfaces.insert((gen_b, 0, 0, 1, 1, 0), tile());
+    cache.set_desktop("A", (4, 3), (0, 0).into(), Vec::new(), vec![0; 4]);
+    assert!(
+        !cache.surfaces.keys().any(|key| key.0 == gen_a),
+        "A's tiles were cropped from the replaced capture"
+    );
+    assert!(
+        cache.surfaces.keys().any(|key| key.0 == gen_b),
+        "B's tiles still match B's capture"
     );
 }
 
@@ -298,10 +363,10 @@ fn dropping_the_capture_keeps_cached_bars() {
                 Transform::Normal,
                 None,
             ),
-            desktop: None,
+            desktop: HashMap::new(),
         },
     );
-    cache.drop_desktop();
+    cache.drop_desktop("A");
     assert!(
         cache.parts.contains_key(&1),
         "bar pixels are independent of the capture and must be reused"
@@ -312,12 +377,16 @@ fn dropping_the_capture_keeps_cached_bars() {
 fn desktop_recapture_is_throttled_for_one_interval_then_allowed() {
     let mut cache = Decorations::default();
     let now = Instant::now();
-    assert_eq!(cache.recapture_wait((4, 3), now), None, "no capture yet");
-    cache.set_desktop((4, 3), Vec::new(), vec![0; 4]);
-    let captured = cache.desktop.as_ref().expect("capture").captured_at;
+    assert_eq!(
+        cache.recapture_wait("A", (4, 3), now),
+        None,
+        "no capture yet"
+    );
+    cache.set_desktop("A", (4, 3), (0, 0).into(), Vec::new(), vec![0; 4]);
+    let captured = cache.desktops["A"].captured_at;
     let early = captured + Duration::from_millis(40);
     assert_eq!(
-        cache.recapture_wait((4, 3), early),
+        cache.recapture_wait("A", (4, 3), early),
         Some(
             DESKTOP_RECAPTURE_INTERVAL
                 .checked_sub(Duration::from_millis(40))
@@ -325,11 +394,11 @@ fn desktop_recapture_is_throttled_for_one_interval_then_allowed() {
         )
     );
     assert_eq!(
-        cache.recapture_wait((4, 3), captured + DESKTOP_RECAPTURE_INTERVAL),
+        cache.recapture_wait("A", (4, 3), captured + DESKTOP_RECAPTURE_INTERVAL),
         None
     );
     // A resized output is never throttled: the old capture cannot be shown at the new size.
-    assert_eq!(cache.recapture_wait((5, 3), early), None);
+    assert_eq!(cache.recapture_wait("A", (5, 3), early), None);
 }
 
 #[test]

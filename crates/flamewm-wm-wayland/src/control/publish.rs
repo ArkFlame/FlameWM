@@ -106,6 +106,7 @@ impl Service {
     }
 
     pub(super) fn publish_changes(&self) {
+        self.publish_output_brightness();
         // The windows cache is a view of the mirror, and only `sync` changes the mirror. While the
         // generation the cache last matched is current, the window scan is skipped entirely: a quiet
         // turn costs one counter read instead of a pass over every window.
@@ -133,6 +134,23 @@ impl Service {
 
     /// Refresh the platform topology when the compositor changes it, then announce the
     /// authoritative platform snapshot and reconcile panels before publishing them.
+    /// Hands the system state the connector under the pointer and every output level. Both come
+    /// from the mirror, so a quiet turn costs one copy of a short list.
+    fn publish_output_brightness(&self) {
+        let mirror = self.mirror.borrow();
+        let pointer_connector = displays::output_at_point(&mirror.outputs, mirror.pointer)
+            .map(|output| output.connector.clone());
+        let snapshot = OutputBrightnessSnapshot {
+            pointer_connector,
+            levels: mirror.output_levels.clone(),
+        };
+        drop(mirror);
+        self.host
+            .borrow_mut()
+            .system_mut()
+            .update_output_brightness(snapshot);
+    }
+
     fn publish_displays(&self) -> bool {
         let engine_revision = self.mirror.borrow().display_revision;
         let mut host = self.host.borrow_mut();

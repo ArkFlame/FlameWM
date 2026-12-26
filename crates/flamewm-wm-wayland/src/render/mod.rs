@@ -51,7 +51,7 @@ pub(crate) mod multi_gpu;
 #[cfg(feature = "multi-gpu")]
 pub(crate) fn offload_scene_safe(state: &crate::state::State) -> bool {
     let decorations = state.decorations.borrow();
-    decorations.desktop.is_none()
+    decorations.desktops.is_empty()
         && decorations.surfaces.is_empty()
         && decorations.docks.is_empty()
         && decorations.rings.is_empty()
@@ -159,6 +159,8 @@ enum SolidKey {
     LockCover(String, i32, i32),
     /// The blue-light veil of an output, keyed by its connector and physical size.
     BlueLight(String, i32, i32),
+    /// The brightness overlay dim of an output without a gamma table, keyed like the veil.
+    VeilDim(String, i32, i32),
     /// One letterbox bar of a fitted fullscreen window, by its index in `window_letterbox_bars`.
     Letterbox(WindowId, u8),
 }
@@ -388,6 +390,7 @@ fn blue_light_stamp(state: &State) -> u64 {
         } else {
             0
         }
+        | (state.output_brightness.revision() & 0x3fff_ffff) << 33
 }
 
 /// Title and control ink for the titlebar material this backend paints now.
@@ -447,6 +450,40 @@ pub(crate) fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Phy
     let origin = physical_point(rect.x, rect.y, scale);
     let end = physical_point(rect.x + rect.w, rect.y + rect.h, scale);
     Rectangle::new(origin, (end.x - origin.x, end.y - origin.y).into())
+}
+
+/// Layout-space physical origin of the desktop capture: the primary output's top-left. The capture
+/// texture is one primary-sized frame, so a layout-space device point minus this origin is a texel
+/// of it. It is the same origin the scene is relocated by when the capture is rendered
+/// (`backdrop::start_capture`), so the two always agree.
+pub(crate) fn capture_origin(primary: Rect, scale: f64) -> Point<i32, Physical> {
+    physical_point(primary.x, primary.y, scale)
+}
+
+/// Layout-space physical rect the desktop capture covers: the primary output, `size` physical px.
+/// A consumer rect outside it has no texel to read.
+pub(crate) fn capture_bounds(
+    primary: Rect,
+    scale: f64,
+    size: Size<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    Rectangle::new(capture_origin(primary, scale), size)
+}
+
+/// Device rect of a layout-space logical `rect` in the desktop capture's texel frame (see
+/// [`capture_origin`]). A rect on another output lands outside the primary-sized capture.
+#[cfg(test)]
+pub(crate) fn capture_local_rect(
+    rect: Rect,
+    primary: Rect,
+    scale: f64,
+) -> Rectangle<i32, Physical> {
+    let device = client_backdrop_rect(rect, scale);
+    let origin = capture_origin(primary, scale);
+    Rectangle::new(
+        (device.loc.x - origin.x, device.loc.y - origin.y).into(),
+        device.size,
+    )
 }
 
 /// The extent the frame body covers: the client's committed size when it is smaller than the
@@ -1319,21 +1356,6 @@ fn marquee_slot_at(item: &crate::scene::SceneItem, state: &State) -> bool {
     }
 }
 
-/// Elements for `items` in front-to-back order. `capture` builds the scene under a Dock backdrop:
-/// it produces no backdrop elements, so a translucent surface never captures another one.
-/// Owned result for callers that cannot append into an existing buffer.
-fn scene_elements(
-    state: &State,
-    renderer: &mut GlowRenderer,
-    decorations: &mut Decorations,
-    items: impl IntoIterator<Item = crate::scene::SceneItem>,
-    capture: bool,
-) -> Vec<Elem> {
-    let mut out: Vec<Elem> = Vec::new();
-    scene_elements_into(state, renderer, decorations, items, capture, &mut out);
-    out
-}
-
 /// Largest element capacity kept in the pooled scene buffer; a bigger one is dropped on return so a
 /// one-off dense scene does not pin its allocation for the rest of the session.
 const MAX_SCENE_BUFFER_CAPACITY: usize = 256;
@@ -1534,8 +1556,9 @@ fn scene_elements_with(
     use crate::scene::SceneItem;
 
     let scale = target.map_or_else(|| state.output_scale(), |(_, _, scale)| scale);
-    // Captured backdrop textures currently belong to the primary output. Never sample them
-    // in a secondary scene: the primary's pixels and scale do not describe this output.
+    // Docks and window backdrops sample the primary-only dock pipeline, so only the primary's scene
+    // reads them. Titlebars and popup tiles sample their own output's desktop capture (see
+    // `Decorations::desktops`), so every output's scene reads those.
     let sampled_backdrops = target.is_none();
     let mut hovered_button = None;
     // Physical area this output shows. A managed window whose whole frame misses it (another
@@ -1546,6 +1569,9 @@ fn scene_elements_with(
         scale,
     );
     let output = target.map_or(&state.output, |(output, _, _)| output);
+    // The capture this scene's translucent tiles sample: named by its output, absent while capturing
+    // (a capture never samples a capture).
+    let backdrop_name = (!capture).then(|| output.name());
     let veil = if !capture && state.blue_light_veil_for(output) {
         let size = output
             .current_mode()
@@ -1559,6 +1585,26 @@ fn scene_elements_with(
         None
     };
     append_blue_light_veil(out, veil);
+    // An output whose gamma table cannot carry its brightness gain dims through a black overlay at
+    // (100 - level)%. It sits beside the blue veil, in front of the windows it dims. The store check
+    // keeps the name lookup off the frame when no output is dimmed.
+    let dim = if !capture && state.output_brightness.any_veil_dim() {
+        let connector = output.name();
+        let percent = state.output_brightness.veil_dim_percent(&connector);
+        (percent > 0).then(|| {
+            let size = output
+                .current_mode()
+                .map_or_else(|| state.physical_output_size(), |mode| mode.size);
+            Elem::Solid(stable_solid(
+                SolidKey::VeilDim(connector, size.w, size.h),
+                Rectangle::new(visible.loc, (size.w, size.h).into()),
+                [0.0, 0.0, 0.0, f32::from(percent) / 100.0],
+            ))
+        })
+    } else {
+        None
+    };
+    out.extend(dim);
     // Opaque areas already drawn in front of the current item. The traversal is front to back, so
     // a window whose frame fits inside one of these is fully hidden and needs no element work.
     // The bounded buffer is reused across frames: clearing keeps its capacity, and the list is
@@ -1705,11 +1751,13 @@ fn scene_elements_with(
                             );
                             match unmanaged_backdrop_tile(
                                 entry.below,
-                                capture || !sampled_backdrops,
+                                capture,
                                 glass_flat(),
                                 entry.strut.is_some(),
                                 radius,
                             ) {
+                                // Docks are primary-only: a secondary scene leaves its strip unblurred.
+                                BackdropTile::Dock if !sampled_backdrops => {}
                                 BackdropTile::Dock => {
                                     // The blurred scene is only needed under the bar, not the strip.
                                     let bar = entry.visible_rect();
@@ -1728,12 +1776,15 @@ fn scene_elements_with(
                                     ));
                                 }
                                 BackdropTile::Popup(radius) => {
-                                    popup_tiles.extend(decorations.surface_backdrop(
-                                        renderer,
-                                        rect,
-                                        scale,
-                                        u32::from(radius),
-                                    ));
+                                    if let Some(name) = backdrop_name.as_deref() {
+                                        popup_tiles.extend(decorations.surface_backdrop(
+                                            renderer,
+                                            name,
+                                            rect,
+                                            scale,
+                                            u32::from(radius),
+                                        ));
+                                    }
                                 }
                                 BackdropTile::None => {}
                             }
@@ -1895,12 +1946,9 @@ fn scene_elements_with(
                             }
                             // The blurred desktop goes beneath the bar (front-to-back order: after it).
                             // Never while capturing: the backdrop would sample the previous capture into itself.
-                            if let Some(backdrop) = (!capture && sampled_backdrops)
-                                .then(|| {
-                                    decorations.titlebar_backdrop(renderer, id, titlebar, scale)
-                                })
-                                .flatten()
-                            {
+                            if let Some(backdrop) = backdrop_name.as_deref().and_then(|name| {
+                                decorations.titlebar_backdrop(renderer, name, id, titlebar, scale)
+                            }) {
                                 out.push(backdrop);
                             }
                             dl.mark(stage_timers::Stage::Titlebar);
@@ -3792,5 +3840,7 @@ mod callback_scratch_tests {
     }
 }
 
+#[cfg(test)]
+mod capture_frame_tests;
 #[cfg(test)]
 mod surface_backdrop_tests;

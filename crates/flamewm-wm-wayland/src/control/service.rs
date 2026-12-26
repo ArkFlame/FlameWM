@@ -92,6 +92,9 @@ impl Service {
         // Read the panel backlight before the host starts so the shell bootstrap already carries
         // the current level: its first OSD observation is a baseline, not a card.
         let backlight = Rc::new(RefCell::new(BacklightProvider::connect()));
+        let output_brightness_writes: Rc<
+            RefCell<Vec<flamewm_api::system::OutputBrightnessAction>>,
+        > = Rc::default();
         // Same owner the X11 runtime uses. A missing bus is an `Unavailable` slot, not an error.
         let network = Rc::new(RefCell::new(
             NetworkManagerSlot::connect().map_err(|error| format!("{error}"))?,
@@ -158,10 +161,16 @@ impl Service {
             None => mark_audio_unavailable(&mut host),
         }
         let backlight_for_actions = Rc::clone(&backlight);
+        let output_brightness_for_actions = Rc::clone(&output_brightness_writes);
         let network_for_actions = Rc::clone(&network);
         let bluetooth_for_actions = Rc::clone(&bluetooth);
         let audio_for_actions = audio_link.as_ref().map(|(helper, _, _)| Rc::clone(helper));
         host.set_system_action_handler(Box::new(move |action, snapshot| match action {
+            // The level lives in `State`: queue it, and `turn` applies it with the compositor.
+            SystemAction::SetOutputBrightness(action) => {
+                output_brightness_for_actions.borrow_mut().push(action);
+                Ok(())
+            }
             SystemAction::SetBrightness(action) => backlight_for_actions
                 .borrow_mut()
                 .set_percent(action.percent, action.generation),
@@ -266,6 +275,7 @@ impl Service {
             audio_updates,
             _audio_ping: audio_ping,
             backlight,
+            output_brightness_writes,
             network,
             bluetooth,
             bluetooth_published_revision: std::cell::Cell::new(None),
@@ -430,6 +440,13 @@ impl Service {
                 }
                 ClipboardRequest::Clear => state.clear_clipboard_history(),
             }
+        }
+        // Output brightness levels from this turn's bus traffic. The store lives in `State`, so the
+        // handler only queues them. `take` leaves the queue's buffer in place when it is empty.
+        let writes = std::mem::take(&mut *self.output_brightness_writes.borrow_mut());
+        for write in writes {
+            busy = true;
+            state.set_output_brightness(&write.connector, write.percent);
         }
         // Desktop rubber band from this turn's bus traffic: only the latest state matters, so the
         // host keeps one slot and this applies it once. The band is a RING ONLY, with no fill, the

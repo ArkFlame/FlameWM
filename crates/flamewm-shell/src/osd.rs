@@ -137,9 +137,9 @@ pub struct OsdOutput {
     pub connected: bool,
 }
 
-/// Output the card centres on: the shown panel's output, else the snapshot
-/// primary, else the first connected output, else the first output. `None`
-/// only when there are no outputs at all.
+/// Output the card centres on: the preferred output (the pointer output, or the shown panel's
+/// output), else the snapshot primary, else the first connected output, else the first output.
+/// `None` only when there are no outputs at all.
 #[must_use]
 pub fn target_output(panel: Option<OsdOutput>, outputs: &[OsdOutput]) -> Option<OsdOutput> {
     panel
@@ -207,6 +207,9 @@ pub struct OsdState {
     deadline: Option<Instant>,
     /// Fade after the hold; `ZERO` under reducedMotion, so the card hides at the end of its hold.
     fade: Duration,
+    /// Output whose brightness `last[Brightness]` describes. A switch re-baselines it, so the
+    /// pointer crossing onto another monitor never shows a card for a level it did not change.
+    brightness_source: Option<String>,
 }
 
 impl OsdState {
@@ -218,6 +221,7 @@ impl OsdState {
             stage: Stage::Hold,
             deadline: None,
             fade: FADE,
+            brightness_source: None,
         }
     }
 
@@ -228,6 +232,15 @@ impl OsdState {
         } else {
             FADE * 100 / u32::from(scale)
         };
+    }
+
+    /// Names the output the next brightness level comes from. A different output starts a new
+    /// baseline, so the first level read there is never shown as a change.
+    pub fn observe_brightness_source(&mut self, source: &str) {
+        if self.brightness_source.as_deref() != Some(source) {
+            self.brightness_source = Some(source.to_owned());
+            self.last[OsdKind::Brightness.slot()] = None;
+        }
     }
 
     /// Records one observed level for its kind. The first observation of a kind is
@@ -340,6 +353,11 @@ impl OsdController {
     /// not hidden it yet. A workspace paint clears `painted`, and a hide clears the deadline.
     fn level_card_visible(&self) -> bool {
         self.painted.is_some() && self.state.deadline().is_some()
+    }
+
+    /// Forwards [`OsdState::observe_brightness_source`]; see there.
+    pub fn observe_brightness_source(&mut self, source: &str) {
+        self.state.observe_brightness_source(source);
     }
 
     /// Feeds one snapshot level per kind, hides at the deadline, then re-arms the timer.
@@ -792,6 +810,24 @@ mod tests {
         assert_eq!(state.deadline(), Some(t0 + WORKSPACE_HOLD));
         assert!(!state.observe_workspace(1, true, t0 + Duration::from_millis(100)));
         assert_eq!(state.deadline(), Some(t0 + WORKSPACE_HOLD));
+    }
+
+    #[test]
+    fn crossing_to_another_output_rebaselines_brightness_without_a_card() {
+        let mut state = OsdState::new();
+        let t0 = Instant::now();
+        state.observe_brightness_source("eDP-1");
+        assert!(!state.observe(Level::brightness(60), t0));
+        // The pointer moves onto an external output whose level is 100: no card for that.
+        state.observe_brightness_source("HDMI-A-1");
+        assert!(!state.observe(Level::brightness(100), t0));
+        assert_eq!(state.deadline(), None);
+        // A real change on that output still shows.
+        assert!(state.observe(Level::brightness(95), t0));
+        assert!(state.deadline().is_some());
+        // Naming the same source again keeps the baseline.
+        state.observe_brightness_source("HDMI-A-1");
+        assert!(!state.observe(Level::brightness(95), t0 + HOLD));
     }
 
     #[test]

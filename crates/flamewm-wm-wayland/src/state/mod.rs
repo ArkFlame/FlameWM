@@ -668,6 +668,8 @@ pub struct State {
     pub model: WindowModel,
     /// Resolved blue-light intensity (0..=100).
     pub blue_light_intensity: u8,
+    /// Brightness of the outputs other than the built-in panel: DDC/CI or the software gain.
+    pub output_brightness: crate::output_brightness::OutputBrightness,
     /// Outputs currently using a hardware gamma table. Other outputs need the software veil.
     /// The DRM backend updates this before building each frame.
     pub blue_light_lut_outputs: Vec<Output>,
@@ -1055,6 +1057,7 @@ impl State {
             damage,
             model,
             blue_light_intensity: 0,
+            output_brightness: crate::output_brightness::OutputBrightness::load(),
             blue_light_lut_outputs: Vec::new(),
             toplevels: Vec::new(),
             layer_surfaces: Vec::new(),

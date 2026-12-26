@@ -101,6 +101,7 @@ pub(super) fn mirror_matches(
         && prev.workspace_count == state.model.workspace_count()
         && prev.active_workspace == state.model.current_workspace()
         && prev.session_locked == state.session_locked
+        && prev.output_brightness_revision == state.output_brightness.revision()
         && (!full || prev.pointer == pointer);
     if !scalars {
         return false;
@@ -249,6 +250,7 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
             }
         })
         .collect();
+    let output_levels = output_levels(state, &outputs);
     let pointer = (state.pointer.x as i32, state.pointer.y as i32);
     Mirror {
         windows,
@@ -262,7 +264,21 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
         workspace_revision,
         pointer,
         session_locked: state.session_locked,
+        output_brightness_revision: state.output_brightness.revision(),
+        output_levels,
     }
+}
+
+/// Brightness of every non-panel output, in layout order. The panel keeps the backlight snapshot.
+fn output_levels(state: &State, outputs: &[OutputSnapshot]) -> Vec<OutputBrightnessLevel> {
+    outputs
+        .iter()
+        .filter(|output| !flamewm_api::output_brightness::is_panel_connector(&output.connector))
+        .map(|output| OutputBrightnessLevel {
+            connector: output.connector.clone(),
+            percent: state.output_brightness.level(&output.connector),
+        })
+        .collect()
 }
 
 impl Service {

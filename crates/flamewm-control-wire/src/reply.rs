@@ -193,6 +193,7 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
             | "SetMute"
             | "SetPowerProfile"
             | "SetBrightness"
+            | "SetOutputBrightness"
             | "BluetoothDevice"
             | "VpnConnection"
             | "BatteryMenuOpened"

@@ -97,6 +97,11 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 #display-scale-thumb { top:9px; }
 
 #display-scale-value { min-width:52px; }
+#display-brightness-track { cursor:ew-resize; height:32px; }
+#display-brightness-track .slider-rail { top:14px; }
+#display-brightness-fill { top:13px; }
+#display-brightness-thumb { top:9px; }
+#display-brightness-value { min-width:52px; }
 .scale-buttons { display:flex; gap:var(--space-xs); }
 .scale-buttons button { min-width:44px; height:30px; padding:0 4px; font-size:var(--font-base); display:flex; align-items:center; justify-content:center; white-space:nowrap; border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); }
 .mode-block { flex-direction:column; align-items:stretch; gap:var(--space-md); }
@@ -121,7 +126,7 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .pager-row { width:100%; min-height:30px; display:flex; align-items:center; gap:var(--space-sm); }
 .pager-block { flex-direction:column; align-items:stretch; gap:var(--space-md); }
 .pager-step { width:30px; height:30px; flex-grow:0; display:flex; align-items:center; justify-content:center; font-size:var(--font-xl); border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); }
-.pager-off { width:30px; height:30px; flex-grow:0; display:flex; align-items:center; justify-content:center; font-size:var(--font-xl); border:1px solid var(--line-soft); border-radius:var(--radius-xl); background:var(--control); }
+.pager-off { width:30px; height:30px; flex-grow:0; display:flex; align-items:center; justify-content:center; font-size:var(--font-xl); border:1px solid transparent; border-radius:var(--radius-xl); background:transparent; }
 .pager-label { flex-grow:1; min-width:0; height:30px; display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:var(--font-sm); white-space:nowrap; overflow:hidden; }
 .pager-step:hover { border-color:var(--accent); }
 .is-selected { border-color:var(--accent); background:#e1f0ff2e; }

@@ -14,6 +14,7 @@ pub mod control;
 mod display_canvas;
 mod display_keep;
 mod display_layout;
+mod display_steps;
 pub mod file_chooser;
 mod fixture_transport;
 pub mod runtime;
@@ -130,6 +131,8 @@ pub struct SettingsApplication<T: ControlTransport> {
     monitor_drag: Option<(usize, f32, u64, OutputId)>,
     /// Non-authoritative drag preview, bound to the original output and generation.
     scale_drag: Option<(OutputId, u64, u16)>,
+    /// Brightness drag preview for the selected external output: its connector and the percent.
+    brightness_drag: Option<(String, u8)>,
     /// Arrow keys affect scale only after the slider is focused by pointer.
     scale_slider_focused: bool,
     /// Installed font families, scanned once per window and again on "Rescan fonts" (fontconfig is slow and

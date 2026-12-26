@@ -1,6 +1,7 @@
 //! Shortcut actions: dispatch table, media routing, maximize and focus cycling.
 
 use super::*;
+use flamewm_api::output_brightness::is_panel_connector;
 use flamewm_platform::shortcuts::ACTION_WINDOW_TRUE_FULLSCREEN;
 use flamewm_reactor::BorrowedRawFd;
 use smithay::reexports::calloop::generic::Generic;
@@ -199,7 +200,7 @@ impl State {
 
     /// Routes a media key to the control service. The service owns the backlight and the audio
     /// helper; without it the key is a no-op and the missing installation is logged once.
-    pub(super) fn dispatch_media_key(&self, key: MediaKey) {
+    pub(super) fn dispatch_media_key(&mut self, key: MediaKey) {
         let Some(service) = self.control.clone() else {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
@@ -210,10 +211,17 @@ impl State {
             return;
         };
         match key {
-            MediaKey::Brightness(up) => {
-                service.media_brightness_key(up);
-                self.arm_backlight_wake(&service);
-            }
+            MediaKey::Brightness(up) => match self.pointer_connector() {
+                // The output under the pointer takes the key unless it is the built-in panel, which
+                // keeps the backlight path.
+                Some(connector) if !is_panel_connector(&connector) => {
+                    self.step_output_brightness(&connector, up);
+                }
+                _ => {
+                    service.media_brightness_key(up);
+                    self.arm_backlight_wake(&service);
+                }
+            },
             MediaKey::Audio(key) => service.media_audio_key(key),
         }
     }

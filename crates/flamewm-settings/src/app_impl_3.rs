@@ -161,6 +161,63 @@ impl<T: ControlTransport> SettingsApplication<T> {
         document.text("display-canvas-status", text)
     }
 
+    /// The selected output's connector when its brightness is software-controlled. A panel answers
+    /// `None`: its backlight belongs to the panel path, not this slider.
+    pub(crate) fn selected_brightness_connector(&self) -> Option<String> {
+        self.selected_display()
+            .map(|output| output.connector.clone())
+            .filter(|connector| !flamewm_api::output_brightness::is_panel_connector(connector))
+    }
+
+    /// Brightness slider of the selected external output. The preview wins during a drag; otherwise
+    /// the WM's last published level shows. Without a target the slider reads as disabled.
+    pub(crate) fn sync_display_brightness(
+        &self,
+        document: &mut impl UiDocumentAccess,
+        preview: Option<u8>,
+    ) -> Result<(), String> {
+        let value = preview.or_else(|| {
+            self.selected_brightness_connector()
+                .and_then(|connector| self.client.output_brightness_percent(&connector))
+        });
+        let Some(value) = value else {
+            document.text("display-brightness-value", "\u{200b}".to_owned())?;
+            document.attribute("display-brightness-track", "aria-disabled", "true")?;
+            document.attribute(
+                "display-brightness-track",
+                "aria-valuetext",
+                "No external display selected",
+            )?;
+            document.size(
+                "display-brightness-fill",
+                0.0,
+                GLASS_SLIDER_TRACK_HEIGHT as f32,
+            )?;
+            return document.position("display-brightness-thumb", 0.0, DISPLAY_SCALE_THUMB_TOP);
+        };
+        document.text("display-brightness-value", format!("{value}%"))?;
+        document.attribute("display-brightness-track", "aria-disabled", "false")?;
+        document.attribute(
+            "display-brightness-track",
+            "aria-valuenow",
+            &value.to_string(),
+        )?;
+        document.attribute(
+            "display-brightness-track",
+            "aria-valuetext",
+            &format!("{value}%"),
+        )?;
+        let floor = flamewm_api::output_brightness::BRIGHTNESS_FLOOR_PERCENT;
+        let ratio = f32::from(value.clamp(floor, 100) - floor) / f32::from(100 - floor);
+        let thumb = ratio * GLASS_SLIDER_TRAVEL as f32;
+        document.size(
+            "display-brightness-fill",
+            thumb + (GLASS_SLIDER_THUMB / 2.0) as f32,
+            GLASS_SLIDER_TRACK_HEIGHT as f32,
+        )?;
+        document.position("display-brightness-thumb", thumb, DISPLAY_SCALE_THUMB_TOP)
+    }
+
     pub(crate) fn sync_display_scale(
         &self,
         document: &mut impl UiDocumentAccess,
@@ -862,12 +919,42 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
     }
 
+    /// Projects the resolution and refresh-rate steppers of the selected output. A stepper hides
+    /// the arrow that has no neighbour, so no visible control does nothing.
+    fn sync_display_steps(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
+        let (resolution, refresh) = match self.selected_display() {
+            Some(output) => (
+                crate::display_steps::resolution_view(&output.modes, output.current_mode),
+                crate::display_steps::refresh_view(&output.modes, output.current_mode),
+            ),
+            None => (
+                crate::display_steps::StepView::blank(),
+                crate::display_steps::StepView::blank(),
+            ),
+        };
+        project_pager(
+            document,
+            &RESOLUTION_PAGER,
+            resolution.index,
+            resolution.count,
+            resolution.label,
+        )?;
+        project_pager(
+            document,
+            &REFRESH_PAGER,
+            refresh.index,
+            refresh.count,
+            refresh.label,
+        )
+    }
+
     /// Projects the selected output's mode slots, overflow count and the
     /// Keep/Revert confirmation row from the authoritative display snapshot.
     pub(crate) fn sync_display_modes(
         &self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
+        self.sync_display_steps(document)?;
         let slots = self.client.display_mode_page(self.pages.mode_page);
         let current = self.selected_display().map(|output| output.current_mode);
         for slot in 0..DISPLAY_MODE_SLOTS {

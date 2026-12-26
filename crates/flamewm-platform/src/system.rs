@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use flamewm_api::system::{
     AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioTarget,
     AudioVolumeAction, BrightnessAction, BrightnessSnapshot, MediaSnapshot, NetworkSnapshot,
-    PowerSnapshot, ServiceAvailability, SystemAction, SystemSnapshot,
+    OutputBrightnessSnapshot, PowerSnapshot, ServiceAvailability, SystemAction, SystemSnapshot,
 };
 pub use flamewm_api::system::{BASE_VOLUME_PERCENT, MAX_VOLUME_PERCENT, volume_cap_percent};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
@@ -295,6 +295,10 @@ impl SystemService {
         self.apply(|s| &mut s.brightness, update)
     }
 
+    pub fn update_output_brightness(&mut self, update: OutputBrightnessSnapshot) -> bool {
+        self.apply(|s| &mut s.output_brightness, update)
+    }
+
     pub fn update_audio(&mut self, update: AudioSnapshot) -> bool {
         let unavailable = update.availability == ServiceAvailability::Unavailable;
         // A fresh helper process restarts its Pulse generations at one, so an absent backend can
@@ -459,6 +463,14 @@ impl SystemService {
                 }
                 if action.generation != self.snapshot.brightness.generation {
                     return Err(FlameError::stale("stale backlight generation"));
+                }
+            }
+            SystemAction::SetOutputBrightness(action) => {
+                if action.percent > MAX_BRIGHTNESS_PERCENT {
+                    return Err(FlameError::new(
+                        ErrorCode::InvalidArgument,
+                        "output brightness percent must be in 0..=100",
+                    ));
                 }
             }
             SystemAction::ForgetWifiProfile { profile_path, .. }
@@ -733,6 +745,7 @@ fn bypasses_revision_fence(action: &SystemAction) -> bool {
             | SystemAction::SetDefaultOutput(_)
             | SystemAction::SetDefaultInput(_)
             | SystemAction::SetBrightness(_)
+            | SystemAction::SetOutputBrightness(_)
             | SystemAction::SetPowerProfile(_)
             | SystemAction::BluetoothDevice(_)
             | SystemAction::BatteryMenuOpened

@@ -26,6 +26,7 @@ pub mod backlight;
 pub mod bluetooth;
 pub mod bluetooth_agent;
 pub mod bluetooth_power;
+pub mod ddc_brightness;
 pub mod device_watch;
 pub mod icon_service;
 pub mod icon_theme;
@@ -39,6 +40,7 @@ pub mod network_manager;
 pub mod network_slot;
 pub mod notification_history;
 pub mod notifications;
+pub mod output_brightness_store;
 pub mod polkit_agent;
 pub mod polkit_helper;
 pub mod portal_file_chooser;
@@ -485,7 +487,8 @@ impl LinuxIntegrationRuntime {
             SystemAction::SetVolume(_)
             | SystemAction::SetMute(_)
             | SystemAction::SetDefaultOutput(_)
-            | SystemAction::SetDefaultInput(_) => Err(flamewm_api::FlameError::new(
+            | SystemAction::SetDefaultInput(_)
+            | SystemAction::SetOutputBrightness(_) => Err(flamewm_api::FlameError::new(
                 flamewm_api::ErrorCode::Unsupported,
                 "system action is not a D-Bus integration action",
             )),

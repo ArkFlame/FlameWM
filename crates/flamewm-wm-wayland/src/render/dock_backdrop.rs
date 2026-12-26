@@ -42,7 +42,7 @@ thread_local! {
     static SCENE_ORDER: RefCell<Vec<crate::scene::SceneItem>> = const { RefCell::new(Vec::new()) };
     /// Dock capture damage tracker, kept across captures and rebuilt when the target size changes.
     /// Each capture renders at age 0, so no damage state carries over; only its buffers are reused.
-    static DOCK_TRACKER: RefCell<Option<((usize, usize), OutputDamageTracker)>> =
+    static DOCK_TRACKER: RefCell<Option<(TrackerKey, OutputDamageTracker)>> =
         const { RefCell::new(None) };
 }
 
@@ -847,6 +847,7 @@ fn issue_dock_capture(
     mut elements: Vec<Elem>,
     region: Rectangle<i32, Physical>,
     dims: (usize, usize),
+    scale: f64,
 ) -> Result<ReducedReadback, Box<dyn Error>> {
     CAPTURES.fetch_add(1, Ordering::Relaxed);
     let target_size = Size::<i32, Physical>::from((dims.0 as i32, dims.1 as i32));
@@ -876,16 +877,19 @@ fn issue_dock_capture(
     give_scene_buffer(elements);
     let rendered = (|| -> Result<(), Box<dyn Error>> {
         let mut target = renderer.bind(&mut texture)?;
+        let key = tracker_key((target_size.w, target_size.h), scale, Transform::Normal);
         let cached = DOCK_TRACKER.with(|slot| slot.borrow_mut().take());
         let mut tracker = match cached {
-            Some((tracked, tracker)) if same_size(tracked, dims) => tracker,
-            _ => OutputDamageTracker::new(target_size, 1.0, Transform::Normal),
+            Some((tracked, tracker)) if tracked == key => tracker,
+            // The elements are sized by the render scale, so it must be the output's: at 1.0
+            // every surface drew at its logical size and the blur showed a shrunk desktop.
+            _ => OutputDamageTracker::new(target_size, scale, Transform::Normal),
         };
         // The render result borrows the tracker, so it is dropped before the tracker is stored.
         let queued = tracker
             .render_output(renderer, &mut target, 0, &shifted, CLEAR)
             .map(drop);
-        DOCK_TRACKER.with(|slot| *slot.borrow_mut() = Some((dims, tracker)));
+        DOCK_TRACKER.with(|slot| *slot.borrow_mut() = Some((key, tracker)));
         queued?;
         Ok(())
     })();
@@ -1391,14 +1395,20 @@ pub(crate) fn refresh_dock_backdrops(
             // stays on screen until that result is installed.
             let dims = (region.size.w.max(1) as usize, region.size.h.max(1) as usize);
             let started = Instant::now();
-            let readback =
-                match issue_dock_capture(renderer, &mut decorations, elements, region, dims) {
-                    Ok(readback) => readback,
-                    Err(error) => {
-                        give_scene_order(scene_order);
-                        return Err(error);
-                    }
-                };
+            let readback = match issue_dock_capture(
+                renderer,
+                &mut decorations,
+                elements,
+                region,
+                dims,
+                state.output.current_scale().fractional_scale(),
+            ) {
+                Ok(readback) => readback,
+                Err(error) => {
+                    give_scene_order(scene_order);
+                    return Err(error);
+                }
+            };
             let capture = DockCapture {
                 site: site.site,
                 key,

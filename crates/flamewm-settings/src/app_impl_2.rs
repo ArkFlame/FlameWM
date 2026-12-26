@@ -530,6 +530,27 @@ impl<T: ControlTransport> SettingsApplication<T> {
         )
     }
 
+    /// Begins a change to the neighbouring resolution or refresh rate of the selected output.
+    /// A step with no neighbour leaves the display untouched.
+    pub(crate) fn step_display_mode(
+        &mut self,
+        step_mode: fn(
+            &[flamewm_api::display::DisplayMode],
+            ModeId,
+            crate::pager::PageStep,
+        ) -> Option<ModeId>,
+        step: crate::pager::PageStep,
+    ) -> Result<(), String> {
+        let output = self
+            .selected_display()
+            .ok_or_else(|| "select an active monitor first".to_owned())?;
+        let target = step_mode(&output.modes, output.current_mode, step);
+        match target {
+            Some(mode) => self.begin_display_mode(mode),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn begin_display_mode(&mut self, mode: ModeId) -> Result<(), String> {
         let now_ms = monotonic_now_ms();
         self.pending_arrangement = None;
@@ -1353,15 +1374,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 "display-selected-title",
                 format!("Selected: {}", output.connector),
             )?;
-            let resolution = output
-                .modes
-                .iter()
-                .find(|mode| mode.id == output.current_mode)
-                .map_or(output.geometry.size(), |mode| mode.resolution);
-            document.text(
-                "display-selected-resolution",
-                format!("{} x {}", resolution.width, resolution.height),
-            )?;
             document.attribute(
                 "display-primary",
                 "aria-checked",
@@ -1405,11 +1417,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     }),
             )?;
         } else {
-            for id in ["display-selected-title", "display-selected-resolution"] {
-                document.text(id, "\u{200b}".to_owned())?;
-            }
+            document.text("display-selected-title", "\u{200b}".to_owned())?;
             self.sync_display_scale(document, None)?;
         }
+        self.sync_display_brightness(document, None)?;
         self.sync_display_modes(document)?;
         self.keyed_section(
             "toggles",

@@ -561,6 +561,7 @@ fn run_session(
                         | SystemAction::Next { .. }
                         | SystemAction::Previous { .. }
                         | SystemAction::SetBrightness(_)
+                        | SystemAction::SetOutputBrightness(_)
                         | SystemAction::SetPowerProfile(_)
                         | SystemAction::BluetoothDevice(_)
                         | SystemAction::VpnConnection(_)
