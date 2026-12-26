@@ -27,9 +27,12 @@ pub(crate) enum JobFollow {
     /// A hotkey commit is in flight with key handling disarmed. A refused commit re-arms it, so
     /// the capture can be retried.
     CommitHotkey,
-    /// A display arrangement was applied and automatically kept.
-    Arrangement(Arrangement),
-    Rotation(OutputId, Rotation),
+    /// A display change began and needs a confirmation window.
+    DisplayBegin(u64),
+    /// A display arrangement is waiting for confirmation.
+    Arrangement(Arrangement, u64),
+    Rotation(OutputId, Rotation, u64),
+    DisplayReverted,
     /// A keep landed. It takes the pending arrangement and rotation, and when a transaction was
     /// pending it saves the kept layout from the snapshot the keep's reply refreshed. `persist` is
     /// the decision taken before the job ran on this thread; a worker reply takes it again when it
@@ -184,12 +187,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
     pub(crate) fn poll_settings_jobs(&mut self) -> (bool, Vec<String>) {
         let mut changed = false;
         let mut errors = Vec::new();
-        // A dialog that could not be presented reverts its transaction instead of leaving it live.
-        if self.keep_dialog.get_mut().take_failed().is_some()
-            && let Err(error) = self.submit_job(SettingsJob::RevertDisplayMode, JobFollow::None)
-        {
-            errors.push(error);
-        }
         while let Some(event) = self.settings_worker.as_ref().map(SettingsWorker::try_recv) {
             match event {
                 Ok(SettingsWorkerEvent::Done(reply)) => {
@@ -297,8 +294,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// (begin, revert, primary) then cannot be undone by this job's reply landing afterwards.
     fn show_planned(&mut self, follow: &JobFollow) {
         match follow {
-            JobFollow::Arrangement(layout) => self.pending_arrangement = Some(layout.clone()),
-            JobFollow::Rotation(output, rotation) => {
+            JobFollow::Arrangement(layout, _) => self.pending_arrangement = Some(layout.clone()),
+            JobFollow::Rotation(output, rotation, _) => {
                 self.pending_rotation = Some((output.clone(), *rotation));
             }
             _ => {}
@@ -308,10 +305,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// Clears the plan a refused or lost job showed, unless a later job has replaced it.
     fn refuse_plan(&mut self, follow: &JobFollow) {
         match follow {
-            JobFollow::Arrangement(layout) if self.pending_arrangement.as_ref() == Some(layout) => {
+            JobFollow::Arrangement(layout, _)
+                if self.pending_arrangement.as_ref() == Some(layout) =>
+            {
                 self.pending_arrangement = None;
             }
-            JobFollow::Rotation(output, rotation)
+            JobFollow::Rotation(output, rotation, _)
                 if self
                     .pending_rotation
                     .as_ref()
@@ -325,33 +324,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     fn complete_job(&mut self, follow: JobFollow) -> Result<(), String> {
         match follow {
-            JobFollow::None
-            | JobFollow::CommitHotkey
-            | JobFollow::PanelsRead(_)
-            | JobFollow::Rotation(..) => Ok(()),
-            JobFollow::Arrangement(layout) => {
-                if self.pending_arrangement.as_ref() == Some(&layout) {
-                    self.pending_arrangement = None;
-                }
-                let snapshot = self.client.displays().ok_or_else(|| {
-                    "monitor layout kept, not saved: display state unavailable".to_owned()
-                })?;
-                // Save the authoritative post-Keep positions. A hotplug or a refused native
-                // change must never replace the user's last known-good layout with a stale plan.
-                if snapshot.pending.is_some()
-                    || layout.outputs.iter().any(|placed| {
-                        !snapshot.outputs.iter().any(|output| {
-                            output.connected
-                                && output.id == placed.id
-                                && output.geometry.x == placed.after.x
-                                && output.geometry.y == placed.after.y
-                        })
-                    })
-                {
-                    return Err("monitor layout kept, not saved: display positions changed".into());
-                }
-                display_layout::persist_kept(&layout, snapshot, None)
-                    .map_err(|error| format!("monitor layout kept, not saved: {error}"))
+            JobFollow::None | JobFollow::CommitHotkey | JobFollow::PanelsRead(_) => Ok(()),
+            JobFollow::DisplayBegin(deadline)
+            | JobFollow::Arrangement(_, deadline)
+            | JobFollow::Rotation(_, _, deadline) => self.show_display_prompt(deadline),
+            JobFollow::DisplayReverted => {
+                self.pending_arrangement = None;
+                self.pending_rotation = None;
+                Ok(())
             }
             JobFollow::ArmHotkey => {
                 self.hotkey_armed = true;
@@ -369,6 +349,20 @@ impl<T: ControlTransport> SettingsApplication<T> {
                         "monitor layout kept, not saved: display state unavailable".to_owned()
                     );
                 };
+                if snapshot.pending.is_some()
+                    || arrangement.as_ref().is_some_and(|plan| {
+                        plan.outputs.iter().any(|placed| {
+                            !snapshot.outputs.iter().any(|output| {
+                                output.connected
+                                    && output.id == placed.id
+                                    && output.geometry.x == placed.after.x
+                                    && output.geometry.y == placed.after.y
+                            })
+                        })
+                    })
+                {
+                    return Err("monitor layout kept, not saved: display positions changed".into());
+                }
                 let plan =
                     arrangement.unwrap_or_else(|| display_layout::current_arrangement(snapshot));
                 let rotation = rotation

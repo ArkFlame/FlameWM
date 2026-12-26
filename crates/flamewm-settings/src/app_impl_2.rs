@@ -475,14 +475,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return Ok(());
         };
         let expected_generation = snapshot.generation;
-        // The worker keeps valid placements immediately and saves the resulting layout.
+        // The layout is saved only after the user confirms the applied placement.
         self.submit_job(
             SettingsJob::SetDisplayArrangement {
                 placements: display_layout::placements(&layout),
                 expected_generation,
                 now_ms: monotonic_now_ms(),
             },
-            JobFollow::Arrangement(layout),
+            JobFollow::Arrangement(layout, crate::display_prompt::confirmation_deadline()),
         )?;
         self.pending_rotation = None;
         Ok(())
@@ -504,7 +504,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 output,
                 now_ms: monotonic_now_ms(),
             },
-            JobFollow::None,
+            JobFollow::DisplayBegin(crate::display_prompt::confirmation_deadline()),
         )
     }
 
@@ -525,7 +525,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 rotation,
                 now_ms: monotonic_now_ms(),
             },
-            JobFollow::Rotation(output, rotation),
+            JobFollow::Rotation(
+                output,
+                rotation,
+                crate::display_prompt::confirmation_deadline(),
+            ),
         )
     }
 
@@ -573,7 +577,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 expected_generation,
                 now_ms,
             },
-            JobFollow::None,
+            JobFollow::DisplayBegin(crate::display_prompt::confirmation_deadline()),
         )
     }
 
@@ -1369,10 +1373,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
             page_label(self.pages.output_page, OUTPUT_PAGE_SLOTS, outputs),
         )?;
         if let Some(output) = self.selected_display() {
-            document.text(
-                "display-selected-title",
-                format!("Selected: {}", output.connector),
-            )?;
             document.attribute(
                 "display-primary",
                 "aria-checked",
@@ -1416,7 +1416,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     }),
             )?;
         } else {
-            document.text("display-selected-title", "\u{200b}".to_owned())?;
             self.sync_display_scale(document, None)?;
         }
         self.sync_display_brightness(document, None)?;

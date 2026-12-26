@@ -254,23 +254,6 @@ impl CanvasLayout {
         }
     }
 
-    /// Live status line for the canvas, naming the selected output and its position.
-    #[must_use]
-    pub fn status(&self) -> String {
-        let output = &self.outputs[self.selected];
-        format!(
-            "{} at {}, {}{}",
-            output.connector,
-            output.rect.x,
-            output.rect.y,
-            if self.is_dirty() {
-                ". Enter keeps this layout, Escape discards it"
-            } else {
-                ""
-            }
-        )
-    }
-
     /// Node rectangles inside the bounded canvas, in CSS pixels: `(left, top, width, height)`.
     #[must_use]
     pub fn node_px(&self, index: usize) -> (f32, f32, f32, f32) {
@@ -505,15 +488,6 @@ mod tests {
             layout.arrangement().outputs[1].after,
             Rect::new(1920, 0, 1280, 720)
         );
-    }
-
-    #[test]
-    fn status_names_output_and_offers_keep_only_when_dirty() {
-        let mut layout =
-            CanvasLayout::from_snapshot(&pair(), &OutputId::new("HDMI-1")).expect("two");
-        assert_eq!(layout.status(), "HDMI-1 at 1920, 0");
-        layout.nudge(Dir::Down).expect("slide");
-        assert!(layout.status().contains("Enter keeps"));
     }
 }
 

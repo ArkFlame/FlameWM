@@ -19,6 +19,11 @@ use crate::view;
 pub mod launch;
 pub use launch::SettingsLaunchOptions;
 
+/// Runs the separate, WM-managed display confirmation window.
+pub fn run_display_confirmation(deadline_ms: u64) -> Result<bool, String> {
+    crate::display_prompt_window::run_display_confirmation(deadline_ms)
+}
+
 pub fn run(options: SettingsLaunchOptions) -> Result<(), String> {
     let mut application = SettingsApplication::new(crate::fixture_transport::connect()?);
     application.client_mut().set_page(options.page);

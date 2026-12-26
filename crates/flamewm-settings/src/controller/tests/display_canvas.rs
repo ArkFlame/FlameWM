@@ -73,18 +73,13 @@ fn canvas_renders_one_positioned_node_per_output_with_selection_and_labels() {
 }
 
 #[test]
-fn pointer_drag_previews_snap_then_release_keeps_one_arrangement() {
+fn pointer_drag_previews_snap_then_release_requests_confirmation() {
     let (requests, mut transport) = recording_transport();
-    // Page load, the pre-apply refresh, the transaction, Keep, and the post-Keep snapshot.
-    let mut applied = two_output_snapshot();
-    applied.generation += 1;
-    applied.outputs[1].geometry.y = 100;
+    // Page load, the pre-apply refresh, and the transaction.
     transport.responses.extend([
         Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Displays(two_output_snapshot())),
         Ok(ControlResponse::Transaction(flamewm_api::TransactionId(40))),
-        Ok(ControlResponse::Unit),
-        Ok(ControlResponse::Displays(applied)),
     ]);
     let mut application = displays_application(transport);
     let mut document = ProbeDocument::default();
@@ -113,8 +108,7 @@ fn pointer_drag_previews_snap_then_release_keeps_one_arrangement() {
         )
         .expect("drag");
     let status = &document.texts["display-canvas-status"];
-    assert!(status.starts_with("HDMI-1 at 1920, 100"), "{status}");
-    assert!(status.ends_with("Snapped to an edge"), "{status}");
+    assert_eq!(status, "Snapped to an edge");
     assert!(
         document.highlighted.get("display-canvas-node-0") == Some(&true),
         "the snap target (DP-1) is tinted while attached"
@@ -155,22 +149,22 @@ fn pointer_drag_previews_snap_then_release_keeps_one_arrangement() {
         ),
         ("HDMI-1", 1920, 100)
     );
-    assert_eq!(application.client().ui().pending_display_transaction, None);
-    assert!(
-        application.pending_arrangement.is_none(),
-        "the automatically kept order is saved"
+    assert_eq!(
+        application.client().ui().pending_display_transaction,
+        Some(flamewm_api::TransactionId(40))
     );
-    assert!(requests.borrow().iter().any(|request| matches!(
+    assert!(
+        application.pending_arrangement.is_some(),
+        "the order is retained until the user confirms"
+    );
+    assert!(!requests.borrow().iter().any(|request| matches!(
         request,
         ControlRequest::KeepDisplayMode {
             transaction: flamewm_api::TransactionId(40),
             ..
         }
     )));
-    assert_eq!(
-        document.texts["display-canvas-status"],
-        "HDMI-1 at 1920, 100"
-    );
+    assert_eq!(document.texts["display-canvas-status"], "");
 }
 
 #[test]
@@ -236,7 +230,7 @@ fn arrow_key_nudges_the_selected_output_into_a_pending_layout() {
     application
         .sync_display_canvas(&mut document)
         .expect("projects");
-    assert!(document.texts["display-canvas-status"].contains("Enter keeps"));
+    assert_eq!(document.texts["display-canvas-status"], "");
 }
 
 #[test]
@@ -283,7 +277,7 @@ fn escape_during_pointer_drag_restores_the_node_and_sends_nothing() {
         )
         .expect("escape");
     assert!(application.canvas_drag.is_none(), "escape ends the drag");
-    assert_eq!(document.texts["display-canvas-status"], "HDMI-1 at 1920, 0");
+    assert_eq!(document.texts["display-canvas-status"], "");
     application
         .handle_action(
             &pointer(

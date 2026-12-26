@@ -107,7 +107,6 @@ mod tests {
         "display-output-name-3",
         "display-output-size-3",
         "display-canvas-status",
-        "display-selected-title",
         "display-selected-resolution",
         "display-scale-value",
         "display-brightness-value",
@@ -273,10 +272,18 @@ mod tests {
         assert!(HTML.contains("aria-valuemax=\"200\""));
         assert!(!HTML.contains("in 25% steps"));
         assert!(!HTML.contains("Arrow keys after selecting the slider"));
-        assert!(HTML.contains("Reverts automatically after 15 seconds unless kept."));
+        assert!(!HTML.contains("Reverts automatically after 15 seconds unless kept."));
         for old in [100, 125, 150, 175, 200] {
             assert!(!HTML.contains(&format!("id=\"display-scale-{old}\"")));
         }
+    }
+
+    #[test]
+    fn display_confirmation_owns_the_countdown_and_actions() {
+        let confirmation = include_str!("../../../ui/display-confirmation.html");
+        assert!(confirmation.contains("id=\"display-countdown\""));
+        assert!(confirmation.contains("data-action=\"display-confirm.keep\""));
+        assert!(confirmation.contains("data-action=\"display-confirm.revert\""));
     }
 
     #[test]
@@ -874,7 +881,7 @@ mod tests {
             );
         }
         assert!(HTML.contains("class=\"settings-inline-error is-error\""));
-        assert!(HTML.contains("class=\"setting-block is-pending\" id=\"display-confirm\""));
+        assert!(!HTML.contains("id=\"display-confirm\""));
     }
 
     #[test]
