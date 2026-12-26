@@ -952,8 +952,13 @@ impl ShellLoop {
         }
         // Raw reading only: building a row's owned id/label strings per turn would allocate on
         // every shell wake for two fields the card needs.
-        let volume = flamewm_shell::taskbar::status::audio::default_sink_level(&system.audio)
-            .map(|(volume, muted)| flamewm_shell::osd::Level::new(volume, muted, max));
+        // The sink is named before its level so a switch re-baselines it. A missing default sink
+        // (session drop, VT switch, server restart) clears the baseline too, so its return is not
+        // shown as a change.
+        let sink = flamewm_shell::taskbar::status::audio::default_sink_level(&system.audio);
+        self.osd.observe_volume_sink(sink.map(|(name, _, _)| name));
+        let volume =
+            sink.map(|(_, volume, muted)| flamewm_shell::osd::Level::new(volume, muted, max));
         // A software-dimmed output under the pointer shows its own level; the panel shows the
         // backlight. The source is named first so a crossing onto another output re-baselines.
         let external = system

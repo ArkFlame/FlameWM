@@ -3,19 +3,10 @@
 use super::*;
 
 pub(super) fn apply_command(state: &mut State, command: Command) {
-    // Geometry commands push a configure. Its repaint belongs to the client's commit (or the
-    // bounded timeout), not to this bus turn, so no intermediate scene is built for a buffer that
-    // has not arrived. Other commands still repaint as before.
-    let geometry_command = matches!(
-        &command,
-        Command::Activate(_)
-            | Command::Minimize(_)
-            | Command::Restore(_)
-            | Command::Maximize(_)
-            | Command::MoveToWorkspace(_, _)
-            | Command::SetGeometry(_, _)
-            | Command::SwitchWithWindow { .. }
-    );
+    // Every command repaints this turn, geometry commands included. A configure that is still
+    // awaiting its ack keeps a size-changing window's old frame on screen through its geometry hold,
+    // so no stale buffer is drawn at a new size. Deferring the repaint to the client's commit left
+    // moved, hidden or deactivated windows at their old place until the ack or the 150 ms timeout.
     match command {
         Command::Activate(id) => {
             state.model.reveal(id);
@@ -113,9 +104,7 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             stop_apps_then_loop(state.loop_signal.clone());
         }
     }
-    if !geometry_command || !state.geometry_transaction_pending() {
-        state.request_redraw();
-    }
+    state.request_redraw();
 }
 
 /// Stops launched apps off the compositor thread, then ends the loop. The loop keeps serving
