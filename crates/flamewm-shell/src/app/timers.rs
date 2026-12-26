@@ -950,9 +950,27 @@ impl ShellLoop {
         // every shell wake for two fields the card needs.
         let volume = flamewm_shell::taskbar::status::audio::default_sink_level(&system.audio)
             .map(|(volume, muted)| flamewm_shell::osd::Level::new(volume, muted, max));
-        let brightness = (system.brightness.availability
-            == flamewm_api::system::ServiceAvailability::Available)
-            .then(|| flamewm_shell::osd::Level::brightness(system.brightness.percent));
+        // A software-dimmed output under the pointer shows its own level; the panel shows the
+        // backlight. The source is named first so a crossing onto another output re-baselines.
+        let external = system
+            .output_brightness
+            .pointer_connector
+            .as_deref()
+            .and_then(|connector| {
+                system
+                    .output_brightness
+                    .levels
+                    .iter()
+                    .find(|level| level.connector == connector)
+            });
+        let brightness = if let Some(level) = external {
+            self.osd.observe_brightness_source(&level.connector);
+            Some(flamewm_shell::osd::Level::brightness(level.percent))
+        } else {
+            self.osd.observe_brightness_source("");
+            (system.brightness.availability == flamewm_api::system::ServiceAvailability::Available)
+                .then(|| flamewm_shell::osd::Level::brightness(system.brightness.percent))
+        };
         match self
             .osd
             .update(runtime, volume, brightness, target, settings, now)
