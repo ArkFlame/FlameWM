@@ -32,6 +32,30 @@ const DRAG_START_PX: f32 = 6.0;
 const PREVIEW_ICON_CSS: f32 = 24.0;
 /// Pointer distance off the bar (surface px) that unpins a dragged slot.
 const DRAG_OFF_PX: f32 = 48.0;
+/// Avoid capturing and repainting a label while the pointer is crossing slots.
+const LABEL_HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// A label is only drawn after the pointer has remained on one slot. Repeated motion
+/// within that slot does not restart the delay or schedule another repaint.
+#[derive(Debug, Clone, Copy, Default)]
+struct DockLabelDelay {
+    deadline: Option<Instant>,
+}
+
+impl DockLabelDelay {
+    fn change_slot(&mut self, hovered: Option<usize>, now: Instant) {
+        self.deadline = hovered.map(|_| now + LABEL_HOVER_DELAY);
+    }
+
+    fn poll(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+}
 /// Minimum spacing between dock catalog staleness checks. `sync_dock` runs on every reactor
 /// tick, and the zero-window stamp revalidation stats every catalog dir and file, so an
 /// unthrottled check per tick would repeat that pass for every pointer-motion burst.
@@ -93,6 +117,8 @@ pub(crate) struct DockStage {
     /// Text and root position the label popup last showed; `None` while hidden. A tick with the
     /// same label writes nothing, so the popup is not re-mapped and repainted every frame.
     label_shown: Option<(String, (i32, i32))>,
+    /// Delays the expensive backdrop capture until the pointer rests on a slot.
+    label_delay: DockLabelDelay,
     /// Hover state machine for the window preview popup (delay, grace, pointer on popup).
     pub(crate) preview_hover: DockPreviewHover,
     /// Set when a pointer hold changed the auto-hide model since the last rebuild. Only then may an
@@ -135,6 +161,11 @@ pub(crate) struct DockStage {
 }
 
 impl DockStage {
+    /// The next tooltip wake, if the pointer is still waiting on a slot.
+    pub(crate) fn label_deadline(&self) -> Option<Instant> {
+        self.label_delay.deadline
+    }
+
     /// Next gated catalog revalidation (`catalog_checked` + [`CATALOG_REFRESH_INTERVAL`]), for
     /// `publish_wake` to arm. `None` only while the dock is disabled. Before the first enabled
     /// `sync_dock` stamps `catalog_checked`, arm the base interval instead of `None`: that sync
@@ -317,6 +348,13 @@ pub(crate) fn pointer_state_changed(
     model_after: Option<AutoHide>,
 ) -> bool {
     previous != Some((surface, inside)) || model_before != model_after
+}
+
+/// A node leave is also delivered when crossing between two slots. Treat that as a
+/// dock hold while the pointer is still inside the bar, rather than hiding and
+/// re-showing the dock for each crossing.
+fn pointer_in_dock_bar(inside_node: bool, x: f32, y: f32, bar: dock::Rect) -> bool {
+    inside_node || (x >= bar.x && x < bar.x + bar.w && y >= bar.y && y < bar.y + bar.h)
 }
 
 /// Inputs to one placement pass, grouped to keep the call readable.
@@ -990,7 +1028,10 @@ impl ShellLoop {
     pub(crate) fn sync_dock_label(&mut self, runtime: &mut SurfaceRuntime) {
         let dock_mapped = self.dock_stage.mapped.is_some_and(|(dock, _)| dock);
         let hovered = self.dock_hover.filter(|_| {
-            dock_mapped && self.dock_menu_slot.is_none() && self.dock_preview_entry.is_none()
+            dock_mapped
+                && self.dock_stage.label_delay.deadline.is_none()
+                && self.dock_menu_slot.is_none()
+                && self.dock_preview_entry.is_none()
         });
         let shown = match (hovered, self.dock_stage.placed, self.dock_last.as_ref()) {
             (Some(index), Some(placed), Some(state)) => {
@@ -1133,6 +1174,7 @@ impl ShellLoop {
             .is_some_and(AutoHide::is_hidden);
         let mapped = self.dock_stage.mapped.is_some_and(|(dock, _)| dock);
         if hidden || !mapped || self.dock_surface.is_none() {
+            self.dock_stage.label_delay.change_slot(None, now);
             if self.dock_preview_entry.is_some()
                 || self.dock_stage.preview_hover.visible().is_some()
                 || self.dock_stage.preview_hover.deadline().is_some()
@@ -1142,6 +1184,9 @@ impl ShellLoop {
             return;
         }
         self.sync_dock_preview_transition(runtime, now);
+        if self.dock_stage.label_delay.poll(now) {
+            self.sync_dock_label(runtime);
+        }
     }
 
     /// Opens or updates the preview popup for dock slot `index`, showing one card per window.
@@ -1574,14 +1619,17 @@ impl ShellLoop {
             self.dock_stage.autohide,
         );
         self.dock_stage.pointer_last = Some((surface, inside));
-        // A repeated hold with nothing else pending skips the sync entirely: it would return
-        // from its idle test anyway, so every motion over the bar costs no call into the dock.
-        // Any other case (edge, model move, drag, menu, stale projection) runs the sync unforced.
-        let domains = flamewm_shell::runtime::ChangedDomains::default();
-        if changed || !self.dock_idle(domains, false, now) {
-            self.sync_dock(runtime, domains, false);
+        // Repeated motion can arrive while a menu, drag or bounce is active. Those states
+        // deliberately make `dock_idle` false, so checking it here used to run a complete
+        // sync on every motion. The normal tick owns their progress and domain changes.
+        if changed {
+            self.sync_dock(
+                runtime,
+                flamewm_shell::runtime::ChangedDomains::default(),
+                false,
+            );
+            self.publish_wake(now);
         }
-        self.publish_wake(now);
     }
 
     /// Hover on the reveal strip: the dock slides in while the pointer is over it.
@@ -1759,8 +1807,15 @@ impl ShellLoop {
             self.shell.dispatch_with_context(action, interaction);
             return self.apply_controls(runtime);
         }
+        let inside_dock = event.action.phase == ActionPhase::Hover
+            && self
+                .dock_last
+                .as_ref()
+                .map_or(event.action.inside, |state| {
+                    pointer_in_dock_bar(event.action.inside, x, y, state.0.bar)
+                });
         if event.action.phase == ActionPhase::Hover {
-            self.dock_pointer(runtime, PointerSurface::Dock, event.action.inside);
+            self.dock_pointer(runtime, PointerSurface::Dock, inside_dock);
         }
         // Press-time focus for this slot, consumed on release (a secondary release also clears
         // it). It must be read before the match so the click handling below can use it.
@@ -1874,7 +1929,7 @@ impl ShellLoop {
                         .iter()
                         .position(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
                 })
-                .filter(|_| event.action.inside && self.dock_menu_slot.is_none())
+                .filter(|_| inside_dock && self.dock_menu_slot.is_none())
                 .filter(|index| *index < self.dock_entries.len())
                 // A slot with no name would paint an empty label box above the bar.
                 .filter(|index| {
@@ -1887,6 +1942,7 @@ impl ShellLoop {
                 let now = Instant::now();
                 self.set_dock_hover_scale(runtime, hovered);
                 self.dock_hover = hovered;
+                self.dock_stage.label_delay.change_slot(hovered, now);
                 self.sync_dock_label(runtime);
                 let eligible = hovered.filter(|index| self.dock_entry_has_preview(*index));
                 if let Some(index) = eligible {
@@ -2398,6 +2454,35 @@ mod slot_label_tests {
 mod autohide_idle_tests {
     use flamewm_shell_core::autohide::{AutoHide, PointerSurface};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn leaving_a_slot_inside_the_bar_keeps_the_dock_held() {
+        let bar = super::dock::Rect {
+            x: 10.0,
+            y: 5.0,
+            w: 100.0,
+            h: 40.0,
+        };
+        assert!(super::pointer_in_dock_bar(false, 60.0, 20.0, bar));
+        assert!(super::pointer_in_dock_bar(true, 5.0, 20.0, bar));
+        assert!(!super::pointer_in_dock_bar(false, 110.0, 20.0, bar));
+        assert!(!super::pointer_in_dock_bar(false, 60.0, 45.0, bar));
+    }
+
+    #[test]
+    fn fast_slot_crossings_never_render_a_label() {
+        let start = Instant::now();
+        let mut delay = super::DockLabelDelay::default();
+        delay.change_slot(Some(0), start);
+        assert!(!delay.poll(start + Duration::from_millis(100)));
+        delay.change_slot(Some(1), start + Duration::from_millis(100));
+        assert!(!delay.poll(start + super::LABEL_HOVER_DELAY));
+        assert!(delay.poll(start + Duration::from_millis(100) + super::LABEL_HOVER_DELAY));
+        assert!(!delay.poll(start + Duration::from_secs(2)));
+        delay.change_slot(Some(2), start + Duration::from_secs(2));
+        delay.change_slot(None, start + Duration::from_secs(2));
+        assert!(!delay.poll(start + Duration::from_secs(3)));
+    }
 
     /// A repeated hold state must leave the model equal, so `dock_pointer` does not mark the
     /// auto-hide dock dirty and the sync stays idle on every motion inside the bar.

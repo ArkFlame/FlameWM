@@ -862,6 +862,10 @@ impl ShellLoop {
                 .deadline()
                 .map(|at| at.max(now))
                 .filter(|_| !self.game_mode.active() && !self.shell.session_locked()),
+            self.dock_stage
+                .label_deadline()
+                .map(|at| at.max(now))
+                .filter(|_| !self.game_mode.active() && !self.shell.session_locked()),
             self.bluetooth_agent
                 .as_ref()
                 .and_then(|agent| agent.borrow().next_deadline()),
