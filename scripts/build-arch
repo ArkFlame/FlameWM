@@ -16,6 +16,10 @@ UPSTREAM='git+https://github.com/ArkFlame/FlameWM.git'
 WORK="$ROOT/.target/arch"
 PKGDIR="$WORK/packages"
 DIST="$ROOT/.target/dist"
+# Cargo's release target sits beside $WORK, not under it, so the rm below keeps it. makepkg
+# --cleanbuild still rebuilds the source tree every run; CI restores this directory so only the
+# changed workspace crates and the final link recompile. The PKGBUILD reads this variable.
+export FLAMEWM_CARGO_TARGET_DIR="$ROOT/.target/arch-cargo"
 
 command -v makepkg >/dev/null 2>&1 || fail 'makepkg not found (install pacman and base-devel)'
 command -v git >/dev/null 2>&1 || fail 'git not found'
@@ -32,7 +36,7 @@ if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
 fi
 
 rm -rf "$WORK"
-mkdir -p "$WORK/recipe" "$WORK/sources" "$WORK/build" "$PKGDIR"
+mkdir -p "$WORK/recipe" "$WORK/sources" "$WORK/build" "$PKGDIR" "$FLAMEWM_CARGO_TARGET_DIR"
 sed "s|'flamewm::$UPSTREAM'|'flamewm::git+file://$ROOT#commit=$COMMIT'|" packaging/arch/PKGBUILD > "$WORK/recipe/PKGBUILD"
 grep -Fq "git+file://$ROOT#commit=$COMMIT" "$WORK/recipe/PKGBUILD" || fail 'could not point the PKGBUILD at this checkout'
 

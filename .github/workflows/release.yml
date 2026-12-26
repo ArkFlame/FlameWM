@@ -24,6 +24,10 @@ jobs:
             exit 1
           fi
           echo "version=${version}" >>"$GITHUB_OUTPUT"
+      # Fail-fast: the read-only members() and executable-registry check that scripts/build-deb runs before
+      # Cargo. The arch job only reaches the same validation inside scripts/package, after its ~25-minute build.
+      - name: Preflight the source manifest
+        run: python3 -I scripts/package-source-archive --check "$GITHUB_WORKSPACE" packaging/source-manifest.txt
 
   dist:
     needs: version
