@@ -3053,7 +3053,9 @@ impl Drm {
         let mut veil_changed = false;
         let previous_count = state.blue_light_lut_outputs.len();
         state.blue_light_lut_outputs.retain(|output| {
-            self.surfaces.iter().any(|surface| &surface.output == output)
+            self.surfaces
+                .iter()
+                .any(|surface| &surface.output == output)
         });
         veil_changed |= previous_count != state.blue_light_lut_outputs.len();
         for out in &mut self.surfaces {
