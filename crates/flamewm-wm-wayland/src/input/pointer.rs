@@ -14,16 +14,11 @@ use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_cons
 
 use crate::cursor_warp::{local_inside, warp_accepted};
 
-/// Scroll events accumulated until the end of one event-loop turn (jay `PendingScroll`).
-/// `AxisFrame::value` accumulates but `v120` overwrites, so steps are summed explicitly.
+/// Sub-step fraction carried per axis (`[horizontal, vertical]`) from one wheel report to the next.
+/// Each report still goes out as its own frame, as KWin forwards it (`PointerInputRedirection::
+/// processAxis`); only the fraction outlives the frame that produced it.
 #[derive(Default)]
-struct PendingScroll {
-    frame: Option<AxisFrame>,
-    scheduled: bool,
-    /// Sub-step fraction carried per axis (`[horizontal, vertical]`) into the next event. `take`
-    /// leaves it alone: a fraction must outlive the frame that produced it.
-    step_residual: [f64; 2],
-}
+struct StepResidual([f64; 2]);
 
 /// A finger or continuous scroll ends with a zero amount on the axis it leaves. The protocol
 /// requires an explicit `axis_stop` for those sources; without it clients never see the end of
@@ -66,40 +61,46 @@ mod continuous_axis_tests {
     }
 }
 
-impl PendingScroll {
+impl StepResidual {
     /// Scales one discrete wheel amount and returns the whole steps it yields now. The fraction
-    /// stays per axis, so a step scaled below one still arrives once enough events add up.
+    /// stays per axis, so a step scaled below one still arrives once enough reports add up.
     fn scaled_steps(&mut self, axis: usize, steps: f64, scale: f64) -> i32 {
-        let total = self.step_residual[axis] + steps * scale;
+        let total = self.0[axis] + steps * scale;
         let whole = total.trunc();
-        self.step_residual[axis] = total - whole;
+        self.0[axis] = total - whole;
         whole as i32
     }
+}
 
-    fn push(&mut self, frame: AxisFrame) {
-        let Some(pending) = self.frame.as_mut() else {
-            self.frame = Some(frame);
-            return;
-        };
-        pending.time = frame.time;
-        if let Some(source) = frame.source {
-            pending.source = Some(source);
+/// One wheel or touchpad report as its own frame, scaled by `pointerScrollSpeed` (`scale`). `amounts`
+/// and `steps_v120` are indexed `[horizontal, vertical]`; each is `None` when the report lacks it.
+/// Nothing is merged across reports, so every notch reaches the client with its own value.
+fn wheel_axis_frame(
+    time: u32,
+    source: AxisSource,
+    amounts: [Option<f64>; 2],
+    steps_v120: [Option<f64>; 2],
+    scale: f64,
+    residual: &mut StepResidual,
+) -> AxisFrame {
+    let mut frame = AxisFrame::new(time).source(source);
+    for (index, axis) in [Axis::Horizontal, Axis::Vertical].into_iter().enumerate() {
+        let amount = amounts[index];
+        let steps = steps_v120[index];
+        // A winit line step has no pixel amount: `continuous_axis_value` supplies one so
+        // clients that read `axis` scroll too.
+        if let Some(value) = continuous_axis_value(amount, steps) {
+            frame = frame.value(axis, value * scale);
         }
-        pending.axis.0 += frame.axis.0;
-        pending.axis.1 += frame.axis.1;
-        if let Some((x, y)) = frame.v120 {
-            let steps = pending.v120.get_or_insert((0, 0));
-            steps.0 += x;
-            steps.1 += y;
+        if scroll_ends(source, amount) {
+            frame = frame.stop(axis);
         }
-        pending.stop.0 |= frame.stop.0;
-        pending.stop.1 |= frame.stop.1;
+        if let Some(steps) = steps {
+            // Accumulated, not rounded per event: `round` zeroed every sub-step scroll.
+            frame = frame.v120(axis, residual.scaled_steps(index, steps, scale));
+        }
     }
-
-    fn take(&mut self) -> Option<AxisFrame> {
-        self.scheduled = false;
-        self.frame.take()
-    }
+    frame
 }
 
 thread_local! {
@@ -114,7 +115,7 @@ thread_local! {
     /// request may cite only this serial: without it a client could start an interactive grab with
     /// no live button press behind it.
     static LAST_PRESS: RefCell<Option<PressGrant>> = const { RefCell::new(None) };
-    static PENDING_SCROLL: RefCell<PendingScroll> = RefCell::new(PendingScroll::default());
+    static STEP_RESIDUAL: RefCell<StepResidual> = RefCell::new(StepResidual::default());
     /// libinput microsecond time of the newest relative report. The batch keeps only the millisecond
     /// age, so the exact `utime` for `zwp_relative_pointer_v1` is read here when the batch is sent.
     static RELATIVE_UTIME_USEC: Cell<u64> = const { Cell::new(0) };
@@ -890,8 +891,6 @@ impl State {
         time: u32,
     ) {
         let client = self.client_space_location(focus.as_ref(), location);
-        // Axis events from this turn reach clients before any motion this focus update sends.
-        self.flush_pending_axis();
         self.deliver_pointer_focus(location, focus, Some(client), time);
     }
 
@@ -903,7 +902,6 @@ impl State {
         target: PointerTarget,
         time: u32,
     ) {
-        self.flush_pending_axis();
         self.deliver_pointer_focus(location, target.focus, target.client_point, time);
     }
 
@@ -1871,54 +1869,26 @@ impl State {
         amounts: [Option<f64>; 2],
         steps_v120: [Option<f64>; 2],
     ) {
-        if self.seat.get_pointer().is_none() {
-            return;
-        }
-        // `pointerScrollSpeed`: one multiplier for every pointer axis, wheel and touchpad alike.
-        let scale = f64::from(self.pointer_controls.scroll_speed) / 100.0;
-        let first = PENDING_SCROLL.with(|pending| {
-            let mut pending = pending.borrow_mut();
-            let mut frame = AxisFrame::new(time).source(source);
-            for (index, axis) in [Axis::Horizontal, Axis::Vertical].into_iter().enumerate() {
-                let amount = amounts[index];
-                let steps = steps_v120[index];
-                // A winit line step has no pixel amount: `continuous_axis_value` supplies one so
-                // clients that read `axis` scroll too.
-                if let Some(value) = continuous_axis_value(amount, steps) {
-                    frame = frame.value(axis, value * scale);
-                }
-                if scroll_ends(source, amount) {
-                    frame = frame.stop(axis);
-                }
-                if let Some(steps) = steps {
-                    // Accumulated, not rounded per event: `round` zeroed every sub-step scroll.
-                    frame = frame.v120(axis, pending.scaled_steps(index, steps, scale));
-                }
-            }
-            let first = !pending.scheduled;
-            pending.push(frame);
-            pending.scheduled = true;
-            first
-        });
-        if first {
-            // Idle runs after this loop turn's event sources: all its axis events form one frame.
-            self.loop_handle
-                .insert_idle(super::super::state::State::flush_pending_axis);
-        }
-    }
-
-    /// Deliver one turn's accumulated axis events as one frame (jay `PendingScroll::take`).
-    pub(crate) fn flush_pending_axis(&mut self) {
-        let Some(frame) = PENDING_SCROLL.with(|pending| pending.borrow_mut().take()) else {
-            return;
-        };
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
+        // `pointerScrollSpeed`: one multiplier for every pointer axis, wheel and touchpad alike.
+        let scale = f64::from(self.pointer_controls.scroll_speed) / 100.0;
+        let frame = STEP_RESIDUAL.with(|residual| {
+            wheel_axis_frame(
+                time,
+                source,
+                amounts,
+                steps_v120,
+                scale,
+                &mut residual.borrow_mut(),
+            )
+        });
+        // Each report is delivered on its own, at once: no idle deferral, no merge with the next
+        // report. A popup or layer can map or unmap without moving the pointer or bumping the model,
+        // so every axis frame re-hit-tests the live scene.
         let location = self.pointer;
         if self.locked_focus().is_none() {
-            // A popup or layer can map or unmap without moving the pointer or bumping the model,
-            // so every axis frame re-hit-tests the live scene as before.
             let target = self.target_for(location);
             self.deliver_pointer_focus(location, target.focus, target.client_point, frame.time);
         }
@@ -2344,26 +2314,26 @@ mod scroll_step_tests {
     /// on its own. Rounding per event lost every one; the carried fraction keeps all of them.
     #[test]
     fn sub_step_reports_accumulate_instead_of_rounding_to_zero() {
-        let mut pending = PendingScroll::default();
-        let total: i32 = (0..100).map(|_| pending.scaled_steps(1, 1.0, 0.25)).sum();
+        let mut residual = StepResidual::default();
+        let total: i32 = (0..100).map(|_| residual.scaled_steps(1, 1.0, 0.25)).sum();
         assert_eq!(total, 25);
-        assert_eq!(pending.step_residual[1], 0.0);
+        assert_eq!(residual.0[1], 0.0);
     }
 
     #[test]
     fn axes_keep_separate_fractions() {
-        let mut pending = PendingScroll::default();
-        assert_eq!(pending.scaled_steps(0, 2.0, 0.25), 0);
-        assert_eq!(pending.scaled_steps(1, 2.0, 0.25), 0);
-        assert_eq!(pending.scaled_steps(0, 2.0, 0.25), 1);
-        assert_eq!(pending.scaled_steps(1, 0.0, 0.25), 0);
+        let mut residual = StepResidual::default();
+        assert_eq!(residual.scaled_steps(0, 2.0, 0.25), 0);
+        assert_eq!(residual.scaled_steps(1, 2.0, 0.25), 0);
+        assert_eq!(residual.scaled_steps(0, 2.0, 0.25), 1);
+        assert_eq!(residual.scaled_steps(1, 0.0, 0.25), 0);
     }
 
     #[test]
     fn negative_steps_truncate_toward_zero_and_stay_symmetric() {
-        let mut up_state = PendingScroll::default();
+        let mut up_state = StepResidual::default();
         let up: i32 = (0..10).map(|_| up_state.scaled_steps(1, 120.0, 0.25)).sum();
-        let mut down_state = PendingScroll::default();
+        let mut down_state = StepResidual::default();
         let down: i32 = (0..10)
             .map(|_| down_state.scaled_steps(1, -120.0, 0.25))
             .sum();
@@ -2381,12 +2351,10 @@ mod scroll_step_tests {
     }
 
     #[test]
-    fn take_keeps_the_fraction_for_the_next_frame() {
-        let mut pending = PendingScroll::default();
-        assert_eq!(pending.scaled_steps(1, 2.0, 0.25), 0);
-        pending.scheduled = true;
-        pending.take();
-        assert_eq!(pending.scaled_steps(1, 2.0, 0.25), 1);
+    fn fraction_survives_from_one_report_to_the_next() {
+        let mut residual = StepResidual::default();
+        assert_eq!(residual.scaled_steps(1, 2.0, 0.25), 0);
+        assert_eq!(residual.scaled_steps(1, 2.0, 0.25), 1);
     }
 }
 
@@ -2691,68 +2659,106 @@ mod pointer_constraint_tests {
 }
 
 #[cfg(test)]
-mod scroll_coalescing_tests {
+mod wheel_report_tests {
     use super::*;
 
     #[test]
-    fn multiple_axis_events_become_one_frame() {
-        let mut pending = PendingScroll::default();
-        for (time, value, steps) in [(10, 2.0, 120), (11, -0.5, -120), (12, 4.0, 240)] {
-            pending.push(
-                AxisFrame::new(time)
-                    .source(AxisSource::Wheel)
-                    .value(Axis::Vertical, value)
-                    .v120(Axis::Vertical, steps),
+    fn each_notch_is_its_own_frame_with_its_own_values() {
+        let mut residual = StepResidual::default();
+        for time in 10..13u32 {
+            let frame = wheel_axis_frame(
+                time,
+                AxisSource::Wheel,
+                [None, None],
+                [None, Some(-120.0)],
+                1.0,
+                &mut residual,
             );
+            assert_eq!(frame.time, time);
+            assert_eq!(frame.v120, Some((0, -120)));
+            assert_eq!(frame.axis.1, -15.0);
+            assert_eq!(frame.source, Some(AxisSource::Wheel));
+            assert_eq!((frame.stop.0, frame.stop.1), (false, false));
         }
-        pending.push(
-            AxisFrame::new(13)
-                .source(AxisSource::Finger)
-                .stop(Axis::Vertical),
-        );
-        let frame = pending.take().unwrap();
-        assert_eq!(frame.axis.1, 5.5);
-        assert_eq!(frame.v120, Some((0, 240)));
-        assert_eq!(frame.source, Some(AxisSource::Finger));
-        assert_eq!(frame.time, 13);
-        assert!(frame.stop.1);
-        assert!(pending.take().is_none());
     }
 
-    /// One loop turn of wheel reports through the live path: each report is scaled the way
-    /// `on_axis` scales it, pushed into the turn's frame, and the frame's total vertical v120 is
-    /// returned. `pending` carries the sub-step residual across turns, as it does live.
-    fn wheel_turn(pending: &mut PendingScroll, scale: f64, reports: &[i32]) -> i32 {
-        for (time, &steps) in reports.iter().enumerate() {
-            let whole = pending.scaled_steps(1, f64::from(steps), scale);
-            pending.push(
-                AxisFrame::new(time as u32)
-                    .source(AxisSource::Wheel)
-                    .v120(Axis::Vertical, whole),
-            );
-        }
-        pending
-            .take()
-            .and_then(|frame| frame.v120)
-            .map_or(0, |(_, y)| y)
+    #[test]
+    fn pixel_wheel_report_keeps_its_pixel_value_and_scales_it() {
+        let mut residual = StepResidual::default();
+        let frame = wheel_axis_frame(
+            5,
+            AxisSource::Wheel,
+            [None, Some(30.0)],
+            [None, Some(120.0)],
+            0.5,
+            &mut residual,
+        );
+        assert_eq!(frame.axis.1, 15.0);
+        assert_eq!(frame.v120, Some((0, 60)));
+    }
+
+    #[test]
+    fn finger_end_stays_on_its_own_report() {
+        let mut residual = StepResidual::default();
+        let end = wheel_axis_frame(
+            20,
+            AxisSource::Finger,
+            [None, Some(0.0)],
+            [None, None],
+            1.0,
+            &mut residual,
+        );
+        assert!(end.stop.1);
+        let next = wheel_axis_frame(
+            21,
+            AxisSource::Finger,
+            [None, Some(4.0)],
+            [None, None],
+            1.0,
+            &mut residual,
+        );
+        assert!(!next.stop.1);
+        assert_eq!(next.axis.1, 4.0);
+    }
+
+    /// Wheel reports through the live path: each report is its own frame, scaled the way `on_axis_raw`
+    /// scales it. Returns the v120 total the client receives across them. `residual` carries the
+    /// sub-step fraction from one call to the next, as it does live.
+    fn wheel_turn(residual: &mut StepResidual, scale: f64, reports: &[i32]) -> i32 {
+        reports
+            .iter()
+            .enumerate()
+            .map(|(time, &steps)| {
+                wheel_axis_frame(
+                    time as u32,
+                    AxisSource::Wheel,
+                    [None, None],
+                    [None, Some(f64::from(steps))],
+                    scale,
+                    residual,
+                )
+                .v120
+                .map_or(0, |(_, y)| y)
+            })
+            .sum()
     }
 
     #[test]
     fn ten_notches_in_are_ten_notches_out_at_full_speed() {
-        let mut pending = PendingScroll::default();
+        let mut pending = StepResidual::default();
         assert_eq!(wheel_turn(&mut pending, 1.0, &[120; 10]), 1200);
     }
 
     #[test]
     fn ten_notches_at_half_speed_are_five_notches_out() {
-        let mut pending = PendingScroll::default();
+        let mut pending = StepResidual::default();
         assert_eq!(wheel_turn(&mut pending, 0.5, &[120; 10]), 600);
     }
 
     #[test]
     fn a_notch_sent_one_report_per_turn_is_never_lost_at_quarter_speed() {
         // 40 turns of one notch each at 25 %: every 30-step report lands, 10 notches out.
-        let mut pending = PendingScroll::default();
+        let mut pending = StepResidual::default();
         let total: i32 = (0..40)
             .map(|_| wheel_turn(&mut pending, 0.25, &[120]))
             .sum();
@@ -2762,24 +2768,24 @@ mod scroll_coalescing_tests {
     #[test]
     fn hi_res_wheel_quarter_notch_reports_sum_to_whole_notches() {
         // A high-resolution wheel sends 30 per report, four reports per notch: 8 reports are 2 notches.
-        let mut pending = PendingScroll::default();
+        let mut pending = StepResidual::default();
         assert_eq!(wheel_turn(&mut pending, 1.0, &[30; 8]), 240);
         // At 50 % each report is 15 steps; 8 reports are still exactly 1 notch (120).
-        let mut half = PendingScroll::default();
+        let mut half = StepResidual::default();
         assert_eq!(wheel_turn(&mut half, 0.5, &[30; 8]), 120);
     }
 
     #[test]
     fn eighth_notch_reports_at_half_speed_keep_every_step() {
         // 15 per report at 50 % is 7.5 steps: 16 reports carry exactly 120, the residual alternates.
-        let mut pending = PendingScroll::default();
+        let mut pending = StepResidual::default();
         let total: i32 = (0..16).map(|_| wheel_turn(&mut pending, 0.5, &[15])).sum();
         assert_eq!(total, 120);
     }
 
     #[test]
     fn reverse_notches_mirror_forward_notches() {
-        let mut pending = PendingScroll::default();
+        let mut pending = StepResidual::default();
         assert_eq!(wheel_turn(&mut pending, 0.5, &[-120; 10]), -600);
         assert_eq!(wheel_turn(&mut pending, 1.0, &[120, -120]), 0);
     }
