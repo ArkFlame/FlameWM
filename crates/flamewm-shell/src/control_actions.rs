@@ -77,6 +77,51 @@ thread_local! {
     static WEATHER_PICK_OUTCOMES: RefCell<VecDeque<WeatherPickOutcome>> = const { RefCell::new(VecDeque::new()) };
     static PENDING_CLIPBOARD_LISTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     static CLIPBOARD_LIST_OUTCOMES: RefCell<VecDeque<Result<Vec<flamewm_api::clipboard::ClipboardHistoryEntry>, String>>> = const { RefCell::new(VecDeque::new()) };
+    static PENDING_WORKSPACE_REMOVALS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+const STALE_WORKSPACE_REMOVAL: &str = "The workspace list changed. Open the menu again and retry.";
+
+fn workspace_removal_failure(code: Option<ErrorCode>, detail: &str) -> String {
+    if code == Some(ErrorCode::StaleRevision) {
+        STALE_WORKSPACE_REMOVAL.to_owned()
+    } else {
+        detail.to_owned()
+    }
+}
+
+/// Report a removal rejected locally because the workspace menu is out of date.
+pub fn notify_stale_workspace_removal() {
+    notify_workspace_removal_failure(STALE_WORKSPACE_REMOVAL);
+}
+
+fn notify_workspace_removal_failure(message: &str) {
+    let mut command = std::process::Command::new("notify-send");
+    command
+        .arg("--app-name=FlameWM")
+        .arg("--")
+        .arg("Could not remove workspace")
+        .arg(message)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Err(error) =
+        flamewm_integrations_linux::realtime::spawn_user_program_reaped(&mut command)
+    {
+        flamewm_api::diag_eprintln!("flamewm-shell: workspace notification unavailable: {error}");
+    }
+}
+
+fn take_pending_workspace_removal(id: u64) -> bool {
+    PENDING_WORKSPACE_REMOVALS.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if let Some(index) = pending.iter().position(|pending_id| *pending_id == id) {
+            pending.swap_remove(index);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// Enqueue a weather location settings transaction; its result is reported by
@@ -247,14 +292,28 @@ pub fn enqueue_action(
     dispatcher: Option<&Arc<MutationDispatcher>>,
     request: ControlRequest,
 ) -> Option<u64> {
+    let removing_workspace = matches!(&request, ControlRequest::RemoveWorkspace { .. });
     let Some(dispatcher) = dispatcher else {
         action_fail_counter().increment();
         flamewm_api::diag_eprintln!(
             "flamewm-shell: mutation dropped: no control dispatcher (action unavailable)"
         );
+        if removing_workspace {
+            notify_workspace_removal_failure("The workspace service is unavailable. Try again.");
+        }
         return None;
     };
-    enqueue_on_queue(dispatcher.queue(), request)
+    let id = enqueue_on_queue(dispatcher.queue(), request);
+    if removing_workspace {
+        if let Some(id) = id {
+            PENDING_WORKSPACE_REMOVALS.with(|pending| pending.borrow_mut().push(id));
+        } else {
+            notify_workspace_removal_failure(
+                "The workspace request could not be submitted. Try again.",
+            );
+        }
+    }
+    id
 }
 
 /// Queue-level submit used by tests that cannot open a bus.
@@ -293,6 +352,14 @@ pub fn drain_results_with_settings(
         return;
     };
     while let Some(result) = dispatcher.try_recv_result() {
+        if take_pending_workspace_removal(result.id) {
+            if let Err(error) = &result.outcome {
+                notify_workspace_removal_failure(&workspace_removal_failure(
+                    Some(error.code),
+                    &error.message,
+                ));
+            }
+        }
         let clipboard_list = PENDING_CLIPBOARD_LISTS.with(|pending| {
             let mut pending = pending.borrow_mut();
             let position = pending.iter().position(|id| *id == result.id)?;
@@ -464,6 +531,27 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         let message = outcomes[0].result.as_ref().expect_err("must be a failure");
         assert!(message.starts_with("Scan failed"), "{message}");
+    }
+
+    #[test]
+    fn workspace_removal_failure_retains_actionable_errors() {
+        assert_eq!(
+            workspace_removal_failure(Some(ErrorCode::IoFailure), "Free disk space and try again."),
+            "Free disk space and try again."
+        );
+        assert!(
+            workspace_removal_failure(Some(ErrorCode::StaleRevision), "stale")
+                .contains("Open the menu again")
+        );
+    }
+
+    #[test]
+    fn workspace_removal_results_are_matched_by_request_id_once() {
+        PENDING_WORKSPACE_REMOVALS.with(|pending| pending.borrow_mut().extend([41, 42]));
+        assert!(!take_pending_workspace_removal(40));
+        assert!(take_pending_workspace_removal(42));
+        assert!(!take_pending_workspace_removal(42));
+        assert!(take_pending_workspace_removal(41));
     }
 
     #[test]

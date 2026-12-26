@@ -1233,6 +1233,34 @@ fn workspace_context_remove_targets_the_clicked_cell() {
 }
 
 #[test]
+fn stale_workspace_removal_is_detected_without_retargeting() {
+    let snapshot = ShellSnapshot {
+        workspaces: Some(workspace_snapshot(6, 0)),
+        ..ShellSnapshot::default()
+    };
+    let mut runtime = ShellRuntime::new(snapshot);
+    runtime.open_workspace_context_at_cell(6, None);
+    let Some(ShellControl::OpenContextMenu(menu)) = runtime.controls.front() else {
+        panic!("expected workspace menu");
+    };
+    let menu = menu.clone();
+    assert!(!runtime.workspace_removal_is_stale("workspace.menu.remove", Some(&menu)));
+
+    let snapshot = std::rc::Rc::make_mut(&mut runtime.snapshot);
+    snapshot.workspaces.as_mut().unwrap().revision += 1;
+    assert!(runtime.workspace_removal_is_stale("workspace.menu.remove", Some(&menu)));
+    assert_eq!(
+        runtime.context_menu_request_for_action("workspace.menu.remove", Some(&menu)),
+        None
+    );
+    assert!(!runtime.workspace_removal_is_stale("workspace.menu.activate", Some(&menu)));
+    assert!(!runtime.workspace_removal_is_stale("workspace.menu.remove", None));
+
+    std::rc::Rc::make_mut(&mut runtime.snapshot).workspaces = None;
+    assert!(runtime.workspace_removal_is_stale("workspace.menu.remove", Some(&menu)));
+}
+
+#[test]
 fn task_slot_context_menu_follows_the_shown_panel_output() {
     let mut runtime = ShellRuntime::new(task_slot_snapshot(&["B", "B"]));
     runtime.open_task_context_at_slot(0, None);
