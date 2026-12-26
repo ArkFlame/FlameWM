@@ -508,8 +508,10 @@ impl Service {
             self.server.flush_before_logout();
         }
         let mut rejected_plan = false;
+        let mut processed_plan = false;
         for command in commands.drain(..) {
             if let Command::ApplyWorkspacePlan(plan) = &command {
+                processed_plan = true;
                 // The live model can differ from the snapshot used to construct a queued
                 // plan. Fence each plan against the result of preceding commands.
                 if rejected_plan
@@ -548,6 +550,13 @@ impl Service {
                     .wrapping_add(1)
                     .max(1),
             );
+        }
+        // The port reserves count/revision in the mirror before queuing a
+        // plan. Once applied, that mirror can already match the live model,
+        // so sync alone cannot detect that clients still need a snapshot.
+        // Also invalidate after rejection to reconcile any reservation.
+        if processed_plan {
+            invalidate_mirror_generation(&self.mirror_generation, &self.publish_pending);
         }
         had_commands
     }

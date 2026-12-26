@@ -207,6 +207,13 @@ fn workspace_revision_after(revision: u64, old: (usize, usize), new: (usize, usi
     }
 }
 
+/// Invalidate publication even when a queued workspace plan has already
+/// projected its result into the mirror before the compositor applied it.
+pub(super) fn invalidate_mirror_generation(generation: &Cell<u64>, pending: &Cell<bool>) {
+    generation.set(generation.get().wrapping_add(1));
+    pending.set(true);
+}
+
 /// Reads the compositor state into the engine's mirror.
 ///
 /// `workspace_revision` is passed in (not derived) so the engine can advance it when the topology
@@ -295,10 +302,15 @@ impl Service {
         let plan = {
             let x11 = x11_index(state);
             let previous = self.mirror.borrow();
-            let full = mirror_matches(&previous, state, &x11, MirrorScope::Full);
+            // A rejected queued plan can leave a projected revision in the
+            // mirror even when its count matches the live model again.
+            let revision_current = previous.workspace_revision == self.workspace_revision.get();
+            let full =
+                revision_current && mirror_matches(&previous, state, &x11, MirrorScope::Full);
             let presenting = !full && fullscreen_presenting(state);
-            let structural =
-                presenting && mirror_matches(&previous, state, &x11, MirrorScope::Structural);
+            let structural = revision_current
+                && presenting
+                && mirror_matches(&previous, state, &x11, MirrorScope::Structural);
             mirror_plan(full, presenting, structural)
         };
         if plan != MirrorPlan::Rebuild {
@@ -330,9 +342,7 @@ impl Service {
         let changed = *self.mirror.borrow() != next;
         if changed {
             *self.mirror.borrow_mut() = next;
-            self.mirror_generation
-                .set(self.mirror_generation.get().wrapping_add(1));
-            self.publish_pending.set(true);
+            invalidate_mirror_generation(&self.mirror_generation, &self.publish_pending);
         }
         changed
     }
