@@ -501,6 +501,27 @@ mod tests {
     }
 
     #[test]
+    fn audio_icon_follows_volume_thresholds() {
+        let mut system = SystemSnapshot::default();
+        system.audio.availability = ServiceAvailability::Available;
+        for (percent, muted, expected) in [
+            (0, false, IconRole::AudioLow),
+            (32, false, IconRole::AudioLow),
+            (33, false, IconRole::AudioMedium),
+            (66, false, IconRole::AudioMedium),
+            (67, false, IconRole::AudioHigh),
+            (100, false, IconRole::AudioHigh),
+            (0, true, IconRole::AudioMuted),
+            (100, true, IconRole::AudioMuted),
+        ] {
+            system.audio.volume_percent = percent;
+            system.audio.muted = muted;
+            let audio = StatusViews::from_snapshot_gated(&system).audio;
+            assert_eq!(audio.icon, expected, "{percent}% muted={muted}");
+        }
+    }
+
+    #[test]
     fn panel_solver_keeps_slots_disjoint_on_narrow_axis() {
         let preferred = [43, 300, 12, 80, 90, 30, 70];
         let minimum = [43, 42, 0, 22, 30, 30, 70];

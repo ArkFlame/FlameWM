@@ -1,3 +1,7 @@
+## Unreleased
+
+- The taskbar tray volume button now shows low, medium, and high volume icons, plus muted.
+
 ## 0.2.69
 
 - Placing one monitor higher or lower than the other no longer shifts the picture on the main screen; it only changes where the pointer crosses between them.

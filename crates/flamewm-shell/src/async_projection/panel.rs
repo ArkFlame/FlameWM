@@ -721,6 +721,7 @@ mod tests {
         for (
             playback,
             muted,
+            volume_percent,
             network_available,
             volume_item,
             network_item,
@@ -732,6 +733,7 @@ mod tests {
             (
                 PlaybackState::Playing,
                 false,
+                80,
                 true,
                 true,
                 true,
@@ -743,6 +745,7 @@ mod tests {
             (
                 PlaybackState::Paused,
                 true,
+                50,
                 true,
                 false,
                 false,
@@ -754,6 +757,7 @@ mod tests {
             (
                 PlaybackState::Stopped,
                 false,
+                20,
                 false,
                 true,
                 true,
@@ -765,6 +769,9 @@ mod tests {
         ] {
             std::rc::Rc::make_mut(&mut snapshot.system).media.playback = playback;
             std::rc::Rc::make_mut(&mut snapshot.system).audio.muted = muted;
+            std::rc::Rc::make_mut(&mut snapshot.system)
+                .audio
+                .volume_percent = volume_percent;
             std::rc::Rc::make_mut(&mut snapshot.system)
                 .network
                 .availability = if network_available {
@@ -815,8 +822,24 @@ mod tests {
             assert_eq!(sync_tray.get("tray-play-icon"), Some(&play));
             assert_eq!(sync_tray.get("tray-pause-icon"), Some(&pause));
             assert_eq!(sync_tray.get("tray-volume"), Some(&volume_item));
-            assert_eq!(sync_tray.get("tray-volume-icon"), Some(&!muted));
-            assert_eq!(sync_tray.get("tray-volume-muted-icon"), Some(&muted));
+            let expected_volume = match (volume_percent, muted) {
+                (_, true) => "tray-volume-muted-icon",
+                (0..=32, false) => "tray-volume-low-icon",
+                (33..=66, false) => "tray-volume-medium-icon",
+                (_, false) => "tray-volume-icon",
+            };
+            for id in [
+                "tray-volume-icon",
+                "tray-volume-medium-icon",
+                "tray-volume-low-icon",
+                "tray-volume-muted-icon",
+            ] {
+                assert_eq!(
+                    sync_tray.get(id),
+                    Some(&(id == expected_volume)),
+                    "{id}: {playback:?}"
+                );
+            }
             assert_eq!(
                 sync_tray.get("tray-network"),
                 Some(&(network_available && network_item))

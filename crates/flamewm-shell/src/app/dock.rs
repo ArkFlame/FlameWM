@@ -1832,10 +1832,14 @@ impl ShellLoop {
                 }
                 // The backend emits press only for the primary button; secondary opens on release.
                 if event.action.button == 3 {
+                    let open_slot = self.dock_menu_slot;
                     self.close_dock_menu(runtime);
                     if let Some(n) = slot.filter(|n| *n >= 1 && *n <= self.dock_entries.len()) {
                         if event.action.inside {
-                            self.open_dock_menu(runtime, n - 1);
+                            // A second right-click on the same slot only closes its menu.
+                            if open_slot != Some(n - 1) {
+                                self.open_dock_menu(runtime, n - 1);
+                            }
                         }
                     }
                     return Ok(());
