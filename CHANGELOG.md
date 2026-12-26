@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Context-menu clicks can be traced with `FLAMEWM_INPUT_TRACE=1` or the `flamewm/input-trace` flag file (shell `input-trace` lines: row, fence and dismiss decisions; no titles or paths).
+
 ## 0.2.72
 
 - The battery percentage is hidden when the battery is full or not charging (on by default; Settings, Taskbar).

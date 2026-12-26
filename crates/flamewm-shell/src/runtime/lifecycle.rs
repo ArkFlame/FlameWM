@@ -186,6 +186,10 @@ impl ShellSurfaces {
     /// Close only the context-menu surface; the control owner decides whether an underlying
     /// popup should be restored afterward.
     pub fn close_context_menu(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
+        crate::input_trace::trace!(
+            "menu close transient={:?}",
+            self.transient
+        );
         runtime.hide(self.task_menu).map_err(ui_error)?;
         self.transient = None;
         self.transient_output = None;
