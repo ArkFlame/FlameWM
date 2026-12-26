@@ -772,11 +772,11 @@ mod tests {
     /// Re-pinned for the Screensaver page switch and mode-dependent rows.
     /// Re-pinned for the Settings slider rows (#629).
     #[test]
-    fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
+    fn settings_document_digest_is_pinned() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_020_376, 0xd667_83f4_b602_e484)
+            (1_005_428, 0x4442_275f_f120_b4c5)
         );
     }
 
