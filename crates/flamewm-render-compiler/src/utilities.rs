@@ -768,12 +768,13 @@ mod tests {
     /// Re-pinned for 0.2.64: captions removed and 5% scale slider (#500), Mouse & Touchpad page (#506).
     /// Re-pinned for the later Settings layout fixes (content-edge and close-button work).
     /// Re-pinned for the second lock shortcut row (#583).
+    /// Re-pinned for the Resolution and Refresh rate rows on the Displays page.
     #[test]
     fn settings_hotkeys_document_is_unchanged_by_utility_migration() {
         let page = ui_dir().join("settings.html");
         assert_eq!(
             compiled_page_digest(&page, Some("<img")),
-            (1_004_766, 0xb2a8_ac58_de07_b8bc)
+            (1_014_791, 0x29fe_8443_54b9_9afe)
         );
     }
 
