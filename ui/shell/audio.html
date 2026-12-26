@@ -43,11 +43,15 @@
     .eq-preset-row { height:44px; display:flex; flex-direction:row; align-items:center; gap:6px; padding:0px 8px; }
     .eq-step { width:28px; height:28px; padding:0px; display:flex; align-items:center; justify-content:center; background:transparent; border-width:0px; border-radius:var(--r-pill); font-size:18px; color:#f1f2f3; }
     .eq-step:hover { background:var(--entry-hover); }
-    .eq-preset-name { flex-grow:1; min-width:0px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; display:flex; align-items:center; justify-content:center; font-size:14px; font-weight:600; color:var(--text); }
+    .eq-preset-name { flex-grow:1; min-width:0px; padding:0px; height:28px; background:transparent; border-width:0px; border-radius:var(--r-pill); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; display:flex; align-items:center; justify-content:center; font-size:14px; font-weight:600; color:var(--text); }
     .eq-action { height:28px; padding:0px 12px; display:flex; align-items:center; justify-content:center; background:#ffffff1a; border-width:0px; border-radius:var(--r-pill); font-size:var(--fs-sm); font-weight:600; color:#f0f0f0; }
     .eq-action:hover { background:var(--entry-hover); }
     .eq-danger { color:#ff8a8a; }
+    .audio-eq-back { font-size:18px; color:#f1f2f3; }
     .eq-bands { height:244px; }
+    .eq-picker { height:244px; box-sizing:border-box; padding:4px 0px; display:flex; flex-direction:column; overflow:hidden; }
+    .eq-pick-row { width:431px; height:36px; padding:0px 16px; display:flex; flex-direction:row; align-items:center; background:transparent; border-width:0px; border-radius:0px; font-size:14px; font-weight:600; color:var(--text); }
+    .eq-pick-row:hover { background:var(--entry-hover); }
     .eq-band { position:absolute; top:0px; width:40px; height:244px; }
     .eq-band-value { position:absolute; left:0px; top:6px; width:40px; display:flex; align-items:center; justify-content:center; font-size:11px; color:#f0f0f0; }
     .eq-lane { position:absolute; left:0px; top:32px; width:40px; height:180px; }
@@ -63,14 +67,15 @@
 <body class="popup-body">
   <section id="audio-popup" class="tray-popup audio-popup" data-action="popup.surface">
     <div class="audio-header popup-header">
+      <button id="audio-eq-back" class="audio-eq-button audio-eq-back" data-action="audio.eq.back" aria-label="Back to volume">&#8249;</button>
       <div id="audio-title" class="popup-header-title">Audio Volume</div>
       <button id="audio-eq-open" class="audio-eq-button" data-action="audio.eq.open" aria-label="Equalizer"><span class="audio-eq-bar" style="height:10px"></span><span class="audio-eq-bar" style="height:18px"></span><span class="audio-eq-bar" style="height:12px"></span><span class="audio-eq-bar" style="height:20px"></span></button>
     </div>
     <div id="audio-eq" class="audio-eq">
       <div class="eq-card eq-toggle-row"><span class="eq-toggle-label">Equalizer</span><span id="eq-state-label" class="eq-state-label">Off</span><button id="eq-enabled" class="eq-switch-button" data-action="eq.toggle" aria-label="Enable equalizer"><span id="eq-switch-track" class="eq-switch-track"><span id="eq-switch-knob" class="eq-switch-knob"></span></span></button></div>
       <div id="eq-controls" class="eq-controls">
-        <div class="eq-card eq-preset-row"><button id="eq-preset-prev" class="eq-step" data-action="eq.preset.prev" aria-label="Previous preset">&#8249;</button><span id="eq-preset-name" class="eq-preset-name">Default</span><button id="eq-preset-next" class="eq-step" data-action="eq.preset.next" aria-label="Next preset">&#8250;</button><button id="eq-save" class="eq-action" data-action="eq.save">Save</button><button id="eq-delete" class="eq-action eq-danger" data-action="eq.delete">Delete</button></div>
-        <div class="eq-card eq-bands">
+        <div class="eq-card eq-preset-row"><button id="eq-preset-prev" class="eq-step" data-action="eq.preset.prev" aria-label="Previous preset">&#8249;</button><button id="eq-preset-name" class="eq-preset-name" data-action="eq.picker.toggle">Default</button><button id="eq-preset-next" class="eq-step" data-action="eq.preset.next" aria-label="Next preset">&#8250;</button><button id="eq-save" class="eq-action" data-action="eq.save">Save</button><button id="eq-delete" class="eq-action eq-danger" data-action="eq.delete">Delete</button></div>
+        <div id="eq-bands" class="eq-card eq-bands">
           <div id="eq-band-0" class="eq-band" style="left:15.5px"><div id="eq-band-0-value" class="eq-band-value">0</div><div id="eq-band-0-lane" class="eq-lane" data-action="eq.band.0.set"><div class="eq-track"></div><div id="eq-band-0-fill" class="eq-fill"></div><div id="eq-band-0-thumb" class="eq-thumb"></div></div><div class="eq-freq">60</div></div>
           <div id="eq-band-1" class="eq-band" style="left:55.5px"><div id="eq-band-1-value" class="eq-band-value">0</div><div id="eq-band-1-lane" class="eq-lane" data-action="eq.band.1.set"><div class="eq-track"></div><div id="eq-band-1-fill" class="eq-fill"></div><div id="eq-band-1-thumb" class="eq-thumb"></div></div><div class="eq-freq">170</div></div>
           <div id="eq-band-2" class="eq-band" style="left:95.5px"><div id="eq-band-2-value" class="eq-band-value">0</div><div id="eq-band-2-lane" class="eq-lane" data-action="eq.band.2.set"><div class="eq-track"></div><div id="eq-band-2-fill" class="eq-fill"></div><div id="eq-band-2-thumb" class="eq-thumb"></div></div><div class="eq-freq">310</div></div>
@@ -82,6 +87,7 @@
           <div id="eq-band-8" class="eq-band" style="left:335.5px"><div id="eq-band-8-value" class="eq-band-value">0</div><div id="eq-band-8-lane" class="eq-lane" data-action="eq.band.8.set"><div class="eq-track"></div><div id="eq-band-8-fill" class="eq-fill"></div><div id="eq-band-8-thumb" class="eq-thumb"></div></div><div class="eq-freq">14k</div></div>
           <div id="eq-band-9" class="eq-band" style="left:375.5px"><div id="eq-band-9-value" class="eq-band-value">0</div><div id="eq-band-9-lane" class="eq-lane" data-action="eq.band.9.set"><div class="eq-track"></div><div id="eq-band-9-fill" class="eq-fill"></div><div id="eq-band-9-thumb" class="eq-thumb"></div></div><div class="eq-freq">16k</div></div>
         </div>
+        <div id="eq-picker" class="eq-card eq-picker" data-scroll="eq-picker"><button id="eq-pick-0" class="eq-pick-row" data-action="eq.pick.0">&#8203;</button><button id="eq-pick-1" class="eq-pick-row" data-action="eq.pick.1">&#8203;</button><button id="eq-pick-2" class="eq-pick-row" data-action="eq.pick.2">&#8203;</button><button id="eq-pick-3" class="eq-pick-row" data-action="eq.pick.3">&#8203;</button><button id="eq-pick-4" class="eq-pick-row" data-action="eq.pick.4">&#8203;</button><button id="eq-pick-5" class="eq-pick-row" data-action="eq.pick.5">&#8203;</button></div>
       </div>
     </div>
     <div id="audio-tabs-row" class="audio-tabs">

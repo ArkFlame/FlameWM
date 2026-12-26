@@ -6,12 +6,16 @@
 # helper binary over its stdin protocol and checks the server state with pw-metadata and pw-cli.
 # The host audio session is never touched: no DISPLAY, no host runtime dir, no D-Bus.
 #
-# Usage: scripts/equalizer-audio-check.sh [helper-binary]
+# The host steps run the real quick-controls actions (flamewm-shell's host_e2e_action test) against
+# the private settings file, so the helper is driven by the same writes a click makes.
+#
+# Usage: scripts/equalizer-audio-check.sh [helper-binary [shell-test-binary]]
 set -euo pipefail
 
 if [[ ${1:-} == --inner ]]; then
     W=$2
     HELPER=$3
+    SHELL_TEST=$4
     export XDG_RUNTIME_DIR="$W/run" HOME="$W/home" XDG_CONFIG_HOME="$W/config"
     export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
     unset DBUS_SESSION_BUS_ADDRESS
@@ -75,6 +79,36 @@ if [[ ${1:-} == --inner ]]; then
     grep -q 'flamewm_equalizer' <<<"$base" && fail "filter sink visible while off"
     echo "ok: off -> no filter sink in the snapshot"
 
+    # Host steps: each runs one real host action; the file and the filter graph must follow.
+    run_host() { # run_host <pick|drag|off>
+        FLAMEWM_EQ_E2E=$1 "$SHELL_TEST" --exact quick_controls::host::equalizer::tests::host_e2e_action \
+            >"$W/host-$1.log" 2>&1 || { cat "$W/host-$1.log" >&2; fail "host step $1"; }
+    }
+    # The graph reaches pw-cli on stdin, so a retuned chain shows as a new node id: the helper
+    # reloads the chain, and PipeWire never reuses a node id.
+    filter_node_id() {
+        pw-cli ls Node 2>/dev/null |
+            awk '/^[[:space:]]*id [0-9]+,/ { id = $2; sub(",", "", id) } /node.name = "flamewm_equalizer"/ { print id }' |
+            tail -n 1
+    }
+    filter_changed() { [[ -n $(filter_node_id) && "$(filter_node_id)" != "$1" ]]; }
+
+    run_host pick
+    wait_until 20 has_node flamewm_equalizer || fail "host pick did not load the filter (see $W/helper.err)"
+    wait_until 10 default_is flamewm_equalizer || fail "host pick: default is not the filter: '$(default_sink)'"
+    picked=$(filter_node_id)
+    echo "ok: host pick -> settings written, filter loaded and default"
+
+    run_host drag
+    wait_until 15 filter_changed "$picked" || fail "host slider drag did not change the filter graph"
+    wait_until 10 default_is flamewm_equalizer || fail "host drag: default left the filter: '$(default_sink)'"
+    echo "ok: host slider drag and save -> settings written, filter graph changed"
+
+    run_host off
+    wait_until 15 no_node flamewm_equalizer || fail "host switch off did not unload the filter"
+    wait_until 10 default_is flamewm_test_null || fail "host switch off did not restore the default: '$(default_sink)'"
+    echo "ok: host switch off -> filter unloaded, default on the real output"
+
     write_settings 1 6 3 0 0 0 0 0 0 -2 -4
     wait_until 20 has_node flamewm_equalizer || fail "filter chain did not load (see $W/helper.err)"
     wait_until 10 default_is flamewm_equalizer || fail "default is not the filter: '$(default_sink)'"
@@ -105,6 +139,14 @@ fi
 
 HELPER=${1:-$HOME/.cache/kab-eq-target/debug/flamewm-audio-helper}
 HELPER=$(readlink -f "$HELPER")
+SHELL_TEST=${2:-}
+if [[ -z $SHELL_TEST ]]; then
+    # The shell's unit-test binary runs the host steps; cargo names it on its "Executable" line.
+    SHELL_TEST=$(cargo test -p flamewm-shell --lib --no-run 2>&1 |
+        sed -n 's/.*Executable unittests src\/lib.rs (\(.*\))$/\1/p' | tail -n 1)
+fi
+[[ -x $SHELL_TEST ]] || { echo "no flamewm-shell test binary: '$SHELL_TEST'" >&2; exit 1; }
+SHELL_TEST=$(readlink -f "$SHELL_TEST")
 SELF=$(readlink -f "$0")
 WORK=$(mktemp -d "${TMPDIR:-$HOME/.cache}/flamewm-eq-check.XXXXXX")
 trap '[[ -n ${FLAMEWM_EQ_KEEP:-} ]] || rm -rf "$WORK"' EXIT
@@ -121,4 +163,4 @@ bwrap \
     --unsetenv DBUS_SESSION_BUS_ADDRESS \
     --unsetenv DISPLAY \
     --unsetenv WAYLAND_DISPLAY \
-    bash "$SELF" --inner "$WORK" "$HELPER"
+    bash "$SELF" --inner "$WORK" "$HELPER" "$SHELL_TEST"

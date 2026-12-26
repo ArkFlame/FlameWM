@@ -34,9 +34,9 @@ lock/lock.html 320x240 nodes=51 fnv=20b489df97ed4bb9
 settings.html 1280x800 nodes=3973 fnv=cd9c536e310fa6bf
 settings.html 701x438 nodes=3973 fnv=9634d7db77842504
 settings.html 320x240 nodes=3973 fnv=b17b7a59c7b0899a
-shell/audio.html 1280x800 nodes=212 fnv=c28e1f2c4c78fbd1
-shell/audio.html 701x438 nodes=212 fnv=644603431815f085
-shell/audio.html 320x240 nodes=212 fnv=8bda84f680f3ea81
+shell/audio.html 1280x800 nodes=227 fnv=c5ac18575b655cc3
+shell/audio.html 701x438 nodes=227 fnv=b079c0daa2cd6327
+shell/audio.html 320x240 nodes=227 fnv=434e2b3130bcc2d3
 shell/battery.html 1280x800 nodes=50 fnv=ffb556be9b518c83
 shell/battery.html 701x438 nodes=50 fnv=d616814134c0f037
 shell/battery.html 320x240 nodes=50 fnv=8f234b896fb36293

@@ -1,6 +1,6 @@
 ## Unreleased
 
-- Added: desktop equalizer in the volume popup, opened by the button at its top right: on/off, 17 presets, ten vertical sliders, and custom presets you can save and delete. While enabled and not flat, the PipeWire filter is the default output and your real output and volume stay in control; disabling, a flat curve or the audio helper stopping restores the real output.
+- Added: desktop equalizer in the volume popup, opened by the button at its top right, with a back button to the volume list: on/off, a scrollable list of the 17 presets and your custom ones (arrows step through them too), ten vertical sliders, Save for unsaved edits only, and Delete for custom presets only. While enabled and not flat, the PipeWire filter is the default output and your real output and volume stay in control; disabling, a flat curve or the audio helper stopping restores the real output.
 - Added: `flamewm-equalizer` crate: qmmp-compatible 10-band model, presets, persisted settings and the PipeWire filter-chain graph.
 - Changed: the volume popup title uses the same padding as the Wi-Fi popup.
 - Packaging: the Debian package depends on `pipewire-bin`, which the equalizer filter needs.

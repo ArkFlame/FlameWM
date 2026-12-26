@@ -224,6 +224,9 @@ pub fn project_audio_full(
 pub const EQ_LANE_TOP: f32 = 186.0;
 pub const EQ_LANE_HEIGHT: f32 = 180.0;
 
+/// Preset rows the picker shows at once; the host scrolls a window over the full list.
+pub const EQ_PICKER_ROWS: usize = 6;
+
 /// Equalizer section of the audio popup, as the host computed it from its settings.
 pub struct EqualizerView<'a> {
     pub open: bool,
@@ -234,6 +237,10 @@ pub struct EqualizerView<'a> {
     /// Save applies to unsaved sliders only; Delete to a saved custom preset only.
     pub can_save: bool,
     pub can_delete: bool,
+    /// The preset list replaces the sliders while open.
+    pub picker_open: bool,
+    /// The visible window of the preset list, at most `EQ_PICKER_ROWS` names.
+    pub picker_rows: Vec<&'a str>,
 }
 
 /// Shows either the volume tabs and list, or the equalizer, and writes the sliders.
@@ -243,6 +250,8 @@ pub fn project_equalizer(
 ) -> Result<(), String> {
     let title = if eq.open { "Equalizer" } else { "Audio Volume" };
     document.text("audio-title", title.to_owned())?;
+    document.visible("audio-eq-open", !eq.open)?;
+    document.visible("audio-eq-back", eq.open)?;
     document.visible("audio-tabs-row", !eq.open)?;
     document.visible("audio-list", !eq.open)?;
     document.visible("audio-footer", !eq.open)?;
@@ -256,6 +265,18 @@ pub fn project_equalizer(
     document.text("eq-preset-name", eq.preset.to_owned())?;
     document.visible("eq-save", eq.can_save)?;
     document.visible("eq-delete", eq.can_delete)?;
+    document.visible("eq-bands", !eq.picker_open)?;
+    document.visible("eq-picker", eq.picker_open)?;
+    for slot in 0..EQ_PICKER_ROWS {
+        let id = format!("eq-pick-{slot}");
+        match eq.picker_rows.get(slot) {
+            Some(name) => {
+                document.text(&id, (*name).to_owned())?;
+                document.visible(&id, true)?;
+            }
+            None => document.visible(&id, false)?,
+        }
+    }
     for (index, db) in eq.bands.iter().enumerate() {
         project_equalizer_band(document, index, *db)?;
     }
@@ -280,7 +301,11 @@ fn project_equalizer_band(
     } else {
         (centre, knob - centre)
     };
-    let value = if db == 0 { "0".to_owned() } else { format!("{db:+}") };
+    let value = if db == 0 {
+        "0".to_owned()
+    } else {
+        format!("{db:+}")
+    };
     document.text(&format!("eq-band-{index}-value"), value)?;
     document.position(&format!("eq-band-{index}-fill"), TRACK_LEFT, fill_top)?;
     document.size(&format!("eq-band-{index}-fill"), TRACK_WIDTH, fill_height)?;
@@ -1251,10 +1276,38 @@ mod audio_render_tests {
                 bands: [0; BAND_COUNT],
                 can_save: false,
                 can_delete: false,
+                picker_open: false,
+                picker_rows: Vec::new(),
             },
         )
         .expect("every equalizer id must be a valid target");
         document
+    }
+
+    /// A host state with the equalizer switched on, so its sliders and picker are laid out.
+    fn enabled_host() -> crate::quick_controls::host::equalizer::EqualizerUi {
+        // No selection, so the preset list opens at its first row.
+        let settings = flamewm_equalizer::settings::Settings {
+            enabled: true,
+            selected: None,
+            ..Default::default()
+        };
+        crate::quick_controls::host::equalizer::EqualizerUi::with_settings(settings)
+    }
+
+    /// Projects the host's real equalizer state (not a hand-made view) onto `document`.
+    fn project_host_state(
+        document: &mut flamewm_ui_x11::UiDocument,
+        ui: &crate::quick_controls::host::equalizer::EqualizerUi,
+    ) {
+        project_equalizer(document, &ui.view()).expect("every equalizer id must be a valid target");
+    }
+
+    /// A shown node has a non-zero layout box; a hidden one collapses to nothing.
+    fn is_shown(document: &flamewm_ui_x11::UiDocument, id: &str) -> bool {
+        document
+            .layout_box_by_id(id, VIEWPORT)
+            .is_some_and(|(_, _, width, height)| width > 0.0 && height > 0.0)
     }
 
     /// The equalizer view paints its switch, preset row and ten sliders. Each fill is as tall as
@@ -1269,10 +1322,12 @@ mod audio_render_tests {
             &EqualizerView {
                 open: true,
                 enabled: true,
-                preset: "Rock",
+                preset: "My mix",
                 bands,
                 can_save: false,
                 can_delete: true,
+                picker_open: false,
+                picker_rows: Vec::new(),
             },
         )
         .expect("every equalizer id must be a valid target");
@@ -1282,8 +1337,16 @@ mod audio_render_tests {
         let down = rect_of(&document, "eq-band-4-fill");
         let up_lane = rect_of(&document, "eq-band-0-lane");
         let down_lane = rect_of(&document, "eq-band-4-lane");
-        assert!((up.3 - 6.0 * per_db).abs() < 0.01, "+6 dB fill height {}", up.3);
-        assert!((down.3 - 2.0 * per_db).abs() < 0.01, "-2 dB fill height {}", down.3);
+        assert!(
+            (up.3 - 6.0 * per_db).abs() < 0.01,
+            "+6 dB fill height {}",
+            up.3
+        );
+        assert!(
+            (down.3 - 2.0 * per_db).abs() < 0.01,
+            "-2 dB fill height {}",
+            down.3
+        );
         assert!(
             (up.1 + up.3 - (up_lane.1 + centre)).abs() < 0.01,
             "boost fill must end at the zero line"
@@ -1297,6 +1360,110 @@ mod audio_render_tests {
         if let Some(dir) = &out_dir {
             std::fs::write(dir.join("eq-open.rgba"), &frame).expect("write shot");
         }
+    }
+
+    /// Paints `document` and writes the frame when `FLAMEWM_AUDIO_SHOT_DIR` is set.
+    fn paint_and_dump(name: &str, document: flamewm_ui_x11::UiDocument) {
+        let frame =
+            flamewm_ui_x11::test_support::paint_popup_software(document, VIEWPORT, BACKDROP);
+        if let Some(dir) = std::env::var_os("FLAMEWM_AUDIO_SHOT_DIR") {
+            std::fs::write(std::path::Path::new(&dir).join(name), &frame).expect("write shot");
+        }
+    }
+
+    /// Delete and Save follow the host's real state through the projection: a built-in preset
+    /// never shows Delete, Save shows only for unsaved sliders, and a saved custom preset shows
+    /// Delete and hides Save.
+    #[test]
+    fn equalizer_buttons_follow_the_host_state_through_projection() {
+        use crate::quick_controls::host::equalizer::EqualizerUi;
+        let mut settings = flamewm_equalizer::settings::Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(settings.select("Rock"));
+        let mut ui = EqualizerUi::with_settings(settings);
+        ui.apply_action("audio.eq.open");
+
+        let mut document = popup(50);
+        project_host_state(&mut document, &ui);
+        assert!(
+            !is_shown(&document, "eq-delete"),
+            "built-in Rock must not show Delete"
+        );
+        assert!(
+            !is_shown(&document, "eq-save"),
+            "unchanged built-in must not show Save"
+        );
+        paint_and_dump("eq-builtin.rgba", document);
+
+        // Dragging a slider to -16 dB leaves the preset: the sliders are unsaved.
+        ui.begin_drag(3, EQ_LANE_TOP + EQ_LANE_HEIGHT * 0.9);
+        ui.end_drag();
+        let mut document = popup(50);
+        project_host_state(&mut document, &ui);
+        assert!(
+            is_shown(&document, "eq-save"),
+            "unsaved sliders must show Save"
+        );
+        assert!(
+            !is_shown(&document, "eq-delete"),
+            "unsaved sliders must not show Delete"
+        );
+        paint_and_dump("eq-unsaved.rgba", document);
+
+        assert!(ui.apply_action("eq.save"));
+        let mut document = popup(50);
+        project_host_state(&mut document, &ui);
+        assert!(
+            !is_shown(&document, "eq-save"),
+            "a saved preset must hide Save"
+        );
+        assert!(
+            is_shown(&document, "eq-delete"),
+            "a saved custom preset must show Delete"
+        );
+        paint_and_dump("eq-custom.rgba", document);
+    }
+
+    /// The back button shows only in the equalizer view, and the glyph only in the volume view.
+    #[test]
+    fn back_button_and_title_switch_with_the_equalizer_view() {
+        let mut ui = enabled_host();
+        let document = popup(50);
+        assert!(!is_shown(&document, "audio-eq-back"));
+        assert!(is_shown(&document, "audio-eq-open"));
+        assert!(is_shown(&document, "audio-list"));
+
+        ui.apply_action("audio.eq.open");
+        let mut document = popup(50);
+        project_host_state(&mut document, &ui);
+        assert!(is_shown(&document, "audio-eq-back"));
+        assert!(!is_shown(&document, "audio-eq-open"));
+        assert!(!is_shown(&document, "audio-list"));
+        assert!(is_shown(&document, "eq-bands"));
+        paint_and_dump("eq-open-back.rgba", document);
+    }
+
+    /// The preset name opens a list of every preset; the wheel scrolls it one row at a time and
+    /// a row pick selects the preset under it.
+    #[test]
+    fn preset_picker_lists_rows_scrolls_and_picks() {
+        let mut ui = enabled_host();
+        ui.apply_action("audio.eq.open");
+        assert!(ui.apply_action("eq.picker.toggle"));
+        let mut document = popup(50);
+        project_host_state(&mut document, &ui);
+        assert!(is_shown(&document, "eq-picker"));
+        assert!(!is_shown(&document, "eq-bands"));
+        assert!(is_shown(&document, "eq-pick-0"));
+        assert!(is_shown(&document, "eq-pick-5"));
+        paint_and_dump("eq-picker-top.rgba", document);
+
+        assert!(ui.scroll_picker(48.0), "wheel down must move the window");
+        let mut document = popup(50);
+        project_host_state(&mut document, &ui);
+        paint_and_dump("eq-picker-scrolled.rgba", document);
     }
 
     /// Open the projected native surface on an isolated X11 display for visual review.

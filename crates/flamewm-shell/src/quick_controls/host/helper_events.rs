@@ -1,5 +1,5 @@
-use super::*;
 use super::equalizer;
+use super::*;
 
 /// Minimum spacing between repeated Bluetooth discovery starts for one outstanding
 /// request. The requested flag alone used to suppress every repeat, which also hid a
@@ -381,7 +381,13 @@ pub fn route_helper_event(
             .and_then(|text| text.split_once(','))
             .and_then(|(_, dy)| dy.parse::<f32>().ok())
         {
-            scroll_audio_rows(snapshot, dy);
+            if snapshot.equalizer.picker_is_open() {
+                if snapshot.equalizer.scroll_picker(dy) {
+                    *reprojection = true;
+                }
+            } else {
+                scroll_audio_rows(snapshot, dy);
+            }
         }
         return true;
     }
@@ -501,9 +507,13 @@ pub fn route_helper_event(
                 }
             }
             "audio.raise.toggle" => toggle_audio_raise(snapshot, dispatcher),
-            "audio.eq.open" | "eq.toggle" | "eq.preset.prev" | "eq.preset.next" | "eq.save"
-            | "eq.delete" => {
+            "audio.eq.open" | "audio.eq.back" | "eq.toggle" | "eq.picker.toggle"
+            | "eq.preset.prev" | "eq.preset.next" | "eq.save" | "eq.delete" => {
                 snapshot.equalizer.apply_action(action);
+                *reprojection = true;
+            }
+            value if value.starts_with("eq.pick.") => {
+                snapshot.equalizer.apply_action(value);
                 *reprojection = true;
             }
             "network.filter.clear" => snapshot.network_query.filter.clear(),

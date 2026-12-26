@@ -77,7 +77,7 @@ use weather_network::*;
 mod wifi_password;
 use wifi_password::*;
 mod audio_input;
-mod equalizer;
+pub(crate) mod equalizer;
 pub use audio_input::default_sink_unmute;
 use audio_input::*;
 mod surfaces;
