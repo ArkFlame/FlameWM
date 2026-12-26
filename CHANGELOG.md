@@ -5,6 +5,7 @@
 - Resolution and Refresh rate controls on the Displays page, with the usual keep-or-revert confirmation.
 - Per-monitor brightness, with a software dim for screens without a backlight; the volume and brightness overlay follows the pointer's screen (#612).
 - Each screen gets its own blur background, and blur is sampled correctly when the primary screen is not on the left.
+- Fixed: at scales above 100%, the blur behind translucent windows and the Dock was enlarged out of place and cut off.
 
 ### Windows, input and desktop
 - Every scroll wheel report reaches the application as it arrives.
