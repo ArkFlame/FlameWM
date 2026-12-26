@@ -72,7 +72,7 @@ pub fn filter_chain_args(
 
     // Dry path: 0.25 * pre, added at the end as qmmp does.
     let total = graph.sum("out", &[(stage2, 1.0), ("pre".to_owned(), DRY_GAIN)]);
-    graph.nodes.push("{{ type = builtin name = clamp label = clamp control = {{ \"Min\" = -1.0 \"Max\" = 1.0 }} }}".to_owned());
+    graph.nodes.push("{ type = builtin name = clamp label = clamp control = { \"Min\" = -1.0 \"Max\" = 1.0 } }".to_owned());
     graph.links.push(format!("{{ output = \"{total}:Out\" input = \"clamp:In\" }}"));
     graph.set_output("clamp:Out");
 
@@ -86,6 +86,14 @@ struct Graph {
     links: Vec<String>,
     input: String,
     output: String,
+}
+
+/// Sample rates that get coefficients: the graph rate plus the common rates. `PipeWire` selects the
+/// entry closest to the running graph rate, so the requested rate always comes first.
+fn coefficient_rates(rate: f64) -> Vec<f64> {
+    let mut rates = vec![rate];
+    rates.extend([44_100.0, 48_000.0, 96_000.0].into_iter().filter(|r| (r - rate).abs() > 0.5));
+    rates
 }
 
 impl Graph {
@@ -127,12 +135,21 @@ impl Graph {
     ) -> Vec<(String, f64)> {
         let mut out = Vec::with_capacity(BAND_COUNT);
         for (index, (&f0, &gain)) in BAND_FREQUENCIES_HZ.iter().zip(gains).enumerate() {
-            let band = band_biquad(f0, rate);
             let name = format!("{prefix}_b{index}");
-            // builtin bq_raw takes [b0 b1 b2 a0 a1 a2] with a0 = 1.
+            // bq_raw takes one named coefficient set per sample rate; PipeWire uses the closest.
+            let sets: Vec<String> = coefficient_rates(rate)
+                .into_iter()
+                .map(|sample_rate| {
+                    let b = band_biquad(f0, sample_rate);
+                    format!(
+                        "{{ rate = {sample_rate:.0}, b0 = {:.12}, b1 = {:.12}, b2 = {:.12}, a0 = 1.0, a1 = {:.12}, a2 = {:.12} }}",
+                        b.b0, b.b1, b.b2, b.a1, b.a2
+                    )
+                })
+                .collect();
             self.nodes.push(format!(
-                "{{ type = builtin name = {name} label = bq_raw config = {{ coefficients = [ {:.12} {:.12} {:.12} 1.0 {:.12} {:.12} ] }} }}",
-                band.b0, band.b1, band.b2, band.a1, band.a2
+                "{{ type = builtin name = {name} label = bq_raw config = {{ coefficients = [ {} ] }} }}",
+                sets.join(", ")
             ));
             self.links.push(format!("{{ output = \"{source}:Out\" input = \"{name}:In\" }}"));
             out.push((name, gain));
@@ -216,6 +233,26 @@ mod tests {
             }
         }
         (declared, referenced)
+    }
+
+    #[test]
+    fn braces_balance_in_every_node_and_link() {
+        let args = filter_chain_args(&[5; BAND_COUNT], -3, 48_000.0, "x").unwrap();
+        let open = args.matches('{').count();
+        let close = args.matches('}').count();
+        assert_eq!(open, close);
+        assert!(!args.contains("{{") && !args.contains("}}"));
+    }
+
+    #[test]
+    fn coefficients_are_named_sets_for_each_rate() {
+        let args = filter_chain_args(&[0; BAND_COUNT], 0, 48_000.0, "x").unwrap();
+        // Two bank stages, one set per band and per rate.
+        assert_eq!(args.matches("rate = 48000,").count(), 2 * BAND_COUNT);
+        assert_eq!(args.matches("rate = 44100,").count(), 2 * BAND_COUNT);
+        assert_eq!(args.matches("rate = 96000,").count(), 2 * BAND_COUNT);
+        assert!(args.contains("a0 = 1.0"));
+        assert!(!args.contains("coefficients = [ 0"), "flat array form is not accepted by bq_raw");
     }
 
     #[test]

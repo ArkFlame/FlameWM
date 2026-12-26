@@ -1,5 +1,10 @@
 //! Global desktop equalizer model.
 //!
+//! Attribution: the band layout, the ten-band IIR design, the gain mappings and the built-in
+//! preset values follow qmmp 2.4.2 (`src/qmmp/equ/`, `outputwriter.cpp`, `eq.preset`), which is
+//! GPL-2.0. The formulas and values were re-implemented in Rust for this crate; no qmmp code is
+//! copied. The golden tests in [`dsp`] compare against qmmp 2.4.2 output.
+//!
 //! - [`dsp`]: band centres, the qmmp gain mappings and the per-band IIR (biquad) coefficients.
 //! - [`presets`]: the built-in presets, values copied from qmmp's `eq.preset` (`skinned` UI).
 //! - [`graph`]: the `PipeWire` `filter-chain` module arguments that realise the response.
