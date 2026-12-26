@@ -645,10 +645,7 @@ fn tray_battery_button_follows_power_bucket_on_real_artifact() {
             power_snapshot(avail, true, 45, PowerState::Discharging),
             Some("tray-battery-050"),
         ),
-        (
-            power_snapshot(avail, true, 45, PowerState::Unknown),
-            None,
-        ),
+        (power_snapshot(avail, true, 45, PowerState::Unknown), None),
         (
             power_snapshot(avail, true, 15, PowerState::Discharging),
             Some("tray-battery-020"),

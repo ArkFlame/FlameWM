@@ -23,6 +23,7 @@ rust-toolchain.toml
 scripts/
 tools/
 ui/
+@exec scripts/bench/cpu-weight-contention.sh
 @exec scripts/prepare-ibm-plex
 @exec scripts/version
 @exec scripts/flamewm-report
