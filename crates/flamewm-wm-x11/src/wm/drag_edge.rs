@@ -10,7 +10,7 @@ pub(super) use flamewm_window_core::desktop_edge::{
 
 pub(super) type EdgeDragPending = edge::EdgeDragPending<Window>;
 
-fn root_area(root: Rect) -> Area {
+pub(super) fn root_area(root: Rect) -> Area {
     Area::new(root.x, root.y, root.width as i32, root.height as i32)
 }
 
@@ -20,14 +20,20 @@ pub(super) fn drag_edge_at(pointer: RootPoint, root: Rect) -> Option<DragEdge> {
     edge::edge_at(pointer.x, pointer.y, root_area(root))
 }
 
-/// Resolve eligible edges before choosing between the two sides of a corner.
-pub(super) fn drag_edge_neighbour(
+/// Resolve eligible edges before choosing between the two sides of a corner. `outputs` are the
+/// monitor areas: a side of the output under the pointer is an edge only where no other output
+/// continues past it.
+pub(super) fn drag_edge_neighbour<I>(
     pointer: RootPoint,
-    root: Rect,
+    outputs: I,
     current: usize,
     count: usize,
-) -> Option<DragEdge> {
-    edge::neighbour_edge_at(pointer.x, pointer.y, root_area(root), current, count)
+) -> Option<DragEdge>
+where
+    I: IntoIterator<Item = Area>,
+    I::IntoIter: Clone,
+{
+    edge::neighbour_edge_in_layout(pointer.x, pointer.y, outputs, current, count)
 }
 
 pub(super) fn drag_edge_target(current: usize, count: usize, side: DragEdge) -> Option<usize> {

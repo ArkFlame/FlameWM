@@ -9,11 +9,11 @@ use smithay::utils::{Logical, Point};
 
 use flamewm_window_core::desktop_edge::{
     Area, DRAG_EDGE_DWELL_MS, DragEdge, EdgeDragPending, MouseWorkspaceCooldowns, arrival_point,
-    drag_edge_ready, grid_target, neighbour_edge_at,
+    drag_edge_ready, grid_target, neighbour_edge_in_layout, output_at,
 };
 
 use super::deadline_timer::DeadlineTimer;
-use crate::model::{Rect, WindowId};
+use crate::model::WindowId;
 use crate::state::{Grab, State};
 
 pub(crate) struct DesktopEdgeState {
@@ -58,7 +58,8 @@ impl State {
         let y = self.pointer.y.floor() as i32;
         let current = self.model.current_workspace();
         let count = self.model.workspace_count();
-        let Some(side) = neighbour_edge_at(x, y, self.desktop_edge_area(), current, count) else {
+        let Some(side) = neighbour_edge_in_layout(x, y, self.desktop_edge_outputs(), current, count)
+        else {
             self.desktop_edge_disarm();
             return None;
         };
@@ -89,24 +90,27 @@ impl State {
 
     /// Whether desktop switching owns the outer edge under `pointer`: no snap zone may apply there.
     pub(crate) fn desktop_edge_holds(&self, pointer: Point<f64, Logical>) -> bool {
-        neighbour_edge_at(
+        neighbour_edge_in_layout(
             pointer.x.floor() as i32,
             pointer.y.floor() as i32,
-            self.desktop_edge_area(),
+            self.desktop_edge_outputs(),
             self.model.current_workspace(),
             self.model.workspace_count(),
         )
         .is_some()
     }
 
-    /// The outer boundary of every output in the pointer layout. Seams between outputs are inside it
-    /// and never count as an edge (`KWin` creates edges only where no other screen continues).
-    fn desktop_edge_area(&self) -> Area {
-        let primary = [self.output_rect()];
-        layout_area(crate::output_layout::pointer_layout(
-            &self.pointer_layout,
-            &primary,
-        ))
+    /// The outputs of the pointer layout, or the primary output alone when no layout is stored (the
+    /// same fallback as `output_layout::pointer_layout`). Each output's own sides are its edges, so
+    /// the layout is never measured as one box (`KWin` creates edges only where no other screen
+    /// continues).
+    fn desktop_edge_outputs(&self) -> impl Iterator<Item = Area> + Clone + '_ {
+        let fallback = self.pointer_layout.is_empty().then(|| self.output_rect());
+        self.pointer_layout
+            .iter()
+            .copied()
+            .chain(fallback)
+            .map(|rect| Area::new(rect.x, rect.y, rect.w, rect.h))
     }
 
     /// Switches to `target` under a held window and moves the pointer to where it arrives. The
@@ -120,7 +124,8 @@ impl State {
     ) -> Option<Point<f64, Logical>> {
         let height = self.model.get(id)?.rect.h;
         let (x, y) = (self.pointer.x.floor() as i32, self.pointer.y.floor() as i32);
-        let (ax, ay) = arrival_point(x, y, self.desktop_edge_area(), side, height);
+        let area = output_at(x, y, self.desktop_edge_outputs())?;
+        let (ax, ay) = arrival_point(x, y, area, side, height);
         if !self.model.switch_workspace(target) {
             return None;
         }
@@ -161,90 +166,8 @@ impl State {
     }
 }
 
-/// Bounding box of the outputs in the pointer layout. Edges are its outer sides only, so a seam
-/// between two monitors is never an edge (`KWin` creates edges only where no other screen continues).
-pub(crate) fn layout_area(outputs: &[Rect]) -> Area {
-    let Some(first) = outputs.first() else {
-        return Area::new(0, 0, 0, 0);
-    };
-    let (mut left, mut top) = (first.x, first.y);
-    let (mut right, mut bottom) = (
-        first.x.saturating_add(first.w),
-        first.y.saturating_add(first.h),
-    );
-    for output in &outputs[1..] {
-        left = left.min(output.x);
-        top = top.min(output.y);
-        right = right.max(output.x.saturating_add(output.w));
-        bottom = bottom.max(output.y.saturating_add(output.h));
-    }
-    Area::new(left, top, right - left, bottom - top)
-}
-
 /// The dwell deadline arrived: the pointer decides again at its last known position.
 fn desktop_edge_timer_fired(state: &mut State) {
     state.desktop_edge.timer.fired();
     state.desktop_edge_sample();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use flamewm_window_core::desktop_edge::edge_at;
-
-    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
-        Rect { x, y, w, h }
-    }
-
-    #[test]
-    fn empty_layout_has_no_edges() {
-        let area = layout_area(&[]);
-        assert_eq!(edge_at(0, 0, area), None);
-    }
-
-    #[test]
-    fn single_output_edges_are_its_sides() {
-        let area = layout_area(&[rect(0, 0, 1280, 800)]);
-        assert_eq!(edge_at(0, 400, area), Some(DragEdge::Left));
-        assert_eq!(edge_at(1279, 400, area), Some(DragEdge::Right));
-        assert_eq!(edge_at(640, 0, area), Some(DragEdge::Top));
-        assert_eq!(edge_at(640, 799, area), Some(DragEdge::Bottom));
-    }
-
-    #[test]
-    fn inner_seam_between_side_by_side_monitors_is_not_an_edge() {
-        // Primary 0..1280 and a second monitor 1280..2560 to its right.
-        let area = layout_area(&[rect(0, 0, 1280, 800), rect(1280, 0, 1280, 800)]);
-        assert_eq!(edge_at(1279, 400, area), None);
-        assert_eq!(edge_at(1280, 400, area), None);
-        assert_eq!(edge_at(2559, 400, area), Some(DragEdge::Right));
-        assert_eq!(edge_at(0, 400, area), Some(DragEdge::Left));
-    }
-
-    #[test]
-    fn seam_with_a_shorter_neighbour_stays_inside_the_layout() {
-        // The second monitor is shorter; the bottom of the first one below y=600 borders nothing,
-        // so only the bounding box edge counts, which is the layout's real outer boundary.
-        let area = layout_area(&[rect(0, 0, 1280, 1000), rect(1280, 0, 1280, 600)]);
-        assert_eq!(edge_at(1279, 800, area), None);
-        assert_eq!(edge_at(2559, 300, area), Some(DragEdge::Right));
-    }
-
-    #[test]
-    fn secondary_monitor_left_of_primary_has_negative_origin() {
-        let area = layout_area(&[rect(0, 0, 1280, 800), rect(-1920, 0, 1920, 1080)]);
-        assert_eq!(edge_at(-1920, 500, area), Some(DragEdge::Left));
-        assert_eq!(edge_at(-1921, 500, area), None);
-        assert_eq!(edge_at(-1900, 500, area), None);
-        assert_eq!(edge_at(1279, 400, area), Some(DragEdge::Right));
-    }
-
-    #[test]
-    fn vertical_stack_has_inner_horizontal_seam_but_outer_top_and_bottom() {
-        let area = layout_area(&[rect(0, 0, 1280, 800), rect(0, 800, 1280, 800)]);
-        assert_eq!(edge_at(640, 799, area), None);
-        assert_eq!(edge_at(640, 800, area), None);
-        assert_eq!(edge_at(640, 0, area), Some(DragEdge::Top));
-        assert_eq!(edge_at(640, 1599, area), Some(DragEdge::Bottom));
-    }
 }

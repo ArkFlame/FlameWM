@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Fixed: dragging a window to the bottom of a shorter monitor now switches desktop. Desktop-switch edges are the outer sides of the monitor under the pointer, not the bounding box of all monitors (X11 and Wayland).
+
 ## 0.2.70
 
 - The taskbar volume icon follows the level: muted, low, medium and high.

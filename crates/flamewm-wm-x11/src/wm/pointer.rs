@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_window_core::desktop_edge::Area;
 use x11rb::protocol::xproto::NotifyMode;
 
 /// Root pointer state from one `QueryPointer` in `tick_edge_drag`, reused by the second tick of
@@ -567,10 +568,20 @@ impl<C: Connection> Wm<'_, C> {
         }
         drag_edge_neighbour(
             pointer,
-            self.screen_rect,
+            self.desktop_edge_outputs(),
             self.current_workspace,
             self.workspace_count,
         )
+    }
+
+    /// One edge area per monitor, the root rect alone before any monitor is known.
+    fn desktop_edge_outputs(&self) -> impl Iterator<Item = Area> + Clone + '_ {
+        let fallback = self.output_work_areas.is_empty().then_some(self.screen_rect);
+        self.output_work_areas
+            .iter()
+            .map(|output| output.geometry)
+            .chain(fallback)
+            .map(root_area)
     }
 
     /// Shared edge policy for live motion and the one-shot dwell deadline.
@@ -604,8 +615,11 @@ impl<C: Connection> Wm<'_, C> {
                     .clients
                     .get(&client_id)
                     .map_or(1, |state| state.placement.current.h);
-                let destination =
-                    drag_edge_destination(pointer, self.screen_rect, side, frame_height);
+                // The arrival lands on the monitor the pointer is on, the one the side was found on.
+                let monitor = self
+                    .output_for_rect(Rect::new(pointer.x, pointer.y, 1, 1))
+                    .map_or(self.screen_rect, |output| output.geometry);
+                let destination = drag_edge_destination(pointer, monitor, side, frame_height);
                 let previous = self.current_workspace;
                 self.switch_workspace_dragging(client_id, target, destination, side)?;
                 if self.current_workspace != previous {
