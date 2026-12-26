@@ -34,6 +34,7 @@ ui/
 @exec scripts/wayland-support-visual
 @exec scripts/check-package-matrix
 @exec scripts/ci-local
+@exec scripts/check-changed
 @exec scripts/perf/scoped-scenarios
 @exec scripts/perf/e2e-bench
 @exec scripts/perf/build-input-helper
@@ -99,7 +100,6 @@ ui/
 @exec tools/flamewm_cpu_workloads.py
 @exec scripts/check
 @exec scripts/check-titlebar-hover-outline
-@exec scripts/cleanup_bloat_v1.sh
 @exec scripts/package-source-archive
 @exec scripts/settings-acceptance
 @exec tools/performance_bundle.py
