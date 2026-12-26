@@ -82,12 +82,16 @@ impl BadgeLink {
         loader_root: PathBuf,
         first: Result<launch_feedback::LaunchFeedback, String>,
     ) -> BadgeLinkRef {
+        // A Wayland session draws its launch feedback in the compositor (next to the pointer), so the
+        // shell's X11 badge stays off there: no connection and no reconnects.
+        let wayland = flamewm_session_core::is_wayland_session();
         let (current, connected_at, last_error) = match first {
             Ok(observer) => (
                 Some(Rc::new(RefCell::new(observer))),
                 Some(std::time::Instant::now()),
                 String::new(),
             ),
+            Err(_) if wayland => (None, None, String::new()),
             Err(error) => {
                 flamewm_api::diag_eprintln!("flamewm-shell: launch feedback unavailable: {error}");
                 (None, None, error)
@@ -101,7 +105,7 @@ impl BadgeLink {
             connected_at,
             last_error,
             stopped: false,
-            disabled: false,
+            disabled: wayland,
         }))
     }
 
@@ -428,10 +432,12 @@ pub(super) fn execute() -> Result<(), String> {
     // Flame launchers *and* compliant external launchers (Dolphin/xdg-open).
     // Failure is nonfatal: a missing X observer must not stop the desktop. The link retries
     // with bounded backoff (see `BadgeLink`) once the reactor is available.
-    let badge_link = BadgeLink::new(
-        loader_root.clone(),
-        launch_feedback::LaunchFeedback::connect(loader_root.clone()),
-    );
+    let badge_first = if flamewm_session_core::is_wayland_session() {
+        Err(String::new())
+    } else {
+        launch_feedback::LaunchFeedback::connect(loader_root.clone())
+    };
+    let badge_link = BadgeLink::new(loader_root.clone(), badge_first);
     let notifications = match NotificationHost::connect(
         &mut runtime,
         &snapshot,

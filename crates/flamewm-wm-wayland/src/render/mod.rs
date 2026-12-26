@@ -1334,6 +1334,44 @@ pub fn append_snap_preview(state: &State, renderer: &mut GlowRenderer, out: &mut
     }
 }
 
+/// The launch badge beside the pointer, while a launch is pending. Hidden over a fullscreen window on
+/// the pointer's output. A visible badge asks for the next frame itself, so it bounces at frame rate
+/// until it retires; with nothing pending this adds nothing and asks for nothing.
+pub fn append_launch_badge(state: &State, renderer: &mut GlowRenderer, out: &mut Vec<Elem>) {
+    let now = Instant::now();
+    let pointer_output =
+        crate::output_layout::output_at(&state.pointer_layout, state.pointer.x, state.pointer.y)
+            .and_then(|index| state.layout_outputs.get(index));
+    let (rect, covered) = match pointer_output {
+        Some(name) => {
+            let output = state.output_handle(name);
+            (
+                state.output_rect_on(name),
+                crate::scene::fullscreen_cover_on(state, &output).is_some(),
+            )
+        }
+        None => (state.output_rect(), false),
+    };
+    let keep_frames = {
+        let mut badge = state.launch_badge.borrow_mut();
+        if !badge.retire(now) || covered {
+            return;
+        }
+        out.extend(badge.elements(
+            renderer,
+            state.pointer,
+            state.cursors.size(),
+            state.output_scale(),
+            rect,
+            now,
+        ));
+        badge.is_visible()
+    };
+    if keep_frames {
+        state.request_cursor_paint();
+    }
+}
+
 /// Whether the desktop rubber band is drawn this frame: shown, and never under the session lock.
 fn marquee_in_scene(shown: bool, locked: bool) -> bool {
     shown && !locked
@@ -2124,6 +2162,7 @@ fn render_into(
                         state.session_locked,
                     ));
                     append_snap_preview(state, backend.renderer(), &mut elements);
+                    append_launch_badge(state, backend.renderer(), &mut elements);
                     elements
                 };
                 let cursor_len = cursor.len();

@@ -623,6 +623,11 @@ Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo o
 - Startup: integrations (D-Bus, Pulse), application catalog and bad bundled fonts degrade instead of aborting; corrupt settings are quarantined on X11 and Wayland; staged failure records for the reactor, icons, wake fds and Wayland core stages.
 - Tools: `flamewm-doctor` diagnoses missing libraries, session files, portals and PAM with apt fix lines; `docs/INSTALL.md` troubleshooting; goal and ledger in `docs/goals/`.
 
+## Unreleased — Launch feedback bounces like KDE's, drawn by the Wayland compositor
+
+- Change: the launching app's icon now bounces beside the pointer while a launch is pending, ported from KWin's `startupfeedback` (500 ms squeeze and lift, icon at cursor size / 1.5, offset from the pointer and clamped to the output). On Wayland the compositor draws it with per-pixel alpha, follows the pointer in the same paint, and hides it over a fullscreen window on the pointer's output. The shell no longer draws its X11 badge in a Wayland session. `reducedMotion` shows a static icon, read from the startup settings, so it takes effect after the next compositor start. The X11 session keeps the shell badge unchanged.
+- Known limit: a Wayland window carries no startup ID, so any new window ends every pending launch, not only its own.
+
 ## Unreleased — Wayland session stops poisoning shared KDE/keyring environment
 
 - Fix: the Wayland wrapper pushed `KDE_FULL_SESSION=`, `KDE_SESSION_VERSION=` and `KDE_SESSION_UID=` (empty) into the shared D-Bus and systemd user environment, and on exit "restored" absent keys as empty. Present-but-empty KDE variables break presence checks (Chromium/Electron secret-storage selection, yt-dlp, KWallet/ksecretd discovery) in every other session sharing that manager. The wrapper now only drops them from its own environment and never writes them, or any empty value, to the shared managers, so an existing Plasma/ksecretd session keeps its own values. Reference: freedesktop `dbus-update-activation-environment` cannot unset, so the only safe write is a known value.

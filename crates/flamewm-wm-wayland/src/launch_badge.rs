@@ -1,0 +1,340 @@
+//! Launch feedback on the Wayland compositor: the launching application's icon beside the pointer,
+//! bouncing while the launch is pending. The motion is KWin's default `startupfeedback` bounce, ported
+//! in `flamewm_applications::launch_feedback::motion`.
+//!
+//! The badge is a memory element in the topmost pointer prefix, next to the cursor and the drag icon,
+//! so it is composited with the pointer and never drawn by a client. It is drawn only while a launch
+//! is pending. It repaints once per frame only while it is visible, so an idle desktop has no wake-ups.
+//!
+//! A launch ends when its window opens (the global window count passes the count taken at spawn), when
+//! its child exits without a window, or after `TIMEOUT`. Wayland windows carry no startup ID, so the
+//! window-count check cannot tell which launch opened a window. Any new window ends every pending launch
+//! started before it. Shell-hosted windows and the XWayland path behave the same way.
+
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
+
+use flamewm_applications::launch_feedback::{TIMEOUT, motion};
+use flamewm_applications::launch_watch::OPENED_WINDOWS;
+use flamewm_integrations_linux::icons::{IconResolver, IconSize};
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::element::memory::{
+    MemoryRenderBuffer, MemoryRenderBufferRenderElement,
+};
+use smithay::backend::renderer::glow::GlowRenderer;
+use smithay::utils::{Physical, Point, Size, Transform};
+
+use crate::render::Elem;
+
+/// Launches shown at once. Each pending launch holds a timer-free slot; an older one is dropped first.
+const MAX_PENDING: usize = 8;
+
+/// One icon request to the worker: a freedesktop name at logical and device pixel size.
+struct Request {
+    name: String,
+    logical: u32,
+    physical: u32,
+}
+
+/// A decoded icon, premultiplied ARGB8888, waiting to become a memory buffer on the paint thread.
+struct Decoded {
+    width: i32,
+    height: i32,
+    argb: Vec<u8>,
+}
+
+struct Pending {
+    id: String,
+    started: Instant,
+    /// `OPENED_WINDOWS.count()` at spawn. A higher count means a window opened after the launch.
+    windows_at_start: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct LaunchBadge {
+    pending: Vec<Pending>,
+    /// Icon name and logical edge last requested. A launch with the same pair reuses the decoded icon.
+    icon_name: String,
+    side: u32,
+    /// Reduced motion: a static icon, sampled once per launch from the startup settings.
+    still: bool,
+    requests: Option<mpsc::Sender<Request>>,
+    slot: Option<Arc<Mutex<Option<Decoded>>>>,
+    buffer: Option<(i32, i32, MemoryRenderBuffer)>,
+}
+
+impl LaunchBadge {
+    /// Shows the badge for a new launch. `icon` is the freedesktop icon name, empty when unknown.
+    pub(crate) fn start(
+        &mut self,
+        id: &str,
+        icon: &str,
+        cursor_size: u32,
+        scale: f64,
+        still: bool,
+    ) {
+        // A repeat of an ID already shown is a duplicate start: keep the first timing.
+        if self.pending.iter().any(|launch| launch.id == id) {
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING {
+            self.pending.remove(0);
+        }
+        self.pending.push(Pending {
+            id: id.to_owned(),
+            started: Instant::now(),
+            windows_at_start: OPENED_WINDOWS.count(),
+        });
+        self.still = still;
+        let side = motion::icon_side(cursor_size).round() as u32;
+        if icon != self.icon_name || side != self.side {
+            self.icon_name = icon.to_owned();
+            self.side = side;
+            let physical = (f64::from(side) * scale).round().max(1.0) as u32;
+            self.request(Request {
+                name: icon.to_owned(),
+                logical: side,
+                physical,
+            });
+        }
+    }
+
+    /// Ends the launch with `id`, if it is pending.
+    pub(crate) fn finish(&mut self, id: &str) {
+        self.pending.retain(|launch| launch.id != id);
+    }
+
+    /// Whether any launch is pending. Paint requests stay paced while this holds.
+    pub(crate) fn is_visible(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Drops launches whose window opened or that timed out. Returns whether the badge is still shown.
+    pub(crate) fn retire(&mut self, now: Instant) -> bool {
+        let opened = OPENED_WINDOWS.count();
+        self.pending
+            .retain(|launch| retained(launch.windows_at_start, launch.started, opened, now));
+        self.is_visible()
+    }
+
+    /// The badge as a top-of-scene element for the pointer. `output` is the pointer's output rect in
+    /// logical pixels. Empty while no icon is decoded yet.
+    pub(crate) fn elements(
+        &mut self,
+        renderer: &mut GlowRenderer,
+        pointer: Point<f64, smithay::utils::Logical>,
+        cursor_size: u32,
+        scale: f64,
+        output: crate::model::Rect,
+        now: Instant,
+    ) -> Vec<Elem> {
+        self.take_decoded();
+        let (Some(newest), Some((_, _, buffer))) = (self.pending.last(), self.buffer.as_ref())
+        else {
+            return Vec::new();
+        };
+        let bounce = if self.still {
+            motion::Bounce::REST
+        } else {
+            motion::bounce(motion::bounce_phase(
+                now.saturating_duration_since(newest.started),
+            ))
+        };
+        let side = f64::from(self.side.max(1));
+        let (x, y, w, h) = bounce_rect(pointer, cursor_size, side, output, bounce);
+        let at = Point::<f64, Physical>::from((x * scale, y * scale));
+        let dst = Size::<i32, smithay::utils::Logical>::from((
+            w.round().max(1.0) as i32,
+            h.round().max(1.0) as i32,
+        ));
+        MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            at,
+            buffer,
+            None,
+            None,
+            Some(dst),
+            Kind::Unspecified,
+        )
+        .map(Elem::Memory)
+        .into_iter()
+        .collect()
+    }
+
+    fn request(&mut self, request: Request) {
+        if self.requests.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let slot = Arc::new(Mutex::new(None));
+            let worker_slot = Arc::clone(&slot);
+            let root = flamewm_api::paths::workspace_packaged_root();
+            let spawned = std::thread::Builder::new()
+                .name("launch-badge-icon".to_owned())
+                .spawn(move || icon_worker(&root, &rx, &worker_slot));
+            if let Err(error) = spawned {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: launch badge icon not loaded: {error}"
+                );
+                return;
+            }
+            self.requests = Some(tx);
+            self.slot = Some(slot);
+        }
+        if let Some(tx) = &self.requests {
+            // A closed worker only loses the icon; the badge still shows its bounce.
+            let _ = tx.send(request);
+        }
+    }
+
+    /// Moves a freshly decoded icon into a memory buffer. The lock is held only for the swap; the
+    /// buffer is uploaded to the GPU by the element on first draw.
+    fn take_decoded(&mut self) {
+        let Some(slot) = &self.slot else {
+            return;
+        };
+        let decoded = slot.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(decoded) = decoded {
+            let buffer = MemoryRenderBuffer::from_slice(
+                &decoded.argb,
+                Fourcc::Argb8888,
+                (decoded.width, decoded.height),
+                1,
+                Transform::Normal,
+                None,
+            );
+            self.buffer = Some((decoded.width, decoded.height, buffer));
+        }
+    }
+}
+
+/// Icon geometry for one frame: the logical rect the bounced icon is drawn at.
+fn bounce_rect(
+    pointer: Point<f64, smithay::utils::Logical>,
+    cursor_size: u32,
+    side: f64,
+    output: crate::model::Rect,
+    bounce: motion::Bounce,
+) -> (f64, f64, f64, f64) {
+    let output = (
+        f64::from(output.x),
+        f64::from(output.y),
+        f64::from(output.w),
+        f64::from(output.h),
+    );
+    let origin = motion::placement((pointer.x, pointer.y), cursor_size, side, output, bounce);
+    motion::icon_rect(origin, side, bounce)
+}
+
+/// Whether a launch stays pending: no window opened since spawn, and it has not timed out.
+fn retained(windows_at_start: u64, started: Instant, opened: u64, now: Instant) -> bool {
+    opened <= windows_at_start && now.saturating_duration_since(started) < TIMEOUT
+}
+
+/// Decodes requested icons on a background thread, so the paint thread never scans the theme index.
+fn icon_worker(
+    root: &std::path::Path,
+    requests: &mpsc::Receiver<Request>,
+    slot: &Mutex<Option<Decoded>>,
+) {
+    flamewm_integrations_linux::background::lower_current_thread();
+    // The resolver scans the theme index on first use, not at thread start.
+    let mut resolver: Option<IconResolver> = None;
+    while let Ok(request) = requests.recv() {
+        let resolver = resolver.get_or_insert_with(|| {
+            IconResolver::from_environment_with_theme(root.to_path_buf(), 0, None)
+        });
+        let size = IconSize {
+            logical: request.logical,
+            physical: request.physical,
+        };
+        let raster = if request.name.is_empty() {
+            resolver.prepare_generic_application(size)
+        } else {
+            resolver
+                .prepare_application(request.name, size)
+                .or_else(|_| resolver.prepare_generic_application(size))
+        };
+        let Ok(raster) = raster else {
+            continue;
+        };
+        let decoded = Decoded {
+            width: i32::try_from(raster.width).unwrap_or(i32::MAX),
+            height: i32::try_from(raster.height).unwrap_or(i32::MAX),
+            argb: crate::render::premultiplied_argb_bytes(&raster.pixels),
+        };
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(decoded);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn at(ms: u64) -> Instant {
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *BASE.get_or_init(Instant::now) + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn launch_stays_pending_until_a_window_opens() {
+        assert!(retained(4, at(0), 4, at(1_000)));
+        assert!(!retained(4, at(0), 5, at(1_000)), "a new window ends it");
+    }
+
+    #[test]
+    fn launch_times_out_with_the_shared_feedback_timeout() {
+        let limit = TIMEOUT.as_millis() as u64;
+        assert!(retained(0, at(0), 0, at(limit - 1)));
+        assert!(!retained(0, at(0), 0, at(limit)));
+    }
+
+    #[test]
+    fn bounce_rect_at_rest_sits_offset_from_the_pointer() {
+        let output = crate::model::Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let (x, y, w, h) = bounce_rect(
+            Point::from((100.0, 100.0)),
+            24,
+            16.0,
+            output,
+            motion::Bounce::REST,
+        );
+        assert_eq!((x, y, w, h), (123.0, 123.0, 16.0, 16.0));
+    }
+
+    #[test]
+    fn bounce_rect_moves_with_the_pointer_and_scales_with_the_bounce() {
+        let output = crate::model::Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let squeezed = bounce_rect(
+            Point::from((100.0, 100.0)),
+            24,
+            16.0,
+            output,
+            motion::bounce(0.25),
+        );
+        let moved = bounce_rect(
+            Point::from((200.0, 100.0)),
+            24,
+            16.0,
+            output,
+            motion::bounce(0.25),
+        );
+        assert!((moved.0 - squeezed.0 - 100.0).abs() < 1e-9);
+        assert!(
+            squeezed.2 > 16.0 && squeezed.3 < 16.0,
+            "width grows, height shrinks"
+        );
+    }
+}

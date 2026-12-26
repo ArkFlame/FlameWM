@@ -161,14 +161,32 @@ pub(super) fn exit_report(program: &str, status: ExitStatus, lived: Duration) ->
     ))
 }
 
-/// Withdraws a startup-feedback launch whose child never started; a plain spawn has none.
-fn cancel_feedback(startup_id: Option<&str>) {
-    if let Some(id) = startup_id {
-        flamewm_applications::cancel_startup_feedback(id);
-    }
-}
-
 impl State {
+    /// Withdraws a startup-feedback launch whose child never started or never opened a window, and
+    /// its on-screen badge. A plain spawn has no ID, so it has nothing to withdraw.
+    pub(super) fn withdraw_feedback(&self, startup_id: Option<&str>) {
+        if let Some(id) = startup_id {
+            flamewm_applications::cancel_startup_feedback(id);
+            self.launch_badge.borrow_mut().finish(id);
+            self.request_cursor_paint();
+        }
+    }
+
+    /// Shows the launch badge for a launch that now has a startup ID. Reduced motion is read from the
+    /// startup settings, so a change to it takes effect on the next start of the compositor.
+    fn show_launch_badge(&self, id: &str, icon: &str) {
+        let still =
+            crate::control::startup_settings().is_some_and(|settings| settings.reduced_motion);
+        self.launch_badge.borrow_mut().start(
+            id,
+            icon,
+            self.cursors.size(),
+            self.output_scale(),
+            still,
+        );
+        self.request_cursor_paint();
+    }
+
     /// Starts a program. Once `XWayland` runs, children get `DISPLAY` and no `WAYLAND_DISPLAY`,
     /// so toolkits use X11 and reach the compositor through `XWayland`.
     pub fn spawn(&self, program: &str, args: &[&str]) {
@@ -192,6 +210,7 @@ impl State {
         command.env_remove("DESKTOP_STARTUP_ID");
         if let Some(id) = &launch.startup_id {
             command.env("DESKTOP_STARTUP_ID", id);
+            self.show_launch_badge(id, &launch.feedback_icon);
         }
         self.start_child(
             &mut command,
@@ -218,7 +237,7 @@ impl State {
             let detail = format!("{MAX_LIVE_CHILDREN} programs are already running");
             flamewm_api::diag_eprintln!("flamewm-wayland: spawn {program} refused: {detail}");
             self.notify_launch_failure(program, &detail);
-            cancel_feedback(startup_id);
+            self.withdraw_feedback(startup_id);
             return;
         }
         command
@@ -275,7 +294,7 @@ impl State {
             Err(error) => {
                 flamewm_api::diag_eprintln!("flamewm-wayland: spawn {program} failed: {error}");
                 self.notify_launch_failure(program, &error.to_string());
-                cancel_feedback(startup_id);
+                self.withdraw_feedback(startup_id);
             }
         }
     }
@@ -350,7 +369,7 @@ impl State {
                         &program,
                         flamewm_applications::launch_watch::WINDOWLESS_DETAIL,
                     );
-                    cancel_feedback(startup_id.as_deref());
+                    state.withdraw_feedback(startup_id.as_deref());
                 }
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
             },

@@ -290,6 +290,11 @@ impl DesktopEntry {
         Ok(ApplicationSpawn {
             env: kde_theme_env(program, Some(&app.id)).to_vec(),
             working_dir: self.working_dir.clone(),
+            feedback_icon: if startup_id.is_some() {
+                icon.clone()
+            } else {
+                String::new()
+            },
             startup_id,
             expects_window: self.expects_window(),
             argv,

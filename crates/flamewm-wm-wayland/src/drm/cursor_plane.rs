@@ -329,6 +329,9 @@ pub struct PlaneMoveGates {
     pub scale_matches: bool,
     /// An earlier plane commit failed on this output. The render path owns the pointer from then on.
     pub failed: bool,
+    /// A launch badge is drawn on the primary plane and changes every frame. Moving only the cursor plane
+    /// would leave it stale, so the render path owns the frame while it shows.
+    pub badge_visible: bool,
 }
 
 /// Pure decision: may this plan skip the scene render and write only the cursor plane position?
@@ -344,6 +347,7 @@ pub fn plane_move_may_bypass(gates: PlaneMoveGates, path: CursorPath, plan: &Cur
         && !gates.screencopy_pending
         && gates.scale_matches
         && !gates.failed
+        && !gates.badge_visible
 }
 
 #[cfg(test)]
@@ -364,12 +368,22 @@ mod plane_move_bypass_tests {
             screencopy_pending: false,
             scale_matches: true,
             failed: false,
+            badge_visible: false,
         }
     }
 
     #[test]
     fn bypass_only_when_every_guard_holds() {
         assert!(plane_move_may_bypass(open(), CursorPath::Hardware, &mv()));
+    }
+
+    #[test]
+    fn a_visible_launch_badge_takes_the_render_path() {
+        let badge = PlaneMoveGates {
+            badge_visible: true,
+            ..open()
+        };
+        assert!(!plane_move_may_bypass(badge, CursorPath::Hardware, &mv()));
     }
 
     #[test]
