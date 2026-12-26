@@ -6,19 +6,21 @@ use crate::chrome_buttons::{self, Feedback};
 #[derive(Default)]
 pub struct Decorations {
     pub(super) parts: HashMap<WindowId, ChromeBuffer>,
-    /// Blurred desktop layer (straight RGBA, output-sized) that translucent titlebars blend over.
-    pub(super) desktop: Option<DesktopBackdrop>,
+    /// Blurred desktop layer per output (straight RGBA, output-sized), keyed by the output's name.
+    /// Translucent chrome on an output blends over that output's entry only.
+    pub(super) desktops: HashMap<String, DesktopBackdrop>,
     /// True while a one-shot wake timer is armed to recapture the desktop after the throttle window.
+    /// One flag serves every output: the wake only requests a redraw, and each frame refreshes them all.
     pub(super) desktop_wake_armed: bool,
     /// True while a one-shot wake timer is armed to refresh a Dock capture once its cost budget reopens.
     pub(super) dock_wake_armed: bool,
-    /// Output-sized GL texture the desktop capture renders into, kept between captures and replaced
-    /// only when the output size changes. Resident while the decorations exist, about 4 bytes per output pixel.
-    pub(super) scratch: Option<((usize, usize), GlesTexture)>,
-    /// Blurred desktop under override-redirect `XWayland` surfaces, keyed by their rect. Cleared
-    /// with the desktop capture it was cropped from.
-    /// Popup tiles keyed by rect and corner radius (a radius change re-masks the same rect).
-    pub(super) surfaces: HashMap<(i32, i32, i32, i32, u32), MemoryRenderBuffer>,
+    /// Per-output GL textures the desktop captures render into, kept between captures and replaced
+    /// only when that output's size changes. About 4 bytes per output pixel while resident.
+    pub(super) scratch: HashMap<String, ((usize, usize), GlesTexture)>,
+    /// Popup tiles keyed by capture generation, rect and corner radius (a radius change re-masks the
+    /// same rect). The generation names the capture the tile was cropped from, so tiles from another
+    /// output's capture never alias one another.
+    pub(super) surfaces: HashMap<(u64, i32, i32, i32, i32, u32), MemoryRenderBuffer>,
     /// Scene beneath translucent Docks and managed windows, keyed by site identity.
     pub(super) docks: HashMap<BackdropSite, DockBacking>,
     /// Dock-sized GL texture the dock scene is rendered into; reused while the size matches.
@@ -127,10 +129,15 @@ pub(super) struct ChromeBuffer {
     /// The bar itself: translucent fill, border and controls, with nothing under it. The blurred
     /// desktop is a separate GPU element, so moving the bar never rebuilds these pixels.
     pub(super) buffer: MemoryRenderBuffer,
-    /// This bar's cropped upload of the reduced desktop capture, keyed by capture generation
-    /// and bar rect. Each bar owns its buffer because an element id is the buffer's identity.
-    pub(super) desktop: Option<DesktopUpload>,
+    /// This bar's cropped uploads of the reduced desktop captures, one per output the bar is drawn on
+    /// (keyed by output name), each keyed by capture generation and bar rect. Each upload owns its
+    /// buffer because an element id is the buffer's identity.
+    pub(super) desktop: HashMap<String, DesktopUpload>,
 }
+
+/// Source of capture generations. Process-wide and never reused, so a generation names one capture
+/// unambiguously even across outputs.
+static CAPTURE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Whether one control draws differently between two feedback states.
 fn slot_state_changed(from: Feedback, to: Feedback, button: Button) -> bool {
@@ -494,6 +501,7 @@ impl Decorations {
     /// re-upload their GPU copy when they see the new generation.
     pub(super) fn set_desktop(
         &mut self,
+        name: &str,
         size: (usize, usize),
         origin: Point<i32, Physical>,
         commits: Vec<StampEntry>,
@@ -505,25 +513,37 @@ impl Decorations {
             sw * sh * 4,
             "capture must be stored at the reduced size"
         );
-        self.surfaces.clear();
-        let generation = self.desktop.as_ref().map_or(1, |d| d.generation + 1);
-        self.desktop = Some(DesktopBackdrop {
-            width: size.0,
-            height: size.1,
-            origin,
-            commits,
-            pending_damage: PendingDamage::default(),
-            generation,
-            pixels,
-            captured_at: Instant::now(),
-            capture_cost: Duration::ZERO,
-        });
+        // Popup tiles cropped from the replaced capture are stale: drop them by its generation.
+        if let Some(old) = self.desktops.get(name).map(|d| d.generation) {
+            self.surfaces.retain(|key, _| key.0 != old);
+        }
+        let generation = CAPTURE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.desktops.insert(
+            name.to_owned(),
+            DesktopBackdrop {
+                width: size.0,
+                height: size.1,
+                origin,
+                commits,
+                pending_damage: PendingDamage::default(),
+                generation,
+                pixels,
+                captured_at: Instant::now(),
+                capture_cost: Duration::ZERO,
+            },
+        );
     }
 
-    /// Time left before the cached capture may be replaced, or `None` when a recapture may run
-    /// now (no capture, output resized, or the capture is at least [`recapture_interval`] old).
-    pub(super) fn recapture_wait(&self, size: (usize, usize), now: Instant) -> Option<Duration> {
-        let desktop = self.desktop.as_ref()?;
+    /// Time left before the cached capture of output `name` may be replaced, or `None` when a
+    /// recapture may run now (no capture, output resized, or the capture is at least
+    /// [`recapture_interval`] old).
+    pub(super) fn recapture_wait(
+        &self,
+        name: &str,
+        size: (usize, usize),
+        now: Instant,
+    ) -> Option<Duration> {
+        let desktop = self.desktops.get(name)?;
         if (desktop.width, desktop.height) != size {
             return None;
         }
@@ -532,16 +552,17 @@ impl Decorations {
             .filter(|wait| !wait.is_zero())
     }
 
-    /// Blurred desktop under a `w` x `h` titlebar at `origin`, clamped to the output edges.
-    /// `origin` and `w`/`h` are logical; each logical pixel samples the physical capture at `scale`.
+    /// Blurred desktop of output `name` under a `w` x `h` titlebar at `origin`, clamped to the output
+    /// edges. `origin` and `w`/`h` are logical; each logical pixel samples the physical capture at `scale`.
     pub(super) fn crop(
         &self,
+        name: &str,
         origin: (i32, i32),
         w: usize,
         h: usize,
         scale: f64,
     ) -> Option<Vec<u8>> {
-        let desktop = self.desktop.as_ref()?;
+        let desktop = self.desktops.get(name)?;
         Some(crop_capture(
             &desktop.pixels,
             (desktop.width, desktop.height),
@@ -552,20 +573,18 @@ impl Decorations {
         ))
     }
 
-    /// Frees the output-sized capture and everything baked from it, for an idle desktop.
-    /// Each bar keeps its own pixels and decoration cache: only its upload of the capture
-    /// goes away. Clearing `parts` here re-rasterised every titlebar on every idle frame
-    /// (the default flat glass never captures at all), which was pure repeated CPU work.
-    pub(super) fn drop_desktop(&mut self) {
+    /// Frees output `name`'s capture and everything baked from it, for an idle desktop. Each bar keeps
+    /// its own pixels and decoration cache: only its upload of that capture goes away. Clearing `parts`
+    /// here re-rasterised every titlebar on every idle frame (the default flat glass never captures at
+    /// all), which was pure repeated CPU work.
+    pub(super) fn drop_desktop(&mut self, name: &str) {
         // A bar's desktop upload only exists while a capture does, so the common flat-glass
         // frame (no capture) skips the per-window walk entirely.
-        if self.desktop.take().is_some() {
+        if let Some(desktop) = self.desktops.remove(name) {
+            self.surfaces.retain(|key, _| key.0 != desktop.generation);
             for part in self.parts.values_mut() {
-                part.desktop = None;
+                part.desktop.remove(name);
             }
-        }
-        if !self.surfaces.is_empty() {
-            self.surfaces.clear();
         }
     }
 
@@ -661,7 +680,7 @@ impl Decorations {
                         feedback,
                         title: title.to_owned(),
                         buffer,
-                        desktop: None,
+                        desktop: HashMap::new(),
                     },
                 );
             }
@@ -686,6 +705,7 @@ impl Decorations {
     pub(super) fn titlebar_backdrop(
         &mut self,
         renderer: &mut GlowRenderer,
+        name: &str,
         window: WindowId,
         rect: Rect,
         scale: f64,
@@ -697,9 +717,9 @@ impl Decorations {
             return None;
         }
         // No capture means no backdrop to draw: check before compiling/cloning the clip program.
-        self.desktop.as_ref()?;
+        self.desktops.get(name)?;
         let program = self.clip_program(renderer)?;
-        let desktop = self.desktop.as_ref()?;
+        let desktop = self.desktops.get(name)?;
         let generation = desktop.generation;
         let stored = stored_size((desktop.width, desktop.height));
         let region = desktop_crop_region(stored, rect, scale, desktop.origin)?;
@@ -709,7 +729,7 @@ impl Decorations {
         // rect (offset into the upload): no crop, no buffer, no upload.
         let reused = part
             .desktop
-            .as_mut()
+            .get_mut(name)
             .filter(|upload| upload.generation == generation)
             .and_then(|upload| {
                 let (dx, dy) =
@@ -728,7 +748,7 @@ impl Decorations {
             let size = (padded.size.0 as i32, padded.size.1 as i32);
             // A previous upload of the same texel size keeps its GL texture: the whole crop is
             // rewritten below and damaged as one rect. A size change allocates a new buffer.
-            let mut buffer = match part.desktop.take() {
+            let mut buffer = match part.desktop.remove(name) {
                 Some(previous) if super::dock_backdrop::same_size(previous.size, padded.size) => {
                     previous.buffer
                 }
@@ -740,16 +760,19 @@ impl Decorations {
                 Ok::<_, std::convert::Infallible>(vec![Rectangle::from_size(Size::from(size))])
             });
             drop(ctx);
-            part.desktop = Some(DesktopUpload {
-                generation,
-                origin: padded.origin,
-                src: padded.src,
-                size: padded.size,
-                buffer,
-            });
+            part.desktop.insert(
+                name.to_owned(),
+                DesktopUpload {
+                    generation,
+                    origin: padded.origin,
+                    src: padded.src,
+                    size: padded.size,
+                    buffer,
+                },
+            );
         }
         let part = self.parts.get(&window)?;
-        let upload = part.desktop.as_ref()?;
+        let upload = part.desktop.get(name)?;
         let radius =
             titlebar_corner_radius(part.rounded, rect.w, TITLEBAR_HEIGHT).clamp(0, 255) as u8;
         let radius = super::physical_radius(radius, scale);
@@ -782,6 +805,7 @@ impl Decorations {
     pub(super) fn surface_backdrop(
         &mut self,
         renderer: &mut GlowRenderer,
+        name: &str,
         rect: Rect,
         scale: f64,
         radius: u32,
@@ -794,14 +818,24 @@ impl Decorations {
         {
             return None;
         }
-        // The capture is a texel frame of the primary output, so the popup's device rect is shifted
-        // by the capture origin before it crops. The element itself stays at its layout position.
-        let capture_origin = self.desktop.as_ref()?.origin;
+        // The capture is a texel frame of its output, so the popup's device rect is shifted by that
+        // capture's origin before it crops. The element itself stays at its layout position.
+        let (capture_origin, generation) = {
+            let desktop = self.desktops.get(name)?;
+            (desktop.origin, desktop.generation)
+        };
         let texel = (
             device.loc.x - capture_origin.x,
             device.loc.y - capture_origin.y,
         );
-        let key = (texel.0, texel.1, device.size.w, device.size.h, radius);
+        let key = (
+            generation,
+            texel.0,
+            texel.1,
+            device.size.w,
+            device.size.h,
+            radius,
+        );
         if !self.surfaces.contains_key(&key) {
             // Bounded: a menu moved around leaves stale rects behind, so start over when full.
             if self.surfaces.len() >= 32 {
@@ -809,7 +843,7 @@ impl Decorations {
             }
             // The capture is physical, so the device rect is sampled 1:1 (scale 1).
             let (w, h) = (device.size.w as usize, device.size.h as usize);
-            let mut pixels = self.crop(texel, w, h, 1.0)?;
+            let mut pixels = self.crop(name, texel, w, h, 1.0)?;
             let bytes = if radius > 0 {
                 super::backdrop::round_popup_rgba(&mut pixels, w, h, radius);
                 premultiplied_argb_bytes(&pixels)
@@ -1479,7 +1513,7 @@ mod hover_repaint_tests {
                 Transform::Normal,
                 None,
             ),
-            desktop: None,
+            desktop: HashMap::new(),
         };
         // Same feedback: no repaint, no damage, feedback stays put.
         assert!(!buffer.repaint_feedback(rest));
@@ -1603,7 +1637,7 @@ mod hover_repaint_tests {
                 Transform::Normal,
                 None,
             ),
-            desktop: None,
+            desktop: HashMap::new(),
         };
         for button in [Button::Close, Button::Minimize, Button::Maximize] {
             let feedback = Feedback {
@@ -1644,7 +1678,7 @@ mod hover_repaint_tests {
                 Transform::Normal,
                 None,
             ),
-            desktop: None,
+            desktop: HashMap::new(),
         };
         // The early return in `repaint_feedback` never opens the buffer, so its commit is
         // untouched. Vendored smithay exposes no commit accessor on `MemoryRenderBuffer`

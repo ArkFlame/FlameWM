@@ -329,10 +329,15 @@ fn opaque_cover_on<T: PartialEq>(covering: Option<T>, top: Option<(T, bool)>) ->
     }
 }
 
-/// Whether nothing on `state.output` reads the desktop layer or the Dock beneath it: an opaque
-/// fullscreen window covers the whole output with nothing painted above it, and the lock client
-/// and the switcher are not on screen. Those two always keep the backdrop, as does any overlay.
+/// [`backdrop_hidden_by_cover_on`] for the primary output.
 pub(crate) fn backdrop_hidden_by_cover(state: &State) -> bool {
+    backdrop_hidden_by_cover_on(state, &state.output)
+}
+
+/// Whether nothing on `output` reads the desktop layer or the Dock beneath it: an opaque fullscreen
+/// window covers the whole output with nothing painted above it, and the lock client and the switcher
+/// are not on screen. Those two always keep the backdrop, as does any overlay.
+pub(crate) fn backdrop_hidden_by_cover_on(state: &State, output: &Output) -> bool {
     if state.session_locked
         || state
             .control
@@ -341,7 +346,6 @@ pub(crate) fn backdrop_hidden_by_cover(state: &State) -> bool {
     {
         return false;
     }
-    let output = &state.output;
     let covering = covering_fullscreen(state, output);
     let mut above = false;
     let mut top = None;
@@ -490,19 +494,6 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
     {
         emit!(item);
     }
-}
-
-/// Every scene owner in front-to-back order, for painting. Pointer hit-testing uses
-/// `walk_front_to_back` instead, so it never builds this list.
-pub(crate) fn front_to_back(state: &State) -> Vec<SceneItem> {
-    // Most owners are unmanaged surfaces and managed windows; the hint saves the growth
-    // reallocations on every call.
-    let mut out = Vec::with_capacity(state.unmanaged.len() + state.model.managed().len() + 8);
-    walk_front_to_back::<()>(state, |item| {
-        out.push(item);
-        None
-    });
-    out
 }
 
 /// Test-only oracle for the DRM visitor path: collect the walk into an owned Vec of scene items.

@@ -3724,6 +3724,21 @@ impl Drm {
                                 "flamewm-wayland: desktop backdrop failed: {error}"
                             );
                         }
+                        // Each secondary output has its own capture, drawn from its own scene in the
+                        // draw pass. Outputs with no translucent reader drop theirs and cost nothing.
+                        for out in &self.surfaces {
+                            if out.output == state.output {
+                                continue;
+                            }
+                            if let Err(error) =
+                                render::refresh_output_backdrop(state, &mut self.renderer, &out.output)
+                            {
+                                flamewm_api::diag_eprintln!(
+                                    "flamewm-wayland: desktop backdrop failed on {}: {error}",
+                                    out.output.name()
+                                );
+                            }
+                        }
                         if let Err(error) =
                             render::refresh_dock_backdrops(state, &mut self.renderer)
                         {
