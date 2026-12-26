@@ -33,7 +33,7 @@ lock/lock.html 701x438 nodes=51 fnv=554f3d6f14b4dd39
 lock/lock.html 320x240 nodes=51 fnv=20b489df97ed4bb9
 settings.html 1280x800 nodes=3935 fnv=b2010e8c723f4e5b
 settings.html 701x438 nodes=3935 fnv=10557430a6a547f8
-settings.html 320x240 nodes=3935 fnv=ea2ddc94f06c9584
+settings.html 320x240 nodes=3935 fnv=a755ace943fb2328
 shell/audio.html 1280x800 nodes=95 fnv=416b6325ed2da5dd
 shell/audio.html 701x438 nodes=95 fnv=64b0da3955f6d099
 shell/audio.html 320x240 nodes=95 fnv=c979e07c1e9b910d

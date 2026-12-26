@@ -102,6 +102,13 @@ pub fn parse_ipinfo(body: &str) -> Result<IpFix, WeatherError> {
     })
 }
 
+/// A text field IP2Location.io actually knows: it answers `-` for an unknown one.
+fn known_field(value: &json::Json) -> Result<&str, WeatherError> {
+    match text_field(value)? {
+        "-" => Err(WeatherError::Parse("unknown place")),
+        text => Ok(text),
+    }
+}
 
 /// Parses `api.ip2location.io` (`city_name`, `country_name`, `latitude`, `longitude`).
 /// IP2Location.io returns `time_zone` as a UTC offset rather than an IANA zone name, so
@@ -113,8 +120,8 @@ pub fn parse_ip2location(body: &str) -> Result<IpFix, WeatherError> {
     }
     let latitude = number_field(root.field("latitude")?)?;
     let longitude = number_field(root.field("longitude")?)?;
-    let name = text_field(root.field("city_name")?)?;
-    let country = text_field(root.field("country_name")?)?;
+    let name = known_field(root.field("city_name")?)?;
+    let country = known_field(root.field("country_name")?)?;
     Ok(IpFix {
         location: WeatherLocation::new(name, latitude, longitude, Some(country))?,
         time_zone: None,
@@ -321,7 +328,11 @@ mod tests {
         assert!((fix.location.latitude - 37.38605).abs() < 1e-6);
         assert!((fix.location.longitude + 122.08385).abs() < 1e-6);
         assert_eq!(fix.time_zone, None);
-        assert!(parse_ip2location(r#"{"error":{"error_code":10001,"error_message":"Invalid IP"}}"#).is_err());
+        assert!(parse_ip2location(
+            r#"{"error":{"error_code":10001,"error_message":"Invalid IP"}}"#
+        )
+        .is_err());
+        assert!(parse_ip2location(&IP2LOCATION.replace("Mountain View", "-")).is_err());
     }
 
     #[test]

@@ -306,7 +306,7 @@ mod tests {
         assert!(HTML.contains(
             "<div class=\"setting-block\"><div class=\"setting-copy\"><div class=\"setting-title\">Automatically detect my location</div>"
         ));
-        assert!(HTML.contains("Approximate location from your IP address (ipwho.is, ipinfo.io). Only the city is stored."));
+        assert!(HTML.contains("Approximate location from your IP address (ipwho.is, ipinfo.io, or the IP2Location.io IP geolocation web service). Only the city is stored."));
     }
 
     #[test]
