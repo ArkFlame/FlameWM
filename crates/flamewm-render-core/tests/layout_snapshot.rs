@@ -5,7 +5,7 @@
 //! The hashes are pinned in `tests/golden/layout_fnv.txt`. Set `FLAMEWM_LAYOUT_UPDATE=1` to rewrite
 //! that file, and `FLAMEWM_LAYOUT_DUMP_DIR=<dir>` to also write each full dump for a byte diff.
 
-use flamewm_render_compiler::{CompileOptions, compile_file};
+use flamewm_render_compiler::{CompileOptions, compile_file, stage_tree};
 use flamewm_render_core::{InteractionState, LayoutEngine, LayoutResult, RuntimeDocument, fnv1a64};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,59 @@ const VIEWPORTS: [(f32, f32); 3] = [(1280.0, 800.0), (701.0, 438.0), (320.0, 240
 
 fn ui_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui")
+}
+
+/// The production builders compile staged pages with `assets/breeze` mapped to
+/// `assets/web/breeze`. Raw checkout paths do not have that mapping. Keep this
+/// test's staging isolated from the checkout and from other test processes.
+struct StagedUi(PathBuf);
+
+impl StagedUi {
+    fn new() -> Self {
+        let source = ui_root();
+        let assets = source.join("../assets");
+        let root =
+            std::env::temp_dir().join(format!("flamewm-layout-snapshot-{}", std::process::id()));
+        std::fs::create_dir(&root).expect("create isolated layout snapshot directory");
+        let ui = root.join("ui");
+        // Install the cleanup guard before staging, including on a setup panic.
+        let staged = Self(ui.clone());
+        // stage_tree copies regular files and intentionally does not follow directory
+        // symlinks. Recreate the builders' asset mappings below.
+        stage_tree(&source, &ui);
+        for directory in ["", "shell", "desktop", "lock"] {
+            let dest = ui.join(directory).join("assets");
+            stage_tree(&assets.join("raster"), &dest);
+            stage_tree(&assets.join("web/breeze"), &dest.join("breeze"));
+            stage_tree(&assets.join("branding"), &dest.join("branding"));
+        }
+        stage_tree(&assets.join("web"), &ui.join("assets/web"));
+        stage_tree(
+            &assets.join("web/breeze/lock"),
+            &ui.join("lock/assets/breeze"),
+        );
+        stage_tree(&assets.join("web/lock"), &ui.join("lock/assets/lock"));
+        for icon in [
+            "flamewm-convert.svg",
+            "flamewm-add-workspace.svg",
+            "flamewm-new-folder.svg",
+        ] {
+            std::fs::copy(
+                source.join("desktop/icons").join(icon),
+                ui.join("desktop/assets/breeze").join(icon),
+            )
+            .expect("stage desktop menu icon");
+        }
+        staged
+    }
+}
+
+impl Drop for StagedUi {
+    fn drop(&mut self) {
+        if let Some(root) = self.0.parent() {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
 }
 
 fn golden_path() -> PathBuf {
@@ -35,8 +88,8 @@ fn collect_pages(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `Err` carries the compile error text. A page whose assets are absent from the checkout cannot be
-/// pinned: its golden line would differ between checkouts, so the test skips it with a note.
+/// Compile every page from the staged asset tree. Missing assets and compiler errors
+/// must fail the snapshot rather than silently removing coverage.
 fn load(page: &Path) -> Result<RuntimeDocument, String> {
     let compiled = compile_file(page, &[], CompileOptions::default())?;
     RuntimeDocument::new(compiled.document)
@@ -66,24 +119,19 @@ fn dump(layout: &LayoutResult) -> String {
 
 #[test]
 fn layout_matches_golden_for_every_ui_page() {
+    let staged = StagedUi::new();
     let mut pages = Vec::new();
-    collect_pages(&ui_root(), &mut pages);
+    collect_pages(&staged.0, &mut pages);
     assert!(!pages.is_empty(), "no ui pages found");
     let dump_dir = std::env::var_os("FLAMEWM_LAYOUT_DUMP_DIR").map(PathBuf::from);
     let mut lines = Vec::new();
     for page in &pages {
         let name = page
-            .strip_prefix(ui_root())
+            .strip_prefix(&staged.0)
             .expect("page under ui root")
             .display()
             .to_string();
-        let doc = match load(page) {
-            Ok(doc) => doc,
-            Err(err) => {
-                eprintln!("layout_snapshot: skipped {name}: {err}");
-                continue;
-            }
-        };
+        let doc = load(page).unwrap_or_else(|err| panic!("layout_snapshot: {name}: {err}"));
         for (width, height) in VIEWPORTS {
             let layout = LayoutEngine::compute(&doc, width, height, InteractionState::default());
             let text = dump(&layout);
