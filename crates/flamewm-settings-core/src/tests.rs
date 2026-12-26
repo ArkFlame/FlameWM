@@ -979,6 +979,85 @@ fn display_arrangement_sends_placements_then_keep_clears_pending_and_refreshes()
 }
 
 #[test]
+fn arrangement_job_keeps_and_reads_back_without_user_confirmation() {
+    let placements = vec![
+        OutputPlacement {
+            output: OutputId::new("HDMI-1"),
+            x: 0,
+            y: 0,
+        },
+        OutputPlacement {
+            output: OutputId::new("DP-1"),
+            x: 0,
+            y: 1080,
+        },
+    ];
+    let mut applied = two_output_snapshot(4);
+    applied.outputs[1].geometry.x = 0;
+    applied.outputs[1].geometry.y = 1080;
+    let mut client = fake_client([
+        Ok(ControlResponse::Displays(two_output_snapshot(3))),
+        Ok(ControlResponse::Transaction(TransactionId(9))),
+        Ok(ControlResponse::Unit),
+        Ok(ControlResponse::Displays(applied)),
+    ]);
+    run_settings_job_cached(
+        &mut client,
+        SettingsJob::SetDisplayArrangement {
+            placements: placements.clone(),
+            expected_generation: 3,
+            now_ms: 1_000,
+        },
+    )
+    .expect("apply and keep");
+    assert_eq!(client.ui().pending_display_transaction, None);
+    assert_eq!(client.displays().unwrap().outputs[1].geometry.y, 1080);
+    assert_eq!(
+        client.transport.requests.as_slice(),
+        [
+            ControlRequest::GetDisplays,
+            ControlRequest::SetDisplayArrangement {
+                placements,
+                expected_generation: 3,
+                now_ms: 1_000
+            },
+            ControlRequest::KeepDisplayMode {
+                transaction: TransactionId(9),
+                now_ms: 1_000
+            },
+            ControlRequest::GetDisplays,
+        ]
+    );
+}
+
+#[test]
+fn arrangement_job_reports_a_refused_keep() {
+    let mut client = fake_client([
+        Ok(ControlResponse::Displays(two_output_snapshot(3))),
+        Ok(ControlResponse::Transaction(TransactionId(9))),
+        Err(transaction_refusal("native arrangement refused")),
+    ]);
+    let result = run_settings_job_cached(
+        &mut client,
+        SettingsJob::SetDisplayArrangement {
+            placements: vec![OutputPlacement {
+                output: OutputId::new("DP-1"),
+                x: 0,
+                y: 0,
+            }],
+            expected_generation: 3,
+            now_ms: 1_000,
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        client.ui().pending_display_transaction,
+        Some(TransactionId(9))
+    );
+    assert_eq!(client.transport.requests.len(), 3);
+}
+
+#[test]
 fn display_revert_clears_pending_without_keep_and_refusal_keeps_no_pending() {
     let mut client = fake_client([
         Ok(ControlResponse::Displays(two_output_snapshot(3))),

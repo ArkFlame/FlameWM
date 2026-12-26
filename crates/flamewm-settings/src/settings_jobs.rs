@@ -27,7 +27,7 @@ pub(crate) enum JobFollow {
     /// A hotkey commit is in flight with key handling disarmed. A refused commit re-arms it, so
     /// the capture can be retried.
     CommitHotkey,
-    /// A display arrangement began. It is persisted only once it is kept.
+    /// A display arrangement was applied and automatically kept.
     Arrangement(Arrangement),
     Rotation(OutputId, Rotation),
     /// A keep landed. It takes the pending arrangement and rotation, and when a transaction was
@@ -328,8 +328,31 @@ impl<T: ControlTransport> SettingsApplication<T> {
             JobFollow::None
             | JobFollow::CommitHotkey
             | JobFollow::PanelsRead(_)
-            | JobFollow::Arrangement(_)
             | JobFollow::Rotation(..) => Ok(()),
+            JobFollow::Arrangement(layout) => {
+                if self.pending_arrangement.as_ref() == Some(&layout) {
+                    self.pending_arrangement = None;
+                }
+                let snapshot = self.client.displays().ok_or_else(|| {
+                    "monitor layout kept, not saved: display state unavailable".to_owned()
+                })?;
+                // Save the authoritative post-Keep positions. A hotplug or a refused native
+                // change must never replace the user's last known-good layout with a stale plan.
+                if snapshot.pending.is_some()
+                    || layout.outputs.iter().any(|placed| {
+                        !snapshot.outputs.iter().any(|output| {
+                            output.connected
+                                && output.id == placed.id
+                                && output.geometry.x == placed.after.x
+                                && output.geometry.y == placed.after.y
+                        })
+                    })
+                {
+                    return Err("monitor layout kept, not saved: display positions changed".into());
+                }
+                display_layout::persist_kept(&layout, snapshot, None)
+                    .map_err(|error| format!("monitor layout kept, not saved: {error}"))
+            }
             JobFollow::ArmHotkey => {
                 self.hotkey_armed = true;
                 Ok(())
