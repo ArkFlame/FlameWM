@@ -51,6 +51,8 @@ const TRAY_GLYPH_IDS: &[&str] = &[
     "tray-play-icon",
     "tray-pause-icon",
     "tray-volume-icon",
+    "tray-volume-medium-icon",
+    "tray-volume-low-icon",
     "tray-volume-muted-icon",
     "tray-wifi",
     "tray-bluetooth-icon",
@@ -1259,7 +1261,10 @@ pub(crate) struct TrayState {
     pause_icon: bool,
     assistant: bool,
     volume: bool,
-    muted: bool,
+    /// Volume glyph role from the core audio view (muted / low / medium /
+    /// high); carried in the retained key so a level-tier change redraws the
+    /// tray glyph without a restart.
+    volume_icon: flamewm_ui_core::IconRole,
     network: bool,
     /// Themed Wi-Fi glyph role from the core network view (strength tiers,
     /// disconnected, radio-disabled, wired); carried in the retained key so
@@ -1313,7 +1318,7 @@ pub(crate) fn tray_state(
         ),
         assistant: items.assistant,
         volume: status.audio.visible && items.volume,
-        muted: status.audio.muted,
+        volume_icon: status.audio.icon,
         network: status.network.visible && items.network,
         wifi_icon: status.network.icon,
         bluetooth: crate::taskbar::status::bluetooth::tray_visible(&system.bluetooth)
@@ -1542,16 +1547,32 @@ pub(crate) fn apply_tray_state(
     Ok(())
 }
 
+/// Tray volume glyph nodes in Breeze asset order, paired with the core
+/// [`flamewm_ui_core::IconRole`] that lights them. Exactly one glyph is shown.
+const VOLUME_TRAY_GLYPH_IDS: [(&str, flamewm_ui_core::IconRole); 4] = [
+    ("tray-volume-icon", flamewm_ui_core::IconRole::AudioHigh),
+    (
+        "tray-volume-medium-icon",
+        flamewm_ui_core::IconRole::AudioMedium,
+    ),
+    ("tray-volume-low-icon", flamewm_ui_core::IconRole::AudioLow),
+    (
+        "tray-volume-muted-icon",
+        flamewm_ui_core::IconRole::AudioMuted,
+    ),
+];
+
 /// Status-item nodes shared by the panel tray and the dock status strip. Writes visibility,
-/// the Wi-Fi glyph raster and the battery glyph; the caller owns the button geometry because a
-/// vertical dock sizes the same items differently from a horizontal panel.
+/// the volume glyph, the Wi-Fi glyph raster and the battery glyph; the caller owns the button
+/// geometry because a vertical dock sizes the same items differently from a horizontal panel.
 pub(crate) fn apply_status_tray(
     document: &mut impl UiDocumentAccess,
     state: &TrayState,
 ) -> Result<(), String> {
     document.visible("tray-volume", state.volume)?;
-    document.visible("tray-volume-icon", !state.muted)?;
-    document.visible("tray-volume-muted-icon", state.muted)?;
+    for (id, role) in VOLUME_TRAY_GLYPH_IDS {
+        document.visible(id, state.volume_icon == role)?;
+    }
     document.visible("tray-network", state.network)?;
     apply_wifi_tray_image(
         document,

@@ -63,6 +63,12 @@ impl<'a> UiDocumentView<'a> {
         self.document.request_window_backdrop(backdrop);
     }
 
+    /// Sets the window title shown by the WM and taskbar (`_NET_WM_NAME` and `WM_NAME`). The X11 loop
+    /// writes it after this callback returns, and only when the text differs from the title already set.
+    pub fn window_title(&mut self, title: &str) {
+        self.document.request_window_title(title);
+    }
+
     /// Builds a view over `document` for a backend that owns the drag slot.
     #[must_use]
     pub fn from_runtime(

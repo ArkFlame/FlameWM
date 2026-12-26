@@ -293,6 +293,10 @@ fn run() -> Result<(), String> {
             // Keys, font and tab changes can move the pool tier through `set_window` too, so every event checks it
             // before the frame is projected into the document.
             sync_tier!(app, document, event_tier);
+            // The title follows the focused pane's foreground job, so it is checked on every event, visible or not.
+            if let Some(title) = app.take_window_title() {
+                document.window_title(&title);
+            }
             if changed && event_visible.get() {
                 if app.presentation_held(Instant::now()) {
                     // Inside a synchronized-output window the frame waits; the window's end wakes the loop to commit.
@@ -332,7 +336,7 @@ fn run() -> Result<(), String> {
             // ARK extractions that finished since the last wake are pasted here, on the UI thread.
             let drops_changed = app.poll_ark_drops();
             let mut backlog = wake_backlog.borrow_mut();
-            wake::drain_and_commit(
+            let committed = wake::drain_and_commit(
                 &mut app,
                 &mut backlog,
                 &events,
@@ -344,7 +348,12 @@ fn run() -> Result<(), String> {
                     let _project = flamewm_profiler::start("terminal.project");
                     app.project(document)
                 },
-            )
+            );
+            // Program output (a `cd` and its new prompt, an OSC title) arrives on this path.
+            if let Some(title) = app.take_window_title() {
+                document.window_title(&title);
+            }
+            committed
         },
     );
     // The window loop has returned, so no borrow of the app is live: drop folders go before the process exits.

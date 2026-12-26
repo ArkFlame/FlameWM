@@ -10,6 +10,7 @@ mod preferences;
 mod scroll;
 mod selection;
 mod tabs;
+mod window_title;
 
 pub use layout::{Axis, PaneNode, Rect};
 pub use pointer::mouse_report;
@@ -127,6 +128,8 @@ pub struct EventOutcome {
 pub struct App {
     pub tabs: Vec<Tab>,
     pub active: usize,
+    /// Window title last handed to the window loop; compared so only a real change is written.
+    window_title: String,
     next_id: u64,
     pub cols: usize,
     pub grid_rows: usize,
@@ -221,6 +224,7 @@ impl App {
         let mut app = Self {
             tabs: Vec::new(),
             active: 0,
+            window_title: String::new(),
             next_id: 1,
             cols: 80,
             grid_rows: 24,

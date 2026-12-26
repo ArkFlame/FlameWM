@@ -11,9 +11,12 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
+pub mod motion;
+
 const MAX_MESSAGE: usize = 4096;
 const MAX_SEQUENCES: usize = 64;
-const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a launch stays pending without a completion. The shell and the Wayland compositor share it.
+pub const TIMEOUT: Duration = Duration::from_secs(15);
 /// Removed ids stay blocked this long; matches the pending-change merge window.
 const TOMBSTONE: Duration = Duration::from_secs(60);
 /// Backstop only: time-based pruning in `expire` keeps this far below the cap.

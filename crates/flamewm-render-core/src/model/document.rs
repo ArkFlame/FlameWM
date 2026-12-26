@@ -433,6 +433,8 @@ pub struct RuntimeDocument {
     pub(super) pending_window_backdrop: Option<WindowBackdropRequest>,
     /// Set by the UI to close its own window, as the WM close request does. Taken by the X11 loop.
     pub(super) pending_close: bool,
+    /// Window title the UI asked for. Taken by the X11 loop, which writes it only when it differs from the title set.
+    pub(super) pending_window_title: Option<String>,
     pub(super) image_revision: FastMap<u16, u64>,
     /// Last image revision issued by this document (or its predecessor, see
     /// `continue_counters_from`). Every node-local override write takes a fresh value, so a
@@ -580,6 +582,7 @@ impl RuntimeDocument {
             pending_window_backdrop: None,
             live_viewport: std::cell::Cell::new(None),
             pending_close: false,
+            pending_window_title: None,
             image_revision: FastMap::default(),
             image_revision_counter: 0,
             node_image_overrides: FastMap::default(),
@@ -668,6 +671,19 @@ impl RuntimeDocument {
     /// Takes the close request, if any.
     pub fn take_close_request(&mut self) -> bool {
         std::mem::take(&mut self.pending_close)
+    }
+
+    /// Asks the X11 loop to set this window's title (`_NET_WM_NAME` and `WM_NAME`). A repeated request
+    /// for the title already pending stores nothing new.
+    pub fn request_window_title(&mut self, title: &str) {
+        if self.pending_window_title.as_deref() != Some(title) {
+            self.pending_window_title = Some(title.to_owned());
+        }
+    }
+
+    /// Takes the pending window title request, if any.
+    pub fn take_window_title(&mut self) -> Option<String> {
+        self.pending_window_title.take()
     }
 
     /// Takes the pending backdrop request, if any.

@@ -469,6 +469,8 @@ pub(crate) struct X11App {
     pub(crate) compositor_backdrop: bool,
     /// Last material property value written by this app.
     pub(crate) published_window_material: Option<[u32; 2]>,
+    /// Title this window last published (creation title until a UI request changes it).
+    pub(crate) window_title: String,
     /// Latest client size from ConfigureNotify, reported once the X queue drains.
     pub(crate) pending_window_resize: Option<(u32, u32)>,
     /// Combined obscuration change, dispatched before returning from the event loop.
@@ -1032,6 +1034,7 @@ impl X11App {
             window_backdrop_pixmap: None,
             compositor_backdrop,
             published_window_material: None,
+            window_title: config.title.clone(),
             pending_window_resize: None,
             pending_visibility: None,
             visibility_announced: false,

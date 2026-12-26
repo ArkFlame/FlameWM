@@ -466,7 +466,10 @@ impl State {
         // still lands on the trailing edge. A visible ring (move, resize or marquee preview) is paced
         // too: each ring motion is a cursor-slice repaint, one per frame. Cursor-only motion with a
         // clean scene and no ring stays unpaced.
-        let ring_visible = self.snap_preview.is_visible() || self.desktop_marquee.is_visible();
+        // A pending launch badge is paced like a ring: it bounces once per frame until it retires.
+        let ring_visible = self.snap_preview.is_visible()
+            || self.desktop_marquee.is_visible()
+            || self.launch_badge.borrow().is_visible();
         let resizing = matches!(self.grab, Some(Grab::Resize { .. }));
         if cursor_paint_paced(resizing, self.scene_dirty.get(), ring_visible) {
             let now = std::time::Instant::now();

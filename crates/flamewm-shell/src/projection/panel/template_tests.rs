@@ -817,6 +817,142 @@ fn battery_tray_matrix_shows_one_glyph_and_charging_variant_only_while_charging(
 }
 
 #[test]
+fn volume_tray_glyph_follows_volume_thresholds() {
+    use flamewm_ui_core::IconRole;
+    let mut system = flamewm_api::system::SystemSnapshot::default();
+    system.audio.availability = ServiceAvailability::Available;
+    let items = TaskbarItems::default();
+    for (percent, muted, expected) in [
+        (0, false, IconRole::AudioLow),
+        (32, false, IconRole::AudioLow),
+        (33, false, IconRole::AudioMedium),
+        (66, false, IconRole::AudioMedium),
+        (67, false, IconRole::AudioHigh),
+        (100, false, IconRole::AudioHigh),
+        (0, true, IconRole::AudioMuted),
+        (100, true, IconRole::AudioMuted),
+    ] {
+        system.audio.volume_percent = percent;
+        system.audio.muted = muted;
+        let state = tray_state(&system, items, None, 0);
+        assert_eq!(state.volume_icon, expected, "{percent}% muted={muted}");
+    }
+}
+
+// REGRESSION: the tray volume glyph follows the core volume bucket on the
+// compiled panel through every projection path: sync `project`, full async
+// refresh, and a system-only SystemChanged scope. Exactly one of the four
+// glyph nodes is lit for each bucket.
+// MUTATION: toggle only the old high/muted pair, or drop the volume role from
+// the tray state/key so async paths keep a stale bucket.
+#[test]
+fn tray_volume_glyph_follows_volume_bucket_on_real_artifact() {
+    type Projector = fn(&mut flamewm_ui_x11::UiDocument, &crate::ShellSnapshot);
+    let _scale = taskbar_scale::test_lock();
+    taskbar_scale::set_factor(1.0);
+    let _guard = crate::async_projection::icon_test_lock().lock();
+    let glyphs = [
+        "tray-volume-icon",
+        "tray-volume-medium-icon",
+        "tray-volume-low-icon",
+        "tray-volume-muted-icon",
+    ]
+    .map(String::from);
+    let cases = [
+        (0, false, "tray-volume-low-icon"),
+        (32, false, "tray-volume-low-icon"),
+        (33, false, "tray-volume-medium-icon"),
+        (66, false, "tray-volume-medium-icon"),
+        (67, false, "tray-volume-icon"),
+        (100, false, "tray-volume-icon"),
+        (0, true, "tray-volume-muted-icon"),
+        (67, true, "tray-volume-muted-icon"),
+    ];
+    for (percent, muted, expected) in cases {
+        let mut snapshot = crate::ShellSnapshot::default();
+        {
+            let system = std::rc::Rc::make_mut(&mut snapshot.system);
+            system.audio.availability = ServiceAvailability::Available;
+            system.audio.volume_percent = percent;
+            system.audio.muted = muted;
+        }
+        let paths: [(&str, Projector); 3] = [
+            ("sync project", |document, snapshot| {
+                let mut resolver = flamewm_integrations_linux::icons::IconResolver::new(
+                    std::path::PathBuf::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    0,
+                );
+                project(document, snapshot, &mut resolver).expect("sync panel projects");
+            }),
+            ("async full refresh", |document, snapshot| {
+                crate::async_projection::project_panel_async(
+                    document,
+                    PanelView::first(snapshot),
+                    None,
+                    &mut Default::default(),
+                )
+                .expect("async panel projects");
+            }),
+            ("async system scope", |document, snapshot| {
+                crate::async_projection::project_panel_for_changed(
+                    document,
+                    PanelView::first(snapshot),
+                    None,
+                    &mut Default::default(),
+                    crate::runtime::ChangedDomains {
+                        system: true,
+                        ..crate::runtime::ChangedDomains::default()
+                    },
+                )
+                .expect("system-scope panel projects");
+            }),
+        ];
+        for (path, project_path) in paths {
+            let mut document = decode_panel();
+            project_path(&mut document, &snapshot);
+            let viewport = (1080.0, 72.0);
+            let lit = lit_ids(&document, &glyphs, viewport);
+            assert_eq!(lit, vec![expected], "{path}: {percent}% muted={muted}");
+        }
+    }
+}
+
+#[test]
+fn volume_tray_nodes_name_distinct_breeze_assets_in_every_template() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let templates = ["panel.html", "panel-vertical.html", "dock.html"].map(|name| {
+        std::fs::read_to_string(format!("{root}/ui/shell/{name}"))
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+    });
+    let icons = [
+        ("tray-volume-icon", "audio-volume-high"),
+        ("tray-volume-medium-icon", "audio-volume-medium"),
+        ("tray-volume-low-icon", "audio-volume-low"),
+        ("tray-volume-muted-icon", "audio-volume-muted"),
+    ];
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    for (id, asset) in icons {
+        let node = format!("id=\"{id}\" src=\"assets/breeze/{asset}.svg\"");
+        for (index, html) in templates.iter().enumerate() {
+            assert!(
+                html.contains(&node),
+                "{} lacks {node}",
+                ["panel.html", "panel-vertical.html", "dock.html"][index]
+            );
+        }
+        let bytes = std::fs::read(format!("{root}/assets/web/breeze/{asset}.svg"))
+            .unwrap_or_else(|error| panic!("{asset}.svg missing: {error}"));
+        assert!(
+            !seen.contains(&bytes),
+            "{asset} repeats another volume bucket's asset"
+        );
+        seen.push(bytes);
+    }
+}
+
+#[test]
 fn battery_percentage_tracks_the_setting_and_live_charge() {
     let power = power_snapshot(
         ServiceAvailability::Available,

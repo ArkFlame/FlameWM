@@ -1,3 +1,17 @@
+## Unreleased
+
+## 0.2.70
+
+- The taskbar volume icon follows the level: muted, low, medium and high.
+- Right-clicking a taskbar icon a second time closes its menu.
+- Monitor position changes are kept without a confirmation timeout (#625).
+- Night Light: corrected colour transformation and a colour temperature control in Kelvin.
+- Fixed: removing a workspace did not reach the taskbar.
+- The desktop asks for a higher scheduling priority under load. The opt-in real-time mode (`FLAMEWM_RTTIME_WATCHDOG=1`) now works.
+- Opt-in timing of slow render stages (`FLAMEWM_DRM_RENDER_TIMING=1`) to investigate pointer lag (#631).
+- Terminal and Files window titles show the current folder (and command), like Konsole and Dolphin.
+- The launch icon beside the pointer was remade after KDE: it bounces and is drawn with real transparency (Wayland).
+
 ## 0.2.69
 
 - Placing one monitor higher or lower than the other no longer shifts the picture on the main screen; it only changes where the pointer crosses between them.
@@ -622,6 +636,7 @@ Unit and gate scope only. Runtime proof is UNVERIFIED for every item; no cargo o
 - Session: both session wrappers re-exec under bash from dash, create a private `XDG_RUNTIME_DIR` without logind, survive empty or read-only HOME, skip the DRM stage without a logind seat or when another compositor holds DRM master, skip nested without a parent display, attach only to own-uid live X sockets, chain from x-session-manager/startx (`flamewm-startx`).
 - Startup: integrations (D-Bus, Pulse), application catalog and bad bundled fonts degrade instead of aborting; corrupt settings are quarantined on X11 and Wayland; staged failure records for the reactor, icons, wake fds and Wayland core stages.
 - Tools: `flamewm-doctor` diagnoses missing libraries, session files, portals and PAM with apt fix lines; `docs/INSTALL.md` troubleshooting; goal and ledger in `docs/goals/`.
+
 
 ## Unreleased — Wayland session stops poisoning shared KDE/keyring environment
 

@@ -475,6 +475,19 @@ impl ShellLoop {
                     });
                 }
                 ShellControl::OpenContextMenu(state) => {
+                    // A second right-click on the same taskbar entry closes its menu.
+                    let same_entry = matches!(
+                        state.kind,
+                        flamewm_shell::ContextMenuKind::Task(_)
+                            | flamewm_shell::ContextMenuKind::StatusIndicator { .. }
+                    ) && self
+                        .context_menu
+                        .as_ref()
+                        .is_some_and(|open| open.kind == state.kind && open.output == state.output);
+                    if same_entry {
+                        self.close_transients(runtime)?;
+                        continue;
+                    }
                     let Some(output) = state.output.clone() else {
                         continue;
                     };

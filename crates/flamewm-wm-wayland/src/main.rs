@@ -93,6 +93,7 @@ mod font;
 mod geometry_hold;
 mod handlers;
 mod input;
+mod launch_badge;
 mod mode_lease_queue;
 mod zoom;
 // Compiled without the `drm` feature too: the D-Bus surface and the `Session` impl are the only
