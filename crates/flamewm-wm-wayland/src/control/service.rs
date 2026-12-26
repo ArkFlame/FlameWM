@@ -616,6 +616,9 @@ impl Service {
         }
         if self.publish_pending.replace(false) {
             self.publish_changes();
+            // A software brightness key moves only system state: without this the overlay never
+            // hears of it until unrelated bus traffic arrives. Unchanged state returns early.
+            self.publish_system();
         }
         self.sync_resource_status();
         self.focus_new_popup(state);

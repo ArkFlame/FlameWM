@@ -390,9 +390,23 @@ impl State {
 
     /// Focuses the topmost visible window, or clears focus when the workspace is empty.
     pub fn refocus(&mut self) {
+        self.refocus_ending_grab(true);
+    }
+
+    /// [`Self::refocus`] after a workspace switch: a held window that is merely off the new desktop
+    /// keeps its pointer move, because the release is what brings it there.
+    pub fn refocus_holding_grab(&mut self) {
+        let moving = matches!(
+            self.grab,
+            Some(Grab::Move { id, .. }) if self.model.get(id).is_some_and(|w| !w.minimized)
+        );
+        self.refocus_ending_grab(!moving);
+    }
+
+    fn refocus_ending_grab(&mut self, may_end: bool) {
         // A pointer move or resize on a window that a shortcut just minimised or sent to another
         // workspace must end, or the hidden window keeps following the pointer until release.
-        let ended_grab = self.grab.is_some_and(|grab| {
+        let ended_grab = may_end && self.grab.is_some_and(|grab| {
             matches!(grab, Grab::Move { id, .. } | Grab::Resize { id, .. } if self.model.is_hidden(id))
         });
         if ended_grab {

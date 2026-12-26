@@ -1,3 +1,9 @@
+## Unreleased
+
+- Placing one monitor higher or lower than the other no longer shifts the picture on the main screen; it only changes where the pointer crosses between them.
+- The brightness overlay now shows on screens dimmed in software.
+- Dragging a window to another workspace now moves it when you release the button, not while you are still dragging.
+
 ## 0.2.68
 
 ### Displays

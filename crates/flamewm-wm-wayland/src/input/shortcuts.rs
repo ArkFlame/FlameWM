@@ -28,7 +28,7 @@ impl State {
             if let Some(target) = self.model.workspace_step(direction, self.workspace_wrap)
                 && self.model.switch_workspace(target)
             {
-                self.refocus();
+                self.refocus_holding_grab();
             }
             return;
         }
@@ -37,7 +37,7 @@ impl State {
         // neighbour is a no-op, exactly as in the X11 engine.
         if let Some(index) = workspace_activate_index(action) {
             if self.model.switch_workspace(index) {
-                self.refocus();
+                self.refocus_holding_grab();
             }
             return;
         }

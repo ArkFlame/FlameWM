@@ -2579,10 +2579,10 @@ pub fn with_offscreen_pixels<R, E: RenderElement<GlowRenderer>>(
     Ok(out)
 }
 
-pub fn dump_offscreen(
+pub fn dump_offscreen<E: RenderElement<GlowRenderer>>(
     renderer: &mut GlowRenderer,
     output: &smithay::output::Output,
-    elements: &[Elem],
+    elements: &[E],
     size: Size<i32, Physical>,
     path: &Path,
 ) -> Result<(), Box<dyn Error>> {

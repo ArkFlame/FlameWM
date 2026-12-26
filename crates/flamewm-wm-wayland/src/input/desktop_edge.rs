@@ -1,5 +1,5 @@
 //! Desktop switching while a window is dragged: the pointer dwells on an outer edge of the layout
-//! and the grabbed window crosses to the adjacent desktop. Explicit desktop switches leave the
+//! and the desktop switches under the grabbed window. Edge and explicit switches alike leave the
 //! window on its source until release. The edge policy is shared with X11 in
 //! `flamewm_window_core::desktop_edge`.
 
@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use smithay::utils::{Logical, Point};
 
 use flamewm_window_core::desktop_edge::{
-    Area, DRAG_EDGE_DWELL_MS, DragEdge, EdgeDragPending, MouseWorkspaceCooldowns, arrival_frame_x,
-    arrival_frame_y, arrival_point, drag_edge_ready, grid_target, neighbour_edge_at,
+    Area, DRAG_EDGE_DWELL_MS, DragEdge, EdgeDragPending, MouseWorkspaceCooldowns, arrival_point,
+    drag_edge_ready, grid_target, neighbour_edge_at,
 };
 
 use super::deadline_timer::DeadlineTimer;
@@ -42,8 +42,8 @@ impl DesktopEdgeState {
 }
 
 impl State {
-    /// Samples the activated move grab at the pointer. Returns the arrival point when the window
-    /// was carried to the neighbouring desktop; the caller continues the motion from there.
+    /// Samples the activated move grab at the pointer. Returns the arrival point when the desktop
+    /// switched under the window; the caller continues the motion from there.
     pub(crate) fn desktop_edge_sample(&mut self) -> Option<Point<f64, Logical>> {
         let Some(Grab::Move {
             id,
@@ -74,9 +74,9 @@ impl State {
                 .is_zero()
             && let Some(target) = grid_target(current, count, side)
         {
-            // A refused carry restarts the dwell: keeping `ready` would re-fire at once.
+            // A refused switch restarts the dwell: keeping `ready` would re-fire at once.
             self.desktop_edge.pending = None;
-            arrival = self.carry_crossing(id, side, target);
+            arrival = self.cross_edge(id, side, target);
             if arrival.is_some() {
                 self.desktop_edge
                     .cooldowns
@@ -109,80 +109,30 @@ impl State {
         ))
     }
 
-    /// Moves the grabbed window across `side` to `target` and places it where the pointer arrives.
-    fn carry_crossing(
+    /// Switches to `target` under a held window and moves the pointer to where it arrives. The
+    /// window stays on its source desktop, and keeps following the grab, until the button release
+    /// moves it.
+    fn cross_edge(
         &mut self,
         id: WindowId,
         side: DragEdge,
         target: usize,
     ) -> Option<Point<f64, Logical>> {
-        let window = self.model.get(id)?;
-        let rect = window.rect;
-        let titlebar = window.band_drawn();
+        let height = self.model.get(id)?.rect.h;
         let (x, y) = (self.pointer.x.floor() as i32, self.pointer.y.floor() as i32);
-        let (ax, ay) = arrival_point(x, y, self.desktop_edge_area(), side, rect.h);
-        let placed = match side {
-            DragEdge::Left | DragEdge::Right => Rect {
-                x: arrival_frame_x(ax, rect.w, side),
-                ..rect
-            },
-            DragEdge::Top | DragEdge::Bottom => Rect {
-                y: arrival_client_y(ay, side, titlebar),
-                ..rect
-            },
-        };
-        let arrival = (f64::from(ax), f64::from(ay));
-        self.carry_window(id, target, Some(placed), arrival)
-            .then(|| Point::from(arrival))
-    }
-
-    /// The one place a grabbed window changes desktop. It keeps the grab alive: the grab is
-    /// re-anchored at `pointer`, so the next motion moves the window relative to where it now is.
-    fn carry_window(
-        &mut self,
-        id: WindowId,
-        target: usize,
-        placed: Option<Rect>,
-        pointer: (f64, f64),
-    ) -> bool {
-        let Some(Grab::Move {
-            titlebar,
-            client_owned,
-            ..
-        }) = self.grab
-        else {
-            return false;
-        };
-        if target == self.model.current_workspace() || target >= self.model.workspace_count() {
-            return false;
+        let (ax, ay) = arrival_point(x, y, self.desktop_edge_area(), side, height);
+        if !self.model.switch_workspace(target) {
+            return None;
         }
-        if self.model.get(id).is_none() {
-            return false;
-        }
-        self.model.move_to_workspace(id, target);
-        self.model.switch_workspace(target);
-        if let Some(rect) = placed {
-            self.model.set_rect(id, rect);
-            // A dwell timer can carry the window without a subsequent motion event. Refresh its
-            // output membership here too, including for XWayland and fractional scale updates.
-            self.refresh_window_outputs();
-        }
-        let Some(managed) = self.model.get(id).cloned() else {
-            return false;
-        };
-        let mut regrab = Grab::move_window(id, pointer, &managed, titlebar, client_owned);
-        regrab.mark_activated();
-        self.grab = Some(regrab);
-        let location = Point::from(pointer);
+        let location = Point::from((f64::from(ax), f64::from(ay)));
         self.pointer = location;
         self.raw_pointer = location;
         self.pointer_hit = None;
         self.snap_preview.hide();
-        self.pending_configure = Some(id);
-        self.set_focus(Some(id));
+        self.refocus_holding_grab();
         self.request_paint();
         self.request_redraw();
-        true
+        Some(location)
     }
 
     /// Re-arms the wake-up for a pending dwell: at its end, or at the end of the cooldown when
@@ -208,17 +158,6 @@ impl State {
     fn desktop_edge_disarm(&mut self) {
         self.desktop_edge.pending = None;
         self.desktop_edge_arm();
-    }
-}
-
-/// Window model rectangles use client coordinates. Convert the arrival frame origin once so
-/// the titlebar remains under the pointer after a vertical desktop crossing.
-fn arrival_client_y(pointer_y: i32, side: DragEdge, titlebar: bool) -> i32 {
-    let frame_y = arrival_frame_y(pointer_y, side);
-    if titlebar {
-        frame_y.saturating_add(crate::model::TITLEBAR_HEIGHT)
-    } else {
-        frame_y
     }
 }
 
@@ -261,17 +200,6 @@ mod tests {
     fn empty_layout_has_no_edges() {
         let area = layout_area(&[]);
         assert_eq!(edge_at(0, 0, area), None);
-    }
-
-    #[test]
-    fn vertical_arrival_accounts_for_the_titlebar_in_client_coordinates() {
-        let frame = arrival_frame_y(24, DragEdge::Bottom);
-        assert_eq!(arrival_client_y(24, DragEdge::Bottom, false), frame);
-        assert_eq!(
-            arrival_client_y(24, DragEdge::Bottom, true) - crate::model::TITLEBAR_HEIGHT,
-            frame
-        );
-        assert_eq!(arrival_client_y(700, DragEdge::Top, false), 684);
     }
 
     #[test]
