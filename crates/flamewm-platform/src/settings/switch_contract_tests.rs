@@ -22,7 +22,7 @@ fn every_switch_key_is_a_registry_boolean_defaulting_off() {
     }
     assert_eq!(
         SWITCH_GROUPS.len(),
-        13,
+        12,
         "switch count drifted from the inventory"
     );
 }

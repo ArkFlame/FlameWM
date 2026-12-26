@@ -421,7 +421,7 @@ pub(crate) const TOGGLE_KEYS: [&str; 93] = [
     "minimizeMaximizeCustom",
     "lockBackgroundCustom",
     "lockClockCustom",
-    "screensaverCustom",
+    "screensaverEnabled",
     "windowsCustom",
     "panelCustom",
     "itemsCustom",
@@ -925,9 +925,9 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
             key: "screensaverMode",
             value: "ribbons",
         }),
-        "settings.screensaver.mode.none" => Ok(SettingsAction::TextSelect {
+        "settings.screensaver.mode.off" => Ok(SettingsAction::TextSelect {
             key: "screensaverMode",
-            value: "none",
+            value: "off",
         }),
         "settings.lock.background.choose" => Ok(SettingsAction::LockBackgroundChoose),
         "settings.lock.background.clear" => Ok(SettingsAction::LockBackgroundClear),

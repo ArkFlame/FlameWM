@@ -47,7 +47,7 @@ pub struct SaverConfig {
 pub enum SaverMode {
     Ribbons,
     /// No animation: the display is turned off after the idle timer.
-    None,
+    Off,
 }
 
 impl SaverConfig {
@@ -60,7 +60,7 @@ impl SaverConfig {
 impl Default for SaverConfig {
     fn default() -> Self {
         Self {
-            mode: SaverMode::Ribbons,
+            mode: SaverMode::Off,
             after_lock_minutes: 1,
             num_ribbons: 6,
             ribbon_width_tenths: 110,
@@ -216,11 +216,14 @@ fn saver_from_lookup<'a>(lookup: &impl Fn(&str) -> Option<&'a str>) -> SaverConf
     let number = |key: &str| lookup(key).and_then(|text| text.trim().parse::<u32>().ok());
     SaverConfig {
         mode: match lookup("screensaverMode").map(str::trim) {
-            Some("none") => SaverMode::None,
+            Some("off" | "none") => SaverMode::Off,
             Some("ribbons") => SaverMode::Ribbons,
             _ => defaults.mode,
         },
+        // Disabled: a zero delay is "never", so no phase ever starts.
         after_lock_minutes: number("screensaverAfterLockMinutes")
+            .filter(|_| lookup("screensaverEnabled").and_then(parse_bool) != Some(false))
+            .or((lookup("screensaverEnabled").and_then(parse_bool) == Some(false)).then_some(0))
             .unwrap_or(defaults.after_lock_minutes),
         num_ribbons: number("screensaverNumRibbons").map_or(defaults.num_ribbons, |n| n as usize),
         ribbon_width_tenths: number("screensaverRibbonWidthTenths")
@@ -274,7 +277,7 @@ mod tests {
             ("screensaverDisplayOffMinutes", "0"),
         ];
         let saver = LockSettings::from_lookup(lookup_from(PAIRS)).saver;
-        assert_eq!(saver.mode, SaverMode::None);
+        assert_eq!(saver.mode, SaverMode::Off);
         assert_eq!(saver.after_lock_minutes, 0);
         assert_eq!(saver.num_ribbons, 9);
         assert_eq!(saver.ribbon_width_tenths, 250);

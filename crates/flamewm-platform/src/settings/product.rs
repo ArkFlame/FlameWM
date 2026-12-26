@@ -53,8 +53,8 @@ pub struct ProductSettings {
     pub lock_background_custom: bool,
     /// Progressive-disclosure switch for the `lockClock` group (`lockClockCustom`); off resolves its members to defaults.
     pub lock_clock_custom: bool,
-    /// Progressive-disclosure switch for the `screensaver` group (`screensaverCustom`); off resolves its members to defaults.
-    pub screensaver_custom: bool,
+    /// Whether the lock screen runs a screensaver at all (`screensaverEnabled`).
+    pub screensaver_enabled: bool,
     /// Progressive-disclosure switch for the `windows` group (`windowsCustom`); off resolves its members to defaults.
     pub windows_custom: bool,
     /// Progressive-disclosure switch for the `panel` group (`panelCustom`); off resolves its members to defaults.
@@ -392,7 +392,7 @@ impl Default for ProductSettings {
             minimize_maximize_custom: false,
             lock_background_custom: false,
             lock_clock_custom: false,
-            screensaver_custom: false,
+            screensaver_enabled: true,
             windows_custom: false,
             panel_custom: false,
             items_custom: false,
@@ -587,7 +587,7 @@ impl Default for ProductSettings {
             lock_show_date: true,
             lock_show_username: true,
             lock_timeout_minutes: 0,
-            screensaver_mode: ScreensaverMode::Ribbons,
+            screensaver_mode: ScreensaverMode::Off,
             screensaver_after_lock_minutes: 1,
             screensaver_num_ribbons: 6,
             screensaver_ribbon_width_tenths: 110,

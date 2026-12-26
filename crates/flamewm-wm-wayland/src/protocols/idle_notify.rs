@@ -104,11 +104,18 @@ pub fn set_inhibited(state: &mut State, inhibited: bool) {
 /// session (no client, a failed spawn, a crash) is launched again on each check, so it is retried.
 const LOCK_RETRY: Duration = Duration::from_secs(10);
 
+/// The display-off delay in force now: the idle setting, or the screensaver's while locked,
+/// whichever comes first.
+fn display_off_after(state: &State) -> Option<Duration> {
+    let locked = state.locked_off_after.filter(|_| state.session_locked);
+    [state.idle_off_after, locked].into_iter().flatten().min()
+}
+
 /// Delay to the next idle action. Display-off is pending only while no inhibitor is alive and some
 /// output is still on. Auto-lock is pending until it has taken hold, and ignores inhibitors on
 /// purpose: a client holding an idle inhibitor must not keep the session unlocked.
 fn pending_idle_delay(state: &State) -> Option<Duration> {
-    let off_after = state.idle_off_after.filter(|_| {
+    let off_after = display_off_after(state).filter(|_| {
         !state.output_power.idle_inhibited() && state.output_power.has_idle_candidates()
     });
     // A lock check owns its own deadline. The idle deadline is already past until the check runs,
@@ -200,7 +207,7 @@ pub(crate) fn arm(state: &mut State) {
 /// inhibitor release edge to re-arm it.
 pub fn fire_idle_timer(state: &mut State) -> TimeoutAction {
     lock_when_idle(state);
-    if let Some(after) = state.idle_off_after {
+    if let Some(after) = display_off_after(state) {
         // Liveness, not the cached level: a dead inhibitor leaves the level stale until the next publish,
         // and a stale `inhibited` would drop this timer with nothing left to re-arm it.
         let inhibited = state.sync_idle_inhibition_liveness();
