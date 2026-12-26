@@ -248,3 +248,49 @@ fn arrow_keys_on_an_unfocused_slider_do_nothing() {
             .any(|request| matches!(request, ControlRequest::SetShellScale { .. }))
     );
 }
+
+#[test]
+fn display_steppers_begin_the_neighbouring_mode_and_hide_dead_arrows() {
+    let (requests, mut transport) = recording_transport();
+    let mut snapshot = two_mode_display_snapshot();
+    // A second refresh rate at 1920x1080, so the refresh stepper has a neighbour above 60 Hz.
+    snapshot.outputs[0].modes.push(DisplayMode {
+        id: ModeId(9),
+        resolution: Size::new(1920, 1080),
+        refresh_millihz: 144_000,
+        preferred: false,
+    });
+    transport.responses.extend([
+        Ok(ControlResponse::Displays(snapshot)),
+        Ok(ControlResponse::Transaction(flamewm_api::TransactionId(21))),
+    ]);
+    let mut application = displays_application(transport);
+    let mut document = ProbeDocument::default();
+    application
+        .handle_action(&release("settings.display.select.0"), &mut document)
+        .expect("display select");
+
+    // At the lowest refresh rate and the largest resolution, the matching arrows are hidden.
+    assert_eq!(document.visible.get("display-refresh-prev-off"), Some(&true));
+    assert_eq!(document.visible.get("display-refresh-next-off"), Some(&false));
+    assert_eq!(document.visible.get("display-resolution-prev-off"), Some(&true));
+    assert_eq!(document.visible.get("display-resolution-next-off"), Some(&false));
+    assert!(document.texts["display-selected-resolution"].contains("1920 x 1080"));
+
+    // The dead arrow sends nothing; the live arrow begins the 144 Hz mode.
+    application
+        .handle_action(&release("settings.display.refresh.prev"), &mut document)
+        .expect("dead refresh arrow is a no-op");
+    application
+        .handle_action(&release("settings.display.refresh.next"), &mut document)
+        .expect("refresh step begin");
+    let begun = requests
+        .borrow()
+        .iter()
+        .filter_map(|request| match request {
+            ControlRequest::BeginDisplayMode { mode, .. } => Some(*mode),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(begun, vec![ModeId(9)]);
+}

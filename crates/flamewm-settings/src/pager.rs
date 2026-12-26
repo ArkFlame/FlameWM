@@ -53,6 +53,23 @@ pub(crate) const MODE_PAGER: PagerNodes = PagerNodes {
     label: "display-mode-page-label",
 };
 
+/// Resolution stepper. Its label is the existing `display-selected-resolution` text node.
+pub(crate) const RESOLUTION_PAGER: PagerNodes = PagerNodes {
+    prev: "display-resolution-prev",
+    prev_off: "display-resolution-prev-off",
+    next: "display-resolution-next",
+    next_off: "display-resolution-next-off",
+    label: "display-selected-resolution",
+};
+
+pub(crate) const REFRESH_PAGER: PagerNodes = PagerNodes {
+    prev: "display-refresh-prev",
+    prev_off: "display-refresh-prev-off",
+    next: "display-refresh-next",
+    next_off: "display-refresh-next-off",
+    label: "display-refresh-page-label",
+};
+
 pub(crate) fn page_count(len: usize, page_size: usize) -> usize {
     len.div_ceil(page_size)
 }
