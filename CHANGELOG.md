@@ -1,5 +1,7 @@
 ## Unreleased
 
+- A window's first appearance waits up to 100 ms for the backdrop its titlebar or blur reads, so it no longer shows over a stale or missing blur. Later updates are never held.
+
 ## 0.2.72
 
 - The battery percentage is hidden when the battery is full or not charging (on by default; Settings, Taskbar).
