@@ -882,8 +882,11 @@ mod tests {
         // Display, animation and hotkey pages are owned by their focused changes.
         let mut html = HTML.to_owned();
         for page in ["displays", "animations", "hotkeys"] {
-            let start = html.find(&format!("<section id=\"page-{page}\"")).expect("page");
-            let end = start + html[start..].find("</section>").expect("section end") + "</section>".len();
+            let start = html
+                .find(&format!("<section id=\"page-{page}\""))
+                .expect("page");
+            let end =
+                start + html[start..].find("</section>").expect("section end") + "</section>".len();
             html.replace_range(start..end, "");
         }
         for copy in [
