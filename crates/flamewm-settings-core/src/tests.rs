@@ -979,7 +979,7 @@ fn display_arrangement_sends_placements_then_keep_clears_pending_and_refreshes()
 }
 
 #[test]
-fn arrangement_job_keeps_and_reads_back_without_user_confirmation() {
+fn arrangement_job_waits_for_user_confirmation() {
     let placements = vec![
         OutputPlacement {
             output: OutputId::new("HDMI-1"),
@@ -992,14 +992,9 @@ fn arrangement_job_keeps_and_reads_back_without_user_confirmation() {
             y: 1080,
         },
     ];
-    let mut applied = two_output_snapshot(4);
-    applied.outputs[1].geometry.x = 0;
-    applied.outputs[1].geometry.y = 1080;
     let mut client = fake_client([
         Ok(ControlResponse::Displays(two_output_snapshot(3))),
         Ok(ControlResponse::Transaction(TransactionId(9))),
-        Ok(ControlResponse::Unit),
-        Ok(ControlResponse::Displays(applied)),
     ]);
     run_settings_job_cached(
         &mut client,
@@ -1009,9 +1004,11 @@ fn arrangement_job_keeps_and_reads_back_without_user_confirmation() {
             now_ms: 1_000,
         },
     )
-    .expect("apply and keep");
-    assert_eq!(client.ui().pending_display_transaction, None);
-    assert_eq!(client.displays().unwrap().outputs[1].geometry.y, 1080);
+    .expect("apply for confirmation");
+    assert_eq!(
+        client.ui().pending_display_transaction,
+        Some(TransactionId(9))
+    );
     assert_eq!(
         client.transport.requests.as_slice(),
         [
@@ -1021,20 +1018,14 @@ fn arrangement_job_keeps_and_reads_back_without_user_confirmation() {
                 expected_generation: 3,
                 now_ms: 1_000
             },
-            ControlRequest::KeepDisplayMode {
-                transaction: TransactionId(9),
-                now_ms: 1_000
-            },
-            ControlRequest::GetDisplays,
         ]
     );
 }
 
 #[test]
-fn arrangement_job_reports_a_refused_keep() {
+fn arrangement_job_reports_a_refused_apply() {
     let mut client = fake_client([
         Ok(ControlResponse::Displays(two_output_snapshot(3))),
-        Ok(ControlResponse::Transaction(TransactionId(9))),
         Err(transaction_refusal("native arrangement refused")),
     ]);
     let result = run_settings_job_cached(
@@ -1050,11 +1041,36 @@ fn arrangement_job_reports_a_refused_keep() {
         },
     );
     assert!(result.is_err());
-    assert_eq!(
-        client.ui().pending_display_transaction,
-        Some(TransactionId(9))
+    assert_eq!(client.ui().pending_display_transaction, None);
+    assert_eq!(client.transport.requests.len(), 2);
+}
+
+#[test]
+fn stale_display_confirmation_cannot_resolve_a_newer_transaction() {
+    let mut snapshot = two_output_snapshot(4);
+    snapshot.pending = Some(flamewm_api::display::PendingModeChange {
+        transaction: TransactionId(10),
+        output: OutputId::new("DP-1"),
+        mode: flamewm_api::ModeId(1),
+        deadline_ms: 15_000,
+    });
+    let mut client = fake_client([Ok(ControlResponse::Displays(snapshot))]);
+    let result = run_settings_job_cached(
+        &mut client,
+        SettingsJob::ResolveDisplayConfirmation {
+            transaction: TransactionId(9),
+            keep: true,
+            now_ms: 1_000,
+        },
     );
-    assert_eq!(client.transport.requests.len(), 3);
+    assert_eq!(
+        result.unwrap_err().code,
+        flamewm_api::ErrorCode::StaleRevision
+    );
+    assert_eq!(
+        client.transport.requests.as_slice(),
+        [ControlRequest::GetDisplays]
+    );
 }
 
 #[test]

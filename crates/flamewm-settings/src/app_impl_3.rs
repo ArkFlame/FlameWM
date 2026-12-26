@@ -151,14 +151,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 document.background_clear(&id)?;
             }
         }
-        let status = canvas
-            .as_ref()
-            .map_or_else(String::new, display_canvas::CanvasLayout::status);
-        let text = match self.canvas_hint.as_deref() {
-            Some(hint) if !status.is_empty() => format!("{status}. {hint}"),
-            _ => status,
-        };
-        document.text("display-canvas-status", text)
+        // The selected monitor is already highlighted in the canvas. Only show feedback
+        // while a drag needs it, such as a blocked drop or a snap target.
+        document.visible("display-canvas-status", self.canvas_hint.is_some())?;
+        document.text(
+            "display-canvas-status",
+            self.canvas_hint.clone().unwrap_or_default(),
+        )
     }
 
     /// The selected output's connector when its brightness is software-controlled. A panel answers
@@ -989,7 +988,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         };
         document.visible("display-mode-overflow", total == 0)?;
         document.text("display-mode-overflow", note)?;
-        self.sync_keep_dialog(document)
+        Ok(())
     }
 
     /// Shows provider settings only while AI usage is enabled and highlights the refresh interval.

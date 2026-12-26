@@ -1,7 +1,7 @@
 use flamewm_api::display::OutputSnapshot;
 use flamewm_api::{ErrorCode, FlameError, FlameResult, ModeId, OutputId, TransactionId};
 
-pub const DISPLAY_CONFIRM_TIMEOUT_MS: u64 = 15_000;
+pub use flamewm_api::display::DISPLAY_CONFIRM_TIMEOUT_MS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDisplayChange {

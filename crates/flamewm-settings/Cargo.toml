@@ -19,6 +19,7 @@ flamewm-ui-core = { path = "../flamewm-ui-core" }
 flamewm-ui-x11 = { path = "../flamewm-ui-x11" }
 flamewm-session-core = { path = "../flamewm-session-core" }
 serde_json = { workspace = true }
+rustix = { workspace = true }
 
 [dev-dependencies]
 flamewm-ui-x11 = { path = "../flamewm-ui-x11", features = ["test-support"] }
