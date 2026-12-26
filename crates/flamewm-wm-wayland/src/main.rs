@@ -717,6 +717,61 @@ fn run() -> Result<i32, Box<dyn Error>> {
         )?;
     }
 
+    // Nested measurement: `FLAMEWM_WAYLAND_SCRIPT_REL=dx,dy,reports,start_ms,step_ms,wheel_every,wheel_v120`
+    // feeds libinput-shaped input, which the winit backend never produces. Each tick is one relative
+    // report through `on_device_report`, flushed in `apply_motion`'s order (relative batch, then the
+    // absolute motion). Every `wheel_every` ticks a wheel step of `wheel_v120` follows, and the
+    // direction reverses every 60 ticks so the pointer stays on screen. Inert when unset.
+    if let Some(spec) = env::var("FLAMEWM_WAYLAND_SCRIPT_REL")
+        .ok()
+        .as_deref()
+        .and_then(parse_script_spec)
+    {
+        let [dx, dy, reports, start, step_ms, wheel_every, wheel_v120] = spec;
+        let reports = reports.max(1.0) as u32;
+        let (start, step_ms) = (start as u64, (step_ms as u64).max(1));
+        let wheel_every = wheel_every.max(0.0) as u32;
+        let mut tick = 0_u32;
+        handle.insert_source(
+            Timer::from_duration(Duration::from_millis(start)),
+            move |_, (), state| {
+                if tick >= reports {
+                    flamewm_api::diag_eprintln!("SCRIPT_REL done reports={reports}");
+                    return TimeoutAction::Drop;
+                }
+                if tick % 100 == 0 {
+                    flamewm_api::diag_eprintln!("SCRIPT_REL tick={tick}");
+                }
+                let sign = if (tick / 60) % 2 == 0 { 1.0 } else { -1.0 };
+                let delta = smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                    dx * sign,
+                    dy * sign,
+                ));
+                let time_ms = (u64::from(tick) * step_ms) as u32;
+                let time_usec = u64::from(time_ms) * 1000;
+                state.on_device_report(delta, delta, time_usec);
+                state.flush_relative_motion_joining_frame();
+                let current = state
+                    .seat
+                    .get_pointer()
+                    .map(|pointer| pointer.current_location())
+                    .unwrap_or_default();
+                let _ = state.on_motion(current + delta, time_ms);
+                state.close_open_relative_frame();
+                if wheel_every > 0 && tick % wheel_every == wheel_every - 1 {
+                    state.on_axis_raw(
+                        time_ms,
+                        smithay::backend::input::AxisSource::Wheel,
+                        [None, None],
+                        [None, Some(wheel_v120)],
+                    );
+                }
+                tick += 1;
+                TimeoutAction::ToDuration(Duration::from_millis(step_ms))
+            },
+        )?;
+    }
+
     // A completed flip is not a desktop. The first frame is painted inside backend init, before
     // XWayland exists, and contains only the clear colour and the cursor; XWayland readiness is what
     // actually puts windows on screen. If autostart clients are configured but XWayland never

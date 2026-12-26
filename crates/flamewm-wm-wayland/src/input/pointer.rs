@@ -119,6 +119,9 @@ thread_local! {
     /// libinput microsecond time of the newest relative report. The batch keeps only the millisecond
     /// age, so the exact `utime` for `zwp_relative_pointer_v1` is read here when the batch is sent.
     static RELATIVE_UTIME_USEC: Cell<u64> = const { Cell::new(0) };
+    /// A relative batch was sent without its frame, so the absolute motion of the same libinput report
+    /// closes it. Set by `flush_relative_motion_joining_frame`; cleared by the frame that closes it.
+    static RELATIVE_FRAME_OPEN: Cell<bool> = const { Cell::new(false) };
     /// Surfaces that were handed a pointer constraint and may still hold one. Smithay reports
     /// creation (`new_constraint`) but never destruction, so an entry can outlive its constraint;
     /// `prune_constraint_surfaces` drops those on each focus change. Empty means no surface holds a
@@ -589,7 +592,7 @@ impl State {
         self.raw_pointer = location;
         if let Some((surface, MotionConstraint::Locked)) = constrained.as_ref() {
             // Scripted and XWayland motion carries only the millisecond time; libinput reports use the batch path.
-            self.send_relative_motion(surface, delta, delta, u64::from(time) * 1000);
+            self.send_relative_motion(surface, delta, delta, u64::from(time) * 1000, true);
             // No WM scene action: do not leave a scene boundary for a later unrelated paint.
             self.phase_action_at.take();
             // The locked pointer does not move on screen, so the cached hit under it is still
@@ -1001,6 +1004,8 @@ impl State {
         if redundant_motion(same_surface, same_location, !origin_moved) {
             return;
         }
+        // This motion's frame closes any relative batch sent into it, so none is left open.
+        RELATIVE_FRAME_OPEN.with(|open| open.set(false));
         pointer.motion(
             self,
             focus,
@@ -1212,6 +1217,20 @@ impl State {
     /// surface is gone. Focus was already gated when the batch was collected (`relative_target_for`), and
     /// the keyboard-focus handler flushes after focus moved, so a live owner still gets its last batch.
     pub(crate) fn flush_relative_motion(&mut self) {
+        self.flush_relative_motion_with_frame(true);
+    }
+
+    /// Like `flush_relative_motion`, but leaves the frame open: the absolute motion of the same report
+    /// follows in that frame. libinput delivers one report as relative and absolute motion together,
+    /// and KWin sends both in one `wl_pointer.frame`. Xwayland routes a frame by whether it carries
+    /// relative data, so a split frame makes it switch between its pointer and relative-pointer
+    /// devices, and each switch is a `DeviceChanged` for the client. `close_open_relative_frame`
+    /// emits the frame if no absolute motion follows.
+    pub(crate) fn flush_relative_motion_joining_frame(&mut self) {
+        self.flush_relative_motion_with_frame(false);
+    }
+
+    fn flush_relative_motion_with_frame(&mut self, frame: bool) {
         // The age timer of this batch is cancelled here, whether the batch flushes now or is empty.
         if let Some(token) = self.relative_motion.take_timer() {
             self.loop_handle.remove(token);
@@ -1227,7 +1246,19 @@ impl State {
                 Point::from((dx, dy)),
                 Point::from((ux, uy)),
                 utime,
+                frame,
             );
+        }
+    }
+
+    /// Emits the frame that a `flush_relative_motion_joining_frame` left open, when no absolute motion
+    /// closed it. A no-op when no relative batch is open.
+    pub(crate) fn close_open_relative_frame(&mut self) {
+        if !RELATIVE_FRAME_OPEN.with(|open| open.replace(false)) {
+            return;
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.frame(self);
         }
     }
 
@@ -1284,6 +1315,7 @@ impl State {
         delta: Point<f64, Logical>,
         unaccel: Point<f64, Logical>,
         utime: u64,
+        frame: bool,
     ) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
@@ -1298,7 +1330,11 @@ impl State {
             utime,
         };
         pointer.relative_motion(self, focus, &event);
-        pointer.frame(self);
+        if frame {
+            pointer.frame(self);
+        } else {
+            RELATIVE_FRAME_OPEN.with(|open| open.set(true));
+        }
     }
 
     /// Confines a candidate position and, when the candidate is accepted, hands back the scene
