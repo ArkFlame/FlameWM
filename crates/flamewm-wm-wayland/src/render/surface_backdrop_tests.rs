@@ -131,7 +131,7 @@ fn crop_clamps_to_the_output_and_samples_the_reduced_capture() {
     // Output 8x8 stored at 2x2: stored pixel (x, y) has R = 10 * (2y + x) + 1.
     let pixels: Vec<u8> = (0..4u8).flat_map(|i| [10 * i + 1, 0, 0, 255]).collect();
     let mut decorations = Decorations::default();
-    decorations.set_desktop((8, 8), Vec::new(), pixels);
+    decorations.set_desktop((8, 8), (0, 0).into(), Vec::new(), pixels);
     // The top-left output pixel maps to the top-left stored pixel.
     let corner = decorations.crop((0, 0), 1, 1, 1.0).expect("desktop set");
     assert_eq!(corner[0], 1);
