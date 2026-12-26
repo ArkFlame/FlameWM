@@ -96,12 +96,15 @@ pub(super) fn schedules_dispatch_flush(batch_was_pending: bool) -> bool {
 /// backend is mid-borrow (the batch then waits for the next flush point, never drops).
 pub(super) fn flush_pending_motion(state: &mut State, drm: &Rc<RefCell<Drm>>) {
     // Relative reports live in the state, not behind the drm borrow, so they flush even when the
-    // absolute batch has to wait for the next flush point.
-    state.flush_relative_motion();
+    // absolute batch has to wait for the next flush point. With an absolute batch to send, `apply_motion`
+    // sends the relative batch in the same frame instead.
     let Ok(mut d) = drm.try_borrow_mut() else {
+        state.flush_relative_motion();
         return;
     };
     let Some(motion) = d.motion.take() else {
+        drop(d);
+        state.flush_relative_motion();
         return;
     };
     drop(d);
@@ -112,10 +115,17 @@ pub(super) fn flush_pending_motion(state: &mut State, drm: &Rc<RefCell<Drm>>) {
 /// `flush_pending_motion` before non-motion input, and from `Drm::paint` once per drawn frame, so
 /// clients get one `wl_pointer.motion` per frame however many libinput reports arrived.
 pub(super) fn apply_motion(state: &mut State, motion: Motion) {
+    apply_motion_body(state, motion);
+    // The relative batch went out in this frame, so the absolute motion above should have closed it.
+    // Close it here when no absolute motion was sent (locked, clamped, or redundant).
+    state.close_open_relative_frame();
+}
+
+fn apply_motion_body(state: &mut State, motion: Motion) {
     crate::pointer_stats::bump(crate::pointer_stats::Event::MotionApplied);
-    // The relative batch goes out before the lock check: a locked game still needs its counts, and
-    // the absolute path below is skipped under a lock.
-    state.flush_relative_motion();
+    // The relative batch goes out before the lock check, unframed so the absolute motion below joins
+    // its frame: a locked game still needs its counts, and the absolute path is skipped under a lock.
+    state.flush_relative_motion_joining_frame();
     // A capture change deferred out of smithay's pointer dispatch must be in force before this
     // motion reads the constraint and clamps.
     state.drain_capture_resync();

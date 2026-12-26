@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Fixed: wheel scrolling stopping while the pointer moves. A relative-motion batch and the absolute motion of the same input report now share one `wl_pointer` frame, as KWin sends them, so Xwayland no longer switches devices (and sends `DeviceChanged`) on every motion.
+
 ## 0.2.73
 
 - Desktop equalizer in the volume popup: the qmmp presets (including earphones), ten sliders and custom presets.
