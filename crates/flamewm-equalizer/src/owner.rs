@@ -40,7 +40,10 @@ impl Owner {
             let _ = child.wait();
             return Err(error);
         }
-        Ok(Self { child, _stdin: stdin })
+        Ok(Self {
+            child,
+            _stdin: stdin,
+        })
     }
 
     /// Process id of the `pw-cli` holding the chain.

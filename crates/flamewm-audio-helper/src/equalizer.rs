@@ -93,7 +93,10 @@ impl Equalizer {
     pub fn new(path: Option<PathBuf>) -> Arc<Self> {
         let settings = path.as_deref().map(Settings::load).unwrap_or_default();
         Arc::new(Self {
-            shared: Mutex::new(Shared { settings, target: None }),
+            shared: Mutex::new(Shared {
+                settings,
+                target: None,
+            }),
             runner: Mutex::new(Runner::default()),
             path,
         })
@@ -146,9 +149,14 @@ impl Equalizer {
         let endpoint = raw
             .endpoints
             .iter()
-            .find(|endpoint| endpoint.kind == AudioEndpointKind::Sink && endpoint.id == action.endpoint_id)
+            .find(|endpoint| {
+                endpoint.kind == AudioEndpointKind::Sink && endpoint.id == action.endpoint_id
+            })
             .ok_or_else(|| {
-                FlameError::new(ErrorCode::InvalidArgument, "audio sink endpoint is unavailable")
+                FlameError::new(
+                    ErrorCode::InvalidArgument,
+                    "audio sink endpoint is unavailable",
+                )
             })?;
         if is_filter_sink(endpoint) {
             return Ok(());
@@ -191,7 +199,12 @@ impl Equalizer {
         let (wanted, bands, preamp, previous) = {
             let shared = self.lock();
             let settings = &shared.settings;
-            (settings.filter_active(), settings.bands, settings.preamp, shared.target.clone())
+            (
+                settings.filter_active(),
+                settings.bands,
+                settings.preamp,
+                shared.target.clone(),
+            )
         };
         if !wanted {
             // Off or flat: the real output is whatever the server default is, and it stays so.
@@ -206,7 +219,9 @@ impl Equalizer {
             return;
         }
 
-        let target_lost = previous.as_deref().is_some_and(|name| !is_real_sink_named(&raw, name));
+        let target_lost = previous
+            .as_deref()
+            .is_some_and(|name| !is_real_sink_named(&raw, name));
         let Some(target) = self.resolve_target(&raw) else {
             runner.stop();
             return;
@@ -231,7 +246,9 @@ impl Equalizer {
         }
         if runner.owner.is_some()
             && !filter_present
-            && runner.started_at.is_some_and(|started| now.duration_since(started) > START_TIMEOUT)
+            && runner
+                .started_at
+                .is_some_and(|started| now.duration_since(started) > START_TIMEOUT)
         {
             eprintln!("flamewm-audio-helper: equalizer sink did not appear; giving up for now");
             restore_default(pulse, &raw, &target);
@@ -279,13 +296,13 @@ impl Equalizer {
         let current = self.lock().target.clone();
         let chosen = current
             .filter(|name| is_real_sink_named(raw, name))
-            .or_else(|| {
-                is_real_sink_named(raw, &raw.sink_name).then(|| raw.sink_name.clone())
-            })
+            .or_else(|| is_real_sink_named(raw, &raw.sink_name).then(|| raw.sink_name.clone()))
             .or_else(|| {
                 raw.endpoints
                     .iter()
-                    .find(|e| e.kind == AudioEndpointKind::Sink && e.is_default && !is_filter_sink(e))
+                    .find(|e| {
+                        e.kind == AudioEndpointKind::Sink && e.is_default && !is_filter_sink(e)
+                    })
                     .or_else(|| raw.endpoints.iter().find(|e| is_real_sink(e)))
                     .map(|e| e.name.clone())
             })?;
@@ -341,7 +358,9 @@ fn is_real_sink(endpoint: &AudioEndpointSnapshot) -> bool {
 }
 
 fn is_real_sink_named(raw: &AudioSnapshot, name: &str) -> bool {
-    raw.endpoints.iter().any(|e| is_real_sink(e) && e.name == name)
+    raw.endpoints
+        .iter()
+        .any(|e| is_real_sink(e) && e.name == name)
 }
 
 /// The view the window manager gets. With the filter in the path (its sink exists and a real output
@@ -349,11 +368,19 @@ fn is_real_sink_named(raw: &AudioSnapshot, name: &str) -> bool {
 /// and mute, and streams on the filter are shown on the real output. Anything else is unchanged.
 #[must_use]
 pub fn project(mut raw: AudioSnapshot, target: Option<&str>) -> AudioSnapshot {
-    let Some(filter_id) = raw.endpoints.iter().find(|e| is_filter_sink(e)).map(|e| e.id) else {
+    let Some(filter_id) = raw
+        .endpoints
+        .iter()
+        .find(|e| is_filter_sink(e))
+        .map(|e| e.id)
+    else {
         return raw;
     };
     let Some(real) = target.and_then(|name| {
-        raw.endpoints.iter().find(|e| is_real_sink(e) && e.name == name).cloned()
+        raw.endpoints
+            .iter()
+            .find(|e| is_real_sink(e) && e.name == name)
+            .cloned()
     }) else {
         raw.endpoints.retain(|e| !is_filter_endpoint(e));
         return raw;
@@ -364,7 +391,8 @@ pub fn project(mut raw: AudioSnapshot, target: Option<&str>) -> AudioSnapshot {
             endpoint.is_default = endpoint.id == real.id;
         }
     }
-    raw.streams.retain(|stream| stream.name != FILTER_STREAM_NAME);
+    raw.streams
+        .retain(|stream| stream.name != FILTER_STREAM_NAME);
     for stream in &mut raw.streams {
         if stream.endpoint_id == filter_id {
             stream.endpoint_id = real.id;

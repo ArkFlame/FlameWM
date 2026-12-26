@@ -3,7 +3,6 @@
 pub mod assistant_popover;
 pub mod async_projection;
 pub mod bus_offline;
-pub(crate) mod input_trace;
 pub mod calendar;
 pub mod clipboard_list;
 pub mod control_actions;
@@ -13,6 +12,7 @@ pub mod effect_deps;
 pub mod focus_keys;
 pub mod game_mode;
 pub mod icon_loader;
+pub(crate) mod input_trace;
 pub mod launcher;
 #[cfg(test)]
 pub(crate) mod test_recorder;

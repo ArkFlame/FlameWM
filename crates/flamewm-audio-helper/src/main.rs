@@ -20,8 +20,8 @@ use flamewm_api::system::{
     AudioDefaultInputAction, AudioDefaultOutputAction, AudioMuteAction, AudioSnapshot,
     AudioVolumeAction, MAX_VOLUME_PERCENT, ServiceAvailability,
 };
-use flamewm_integrations_linux::audio_protocol::{AudioRequest, encode_snapshot, parse_request};
 use flamewm_equalizer::settings;
+use flamewm_integrations_linux::audio_protocol::{AudioRequest, encode_snapshot, parse_request};
 use flamewm_integrations_linux::pulse::PulseAdapter;
 
 use equalizer::Equalizer;

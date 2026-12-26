@@ -34,7 +34,13 @@ pub struct Biquad {
 
 impl Biquad {
     /// A section that outputs silence. Used when the design has no solution (qmmp does the same).
-    pub const SILENT: Self = Self { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
+    pub const SILENT: Self = Self {
+        b0: 0.0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+    };
 }
 
 /// Linear gain for a band slider value, using qmmp's polynomial (not `10^(dB/20)`).
@@ -76,7 +82,13 @@ pub fn band_biquad(f0: f64, rate: f64) -> Biquad {
     // qmmp stores 2*alpha, 2*gamma and 2*beta; the unscaled values are below.
     let alpha = 0.5 - beta;
     let gamma = (1.0 + 2.0 * beta) * c0;
-    Biquad { b0: alpha, b1: 0.0, b2: -alpha, a1: -gamma, a2: 2.0 * beta }
+    Biquad {
+        b0: alpha,
+        b1: 0.0,
+        b2: -alpha,
+        a1: -gamma,
+        a2: 2.0 * beta,
+    }
 }
 
 /// Smallest real root of `a x^2 + b x + c = 0`, as in qmmp's `find_root`.

@@ -169,7 +169,11 @@ impl Settings {
         if presets::is_builtin_name(&name) {
             return Err(PresetError::NameTaken);
         }
-        if let Some(existing) = self.custom.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&name)) {
+        if let Some(existing) = self
+            .custom
+            .iter_mut()
+            .find(|c| c.name.eq_ignore_ascii_case(&name))
+        {
             // Saving under an existing custom name overwrites it, as a save dialog would.
             existing.bands = self.bands;
             existing.preamp = self.preamp;
@@ -178,7 +182,11 @@ impl Settings {
             if self.custom.len() >= MAX_CUSTOM_PRESETS {
                 return Err(PresetError::TooMany);
             }
-            self.custom.push(CustomPreset { name: name.clone(), preamp: self.preamp, bands: self.bands });
+            self.custom.push(CustomPreset {
+                name: name.clone(),
+                preamp: self.preamp,
+                bands: self.bands,
+            });
         }
         self.selected = Some(name);
         Ok(())
@@ -306,11 +314,17 @@ impl Settings {
 }
 
 fn parse_db(text: &str) -> Option<i8> {
-    text.trim().parse::<i8>().ok().filter(|v| v.abs() <= GAIN_LIMIT_DB)
+    text.trim()
+        .parse::<i8>()
+        .ok()
+        .filter(|v| v.abs() <= GAIN_LIMIT_DB)
 }
 
 fn parse_bands(text: &str) -> Option<[i8; BAND_COUNT]> {
-    let values: Vec<i8> = text.split_whitespace().map(parse_db).collect::<Option<_>>()?;
+    let values: Vec<i8> = text
+        .split_whitespace()
+        .map(parse_db)
+        .collect::<Option<_>>()?;
     values.try_into().ok()
 }
 
@@ -322,11 +336,19 @@ fn parse_custom(text: &str) -> Option<CustomPreset> {
     let rest: Vec<&str> = numbers.collect();
     let bands = parse_bands(&rest.join(" "))?;
     let name = normalise_name(name).ok()?;
-    Some(CustomPreset { name, preamp, bands })
+    Some(CustomPreset {
+        name,
+        preamp,
+        bands,
+    })
 }
 
 fn join_bands(bands: &[i8; BAND_COUNT]) -> String {
-    bands.iter().map(i8::to_string).collect::<Vec<_>>().join(" ")
+    bands
+        .iter()
+        .map(i8::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -334,7 +356,8 @@ mod tests {
     use super::*;
 
     fn temp_path(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("flamewm-eq-test-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-eq-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir.join("equalizer.conf")
     }
@@ -379,7 +402,10 @@ mod tests {
         let mut s = Settings::default();
         assert_eq!(s.save_as("Pop"), Err(PresetError::NameTaken));
         assert_eq!(s.save_as("   "), Err(PresetError::InvalidName));
-        assert_eq!(s.save_as(&"x".repeat(MAX_NAME_LEN + 1)), Err(PresetError::InvalidName));
+        assert_eq!(
+            s.save_as(&"x".repeat(MAX_NAME_LEN + 1)),
+            Err(PresetError::InvalidName)
+        );
         assert_eq!(s.delete_selected(), Err(PresetError::NotCustom));
         s.set_band(0, 3);
         s.save_as("Mine").unwrap();
@@ -400,7 +426,10 @@ mod tests {
     #[test]
     fn round_trips_through_the_file() {
         let path = temp_path("roundtrip");
-        let mut s = Settings { enabled: true, ..Settings::default() };
+        let mut s = Settings {
+            enabled: true,
+            ..Settings::default()
+        };
         s.select("Laptop/Headphones");
         s.set_band(1, 11);
         s.save_as("Night  Drive").unwrap();
@@ -434,7 +463,10 @@ mod tests {
 
     #[test]
     fn missing_or_foreign_file_gives_defaults() {
-        assert_eq!(Settings::load(Path::new("/nonexistent/flamewm/eq.conf")), Settings::default());
+        assert_eq!(
+            Settings::load(Path::new("/nonexistent/flamewm/eq.conf")),
+            Settings::default()
+        );
     }
 }
 

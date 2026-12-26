@@ -498,7 +498,14 @@ impl ShellLoop {
                         continue;
                     }
                     let Some(output) = state.output.clone() else {
-                        crate::input_trace::trace!("open drop no_output kind_status={}", matches!(state.kind, flamewm_shell::ContextMenuKind::StatusIndicator { .. } | flamewm_shell::ContextMenuKind::StatusDisableConfirm { .. }));
+                        crate::input_trace::trace!(
+                            "open drop no_output kind_status={}",
+                            matches!(
+                                state.kind,
+                                flamewm_shell::ContextMenuKind::StatusIndicator { .. }
+                                    | flamewm_shell::ContextMenuKind::StatusDisableConfirm { .. }
+                            )
+                        );
                         continue;
                     };
                     let Some(target) =

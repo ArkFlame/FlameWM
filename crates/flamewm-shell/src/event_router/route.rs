@@ -425,7 +425,9 @@ impl ShellLoop {
             }
         }
         if crate::input_trace::enabled()
-            && (self.context_menu.is_some() || action.starts_with("status.") || action == OUTSIDE_RELEASE_ACTION)
+            && (self.context_menu.is_some()
+                || action.starts_with("status.")
+                || action == OUTSIDE_RELEASE_ACTION)
         {
             let scale = runtime.surface_ui_scale(event.surface).unwrap_or(1.0);
             let rect = runtime.surface_device_rect(event.surface).ok();

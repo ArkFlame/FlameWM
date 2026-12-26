@@ -62,7 +62,13 @@ pub fn filter_chain_args(
 
     // Stage 1: G1 = sum of gain_i * band_i(pre).
     let stage1_bands = graph.bank("s1", "pre", rate, &band_gains);
-    let g1 = graph.sum("s1_sum", &stage1_bands.iter().map(|(n, g)| (n.clone(), *g)).collect::<Vec<_>>());
+    let g1 = graph.sum(
+        "s1_sum",
+        &stage1_bands
+            .iter()
+            .map(|(n, g)| (n.clone(), *g))
+            .collect::<Vec<_>>(),
+    );
 
     // Stage 2: G1 + sum of gain_i * band_i(G1).
     let stage2_bands = graph.bank("s2", &g1, rate, &band_gains);
@@ -72,8 +78,13 @@ pub fn filter_chain_args(
 
     // Dry path: 0.25 * pre, added at the end as qmmp does.
     let total = graph.sum("out", &[(stage2, 1.0), ("pre".to_owned(), DRY_GAIN)]);
-    graph.nodes.push("{ type = builtin name = clamp label = clamp control = { \"Min\" = -1.0 \"Max\" = 1.0 } }".to_owned());
-    graph.links.push(format!("{{ output = \"{total}:Out\" input = \"clamp:In\" }}"));
+    graph.nodes.push(
+        "{ type = builtin name = clamp label = clamp control = { \"Min\" = -1.0 \"Max\" = 1.0 } }"
+            .to_owned(),
+    );
+    graph.links.push(format!(
+        "{{ output = \"{total}:Out\" input = \"clamp:In\" }}"
+    ));
     graph.set_output("clamp:Out");
 
     Ok(graph.to_args(target))
@@ -92,7 +103,11 @@ struct Graph {
 /// entry closest to the running graph rate, so the requested rate always comes first.
 fn coefficient_rates(rate: f64) -> Vec<f64> {
     let mut rates = vec![rate];
-    rates.extend([44_100.0, 48_000.0, 96_000.0].into_iter().filter(|r| (r - rate).abs() > 0.5));
+    rates.extend(
+        [44_100.0, 48_000.0, 96_000.0]
+            .into_iter()
+            .filter(|r| (r - rate).abs() > 0.5),
+    );
     rates
 }
 
@@ -126,13 +141,7 @@ impl Graph {
     }
 
     /// Band-pass biquads fed from `source`, one per band. Returns each band's node name and gain.
-    fn bank(
-        &mut self,
-        prefix: &str,
-        source: &str,
-        rate: f64,
-        gains: &[f64],
-    ) -> Vec<(String, f64)> {
+    fn bank(&mut self, prefix: &str, source: &str, rate: f64, gains: &[f64]) -> Vec<(String, f64)> {
         let mut out = Vec::with_capacity(BAND_COUNT);
         for (index, (&f0, &gain)) in BAND_FREQUENCIES_HZ.iter().zip(gains).enumerate() {
             let name = format!("{prefix}_b{index}");
@@ -151,7 +160,9 @@ impl Graph {
                 "{{ type = builtin name = {name} label = bq_raw config = {{ coefficients = [ {} ] }} }}",
                 sets.join(", ")
             ));
-            self.links.push(format!("{{ output = \"{source}:Out\" input = \"{name}:In\" }}"));
+            self.links.push(format!(
+                "{{ output = \"{source}:Out\" input = \"{name}:In\" }}"
+            ));
             out.push((name, gain));
         }
         out
@@ -163,7 +174,11 @@ impl Graph {
         let mut rest = sources;
         let mut index = 0;
         while !rest.is_empty() {
-            let capacity = if previous.is_some() { MIXER_INPUTS - 1 } else { MIXER_INPUTS };
+            let capacity = if previous.is_some() {
+                MIXER_INPUTS - 1
+            } else {
+                MIXER_INPUTS
+            };
             let take = rest.len().min(capacity);
             let (chunk, tail) = rest.split_at(take);
             let mixer_name = format!("{name}_{index}");
@@ -200,7 +215,9 @@ impl Graph {
 pub fn valid_node_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 #[cfg(test)]
@@ -252,7 +269,10 @@ mod tests {
         assert_eq!(args.matches("rate = 44100,").count(), 2 * BAND_COUNT);
         assert_eq!(args.matches("rate = 96000,").count(), 2 * BAND_COUNT);
         assert!(args.contains("a0 = 1.0"));
-        assert!(!args.contains("coefficients = [ 0"), "flat array form is not accepted by bq_raw");
+        assert!(
+            !args.contains("coefficients = [ 0"),
+            "flat array form is not accepted by bq_raw"
+        );
     }
 
     #[test]
@@ -275,7 +295,10 @@ mod tests {
         let (declared, referenced) = declared_and_referenced(&args);
         assert_ne!(referenced.len(), 0);
         for node in &referenced {
-            assert!(declared.contains(node), "link endpoint {node} is not declared");
+            assert!(
+                declared.contains(node),
+                "link endpoint {node} is not declared"
+            );
         }
     }
 
