@@ -852,6 +852,13 @@ impl ControlClient {
         })
     }
 
+    /// Wraps a connection opened elsewhere, such as by `PendingConnect`, so a UI thread can use the
+    /// client without ever blocking on the bus connect.
+    #[must_use]
+    pub fn from_pump(pump: BusPump) -> Self {
+        Self { pump }
+    }
+
     pub fn call(
         &self,
         request: &ControlRequest,

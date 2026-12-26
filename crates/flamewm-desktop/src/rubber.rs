@@ -556,13 +556,36 @@ impl MarqueeWire {
     }
 }
 
+/// The session-bus link the band is sent over. Connecting never runs on the UI thread: it starts as
+/// a [`PendingConnect`] and is adopted by a later call. Until it is `Ready`, the band is served by the
+/// document node, so a slow or hung bus daemon costs the drag nothing but the compositor band.
+#[derive(Default)]
+#[cfg_attr(test, allow(dead_code))] // the test build never opens a bus connection
+enum BandBus {
+    #[default]
+    Idle,
+    Connecting(flamewm_dbus_reactor::PendingConnect),
+    Ready(flamewm_control_dbus::ControlClient),
+}
+
+/// What became of one request for the compositor band.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BusOutcome {
+    /// Delivered, or nothing needed delivering.
+    Sent,
+    /// Not delivered yet: the connection is still opening, or it failed to open.
+    Unavailable,
+    /// The bus refused the send. The connection and the capability are dropped and re-learned.
+    Refused,
+}
+
 /// Drives the compositor-drawn rubber band (capability `desktop.marquee-overlay`). One bus
 /// connection is reused. A failed send drops it and the capability, so the next change reconnects
 /// and reads the capability again. A backend without the capability keeps the document node.
 #[derive(Default)]
 pub(crate) struct MarqueeLink {
-    #[allow(dead_code)] // clippy: never read; the connection is held for its lifetime
-    client: Option<flamewm_control_dbus::ControlClient>,
+    /// The bus link, opened off the UI thread (see [`BandBus`]).
+    bus: BandBus,
     /// `None` until a definitive reply, and again after a send failure. `Some(false)` is a definitive
     /// "no" from the compositor. A failed or timed-out probe never sets it (see `ensure_capable`).
     capable: Option<bool>,
@@ -607,6 +630,9 @@ pub(crate) struct MarqueeLink {
     /// Test seam: the next this many sends are refused.
     #[cfg(test)]
     refuse_sends: u32,
+    /// Test seam: the next this many sends find no connection yet.
+    #[cfg(test)]
+    unavailable_sends: u32,
     /// Test seam: when set, a started probe's answer waits in `held` until `release_held`.
     #[cfg(test)]
     hold_probes: bool,
@@ -655,6 +681,7 @@ impl MarqueeLink {
 
     fn ensure_capable_at(&mut self, now: std::time::Instant) {
         if self.capable == Some(true) {
+            self.ensure_bus();
             return;
         }
         if let Some(rx) = self.probe_inflight.as_ref() {
@@ -745,22 +772,29 @@ impl MarqueeLink {
     }
 
     /// Mirrors the overlay: Begin for the first rect, Update while shown (at most one per frame,
-    /// see [`MarqueeWire`]), End on hide.
-    pub(crate) fn sync(&mut self, overlay: Option<Rect>) {
-        self.sync_at(overlay, std::time::Instant::now());
+    /// see [`MarqueeWire`]), End on hide. `false` when a request was not delivered; the caller then
+    /// shows the band on the document node instead.
+    pub(crate) fn sync(&mut self, overlay: Option<Rect>) -> bool {
+        self.sync_at(overlay, std::time::Instant::now())
     }
 
-    fn sync_at(&mut self, overlay: Option<Rect>, now: std::time::Instant) {
-        if let Some(action) = self.wire.on_overlay(overlay, now) {
-            self.execute(action, now);
+    fn sync_at(&mut self, overlay: Option<Rect>, now: std::time::Instant) -> bool {
+        match self.wire.on_overlay(overlay, now) {
+            Some(action) => self.execute(action, now) == BusOutcome::Sent,
+            None => true,
         }
     }
 
     /// Delivers a deferred rect whose frame interval has passed. Call from the event loop tick.
-    pub(crate) fn flush_pending(&mut self) {
-        let now = std::time::Instant::now();
-        if let Some(action) = self.wire.on_flush_tick(now) {
-            self.execute(action, now);
+    /// `false` when that delivery was refused, as for [`Self::sync`].
+    pub(crate) fn flush_pending(&mut self) -> bool {
+        self.flush_pending_at(std::time::Instant::now())
+    }
+
+    fn flush_pending_at(&mut self, now: std::time::Instant) -> bool {
+        match self.wire.on_flush_tick(now) {
+            Some(action) => self.execute(action, now) == BusOutcome::Sent,
+            None => true,
         }
     }
 
@@ -782,24 +816,29 @@ impl MarqueeLink {
         }
     }
 
-    fn execute(&mut self, action: MarqueeWireAction, now: std::time::Instant) {
-        let sent = self.transmit(action);
-        self.wire.record(action, sent, now);
+    fn execute(&mut self, action: MarqueeWireAction, now: std::time::Instant) -> BusOutcome {
+        let outcome = self.transmit(action);
+        self.wire.record(action, outcome == BusOutcome::Sent, now);
+        outcome
     }
 
     #[cfg(test)]
-    fn transmit(&mut self, action: MarqueeWireAction) -> bool {
+    fn transmit(&mut self, action: MarqueeWireAction) -> BusOutcome {
         self.log.push(action);
-        let sent = self.refuse_sends == 0;
-        if !sent {
+        if self.unavailable_sends > 0 {
+            self.unavailable_sends -= 1;
+            return BusOutcome::Unavailable;
+        }
+        if self.refuse_sends > 0 {
             self.refuse_sends -= 1;
             self.note_send_failure();
+            return BusOutcome::Refused;
         }
-        sent
+        BusOutcome::Sent
     }
 
     #[cfg(not(test))]
-    fn transmit(&mut self, action: MarqueeWireAction) -> bool {
+    fn transmit(&mut self, action: MarqueeWireAction) -> BusOutcome {
         let request = match action {
             MarqueeWireAction::Begin(rect) => {
                 flamewm_control_core::ControlRequest::DesktopMarqueeBegin { rect }
@@ -812,30 +851,73 @@ impl MarqueeLink {
         self.send(&request)
     }
 
-    /// Sends one request with no reply expected. `false` when the bus refused it, and the link is
-    /// then reset so the next change reconnects.
-    #[cfg_attr(test, allow(dead_code))] // the test build records actions instead of sending
-    fn send(&mut self, request: &flamewm_control_core::ControlRequest) -> bool {
-        if self.client.is_none() {
-            self.client = flamewm_control_dbus::ControlClient::connect(
-                flamewm_dbus_reactor::BusKind::Session,
-            )
-            .ok();
-        }
-        let sent = self
-            .client
-            .as_ref()
-            .is_some_and(|client| client.send_no_reply(request).is_ok());
-        if !sent {
-            self.client = None;
+    /// Sends one request with no reply expected, without ever blocking on the connection. A
+    /// connection that is still opening, or not started, yields `Unavailable` and starts one.
+    #[cfg(not(test))]
+    fn send(&mut self, request: &flamewm_control_core::ControlRequest) -> BusOutcome {
+        self.poll_bus();
+        if let BandBus::Ready(client) = &self.bus {
+            if client.send_no_reply(request).is_ok() {
+                return BusOutcome::Sent;
+            }
+            // The bus refused the request: drop the link, so the next overlay change reconnects.
+            self.bus = BandBus::Idle;
             self.note_send_failure();
+            return BusOutcome::Refused;
         }
-        sent
+        if matches!(self.bus, BandBus::Idle) {
+            self.start_bus();
+        }
+        BusOutcome::Unavailable
     }
 
-    /// A refused send resets the connection and the probe, so the next overlay change reconnects and
-    /// re-begins the band. The drag's bus mode stays latched: a dead bus mid-drag shows nothing until
-    /// that change, and it never hands the drag to the node path half way. Counted; logged once.
+    /// Adopts a finished connection, or drops a failed one. Never blocks: a connect still running
+    /// is left alone.
+    #[cfg(not(test))]
+    fn poll_bus(&mut self) {
+        let BandBus::Connecting(pending) = &self.bus else {
+            return;
+        };
+        let Some(answer) = pending.take() else {
+            return;
+        };
+        self.bus = match answer {
+            Ok(pump) => BandBus::Ready(flamewm_control_dbus::ControlClient::from_pump(pump)),
+            Err(_) => {
+                self.note_send_failure();
+                BandBus::Idle
+            }
+        };
+    }
+
+    /// Starts opening the session bus on a worker thread. A failure to start it counts as a failed
+    /// send, so the capability is probed again after the backoff.
+    #[cfg(not(test))]
+    fn start_bus(&mut self) {
+        match flamewm_dbus_reactor::PendingConnect::start(
+            flamewm_dbus_reactor::BusKind::Session,
+            || {},
+        ) {
+            Ok(pending) => self.bus = BandBus::Connecting(pending),
+            Err(_) => self.note_send_failure(),
+        }
+    }
+
+    /// Opens the bus ahead of the first drag, once the compositor is known to be capable.
+    #[cfg(not(test))]
+    fn ensure_bus(&mut self) {
+        self.poll_bus();
+        if matches!(self.bus, BandBus::Idle) {
+            self.start_bus();
+        }
+    }
+
+    #[cfg(test)]
+    fn ensure_bus(&mut self) {}
+
+    /// A failed send or connect resets the link and the probe, so the next overlay change connects and
+    /// re-probes the capability. The caller hands the rest of the drag to the document node, so a
+    /// refused band is never left invisible. Counted; logged once.
     fn note_send_failure(&mut self) {
         self.capable = None;
         self.capable_retry_at =
@@ -845,7 +927,7 @@ impl MarqueeLink {
         if !self.send_failure_logged {
             self.send_failure_logged = true;
             eprintln!(
-                "flamewm: marquee bus send refused; the band re-arms on the next overlay change"
+                "flamewm: marquee band refused or unreachable; the rest of the drag uses the desktop node"
             );
         }
     }
@@ -896,15 +978,42 @@ fn paint_overlay(
     marquee: &mut MarqueeLink,
     overlay: Option<Rect>,
 ) -> Result<(), String> {
-    let bus = gesture_bus_mode(&mut marquee.gesture_bus, marquee.capable, overlay);
-    if bus {
+    if gesture_bus_mode(&mut marquee.gesture_bus, marquee.capable, overlay) {
         if marquee.node_visible {
             document.visible("desktop-selection", false)?;
             marquee.node_visible = false;
         }
-        marquee.sync(overlay);
+        if marquee.sync(overlay) {
+            return Ok(());
+        }
+        // The bus did not take this change (refused, or not connected yet). The rest of the drag is
+        // served by the node, so the band cannot vanish while the button is held. The release
+        // (`None`) already cleared the latch and hides the node below.
+        if overlay.is_some() {
+            marquee.gesture_bus = Some(false);
+        }
+    }
+    paint_node(document, marquee, overlay)
+}
+
+/// Delivers a deferred band rect from the event-loop tick. A refused or unavailable delivery moves
+/// the drag to the document node at once, so nothing waits for the next pointer motion.
+pub(crate) fn flush_band(
+    document: &mut impl UiDocumentAccess,
+    state: &mut DesktopState,
+) -> Result<(), String> {
+    if state.marquee.flush_pending() {
         return Ok(());
     }
+    paint_overlay(document, &mut state.marquee, state.selection_overlay)
+}
+
+/// The document-node band: shown and moved on change, hidden on `None`.
+fn paint_node(
+    document: &mut impl UiDocumentAccess,
+    marquee: &mut MarqueeLink,
+    overlay: Option<Rect>,
+) -> Result<(), String> {
     match overlay {
         Some(rect) => {
             if !marquee.node_visible {
@@ -1173,17 +1282,19 @@ mod marquee_wire_tests {
     }
 
     #[test]
-    fn refused_bus_send_keeps_the_drag_mode_and_rearms_on_the_next_change() {
+    fn refused_bus_send_is_reported_and_re_begins_on_the_next_change() {
         let t0 = Instant::now();
         let mut link = MarqueeLink {
             gesture_bus: Some(true),
             refuse_sends: 1,
             ..MarqueeLink::default()
         };
-        link.sync_at(Some(rect(0)), t0);
+        assert!(!link.sync_at(Some(rect(0)), t0), "a refused Begin is not delivered");
         assert_eq!(link.send_failures, 1);
-        assert_eq!(link.gesture_bus, Some(true), "the drag keeps the bus mode");
-        link.sync_at(Some(rect(1)), t0 + Duration::from_millis(20));
+        assert!(
+            link.sync_at(Some(rect(1)), t0 + Duration::from_millis(20)),
+            "the next change is delivered"
+        );
         assert!(
             matches!(
                 link.log.as_slice(),
@@ -1192,6 +1303,50 @@ mod marquee_wire_tests {
             "the next overlay change begins the band again"
         );
         assert_eq!(link.send_failures, 1, "a clean send adds no failure");
+    }
+
+    #[test]
+    fn refused_band_moves_the_rest_of_the_drag_to_the_node_at_once() {
+        let mut document = CountingDoc::default();
+        let mut link = link_with(true);
+        link.refuse_sends = 1;
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 50, 50))).expect("begin");
+        // The refused Begin was served by the node in the same call: shown, positioned, sized.
+        assert_eq!(document.writes, 3, "show, position and size on the node");
+        assert_eq!(link.gesture_bus, Some(false), "the drag stays on the node");
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 60, 60))).expect("move");
+        assert_eq!(link.log.len(), 1, "no bus traffic after the hand-over");
+        paint_overlay(&mut document, &mut link, None).expect("release");
+        assert_eq!(link.gesture_bus, None, "release clears the latch for the next drag");
+        assert_eq!(link.log.len(), 1, "release sends no End: the band never reached the bus");
+    }
+
+    #[test]
+    fn band_not_yet_connected_is_served_by_the_node_without_counting_a_failure() {
+        let mut document = CountingDoc::default();
+        let mut link = link_with(true);
+        link.unavailable_sends = 1;
+        paint_overlay(&mut document, &mut link, Some(Rect::new(0, 0, 50, 50))).expect("begin");
+        assert_eq!(document.writes, 3, "the node shows the drag while the bus connects");
+        assert_eq!(link.send_failures, 0, "an unopened connection is not a refusal");
+        assert_eq!(link.capable, Some(true), "the capability is not re-probed");
+    }
+
+    #[test]
+    fn deferred_band_refused_on_the_tick_is_handed_to_the_node() {
+        let t0 = Instant::now();
+        let mut link = MarqueeLink {
+            gesture_bus: Some(true),
+            ..link_with(true)
+        };
+        assert!(link.sync_at(Some(rect(0)), t0));
+        // A motion inside the frame interval is deferred; the tick delivers it, and it is refused.
+        assert!(link.sync_at(Some(rect(1)), t0 + Duration::from_millis(1)));
+        link.refuse_sends = 1;
+        assert!(
+            !link.flush_pending_at(t0 + MARQUEE_UPDATE_INTERVAL),
+            "the refused update is reported to the tick"
+        );
     }
 
     #[test]
