@@ -756,6 +756,8 @@ pub struct TaskbarItems {
     pub assistant: bool,
     pub battery: bool,
     pub battery_percentage: bool,
+    /// `taskbarHideBatteryPercentageWhenIdle`: no percentage in Full or Not charging.
+    pub battery_percentage_hide_when_idle: bool,
     pub battery_only_when_relevant: bool,
     pub clock: bool,
     pub workspaces: bool,
@@ -787,6 +789,7 @@ impl Default for TaskbarItems {
             assistant: true,
             battery: true,
             battery_percentage: true,
+            battery_percentage_hide_when_idle: true,
             battery_only_when_relevant: false,
             clock: true,
             workspaces: true,
@@ -1774,14 +1777,18 @@ fn battery_tray_state(
     power: &flamewm_api::system::PowerSnapshot,
     items: TaskbarItems,
 ) -> BatteryTrayState {
-    use crate::taskbar::status::battery::{glyph_for_percent, tray_visible};
+    use crate::taskbar::status::battery::{glyph_for_percent, percent_visible, tray_visible};
     use flamewm_api::system::PowerState;
     BatteryTrayState {
         tray: tray_visible(power, items.battery, items.battery_only_when_relevant),
         glyph: glyph_for_percent(power.percent),
         charging: power.state == PowerState::Charging,
         percent: power.percent.min(100),
-        show_percent: items.battery_percentage,
+        show_percent: percent_visible(
+            power,
+            items.battery_percentage,
+            items.battery_percentage_hide_when_idle,
+        ),
     }
 }
 

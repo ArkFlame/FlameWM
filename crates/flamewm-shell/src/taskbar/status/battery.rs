@@ -62,6 +62,14 @@ pub fn tray_visible(power: &PowerSnapshot, enabled: bool, only_when_relevant: bo
         && !(only_when_relevant && matches!(power.state, PowerState::Unknown | PowerState::Full))
 }
 
+/// Tray percentage text: the `taskbarShowBatteryPercentage` setting, and with
+/// `hide_when_idle` also hidden in Full and "Not charging" (Empty). Charging,
+/// Discharging and Unknown always keep it, so an unknown state never loses it.
+#[must_use]
+pub fn percent_visible(power: &PowerSnapshot, show_percent: bool, hide_when_idle: bool) -> bool {
+    show_percent && !(hide_when_idle && matches!(power.state, PowerState::Full | PowerState::Empty))
+}
+
 /// Battery energy flow for the menu label. Battery power only, never system
 /// power; empty when the rate is unknown.
 #[must_use]
@@ -171,6 +179,44 @@ mod tests {
         assert!(!tray_visible(&power(PowerState::Full, 100), true, true));
         // Without the setting the same state stays visible.
         assert!(tray_visible(&power(PowerState::Full, 100), true, false));
+    }
+
+    #[test]
+    fn percent_hidden_only_in_full_and_not_charging_when_idle_hiding_is_on() {
+        for state in [PowerState::Full, PowerState::Empty] {
+            assert!(
+                !percent_visible(&power(state, 100), true, true),
+                "{state:?}"
+            );
+        }
+        for state in [
+            PowerState::Charging,
+            PowerState::Discharging,
+            PowerState::Unknown,
+        ] {
+            assert!(percent_visible(&power(state, 60), true, true), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn percent_follows_the_show_setting_when_idle_hiding_is_off() {
+        for state in [
+            PowerState::Charging,
+            PowerState::Discharging,
+            PowerState::Full,
+            PowerState::Empty,
+            PowerState::Unknown,
+        ] {
+            assert!(percent_visible(&power(state, 60), true, false), "{state:?}");
+            assert!(
+                !percent_visible(&power(state, 60), false, false),
+                "{state:?}"
+            );
+            assert!(
+                !percent_visible(&power(state, 60), false, true),
+                "{state:?}"
+            );
+        }
     }
 
     #[test]

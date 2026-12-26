@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Added: "Hide battery percentage when full or not charging" (on by default; `taskbarHideBatteryPercentageWhenIdle`). The taskbar battery icon keeps its glyph, and the percentage shows only while charging, discharging or in an unknown state.
+
 ## 0.2.71
 
 - Fixed: after activating, minimizing, maximizing or moving a window to another desktop, the screen could update up to 150 ms late.

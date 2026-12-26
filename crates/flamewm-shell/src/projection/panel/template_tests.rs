@@ -984,6 +984,41 @@ fn battery_percentage_tracks_the_setting_and_live_charge() {
 }
 
 #[test]
+fn battery_percentage_hides_in_full_and_not_charging_only_when_idle_hiding_is_on() {
+    let mut document = decode_panel();
+    for (state, hide_when_idle, shown) in [
+        (PowerState::Full, true, false),
+        (PowerState::Empty, true, false),
+        (PowerState::Full, false, true),
+        (PowerState::Charging, true, true),
+        (PowerState::Discharging, true, true),
+        (PowerState::Unknown, true, true),
+    ] {
+        let power = power_snapshot(ServiceAvailability::Available, true, 100, state);
+        let mut recorded = crate::test_recorder::Recording::new(&mut document);
+        project_battery_tray(
+            &mut recorded,
+            &power,
+            TaskbarItems {
+                battery_percentage_hide_when_idle: hide_when_idle,
+                ..TaskbarItems::default()
+            },
+        )
+        .unwrap();
+        // The icon stays; only the percentage overlay (and its text node) toggles.
+        assert!(recorded.recorded.visible["tray-battery"], "{state:?}");
+        assert_eq!(
+            recorded.recorded.visible["tray-battery-overlay"], shown,
+            "{state:?} hide={hide_when_idle}"
+        );
+        assert_eq!(
+            recorded.recorded.visible["tray-battery-percent"], shown,
+            "{state:?} hide={hide_when_idle}"
+        );
+    }
+}
+
+#[test]
 fn inactive_workspaces_keep_the_same_fill_with_or_without_windows() {
     let mut snapshot = pager_snapshot(3, 0);
     snapshot.occupancy = vec![1, 2, 0];
@@ -1021,8 +1056,8 @@ fn full_panel_projection_succeeds_on_real_artifact() {
 // TRIGGER: taskbar_css_size edge branches or project_taskbar_height sizing.
 #[test]
 fn floating_taskbar_bar_sits_on_the_far_side_of_its_margin_strip() {
-    use flamewm_api::panels::PanelSnapshot;
     use flamewm_api::PanelEdge;
+    use flamewm_api::panels::PanelSnapshot;
     // Bar and window rects as `OutputPanel::panel_rect` / `window_rect` produce them at 100%
     // with an 8 px margin on a 1920x1080 output.
     let panel = |edge, bar: (i32, i32, i32, i32), window: (i32, i32, i32, i32)| PanelSnapshot {
@@ -1062,8 +1097,8 @@ fn floating_taskbar_bar_sits_on_the_far_side_of_its_margin_strip() {
 
 #[test]
 fn taskbar_size_fills_panel_window_on_every_edge() {
-    use flamewm_api::panels::PanelSnapshot;
     use flamewm_api::PanelEdge;
+    use flamewm_api::panels::PanelSnapshot;
     let panel = |edge, width, height| PanelSnapshot {
         output: flamewm_api::OutputId::new("default"),
         edge,
