@@ -79,6 +79,11 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
             "taskbarShowBatteryPercentage",
             defaults.battery_percentage,
         ),
+        battery_percentage_hide_when_idle: bool_setting(
+            snapshot,
+            "taskbarHideBatteryPercentageWhenIdle",
+            defaults.battery_percentage_hide_when_idle,
+        ),
         battery_only_when_relevant: bool_setting(
             snapshot,
             "taskbarBatteryOnlyWhenRelevant",

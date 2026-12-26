@@ -66,6 +66,7 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "taskbar-notifications-relevant-on",
     "taskbar-usage-on",
     "taskbar-battery-relevant-on",
+    "taskbar-battery-percent-hide-on",
     "taskbar-clock-on",
     "taskbar-workspaces-on",
     "taskbar-desktop-button-on",
@@ -288,6 +289,12 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "taskbar-battery-relevant-on",
         "taskbar-battery-relevant-off",
         false,
+    ),
+    (
+        "taskbarHideBatteryPercentageWhenIdle",
+        "taskbar-battery-percent-hide-on",
+        "taskbar-battery-percent-hide-off",
+        true,
     ),
     (
         "taskbarShowClock",

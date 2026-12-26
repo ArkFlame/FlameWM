@@ -984,6 +984,41 @@ fn battery_percentage_tracks_the_setting_and_live_charge() {
 }
 
 #[test]
+fn battery_percentage_hides_in_full_and_not_charging_only_when_idle_hiding_is_on() {
+    let mut document = decode_panel();
+    for (state, hide_when_idle, shown) in [
+        (PowerState::Full, true, false),
+        (PowerState::Empty, true, false),
+        (PowerState::Full, false, true),
+        (PowerState::Charging, true, true),
+        (PowerState::Discharging, true, true),
+        (PowerState::Unknown, true, false),
+    ] {
+        let power = power_snapshot(ServiceAvailability::Available, true, 100, state);
+        let mut recorded = crate::test_recorder::Recording::new(&mut document);
+        project_battery_tray(
+            &mut recorded,
+            &power,
+            TaskbarItems {
+                battery_percentage_hide_when_idle: hide_when_idle,
+                ..TaskbarItems::default()
+            },
+        )
+        .unwrap();
+        // The icon stays; only the percentage overlay (and its text node) toggles.
+        assert!(recorded.recorded.visible["tray-battery"], "{state:?}");
+        assert_eq!(
+            recorded.recorded.visible["tray-battery-overlay"], shown,
+            "{state:?} hide={hide_when_idle}"
+        );
+        assert_eq!(
+            recorded.recorded.visible["tray-battery-percent"], shown,
+            "{state:?} hide={hide_when_idle}"
+        );
+    }
+}
+
+#[test]
 fn inactive_workspaces_keep_the_same_fill_with_or_without_windows() {
     let mut snapshot = pager_snapshot(3, 0);
     snapshot.occupancy = vec![1, 2, 0];
