@@ -371,7 +371,9 @@ impl ExplorerApp {
         }
     }
 
-    fn open_entry_context(&mut self, path: PathBuf, x: f32, y: f32) {
+    /// `shift` is the Shift state of the event that summoned the menu, so a menu opened with Shift held
+    /// shows Delete permanently at once.
+    pub(crate) fn open_entry_context(&mut self, path: PathBuf, x: f32, y: f32, shift: bool) {
         if !self.model.tab().selected_paths.contains(&path) {
             self.model.tab_mut().select_one(path);
         }
@@ -379,6 +381,7 @@ impl ExplorerApp {
         self.context_on_entry = true;
         self.context_place = None;
         self.context_field = false;
+        self.menu_shift.sync(shift);
         self.context = Some((x, y));
         self.menu_overflow = false;
         self.context_scroll = 0;
@@ -782,7 +785,7 @@ impl ExplorerApp {
                 .and_then(|v| v.parse::<usize>().ok())
             {
                 if let Some(path) = self.row_entry(slot).map(|entry| entry.path.clone()) {
-                    self.open_entry_context(path, e.x, e.y);
+                    self.open_entry_context(path, e.x, e.y, e.shift_down());
                 }
                 return;
             }
@@ -913,8 +916,20 @@ impl ExplorerApp {
             }
             return;
         }
-        if let Some(action) = action.strip_prefix("explorer.menu.") {
-            self.action_menu(action);
+        if let Some(cmd) = action.strip_prefix("explorer.menu.") {
+            // The row's label is the Shift state the menu last showed; the click's own Shift state must
+            // agree before the permanent delete runs. The click's state then becomes the current one.
+            let shown_permanent = self.menu_shift.held();
+            let click_shift = e.shift_down();
+            self.menu_shift.sync(click_shift);
+            let cmd = if cmd == "trash"
+                && flamewm_explorer::shift_delete::click_is_permanent(shown_permanent, click_shift)
+            {
+                "delete_permanent"
+            } else {
+                cmd
+            };
+            self.action_menu(cmd);
             return;
         }
         match action {
@@ -1079,6 +1094,8 @@ impl ExplorerApp {
 
     pub(crate) fn key(&mut self, key: &UiKeyEvent) {
         super::projection::note_state_change();
+        // Shift is tracked whether or not a menu is open: a menu that opens later adopts the state it opens with.
+        self.menu_shift.key(&key.key, key.phase == UiKeyPhase::Press);
         self.key_inner(key);
         self.write_debug_field();
     }
@@ -1360,7 +1377,7 @@ impl ExplorerApp {
                     .map(|slot| (path, slot))
             });
             if let Some((path, slot)) = selected {
-                self.open_entry_context(path, x, top + (slot as f32 - 0.5) * ROW_HEIGHT);
+                self.open_entry_context(path, x, top + (slot as f32 - 0.5) * ROW_HEIGHT, shift);
             } else {
                 self.open_background_context(x, top + 8.0);
             }

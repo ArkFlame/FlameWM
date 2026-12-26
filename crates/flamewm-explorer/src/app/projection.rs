@@ -912,6 +912,10 @@ impl ExplorerApp {
         doc.visible("search-clear", self.model.tab().search_rows().is_some())?;
         doc.text_ref("menu-connect-label", "Connect to Server…")?;
         doc.text_ref(
+            "menu-trash-label",
+            flamewm_explorer::shift_delete::trash_row_label(self.menu_shift),
+        )?;
+        doc.text_ref(
             "menu-hidden-label",
             if self.model.hidden {
                 "Show Hidden Files: On"

@@ -219,3 +219,114 @@ fn key(name: &str, modifiers: &[&str]) -> UiKeyEvent {
         text: None,
     }
 }
+
+fn key_phase(name: &str, phase: UiKeyPhase) -> UiKeyEvent {
+    UiKeyEvent {
+        phase,
+        modifiers: Vec::new(),
+        key: name.into(),
+        text: None,
+    }
+}
+
+/// Left-button release on a menu row, carrying the Shift bit the X server reports with the click.
+fn row_click(action: &str, shift: bool) -> UiActionEvent {
+    UiActionEvent {
+        action: action.into(),
+        phase: UiActionPhase::Release,
+        inside: true,
+        button: 1,
+        modifiers: u32::from(shift),
+        x: 40.0,
+        y: 60.0,
+        text: None,
+    }
+}
+
+/// A real file in the temp directory, selected, with an entry menu open on it. The file is never
+/// deleted by these tests: the confirmation is only inspected.
+fn entry_menu(name: &str, shift: bool) -> (ExplorerApp, PathBuf) {
+    let path = std::env::temp_dir().join(format!(
+        "flamewm-shift-delete-{}-{name}",
+        std::process::id()
+    ));
+    std::fs::write(&path, b"x").expect("temp file");
+    let (mut app, _rx, _scan_rx, _chooser_rx) = app();
+    app.open_entry_context(path.clone(), 40.0, 60.0, shift);
+    (app, path)
+}
+
+fn trash_label(app: &ExplorerApp) -> &'static str {
+    flamewm_explorer::shift_delete::trash_row_label(app.menu_shift)
+}
+
+fn confirm_title(app: &ExplorerApp) -> Option<String> {
+    match &app.dialog {
+        Some(Dialog::Confirm { title, .. }) => Some(title.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn shift_press_and_release_with_the_menu_open_relabel_the_trash_row() {
+    let (mut app, path) = entry_menu("relabel", false);
+    assert_eq!(trash_label(&app), "Move to Trash");
+    app.key(&key_phase("Shift_L", UiKeyPhase::Press));
+    assert_eq!(trash_label(&app), "Delete permanently");
+    app.key(&key_phase("Shift_L", UiKeyPhase::Release));
+    assert_eq!(trash_label(&app), "Move to Trash");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn menu_opened_with_shift_held_shows_delete_permanently_at_once() {
+    let (app, path) = entry_menu("opened-shift", true);
+    assert_eq!(trash_label(&app), "Delete permanently");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn shift_click_on_the_trash_row_asks_for_the_shift_delete_confirmation() {
+    let (mut app, path) = entry_menu("shift-click", true);
+    app.event(&row_click("explorer.menu.trash", true));
+    assert_eq!(confirm_title(&app).as_deref(), Some("Delete permanently?"));
+    assert!(matches!(
+        &app.dialog,
+        Some(Dialog::Confirm {
+            pending: Pending::Delete(_),
+            ..
+        })
+    ));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn plain_click_on_the_trash_row_still_moves_to_trash() {
+    let (mut app, path) = entry_menu("plain-click", false);
+    app.event(&row_click("explorer.menu.trash", false));
+    assert_eq!(confirm_title(&app).as_deref(), Some("Move to trash?"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn stale_shift_state_cannot_make_a_click_delete_permanently() {
+    // The row shows Delete permanently (Shift state says held) but the click carries no Shift:
+    // the Shift release was lost. The click must fall back to the Trash.
+    let (mut app, path) = entry_menu("stale-shift", true);
+    assert_eq!(trash_label(&app), "Delete permanently");
+    app.event(&row_click("explorer.menu.trash", false));
+    assert_eq!(confirm_title(&app).as_deref(), Some("Move to trash?"));
+    assert_eq!(trash_label(&app), "Move to Trash");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn losing_focus_while_shift_is_held_reverts_the_row() {
+    let (mut app, path) = entry_menu("focus-lost", false);
+    app.key(&key_phase("Shift_L", UiKeyPhase::Press));
+    assert_eq!(trash_label(&app), "Delete permanently");
+    // The release happens in another window; this window only hears about the focus change.
+    app.focus_lost();
+    assert_eq!(trash_label(&app), "Move to Trash");
+    let _ = std::fs::remove_file(path);
+}
