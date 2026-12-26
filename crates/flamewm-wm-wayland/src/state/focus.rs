@@ -332,12 +332,9 @@ impl State {
             self.on_keyboard_focus_changed(previous);
             self.capture_owner_transition();
         }
-        // The geometry configure above is now outstanding: painting its new model rect with the
-        // client's old buffer would be the intermediate scene rebuild the transaction avoids. The
-        // ack (or the bounded recovery timer) requests the one final paint instead.
-        if !self.geometry_transaction_pending() {
-            self.request_redraw();
-        }
+        // Repaint now. A focus change with an outstanding configure must not wait for the client's
+        // commit: the geometry hold keeps a size-changing window's old frame until it draws the new size.
+        self.request_redraw();
     }
 
     /// Keeps the keyboard on the lock surface while locked.

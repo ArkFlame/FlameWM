@@ -1918,12 +1918,6 @@ impl State {
         })
     }
 
-    /// True while a geometry configure is waiting for its ack or recovery deadline. Control
-    /// commands use this to avoid rebuilding the scene for a buffer the client has not committed.
-    pub(crate) fn geometry_transaction_pending(&self) -> bool {
-        self.geometry_txn.is_waiting()
-    }
-
     /// True when `surface` belongs to the window whose geometry configure is still awaited. Other
     /// surfaces (layers, popups, other windows) must not settle that transaction.
     ///

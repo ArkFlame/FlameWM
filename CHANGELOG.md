@@ -1,5 +1,11 @@
 ## Unreleased
 
+## 0.2.71
+
+- Fixed: after activating, minimizing, maximizing or moving a window to another desktop, the screen could update up to 150 ms late.
+- Fixed: dragging a window to the bottom of a shorter second monitor now switches to the desktop below.
+- Fixed: the volume popup could appear after switching back from another TTY.
+
 ## 0.2.70
 
 - The taskbar volume icon follows the level: muted, low, medium and high.

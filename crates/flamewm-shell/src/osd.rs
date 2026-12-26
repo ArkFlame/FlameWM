@@ -210,6 +210,9 @@ pub struct OsdState {
     /// Output whose brightness `last[Brightness]` describes. A switch re-baselines it, so the
     /// pointer crossing onto another monitor never shows a card for a level it did not change.
     brightness_source: Option<String>,
+    /// Default output sink whose level `last[Volume]` describes. A switch, or the sink vanishing
+    /// (a session drop or VT switch), re-baselines it: the sink coming back is not a user change.
+    volume_sink: Option<String>,
 }
 
 impl OsdState {
@@ -222,6 +225,7 @@ impl OsdState {
             deadline: None,
             fade: FADE,
             brightness_source: None,
+            volume_sink: None,
         }
     }
 
@@ -240,6 +244,17 @@ impl OsdState {
         if self.brightness_source.as_deref() != Some(source) {
             self.brightness_source = Some(source.to_owned());
             self.last[OsdKind::Brightness.slot()] = None;
+        }
+    }
+
+    /// Names the default output sink the next volume level comes from; `None` when there is no
+    /// default sink. A different sink, or no sink, starts a new volume baseline, so a level read
+    /// from a sink that just appeared (or replaced the previous one) is never shown as a change.
+    /// Allocates only when the sink actually changes.
+    pub fn observe_volume_sink(&mut self, sink: Option<&str>) {
+        if self.volume_sink.as_deref() != sink {
+            self.volume_sink = sink.map(str::to_owned);
+            self.last[OsdKind::Volume.slot()] = None;
         }
     }
 
@@ -358,6 +373,11 @@ impl OsdController {
     /// Forwards [`OsdState::observe_brightness_source`]; see there.
     pub fn observe_brightness_source(&mut self, source: &str) {
         self.state.observe_brightness_source(source);
+    }
+
+    /// Forwards [`OsdState::observe_volume_sink`]; see there.
+    pub fn observe_volume_sink(&mut self, sink: Option<&str>) {
+        self.state.observe_volume_sink(sink);
     }
 
     /// Feeds one snapshot level per kind, hides at the deadline, then re-arms the timer.
@@ -810,6 +830,58 @@ mod tests {
         assert_eq!(state.deadline(), Some(t0 + WORKSPACE_HOLD));
         assert!(!state.observe_workspace(1, true, t0 + Duration::from_millis(100)));
         assert_eq!(state.deadline(), Some(t0 + WORKSPACE_HOLD));
+    }
+
+    #[test]
+    fn same_sink_volume_change_still_shows() {
+        let mut state = OsdState::new();
+        let t0 = Instant::now();
+        state.observe_volume_sink(Some("alsa_output.a"));
+        assert!(!state.observe(Level::new(40, false, 100), t0));
+        assert!(state.observe(Level::new(50, false, 100), t0));
+        assert_eq!(state.deadline(), Some(t0 + HOLD));
+    }
+
+    #[test]
+    fn default_sink_switch_rebaselines_volume_without_a_card() {
+        // VT switch back: PipeWire falls back to a dummy sink at 100%, then restores the real one
+        // at its own level. Neither transition is a user change.
+        let mut state = OsdState::new();
+        let t0 = Instant::now();
+        state.observe_volume_sink(Some("alsa_output.real"));
+        assert!(!state.observe(Level::new(40, false, 100), t0));
+        state.observe_volume_sink(Some("auto_null"));
+        assert!(!state.observe(Level::new(100, false, 100), t0));
+        state.observe_volume_sink(Some("alsa_output.real"));
+        assert!(!state.observe(Level::new(40, false, 100), t0));
+        assert_eq!(state.deadline(), None);
+    }
+
+    #[test]
+    fn sink_disappearing_and_returning_does_not_show() {
+        let mut state = OsdState::new();
+        let t0 = Instant::now();
+        state.observe_volume_sink(Some("alsa_output.real"));
+        assert!(!state.observe(Level::new(40, false, 100), t0));
+        // Session drop: no default sink, so no volume level is read at all.
+        state.observe_volume_sink(None);
+        // Reconnect: the same sink returns at a level that differs from the last read.
+        state.observe_volume_sink(Some("alsa_output.real"));
+        assert!(!state.observe(Level::new(70, false, 100), t0));
+        assert_eq!(state.deadline(), None);
+        // After the baseline, a real change on that sink shows again.
+        assert!(state.observe(Level::new(60, false, 100), t0));
+    }
+
+    #[test]
+    fn unchanged_sink_across_empty_turns_keeps_its_baseline() {
+        let mut state = OsdState::new();
+        let t0 = Instant::now();
+        state.observe_volume_sink(Some("alsa_output.real"));
+        assert!(!state.observe(Level::new(40, false, 100), t0));
+        state.observe_volume_sink(Some("alsa_output.real"));
+        assert!(!state.observe(Level::new(40, false, 100), t0));
+        assert!(state.observe(Level::new(40, true, 100), t0));
     }
 
     #[test]
