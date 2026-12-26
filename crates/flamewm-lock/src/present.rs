@@ -45,6 +45,8 @@ impl PixelPool {
 
 thread_local! {
     static FRAME_PIXELS: RefCell<PixelPool> = RefCell::new(PixelPool::default());
+    // Retain corner coverage across edits and clock ticks. The renderer bounds its edge cache.
+    static LOCK_PAINTER: RefCell<SoftPixels> = RefCell::new(SoftPixels::antialiased());
 }
 
 /// A painted frame, ready to copy into a shared memory buffer.
@@ -272,7 +274,9 @@ pub fn paint_document(
                 // Zeroed like the fresh allocation it replaces; the buffer itself is reused.
                 let len = width as usize * height as usize * 4;
                 let mut pixels = FRAME_PIXELS.with(|pool| pool.borrow_mut().take_zeroed(len));
-                match SoftPixels::new().paint(&mut pixels, width, height, &ops) {
+                match LOCK_PAINTER
+                    .with(|painter| painter.borrow_mut().paint(&mut pixels, width, height, &ops))
+                {
                     Err(error) => {
                         FRAME_PIXELS.with(|pool| pool.borrow_mut().give(pixels));
                         Err(format!("paint lock frame: {error}"))
