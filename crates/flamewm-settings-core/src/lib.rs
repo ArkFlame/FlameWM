@@ -557,6 +557,27 @@ impl<T: ControlTransport> SettingsClient<T> {
         self.refresh_settings()
     }
 
+    /// Clears a binding without suspending global shortcut grabs for capture.
+    pub fn clear_hotkey(&mut self, action: impl Into<String>) -> Result<(), ControlError> {
+        if self.ui.hotkey_capture_lease.is_some() {
+            return Err(ControlError {
+                name: "com.arkflame.FlameWM1.Error.Busy",
+                code: flamewm_api::ErrorCode::Busy,
+                message: "end hotkey capture before changing shortcuts".to_owned(),
+            });
+        }
+        let expected_revision = self
+            .shortcuts
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.revision);
+        expect_unit(self.transport.call(ControlRequest::ClearShortcut {
+            action: action.into(),
+            expected_revision,
+        })?)?;
+        self.refresh_shortcuts()?;
+        self.refresh_settings()
+    }
+
     pub fn reset_hotkey(&mut self, action: impl Into<String>) -> Result<(), ControlError> {
         if self.ui.hotkey_capture_lease.is_some() {
             return Err(ControlError {
@@ -849,6 +870,7 @@ pub enum SettingsJob {
     /// Captures `binding` into the open capture and commits it; `Escape` clears the row.
     CommitHotkeyCapture(String),
     CancelHotkeyCapture,
+    ClearHotkey(String),
     ResetHotkey(String),
     RefreshSettings,
     RefreshDisplays,
@@ -972,6 +994,10 @@ fn run_job<T: ControlTransport>(
             client.commit_hotkey_capture()
         }
         SettingsJob::CancelHotkeyCapture => client.cancel_hotkey_capture(),
+        SettingsJob::ClearHotkey(action) => {
+            maybe_refresh(refresh_first, || client.refresh_shortcuts())?;
+            client.clear_hotkey(action)
+        }
         SettingsJob::ResetHotkey(action) => {
             maybe_refresh(refresh_first, || client.refresh_shortcuts())?;
             client.reset_hotkey(action)

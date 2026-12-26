@@ -253,13 +253,14 @@ impl SettingsService {
         Ok(())
     }
 
-    /// Persists one hotkey entry through the same candidate, persist, and commit steps as `apply`.
-    /// `Some(text)` stores the binding text (empty means unassigned); `None` removes the override so the
-    /// action falls back to its default. The caller owns the shortcut grabs. An unchanged entry writes nothing.
-    pub fn persist_hotkey(&mut self, action: &str, binding: Option<&str>) -> FlameResult<()> {
-        let value = binding.map(|text| SettingValue::Text(text.to_owned()));
+    /// Persists hotkey overrides in one write. An empty binding unassigns an action and
+    /// `None` removes its override to restore the default. The caller owns the shortcut grabs.
+    pub fn persist_hotkeys(&mut self, changes: &[(&str, Option<&str>)]) -> FlameResult<()> {
         let mut candidate = self.store.current().clone();
-        apply_change(&mut candidate, &format!("hotkey.{action}"), value.as_ref())?;
+        for &(action, binding) in changes {
+            let value = binding.map(|text| SettingValue::Text(text.to_owned()));
+            apply_change(&mut candidate, &format!("hotkey.{action}"), value.as_ref())?;
+        }
         if candidate.hotkeys == self.store.current().hotkeys {
             return Ok(());
         }
@@ -271,7 +272,7 @@ impl SettingsService {
     }
 
     /// Persists one per-output shell scale through the same candidate, persist, and commit steps as
-    /// `persist_hotkey`. `None` removes the output's key. An unchanged scale writes nothing.
+    /// `persist_hotkeys`. `None` removes the output's key. An unchanged scale writes nothing.
     pub fn persist_scale(&mut self, output: &str, scale: Option<u16>) -> FlameResult<()> {
         let mut candidate = self.store.current().clone();
         let value = scale.map(|scale| SettingValue::Integer(i64::from(scale)));
