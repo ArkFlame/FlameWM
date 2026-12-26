@@ -29,9 +29,14 @@ for h in 0 1; do
   kpause 2
   kshot "start-h$h" >/dev/null
   start=$KAB_OUT/start-h$h-head$h.png
-  d=$(fr_diff_pm "$idle" "$start" 0 "$y0" 360 $((by - 40 - y0)))
+  # Measured inside the menu's own footprint (the box of changed pixels in the region), so a dark
+  # menu over a dark wallpaper is not diluted by the rest of the region. The box must be menu-sized
+  # and sit on the taskbar edge, or nothing counts as opened.
+  box=$(fr_changed_box "$idle" "$start" 0 "$y0" 360 $((by - 40 - y0)))
+  read -r bx bty bw bh <<<"$box"; d=-1
+  if [ -n "$box" ] && [ "$bh" -ge 100 ] && [ $(( bty + bh )) -ge $((by - 40 - 30)) ]; then d=$(fr_diff_pm "$idle" "$start" "$bx" "$bty" "$bw" "$bh"); fi
   opened=0
-  if [ "$d" -ge 50 ]; then opened=1; fr_result PASS "startmenu-h$h" "changed=${d}pm"; else fr_result FAIL "startmenu-h$h" "menu did not appear, changed=${d}pm"; fi
+  if [ "$d" -ge 50 ]; then opened=1; fr_result PASS "startmenu-h$h" "changed=${d}pm box=$box"; else fr_result FAIL "startmenu-h$h" "menu did not appear, changed=${d}pm box=${box:-none}"; fi
 
   # Category: click "Utilities"; its submenu must open to the right of the row.
   cy=$((by + CAT_OFF))
@@ -51,7 +56,7 @@ for h in 0 1; do
   kpause 1
   kshot "closed-h$h" >/dev/null
   closed=$KAB_OUT/closed-h$h-head$h.png
-  d=$(fr_diff_pm "$idle" "$closed" 0 "$y0" 360 $((by - 40 - y0)))
+  d=-1; [ "$opened" -eq 1 ] && d=$(fr_diff_pm "$idle" "$closed" "$bx" "$bty" "$bw" "$bh")
   # Without a measured open the residual is meaningless (it would be 0 for a menu that never opened).
   if [ "$opened" -ne 1 ]; then fr_result FAIL "menu-dismiss-h$h" "not measured: start menu never opened"
   elif [ "$d" -ge 0 ] && [ "$d" -le 30 ]; then fr_result PASS "menu-dismiss-h$h" "residual=${d}pm"
