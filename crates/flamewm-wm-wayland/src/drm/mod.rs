@@ -3738,9 +3738,11 @@ impl Drm {
                             if out.output == state.output {
                                 continue;
                             }
-                            if let Err(error) =
-                                render::refresh_output_backdrop(state, &mut self.renderer, &out.output)
-                            {
+                            if let Err(error) = render::refresh_output_backdrop(
+                                state,
+                                &mut self.renderer,
+                                &out.output,
+                            ) {
                                 flamewm_api::diag_eprintln!(
                                     "flamewm-wayland: desktop backdrop failed on {}: {error}",
                                     out.output.name()

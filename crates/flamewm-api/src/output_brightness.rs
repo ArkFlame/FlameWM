@@ -75,7 +75,10 @@ mod tests {
         assert_eq!(step_percent(100, true), 100);
         assert_eq!(step_percent(98, true), 100);
         assert_eq!(step_percent(7, false), BRIGHTNESS_FLOOR_PERCENT);
-        assert_eq!(step_percent(BRIGHTNESS_FLOOR_PERCENT, false), BRIGHTNESS_FLOOR_PERCENT);
+        assert_eq!(
+            step_percent(BRIGHTNESS_FLOOR_PERCENT, false),
+            BRIGHTNESS_FLOOR_PERCENT
+        );
         assert_eq!(step_percent(50, false), 45);
         assert_eq!(step_percent(50, true), 55);
     }

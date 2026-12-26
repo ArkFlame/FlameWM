@@ -133,7 +133,9 @@ fn crop_clamps_to_the_output_and_samples_the_reduced_capture() {
     let mut decorations = Decorations::default();
     decorations.set_desktop("A", (8, 8), (0, 0).into(), Vec::new(), pixels);
     // The top-left output pixel maps to the top-left stored pixel.
-    let corner = decorations.crop("A", (0, 0), 1, 1, 1.0).expect("desktop set");
+    let corner = decorations
+        .crop("A", (0, 0), 1, 1, 1.0)
+        .expect("desktop set");
     assert_eq!(corner[0], 1);
     // Past the bottom-right edge every sample clamps to the bottom-right stored pixel.
     let clamped = decorations

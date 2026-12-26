@@ -1784,12 +1784,19 @@ mod crop_stamp_tests {
     fn moving_bar_changes_its_texels_but_not_when_it_stays_put() {
         let rect = Rect::new(0, 0, 100, TITLEBAR_HEIGHT);
         let stored = (100, 100);
-        let here = desktop_crop_region(stored, rect, 1.0, (0, 0).into()).expect("bar inside capture");
-        let again = desktop_crop_region(stored, rect, 1.0, (0, 0).into()).expect("bar inside capture");
+        let here =
+            desktop_crop_region(stored, rect, 1.0, (0, 0).into()).expect("bar inside capture");
+        let again =
+            desktop_crop_region(stored, rect, 1.0, (0, 0).into()).expect("bar inside capture");
         assert_eq!(here.origin, again.origin);
         assert_eq!(here.size, again.size);
-        let moved = desktop_crop_region(stored, Rect::new(40, 0, 100, TITLEBAR_HEIGHT), 1.0, (0, 0).into())
-            .expect("moved bar inside capture");
+        let moved = desktop_crop_region(
+            stored,
+            Rect::new(40, 0, 100, TITLEBAR_HEIGHT),
+            1.0,
+            (0, 0).into(),
+        )
+        .expect("moved bar inside capture");
         assert_ne!(here.origin, moved.origin);
     }
 
@@ -1829,7 +1836,11 @@ mod crop_stamp_tests {
         let bar = Rect::new(100, 1000, 300, TITLEBAR_HEIGHT);
         assert!(desktop_crop_region(stored, bar, 1.25, (0, 0).into()).is_none());
         let region = desktop_crop_region(stored, bar, 1.25, (0, 960).into()).expect("inside");
-        assert!(region.origin.1 < 270, "row {} must be inside the capture", region.origin.1);
+        assert!(
+            region.origin.1 < 270,
+            "row {} must be inside the capture",
+            region.origin.1
+        );
         assert_eq!(region.origin.1, 71);
     }
 }

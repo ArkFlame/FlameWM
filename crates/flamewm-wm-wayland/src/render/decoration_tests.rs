@@ -240,7 +240,13 @@ fn close_hover_is_local_to_control_and_keeps_alpha_corners() {
 fn desktop_capture_replaces_the_stamp_and_clears_pending_damage() {
     let commit = |n: usize| CommitCounter::from(n);
     let mut cache = Decorations::default();
-    cache.set_desktop("A", (4, 3), (0, 0).into(), vec![((0, 0, 4, 3), commit(1))], vec![0; 4]);
+    cache.set_desktop(
+        "A",
+        (4, 3),
+        (0, 0).into(),
+        vec![((0, 0, 4, 3), commit(1))],
+        vec![0; 4],
+    );
     cache
         .desktops
         .get_mut("A")
@@ -248,7 +254,13 @@ fn desktop_capture_replaces_the_stamp_and_clears_pending_damage() {
         .pending_damage
         .add(Rectangle::new((1, 1).into(), (2, 2).into()));
     // Wallpaper repaint: same surface and size, one surface committed again.
-    cache.set_desktop("A", (4, 3), (0, 0).into(), vec![((0, 0, 4, 3), commit(8))], vec![0; 4]);
+    cache.set_desktop(
+        "A",
+        (4, 3),
+        (0, 0).into(),
+        vec![((0, 0, 4, 3), commit(8))],
+        vec![0; 4],
+    );
     let desktop = cache.desktops.get("A").expect("capture");
     assert_eq!(desktop.commits, vec![((0, 0, 4, 3), commit(8))]);
     assert_eq!(
@@ -264,7 +276,13 @@ fn desktop_capture_replaces_the_stamp_and_clears_pending_damage() {
 fn idle_desktop_drops_the_output_sized_capture() {
     let commit = |n: usize| CommitCounter::from(n);
     let mut cache = Decorations::default();
-    cache.set_desktop("A", (4, 3), (0, 0).into(), vec![((0, 0, 4, 3), commit(1))], vec![0; 4]);
+    cache.set_desktop(
+        "A",
+        (4, 3),
+        (0, 0).into(),
+        vec![((0, 0, 4, 3), commit(1))],
+        vec![0; 4],
+    );
     cache.drop_desktop("A");
     assert!(
         cache.desktops.is_empty(),
@@ -359,7 +377,11 @@ fn dropping_the_capture_keeps_cached_bars() {
 fn desktop_recapture_is_throttled_for_one_interval_then_allowed() {
     let mut cache = Decorations::default();
     let now = Instant::now();
-    assert_eq!(cache.recapture_wait("A", (4, 3), now), None, "no capture yet");
+    assert_eq!(
+        cache.recapture_wait("A", (4, 3), now),
+        None,
+        "no capture yet"
+    );
     cache.set_desktop("A", (4, 3), (0, 0).into(), Vec::new(), vec![0; 4]);
     let captured = cache.desktops["A"].captured_at;
     let early = captured + Duration::from_millis(40);

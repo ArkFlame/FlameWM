@@ -798,12 +798,13 @@ pub(super) fn active_output_target(
     surfaces: &ShellSurfaces,
     snapshot: &ShellSnapshot,
 ) -> (flamewm_api::Rect, f32) {
-    let osd_output = |output: &flamewm_api::display::OutputSnapshot| flamewm_shell::osd::OsdOutput {
-        geometry: output.geometry,
-        scale_percent: output.shell_scale_percent,
-        primary: output.primary,
-        connected: output.connected,
-    };
+    let osd_output =
+        |output: &flamewm_api::display::OutputSnapshot| flamewm_shell::osd::OsdOutput {
+            geometry: output.geometry,
+            scale_percent: output.shell_scale_percent,
+            primary: output.primary,
+            connected: output.connected,
+        };
     let pointer = snapshot
         .system
         .output_brightness

@@ -2,13 +2,13 @@
 
 use super::*;
 
+use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::gles::GlesMapping;
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::utils::{
     DamageSnapshot, RendererSurfaceStateUserData, SurfaceView,
 };
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::utils::{Physical, Point, Rectangle};
 use smithay::wayland::compositor::{TraversalAction, with_states, with_surface_tree_downward};
 
@@ -1460,16 +1460,17 @@ pub(super) fn schedule_fence_poll(state: &State) {
         |_, (), state| {
             let now = Instant::now();
             // Every queued readback is one pending capture (one per output).
-            let (desktop_any, desktop_actionable) =
-                PENDING_CAPTURE.with_borrow(|slots| {
-                    slots.iter().fold((false, false), |(any, actionable), slot| match slot {
+            let (desktop_any, desktop_actionable) = PENDING_CAPTURE.with_borrow(|slots| {
+                slots
+                    .iter()
+                    .fold((false, false), |(any, actionable), slot| match slot {
                         PendingCapture::Readback { readback, .. } => (
                             true,
                             actionable || readback.poll_state(now) != ReadbackState::Pending,
                         ),
                         PendingCapture::Blur { .. } => (any, actionable),
                     })
-                });
+            });
             let dock = super::dock_backdrop::dock_readback_state(now);
             let actionable =
                 desktop_actionable || dock.is_some_and(|status| status != ReadbackState::Pending);
@@ -1538,7 +1539,8 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State, name: &str) {
         }
         Ok(BlurOutcome::Queued(result)) => {
             meta.cost += started.elapsed();
-            PENDING_CAPTURE.with_borrow_mut(|slots| slots.push(PendingCapture::Blur { result, meta }));
+            PENDING_CAPTURE
+                .with_borrow_mut(|slots| slots.push(PendingCapture::Blur { result, meta }));
         }
         Err(error) => defer_failed_desktop_capture(state, error),
     }
@@ -2161,10 +2163,7 @@ fn refresh_capture(
         return Ok(());
     }
     let mut clock = PhaseClock::start();
-    let dims = (
-        target.size.w.max(1) as usize,
-        target.size.h.max(1) as usize,
-    );
+    let dims = (target.size.w.max(1) as usize, target.size.h.max(1) as usize);
     if !can_reduce_gpu(dims) {
         // There is no complete reduction block. Drop a differently sized backing and
         // let the normal unblurred surface render until the output grows again.
@@ -2301,11 +2300,7 @@ fn start_capture(
     }
     .into_iter()
     .map(|element| {
-        RelocateRenderElement::from_element(
-            element,
-            (-origin.x, -origin.y),
-            Relocate::Relative,
-        )
+        RelocateRenderElement::from_element(element, (-origin.x, -origin.y), Relocate::Relative)
     })
     .collect();
     clock.split("elements");

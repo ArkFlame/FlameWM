@@ -1945,12 +1945,9 @@ fn scene_elements_with(
                             }
                             // The blurred desktop goes beneath the bar (front-to-back order: after it).
                             // Never while capturing: the backdrop would sample the previous capture into itself.
-                            if let Some(backdrop) = backdrop_name
-                                .as_deref()
-                                .and_then(|name| {
-                                    decorations.titlebar_backdrop(renderer, name, id, titlebar, scale)
-                                })
-                            {
+                            if let Some(backdrop) = backdrop_name.as_deref().and_then(|name| {
+                                decorations.titlebar_backdrop(renderer, name, id, titlebar, scale)
+                            }) {
                                 out.push(backdrop);
                             }
                             dl.mark(stage_timers::Stage::Titlebar);

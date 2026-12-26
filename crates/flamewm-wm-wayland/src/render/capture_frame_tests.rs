@@ -29,7 +29,12 @@ fn primary_at_origin_125_maps_popup_to_its_own_texels() {
         texel_rect(Rect::new(100, 50, 200, 100), primary, 1.25),
         (125, 63, 250, 125)
     );
-    assert!(reads_capture(Rect::new(100, 50, 200, 100), primary, 1.25, size));
+    assert!(reads_capture(
+        Rect::new(100, 50, 200, 100),
+        primary,
+        1.25,
+        size
+    ));
 }
 
 #[test]
