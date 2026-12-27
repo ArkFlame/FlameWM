@@ -3,7 +3,7 @@
 //! selection on the server.
 
 use std::collections::BTreeMap;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 
 use flamewm_api::{FlameError, FlameResult};
 use x11rb::connection::Connection;
@@ -64,9 +64,8 @@ impl std::fmt::Debug for X11ManagerPort {
 }
 
 impl X11ManagerPort {
-    /// Connects to `display` (`None` = the `DISPLAY` environment default).
-    fn connect(display: Option<&str>) -> FlameResult<Self> {
-        let (conn, screen_num) = x11rb::connect(display).map_err(x11_error)?;
+    fn connect() -> FlameResult<Self> {
+        let (conn, screen_num) = x11rb::connect(None).map_err(x11_error)?;
         let root = conn
             .setup()
             .roots
@@ -78,16 +77,6 @@ impl X11ManagerPort {
             root,
             atoms: AtomCache::default(),
         })
-    }
-
-    /// Duplicate of the connection socket, for an external event loop to wake on. The connection
-    /// stays the sole owner of protocol I/O; the caller only learns that events are queued.
-    pub fn stream_fd(&self) -> FlameResult<OwnedFd> {
-        self.conn
-            .stream()
-            .as_fd()
-            .try_clone_to_owned()
-            .map_err(|error| FlameError::unavailable(format!("XSettings fd dup failed: {error}")))
     }
 
     fn atom(&mut self, name: &str) -> FlameResult<u32> {
@@ -250,17 +239,7 @@ impl ManagerPort for X11ManagerPort {
 pub fn claim_x11_manager(
     desired: &BTreeMap<String, XSettingsValue>,
 ) -> FlameResult<X11XSettingsManager> {
-    let port = X11ManagerPort::connect(None)?;
-    acquire_manager(port, XSETTINGS_SELECTION, desired)
-}
-
-/// Claim `_XSETTINGS_S0` on the named display (for example `:1`, a compositor's `XWayland`) and
-/// publish `desired`. Same refusal rules as [`claim_x11_manager`].
-pub fn claim_x11_manager_on(
-    display: &str,
-    desired: &BTreeMap<String, XSettingsValue>,
-) -> FlameResult<X11XSettingsManager> {
-    let port = X11ManagerPort::connect(Some(display))?;
+    let port = X11ManagerPort::connect()?;
     acquire_manager(port, XSETTINGS_SELECTION, desired)
 }
 

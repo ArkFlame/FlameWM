@@ -1434,13 +1434,6 @@ pub fn spawn_xwayland(
                 for pid in flamewm_integrations_linux::realtime::child_pids_named("Xwayland") {
                     flamewm_integrations_linux::realtime::boost_process_threads(pid);
                 }
-                // GTK and Qt xcb read the selected cursor theme from XSETTINGS; claim it if nothing else does.
-                crate::xwayland_xsettings::claim(
-                    &wm_handle,
-                    display_number,
-                    state.cursors.theme_name(),
-                    state.cursors.size(),
-                );
                 match X11Wm::start_wm(wm_handle.clone(), x11_socket, wm_client.clone()) {
                     Ok(wm) => state.xwayland_ready(wm, display_number),
                     Err(error) => state.xwayland_unavailable(error),
@@ -2036,6 +2029,11 @@ impl State {
         // The previous connection is closed; its retired manager is no longer reachable from a live client.
         self.retired_xwm = None;
         self.xwm = Some(wm);
+        crate::xwayland_xsettings::publish(
+            self.xwm.as_mut(),
+            self.cursors.theme_name(),
+            self.cursors.size(),
+        );
         self.display_number = Some(display);
         flamewm_api::diag_eprintln!("flamewm-wayland: XWayland ready on DISPLAY=:{display}");
         // A restarted XWayland server must not leave the old component owner

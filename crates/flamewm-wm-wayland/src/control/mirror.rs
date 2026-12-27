@@ -557,9 +557,10 @@ impl Service {
             crate::cursor::refresh_fallback_theme(state.cursors.theme_name());
         }
         state.configure_cursor_size(flamewm_api::settings::cursor_size_px(&snapshot));
-        // XWayland clients follow the same theme and size through XSETTINGS (no-op without a claim).
+        // XWayland clients follow the same theme and size through XSETTINGS (no-op before XWayland runs).
         // The published size is the nominal setting, not a transient shake-to-locate enlargement.
         crate::xwayland_xsettings::publish(
+            state.xwm.as_mut(),
             state.cursors.theme_name(),
             flamewm_api::settings::cursor_size_px(&snapshot).clamp(8, 256),
         );

@@ -271,6 +271,13 @@ for required in './usr/bin/flamedm-switch' './usr/libexec/flamedm/flamedm-fallba
         || fail "FlameDM payload missing from package: $required"
 done
 
+# The packaged compositor must start XWayland without stalling (skips where it cannot run).
+SMOKE_DIR="$(mktemp -d)"
+dpkg-deb -x "$DEB" "$SMOKE_DIR"
+"$ROOT/scripts/check-xwayland-startup" "$SMOKE_DIR/usr/bin/flamewm-wayland" \
+    || fail "XWayland startup check failed; do not ship $DEB"
+rm -rf "$SMOKE_DIR"
+
 printf '\nFLAMEWM-DEB-READY: %s\n' "$DEB"
 printf 'FLAMEWM-DEB-READY: Architecture=%s, checksums=verified, X11 session=present, terminal=present\n' "$ARCH"
 DONE=1

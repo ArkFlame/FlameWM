@@ -1,0 +1,26 @@
+#!/bin/sh
+# Starts the given flamewm-wayland with XWayland in a private sandbox (no seat, no host display) and
+# fails unless XWayland becomes ready without the compositor loop stalling. 0.2.83 shipped a login
+# deadlock that only this kind of run can see. Usage: check-xwayland-startup <flamewm-wayland>
+set -eu
+bin=$(realpath "$1")
+node=/dev/dri/renderD128
+for tool in bwrap dbus-run-session Xwayland; do
+    command -v "$tool" >/dev/null || { echo "check-xwayland-startup: SKIP ($tool missing)"; exit 0; }
+done
+[ -e "$node" ] || { echo "check-xwayland-startup: SKIP ($node missing)"; exit 0; }
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --dev-bind "$node" "$node" \
+    --ro-bind /sys /sys --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs /home \
+    --ro-bind "$bin" /tmp/fwl --clearenv --setenv PATH /usr/bin:/bin --setenv HOME /tmp/h \
+    --setenv XDG_RUNTIME_DIR /tmp/rt --setenv FLAMEWM_WAYLAND_HEADLESS 1 \
+    sh -c 'mkdir -m 700 /tmp/h /tmp/rt; mkdir -m 1777 /tmp/.X11-unix
+           exec timeout 25 dbus-run-session -- /tmp/fwl --backend=winit' >"$log" 2>&1 || :
+if grep -q 'XWayland ready on DISPLAY' "$log" && ! grep -q 'FLAMEWM-STALL' "$log"; then
+    echo "check-xwayland-startup: PASS"
+else
+    tail -30 "$log" >&2
+    echo "check-xwayland-startup: FAIL (XWayland not ready, or the compositor stalled)" >&2
+    exit 1
+fi

@@ -1,3 +1,7 @@
+## 0.2.84
+
+- Fixed: the Wayland session froze on a black screen at login (0.2.83 regression). Setting the cursor theme for XWayland apps made the compositor wait on XWayland while XWayland waited on the compositor. The setting now goes over the connection the window manager already has, and the package build starts XWayland in a sandbox and fails if the compositor stalls.
+
 ## 0.2.83
 
 - Added: an on-screen keyboard (FlameWM Keyboard), also on the lock and login screens.

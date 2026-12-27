@@ -34,7 +34,6 @@ flamewm-profiler = { path = "../flamewm-profiler" }
 flamewm-render-core = { path = "../flamewm-render-core" }
 flamewm-reactor = { path = "../flamewm-reactor" }
 flamewm-session-core = { path = "../flamewm-session-core" }
-flamewm-xsettings = { path = "../flamewm-xsettings" }
 # zwlr-screencopy server side: smithay 0.7 has no screencopy, the wlr protocol bindings do.
 wayland-protocols-wlr = { workspace = true, features = ["server"] }
 wayland-protocols-misc = { workspace = true, features = ["server"] }
