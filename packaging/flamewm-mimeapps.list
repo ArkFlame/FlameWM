@@ -1,4 +1,5 @@
 [Default Applications]
+inode/directory=flamewm-explorer.desktop;
 image/png=flamewm-imageviewer.desktop;
 image/jpeg=flamewm-imageviewer.desktop;
 image/gif=flamewm-imageviewer.desktop;

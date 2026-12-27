@@ -292,7 +292,7 @@ fn is_env_assignment(token: &str) -> bool {
         && chars.all(|rest| rest.is_ascii_alphanumeric() || rest == '_')
 }
 
-fn read_mimeapps() -> Vec<Option<String>> {
+pub(crate) fn read_mimeapps() -> Vec<Option<String>> {
     mimeapps_search_paths()
         .iter()
         .map(|path| read_mimeapps_file(path))

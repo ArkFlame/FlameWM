@@ -161,7 +161,15 @@ pub fn open_target(target: &std::ffi::OsStr) -> FlameResult<()> {
     spawn_with_startup(&mut command, &name, &icon, &wm_class, true, false)
 }
 
-pub(super) fn short_command_output(program: &str, args: &[&std::ffi::OsStr]) -> Option<String> {
+/// Longest wait for `xdg-mime query filetype` on a cache miss. The scout measured 117-187 ms per
+/// run; the old 30 ms budget always expired, so no handler label was ever found.
+const MIME_QUERY_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+pub(super) fn short_command_output(
+    program: &str,
+    args: &[&std::ffi::OsStr],
+    budget: std::time::Duration,
+) -> Option<String> {
     use std::process::Stdio;
     let mut child = Command::new(program)
         .args(args)
@@ -172,7 +180,7 @@ pub(super) fn short_command_output(program: &str, args: &[&std::ffi::OsStr]) -> 
     // Taken while the child is unreaped. The pidfd wakes the probe the moment the child exits; the
     // widening pause only bounds each wait when the kernel gives no pidfd.
     let pidfd = flamewm_api::child_wait::pidfd(&child);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+    let deadline = std::time::Instant::now() + budget;
     let mut pause = std::time::Duration::from_millis(1);
     loop {
         match child.try_wait() {
@@ -230,6 +238,17 @@ fn remember_default(
     defaults.insert(mime, (id, now));
 }
 
+/// Default desktop id for `mime` from the `mimeapps.list` files in XDG order, through the
+/// stamp-cached reader that folder opens already use. The first file that names a default decides.
+fn default_from_mimeapps(mime: &str) -> Option<String> {
+    super::directory_open::read_mimeapps()
+        .iter()
+        .flatten()
+        .map(|text| super::directory_open::default_in_mimeapps(text, mime))
+        .find(|ids| !ids.is_empty())
+        .and_then(|ids| ids.into_iter().next())
+}
+
 pub(super) fn startup_identity_for_target(
     target: &std::ffi::OsStr,
 ) -> Option<(String, String, String)> {
@@ -263,6 +282,7 @@ pub(super) fn startup_identity_for_target(
                     std::ffi::OsStr::new("filetype"),
                     target,
                 ],
+                MIME_QUERY_BUDGET,
             ) else {
                 record_mime_failure(key, now);
                 return None;
@@ -290,15 +310,9 @@ pub(super) fn startup_identity_for_target(
     let desktop_id = if let Some(id) = cached {
         id
     } else {
-        // The lock is released while the query runs: it may spawn a process.
-        let id = short_command_output(
-            "xdg-mime",
-            &[
-                std::ffi::OsStr::new("query"),
-                std::ffi::OsStr::new("default"),
-                std::ffi::OsStr::new(&mime),
-            ],
-        );
+        // Read from the mimeapps files, not spawned: `xdg-mime query default` took 117 ms, and the
+        // open path cannot afford that.
+        let id = default_from_mimeapps(&mime);
         let mut guard = DEFAULTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
