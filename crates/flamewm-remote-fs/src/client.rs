@@ -2,23 +2,23 @@
 //! returns immediately with a receiver. Listings stream in chunks so the first page can render
 //! before the directory is complete.
 
-use crate::Error;
 use crate::cache::ListCache;
 use crate::cancel::Cancel;
-use crate::entry::{Entry, Kind, parse_ls_numeric, parse_ls_stat};
+use crate::entry::{parse_ls_numeric, parse_ls_stat, Entry, Kind};
 use crate::pool::Pool;
 use crate::shell;
 use crate::transport::{
-    ConnKey, MAX_COLLECTED, Proc, ReadEvent, SshConnector, Transport, WriteFail, classify, collect,
-    ensure_private_dir, handshake_bound,
+    classify, collect, ensure_private_dir, handshake_bound, ConnKey, Proc, ReadEvent, SshConnector,
+    Transport, WriteFail, MAX_COLLECTED,
 };
 use crate::url::Url;
+use crate::Error;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -359,13 +359,30 @@ impl RemoteFs {
     /// replaces by accident.
     #[must_use]
     pub fn upload(&self, local: &Path, url: &Url, cancel: &Cancel) -> Receiver<TransferEvent> {
+        self.start_upload(local, url, cancel, true)
+    }
+
+    /// Like [`RemoteFs::upload`], but never replaces: if an entry appears at `url` before the
+    /// commit, the transfer fails with `AlreadyExists` and that entry is left untouched.
+    #[must_use]
+    pub fn upload_new(&self, local: &Path, url: &Url, cancel: &Cancel) -> Receiver<TransferEvent> {
+        self.start_upload(local, url, cancel, false)
+    }
+
+    fn start_upload(
+        &self,
+        local: &Path,
+        url: &Url,
+        cancel: &Cancel,
+        replace: bool,
+    ) -> Receiver<TransferEvent> {
         let (tx, rx) = channel();
         let (local, url, cancel) = (local.to_path_buf(), url.clone(), cancel.clone());
         let _ = self.xfer.send(Box::new(move |sh: &Shared| {
             // Only a completed upload changes the destination listing; a failed or cancelled one
             // leaves it untouched, so skip the cache invalidation (whose generation bump would
             // also discard unrelated in-flight listings).
-            let event = match upload_job(sh, &local, &url, &cancel, &tx) {
+            let event = match upload_job(sh, &local, &url, &cancel, &tx, replace) {
                 Ok(bytes) => {
                     invalidate_both(sh, &url);
                     TransferEvent::Done { bytes }
@@ -987,6 +1004,7 @@ fn upload_job(
     url: &Url,
     cancel: &Cancel,
     tx: &Sender<TransferEvent>,
+    replace: bool,
 ) -> Result<u64, Error> {
     let key = ensure_cancelled(sh, url, cancel)?;
     // Held for the whole upload so idle eviction cannot close the master under the stream.
@@ -1085,10 +1103,12 @@ fn upload_job(
         cleanup();
         return Err(Error::Cancelled);
     }
-    if let Err(e) = sh
-        .transport
-        .run_checked(&key, &shell::commit_atomic(&tmp, &dst), &dst, sh.idle)
-    {
+    let commit = if replace {
+        shell::commit_atomic(&tmp, &dst)
+    } else {
+        shell::commit_no_replace(&tmp, &dst)
+    };
+    if let Err(e) = sh.transport.run_checked(&key, &commit, &dst, sh.idle) {
         cleanup();
         return Err(e);
     }

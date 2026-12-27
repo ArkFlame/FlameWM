@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use std::fs;
 use std::io;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, sync_channel};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, TrySendError};
 
 use flamewm_api::paths::XdgDirs;
 use flamewm_remote_fs::{
@@ -18,7 +18,7 @@ use flamewm_remote_fs::{
 };
 
 use crate::jobs::CancellationToken;
-use crate::{BatchReport, Entry, destination_for};
+use crate::{destination_for, BatchReport, Entry};
 
 /// Names tried before a copy or new folder gives up on finding a free name.
 const MAX_NAMES: usize = 100;
@@ -38,6 +38,9 @@ pub trait RemoteOps {
     /// Starts a download; the receiver ends with `TransferEvent::Done` or `Failed`.
     fn download(&self, url: &Url, local: &Path, cancel: &RemoteCancel) -> Receiver<TransferEvent>;
     fn upload(&self, local: &Path, url: &Url, cancel: &RemoteCancel) -> Receiver<TransferEvent>;
+    /// Like [`RemoteOps::upload`], but never replaces an entry that appears after the caller's probe.
+    fn upload_new(&self, local: &Path, url: &Url, cancel: &RemoteCancel)
+        -> Receiver<TransferEvent>;
     /// Cancels the blocking calls in flight through this ops value. The default is a no-op for
     /// ops values that hold no token (fakes, and the legacy `RemoteFs` impl below).
     ///
@@ -69,6 +72,14 @@ impl RemoteOps for RemoteFs {
     }
     fn upload(&self, local: &Path, url: &Url, cancel: &RemoteCancel) -> Receiver<TransferEvent> {
         RemoteFs::upload(self, local, url, cancel)
+    }
+    fn upload_new(
+        &self,
+        local: &Path,
+        url: &Url,
+        cancel: &RemoteCancel,
+    ) -> Receiver<TransferEvent> {
+        RemoteFs::upload_new(self, local, url, cancel)
     }
 }
 
@@ -149,6 +160,17 @@ impl RemoteOps for CancellableRemoteOps {
             cancel.cancel();
         }
         bridge_cancel(self.token(), cancel, self.fs.upload(local, url, cancel))
+    }
+    fn upload_new(
+        &self,
+        local: &Path,
+        url: &Url,
+        cancel: &RemoteCancel,
+    ) -> Receiver<TransferEvent> {
+        if self.token().is_cancelled() {
+            cancel.cancel();
+        }
+        bridge_cancel(self.token(), cancel, self.fs.upload_new(local, url, cancel))
     }
     fn cancel(&self) {
         self.lock().cancel();
@@ -424,14 +446,14 @@ fn copy_one(
             }
             let target = free_remote_name(fs, folder, name)?;
             match drive(
-                fs.upload(source, &target, &cancel_remote),
+                fs.upload_new(source, &target, &cancel_remote),
                 cancel,
                 &cancel_remote,
                 base,
                 progress,
             ) {
                 Ok(bytes) => Ok(bytes),
-                // The no-replace move refused: an entry appeared after the free-name probe.
+                // The no-replace commit refused: an entry appeared after the free-name probe.
                 Err(Error::AlreadyExists(_)) => Err(CopyError::Refused(
                     "already exists on the remote; not overwritten",
                 )),
@@ -753,13 +775,11 @@ mod tests {
             port: 22,
         });
         assert!(unknown.contains("Not trusted automatically"));
-        assert!(
-            describe(&Error::HostKeyChanged {
-                host: "play".into(),
-                port: 22
-            })
-            .contains("refused")
-        );
+        assert!(describe(&Error::HostKeyChanged {
+            host: "play".into(),
+            port: 22
+        })
+        .contains("refused"));
         let auth = describe(&Error::AuthFailed {
             host: "play".into(),
             password_possible: true,
@@ -901,6 +921,19 @@ mod ops_tests {
             let _ = tx.send(TransferEvent::Done { bytes: len });
             rx
         }
+        fn upload_new(
+            &self,
+            local: &Path,
+            url: &Url,
+            cancel: &RemoteCancel,
+        ) -> Receiver<TransferEvent> {
+            if self.existing.borrow().contains(&url.to_string()) {
+                let (tx, rx) = channel();
+                let _ = tx.send(TransferEvent::Failed(Error::AlreadyExists(url.to_string())));
+                return rx;
+            }
+            self.upload(local, url, cancel)
+        }
     }
 
     fn url(text: &str) -> Url {
@@ -925,11 +958,10 @@ mod ops_tests {
         let parent = url("sftp://u@h/srv");
         let fake = FakeRemote::with(&[parent.join("New Folder")]);
         assert_eq!(new_folder(&fake, &parent).unwrap(), "New Folder 2");
-        assert!(
-            fake.dirs
-                .borrow()
-                .contains(&parent.join("New Folder 2").to_string())
-        );
+        assert!(fake
+            .dirs
+            .borrow()
+            .contains(&parent.join("New Folder 2").to_string()));
     }
 
     #[test]
@@ -987,12 +1019,10 @@ mod ops_tests {
             fake.uploads.borrow().get(&renamed).map(Vec::as_slice),
             Some(&b"hello"[..])
         );
-        assert!(
-            report
-                .first_error
-                .unwrap()
-                .contains("folders cannot be copied")
-        );
+        assert!(report
+            .first_error
+            .unwrap()
+            .contains("folders cannot be copied"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1028,11 +1058,9 @@ mod ops_tests {
             &mut |_| {},
         );
         assert_eq!(report.failed, 1);
-        assert!(
-            report
-                .first_error
-                .unwrap()
-                .contains("between two remote folders")
-        );
+        assert!(report
+            .first_error
+            .unwrap()
+            .contains("between two remote folders"));
     }
 }

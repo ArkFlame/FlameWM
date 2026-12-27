@@ -114,10 +114,18 @@ pub fn remove(path: &str, recursive: bool) -> String {
     )
 }
 
+/// Rename `from` to `to` without replacing anything. The name is claimed first with `set -C`
+/// (`O_EXCL`, which also fails on a dangling symlink or a directory), so an entry created in the
+/// gap cannot be clobbered. The claim is our own empty placeholder, which `mv -f` then replaces;
+/// it is removed again if the move fails. `mv` without `-T` is safe here because `to` is already a
+/// regular file we created, and `-T` is GNU-only.
 #[must_use]
 pub fn rename(from: &str, to: &str) -> String {
     let (f, t) = (path_arg(from), path_arg(to));
-    format!("if [ -e {t} ] || [ -L {t} ]; then exit 17; fi; LC_ALL=C mv -- {f} {t}")
+    format!(
+        "(set -C; : > {t}) 2>/dev/null || exit 17; \
+         LC_ALL=C mv -f -- {f} {t} || {{ rm -f -- {t}; exit 1; }}"
+    )
 }
 
 #[must_use]
@@ -154,9 +162,48 @@ pub fn commit_atomic(tmp: &str, dst: &str) -> String {
     )
 }
 
+/// Move a fully streamed `tmp` to `dst` only if nothing exists at `dst`. The name is claimed with
+/// `set -C` before the move, so a file created after the caller's free-name probe is refused with
+/// exit 17 (`exists`) and left untouched. Only our own empty placeholder is ever replaced, and it
+/// is removed again if the move fails. Use [`commit_atomic`] for edit saves, which must replace.
+#[must_use]
+pub fn commit_no_replace(tmp: &str, dst: &str) -> String {
+    let (t, d) = (path_arg(tmp), path_arg(dst));
+    format!(
+        "(set -C; : > {d}) 2>/dev/null || exit 17; \
+         chmod +rw -- {t} 2>/dev/null; \
+         LC_ALL=C mv -f -- {t} {d} || {{ rm -f -- {d}; exit 1; }}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_replace_commit_claims_the_name_before_moving() {
+        let cmd = commit_no_replace("/srv/a.part", "/srv/a");
+        let claim = cmd.find("set -C").expect("claim");
+        let mv = cmd.find("mv -f -- ").expect("move");
+        assert!(claim < mv, "{cmd}");
+        assert!(
+            cmd.starts_with("(set -C; : > '/srv/a') 2>/dev/null || exit 17;"),
+            "{cmd}"
+        );
+        assert!(
+            !cmd.contains("[ -e") && !cmd.contains("-d '/srv/a'"),
+            "{cmd}"
+        );
+    }
+
+    #[test]
+    fn rename_claims_the_target_before_moving() {
+        let cmd = rename("/srv/a", "/srv/b");
+        let claim = cmd.find("(set -C; : > '/srv/b')").expect("claim");
+        let mv = cmd.find("mv -f -- '/srv/a' '/srv/b'").expect("move");
+        assert!(claim < mv, "{cmd}");
+        assert!(!cmd.contains("[ -e") && !cmd.contains("mv -- "), "{cmd}");
+    }
 
     #[test]
     fn quoting_survives_apostrophes_and_spaces() {
