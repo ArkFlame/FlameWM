@@ -1386,6 +1386,11 @@ pub fn spawn_xwayland(
                 // X root is physical-sized. Re-send the output so the client sees the scaled logical size.
                 state.xwayland_client = Some(wm_client.clone());
                 state.sync_xwayland_client_scale();
+                // XWayland is a child of the boosted compositor, but its early threads were created before
+                // any boost could reach them. Raise them so input and paint run at the compositor's nice.
+                for pid in flamewm_integrations_linux::realtime::child_pids_named("Xwayland") {
+                    flamewm_integrations_linux::realtime::boost_process_threads(pid);
+                }
                 match X11Wm::start_wm(wm_handle.clone(), x11_socket, wm_client.clone()) {
                     Ok(wm) => state.xwayland_ready(wm, display_number),
                     Err(error) => state.xwayland_unavailable(error),

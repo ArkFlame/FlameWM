@@ -296,6 +296,7 @@ pub(crate) fn handle_surface(
             // Start the compositor band probe at press (worker thread, never awaited here). Cached, in
             // flight or inside backoff, this returns at once; the answer is picked up on a later change.
             state.marquee.ensure_capable();
+            state.marquee.note_press();
             set_selection_overlay(document, state, None)?;
             sync_selection_visuals(document, state)?;
         }

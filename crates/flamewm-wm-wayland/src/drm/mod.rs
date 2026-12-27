@@ -3170,8 +3170,8 @@ impl Drm {
             || veil_changed
             || veil_stale
             || state.snap_preview.scrub_owed()
-            // The rubber band is spliced over its cached slice (`render::ring_plan`). Only a band that
-            // appears where the cached scene has no slice needs the full build.
+            // The rubber band is spliced over its cached slice (`render::ring_plan`), hidden or shown.
+            // Only a scene with no recorded band slot needs the full build.
             || self.scene.as_ref().is_some_and(|scene| {
                 render::ring_plan(&scene.ring, render::ring_key(state)) == render::RingPlan::Full
             });
@@ -3705,6 +3705,7 @@ impl Drm {
                         scene.cursor_len,
                         &mut scene.ring,
                         &mut scene.runs,
+                        &mut scene.samplers,
                         replacement,
                         ring_now,
                     );
@@ -3767,6 +3768,7 @@ impl Drm {
                     cursor_len,
                 );
                 state.game_note_full(started);
+                let ring = built.scene_ring(cursor_len, render::ring_key(state));
                 SceneCache {
                     elements,
                     cursor_len,
@@ -3787,10 +3789,7 @@ impl Drm {
                     veil_stamp: drm_blue_light_stamp(state),
                     generation: Cell::new(state.stamp_generation()),
                     model_revision: Cell::new(state.model.revision()),
-                    ring: render::SceneRing {
-                        span: render::relative_span(built.ring, cursor_len),
-                        key: render::ring_key(state),
-                    },
+                    ring,
                 }
             }
         };

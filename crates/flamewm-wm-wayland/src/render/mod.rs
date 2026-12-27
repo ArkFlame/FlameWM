@@ -781,8 +781,9 @@ pub(crate) enum SamplerOwner {
     Unknown,
 }
 
-/// One recorded backdrop sampler: who owns it, where its elements start in the built list (absolute
-/// index, `None` when a capture-built site recorded only a rect), and the physical rect it samples.
+/// One recorded backdrop sampler: who owns it, where its elements start in the built list (relative to the
+/// end of the cursor slice, like [`ClientRun`]; `None` when a capture-built site recorded only a rect), and
+/// the physical rect it samples.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SceneSampler {
     pub(crate) owner: SamplerOwner,
@@ -805,9 +806,27 @@ pub(crate) struct SceneRuns {
     /// `ClientRun`), so a cursor-only paint that swaps a cursor slice of another length keeps them
     /// aligned with `absolute_run`.
     cursor_len: usize,
-    /// Absolute index range of the rubber band's elements. Empty when no band was emitted (hidden,
-    /// locked, or no desktop slot in this walk).
-    pub(crate) ring: std::ops::Range<usize>,
+    /// Absolute index range of the rubber band's slot: the band's elements when one was emitted, else an
+    /// empty range at the point it would take (hidden or locked). `None` when the walk placed no slot.
+    pub(crate) ring: Option<std::ops::Range<usize>>,
+}
+
+impl SceneRuns {
+    /// The band slice this walk recorded, relative to the cursor slice, as a cached scene keeps it.
+    /// A hidden walk still yields a placed slot, so the band can splice in later.
+    pub(crate) fn scene_ring(&self, cursor_len: usize, key: Option<RingKey>) -> SceneRing {
+        match &self.ring {
+            Some(slot) => SceneRing {
+                span: relative_span(slot.clone(), cursor_len),
+                key,
+                placed: true,
+            },
+            None => SceneRing {
+                key,
+                ..SceneRing::default()
+            },
+        }
+    }
 }
 
 thread_local! {
@@ -818,7 +837,7 @@ thread_local! {
 fn note_ring(start: usize, end: usize) {
     SCENE_RUNS.with(|slot| {
         if let Some(recorded) = slot.borrow_mut().as_mut() {
-            recorded.ring = start..end;
+            recorded.ring = Some(start..end);
         }
     });
 }
@@ -891,11 +910,14 @@ pub(crate) struct RingKey {
 }
 
 /// The rubber band's slice of a cached scene. `span` is stored relative to the end of the cursor slice,
-/// like [`ClientRun`]; it is empty when no band element was built. `key` is `None` while hidden.
+/// like [`ClientRun`]; it is empty when no band element was built, and then its start is the slot the
+/// band takes when it appears. `placed` is true once a walk recorded that slot; only a default ring is
+/// unplaced. `key` is `None` while hidden.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SceneRing {
     pub(crate) span: std::ops::Range<usize>,
     pub(crate) key: Option<RingKey>,
+    pub(crate) placed: bool,
 }
 
 /// What a cached scene needs for the band as it is now.
@@ -933,12 +955,13 @@ pub(crate) fn ring_elements(state: &State, renderer: &mut GlowRenderer) -> Vec<E
 }
 
 /// The plan for a cached scene's band slice given the band now. Equal keys keep the slice. A change
-/// with a slice to replace, or a band that is going away, splices. A band appearing without a slice
-/// needs a full build, because only the walk knows where the desktop layer starts.
+/// splices into the placed slot, whether that slot holds a drawn band or is empty (a band that was
+/// hidden, or is now hidden). Only an unplaced ring, which no walk recorded, needs a full build,
+/// because only the walk knows where the desktop layer starts.
 pub(crate) fn ring_plan(cached: &SceneRing, now: Option<RingKey>) -> RingPlan {
     if cached.key == now {
         RingPlan::Keep
-    } else if now.is_none() || !cached.span.is_empty() {
+    } else if cached.placed || now.is_none() {
         RingPlan::Splice
     } else {
         RingPlan::Full
@@ -955,13 +978,14 @@ pub(crate) fn relative_span(
 
 /// Replaces the band slice of a cached list with `replacement` in place. The prefix (cursor and
 /// everything before the band) and the suffix keep their elements and so their element `Id`s. Runs
-/// that start at or after the band's end move by the change in length. `ring.span` and `ring.key`
-/// are updated to match.
+/// and sampler element indices at or after the band's end move by the change in length, because they
+/// are stored relative to the cursor slice like the band span. `ring` is updated to match and is placed.
 pub(crate) fn splice_ring<T>(
     elements: &mut Vec<T>,
     cursor_len: usize,
     ring: &mut SceneRing,
     runs: &mut [ClientRun],
+    samplers: &mut [SceneSampler],
     replacement: Vec<T>,
     now: Option<RingKey>,
 ) {
@@ -969,15 +993,22 @@ pub(crate) fn splice_ring<T>(
     debug_assert!(old.end <= elements.len(), "band slice past the cached list");
     let new_len = replacement.len();
     let grown = new_len as isize - old.len() as isize;
+    let end = ring.span.end;
     elements.splice(old, replacement).for_each(drop);
     if grown != 0 {
-        for run in runs.iter_mut().filter(|run| run.start >= ring.span.end) {
+        for run in runs.iter_mut().filter(|run| run.start >= end) {
             run.start = shift_offset(run.start, grown);
             run.end = shift_offset(run.end, grown);
+        }
+        for sampler in samplers.iter_mut() {
+            if let Some(element) = sampler.element.filter(|element| *element >= end) {
+                sampler.element = Some(shift_offset(element, grown));
+            }
         }
     }
     ring.span = ring.span.start..ring.span.start + new_len;
     ring.key = now;
+    ring.placed = true;
 }
 
 fn shift_offset(value: usize, delta: isize) -> usize {
@@ -1682,21 +1713,26 @@ fn scene_elements_with(
             // above the wallpaper and icons and below every window, panel and popup).
             // A backdrop capture never carries the band: the blurred desktop under a window then
             // does not change when the band moves, so a move never has to recapture backdrops.
-            let mut marquee_pending = !capture
+            // Every walk records the band's slot, shown or not, so a band that appears later splices
+            // into this scene (`ring_plan`) instead of forcing a full build. Only a shown band emits.
+            let marquee_shown = !capture
                 && marquee_in_scene(state.desktop_marquee.is_visible(), state.session_locked);
-            let marquee_elements = |renderer: &mut GlowRenderer, out: &mut Vec<Elem>| {
+            let place_marquee = |renderer: &mut GlowRenderer, out: &mut Vec<Elem>| {
                 let start = out.len();
-                out.extend(state.desktop_marquee.elements(
-                    renderer,
-                    scale,
-                    crate::marquee::desktop_origin(state),
-                ));
+                if marquee_shown {
+                    out.extend(state.desktop_marquee.elements(
+                        renderer,
+                        scale,
+                        crate::marquee::desktop_origin(state),
+                    ));
+                }
                 note_ring(start, out.len());
             };
+            let mut slot_pending = true;
             let mut append = |item: SceneItem| {
-                if marquee_pending && marquee_slot_at(&item, state) {
-                    marquee_pending = false;
-                    marquee_elements(renderer, out);
+                if slot_pending && marquee_slot_at(&item, state) {
+                    slot_pending = false;
+                    place_marquee(renderer, out);
                 }
                 match item {
                     SceneItem::Layer { surface, origin } => {
@@ -2034,8 +2070,8 @@ fn scene_elements_with(
             drop(append);
             // No desktop item came after the last window: the held popup tiles sit at the bottom.
             out.append(&mut *popup_tiles);
-            if marquee_pending {
-                marquee_elements(renderer, out);
+            if slot_pending {
+                place_marquee(renderer, out);
             }
         });
     });
@@ -2252,7 +2288,7 @@ fn render_into(
                         && cache.cursor_len <= cache.elements.len()
                         && state.dump.is_none()
                         && state.screencopy_pending.is_empty()
-                        // A band that appeared since the list was built has no slot in it: full build.
+                        // A cache with no band slot recorded has nowhere to splice the band: full build.
                         && ring_plan(&cache.ring, ring_key(state)) != RingPlan::Full
                 });
                 // The sweep walks every tracked surface, so it runs only when the scene is really
@@ -2270,6 +2306,7 @@ fn render_into(
                             &mut cache.elements,
                             cache.cursor_len,
                             &mut cache.ring,
+                            &mut [],
                             &mut [],
                             replacement,
                             ring_now,
@@ -2309,10 +2346,7 @@ fn render_into(
                         &mut elements,
                         cursor_len,
                     );
-                    let ring = SceneRing {
-                        span: relative_span(built.ring, cursor_len),
-                        key: ring_key(state),
-                    };
+                    let ring = built.scene_ring(cursor_len, ring_key(state));
                     (
                         elements,
                         Some((
@@ -3442,8 +3476,8 @@ mod client_run_tests {
 #[cfg(test)]
 mod ring_slice_tests {
     use super::{
-        ClientRun, RingKey, RingPlan, SCENE_RUNS, SceneRing, SceneRuns, absolute_run, note_ring,
-        relative_span, ring_plan, splice_ring,
+        ClientRun, RingKey, RingPlan, SCENE_RUNS, SamplerOwner, SceneRing, SceneRuns, SceneSampler,
+        absolute_run, note_ring, relative_span, ring_plan, splice_ring,
     };
     use crate::model::Rect;
 
@@ -3462,12 +3496,21 @@ mod ring_slice_tests {
     }
 
     #[test]
-    fn a_hidden_band_records_an_empty_span() {
-        // Nothing noted (hidden or locked: the walk never reaches the band) leaves the default span.
+    fn a_hidden_band_records_an_empty_slot_at_its_place() {
+        // The walk reaches the desktop layer with the band hidden: it records the slot, empty.
         SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
+        note_ring(5, 5);
         let recorded = SCENE_RUNS.with(|slot| slot.borrow_mut().take()).unwrap();
-        assert_eq!(recorded.ring.len(), 0);
-        assert_eq!(SceneRing::default().key, None);
+        assert_eq!(recorded.ring, Some(5..5));
+        let ring = recorded.scene_ring(2, None);
+        assert!(ring.placed);
+        assert_eq!(ring.span, 3..3, "relative to the cursor slice");
+        assert_eq!(ring.key, None);
+        // A walk that placed no slot yields an unplaced ring, which needs a full build later.
+        assert_eq!(
+            SceneRuns::default().scene_ring(2, None),
+            SceneRing::default()
+        );
     }
 
     #[test]
@@ -3475,7 +3518,7 @@ mod ring_slice_tests {
         SCENE_RUNS.with(|slot| *slot.borrow_mut() = Some(SceneRuns::default()));
         note_ring(4, 6);
         let recorded = SCENE_RUNS.with(|slot| slot.borrow_mut().take()).unwrap();
-        assert_eq!(recorded.ring, 4..6);
+        assert_eq!(recorded.ring, Some(4..6));
         // Outside a recording a note is dropped, so a capture never writes a stale span.
         note_ring(9, 12);
         assert!(SCENE_RUNS.with(|slot| slot.borrow().is_none()));
@@ -3486,6 +3529,7 @@ mod ring_slice_tests {
         let cached = SceneRing {
             span: 0..3,
             key: key(BAND),
+            placed: true,
         };
         assert_eq!(ring_plan(&cached, key(BAND)), RingPlan::Keep);
         let moved = Rect { x: 15, ..BAND };
@@ -3494,7 +3538,23 @@ mod ring_slice_tests {
     }
 
     #[test]
-    fn a_band_that_appears_without_a_slot_needs_a_full_build() {
+    fn a_hidden_slot_splices_the_band_in_on_its_first_show() {
+        // The cached scene was built with the band hidden: its empty slot takes the band on show.
+        let hidden = SceneRing {
+            span: 3..3,
+            key: None,
+            placed: true,
+        };
+        assert_eq!(
+            ring_plan(&hidden, key(BAND)),
+            RingPlan::Splice,
+            "first show"
+        );
+        assert_eq!(ring_plan(&hidden, None), RingPlan::Keep);
+    }
+
+    #[test]
+    fn a_band_with_no_recorded_slot_needs_a_full_build() {
         let none = SceneRing::default();
         assert_eq!(ring_plan(&none, key(BAND)), RingPlan::Full);
         assert_eq!(ring_plan(&none, None), RingPlan::Keep);
@@ -3507,6 +3567,7 @@ mod ring_slice_tests {
         let mut ring = SceneRing {
             span: relative_span(2..5, 2),
             key: key(BAND),
+            placed: true,
         };
         let mut runs = [ClientRun {
             id: 7,
@@ -3521,6 +3582,7 @@ mod ring_slice_tests {
             2,
             &mut ring,
             &mut runs,
+            &mut [],
             vec![30, 31],
             key(BAND),
         );
@@ -3535,6 +3597,7 @@ mod ring_slice_tests {
             2,
             &mut ring,
             &mut runs,
+            &mut [],
             vec![40, 41, 42, 43],
             key(BAND),
         );
@@ -3547,6 +3610,7 @@ mod ring_slice_tests {
             2,
             &mut ring,
             &mut runs,
+            &mut [],
             vec![50, 51, 52, 53],
             key(BAND),
         );
@@ -3556,21 +3620,75 @@ mod ring_slice_tests {
     }
 
     #[test]
+    fn a_first_show_splice_into_an_empty_slot_shifts_later_runs_and_samplers() {
+        // Cursor 1,2 · hidden band slot at 2 · window 20..24 (run relative 0..4, sampler at its first element).
+        let mut elements = vec![1, 2, 20, 21, 22, 23];
+        let mut ring = SceneRing {
+            span: relative_span(2..2, 2),
+            key: None,
+            placed: true,
+        };
+        let mut runs = [ClientRun {
+            id: 7,
+            start: 0,
+            end: 4,
+        }];
+        let sampler_rect: smithay::utils::Rectangle<i32, smithay::utils::Physical> =
+            smithay::utils::Rectangle::new((0, 0).into(), (1, 1).into());
+        let mut samplers = [SceneSampler {
+            owner: SamplerOwner::Unknown,
+            element: Some(0),
+            rect: sampler_rect,
+        }];
+        splice_ring(
+            &mut elements,
+            2,
+            &mut ring,
+            &mut runs,
+            &mut samplers,
+            vec![30, 31, 32],
+            key(BAND),
+        );
+        assert_eq!(elements, vec![1, 2, 30, 31, 32, 20, 21, 22, 23]);
+        assert_eq!(ring.span, 0..3);
+        assert!(ring.placed);
+        assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
+        assert_eq!(
+            samplers[0].element,
+            Some(3),
+            "the sampler moves with the window"
+        );
+    }
+
+    #[test]
     fn a_hide_splices_the_band_out_and_a_later_run_follows_it() {
         let mut elements = vec![1, 2, 10, 11, 12, 20, 21, 22, 23];
         let mut ring = SceneRing {
             span: relative_span(2..5, 2),
             key: key(BAND),
+            placed: true,
         };
         let mut runs = [ClientRun {
             id: 7,
             start: 3,
             end: 7,
         }];
-        splice_ring(&mut elements, 2, &mut ring, &mut runs, Vec::new(), None);
+        splice_ring(
+            &mut elements,
+            2,
+            &mut ring,
+            &mut runs,
+            &mut [],
+            Vec::new(),
+            None,
+        );
         assert_eq!(elements, vec![1, 2, 20, 21, 22, 23]);
         assert_eq!(ring.span.len(), 0);
         assert_eq!(ring.key, None);
+        assert!(
+            ring.placed,
+            "the hidden slot stays placed for the next show"
+        );
         assert_eq!(&elements[absolute_run(runs[0], 2)], &[20, 21, 22, 23]);
     }
 
@@ -3581,8 +3699,17 @@ mod ring_slice_tests {
         let mut ring = SceneRing {
             span: relative_span(2..5, 2),
             key: key(BAND),
+            placed: true,
         };
-        splice_ring(&mut elements, 3, &mut ring, &mut [], vec![30], key(BAND));
+        splice_ring(
+            &mut elements,
+            3,
+            &mut ring,
+            &mut [],
+            &mut [],
+            vec![30],
+            key(BAND),
+        );
         assert_eq!(elements, vec![1, 2, 3, 30, 20]);
     }
 }

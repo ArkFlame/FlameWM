@@ -5,7 +5,7 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -60,7 +60,17 @@ fn wait_fd(fd: &OwnedFd, timeout: Duration) -> Result<bool, String> {
 
 impl Component {
     fn launch(&mut self, display: u32, socket: &str, ready: &Readiness) -> Result<(), String> {
-        let mut command = Command::new(&self.program);
+        // Resolved first: `session_scope` wraps only an absolute executable path. The wrapper puts the
+        // shell and desktop in `session.slice` (CPUWeight=200) as the supervisor does; nice alone cannot
+        // win against another login session's scope, which has its own CPU weight.
+        let program = if self.program.contains('/') {
+            PathBuf::from(&self.program)
+        } else {
+            flamewm_api::paths::find_in_path(&self.program)
+                .unwrap_or_else(|| PathBuf::from(&self.program))
+        };
+        let mut command =
+            flamewm_session_core::session_scope::component_command(program.as_os_str());
         command
             .stdin(Stdio::null())
             .env("DISPLAY", format!(":{display}"))
@@ -74,7 +84,11 @@ impl Component {
         // The shell inherits this, so its shortcut and button launches still find the Wayland socket.
         export_wayland_socket(&mut command, socket);
         ready.configure(&mut command);
-        let mut child = flamewm_integrations_linux::realtime::spawn_user_program(&mut command)
+        // Not `spawn_user_program`: the shell and desktop keep the boost they inherit from the compositor,
+        // which is boosted when it forks them. A reset here would put them at nice 0 and leave their
+        // start-up boost to a RealtimeKit or direct call that is refused under load.
+        let mut child = command
+            .spawn()
             .map_err(|error| format!("start {}: {error}", self.program))?;
         let fd = match pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) {
             Ok(fd) => fd,

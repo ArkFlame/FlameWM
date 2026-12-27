@@ -10,6 +10,8 @@
 //! and its own `RLIMIT_RTTIME` watchdog, and the priority is low, so a runaway thread cannot starve
 //! the machine. Children are not boosted: [`reset_child_priority`] puts every launched program back
 //! at nice 0 and `oom_score_adj` 0 before `exec`. Only the shell keeps the boost and the OOM shield.
+//! The shell and desktop components and XWayland are the exception: the compositor starts them
+//! without a reset, so they inherit its boost, and [`boost_process_threads`] raises XWayland's threads.
 
 use std::io;
 use std::time::Duration;
@@ -304,6 +306,67 @@ pub fn nice_from_stat(stat: &str) -> Option<i32> {
     let after_comm = &stat[stat.rfind(')')? + 1..];
     // Token 0 after `)` is the state (field 3), so `nice` (field 19) is token 16.
     after_comm.split_whitespace().nth(16)?.parse().ok()
+}
+
+/// The scheduling policy (field 41) of a `/proc/<pid>/stat` line. `0` is `SCHED_OTHER`.
+#[must_use]
+pub fn policy_from_stat(stat: &str) -> Option<u32> {
+    let after_comm = &stat[stat.rfind(')')? + 1..];
+    // Token 0 after `)` is field 3, so the policy (field 41) is token 38.
+    after_comm.split_whitespace().nth(38)?.parse().ok()
+}
+
+/// Raises every `SCHED_OTHER` thread of `pid` running at a higher nice value than [`SHELL_NICE`].
+/// Real-time and idle threads are left alone. Returns how many threads were raised. Lowering nice
+/// needs only the soft `RLIMIT_NICE`, which the user already holds, so a refusal is skipped.
+pub fn boost_process_threads(pid: u32) -> usize {
+    if !can_reach_nice(SHELL_NICE, soft_nice_limit()) {
+        return 0;
+    }
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return 0;
+    };
+    let mut raised = 0;
+    for task in tasks.flatten() {
+        let Some(tid) = task
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else {
+            continue;
+        };
+        let ordinary = policy_from_stat(&stat) == Some(0);
+        let above_boost = nice_from_stat(&stat).is_some_and(|nice| nice > SHELL_NICE);
+        if ordinary && above_boost && setpriority_process(Some(tid), SHELL_NICE).is_ok() {
+            raised += 1;
+        }
+    }
+    raised
+}
+
+/// Pids of this process's direct children whose command name is `comm`, found through `/proc`.
+#[must_use]
+pub fn child_pids_named(comm: &str) -> Vec<u32> {
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            let open = stat.find('(')?;
+            let close = stat.rfind(')')?;
+            // Token 1 after `)` is the parent pid (field 4).
+            let parent: u32 = stat[close + 1..].split_whitespace().nth(1)?.parse().ok()?;
+            (parent == me && &stat[open + 1..close] == comm).then_some(pid)
+        })
+        .collect()
 }
 
 /// Spawns a user-facing program at default priority. Use for apps the user launched from a shell

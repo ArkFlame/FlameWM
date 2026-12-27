@@ -603,7 +603,6 @@ impl State {
         // pointer in its client rect before any other rule judges the point. Nothing captured is a
         // single thread-local check.
         let location = self.capture_clamped(location);
-        let unconstrained = constrained.is_none();
         let confined = constrained
             .filter(|(_, motion)| *motion == MotionConstraint::Confined)
             .map(|(surface, _)| surface);
@@ -625,13 +624,6 @@ impl State {
         // A window held at an outer edge may cross to the neighbouring desktop. The arrival point
         // replaces the sampled one, so this motion does not move the window twice.
         let location = self.desktop_edge_sample().unwrap_or(location);
-        // A bare pointer pushing onto an outer edge switches desktop after its delay (KWin's screen
-        // edges). A confined pointer never does: the constraint owns where it may go.
-        let location = if unconstrained {
-            self.pointer_edge_motion(location).unwrap_or(location)
-        } else {
-            location
-        };
         // Set when a live resize grab changed the rect, the one grab outcome that still needs the
         // generic scene repaint below; a move grab requests its own paint only when something moved.
         let mut resize_scene = false;

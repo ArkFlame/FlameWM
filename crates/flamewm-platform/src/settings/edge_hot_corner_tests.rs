@@ -54,6 +54,23 @@ fn default_hot_corner_and_edge_snap_values_are_not_written() {
     assert!(!text.contains("edgeSnap."));
 }
 
+/// `desktopEdge.*` was retired with the bare-pointer desktop switch. Files that still hold those
+/// lines must load and validate, the lines kept as unknown keys rather than rejected.
+#[test]
+fn retired_desktop_edge_keys_still_load_as_unknown_keys() {
+    let parsed = load("revision=2\ndesktopEdge.pointerSwitch=0\ndesktopEdge.delayMs=200\n")
+        .expect("a file with retired desktopEdge keys loads");
+    assert!(
+        parsed
+            .unknown_keys
+            .contains_key("desktopEdge.pointerSwitch")
+    );
+    assert!(parsed.unknown_keys.contains_key("desktopEdge.delayMs"));
+    parsed
+        .validate()
+        .expect("retired keys do not fail validation");
+}
+
 #[test]
 fn unknown_hot_corner_action_is_rejected() {
     let error = load("revision=2\nhotCorner.topLeft=explode\n").expect_err("bad action");

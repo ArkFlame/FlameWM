@@ -1,5 +1,12 @@
 ## Unreleased
 
+## 0.2.82
+
+- Changed: pushing the pointer against a screen edge switches workspace only while a window is being dragged.
+- Fixed: a window dragged across a screen edge arrives on the far monitor.
+- Fixed: the desktop selection rectangle starts without rebuilding the whole screen.
+- Fixed: the Start menu and desktop keep their priority when the machine is busy.
+
 ## 0.2.81
 
 - Changed: the lock screen and login screen follow the SDDM Breeze layout.

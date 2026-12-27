@@ -287,6 +287,43 @@ pub fn arrival_point(x: i32, y: i32, area: Area, side: DragEdge, frame_height: i
     (arrival_x, arrival_y)
 }
 
+/// How far inside the far outer edge a crossing lands the pointer, in pixels.
+pub const FAR_EDGE_OFFSET_PX: i32 = 2;
+
+/// Where the pointer lands after crossing `side` at `pointer`: [`FAR_EDGE_OFFSET_PX`] inside the far
+/// outer edge of the outputs that hold the same row (horizontal crossings) or column (vertical
+/// crossings). The other coordinate is kept. With no output on that line the pointer stays put.
+/// A dragged window uses this to arrive on the far monitor of the layout.
+#[must_use]
+pub fn far_edge_arrival(
+    side: DragEdge,
+    pointer: (i32, i32),
+    outputs: impl IntoIterator<Item = Area>,
+) -> (i32, i32) {
+    let (x, y) = pointer;
+    let outputs = outputs.into_iter();
+    let row = |area: &Area| y >= area.y && y < area.bottom();
+    let column = |area: &Area| x >= area.x && x < area.right();
+    match side {
+        DragEdge::Left => {
+            let far = outputs.filter(row).map(Area::right).max();
+            (far.map_or(x, |right| right - 1 - FAR_EDGE_OFFSET_PX), y)
+        }
+        DragEdge::Right => {
+            let far = outputs.filter(row).map(|area| area.x).min();
+            (far.map_or(x, |left| left + FAR_EDGE_OFFSET_PX), y)
+        }
+        DragEdge::Top => {
+            let far = outputs.filter(column).map(Area::bottom).max();
+            (x, far.map_or(y, |bottom| bottom - 1 - FAR_EDGE_OFFSET_PX))
+        }
+        DragEdge::Bottom => {
+            let far = outputs.filter(column).map(|area| area.y).min();
+            (x, far.map_or(y, |top| top + FAR_EDGE_OFFSET_PX))
+        }
+    }
+}
+
 /// Dwell step: `previous` carries the pending edge for `client`. Returns the new state and whether
 /// the dwell has completed. Changing client or edge restarts it. Positions are not reported here,
 /// so the [`DRAG_EDGE_RESET_PX`] distance rule does not apply; use [`drag_edge_ready_at`] for that.
@@ -621,6 +658,45 @@ mod tests {
         assert_eq!(
             arrival_point(2000, 767, HDMI, DragEdge::Bottom, 200),
             (2000, DRAG_EDGE_INSET_PX)
+        );
+    }
+
+    #[test]
+    fn far_edge_arrival_lands_inside_the_far_outer_edge_for_each_side() {
+        let layout = [Area::new(0, 0, 1000, 800), Area::new(1000, 0, 800, 500)];
+        // Row 300 spans both monitors, so the far right is the short monitor's right edge.
+        assert_eq!(
+            far_edge_arrival(DragEdge::Left, (0, 300), layout),
+            (1800 - 1 - 2, 300)
+        );
+        // Row 600 is only on the tall monitor.
+        assert_eq!(
+            far_edge_arrival(DragEdge::Left, (0, 600), layout),
+            (1000 - 1 - 2, 600)
+        );
+        assert_eq!(
+            far_edge_arrival(DragEdge::Right, (1799, 300), layout),
+            (2, 300)
+        );
+        assert_eq!(
+            far_edge_arrival(DragEdge::Top, (500, 0), layout),
+            (500, 800 - 1 - 2)
+        );
+        assert_eq!(
+            far_edge_arrival(DragEdge::Bottom, (500, 799), layout),
+            (500, 2)
+        );
+    }
+
+    #[test]
+    fn far_edge_arrival_from_a_shorter_monitor_bottom_lands_on_its_column_top() {
+        // Crossing down from the short monitor's bottom row (y 499) lands at the top of the column
+        // that holds the pointer, 2 px in, keeping x.
+        let tall = Area::new(0, 0, 1000, 800);
+        let short = Area::new(1000, 0, 800, 500);
+        assert_eq!(
+            far_edge_arrival(DragEdge::Bottom, (1200, 499), [tall, short]),
+            (1200, 2)
         );
     }
 }

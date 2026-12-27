@@ -8,7 +8,6 @@ use flamewm_api::settings::{SettingValue, SettingsSnapshot, setting_bool};
 use flamewm_platform::settings::HotCornerAction;
 use flamewm_window_core::dock_reserve::{ReserveEdge, dock_reserve_from_snapshot};
 use flamewm_window_core::hot_corner::{Corner, corner_index, hot_corners_from_snapshot};
-use flamewm_window_core::pointer_edge::PointerEdgeSettings;
 
 const DEFAULT_SNAP_PREVIEW_ENABLED: bool = true;
 const DEFAULT_FOCUS_FOLLOWS_MOUSE: bool = false;
@@ -36,10 +35,6 @@ static HOT_CORNERS: std::sync::Mutex<[HotCornerAction; 4]> =
 
 /// `dock.*`: the edge and thickness the Dock cuts from the work area; `None` while it is hidden.
 static DOCK_RESERVE: std::sync::Mutex<Option<(ReserveEdge, i32)>> = std::sync::Mutex::new(None);
-
-/// `desktopEdge.*`: a pointer push onto an outer screen edge switches desktop.
-static POINTER_EDGE: std::sync::Mutex<PointerEdgeSettings> =
-    std::sync::Mutex::new(PointerEdgeSettings::DEFAULT);
 
 /// True when any `hotCorner.*` has an action. Derived from `HOT_CORNERS` at sync time so the
 /// per-turn gate reads one atomic instead of locking and scanning the array.
@@ -173,13 +168,6 @@ pub(crate) fn hot_corners_enabled() -> bool {
     HOT_CORNERS_ENABLED.load(Ordering::Relaxed)
 }
 
-/// `desktopEdge.*` as last synced; the defaults until the first sync.
-pub(crate) fn pointer_edge_settings() -> PointerEdgeSettings {
-    POINTER_EDGE
-        .lock()
-        .map_or(PointerEdgeSettings::DEFAULT, |settings| *settings)
-}
-
 /// Pure mapping from a settings snapshot to `windowShadows`; missing or ill-typed keeps off.
 fn window_shadows_from_snapshot(snapshot: &SettingsSnapshot) -> bool {
     setting_bool(snapshot, "windowShadows", DEFAULT_WINDOW_SHADOWS)
@@ -213,9 +201,6 @@ pub(crate) fn sync(snapshot: &SettingsSnapshot) {
     }
     if let Ok(mut reserve) = DOCK_RESERVE.lock() {
         *reserve = dock_reserve_from_snapshot(snapshot);
-    }
-    if let Ok(mut edge) = POINTER_EDGE.lock() {
-        *edge = PointerEdgeSettings::from_snapshot(snapshot);
     }
     FOCUS_FOLLOWS_MOUSE.store(focus_follows_mouse, Ordering::Relaxed);
     SHOW_CONTENT_WHILE_DRAGGING.store(show_content_from_snapshot(snapshot), Ordering::Relaxed);

@@ -393,12 +393,8 @@ impl<C: Connection> Wm<'_, C> {
             .is_some_and(|state| {
                 state.placement.mode == crate::frame::model::PlacementMode::Fullscreen
             });
-        let corners = live_settings::hot_corners_enabled()
-            && super::hot_corner::corner_sampling_allowed(fullscreen);
-        // A pointer-edge push owes the same samples, unless a move, resize or fullscreen holds it.
-        let edges =
-            live_settings::pointer_edge_settings().enabled && !self.pointer_edge_suspended();
-        corners || edges
+        live_settings::hot_corners_enabled()
+            && super::hot_corner::corner_sampling_allowed(fullscreen)
     }
 
     /// Negotiates `XInput` 2.0 and selects raw key press/release on all master devices. A server

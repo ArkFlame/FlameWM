@@ -49,7 +49,6 @@ impl ProductSettings {
                 }
             }};
         }
-        clamp!(desktop_edge_delay_ms, self.desktop_edge_delay_ms.min(1000));
         clamp!(window_outline_opacity, self.window_outline_opacity.min(100));
         clamp!(window_outline_width, self.window_outline_width.clamp(1, 4));
         clamp!(
@@ -355,9 +354,6 @@ impl ProductSettings {
         }
         if !(4..=64).contains(&self.edge_snap_threshold_px) {
             return invalid("edgeSnap.thresholdPx must be 4..64");
-        }
-        if self.desktop_edge_delay_ms > 1000 {
-            return invalid("desktopEdge.delayMs must be 0..1000");
         }
         if self.window_margin > 32 {
             return invalid("windowMargin must be 0..32");

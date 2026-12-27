@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_platform::settings::HotCornerAction;
 use flamewm_window_core::hot_corner::{Corner, CornerDwell, Dwell, corner_at};
-use flamewm_window_core::pointer_edge::{PointerEdgeAction, PointerEdges};
-use x11rb::protocol::xproto::{EventMask, KeyButMask};
+use x11rb::protocol::xproto::EventMask;
 
 use super::*;
 use crate::live_settings;
@@ -29,14 +28,10 @@ pub(super) struct HotCornerState {
     /// Earliest of `dwell_deadline` and `sample_wake`: the wake-up the event loop folds into its
     /// wait.
     pub(super) deadline: Option<Instant>,
-    /// Whether the root currently selects `XI_RawMotion` (hot corners, pointer edges or shake-to-locate).
+    /// Whether the root currently selects `XI_RawMotion` (hot corners or shake-to-locate).
     pub(super) root_motion: bool,
     /// Whether hot corners are configured, so raw motion samples the pointer for dwell.
     pub(super) corners: bool,
-    /// Whether `desktopEdge.*` is live this turn: raw motion samples the pointer for the edge push.
-    pub(super) edges: bool,
-    /// Push state of the pointer-only edge switch, see [`HotCornerState::edges`].
-    pub(super) pointer_edges: PointerEdges,
     /// A raw motion record arrived since the last sample. Samples are taken once per loop turn, not
     /// per record: each sample is a blocking `QueryPointer` round trip to the X server.
     pub(super) sample_pending: bool,
@@ -54,8 +49,6 @@ impl HotCornerState {
             deadline: None,
             root_motion: false,
             corners: false,
-            edges: false,
-            pointer_edges: PointerEdges::default(),
             sample_pending: false,
             last_sample: None,
         }
@@ -108,20 +101,6 @@ pub(super) fn corner_sampling_allowed(fullscreen_active: bool) -> bool {
     !fullscreen_active
 }
 
-/// Whether a core pointer button is down in a `QueryPointer` state mask. A press that a client is
-/// dragging (a slider, a selection) must not turn into a desktop switch at the edge.
-pub(super) fn any_button_down(mask: KeyButMask) -> bool {
-    [
-        KeyButMask::BUTTON1,
-        KeyButMask::BUTTON2,
-        KeyButMask::BUTTON3,
-        KeyButMask::BUTTON4,
-        KeyButMask::BUTTON5,
-    ]
-    .into_iter()
-    .any(|button| mask.contains(button))
-}
-
 /// Root event mask. Pointer motion is not in it: hot corners read raw motion instead.
 pub(super) fn root_event_mask() -> EventMask {
     EventMask::SUBSTRUCTURE_REDIRECT
@@ -144,101 +123,32 @@ impl<C: Connection> Wm<'_, C> {
             })
     }
 
-    /// Samples the pointer once and feeds the corner dwell and the pointer-edge push from it. Runs on
-    /// every raw motion record and on a due dwell, since a resting pointer sends no motion.
+    /// Samples the pointer once and feeds the corner dwell from it. Runs on every raw motion record
+    /// and on a due dwell, since a resting pointer sends no motion.
     pub(super) fn hot_corner_sample(&mut self) -> Result<(), ReplyError> {
-        let corners_armed = self.hot_corner.corners;
-        let edges_armed = self.hot_corner.edges;
-        if !corners_armed && !edges_armed {
+        if !self.hot_corner.corners {
             return Ok(());
         }
         // A move or resize in progress owns the pointer: a corner action mid-drag would hide or
         // lock under it and leave the frame half placed. Raw selection stays unchanged (no XI call).
-        let corners = corners_armed
-            && !self.sessions.values().any(|state| !state.session.is_idle())
+        let corners = !self.sessions.values().any(|state| !state.session.is_idle())
             && corner_sampling_allowed(self.fullscreen_active());
-        if corners_armed && !corners {
-            self.hot_corner_update(None)?;
-        }
-        if !corners && !edges_armed {
-            return Ok(());
+        if !corners {
+            return self.hot_corner_update(None);
         }
         let reply = self.conn.query_pointer(self.screen().root)?.reply()?;
-        if corners {
-            let corner = if reply.same_screen {
-                let fallback = self.work_area();
-                let (output, _) = self.snap_zones_at(reply.root_x, reply.root_y, fallback);
-                corner_at(
-                    i32::from(reply.root_x),
-                    i32::from(reply.root_y),
-                    to_core_rect(output),
-                )
-            } else {
-                None
-            };
-            self.hot_corner_update(corner)?;
-        }
-        if edges_armed && reply.same_screen {
-            if any_button_down(reply.mask) {
-                // A held button owns the pointer (a drag in a client): restart the push.
-                self.hot_corner.pointer_edges = PointerEdges::default();
-            } else {
-                self.pointer_edge_update(reply.root_x, reply.root_y)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether pointer-edge switching must stand aside: a move or resize owns the pointer, or a
-    /// fullscreen client is active (the same rule as hot corners).
-    pub(super) fn pointer_edge_suspended(&self) -> bool {
-        self.fullscreen_active() || self.sessions.values().any(|state| !state.session.is_idle())
-    }
-
-    /// Pointer-only desktop switch at an outer edge (no window grab), as `KWin`'s screen edges: a
-    /// push is pushed back, and after `desktopEdge.delayMs` of pushing the desktop switches and the
-    /// pointer lands inside the far edge. Pure decisions live in `flamewm_window_core::pointer_edge`.
-    fn pointer_edge_update(&mut self, root_x: i16, root_y: i16) -> Result<(), ReplyError> {
-        let settings = live_settings::pointer_edge_settings();
-        let now_ms = u64::try_from(self.hot_corner.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // A copy keeps the layout borrow below free of the `hot_corner` field borrow.
-        let mut edges = self.hot_corner.pointer_edges;
-        let action = edges.check(
-            now_ms,
-            (i32::from(root_x), i32::from(root_y)),
-            self.desktop_edge_outputs(),
-            self.current_workspace,
-            self.workspace_count,
-            settings,
-        );
-        self.hot_corner.pointer_edges = edges;
-        match action {
-            PointerEdgeAction::Idle => Ok(()),
-            PointerEdgeAction::PushBack { x, y } => self.warp_root_pointer(x, y),
-            PointerEdgeAction::Switch { target, x, y } => {
-                let previous = self.current_workspace;
-                self.switch_workspace(target)?;
-                if self.current_workspace == previous {
-                    return Ok(());
-                }
-                self.warp_root_pointer(x, y)
-            }
-        }
-    }
-
-    fn warp_root_pointer(&mut self, x: i32, y: i32) -> Result<(), ReplyError> {
-        let root = self.screen().root;
-        self.conn.warp_pointer(
-            x11rb::NONE,
-            root,
-            0,
-            0,
-            0,
-            0,
-            x.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            y.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-        )?;
-        Ok(())
+        let corner = if reply.same_screen {
+            let fallback = self.work_area();
+            let (output, _) = self.snap_zones_at(reply.root_x, reply.root_y, fallback);
+            corner_at(
+                i32::from(reply.root_x),
+                i32::from(reply.root_y),
+                to_core_rect(output),
+            )
+        } else {
+            None
+        };
+        self.hot_corner_update(corner)
     }
 
     /// Per-turn upkeep: follow `hotCorner.*` changes and collect a due dwell.
@@ -262,14 +172,7 @@ impl<C: Connection> Wm<'_, C> {
             // motion; with the selection dropped, do it here so a dwell cannot outlive the gate.
             self.hot_corner_update(None)?;
         }
-        // Pointer-edge switching samples the pointer the same way, so it needs the same raw feed.
-        let edges_live =
-            live_settings::pointer_edge_settings().enabled && !self.pointer_edge_suspended();
-        self.hot_corner.edges = edges_live;
-        if !edges_live {
-            self.hot_corner.pointer_edges = PointerEdges::default();
-        }
-        let motion = raw_motion_selected(corners_live || edges_live, shake);
+        let motion = raw_motion_selected(corners_live, shake);
         if motion != self.hot_corner.root_motion {
             self.hot_corner.root_motion = motion;
             // Without XInput there is no raw feed, and hot corners stay inert.
@@ -280,7 +183,6 @@ impl<C: Connection> Wm<'_, C> {
         // Nothing can sample and no dwell or trailing sample is owed: skip the clock read
         // and the sampler bookkeeping on every idle turn.
         if !corners_live
-            && !edges_live
             && self.hot_corner.dwell_deadline.is_none()
             && !self.hot_corner.sample_pending
         {

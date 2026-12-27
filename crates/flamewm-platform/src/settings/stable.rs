@@ -251,8 +251,6 @@ stable_settings! {
     (false, hotCorner, "hotCorner.bottomRight", hot_corner_bottom_right),
     (false, edgeSnap, "edgeSnap.enabled", edge_snap_enabled),
     (false, edgeSnap, "edgeSnap.thresholdPx", edge_snap_threshold_px),
-    (false, desktopEdge, "desktopEdge.pointerSwitch", desktop_edge_pointer_switch),
-    (false, desktopEdge, "desktopEdge.delayMs", desktop_edge_delay_ms),
 }
 
 #[must_use]

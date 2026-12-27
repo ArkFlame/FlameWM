@@ -537,6 +537,14 @@ impl Service {
             let output = crate::marquee::layout_rect(state);
             let desktop = crate::marquee::desktop_origin(state);
             let was_shown = state.desktop_marquee.is_visible();
+            if crate::marquee::trace_on() {
+                eprintln!(
+                    "flamewm: marquee-trace compositor taken_us={} shown={} was_shown={}",
+                    crate::marquee::wall_us(),
+                    change.is_some(),
+                    was_shown
+                );
+            }
             let damage = match change {
                 Some(marquee) => {
                     let rect = crate::model::Rect {
@@ -553,11 +561,10 @@ impl Service {
             // outline scopes the paint to each changed outline piece; an unknown one (first frame,
             // output or desktop-origin change) keeps the whole-ring cursor repaint. The band lives in
             // the cursor slice, so no `mirror_dirty` is owed: it is not part of the shell snapshot.
-            // A band that was hidden has no cached slice, and the cursor-only paint cannot place one
-            // (`RingPlan::Full`): the first show of a drag needs a full scene build.
+            // A hidden band keeps its slot in the cached scene (`render::ring_plan`), so the first show
+            // splices like any later change and needs no full scene build.
             match marquee_repaint(damage) {
                 MarqueeRepaint::None => {}
-                MarqueeRepaint::Cursor if !was_shown => state.request_paint(),
                 MarqueeRepaint::Cursor => state.request_cursor_paint(),
                 MarqueeRepaint::Scoped(pieces) => state.request_paint_in_rects(&pieces),
             }

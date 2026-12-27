@@ -34,6 +34,20 @@ pub(crate) fn enabled() -> bool {
         .get_or_init(|| enabled_from_env(std::env::var("FLAMEWM_MARQUEE_OVERLAY").ok().as_deref()))
 }
 
+/// Hop trace for one band change, printed when `FLAMEWM_MARQUEE_TRACE=1`. Wall-clock micros, so the
+/// compositor line and the desktop line of one drag compare directly (both read the same system clock).
+pub(crate) fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLAMEWM_MARQUEE_TRACE").is_ok_and(|value| value == "1"))
+}
+
+/// Wall-clock micros since the Unix epoch, for [`trace_on`] lines.
+pub(crate) fn wall_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_micros())
+}
+
 /// Logical root origin of the desktop window; the origin when no desktop is mapped.
 pub(crate) fn desktop_origin(state: &crate::state::State) -> (i32, i32) {
     state

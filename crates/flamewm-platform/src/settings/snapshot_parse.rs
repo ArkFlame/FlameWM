@@ -243,8 +243,6 @@ impl ConfigStore {
         }
         // Files clamp an out-of-range edge-snap distance instead of rejecting the whole file.
         snapshot.edge_snap_threshold_px = snapshot.edge_snap_threshold_px.clamp(4, 64);
-        // Same rule for the pointer-edge push delay (`desktopEdge.delayMs`, 0..=1000).
-        snapshot.desktop_edge_delay_ms = snapshot.desktop_edge_delay_ms.min(1000);
         // `clamp_ranges` reports whether it changed anything, so no full snapshot copy is needed.
         let clamped_any = clamp_ranges && snapshot.clamp_ranges();
         snapshot.validate()?;

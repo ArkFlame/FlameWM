@@ -4,10 +4,8 @@
 
 use flamewm_api::pointer_controls::PointerControls;
 use flamewm_api::settings::{SettingsSnapshot, setting_bool};
-use flamewm_platform::settings::{DockPosition, HotCornerAction, ProductSettings};
-use flamewm_window_core::desktop_edge::DragEdge;
+use flamewm_platform::settings::{HotCornerAction, ProductSettings};
 use flamewm_window_core::hot_corner::hot_corners_from_snapshot;
-use flamewm_window_core::pointer_edge::PointerEdgeSettings;
 
 use crate::state::State;
 
@@ -21,25 +19,6 @@ pub(crate) struct Aids {
     pub hot_corners: [HotCornerAction; 4],
     /// Pointer device and click behaviour, applied to every libinput pointer and the click logic.
     pub pointer: PointerControls,
-    /// `desktopEdge.*`: pointer push onto an outer edge switches desktop.
-    pub pointer_edge: PointerEdgeSettings,
-}
-
-/// The pointer-edge settings of a parsed settings file. The dock reveal side follows the same
-/// `dock.enabled` and `dock.autoHide` rule as [`PointerEdgeSettings::from_snapshot`].
-pub(crate) fn pointer_edge_from_settings(settings: &ProductSettings) -> PointerEdgeSettings {
-    PointerEdgeSettings {
-        enabled: settings.desktop_edge_pointer_switch,
-        delay_ms: u64::from(settings.desktop_edge_delay_ms),
-        reveal: (settings.dock_enabled && settings.dock_auto_hide).then_some({
-            match settings.dock_position {
-                DockPosition::Top => DragEdge::Top,
-                DockPosition::Left => DragEdge::Left,
-                DockPosition::Right => DragEdge::Right,
-                DockPosition::Bottom => DragEdge::Bottom,
-            }
-        }),
-    }
 }
 
 /// The pointer controls of a parsed settings file. The effective view already resolves each group
@@ -67,7 +46,6 @@ impl Aids {
             workspace_wrap: setting_bool(snapshot, "workspaceWrap", true),
             hot_corners: hot_corners_from_snapshot(snapshot),
             pointer: PointerControls::from_snapshot(snapshot),
-            pointer_edge: PointerEdgeSettings::from_snapshot(snapshot),
         }
     }
 
@@ -83,7 +61,6 @@ impl Aids {
                 settings.hot_corner_bottom_right,
             ],
             pointer: pointer_from_settings(settings),
-            pointer_edge: pointer_edge_from_settings(settings),
         }
     }
 
@@ -105,6 +82,5 @@ impl State {
         self.workspace_wrap = aids.workspace_wrap;
         self.hot_corners_configure(aids.hot_corners);
         self.pointer_controls = aids.pointer;
-        self.desktop_edge.configure_pointer_edge(aids.pointer_edge);
     }
 }

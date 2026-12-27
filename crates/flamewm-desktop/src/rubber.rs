@@ -619,6 +619,9 @@ pub(crate) struct MarqueeLink {
     /// dirty, so a hide or show that changes nothing would commit the window for no pixels; this flag
     /// skips those writes.
     node_visible: bool,
+    /// Wall-clock micros of the press that starts the drag, kept only under `FLAMEWM_MARQUEE_TRACE=1`
+    /// and taken by the first Begin of that drag (see [`MarqueeLink::execute`]).
+    press_us: Option<u128>,
     /// Test seam: scripted probe answers (`None` = failed probe), consumed in order.
     #[cfg(test)]
     scripted: std::collections::VecDeque<Option<bool>>,
@@ -639,6 +642,20 @@ pub(crate) struct MarqueeLink {
     hold_probes: bool,
     #[cfg(test)]
     held: Option<(std::sync::mpsc::Sender<Option<bool>>, Option<bool>)>,
+}
+
+/// Hop trace for one band drag, printed when `FLAMEWM_MARQUEE_TRACE=1`. Same clock and format as the
+/// compositor's `marquee-trace` line, so one drag can be read across both logs.
+fn marquee_trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FLAMEWM_MARQUEE_TRACE").is_ok_and(|value| value == "1"))
+}
+
+/// Wall-clock micros since the Unix epoch, for the `marquee-trace` lines.
+fn wall_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_micros())
 }
 
 /// Recheck interval after a definitive "not capable" reply.
@@ -772,6 +789,13 @@ impl MarqueeLink {
         self.capable == Some(true)
     }
 
+    /// Stamps the press that starts a drag, for the trace line of its first band Begin (see `execute`).
+    pub(crate) fn note_press(&mut self) {
+        if marquee_trace_on() {
+            self.press_us = Some(wall_us());
+        }
+    }
+
     /// Mirrors the overlay: Begin for the first rect, Update while shown (at most one per frame,
     /// see [`MarqueeWire`]), End on hide. `false` when a request was not delivered; the caller then
     /// shows the band on the document node instead.
@@ -818,8 +842,21 @@ impl MarqueeLink {
     }
 
     fn execute(&mut self, action: MarqueeWireAction, now: std::time::Instant) -> BusOutcome {
+        let transmit_started = marquee_trace_on().then(std::time::Instant::now);
         let outcome = self.transmit(action);
         self.wire.record(action, outcome == BusOutcome::Sent, now);
+        if let Some(started) = transmit_started
+            && let MarqueeWireAction::Begin(_) = action
+            && let Some(press_us) = self.press_us.take()
+        {
+            let sent_us = wall_us();
+            eprintln!(
+                "flamewm: marquee-trace desktop press_us={press_us} begin_sent_us={sent_us} \
+                 press_to_begin_us={} transmit_us={} outcome={outcome:?}",
+                sent_us.saturating_sub(press_us),
+                started.elapsed().as_micros(),
+            );
+        }
         outcome
     }
 
