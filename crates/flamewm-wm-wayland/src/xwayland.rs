@@ -2960,8 +2960,13 @@ impl XwmHandler for State {
     fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
         // smithay's serial commit hook can run for a dying XWayland after `disconnected`; the
         // retired manager answers it. Panicking here would abort the compositor (panic = "abort").
+        // Invariant: smithay only fires handlers for an X11Wm created in `start`. Events are
+        // dispatched from the event loop after `start` sets `xwm`. `retire_xwm` only moves `xwm`
+        // into `retired_xwm`, and `retired_xwm` is cleared only in `start` right before `xwm` is
+        // set again. So once any X11Wm exists, at least one slot is Some, and both are None only
+        // before the first start.
         live_or_retired(self.xwm.as_mut(), self.retired_xwm.as_mut())
-            .expect("XWayland handlers fire only while an X11 window manager exists")
+            .expect("XWayland handlers fire only after `start` stored an X11Wm")
     }
 
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
@@ -3238,6 +3243,13 @@ impl XwmHandler for State {
             .collect();
         // X11 owns the selection now: any text kept from a Wayland owner is stale.
         self.compat.clipboard.slot_mut(selection).clear();
+        // Locked: the X11 mime list is not published. Withdrawn once Smithay has stored the new owner,
+        // as the Wayland path does (`read_client_selection`).
+        if !crate::clipboard::history_visible(self.session_locked) {
+            self.loop_handle
+                .insert_idle(move |state| state.withdraw_while_locked(selection));
+            return;
+        }
         match selection {
             SelectionTarget::Clipboard => {
                 set_data_device_selection(&self.display, &self.seat, mime_types, ());

@@ -580,7 +580,7 @@ impl State {
 
     /// Withdraws a selection a client set while the session is locked, so no client can paste it or
     /// read it through a data-control device. A no-op once the session is unlocked again.
-    fn withdraw_while_locked(&mut self, ty: SelectionTarget) {
+    pub(crate) fn withdraw_while_locked(&mut self, ty: SelectionTarget) {
         if history_visible(self.session_locked) {
             return;
         }

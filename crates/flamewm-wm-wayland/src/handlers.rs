@@ -397,6 +397,15 @@ impl CompositorHandler for State {
         let had_buffer =
             with_renderer_surface_state(surface, |state| state.buffer_size().is_some())
                 .unwrap_or(false);
+        // A drag icon moves by the buffer offset of each of its commits. Read it before
+        // `on_commit_buffer_handler` runs; the offset is cleared by the next commit's state merge.
+        if self.dnd_icon.as_ref().is_some_and(|icon| icon.surface == *surface) {
+            let delta = with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                attrs.current().buffer_delta
+            });
+            crate::dnd_icon::commit(&mut self.dnd_icon, surface, delta);
+        }
         on_commit_buffer_handler::<Self>(surface);
         if !self.holds.is_empty() {
             self.release_geometry_hold(surface);

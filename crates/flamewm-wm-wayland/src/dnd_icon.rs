@@ -4,8 +4,8 @@
 //! client cursor surface is drawn (see `cursor.rs`). It is dropped when the drag ends, and pruned
 //! once its surface dies. Nothing is drawn while the session is locked.
 
-use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
+use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::glow::GlowRenderer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point};
@@ -16,7 +16,8 @@ use crate::render::Elem;
 #[derive(Debug, Clone)]
 pub struct DndIcon {
     pub surface: WlSurface,
-    /// Pointer-relative offset. Starts at zero: the buffer offset of the icon is not tracked yet.
+    /// Pointer-relative offset: the sum of the buffer offsets the icon surface committed so far.
+    /// Starts at zero.
     pub offset: Point<i32, Logical>,
 }
 
@@ -67,6 +68,26 @@ pub fn elements(
         .collect()
 }
 
+/// Applies one commit of the icon surface to the slot. `delta` is the buffer offset that commit
+/// carries. Only the icon's own surface moves the icon; other surfaces in its tree do not.
+pub fn commit(slot: &mut Option<DndIcon>, surface: &WlSurface, delta: Option<Point<i32, Logical>>) {
+    if let Some(icon) = slot.as_mut().filter(|icon| icon.surface == *surface) {
+        icon.offset = accumulate_offset(icon.offset, delta);
+    }
+}
+
+/// The icon offset after one commit: each commit moves the icon by its buffer offset, which is
+/// absent (no move) for most commits. Matches anvil and KWin `DragAndDropIcon::commit`.
+pub fn accumulate_offset(
+    offset: Point<i32, Logical>,
+    delta: Option<Point<i32, Logical>>,
+) -> Point<i32, Logical> {
+    match delta {
+        Some(delta) => offset + delta,
+        None => offset,
+    }
+}
+
 /// Logical top-left of the icon: the pointer rounded to whole pixels, plus the icon offset.
 pub fn icon_origin(
     pointer: Point<f64, Logical>,
@@ -100,6 +121,17 @@ mod tests {
             icon_origin(pointer, Point::from((-4, 3))),
             Point::from((7, 23))
         );
+    }
+
+    #[test]
+    fn offset_accumulates_over_commits() {
+        let mut offset: Point<i32, Logical> = Point::from((0, 0));
+        offset = accumulate_offset(offset, Some(Point::from((3, -2))));
+        offset = accumulate_offset(offset, None);
+        offset = accumulate_offset(offset, Some(Point::from((1, 4))));
+        assert_eq!(offset, Point::from((4, 2)));
+        let pointer: Point<f64, Logical> = Point::from((10.6, 20.4));
+        assert_eq!(icon_origin(pointer, offset), Point::from((14, 22)));
     }
 
     #[test]
