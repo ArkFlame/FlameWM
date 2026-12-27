@@ -1098,8 +1098,14 @@ impl Screen {
                     }
                 }
                 7 => self.pen.attrs |= attr::INVERSE,
+                5 => self.pen.attrs |= attr::BLINK,
+                8 => self.pen.attrs |= attr::HIDDEN,
                 9 => self.pen.attrs |= attr::STRIKE,
                 22 => self.pen.attrs &= !(attr::BOLD | attr::DIM),
+                25 => self.pen.attrs &= !attr::BLINK,
+                28 => self.pen.attrs &= !attr::HIDDEN,
+                53 => self.pen.attrs |= attr::OVERLINE,
+                55 => self.pen.attrs &= !attr::OVERLINE,
                 23 => self.pen.attrs &= !attr::ITALIC,
                 24 => self.pen.attrs &= !attr::UNDERLINE,
                 27 => self.pen.attrs &= !attr::INVERSE,

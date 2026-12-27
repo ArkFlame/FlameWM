@@ -112,6 +112,9 @@ fn cell_colours(cell: &Cell, palette: &Palette, selected: bool, cursor: bool) ->
     if cell.attrs & attr::DIM != 0 {
         fg = dimmed(fg, bg);
     }
+    if cell.attrs & attr::HIDDEN != 0 {
+        fg = bg;
+    }
     if selected {
         bg = palette.selection;
         fg = palette.foreground;

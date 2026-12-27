@@ -22,6 +22,12 @@ pub mod attr {
     /// Last cell of a row whose text continues on the next row: the row ended at the right margin (autowrap), not at a
     /// line feed. It rides with the row through scrolls and scrollback, and copy joins such rows without a newline.
     pub const WRAPPED: u16 = 256;
+    /// SGR 5: the cell's text is meant to blink. Stored for the renderer; drawn steady for now.
+    pub const BLINK: u16 = 512;
+    /// SGR 8: the glyph is drawn in the background colour.
+    pub const HIDDEN: u16 = 1024;
+    /// SGR 53: a line is drawn over the top of the cell.
+    pub const OVERLINE: u16 = 2048;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
