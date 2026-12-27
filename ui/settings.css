@@ -59,11 +59,9 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .selected-theme-preview { width:24px; height:24px; margin-right:8px; }
 .segment-control { display:flex; justify-content:flex-end; align-items:center; gap:var(--space-xs); min-width:0; }
 .segment { min-width:64px; height:30px; padding:0 8px; display:flex; align-items:center; justify-content:center; white-space:nowrap; overflow:hidden; border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); }
-.segment:hover { border-color:var(--accent); }
-.wallpaper-actions { display:flex; align-items:center; gap:var(--space-md); }
+.wallpaper-actions { display:flex; align-items:center; gap:var(--space-md); justify-content:flex-end; }
 .wallpaper-setting { flex-direction:column; align-items:stretch; }
-.wallpaper-actions { justify-content:flex-end; }
-.settings-button:hover, .select-box:hover, .step-button:hover, .scale-buttons button:hover, .mode-slot:hover, .hotkey-key:hover { border-color:var(--accent); }
+.segment:hover, .settings-button:hover, .select-box:hover, .step-button:hover, .scale-buttons button:hover, .mode-slot:hover, .hotkey-key:hover { border-color:var(--accent); }
 .accent-palette { height:36px; display:flex; align-items:center; gap:var(--space-md); }
 .accent-swatch { width:28px; height:28px; border:2px solid var(--rim); border-radius:14px; display:flex; align-items:center; justify-content:center; }
 .swatch-dot { width:9px; height:9px; border-radius:5px; background:#f7f9ff; }

@@ -1,5 +1,5 @@
 @import "base/base.css";
-:root { --rim:#ffffff7f; --accent:#d32f2f; --accent-soft:#d32f2f38; --accent-strong:#d32f2fdd; --desktop-hover:#d32f2f26; --desktop-hover-border:#d32f2f4d; --desktop-selected:#d32f2f47; --desktop-selected-border:#d32f2fa6; --snap-fill:#d32f2f33; --preview-outline:#d32f2f; --sticky-bg:#ffe56b; --sticky-fg:#171717; --desktop:#0a0a0a; --panel:#0a0a0a; --surface:#000000bf; --sidebar:#000000bf; --text:#f7f9ff; }
+:root { --rim:#ffffff7f; --accent:#d32f2f; --accent-soft:#d32f2f38; --accent-strong:#d32f2fdd; --desktop-hover:#d32f2f26; --desktop-hover-border:#d32f2f4d; --desktop-selected:#d32f2f47; --desktop-selected-border:#d32f2fa6; --snap-fill:#d32f2f33; --preview-outline:#d32f2f; --sticky-bg:#ffe56b; --sticky-fg:#171717; --desktop:#0a0a0a; --panel:#0a0a0a; --surface:#000000bf; --sidebar:#000000bf; --text:#f7f9ff; --clock-hover:#131415; }
 html { width:100%; height:100%; }
 body { width:100%; height:100%; margin:0; background:var(--desktop); color:var(--text); font-size:var(--font-md); position:relative; overflow:hidden; }
 button { padding:0; border-width:0px; border-color:transparent; background:transparent; color:var(--text); font-size:var(--font-md); cursor:pointer; }
@@ -103,7 +103,7 @@ button { padding:0; border-width:0px; border-color:transparent; background:trans
 .tray-button:hover { background:#131415; }
 .tray-button img { width:17px; height:17px; }
 .clock { width:74px; height:44px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:1px; padding:2px var(--space-xs) 1px var(--space-xs); background:transparent; }
-.clock:hover { background:#131415; }
+.clock:hover { background:var(--clock-hover); }
 .clock-time { width:66px; display:flex; align-items:center; justify-content:center; font-size:var(--font-lg); font-weight:600; }.date { width:66px; display:flex; align-items:center; justify-content:center; font-size:var(--font-xs); color:#c9cdd1; }
 .window-border-overlay { position:absolute; left:0px; top:0px; width:100%; height:100%; background:transparent; border:1px solid var(--rim); border-radius:var(--radius-md); }
 
