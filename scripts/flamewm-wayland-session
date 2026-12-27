@@ -1034,12 +1034,29 @@ log() { printf '%s flamewm-wayland-session: %s\n' "$(date '+%F %T' 2>/dev/null)"
 # created (or was rotated away) and still shows how far startup got.
 STARTUP_RING=()
 STAGE_RING_MAX=5
+# The last stage this wrapper reached while the compositor was still alive. Stages written after the
+# compositor exited describe a dead start (the wait loops run to the end before the presented/ready checks),
+# so they are tagged post_mortem=1 and never move this marker or the ring: the failure report must not
+# read them as progress.
+LAST_LIVE_STAGE=""
 stage() {
-    local line
-    line="FLAMEWM-WAYLAND-STARTUP stage=$1 status=$2 code=$3 detail=${4:-none} ms=$(now_ms)"
-    STARTUP_RING+=("$line")
-    if (( ${#STARTUP_RING[@]} > STAGE_RING_MAX )); then STARTUP_RING=("${STARTUP_RING[@]:1}"); fi
+    local line post=""
+    if [[ "$1" != exit && -n "${session_pid:-}" ]] && ! pid_alive "$session_pid"; then
+        post=",post_mortem=1"
+    fi
+    line="FLAMEWM-WAYLAND-STARTUP stage=$1 status=$2 code=$3 detail=${4:-none}$post ms=$(now_ms)"
+    if [[ -z "$post" ]]; then
+        LAST_LIVE_STAGE="$1"
+        STARTUP_RING+=("$line")
+        if (( ${#STARTUP_RING[@]} > STAGE_RING_MAX )); then STARTUP_RING=("${STARTUP_RING[@]:1}"); fi
+    fi
     log "$line"
+}
+
+# The phase the compositor's freeze watchdog last reported as frozen (`FLAMEWM-STALL frozen phase=<name>`).
+stall_phase() {
+    [[ -n "$LOG_FILE" ]] || return 0
+    grep -aoE 'FLAMEWM-STALL frozen phase=[A-Za-z0-9_-]+' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed 's/.*phase=//'
 }
 
 # The exact command line, quoted so a copy/paste reproduces it.
@@ -1099,6 +1116,10 @@ report_failure() { # reason exit-code [signal] [detail]
     block+=("== flamewm-wayland session failure: $(date '+%F %T' 2>/dev/null)")
     block+=("command: $(session_command)")
     block+=("$reason_line backend=${backend:-unset} binary=${SESSION:-unset} exit=$code signal=$sig elapsed=${elapsed_ms:-0}ms")
+    # Where the start died: the last stage reached while alive, and the phase the freeze watchdog reported.
+    local frozen_phase
+    frozen_phase="$(stall_phase)"
+    block+=("last_stage=${LAST_LIVE_STAGE:-none}${frozen_phase:+ stall=phase_$frozen_phase}")
     # Exit 134 / SIGABRT is what the freeze watchdog and asserts produce; the core dump is kept.
     if [[ "$code" == 134 || "$sig" == ABRT || "$sig" == SIGABRT ]]; then
         block+=("  core dump kept: coredumpctl info flamewm-wayland   (or: coredumpctl gdb flamewm-wayland)")

@@ -247,13 +247,18 @@ def session_lock(env: dict[str, str]):
     return fd
 
 
-def wait_for_wm(env: dict[str, str], stop: threading.Event, timeout: float = 25.0) -> bool:
-    """One-time bootstrap barrier so XDG apps never race WM/KWallet init."""
+def wait_for_wm(env: dict[str, str], stop: threading.Event, timeout: float = 300.0) -> bool:
+    """One-time bootstrap barrier so XDG apps never race WM/KWallet init.
+
+    Polls with a backoff (0.2 s doubling to 2 s), so a late XWayland, for example after a
+    compositor restart, still releases the autostart within the budget rather than the old 25 s.
+    """
     tool = shutil.which("xprop")
     if not tool:
         print("flamewm-services: xprop missing; deferred autostart is unavailable", file=sys.stderr)
         return False
     deadline = time.monotonic() + timeout
+    interval = 0.2
     while not stop.is_set() and time.monotonic() < deadline:
         try:
             reply = subprocess.run(
@@ -268,7 +273,8 @@ def wait_for_wm(env: dict[str, str], stop: threading.Event, timeout: float = 25.
                 return True
         except (OSError, subprocess.TimeoutExpired):
             pass
-        stop.wait(0.2)
+        stop.wait(interval)
+        interval = min(interval * 2, 2.0)
     return False
 
 def launch_program(role: str, argv: list[str], env: dict[str, str]) -> subprocess.Popen | None:
