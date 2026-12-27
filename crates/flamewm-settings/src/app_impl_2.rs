@@ -279,13 +279,61 @@ impl<T: ControlTransport> SettingsApplication<T> {
     ) -> Result<(), String> {
         // Accent has no switch: choosing one turns its progressive-disclosure switch on in the same
         // transaction, so the chosen colour applies (switch off resolves accent to the default).
+        let enable_animations = ANIMATION_STYLE_ROWS.iter().any(|(style, _)| *style == key)
+            && value != "none"
+            && matches!(
+                self.setting_value("animationsEnabled"),
+                Some(SettingValue::Boolean(false))
+            );
         let mut changes = vec![SettingsChange {
             key: key.to_owned(),
             value: Some(SettingValue::Text(value)),
         }];
+        // A disabled legacy global switch projects every style as None. Preserve that
+        // visible state for the other effects when enabling the selected style.
+        if enable_animations {
+            changes.push(SettingsChange {
+                key: "animationsEnabled".to_owned(),
+                value: Some(SettingValue::Boolean(true)),
+            });
+            for (other, _) in ANIMATION_STYLE_ROWS {
+                if other != key {
+                    changes.push(SettingsChange {
+                        key: other.to_owned(),
+                        value: Some(SettingValue::Text("none".to_owned())),
+                    });
+                }
+            }
+        }
         if key == "accent" && !self.bool_setting("accentCustom") {
             changes.push(SettingsChange {
                 key: "accentCustom".to_owned(),
+                value: Some(SettingValue::Boolean(true)),
+            });
+        }
+        // Enabling the former shared switch must not revive the other effect's
+        // stored style. Its explicit None selection remains independent.
+        if matches!(key, "minimizeAnimation" | "maximizeAnimation")
+            && matches!(
+                self.setting_value("minimizeMaximizeCustom"),
+                Some(SettingValue::Boolean(false))
+            )
+        {
+            let other_gate = if key == "minimizeAnimation" {
+                "maximizeAnimationEnabled"
+            } else {
+                "minimizeAnimationEnabled"
+            };
+            changes.push(SettingsChange {
+                key: other_gate.to_owned(),
+                value: Some(SettingValue::Boolean(false)),
+            });
+        }
+        for &gate in animation_style_gates(key) {
+            // The API snapshot resolves disabled groups to defaults. Always write the
+            // gate, because the stored value can differ from the projected one.
+            changes.push(SettingsChange {
+                key: gate.to_owned(),
                 value: Some(SettingValue::Boolean(true)),
             });
         }

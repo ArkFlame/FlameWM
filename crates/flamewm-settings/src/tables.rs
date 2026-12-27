@@ -267,6 +267,18 @@ pub(crate) const ANIMATION_STYLE_ROWS: [(&str, &[&str]); 5] = [
     ("windowCloseAnimation", &["none", "fade"]),
 ];
 
+/// Older configurations gate these styles behind separate switches. A style selection
+/// enables its gates atomically so None is the only disable control in Settings.
+pub(crate) fn animation_style_gates(key: &str) -> &'static [&'static str] {
+    match key {
+        "startAnimation" => &["startAnimationEnabled"],
+        "windowOpenAnimation" => &["windowOpenAnimationEnabled"],
+        "minimizeAnimation" => &["minimizeMaximizeCustom", "minimizeAnimationEnabled"],
+        "maximizeAnimation" => &["minimizeMaximizeCustom", "maximizeAnimationEnabled"],
+        _ => &[],
+    }
+}
+
 /// Node id of one animation style segment, e.g. `startAnimation` + `magic-lamp`.
 pub(crate) fn animation_style_node(key: &str, value: &str) -> String {
     let row = match key {
