@@ -76,7 +76,7 @@ FLAMEWM_WAYLAND_BACKEND=winit \
 FLAMEWM_WAYLAND_SOCKET=flame-scale-shot \
 FLAMEWM_WAYLAND_WIDTH="$W" \
 FLAMEWM_WAYLAND_HEIGHT="$H" \
-FLAMEWM_WAYLAND_AUTOSTART="$BIN_DIR/flamewm-desktop:$BIN_DIR/flamewm-shell" \
+FLAMEWM_WAYLAND_AUTOSTART="$BIN_DIR/flamewm-desktop:$BIN_DIR/flamewm-shell${SHOT_APP:+:$SHOT_APP}" \
 RUST_BACKTRACE=1 \
   "$BIN_DIR/flamewm-wayland" >"$RUN/compositor.log" 2>&1 &
 wm_pid=$!

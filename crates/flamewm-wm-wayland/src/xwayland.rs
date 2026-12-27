@@ -152,6 +152,9 @@ pub struct Props {
     compositor_backdrop: Atom,
     /// `_FLAMEWM_DEVICE_SCALE` on the root: the `XWayland` client scale in thousandths (issue #501).
     device_scale: Atom,
+    /// Whether [`Props::publish_device_scale`] last wrote `Xft.dpi` to `RESOURCE_MANAGER`, so a return to
+    /// 1.0 clears only that write.
+    dpi_written: std::cell::Cell<bool>,
     /// Last X11 target given keyboard focus. Re-issuing `SetInputFocus` for the same window only
     /// flushes the connection again, so identical focus requests are dropped.
     last_focus: std::cell::Cell<Option<X11Window>>,
@@ -329,6 +332,7 @@ impl Props {
             cm_selection,
             compositor_backdrop,
             device_scale,
+            dpi_written: std::cell::Cell::new(false),
             last_focus: std::cell::Cell::new(None),
             _compositor_owner: None,
             event_driven: std::cell::Cell::new(false),
@@ -632,18 +636,24 @@ impl Props {
             &[thousandths],
         )?;
         // Xlib and Xft clients read `Xft.dpi` from RESOURCE_MANAGER when they connect, so third-party
-        // apps get 96 x scale and their text matches the device-pixel window size. FlameWM's own text
-        // is opened by pixel size, so it does not apply the DPI a second time (issue #501). At 1.0 the
-        // property is left alone, so a user's own `xrdb` setting still applies.
-        if (factor - 1.0).abs() > f64::EPSILON {
-            let dpi = format!("Xft.dpi:\t{}\n", (96.0 * factor).round() as u32);
+        // apps get 96 x scale and their text matches the device-pixel window size. The settings
+        // daemon publishes the same value as XSETTINGS `Xft/DPI` for GTK (`flamewm-wm`). FlameWM's own
+        // text is opened by pixel size, so it does not apply the DPI a second time (issue #501). At 1.0
+        // a property FlameWM wrote is cleared; a user's own `xrdb` setting is left alone otherwise.
+        let dpi = ((factor - 1.0).abs() > f64::EPSILON)
+            .then(|| format!("Xft.dpi:\t{}\n", (96.0 * factor).round() as u32));
+        if let Some(line) = dpi {
             self.conn.change_property8(
                 PropMode::REPLACE,
                 root,
                 AtomEnum::RESOURCE_MANAGER,
                 AtomEnum::STRING,
-                dpi.as_bytes(),
+                line.as_bytes(),
             )?;
+            self.dpi_written.set(true);
+        } else if self.dpi_written.replace(false) {
+            self.conn
+                .delete_property(root, u32::from(AtomEnum::RESOURCE_MANAGER))?;
         }
         self.conn.flush()?;
         Ok(())
