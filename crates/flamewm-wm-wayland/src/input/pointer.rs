@@ -1937,16 +1937,27 @@ impl State {
             )
         });
         // Each report is delivered on its own, at once: no idle deferral, no merge with the next
-        // report. A popup or layer can map or unmap without moving the pointer or bumping the model,
-        // so every axis frame re-hit-tests the live scene.
-        let location = self.pointer;
+        // report. Like KWin's `processAxis`, an axis never sends motion: it goes to the pointer's
+        // current focus and closes its own frame. Focus is re-resolved only when the surface under the
+        // cursor really changed (a popup or layer that maps there), and that change is delivered as
+        // enter/leave, not as a motion-only frame. An open relative frame is closed by this frame.
         if self.locked_focus().is_none() {
-            let target = self.target_for(location);
-            self.deliver_pointer_focus(location, target.focus, target.client_point, frame.time);
+            let target = self.target_for(self.pointer);
+            let under = target.focus.as_ref().map(|(surface, _)| surface);
+            if pointer.current_focus().as_ref() != under {
+                // The focus change owns the enter/leave and its motion; the axis below follows it.
+                self.deliver_pointer_focus(
+                    self.pointer,
+                    target.focus,
+                    target.client_point,
+                    frame.time,
+                );
+            }
         }
         if crate::input_trace::enabled() {
             crate::input_trace::forward(pointer.current_focus().as_ref());
         }
+        RELATIVE_FRAME_OPEN.with(|open| open.set(false));
         pointer.axis(self, frame);
         pointer.frame(self);
     }

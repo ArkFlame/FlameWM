@@ -2,6 +2,8 @@
 
 ## 0.2.75
 
+- Fixed: scrolling while the pointer moves; a scroll no longer sends a separate pointer motion, matching KWin.
+
 - Settings: redundant subtitles removed.
 - Settings: animation styles use "None" in place of separate on/off switches.
 - Settings: each shortcut row has direct None and Default actions.
