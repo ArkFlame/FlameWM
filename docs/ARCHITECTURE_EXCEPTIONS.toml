@@ -113,13 +113,6 @@ canonical_target = "crates/flamewm-lock/src/x11.rs"
 remove_by = "0.3.0"
 
 [[exception]]
-path = "crates/flamewm-lock/src/present.rs"
-capability = "renderer-symbol"
-reason = "The preview turns the lock document into pixels with renderer-core commands over `RuntimeDocument`, then `XRender`/`Xft`."
-canonical_target = "crates/flamewm-render-core/src"
-remove_by = "0.3.0"
-
-[[exception]]
 path = "crates/flamewm-lock/src/signals.rs"
 capability = "raw-ffi-boundary"
 reason = "`signal(2)` is declared directly so the lock screen can ignore SIGHUP/SIGINT/SIGTERM and route SIGTERM to its preview flag."
@@ -497,7 +490,6 @@ reason = "The AI usage worker reads the provider-documented `CLAUDE_CONFIG_DIR` 
 canonical_target = "crates/flamewm-shell/src/usage_host.rs"
 remove_by = "0.3.0"
 
-
 [[exception]]
 path = "crates/flamewm-screenshot/src/portal.rs"
 capability = "j11-g08-prefixed-env"
@@ -594,4 +586,17 @@ path = "crates/flamewm-clipboard/src/connect.rs"
 capability = "x11rb-symbol"
 reason = "Shared connector (with the Linux abstract-socket fallback) for the clipboard owner, keeper and file transfer connections."
 canonical_target = "crates/flamewm-clipboard/src/owner.rs"
+remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-ui-wayland/Cargo.toml renderer-dependency"
+capability = ""
+reason = "The Wayland UI backend is a presenter: it turns renderer-core documents into wl_shm pixels, moved out of the lock screen so apps share it."
+canonical_target = "crates/flamewm-render-core/src"
+remove_by = "0.3.0"
+[[exception]]
+path = "crates/flamewm-ui-wayland/src/paint.rs renderer-symbol"
+capability = ""
+reason = "The Wayland UI backend is a presenter: it turns renderer-core documents into wl_shm pixels, moved out of the lock screen so apps share it."
+canonical_target = "crates/flamewm-render-core/src"
 remove_by = "0.3.0"
