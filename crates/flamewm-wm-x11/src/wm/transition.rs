@@ -315,7 +315,8 @@ impl<C: Connection> Wm<'_, C> {
         // A damaged preview is dropped until recaptured; the open switcher re-requests it.
         self.switcher_thumbs.damage(client);
         if self.switcher.is_open() {
-            self.publish_switcher();
+            // Deferred to the next switcher pump: one republish per turn, not per DamageNotify.
+            self.switcher_republish_due = true;
         }
         self.release_linger(client, "damage");
     }

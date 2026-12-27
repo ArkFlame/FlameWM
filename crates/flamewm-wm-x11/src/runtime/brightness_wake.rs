@@ -41,12 +41,10 @@ impl BrightnessWake {
             let registered = self.reactor.register_raw_fd_with_action(
                 fd,
                 Interest::READ,
-                move |_, readiness| {
-                    // A dead bus stays readable forever: drop the watch, the deadline timer
-                    // still expires any queued write through the sysfs fallback.
-                    if readiness.error || readiness.hangup {
-                        return FdAction::Remove;
-                    }
+                move |_, _readiness| {
+                    // A hangup can arrive with the bus's last reply still unread, so never
+                    // short-circuit it: `on_reply` drains first and drops the watch once libdbus
+                    // sees EOF. The deadline timer still expires queued writes via sysfs.
                     wake.on_reply()
                 },
             );

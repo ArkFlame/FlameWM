@@ -1,5 +1,63 @@
-use super::{SWITCH_GROUPS, effective_value, is_group_custom, member_default};
+use std::borrow::Cow;
+
+use super::{
+    SWITCH_GROUPS, dock_effective_snapshot, dock_effective_snapshot_cow, effective_value,
+    is_group_custom, member_default,
+};
 use crate::settings::{SettingValue, SettingsSnapshot};
+
+#[test]
+fn dock_effective_snapshot_borrows_unless_an_override_is_stored_while_custom() {
+    let mut snapshot = SettingsSnapshot::new(1);
+    snapshot
+        .values
+        .insert("surfaceColor".into(), SettingValue::Text("#112233".into()));
+    // Switch off, no override: borrowed.
+    assert!(matches!(
+        dock_effective_snapshot_cow(&snapshot),
+        Cow::Borrowed(_)
+    ));
+    // Switch on but no dock.* key stored: the global values already are the effective ones.
+    snapshot
+        .values
+        .insert("dock.surfaceCustom".into(), SettingValue::Boolean(true));
+    assert!(matches!(
+        dock_effective_snapshot_cow(&snapshot),
+        Cow::Borrowed(_)
+    ));
+}
+
+#[test]
+fn dock_effective_snapshot_applies_overrides_only_while_custom() {
+    let mut snapshot = SettingsSnapshot::new(1);
+    snapshot
+        .values
+        .insert("surfaceOpacity".into(), SettingValue::Percent(40));
+    snapshot
+        .values
+        .insert("dock.surfaceOpacity".into(), SettingValue::Percent(90));
+    let off = dock_effective_snapshot_cow(&snapshot);
+    assert!(matches!(off, Cow::Borrowed(_)));
+    assert_eq!(
+        off.values.get("surfaceOpacity"),
+        Some(&SettingValue::Percent(40))
+    );
+    snapshot
+        .values
+        .insert("dock.surfaceCustom".into(), SettingValue::Boolean(true));
+    let on = dock_effective_snapshot_cow(&snapshot);
+    assert!(matches!(on, Cow::Owned(_)));
+    assert_eq!(
+        on.values.get("surfaceOpacity"),
+        Some(&SettingValue::Percent(90))
+    );
+    assert_eq!(dock_effective_snapshot(&snapshot), on.into_owned());
+    // The source snapshot is never mutated.
+    assert_eq!(
+        snapshot.values.get("surfaceOpacity"),
+        Some(&SettingValue::Percent(40))
+    );
+}
 
 /// A value of the same wire shape as `default` that differs from it.
 fn stored_value(default: &SettingValue) -> SettingValue {

@@ -204,7 +204,9 @@ pub fn find_matching<'a>(
 pub enum RuleError {
     /// `width` or `height` was given without the other; a size needs both.
     PartialSize,
-    /// `workspace` is not an unsigned number. Carries the text as written.
+    /// `width` or `height` is zero or negative.
+    NonPositiveSize,
+    /// `workspace` is not a workspace number from 1 up. Carries the text as written.
     BadWorkspace(String),
 }
 
@@ -212,7 +214,13 @@ impl std::fmt::Display for RuleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PartialSize => write!(f, "window_rule sets width or height without both"),
-            Self::BadWorkspace(text) => write!(f, "window_rule workspace {text:?} is not a number"),
+            Self::NonPositiveSize => write!(f, "window_rule width and height must be positive"),
+            Self::BadWorkspace(text) => {
+                write!(
+                    f,
+                    "window_rule workspace {text:?} is not a workspace number from 1 up"
+                )
+            }
         }
     }
 }
@@ -258,17 +266,23 @@ pub fn from_config(rule: &config::WindowRule) -> Result<WindowRule, RuleError> {
             .map(|pattern| TextMatch::new(rule.text_mode, pattern.clone()))
     };
     let size = match (rule.width, rule.height) {
-        (Some(width), Some(height)) => Some(set(rule.policy, Size { width, height })),
+        (Some(width), Some(height)) if width > 0 && height > 0 => {
+            Some(set(rule.policy, Size { width, height }))
+        }
+        (Some(_), Some(_)) => return Err(RuleError::NonPositiveSize),
         (None, None) => None,
         _ => return Err(RuleError::PartialSize),
     };
     let workspace = match rule.workspace.as_deref() {
         None => None,
         Some(written) => {
+            // Settings number workspaces from 1, as the user sees them (`window_rules` does too).
             let number = written
                 .trim()
                 .parse::<u32>()
-                .map_err(|_| RuleError::BadWorkspace(written.to_owned()))?;
+                .ok()
+                .filter(|number| *number >= 1)
+                .ok_or_else(|| RuleError::BadWorkspace(written.to_owned()))?;
             Some(set(rule.policy, number))
         }
     };
@@ -604,6 +618,36 @@ mod tests {
             Err(RuleError::BadWorkspace("main".into()))
         );
         assert!(from_config_list(&[half, bad]).is_err());
+    }
+
+    #[test]
+    fn config_entry_rejects_non_positive_sizes_and_workspace_zero() {
+        for (width, height) in [
+            (Some(0), Some(600)),
+            (Some(900), Some(-1)),
+            (Some(-5), Some(-5)),
+        ] {
+            let entry = config::WindowRule {
+                width,
+                height,
+                ..config::WindowRule::default()
+            };
+            assert_eq!(from_config(&entry), Err(RuleError::NonPositiveSize));
+        }
+        let zero = config::WindowRule {
+            workspace: Some("0".into()),
+            ..config::WindowRule::default()
+        };
+        assert_eq!(from_config(&zero), Err(RuleError::BadWorkspace("0".into())));
+        let first = config::WindowRule {
+            workspace: Some("1".into()),
+            width: Some(1),
+            height: Some(1),
+            ..config::WindowRule::default()
+        };
+        let mapped = from_config(&first).expect("workspace 1 and a 1x1 size are valid");
+        assert_eq!(mapped.actions.workspace, Some(Set::Force(1)));
+        assert_eq!(mapped.actions.size, Some(Set::Force(Size::new(1, 1))));
     }
 
     #[test]

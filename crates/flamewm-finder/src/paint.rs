@@ -775,7 +775,7 @@ impl Finder {
 
     pub(super) fn paint_duplicates(&self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         let view = self.view();
-        let groups = if view.revision == self.groups_revision {
+        let groups = if view.duplicates_revision == self.groups_revision {
             self.groups.as_slice()
         } else {
             &[]

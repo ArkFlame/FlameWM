@@ -7,26 +7,56 @@ pub fn run(document: RuntimeDocument, config: X11Config) -> Result<(), String> {
     })
 }
 
-/// Return the default X screen root dimensions in logical pixels (X pixels / device scale).
-pub fn root_geometry() -> Result<(u32, u32), String> {
-    unsafe {
-        let display = XOpenDisplay(ptr::null());
+/// One Xlib connection, opened once so a caller can read the root geometry and then open its window
+/// on the same connection. Dropping it closes the connection unless the window loop has taken it.
+pub struct SharedDisplay {
+    display: *mut Display,
+}
+
+impl SharedDisplay {
+    /// Opens the default display.
+    pub fn open() -> Result<Self, String> {
+        let display = unsafe { XOpenDisplay(ptr::null()) };
         if display.is_null() {
             return Err("XOpenDisplay failed; DISPLAY is unset or unreachable".to_string());
         }
-        let screen = XDefaultScreen(display);
-        crate::device_scale::refresh(display);
-        let width = XDisplayWidth(display, screen).max(0) as u32;
-        let height = XDisplayHeight(display, screen).max(0) as u32;
-        XCloseDisplay(display);
-        if width == 0 || height == 0 {
-            return Err("X11 root geometry is empty".to_string());
-        }
-        Ok((
-            crate::device_scale::from_x_u(width),
-            crate::device_scale::from_x_u(height),
-        ))
+        Ok(Self { display })
     }
+
+    /// Root size in logical pixels (X pixels / device scale), read on this connection.
+    pub fn root_geometry(&self) -> Result<(u32, u32), String> {
+        unsafe {
+            let screen = XDefaultScreen(self.display);
+            crate::device_scale::refresh(self.display);
+            let width = XDisplayWidth(self.display, screen).max(0) as u32;
+            let height = XDisplayHeight(self.display, screen).max(0) as u32;
+            if width == 0 || height == 0 {
+                return Err("X11 root geometry is empty".to_string());
+            }
+            Ok((
+                crate::device_scale::from_x_u(width),
+                crate::device_scale::from_x_u(height),
+            ))
+        }
+    }
+
+    /// Hands the connection to the caller, who now owns it and must close it with `XCloseDisplay`.
+    fn into_raw(self) -> *mut Display {
+        let display = self.display;
+        std::mem::forget(self);
+        display
+    }
+}
+
+impl Drop for SharedDisplay {
+    fn drop(&mut self) {
+        unsafe { XCloseDisplay(self.display) };
+    }
+}
+
+/// Return the default X screen root dimensions in logical pixels (X pixels / device scale).
+pub fn root_geometry() -> Result<(u32, u32), String> {
+    SharedDisplay::open()?.root_geometry()
 }
 
 /// Requested outer geometry (root-relative position and client size) for the
@@ -126,6 +156,42 @@ where
 /// it held back during the batch (for example the newest coalesced pointer motion).
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_controller_events_with_reactor_geometry_batched<F, P, R, B>(
+    document: RuntimeDocument,
+    config: X11Config,
+    reactor: &mut Reactor,
+    geometry: WindowGeometrySlot,
+    press_watch: RawPressWatch,
+    on_event: F,
+    on_press: P,
+    on_reactor: R,
+    on_batch_end: B,
+) -> Result<(), String>
+where
+    F: FnMut(&ControllerEvent, &mut RuntimeDocument) -> Result<(), String>,
+    P: FnMut(&RawPress, &mut RuntimeDocument) -> Result<(), String>,
+    R: FnMut(&mut RuntimeDocument) -> Result<(), String>,
+    B: FnMut(&mut RuntimeDocument) -> Result<(), String>,
+{
+    let display = SharedDisplay::open()?;
+    run_on_shared_display_with_reactor_geometry_batched(
+        display,
+        document,
+        config,
+        reactor,
+        geometry,
+        press_watch,
+        on_event,
+        on_press,
+        on_reactor,
+        on_batch_end,
+    )
+}
+
+/// The batched reactor loop on a connection the caller already opened (see [`SharedDisplay`]). The
+/// loop takes the connection over and closes it when it returns.
+#[allow(clippy::too_many_arguments)]
+pub fn run_on_shared_display_with_reactor_geometry_batched<F, P, R, B>(
+    display: SharedDisplay,
     mut document: RuntimeDocument,
     config: X11Config,
     reactor: &mut Reactor,
@@ -142,12 +208,13 @@ where
     R: FnMut(&mut RuntimeDocument) -> Result<(), String>,
     B: FnMut(&mut RuntimeDocument) -> Result<(), String>,
 {
+    let display = display.into_raw();
     unsafe {
-        let display = XOpenDisplay(ptr::null());
-        if display.is_null() {
-            return Err("XOpenDisplay failed; DISPLAY is unset or unreachable".to_string());
-        }
-        let mut app = match X11App::new(display, &config) {
+        let opened = {
+            let _open = flamewm_profiler::start("x11.window.open");
+            X11App::new(display, &config)
+        };
+        let mut app = match opened {
             Ok(app) => app,
             Err(error) => {
                 XCloseDisplay(display);

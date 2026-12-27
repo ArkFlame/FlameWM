@@ -8,6 +8,7 @@
 use xkbcommon::xkb;
 use xkbcommon::xkb::Keysym;
 
+use crate::secret::wipe;
 use crate::state::Key;
 
 /// Keeps the compiled keymap and the modifier state the compositor last reported.
@@ -42,14 +43,16 @@ impl KeyMapper {
     /// The character a press of `keycode` produces, if it produces exactly one.
     #[must_use]
     pub fn character(&self, keycode: u32) -> Option<char> {
-        let text = self.state.key_get_utf8(keycode.into());
+        // Every press lands here, so the text is typed secret until it is wiped below.
+        let mut text = self.state.key_get_utf8(keycode.into());
         let mut characters = text.chars();
-        let first = characters.next()?;
         // Control characters (Escape, Backspace, Enter) are handled by keysym, not as text.
-        if first.is_control() || characters.next().is_some() {
-            return None;
-        }
-        Some(first)
+        let character = match (characters.next(), characters.next()) {
+            (Some(first), None) if !first.is_control() => Some(first),
+            _ => None,
+        };
+        wipe(&mut text);
+        character
     }
 
     /// Whether Caps Lock (the `Lock` modifier) is on for the state last applied.

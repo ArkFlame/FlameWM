@@ -268,9 +268,10 @@ impl State {
         if self.pin_focus_to_lock() {
             return;
         }
-        // Keys never go to a window nothing shows (minimised or on another workspace). Callers that
-        // mean to focus one reveal it first, as `Command::Activate` and xdg activation do.
-        if id.is_some_and(|id| self.model.is_hidden(id)) {
+        // Keys never go to a window nothing shows (minimised, on another workspace, or no longer
+        // managed). Callers that mean to focus one reveal it first, as `Command::Activate` and xdg
+        // activation do.
+        if id.is_some_and(|id| !self.model.is_shown(id)) {
             return;
         }
         // A live exclusive layer keeps the keyboard (and X input focus). The window still activates:
@@ -403,17 +404,28 @@ impl State {
     fn refocus_ending_grab(&mut self, may_end: bool) {
         // A pointer move or resize on a window that a shortcut just minimised or sent to another
         // workspace must end, or the hidden window keeps following the pointer until release.
-        let ended_grab = may_end && self.grab.is_some_and(|grab| {
-            matches!(grab, Grab::Move { id, .. } | Grab::Resize { id, .. } if self.model.is_hidden(id))
-        });
-        if ended_grab {
+        let hidden_grab = match self.grab {
+            Some(Grab::Move { id, .. } | Grab::Resize { id, .. })
+                if may_end && self.model.is_hidden(id) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
+        if let Some(id) = hidden_grab {
             self.grab = None;
             self.refresh_cursor_status();
             self.snap_preview.hide();
+            // A resize configure the grab deferred would go out on the next paint and open a
+            // geometry transaction, holding the visible outputs' repaint for a window nothing
+            // shows. Same as `minimize_window`.
+            if self.pending_configure == Some(id) {
+                self.pending_configure = None;
+            }
         }
         let next = self.model.visible_top_first_iter().next();
         self.set_focus(next);
-        if ended_grab {
+        if hidden_grab.is_some() {
             self.resolve_pointer_hover();
         }
     }
@@ -431,7 +443,7 @@ impl State {
             return;
         }
         // Same invariant as `set_focus`: hover never gives keys to a window nothing shows.
-        if self.model.is_hidden(id) {
+        if !self.model.is_shown(id) {
             return;
         }
         let previous = self.focused;

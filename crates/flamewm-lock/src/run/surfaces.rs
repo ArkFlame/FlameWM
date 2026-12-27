@@ -131,13 +131,13 @@ impl LockLoop {
             return false;
         }
         if let Err(error) = runtime.with_document(fallback.handle, |view| {
-            document::apply_document(view, &self.settings, width, height, background.clone())
+            document::apply_document(view, &self.settings, width, height, &background)
         }) {
             eprintln!("flamewm-lock: theme resized root coverage failed: {error:?}");
             return false;
         }
         fallback.rect = root;
-        fallback.base_background = background.into();
+        fallback.base_background = background;
         self.root = root;
         self.shown = None;
         self.shown_power = None;

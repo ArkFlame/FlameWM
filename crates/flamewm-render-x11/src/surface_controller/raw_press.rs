@@ -124,9 +124,40 @@ pub(super) unsafe fn window_title(display: *mut Display, window: Window) -> Opti
     }
 }
 
+thread_local! {
+    /// `xi_raw_press_opcode` answers per display address. A server's XInput support does not change
+    /// under a live connection, and every window creation asks, so the two queries run once.
+    static RAW_PRESS_OPCODE: std::cell::RefCell<
+        std::collections::HashMap<usize, Option<std::os::raw::c_int>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// XInput2 opcode when the server speaks XI 2.0. `None` disables raw dismissal;
 /// FocusOut and Escape still dismiss the popup.
 pub(crate) unsafe fn xi_raw_press_opcode(display: *mut Display) -> Option<std::os::raw::c_int> {
+    let key = display as usize;
+    if let Some(cached) = RAW_PRESS_OPCODE.with(|cache| cache.borrow().get(&key).copied()) {
+        return cached;
+    }
+    // SAFETY: the caller's contract on `display` is passed through unchanged.
+    let opcode = unsafe { query_raw_press_opcode(display) };
+    RAW_PRESS_OPCODE.with(|cache| cache.borrow_mut().insert(key, opcode));
+    opcode
+}
+
+/// Drops this thread's cached XI opcode for `display`, so a Display address reused by a later
+/// connection re-queries the server. Called from the `Drop` of `SurfaceController` and `X11App` before
+/// the connection closes; an owner that opens its own connection must call it too.
+pub(crate) fn forget_raw_press_opcode_for_display(display: *mut Display) {
+    let key = display as usize;
+    let _ = RAW_PRESS_OPCODE.try_with(|cache| cache.borrow_mut().remove(&key));
+}
+
+/// The two server round trips behind `xi_raw_press_opcode`.
+///
+/// # Safety
+/// `display` must be a live Xlib connection.
+unsafe fn query_raw_press_opcode(display: *mut Display) -> Option<std::os::raw::c_int> {
     // SAFETY: live connection; out-pointers are locals.
     unsafe {
         let mut opcode: std::os::raw::c_int = 0;

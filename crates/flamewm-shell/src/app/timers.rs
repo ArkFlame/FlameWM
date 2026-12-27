@@ -158,6 +158,28 @@ fn minute_chain_schedule(
 }
 
 impl ShellLoop {
+    /// Hands the application-catalog inotify descriptor to the reactor once it exists. The callback
+    /// reads the queued events on the reactor turn, and the tick that follows publishes the refreshed
+    /// catalog to the dock. A descriptor the reactor refuses leaves the watch inactive, so the dock
+    /// falls back to its polled revalidation instead of waiting on events nobody reads.
+    fn register_catalog_watch(reactor: &flamewm_reactor::ReactorHandle) {
+        let Some(fd) = flamewm_applications::claim_catalog_watch_fd() else {
+            return;
+        };
+        let registered =
+            reactor.register_raw_fd_with_action(fd, calloop::Interest::READ, |_, _| {
+                if flamewm_applications::drain_catalog_watch() {
+                    flamewm_reactor::FdAction::Continue
+                } else {
+                    flamewm_reactor::FdAction::Remove
+                }
+            });
+        if let Err(error) = registered {
+            flamewm_applications::deactivate_catalog_watch();
+            flamewm_api::diag_eprintln!("flamewm-shell: catalog watch not registered: {error}");
+        }
+    }
+
     /// Makes the reactor return from dispatch immediately so the next tick runs.
     pub(super) fn request_tick(&self) {
         if let Some(wake) = &self.wake {
@@ -176,6 +198,7 @@ impl ShellLoop {
         clock_due: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         reactor: &flamewm_reactor::ReactorHandle,
     ) -> Result<(), UiBackendError> {
+        Self::register_catalog_watch(reactor);
         self.drain_raw_press_observations(runtime);
         self.drain_shortcut_results();
         if self.quick_kind_open.is_none() {
@@ -818,9 +841,10 @@ impl ShellLoop {
             self.dock_stage
                 .autohide
                 .and_then(|model| model.deadline(now)),
-            // Idle dock freshness: without this candidate the 5s-gated catalog revalidation in
+            // Idle dock freshness: without this candidate the gated catalog revalidation in
             // `sync_dock` waits for the next unrelated tick, so pinned icons can stay stale
-            // indefinitely on an idle desktop. One wake per interval while enabled+ready.
+            // indefinitely on an idle desktop. One wake per revalidation interval while
+            // enabled+ready (300 s with the inotify watch, 30 s without it).
             // Game mode suspends it like the weather and usage schedulers: no per-interval
             // wake (and dir stat pass) behind a fullscreen game. The exit tick runs `sync_dock`
             // before this publish, so a stale `catalog_checked` revalidates on that turn.
@@ -888,6 +912,10 @@ impl ShellLoop {
             self.weather_tray_retry
                 .next_deadline()
                 .filter(|_| !self.game_mode.active()),
+            // A panel sync that failed retries on a bounded backoff; only future deadlines.
+            self.surfaces
+                .panel_sync_retry_at(now)
+                .filter(|_| !self.game_mode.active()),
         ]);
         // An already-due candidate would become a zero dispatch timeout. Its tick
         // just ran and did not service it, so retry after one floor instead of
@@ -930,7 +958,7 @@ impl ShellLoop {
         if changed.workspaces {
             if let Some(index) = active {
                 let name = names.get(index).map_or("", String::as_str);
-                if let Err(error) = self.osd.workspace_renamed(index, name, runtime, settings) {
+                if let Err(error) = self.osd.workspace_renamed(index, name, runtime) {
                     flamewm_api::diag_eprintln!(
                         "flamewm-shell: workspace OSD rename failed (nonfatal): {error:?}"
                     );

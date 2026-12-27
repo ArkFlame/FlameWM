@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use flamewm_api::FlameResult;
 use flamewm_api::settings::SettingValue;
-use flamewm_control_core::{ControlError, ControlRequest, ControlResponse};
+use flamewm_control_core::{
+    ControlError, ControlRequest, ControlResponse, IFACE_DISPLAYS, IFACE_PANELS, IFACE_SETTINGS,
+    IFACE_SHORTCUTS,
+};
 use flamewm_control_dbus::{ControlClient, ControlSignalClient};
 use flamewm_control_wire::ControlSignal;
 use flamewm_dbus_reactor::BusKind;
@@ -45,9 +48,17 @@ pub struct SettingsSignals {
 }
 
 impl SettingsSignals {
+    /// Subscribes to exactly the signals [`reproject_scope`] acts on. The bus daemon drops the rest,
+    /// so window, workspace, system and weather snapshots never wake the Settings process.
     pub fn connect_session() -> FlameResult<Self> {
         Ok(Self {
-            client: ControlSignalClient::connect_session()?,
+            client: ControlSignalClient::connect_session_scoped_signals(&[
+                (IFACE_SETTINGS, "SettingsSnapshotChanged"),
+                (IFACE_DISPLAYS, "DisplaysSnapshotChanged"),
+                (IFACE_DISPLAYS, "DisplayTransactionChanged"),
+                (IFACE_SHORTCUTS, "ShortcutsChanged"),
+                (IFACE_PANELS, "PanelsSnapshotChanged"),
+            ])?,
         })
     }
 

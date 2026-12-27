@@ -95,13 +95,14 @@ impl<C: Connection> Wm<'_, C> {
     /// no titlebar, border or resize handles for them.
     pub(super) fn read_decoration(&self, window: Window, kind: WindowKind) -> Decoration {
         let (motif, gtk) = self.read_raw_decoration_hints(window);
+        let decoration = Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref());
         // Seed/refresh the raw-hint cache from this authoritative read. The
         // manage-time call is the seed, so a later unchanged `PropertyNotify`
         // compares against it without any extra X request.
         self.decoration_hints_cache
             .borrow_mut()
-            .insert(window, (motif.clone(), gtk.clone()));
-        Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref())
+            .insert(window, (motif, gtk));
+        decoration
     }
 
     fn decoration_from_hints(
@@ -143,10 +144,11 @@ impl<C: Connection> Wm<'_, C> {
         } else {
             (other, fresh)
         };
+        let decoration = Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref());
         self.decoration_hints_cache
             .borrow_mut()
-            .insert(window, (motif.clone(), gtk.clone()));
-        Self::decoration_from_hints(kind, motif.as_deref(), gtk.as_deref())
+            .insert(window, (motif, gtk));
+        decoration
     }
 
     /// Fresh raw payload of the notified hint property vs the cached one:
@@ -165,13 +167,20 @@ impl<C: Connection> Wm<'_, C> {
     ) -> DecorationHintChange {
         let is_motif = atom == self.atoms.motif_wm_hints;
         let fresh = self.read_cardinals(client, atom, if is_motif { 5 } else { 4 });
-        let cached = self
+        // Compared in place: a cached entry is never cloned just to be tested. A missing entry
+        // is not equal to anything, so it reads as changed.
+        let unchanged = self
             .decoration_hints_cache
             .borrow()
             .get(&client)
-            .map(|(motif, gtk)| if is_motif { motif } else { gtk })
-            .cloned();
-        if cached.as_ref() == Some(&fresh) {
+            .is_some_and(|(motif, gtk)| {
+                if is_motif {
+                    *motif == fresh
+                } else {
+                    *gtk == fresh
+                }
+            });
+        if unchanged {
             DecorationHintChange::Unchanged
         } else {
             DecorationHintChange::Changed(fresh)

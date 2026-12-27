@@ -5,6 +5,8 @@
 //! requests are answered inside the modal loop; drop-target data arrives as `SelectionNotify`
 //! on the normal event loop.
 
+mod incr;
+
 use std::mem::MaybeUninit;
 use std::os::raw::{c_int, c_long, c_uint};
 use std::path::PathBuf;
@@ -24,6 +26,8 @@ use crate::xlib_ext::{
     XTranslateCoordinates,
 };
 
+use incr::PropertyNote;
+
 const SELECTION_CLEAR: c_int = 29;
 const SELECTION_REQUEST: c_int = 30;
 pub(crate) const SELECTION_NOTIFY: c_int = 31;
@@ -31,11 +35,10 @@ const QUEUED_AFTER_FLUSH: c_int = 2;
 const GRAB_SUCCESS: c_int = 0;
 const FINISH_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_WINDOW_DEPTH: usize = 64;
-/// Upper bound for one served `text/uri-list`, and (in 32-bit units, plus one so an oversized value
-/// still trips the 256 KiB payload check) for one property read: a foreign client controls both
-/// the type list and the dropped data, so a read must never materialise tens of MiB.
-const MAX_PROPERTY_UNITS: c_long = (MAX_SERVED_BYTES / 4 + 1) as c_long;
-const MAX_SERVED_BYTES: usize = 256 * 1024;
+/// Units for a generic property read (type list, XdndAware): one past 256 KiB, so a larger value
+/// shows as `bytes_after != 0`. A foreign client controls these values, so a read must never
+/// materialise tens of MiB.
+const MAX_PROPERTY_UNITS: c_long = (256 * 1024 / 4 + 1) as c_long;
 const DATA_PROPERTY: &str = "FLAMEWM_XDND_DATA";
 
 #[derive(Clone, Copy)]
@@ -53,6 +56,7 @@ pub(crate) struct XdndAtoms {
     action_link: Atom,
     action_ask: Atom,
     type_list: Atom,
+    incr: Atom,
     uri_list: Atom,
     text_plain: Atom,
     ark_service: Atom,
@@ -78,6 +82,7 @@ impl XdndAtoms {
             action_link: get("XdndActionLink"),
             action_ask: get("XdndActionAsk"),
             type_list: get("XdndTypeList"),
+            incr: get("INCR"),
             uri_list: get(protocol::URI_LIST),
             text_plain: get(protocol::TEXT_PLAIN),
             ark_service: get(protocol::ARK_SERVICE_TYPE),
@@ -190,17 +195,28 @@ fn first_long(bytes: &[u8]) -> Option<u64> {
     Some(c_long::from_ne_bytes(raw) as u64)
 }
 
-/// Reads a property, optionally deleting it. Returns `(type, format, bytes)`.
+/// One property read: the reply's type and format, the bytes returned, and the bytes the server
+/// still held past the requested length (non-zero when the value was longer than requested).
+struct PropertyValue {
+    type_: Atom,
+    format: c_int,
+    bytes: Vec<u8>,
+    bytes_after: c_ulong,
+}
+
+/// Reads up to `length` 32-bit units of a property, optionally deleting it. Deletion happens only
+/// when the whole value was returned. `None` when the property is absent or the request fails.
 ///
 /// # Safety
 ///
 /// `display` must be live and `window` must be a valid window id.
-unsafe fn read_property(
+unsafe fn get_property(
     display: *mut Display,
     window: Window,
     property: Atom,
+    length: c_long,
     delete: bool,
-) -> Option<(Atom, c_int, Vec<u8>)> {
+) -> Option<PropertyValue> {
     let mut actual_type: Atom = 0;
     let mut actual_format: c_int = 0;
     let mut items: c_ulong = 0;
@@ -213,7 +229,7 @@ unsafe fn read_property(
             window,
             property,
             0,
-            MAX_PROPERTY_UNITS,
+            length,
             delete as Bool,
             0,
             &mut actual_type,
@@ -222,7 +238,8 @@ unsafe fn read_property(
             &mut after,
             &mut data,
         );
-        if status != 0 || data.is_null() {
+        // Type None is an absent property; a present but empty value may still have no data pointer.
+        if status != 0 || actual_type == 0 {
             if !data.is_null() {
                 XFree(data.cast());
             }
@@ -234,14 +251,38 @@ unsafe fn read_property(
             32 => std::mem::size_of::<c_long>(),
             _ => 0,
         };
-        let bytes = if unit == 0 {
+        let bytes = if data.is_null() || unit == 0 {
             Vec::new()
         } else {
             std::slice::from_raw_parts(data, items as usize * unit).to_vec()
         };
-        XFree(data.cast());
-        Some((actual_type, actual_format, bytes))
+        if !data.is_null() {
+            XFree(data.cast());
+        }
+        Some(PropertyValue {
+            type_: actual_type,
+            format: actual_format,
+            bytes,
+            bytes_after: after,
+        })
     }
+}
+
+/// Reads a property of up to `MAX_PROPERTY_UNITS`, optionally deleting it. Returns
+/// `(type, format, bytes)`.
+///
+/// # Safety
+///
+/// `display` must be live and `window` must be a valid window id.
+unsafe fn read_property(
+    display: *mut Display,
+    window: Window,
+    property: Atom,
+    delete: bool,
+) -> Option<(Atom, c_int, Vec<u8>)> {
+    // SAFETY: forwarded from the caller.
+    unsafe { get_property(display, window, property, MAX_PROPERTY_UNITS, delete) }
+        .map(|value| (value.type_, value.format, value.bytes))
 }
 
 /// # Safety
@@ -403,6 +444,7 @@ fn drag_action_event(event: DropEvent, hover: Option<&str>) -> ActionEvent {
 }
 
 fn emit_drag_events<F>(
+    app: &mut X11App,
     events: Vec<DropEvent>,
     document: &mut RuntimeDocument,
     on_action: &mut F,
@@ -411,10 +453,13 @@ fn emit_drag_events<F>(
 where
     F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
 {
-    for event in events {
-        on_action(&drag_action_event(event, hover), document)?;
-    }
-    Ok(())
+    let scale = document.ui_scale();
+    app.with_callback_text(scale, || -> Result<(), String> {
+        for event in events {
+            on_action(&drag_action_event(event, hover), document)?;
+        }
+        Ok(())
+    })
 }
 
 impl X11App {
@@ -515,10 +560,10 @@ impl X11App {
                         .filter(|action| !action.is_empty());
                     self.interaction.hover = hit;
                     self.mark_input_repaint();
-                    emit_drag_events(events, document, on_action, target.as_deref())?;
+                    emit_drag_events(self, events, document, on_action, target.as_deref())?;
                 }
             } else {
-                emit_drag_events(events, document, on_action, None)?;
+                emit_drag_events(self, events, document, on_action, None)?;
             }
             Ok(true)
         } else if kind == atoms.leave {
@@ -528,7 +573,7 @@ impl X11App {
                 .map(|state| state.target.leave(source))
                 .unwrap_or_default();
             self.clear_drag_hover();
-            emit_drag_events(events, document, on_action, None)?;
+            emit_drag_events(self, events, document, on_action, None)?;
             Ok(true)
         } else if kind == atoms.drop_ {
             let time = data[2] as u64;
@@ -541,7 +586,7 @@ impl X11App {
             if self.xdnd.as_ref().is_some_and(|state| state.hover_only()) {
                 // A hover-only target never converts, so no drop event follows: end the hover here.
                 self.clear_drag_hover();
-                emit_drag_events(vec![DropEvent::Leave], document, on_action, None)?;
+                emit_drag_events(self, vec![DropEvent::Leave], document, on_action, None)?;
             }
             Ok(true)
         } else {
@@ -577,7 +622,7 @@ impl X11App {
         // An expired hover ends locally exactly like a `Leave`; no wire message is sent because
         // the target cannot send `XdndLeave` and no `XdndDrop` happened.
         self.clear_drag_hover();
-        emit_drag_events(events, document, on_action, None)
+        emit_drag_events(self, events, document, on_action, None)
     }
 
     /// Time left before a drop waiting on its source, or an idle hover-only target, must be
@@ -610,12 +655,11 @@ impl X11App {
         if note.requestor != self.window || note.selection != atoms.selection {
             return Ok(false);
         }
-        // SAFETY: the window is this app's; the property is consumed (deleted) once read.
+        // SAFETY: the window is this app's; the value is consumed (deleted) once read.
         let bytes = if note.property == 0 {
             None
         } else {
-            unsafe { read_property(self.display, self.window, atoms.data, true) }
-                .map(|(_, _, bytes)| bytes)
+            unsafe { incr::take_drop_value(self.display, self.window, atoms) }
         };
         let Some(state) = self.xdnd.as_mut() else {
             return Ok(false);
@@ -623,7 +667,7 @@ impl X11App {
         let (events, replies) = state.target.selection_bytes(bytes);
         // SAFETY: replies reference this window's live display.
         unsafe { self.send_replies(&replies, atoms) };
-        emit_drag_events(events, document, on_action, None)?;
+        emit_drag_events(self, events, document, on_action, None)?;
         Ok(true)
     }
 
@@ -776,6 +820,7 @@ impl X11App {
         if paths.is_empty() || !paths.iter().all(|path| path.is_absolute()) {
             return Err("file drag needs a non-empty list of absolute paths".into());
         }
+        let mut outgoing = incr::Outgoing::new(protocol::encode_uri_list(paths));
         let (display, window) = (self.display, self.window);
         // SAFETY: display and window are live; every out-pointer is a local.
         unsafe {
@@ -797,10 +842,12 @@ impl X11App {
             );
             let mut deferred = Vec::new();
             let result = if grabbed == GRAB_SUCCESS {
-                self.drag_loop(atoms, paths, &mut deferred)
+                self.drag_loop(atoms, &mut outgoing, &mut deferred)
             } else {
                 Err(format!("pointer grab failed status={grabbed}"))
             };
+            // INCR transfers still running when the drag ends are aborted here.
+            incr::abort_all(display, &mut outgoing);
             XUngrabPointer(display, CURRENT_TIME);
             if XGetSelectionOwner(display, atoms.selection) == window {
                 XSetSelectionOwner(display, atoms.selection, 0, CURRENT_TIME);
@@ -878,7 +925,7 @@ impl X11App {
     unsafe fn drag_loop(
         &self,
         atoms: XdndAtoms,
-        paths: &[PathBuf],
+        outgoing: &mut incr::Outgoing,
         deferred: &mut Vec<XEvent>,
     ) -> Result<(), String> {
         let (display, window) = (self.display, self.window);
@@ -915,8 +962,15 @@ impl X11App {
         let root_window = unsafe { XRootWindow(display, self.screen) };
         let mut next_button_check = Instant::now() + BUTTON_CHECK_INTERVAL;
         loop {
+            if outgoing.busy() {
+                // SAFETY: display is live.
+                unsafe { incr::reap_expired(display, outgoing) };
+            }
+            // A drop ends once its target has finished, or at the deadline when no INCR transfer
+            // is still being read: a transfer ends by its own idle or absolute timeout instead.
             if let Some((_, deadline)) = dropped
                 && Instant::now() >= deadline
+                && !outgoing.busy()
             {
                 return Ok(());
             }
@@ -1022,7 +1076,21 @@ impl X11App {
                     };
                     if request.selection == atoms.selection {
                         // SAFETY: requestor is a live window named by the server.
-                        unsafe { answer_selection_request(display, atoms, paths, &request) };
+                        unsafe { answer_selection_request(display, atoms, outgoing, &request) };
+                    }
+                }
+                incr::PROPERTY_NOTIFY => {
+                    // SAFETY: the discriminator selects the PropertyNotify layout.
+                    let note = unsafe { ptr::read(&event as *const XEvent as *const PropertyNote) };
+                    // A requestor's delete of an INCR property asks for the next chunk. Any other
+                    // property event belongs to the window loop.
+                    // SAFETY: display is live; a window no transfer serves is simply not matched.
+                    let served = note.state == incr::PROPERTY_DELETE
+                        && unsafe {
+                            incr::serve_next_chunk(display, atoms, outgoing, note.window, note.atom)
+                        };
+                    if !served {
+                        deferred.push(event);
                     }
                 }
                 SELECTION_CLEAR => return Ok(()),
@@ -1060,7 +1128,8 @@ unsafe fn buttons_still_down(display: *mut Display, root: Window) -> bool {
     same_screen == 0 || mask_has_drag_button(mask)
 }
 
-/// Serves `XdndSelection` as `TARGETS` or `text/uri-list`, refusing anything else.
+/// Serves `XdndSelection` as `TARGETS` or `text/uri-list`, refusing anything else. A URI list too
+/// large for one write goes out by INCR (see `incr::serve_uri_list`).
 ///
 /// # Safety
 ///
@@ -1068,7 +1137,7 @@ unsafe fn buttons_still_down(display: *mut Display, root: Window) -> bool {
 unsafe fn answer_selection_request(
     display: *mut Display,
     atoms: XdndAtoms,
-    paths: &[PathBuf],
+    outgoing: &mut incr::Outgoing,
     request: &SelectionRequestEvent,
 ) {
     let property = if request.property == 0 {
@@ -1092,21 +1161,10 @@ unsafe fn answer_selection_request(
                 2,
             );
             served = property;
-        } else if request.target == atoms.uri_list {
-            let bytes = protocol::encode_uri_list(paths);
-            if bytes.len() <= MAX_SERVED_BYTES {
-                XChangeProperty(
-                    display,
-                    request.requestor,
-                    property,
-                    atoms.uri_list,
-                    8,
-                    PROP_MODE_REPLACE,
-                    bytes.as_ptr(),
-                    bytes.len() as c_int,
-                );
-                served = property;
-            }
+        } else if request.target == atoms.uri_list
+            && incr::serve_uri_list(display, atoms, outgoing, request.requestor, property)
+        {
+            served = property;
         }
         send_selection_notify(
             display,

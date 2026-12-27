@@ -46,7 +46,7 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             state.refocus();
         }
         Command::SetGeometry(id, rect) => {
-            state.model.set_rect(id, rect);
+            state.model.set_outer_rect(id, rect);
             state.apply_geometry(id);
         }
         Command::SetShortcuts(bindings) => {

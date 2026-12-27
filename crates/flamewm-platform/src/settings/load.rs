@@ -1,9 +1,11 @@
 //! Safe startup load for the settings file.
 //!
 //! File IO only: parsing, validation and key tables stay with `ConfigStore`/`ProductSettings`.
-//! Every read failure degrades to defaults; the original bytes are preserved under a
-//! `settings.corrupt-<epoch>` name so a bad file is never silently destroyed. The caller receives
-//! at most one notice string, already emitted once through the existing `flamewm:` error line.
+//! Every read failure degrades to defaults. Bad bytes are preserved under a `settings.corrupt-<epoch>`
+//! name so a bad file is never silently destroyed. An I/O error (EMFILE, EIO, EACCES) says nothing
+//! about the bytes, so that file is left in place and saves are refused while it cannot be read.
+//! The caller receives at most one notice string, already emitted once through the existing
+//! `flamewm:` error line.
 
 #[cfg(test)]
 use std::io;
@@ -45,6 +47,15 @@ pub(crate) fn notice_text(path: &Path, backup: Option<&Path>, reason: &str) -> S
     }
 }
 
+/// Build the notice for a read that failed with an I/O error. The file is not moved, so no backup is
+/// named. Pure: no printing, no IO.
+pub(crate) fn io_failure_notice_text(path: &Path, reason: &str) -> String {
+    format!(
+        "flamewm: settings {} {reason}; not quarantined, using defaults; saving is refused while it cannot be read",
+        path.display()
+    )
+}
+
 /// Emit exactly one error-line notice and return it for callers/tests that need the text.
 fn report(notice: &str) -> String {
     eprintln!("{notice}");
@@ -53,9 +64,9 @@ fn report(notice: &str) -> String {
 
 /// Load settings from `path`, degrading to defaults on every failure.
 ///
-/// A missing file is a normal fresh install and is silent. An unreadable, oversized,
-/// non-UTF-8, blank or unparsable
-/// file is quarantined to `settings.corrupt-<epoch>` and reported once; defaults are used instead.
+/// A missing file is a normal fresh install and is silent. An I/O failure is reported once and the
+/// file is left in place. An unreadable, oversized, non-UTF-8, blank or unparsable file is
+/// quarantined to `settings.corrupt-<epoch>` and reported once; defaults are used instead.
 /// Out-of-range scalars are clamped in place, so the rest of the file survives; that emits the
 /// same clamped line the settings writer prints and produces no notice.
 /// This function never returns an `Err`, so a bad file or a read-only home cannot abort startup.
@@ -110,6 +121,15 @@ pub fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
             settings: defaults,
             notice: None,
         },
+        // Not evidence of bad bytes: no quarantine. `persist_settings` refuses to write over the file
+        // while it cannot be read, so the defaults never replace the user's settings.
+        Err(ReadFailure::Io) => {
+            let notice = io_failure_notice_text(path, failure_reason(ReadFailure::Io));
+            LoadOutcome {
+                settings: defaults,
+                notice: Some(report(&notice)),
+            }
+        }
         Err(failure) => {
             let backup = quarantine(path, epoch_secs).ok();
             let notice = notice_text(path, backup.as_deref(), failure_reason(failure));
@@ -146,11 +166,15 @@ mod tests {
     }
 
     #[test]
-    fn decode_read_distinguishes_missing_from_unreadable() {
+    fn decode_read_separates_missing_unusable_and_io() {
         let missing = io::Error::new(ErrorKind::NotFound, "gone");
+        let not_regular = io::Error::new(ErrorKind::InvalidData, "not a regular file");
         let denied = io::Error::new(ErrorKind::PermissionDenied, "denied");
+        let too_many_files = io::Error::from_raw_os_error(24); // EMFILE
         assert_eq!(decode_read(Err(missing)), Err(ReadFailure::NotFound));
-        assert_eq!(decode_read(Err(denied)), Err(ReadFailure::Unreadable));
+        assert_eq!(decode_read(Err(not_regular)), Err(ReadFailure::Unreadable));
+        assert_eq!(decode_read(Err(denied)), Err(ReadFailure::Io));
+        assert_eq!(decode_read(Err(too_many_files)), Err(ReadFailure::Io));
     }
 
     #[test]
@@ -159,6 +183,23 @@ mod tests {
         assert_eq!(failure_reason(ReadFailure::Unreadable), "unreadable");
         assert_eq!(failure_reason(ReadFailure::NotUtf8), "not UTF-8");
         assert_eq!(failure_reason(ReadFailure::TooLarge), "too large");
+        assert_eq!(
+            failure_reason(ReadFailure::Io),
+            "could not be read (I/O error)"
+        );
+    }
+
+    #[test]
+    fn io_failure_notice_is_one_line_and_never_claims_a_backup() {
+        let notice = io_failure_notice_text(Path::new("settings"), failure_reason(ReadFailure::Io));
+        assert!(!notice.contains('\n'));
+        assert_eq!(notice.matches("flamewm:").count(), 1);
+        assert!(notice.contains("could not be read (I/O error)"));
+        assert!(!notice.contains("temporarily"));
+        assert!(notice.contains("not quarantined"));
+        assert!(notice.contains("using defaults"));
+        assert!(notice.contains("saving is refused while it cannot be read"));
+        assert!(!notice.contains("preserved"));
     }
 
     #[test]

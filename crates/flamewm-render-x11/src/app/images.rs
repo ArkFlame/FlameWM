@@ -654,27 +654,23 @@ impl X11App {
         height: u32,
         asset_id: u16,
     ) -> Result<Pixmap, String> {
-        let mut transparent = vec![false; (width as usize) * (height as usize)];
-        // Same-extent images need no resampling: the scaled index is the identity, so the
-        // per-pixel u64 divisions can be skipped.
+        // Alpha of the destination pixel (x, y), read straight from the source. Same-extent images
+        // need no resampling: the scaled index is the identity, so the u64 divisions are skipped.
+        // Nothing is buffered per pixel, so a cache miss costs no w*h scratch allocation.
         let same_size = width == src_width && height == src_height;
-        for y in 0..height {
-            let sy = if same_size {
-                y
+        let alpha_at = |x: u32, y: u32| -> u8 {
+            let (sx, sy) = if same_size {
+                (x, y)
             } else {
-                ((y as u64 * src_height as u64) / height as u64) as u32
+                (
+                    ((x as u64 * src_width as u64) / width as u64) as u32,
+                    ((y as u64 * src_height as u64) / height as u64) as u32,
+                )
             };
-            for x in 0..width {
-                let sx = if same_size {
-                    x
-                } else {
-                    ((x as u64 * src_width as u64) / width as u64) as u32
-                };
-                let a = pixels[((sy as usize * src_width as usize) + sx as usize) * 4 + 3];
-                transparent[(y as usize) * (width as usize) + x as usize] = a < 128;
-            }
-        }
-        if !transparent.iter().any(|t| *t) {
+            pixels[((sy as usize * src_width as usize) + sx as usize) * 4 + 3]
+        };
+        let any_transparent = (0..height).any(|y| (0..width).any(|x| alpha_at(x, y) < 128));
+        if !any_transparent {
             return Ok(0);
         }
         let (root_w, root_h) = self.root_extent();
@@ -706,11 +702,11 @@ impl X11App {
         for y in 0..height {
             let mut x = 0u32;
             while x < width {
-                while x < width && transparent[(y as usize) * (width as usize) + x as usize] {
+                while x < width && alpha_at(x, y) < 128 {
                     x += 1;
                 }
                 let start = x;
-                while x < width && !transparent[(y as usize) * (width as usize) + x as usize] {
+                while x < width && alpha_at(x, y) >= 128 {
                     x += 1;
                 }
                 if x > start {

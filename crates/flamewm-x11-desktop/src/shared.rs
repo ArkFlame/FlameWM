@@ -218,10 +218,20 @@ pub fn text_from_bytes(bytes: &[u8]) -> String {
         .to_owned()
 }
 
+/// Scale from the published thousandths. Absent, zero or unparsable means 1.0, so a plain X11
+/// session is unchanged.
+#[must_use]
+fn device_scale_from_thousandths(thousandths: Option<u32>) -> f64 {
+    match thousandths {
+        Some(value) if value > 0 => f64::from(value) / 1000.0,
+        _ => 1.0,
+    }
+}
+
 /// The `XWayland` device scale the compositor publishes as `_FLAMEWM_DEVICE_SCALE` (thousandths) on the
-/// root (issue #501). Absent or malformed means 1.0, so a plain X11 session is unchanged.
+/// root (issue #501).
 fn root_device_scale(conn: &RustConnection, root: Window) -> f64 {
-    let read = || -> Option<f64> {
+    let read = || -> Option<u32> {
         let atom = conn
             .intern_atom(true, b"_FLAMEWM_DEVICE_SCALE")
             .ok()?
@@ -236,10 +246,9 @@ fn root_device_scale(conn: &RustConnection, root: Window) -> f64 {
             .ok()?
             .reply()
             .ok()?;
-        let thousandths = reply.value32()?.next()?;
-        (thousandths > 0).then(|| f64::from(thousandths) / 1000.0)
+        reply.value32()?.next()
     };
-    read().unwrap_or(1.0)
+    device_scale_from_thousandths(read())
 }
 
 pub fn root_pointer(
@@ -268,6 +277,13 @@ pub fn root_pointer(
     })
 }
 
+/// `RandR` mode ids are 32-bit. A wider `ModeId` cannot name a mode, and truncating it would let it
+/// alias a different, valid mode.
+fn randr_mode_id(mode: ModeId) -> FlameResult<u32> {
+    u32::try_from(mode.0)
+        .map_err(|_| FlameError::new(ErrorCode::InvalidArgument, "RandR mode id is out of range"))
+}
+
 pub fn apply_mode(
     conn: &RustConnection,
     root: Window,
@@ -282,6 +298,7 @@ pub fn apply_mode(
             "RandR mode transaction already pending",
         ));
     }
+    let mode_id = randr_mode_id(mode)?;
     let resources = conn
         .randr_get_screen_resources_current(root)
         .map_err(FlameError::io)?
@@ -299,7 +316,7 @@ pub fn apply_mode(
             continue;
         }
         let crtc = info.crtc;
-        if crtc == 0 || !info.modes.contains(&(mode.0 as u32)) {
+        if crtc == 0 || !info.modes.contains(&mode_id) {
             return Err(FlameError::new(
                 ErrorCode::InvalidArgument,
                 "RandR output or mode is not active",
@@ -317,7 +334,7 @@ pub fn apply_mode(
                 resources.config_timestamp,
                 old.x,
                 old.y,
-                mode.0 as u32,
+                mode_id,
                 old.rotation,
                 &old.outputs,
             )
@@ -484,5 +501,23 @@ mod tests {
         assert_eq!(projected[1].id, ModeId(7));
         assert_eq!(projected[1].refresh_millihz, 60_000);
         assert!(!projected[1].preferred);
+    }
+
+    #[test]
+    fn randr_mode_id_rejects_ids_that_would_alias_after_truncation() {
+        assert_eq!(randr_mode_id(ModeId(7)).ok(), Some(7));
+        assert_eq!(
+            randr_mode_id(ModeId(u64::from(u32::MAX))).ok(),
+            Some(u32::MAX)
+        );
+        assert!(randr_mode_id(ModeId((1 << 32) | 7)).is_err());
+    }
+
+    #[test]
+    fn device_scale_defaults_to_one_unless_published_and_positive() {
+        assert_eq!(device_scale_from_thousandths(None), 1.0);
+        assert_eq!(device_scale_from_thousandths(Some(0)), 1.0);
+        assert_eq!(device_scale_from_thousandths(Some(2000)), 2.0);
+        assert_eq!(device_scale_from_thousandths(Some(1250)), 1.25);
     }
 }

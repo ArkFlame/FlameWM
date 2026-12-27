@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::num::IntErrorKind;
 use std::path::{Path, PathBuf};
 
 use flamewm_api::output_brightness::clamp_percent;
@@ -60,8 +61,11 @@ impl OutputBrightnessStore {
                 && connector
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
-            let Ok(percent) = value.trim().parse::<u8>() else {
-                continue;
+            let percent = match value.trim().parse::<u8>() {
+                Ok(percent) => percent,
+                // Too large for a byte still names a level: it clamps to the top of the range.
+                Err(error) if matches!(error.kind(), IntErrorKind::PosOverflow) => u8::MAX,
+                Err(_) => continue,
             };
             if valid_name {
                 levels.insert(connector.to_owned(), clamp_percent(percent));
@@ -86,20 +90,28 @@ impl OutputBrightnessStore {
             .unwrap_or_default()
     }
 
-    /// Writes the store atomically: a sibling temp file, then a rename over `path`. Not fsynced, so a
-    /// power cut may lose the newest level, but the file is never half-written. The caller is the
-    /// compositor thread, which must not wait on the disk for a key press.
+    /// Writes the store atomically (see [`write_atomic`]). Blocks on the disk, so the compositor never
+    /// calls it directly: it queues [`serialize`](Self::serialize)d text on `flamewm_api::disk_io`.
     ///
     /// # Errors
     /// Returns the first I/O error from creating the directory, writing or renaming.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::File::create(&tmp)?.write_all(self.serialize().as_bytes())?;
-        std::fs::rename(&tmp, path)
+        write_atomic(path, &self.serialize())
     }
+}
+
+/// Writes `text` atomically: a sibling temp file, then a rename over `path`. Not fsynced, so a power
+/// cut may lose the newest level, but the file is never half-written.
+///
+/// # Errors
+/// Returns the first I/O error from creating the directory, writing or renaming.
+pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::File::create(&tmp)?.write_all(text.as_bytes())?;
+    std::fs::rename(&tmp, path)
 }
 
 /// `$XDG_STATE_HOME/flamewm/output-brightness`, falling back to `~/.local/state`.
@@ -140,10 +152,25 @@ mod tests {
     #[test]
     fn parse_skips_garbage_and_clamps_values() {
         let store = OutputBrightnessStore::parse(
-            "HDMI-A-1=40\nDP-2=250\nbad line\n=5\nDP 3=10\nDP-4=abc\neDP-1=0\n",
+            "HDMI-A-1=40\nDP-2=250\nDP-5=300\nDP-6=99999999999999999999\nbad line\n=5\nDP 3=10\nDP-4=abc\nDP-7=-5\neDP-1=0\n",
         );
         assert_eq!(store.level("HDMI-A-1"), 40);
         assert_eq!(store.level("DP-2"), 100);
+        assert_eq!(
+            store.level("DP-5"),
+            100,
+            "above 255 clamps to the top, not skipped"
+        );
+        assert_eq!(
+            store.level("DP-6"),
+            100,
+            "overflowing digits clamp to the top"
+        );
+        assert_eq!(
+            store.level("DP-7"),
+            DEFAULT_PERCENT,
+            "a negative value is malformed"
+        );
         assert_eq!(store.level("eDP-1"), clamp_percent(0));
         assert_eq!(store.level("DP 3"), DEFAULT_PERCENT);
         assert_eq!(store.level("DP-4"), DEFAULT_PERCENT);

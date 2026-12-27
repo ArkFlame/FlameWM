@@ -12,8 +12,12 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
 cd "$ROOT"
 BASE="${1:-origin/main}"
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+# Shared target dir, mold and nice, as in dev/check.sh: deps build once for all dev scripts.
+. "$ROOT/scripts/dev/env.sh"
 
+if ! git rev-parse --verify -q "$BASE^{commit}" >/dev/null; then
+  echo "dev-check: base ref $BASE not found; checking only uncommitted and untracked changes" >&2
+fi
 changed="$( { git diff --name-only "$BASE"...HEAD 2>/dev/null || true; git diff --name-only HEAD; git ls-files --others --exclude-standard; } | sort -u)"
 if [ -z "$changed" ]; then
   echo "dev-check: no changed files vs $BASE; nothing to check"
@@ -59,7 +63,7 @@ print(" ".join(sorted(closure)))
 case "$plan" in
   ALL)
     echo "dev-check: root build config changed; running full workspace check"
-    cargo check --workspace --all-targets
+    "${FLAME_NICE[@]}" cargo check --workspace --all-targets
     ;;
   NONE)
     echo "dev-check: changed files are outside crates/ (no crate check needed)"
@@ -68,12 +72,13 @@ case "$plan" in
     echo "dev-check: crates = $plan"
     args=()
     for c in $plan; do args+=(-p "$c"); done
-    cargo check "${args[@]}" --all-targets
+    "${FLAME_NICE[@]}" cargo check "${args[@]}" --all-targets
     if [ "${DEV_CHECK_TESTS:-0}" = "1" ]; then
-      cargo test "${args[@]}"
+      "${FLAME_NICE[@]}" cargo test "${args[@]}"
     fi
     ;;
 esac
 
-python3 -I tools/architecture_guard.py >/dev/null
+# Guard output stays visible: on failure it is the only explanation.
+python3 -I tools/architecture_guard.py
 echo "OK dev-check (architecture guard passed)"

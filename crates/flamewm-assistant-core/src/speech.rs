@@ -155,6 +155,11 @@ pub fn encode_wav(pcm: &[i16]) -> Vec<u8> {
     out
 }
 
+/// Most transcript kept from stdout: text, a few KB per minute of speech.
+const MAX_TRANSCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+/// Most stdout kept from a play command. Players print nothing useful on success.
+const MAX_PLAY_OUTPUT_BYTES: u64 = 64 * 1024;
+
 /// Transcribes by sending a WAV file on stdin to the configured command. `{model}` is the
 /// verified model path; the transcript is read from stdout.
 pub struct CommandTranscriber {
@@ -186,7 +191,9 @@ impl Transcriber for CommandTranscriber {
         let model = self.model.to_string_lossy().into_owned();
         let argv = expand(&self.template, &[("model", &model)])?;
         let wav = encode_wav(pcm16_mono_16k);
-        let stdout = self.runner.run(&argv, &wav, &self.cancel)?;
+        let stdout = self
+            .runner
+            .run_capped(&argv, &wav, &self.cancel, MAX_TRANSCRIPT_BYTES)?;
         Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
     }
 }
@@ -289,7 +296,9 @@ fn play_file(
 ) -> Result<(), AssistantError> {
     let file = file.to_string_lossy().into_owned();
     let argv = expand(template, &[("file", &file)])?;
-    runner.run(&argv, &[], token).map(|_| ())
+    runner
+        .run_capped(&argv, &[], token, MAX_PLAY_OUTPUT_BYTES)
+        .map(|_| ())
 }
 
 #[derive(Debug, Default)]

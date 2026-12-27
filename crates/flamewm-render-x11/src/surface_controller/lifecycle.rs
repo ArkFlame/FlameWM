@@ -11,6 +11,8 @@ impl SurfaceController {
             // Read the compositor's native scale before any caller converts
             // panel geometry or creates its first surface.
             crate::device_scale::refresh(display);
+            // Then follow the compositor's later republishes of it, so the cache never goes stale.
+            crate::device_scale::watch(display);
             install_x_io_error_handler();
             install_x_protocol_error_handler();
             crate::xlib::return_large_frees_to_system();

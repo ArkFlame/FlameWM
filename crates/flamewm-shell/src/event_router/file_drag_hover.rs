@@ -6,9 +6,18 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use flamewm_shell::taskbar::drag_hover::HoverEntry;
 use flamewm_ui_x11::{SurfaceEvent, UiDragEvent};
 
 use super::*;
+
+/// Hover entry named by a drag target node: a task slot (`task.slot.N`) or a pager cell
+/// (`workspace.N` / `workspace-N`). Every other node yields `None`.
+fn hover_entry_for_target(target: &str) -> Option<HoverEntry> {
+    slot_of(target, "task.slot.")
+        .map(HoverEntry::Task)
+        .or_else(|| workspace_cell_for_secondary_action(target).map(HoverEntry::Workspace))
+}
 
 /// Monotonic milliseconds for the hold timer, measured from the first call.
 fn hold_ms(now: Instant) -> u64 {
@@ -40,20 +49,21 @@ impl ShellLoop {
                         InteractionOrigin::Output(output) => Some(output),
                         InteractionOrigin::Ignore => None,
                     };
-                let slot = flamewm_ui_x11::surface_drag_target(event)
-                    .and_then(|target| slot_of(target, "task.slot."));
-                // A slot on another output is a different entry and needs a fresh hold.
+                let entry = flamewm_ui_x11::surface_drag_target(event)
+                    .and_then(hover_entry_for_target)
+                    .filter(|entry| self.hover_entry_accepts(*entry));
+                // An entry on another output is a different entry and needs a fresh hold.
                 let before = self.drag_hover.hovered();
-                let output_changed = slot.is_some()
+                let output_changed = entry.is_some()
                     && output.is_some()
                     && output.as_ref() != self.drag_hover_output.as_ref();
-                match (slot, output) {
-                    (Some(slot), Some(output)) => {
+                match (entry, output) {
+                    (Some(entry), Some(output)) => {
                         if output_changed {
                             self.drag_hover.cancel();
                         }
                         self.drag_hover_output = Some(output);
-                        self.drag_hover.pointer_over(Some(slot), hold_ms(now));
+                        self.drag_hover.pointer_over(Some(entry), hold_ms(now));
                     }
                     _ => self.drag_hover.pointer_over(None, hold_ms(now)),
                 }
@@ -86,8 +96,8 @@ impl ShellLoop {
         let ms = hold_ms(now);
         let fired = self.drag_hover.poll(ms);
         self.drag_hover_at = hold_deadline(now, self.drag_hover.wait_ms(ms));
-        if let Some(slot) = fired {
-            self.activate_drag_hover_slot(slot);
+        if let Some(entry) = fired {
+            self.activate_drag_hover_entry(entry);
         }
     }
 
@@ -96,14 +106,32 @@ impl ShellLoop {
         self.publish_wake(now);
     }
 
-    fn activate_drag_hover_slot(&mut self, slot: usize) {
-        let Some(output) = self.drag_hover_output.as_ref() else {
-            return;
-        };
-        if let Some(requests) = self.shell.task_hover_activation_requests(slot, output) {
-            for request in requests {
-                self.submit(request);
+    /// Whether the shell can act on `entry` right now. A pager cell that is empty or already
+    /// active never starts a hold, so hovering the current workspace does nothing.
+    fn hover_entry_accepts(&self, entry: HoverEntry) -> bool {
+        match entry {
+            HoverEntry::Task(_) => true,
+            HoverEntry::Workspace(cell) => self.shell.workspace_hover_request(cell).is_some(),
+        }
+    }
+
+    /// Runs the activation a fired hold names, re-checked against the live state: a task needs its
+    /// window, a workspace must still differ from the active one. Never launches anything.
+    fn activate_drag_hover_entry(&mut self, entry: HoverEntry) {
+        let requests = match entry {
+            HoverEntry::Task(slot) => {
+                let Some(output) = self.drag_hover_output.as_ref() else {
+                    return;
+                };
+                self.shell.task_hover_activation_requests(slot, output)
             }
+            HoverEntry::Workspace(cell) => self
+                .shell
+                .workspace_hover_request(cell)
+                .map(|request| vec![request]),
+        };
+        for request in requests.unwrap_or_default() {
+            self.submit(request);
         }
     }
 
@@ -138,5 +166,26 @@ mod tests {
             250
         );
         assert_eq!(hold_ms_since(epoch + Duration::from_millis(9), epoch), 0);
+    }
+
+    #[test]
+    fn drag_targets_name_task_slots_and_pager_cells_only() {
+        assert_eq!(
+            hover_entry_for_target("task.slot.3"),
+            Some(HoverEntry::Task(2))
+        );
+        assert_eq!(hover_entry_for_target("task.slot.0"), None);
+        assert_eq!(
+            hover_entry_for_target("workspace.2"),
+            Some(HoverEntry::Workspace(2))
+        );
+        assert_eq!(
+            hover_entry_for_target("workspace-5"),
+            Some(HoverEntry::Workspace(5))
+        );
+        assert_eq!(hover_entry_for_target("workspace.0"), None);
+        assert_eq!(hover_entry_for_target("workspace.menu.remove"), None);
+        assert_eq!(hover_entry_for_target("taskbar.surface"), None);
+        assert_eq!(hover_entry_for_target(""), None);
     }
 }

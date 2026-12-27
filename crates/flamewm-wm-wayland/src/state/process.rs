@@ -220,6 +220,19 @@ impl State {
         );
     }
 
+    /// `XCURSOR_SIZE` for a child. An `XWayland` client draws in X pixels, which are device pixels
+    /// while `XWayland` runs at the client scale (sharp mode), so its theme is scaled by that scale;
+    /// with sharp mode off the client scale is 1 and this is the nominal size. A native Wayland client
+    /// scales its own buffers, so it keeps the nominal size and is not scaled twice.
+    fn child_cursor_size(&self) -> u32 {
+        let nominal = self.nominal_cursor_size();
+        if self.display_number.is_some() {
+            crate::cursor::device_cursor_size(nominal, self.xwayland_scale().get())
+        } else {
+            nominal
+        }
+    }
+
     /// Spawns a prepared command with the compositor's display overrides and tracks the child.
     /// A launch that never starts cancels its startup-feedback ID.
     fn start_child(
@@ -252,7 +265,7 @@ impl State {
             command.env("XCURSOR_THEME", self.cursors.theme_name());
         }
         if !command.get_envs().any(|(key, _)| key == "XCURSOR_SIZE") {
-            command.env("XCURSOR_SIZE", self.nominal_cursor_size().to_string());
+            command.env("XCURSOR_SIZE", self.child_cursor_size().to_string());
         }
         match self.display_number {
             Some(display) => {
@@ -277,7 +290,7 @@ impl State {
         // Read before the spawn: a window opened during the spawn still belongs to this launch.
         let window_baseline =
             expects_window.then(|| flamewm_applications::launch_watch::OPENED_WINDOWS.count());
-        match flamewm_applications::session_teardown::spawn_in_own_group(command) {
+        match flamewm_applications::session_teardown::spawn_in_own_group_unreset(command) {
             Ok(child) => {
                 // Children inherit the shell's nice value and OOM shield; the reset is queued to the
                 // priority worker so the `/proc` I/O never delays the shortcut that spawned it.

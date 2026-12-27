@@ -37,10 +37,11 @@ use std::time::{Duration, Instant};
 
 use crate::create::count_inputs;
 use crate::error::{ArchiveError, Result};
+use crate::extract::remove_created_dest;
 use crate::progress::{CancelToken, MIN_INTERVAL, Progress, Summary};
 use crate::safe_path;
 use crate::visit::{Entry, Kind};
-use crate::writer::{PartialGuard, sync_and_rename, unique_partial_path};
+use crate::writer::{PartialGuard, rename_no_replace, sync_and_rename, unique_partial_path};
 
 const TOOL_NAMES: [&str; 2] = ["7zz", "7z"];
 /// First wait between two checks of a running child. Short, so a quick tool returns at once.
@@ -350,9 +351,10 @@ fn try_drain_closed<R: Read + Send + 'static>(
     })
 }
 
-/// Lists the entries of a 7z archive.
-pub fn list(archive: &Path) -> Result<Vec<Entry>> {
-    list_with(&find_tool()?, archive, &CancelToken::new())
+/// Lists the entries of a 7z archive. Cancel kills the `7z l` child and reaps it before returning
+/// `Cancelled`; see `list_with`.
+pub fn list_cancellable(archive: &Path, cancel: &CancelToken) -> Result<Vec<Entry>> {
+    list_with(&find_tool()?, archive, cancel)
 }
 
 /// One parsed entry from the reader thread, or the end of the stream. `TooLarge` means the byte
@@ -385,6 +387,9 @@ enum LineEnd {
 }
 
 fn list_with(tool: &Path, archive: &Path, cancel: &CancelToken) -> Result<Vec<Entry>> {
+    if cancel.is_cancelled() {
+        return Err(ArchiveError::Cancelled);
+    }
     let args = [
         OsString::from("l"),
         OsString::from("-slt"),
@@ -989,18 +994,6 @@ pub(crate) fn extract_with(
     }
 }
 
-/// Removes a destination only when this call created it and it is now empty.
-/// `created` is snapshotted before `create_dir_all`, but a concurrent creator
-/// can populate the destination in between (its `create_dir_all` still succeeds
-/// and stage names can collide), so `remove_dir_all` could delete foreign
-/// files. `remove_dir` refuses a non-empty directory, leaving any partial
-/// output in place instead of deleting files this call cannot prove are its own.
-fn remove_created_dest(dest: &Path, created: bool) {
-    if created {
-        let _ = fs::remove_dir(dest);
-    }
-}
-
 /// Allocates the unique staging directory and returns it with its guard
 /// already armed, so there is no instant where the created directory is
 /// unguarded. Unique per call (pid + shared sequence via
@@ -1183,38 +1176,6 @@ fn stage_and_move(
     Ok(summary)
 }
 
-/// Moves `src` to `target` without replacing an existing `target`. Files use `hard_link` (fails
-/// atomically with `AlreadyExists`) then unlink, mirroring `publish_no_replace` in
-/// `flamewm-remote-fs/src/client.rs`. Directories have no atomic no-replace rename in std, so they
-/// re-check immediately before `rename`; the residual window is one syscall wide.
-fn rename_no_replace(src: &Path, target: &Path, is_dir: bool) -> io::Result<()> {
-    let exists = || {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} already exists", target.display()),
-        )
-    };
-    if is_dir {
-        if fs::symlink_metadata(target).is_ok() {
-            return Err(exists());
-        }
-        return fs::rename(src, target);
-    }
-    match fs::hard_link(src, target) {
-        Ok(()) => {
-            let _ = fs::remove_file(src);
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(exists()),
-        Err(_) => {
-            if fs::symlink_metadata(target).is_ok() {
-                return Err(exists());
-            }
-            fs::rename(src, target)
-        }
-    }
-}
-
 /// `create_dir_all` that records each directory it creates, shallowest first, so a rollback can
 /// remove exactly the directories this run made. Recording happens before the create, so a create
 /// that fails part-way still leaves its partial directories on the list.
@@ -1366,7 +1327,7 @@ fn create_with(
         let _ = fs::remove_file(&partial);
         return Err(err);
     }
-    // Last cancel point before publish: `run` reports the child's success even when a cancel
+    // Cancel point before the sync: `run` reports the child's success even when a cancel
     // arrived during its final phase, and the archive must never publish once cancelled. The
     // partial is complete but unwanted here, so the armed `PartialGuard` removes it on return,
     // exactly like the `Err` arms below.
@@ -1377,10 +1338,11 @@ fn create_with(
     // The tool closed `.partial` on exit, but nothing syncs it, so a crash
     // could zero-fill a renamed archive. Sync before rename (fatal on
     // failure, temp removed), then best-effort sync the parent directory
-    // so the rename itself is durable. Mirrors `create::create_inner`.
-    if let Err(err) = sync_and_rename(&partial, &out_abs) {
+    // so the rename itself is durable. `sync_and_rename` checks cancel again
+    // after the sync. Mirrors `create::create_inner`.
+    if let Err(err) = sync_and_rename(&partial, &out_abs, false, cancel) {
         let _ = fs::remove_file(&partial);
-        return Err(err.into());
+        return Err(err);
     }
     partial_guard.armed = false;
 
@@ -1401,8 +1363,8 @@ fn create_with(
 
 #[cfg(test)]
 mod no_replace_tests {
-    use super::rename_no_replace;
     use crate::tests::Scratch;
+    use crate::writer::rename_no_replace;
     use std::fs;
 
     #[test]

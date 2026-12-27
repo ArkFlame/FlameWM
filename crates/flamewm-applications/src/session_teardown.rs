@@ -29,12 +29,22 @@ fn groups() -> MutexGuard<'static, Vec<Pid>> {
     GROUPS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Spawns `command` as the leader of a new process group and tracks that group for logout.
+/// Spawns `command` as the leader of a new process group, resets its priority to default, and
+/// tracks that group for logout.
 pub fn spawn_in_own_group(command: &mut Command) -> std::io::Result<Child> {
     command.process_group(0);
     // The X11 WM runs boosted (nice and OOM shield), and children inherit both: reset them here so
     // every launched program starts at default priority, as the Wayland compositor already does.
     let child = flamewm_integrations_linux::realtime::spawn_user_program(command)?;
+    track_group(child.id());
+    Ok(child)
+}
+
+/// As [`spawn_in_own_group`], but leaves the priority reset to the caller. For a caller that already
+/// queues the reset elsewhere, so the `/proc` writes do not run on the spawning thread.
+pub fn spawn_in_own_group_unreset(command: &mut Command) -> std::io::Result<Child> {
+    command.process_group(0);
+    let child = command.spawn()?;
     track_group(child.id());
     Ok(child)
 }

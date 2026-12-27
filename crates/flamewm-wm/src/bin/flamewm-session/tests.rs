@@ -559,14 +559,28 @@ fn vanished_parent_during_wm_readiness_is_not_the_shutdown_error() {
 }
 
 #[test]
-fn control_bootstrap_backoff_doubles_from_100ms_to_a_one_second_cap() {
+fn control_bootstrap_backoff_doubles_from_25ms_to_a_quarter_second_cap() {
     let mut delay = CONTROL_BOOTSTRAP_INITIAL_BACKOFF;
     let mut waits = Vec::new();
     for _ in 0..6 {
         waits.push(delay.as_millis());
         delay = next_control_backoff(delay);
     }
-    assert_eq!(waits, [100, 200, 400, 800, 1000, 1000]);
+    assert_eq!(waits, [25, 50, 100, 200, 250, 250]);
+}
+
+#[test]
+fn control_bootstrap_window_probes_stay_bounded() {
+    // Probes sent across the whole bootstrap window, each waiting the previous backoff.
+    let mut delay = CONTROL_BOOTSTRAP_INITIAL_BACKOFF;
+    let mut elapsed = Duration::ZERO;
+    let mut probes = 0;
+    while elapsed < CONTROL_BOOTSTRAP_WINDOW {
+        probes += 1;
+        elapsed += delay;
+        delay = next_control_backoff(delay);
+    }
+    assert!(probes <= 16, "too many control probes: {probes}");
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! Pure clipboard payload encoding and parsing. No X11 access happens here.
 
+use std::fmt;
+use std::ops::Deref;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -130,21 +132,74 @@ pub fn text_plain(paths: &[PathBuf]) -> Vec<u8> {
     out
 }
 
+/// Overwrites `bytes` before its allocation is freed. Dropping a buffer only deallocates: the heap
+/// block keeps the clipboard bytes until a later allocation reuses it, so a cleared or evicted entry
+/// would stay readable in freed memory.
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    // A plain dead store could be optimized away; observing the buffer keeps the overwrite.
+    let _ = std::hint::black_box(&*bytes);
+}
+
+/// Clipboard bytes that are wiped when their last holder drops them. The history and the owner
+/// thread share one allocation (see `history::Item::payloads`), so the wipe happens once, when the
+/// final `Arc` goes, instead of after each copy.
+pub struct Secret(Vec<u8>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.0);
+    }
+}
+
+impl Deref for Secret {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl PartialEq for Secret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for Secret {}
+
+impl fmt::Debug for Secret {
+    /// Length only: the bytes may be a password manager's secret.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Secret({} bytes)", self.0.len())
+    }
+}
+
+/// Wraps `bytes` as a shared, self-wiping payload.
+pub fn shared(bytes: Vec<u8>) -> Arc<Secret> {
+    Arc::new(Secret(bytes))
+}
+
 /// Clipboard target entries: MIME target name and its shared payload bytes.
-pub type Payloads = Vec<(&'static str, Arc<Vec<u8>>)>;
+pub type Payloads = Vec<(&'static str, Arc<Secret>)>;
 
 /// Every file-clipboard target the owner advertises, in publication order.
 pub fn payloads(paths: &[PathBuf], op: FileOp) -> Payloads {
     vec![
-        (URI_LIST, Arc::new(uri_list(paths))),
-        (GNOME_FILES, Arc::new(gnome_files(op, paths))),
-        (KDE_CUT, Arc::new(kde_cut(op).to_vec())),
-        (TEXT_PLAIN, Arc::new(text_plain(paths))),
+        (URI_LIST, shared(uri_list(paths))),
+        (GNOME_FILES, shared(gnome_files(op, paths))),
+        (KDE_CUT, shared(kde_cut(op).to_vec())),
+        (TEXT_PLAIN, shared(text_plain(paths))),
     ]
 }
 
 pub const IMAGE_PNG: &str = "image/png";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// Whether `bytes` start with the PNG signature.
+pub fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(PNG_SIGNATURE)
+}
 
 /// `image/png` target. Returns `None` unless `png` starts with the PNG signature.
 pub fn png_payloads(png: &[u8]) -> Option<Payloads> {
@@ -153,8 +208,7 @@ pub fn png_payloads(png: &[u8]) -> Option<Payloads> {
 
 /// `image/png` target taking ownership of the bytes, so the PNG is not copied again.
 pub fn png_payloads_owned(png: Vec<u8>) -> Option<Payloads> {
-    png.starts_with(PNG_SIGNATURE)
-        .then(|| vec![(IMAGE_PNG, Arc::new(png))])
+    is_png(&png).then(|| vec![(IMAGE_PNG, shared(png))])
 }
 
 /// Text targets: UTF-8 targets (`UTF8_STRING`, `text/plain;charset=utf-8`, `text/plain`, `TEXT`)
@@ -162,7 +216,7 @@ pub fn png_payloads_owned(png: Vec<u8>) -> Option<Payloads> {
 /// toolkits (Chromium, Qt, GTK) advertise the `text/plain` family; legacy X11 clients use
 /// `TEXT`/`STRING`. Bytes are copied once into a shared allocation that every target reuses.
 pub fn text_payloads(text: &str) -> Payloads {
-    let bytes: Arc<Vec<u8>> = Arc::new(text.as_bytes().to_vec());
+    let bytes = shared(text.as_bytes().to_vec());
     let mut payloads = vec![
         ("UTF8_STRING", Arc::clone(&bytes)),
         (TEXT_PLAIN_CHARSET_UTF8, Arc::clone(&bytes)),
@@ -357,6 +411,20 @@ mod text_tests {
         for (_, payload) in &payloads {
             assert_eq!(payload.as_slice(), "é界".as_bytes());
         }
+    }
+
+    #[test]
+    fn wipe_zeroes_every_byte() {
+        let mut bytes = b"clipboard secret".to_vec();
+        wipe_bytes(&mut bytes);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        assert_eq!(bytes.len(), 16);
+    }
+
+    #[test]
+    fn secret_debug_never_prints_the_bytes() {
+        let secret = Secret(b"hunter2".to_vec());
+        assert_eq!(format!("{secret:?}"), "Secret(7 bytes)");
     }
 
     #[test]

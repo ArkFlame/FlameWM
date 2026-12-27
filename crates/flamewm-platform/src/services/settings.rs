@@ -142,6 +142,12 @@ impl SettingsService {
         self.snapshot_cache.clone()
     }
 
+    /// Borrowed form of [`Self::snapshot`] for readers that only look at a few keys.
+    #[must_use]
+    pub fn snapshot_ref(&self) -> &SettingsSnapshot {
+        &self.snapshot_cache
+    }
+
     pub fn load_text(&mut self, text: &str) -> FlameResult<()> {
         let mut parsed = self.store.parse_snapshot(text)?;
         if parsed.revision <= self.store.current().revision {
@@ -271,8 +277,10 @@ impl SettingsService {
         Ok(())
     }
 
-    /// Persists one per-output shell scale through the same candidate, persist, and commit steps as
+    /// Persists one per-output shell scale through the same candidate and commit steps as
     /// `persist_hotkeys`. `None` removes the output's key. An unchanged scale writes nothing.
+    /// The write is debounced on the writer thread, so the compositor loop never waits on fsync; a
+    /// failed write is reported by the next `flush`.
     pub fn persist_scale(&mut self, output: &str, scale: Option<u16>) -> FlameResult<()> {
         let mut candidate = self.store.current().clone();
         let value = scale.map(|scale| SettingValue::Integer(i64::from(scale)));
@@ -282,7 +290,7 @@ impl SettingsService {
         }
         // Scale is Displays-domain state: the settings revision stays put so
         // Settings clients holding it are not made stale by an unannounced bump.
-        self.persist_now(&candidate)?;
+        self.schedule_persist(&candidate)?;
         self.store.adopt_scales(&candidate);
         self.bump_generation();
         Ok(())
@@ -296,7 +304,8 @@ impl SettingsService {
         }
         let mut candidate = self.store.current().clone();
         candidate.panel_edges.insert(output.to_owned(), edge);
-        self.persist_now(&candidate)?;
+        // Debounced like `persist_scale`: the loop never waits on fsync for a panel drag.
+        self.schedule_persist(&candidate)?;
         self.store.adopt_panel_edges(&candidate);
         self.bump_generation();
         Ok(())

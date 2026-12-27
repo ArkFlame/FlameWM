@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use std::{fs, path::PathBuf};
 
 use flamewm_ui_x11::{
@@ -6,8 +6,10 @@ use flamewm_ui_x11::{
 };
 
 use crate::entry::app::{is_popup_refusal, shell_slow_note, ShellLoop};
+use crate::taskbar::popup_machine::{
+    quick_popup_group, PopupEvent, PopupOutcome, TRAY_VOLUME_ACTION,
+};
 use flamewm_shell::quick_controls::host::is_quick_popup_title;
-use flamewm_shell::quick_controls::QuickControlKind;
 use flamewm_shell::runtime::InteractionContext;
 
 /// C07 stage helper: open a static profiler span. Static labels only.
@@ -34,9 +36,6 @@ pub(crate) use drag::*;
 use helpers::*;
 
 const OUTSIDE_RELEASE_ACTION: &str = "surface.outside.release";
-
-/// Tray volume source node; its release toggles the audio popup.
-const TRAY_VOLUME_ACTION: &str = "volume.open";
 
 const TASKBAR_SURFACE_ACTION: &str = "taskbar.surface";
 

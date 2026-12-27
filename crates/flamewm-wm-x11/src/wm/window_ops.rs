@@ -214,8 +214,7 @@ impl<C: Connection> Wm<'_, C> {
                 }
             }
             self.raise_docks_above_normal(client, state.frame)?;
-            workspace_counters().query_tree.increment();
-            Some(self.conn.query_tree(self.screen().root)?.reply()?)
+            Some(self.query_root_tree()?)
         } else {
             None
         };
@@ -291,12 +290,15 @@ impl<C: Connection> Wm<'_, C> {
         }
     }
 
+    /// Sends a `WM_PROTOCOLS` message. ICCCM 4.1.7 and 4.2.8.1 want the server time of the event
+    /// that caused it, so the newest one seen is used; `CurrentTime` only before any event arrived.
     fn send_protocol(&self, client: Window, protocol: Atom) -> Result<(), ReplyError> {
+        let time = self.focus_guard.last_server_time().unwrap_or(CURRENT_TIME);
         let event = ClientMessageEvent::new(
             32,
             client,
             self.atoms.wm_protocols,
-            [protocol, CURRENT_TIME, 0, 0, 0],
+            [protocol, time, 0, 0, 0],
         );
         self.conn
             .send_event(false, client, EventMask::NO_EVENT, event)?;
@@ -402,8 +404,7 @@ impl<C: Connection> Wm<'_, C> {
             && !controller.session.is_idle()
         {
             let (next, commit) = interaction::step(&controller, FrameEvent::Cancel);
-            self.store_controller(client, &next);
-            self.execute_effects(client, &commit)?;
+            self.store_then_execute(client, &next, &commit)?;
         }
         Ok(())
     }
@@ -811,8 +812,7 @@ impl<C: Connection> Wm<'_, C> {
             )?;
             if self.switcher.is_open() {
                 // The frame just went to the top: lift an open switcher card above it.
-                workspace_counters().query_tree.increment();
-                let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+                let tree = self.query_root_tree()?;
                 self.raise_switcher_cards(&tree)?;
             }
         } else {
@@ -1053,8 +1053,7 @@ impl<C: Connection> Wm<'_, C> {
 
     /// `Super+J` / `Super+K`: focus the next/previous visible normal window in stack order.
     pub(super) fn cycle_window(&mut self, step: i32) -> Result<(), ReplyError> {
-        workspace_counters().query_tree.increment();
-        let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+        let tree = self.query_root_tree()?;
         let stack: Vec<Window> = tree
             .children
             .iter()

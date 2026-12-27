@@ -330,12 +330,10 @@ fn draws_pointer(requested: bool, from_screencopy: bool) -> bool {
     requested && !from_screencopy
 }
 
-fn new_file(
-    path: &Path,
-    write: impl FnOnce(&mut fs::File) -> Result<(), String>,
-) -> Result<(), String> {
-    ensure_parent(path)?;
-    // create_new guards user data against accidental overwrite and symlink tricks.
+/// Opens `path` as a new owner-only file and never an existing one. `create_new` guards user data
+/// against accidental overwrite and symlink tricks. A missing parent is created and the open retried
+/// once: the cached directory may have been removed while a long-lived process kept running.
+fn open_new(path: &Path) -> std::io::Result<fs::File> {
     let open = || {
         OpenOptions::new()
             .write(true)
@@ -343,17 +341,23 @@ fn new_file(
             .mode(0o600)
             .open(path)
     };
-    let mut f = match open() {
-        Ok(f) => f,
-        // The cached directory was removed while a long-lived portal daemon kept running.
+    match open() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                fs::create_dir_all(parent)?;
             }
-            open().map_err(|e| format!("{}: {e}", path.display()))?
+            open()
         }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+        other => other,
+    }
+}
+
+fn new_file(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<(), String>,
+) -> Result<(), String> {
+    ensure_parent(path)?;
+    let mut f = open_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if let Err(e) = write(&mut f).and_then(|()| f.flush().map_err(|e| e.to_string())) {
         let _ = fs::remove_file(path);
         return Err(format!("write {}: {e}", path.display()));
@@ -372,6 +376,7 @@ fn selection(
     mode: Mode,
     cursor: bool,
     backend: &dyn capture::Capture,
+    screencopy_unavailable: bool,
 ) -> Result<Selection, String> {
     let root = conn.setup().roots[screen].root;
     let full = capture::root_bounds(conn, screen);
@@ -398,7 +403,11 @@ fn selection(
             if let Some(selected) =
                 wayland::capture_selected(cursor, |layout| outputs::index_for_rect(layout, rect))?
             {
-                let mapped = outputs::root_to_px(selected.grid, rect);
+                // A window that spans outputs is cut at the edge of the output its frame came from:
+                // `part_of` clips it to that output's pixels, so the crop stays inside the frame.
+                let mapped = outputs::part_of(selected.grid, rect)
+                    .map(|(_, px)| px)
+                    .ok_or("window is offscreen")?;
                 return Ok((mapped, Some(selected.image), true, Some(selected.grid)));
             }
             Ok((rect, None, false, None))
@@ -406,8 +415,14 @@ fn selection(
         Mode::Region => {
             // The X11 root never holds native Wayland windows, so on a Wayland session the frozen
             // frame comes from screencopy. A screencopy failure is reported, not replaced by black.
-            // The flag records the source: an X11 root frame is still an X11 root frame.
-            let (full_image, from_screencopy, grid) = match wayland::capture_desktop(cursor)? {
+            // The flag records the source: an X11 root frame is still an X11 root frame. When the caller
+            // already asked screencopy and it is absent, asking again would only repeat that answer.
+            let desktop = if screencopy_unavailable {
+                None
+            } else {
+                wayland::capture_desktop(cursor)?
+            };
+            let (full_image, from_screencopy, grid) = match desktop {
                 Some(desktop) => (desktop.image, true, Some(desktop.grid)),
                 None => (backend.capture(full)?, false, None),
             };
@@ -436,12 +451,7 @@ fn pointer_output(layout: &[outputs::Output]) -> Option<usize> {
 /// file, including one that appears between a check and this call, is refused and left untouched.
 fn claim_output(path: &Path) -> Result<(), String> {
     ensure_parent(path)?;
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-    {
+    match open_new(path) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(format!("output already exists: {}", path.display()))
@@ -610,6 +620,9 @@ fn save_capture(o: Options, rect: capture::Rect, captured: capture::Image) -> Re
             new_file(&temporary_path, |file| captured.write_png(file))?;
             &temporary_path
         };
+        // The owner serves the PNG from its file, so the full-size pixels are dead weight while the
+        // helper starts and is waited on. Free them before that wait.
+        drop(captured);
         let owner = clipboard::spawn_owner(path, temporary);
         if temporary && owner.is_err() {
             // No helper will serve (and so remove) this file: do not leave the screenshot in the temp dir.
@@ -617,10 +630,10 @@ fn save_capture(o: Options, rect: capture::Rect, captured: capture::Image) -> Re
         }
         owner?;
         eprintln!("FlameWM: image copied to clipboard");
+    } else {
+        drop(captured);
     }
-    // Encoding and the clipboard hand-off are done; free the full-size pixels before the
-    // notification opens its D-Bus connection.
-    drop(captured);
+    // Free the full-size pixels before the notification opens its D-Bus connection.
     notify::captured(saved.as_deref(), o.copy);
     Ok(())
 }
@@ -646,6 +659,8 @@ fn run(args: &[String]) -> Result<(), String> {
     // the selection fits; X11 is used only when screencopy is unavailable (see --help).
     // The delay runs once, before the first capture attempt; the X11 fall-through must not repeat it.
     let mut delayed = false;
+    // Set when the native attempt below found no screencopy, so the X11 path does not ask again.
+    let mut screencopy_unavailable = false;
     // Region selection on a native Wayland client uses fullscreen surfaces on each output. Capture
     // before mapping them so the selection UI can never appear in the saved image. The X11 path
     // below remains available for X11 sessions, recording, and clients that reach the compositor
@@ -655,23 +670,31 @@ fn run(args: &[String]) -> Result<(), String> {
             std::thread::sleep(o.delay);
         }
         delayed = true;
-        if let Some(desktop) = wayland::capture_desktop(o.cursor)? {
-            let Some(rect) = selection_wayland::select(&desktop.image, desktop.grid)? else {
-                eprintln!("FlameWM: screenshot cancelled");
-                return Ok(());
-            };
-            let captured = desktop.image.crop(rect)?;
-            // The existing annotation editor is an X11 client. Keep it opt-in and report
-            // clearly if XWayland is unavailable rather than discarding the selected image.
-            if o.annotate {
-                let (conn, screen) = x11rb::connect(None)
-                    .map_err(|e| format!("annotation requires XWayland: {e}"))?;
-                let Some(captured) = ui::annotate(&conn, screen, captured)? else {
+        // The overlay runs on the capture's own connection, so no second connection is opened.
+        let picked = wayland::capture_desktop_then(o.cursor, |conn, desktop| {
+            selection_wayland::select(conn, &desktop.image, desktop.grid)
+        })?;
+        match picked {
+            Some((desktop, selected)) => {
+                let Some(rect) = selected? else {
+                    eprintln!("FlameWM: screenshot cancelled");
                     return Ok(());
                 };
+                // `crop` consumes the full frame and releases its pixels into the cropped image.
+                let captured = desktop.image.crop(rect)?;
+                // The existing annotation editor is an X11 client. Keep it opt-in and report
+                // clearly if XWayland is unavailable rather than discarding the selected image.
+                if o.annotate {
+                    let (conn, screen) = x11rb::connect(None)
+                        .map_err(|e| format!("annotation requires XWayland: {e}"))?;
+                    let Some(captured) = ui::annotate(&conn, screen, captured)? else {
+                        return Ok(());
+                    };
+                    return save_capture(o, rect, captured);
+                }
                 return save_capture(o, rect, captured);
             }
-            return save_capture(o, rect, captured);
+            None => screencopy_unavailable = true,
         }
     }
     if o.record.is_none() && !o.annotate && matches!(o.mode, Mode::Full | Mode::Screen) {
@@ -700,15 +723,21 @@ fn run(args: &[String]) -> Result<(), String> {
     if !delayed && o.delay > Duration::ZERO {
         std::thread::sleep(o.delay);
     }
-    let (rect, full_image, from_screencopy, grid) =
-        match selection(&conn, screen, o.mode, o.cursor, &backend) {
-            Ok(found) => found,
-            Err(e) if e == "cancelled" => {
-                eprintln!("FlameWM: screenshot cancelled");
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
+    let (rect, full_image, from_screencopy, grid) = match selection(
+        &conn,
+        screen,
+        o.mode,
+        o.cursor,
+        &backend,
+        screencopy_unavailable,
+    ) {
+        Ok(found) => found,
+        Err(e) if e == "cancelled" => {
+            eprintln!("FlameWM: screenshot cancelled");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     if let Some(duration) = o.record {
         drop(full_image);
         // No --output means the default MP4 name, so an absent output counts as MP4.
@@ -968,6 +997,16 @@ mod tests {
             b"one",
             "existing capture must survive"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_new_creates_a_missing_parent_and_then_refuses_the_same_name() {
+        let dir = scratch("open-new");
+        let path = dir.join("a/b/own.png");
+        drop(open_new(&path).expect("creates parents"));
+        assert!(path.is_file());
+        assert!(open_new(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists));
         let _ = fs::remove_dir_all(&dir);
     }
 

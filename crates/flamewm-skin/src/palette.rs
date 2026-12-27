@@ -1,7 +1,8 @@
 //! Exact colors from `examples/flamewm-v8/flamewm.css`, line 1 and component rules.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::hash::Hash;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rgb(pub u32);
@@ -25,6 +26,18 @@ pub const STICKY_TEXT: Rgb = Rgb(0x0017_1717);
 pub const ACCENT_SOFT: AlphaColor = AlphaColor {
     color: ACCENT,
     alpha: 0x38,
+};
+
+/// The one menu selected-row style (Start category hover): wash and outline of `ui/shared/menu.css`.
+pub const ACCENT_SELECT: AlphaColor = AlphaColor {
+    color: ACCENT,
+    alpha: 0x66,
+};
+
+/// Outline of the selected-row style (`--accent-select-edge`).
+pub const ACCENT_SELECT_EDGE: AlphaColor = AlphaColor {
+    color: ACCENT,
+    alpha: 0x99,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,39 +338,37 @@ pub fn on_accent(accent: Rgb) -> Rgb {
     {
         return ink;
     }
-    let resolved = on_accent_cached(accent);
+    let resolved = memo_get_or_insert(on_accent_cache(), accent, on_accent_uncached);
     LAST_ON_ACCENT.with(|last| last.set(Some((accent, resolved))));
-    resolved
-}
-
-fn on_accent_cached(accent: Rgb) -> Rgb {
-    let cache = on_accent_cache();
-    {
-        let cache = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = cache.get(&accent) {
-            return *hit;
-        }
-    }
-    let resolved = on_accent_uncached(accent);
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Evict one entry, not all: clearing the memo re-solves every accent still on
-    // screen on the next frame, so a full cache used to cost a burst of `powf`.
-    if cache.len() >= INK_CACHE_CAP
-        && let Some(oldest) = cache.keys().next().copied()
-    {
-        cache.remove(&oldest);
-    }
-    cache.insert(accent, resolved);
     resolved
 }
 
 fn on_accent_cache() -> &'static Mutex<HashMap<Rgb, Rgb>> {
     static CACHE: OnceLock<Mutex<HashMap<Rgb, Rgb>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Bounded memo shared by the accent and surface ink caches. A hit returns the stored value;
+/// a miss solves it outside the lock and inserts it. When full, one entry is evicted rather than
+/// the whole memo: clearing it would re-solve every key still on screen on the next frame.
+fn memo_get_or_insert<K: Eq + Hash + Copy, V: Copy>(
+    cache: &Mutex<HashMap<K, V>>,
+    key: K,
+    solve: impl FnOnce(K) -> V,
+) -> V {
+    let lock = || cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(hit) = lock().get(&key) {
+        return *hit;
+    }
+    let resolved = solve(key);
+    let mut map = lock();
+    if map.len() >= INK_CACHE_CAP
+        && let Some(oldest) = map.keys().next().copied()
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key, resolved);
+    resolved
 }
 
 fn on_accent_uncached(accent: Rgb) -> Rgb {
@@ -390,28 +401,7 @@ pub fn ink_palette_on(surface: Rgb) -> Palette {
     {
         return ink;
     }
-    let cache = ink_palette_cache();
-    {
-        let cache = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = cache.get(&surface) {
-            LAST_INK.with(|last| last.set(Some((surface, *hit))));
-            return *hit;
-        }
-    }
-    let resolved = ink_palette_on_uncached(surface);
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // One out, one in: a cleared cache re-runs both contrast ratios for every
-    // titlebar material on the next frame.
-    if cache.len() >= INK_CACHE_CAP
-        && let Some(oldest) = cache.keys().next().copied()
-    {
-        cache.remove(&oldest);
-    }
-    cache.insert(surface, resolved);
+    let resolved = memo_get_or_insert(ink_palette_cache(), surface, ink_palette_on_uncached);
     LAST_INK.with(|last| last.set(Some((surface, resolved))));
     resolved
 }

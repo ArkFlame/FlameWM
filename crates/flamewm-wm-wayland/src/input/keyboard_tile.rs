@@ -54,6 +54,7 @@ impl State {
         };
         self.refresh_dock_struts();
         let work = self.work_area_of(id);
+        let client_min = self.client_size_limits(id).0;
         match next_tile(current, direction) {
             // Down from a bottom tile, or from maximized, restores the floating geometry.
             None => match mode {
@@ -69,8 +70,13 @@ impl State {
                 self.model.toggle_maximize(id, work);
             }
             Some(target) => {
-                self.model
-                    .snap_to(id, target, work, floating_source(mode, rect, restore));
+                self.model.snap_to(
+                    id,
+                    target,
+                    work,
+                    floating_source(mode, rect, restore),
+                    client_min,
+                );
             }
         }
         self.apply_geometry(id);
@@ -98,9 +104,21 @@ impl State {
             return;
         };
         let work = self.work_area_of(id);
-        if let Some(partner) = self
+        // Read before the mutable model borrow: the resize closure cannot reach `self`.
+        let mins: Vec<(WindowId, (i32, i32))> = self
             .model
-            .resize_snapped_edge(id, direction, RESIZE_STEP, work)
+            .managed()
+            .iter()
+            .map(|w| (w.id, self.client_size_limits(w.id).0))
+            .collect();
+        let client_min = |wid: WindowId| {
+            mins.iter()
+                .find(|(id, _)| *id == wid)
+                .map_or((0, 0), |(_, min)| *min)
+        };
+        if let Some(partner) =
+            self.model
+                .resize_snapped_edge(id, direction, RESIZE_STEP, work, client_min)
         {
             self.apply_geometry(id);
             self.apply_geometry(partner);

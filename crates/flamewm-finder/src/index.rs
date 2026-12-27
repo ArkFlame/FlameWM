@@ -126,6 +126,11 @@ pub struct Index {
     pub docs: Vec<usize>,
     /// Cached rankings and their positions are valid only for this revision.
     pub revision: u64,
+    /// Changes only when a publish follows a change to positions, names, sizes or folder flags, the
+    /// inputs of [`duplicate_groups`]. A write that only moves modification times keeps it.
+    pub duplicates_revision: u64,
+    /// Set by a mutation that can change [`duplicates_revision`]; cleared by [`Index::publish`].
+    duplicate_keys_dirty: bool,
     positions: BTreeMap<Arc<str>, usize>,
     /// Only the `RECENT_KEEP` newest files, a bounded margin over the `RECENT_LIMIT` shown.
     /// `recent_lost` counts retained keys dropped since the last rebuild; the set still holds the
@@ -145,6 +150,7 @@ impl Index {
         let mut index = Self {
             truncated: truncated || entries.len() > MAX_ENTRIES,
             entries,
+            duplicate_keys_dirty: true,
             ..Self::default()
         };
         index.entries.truncate(MAX_ENTRIES);
@@ -216,6 +222,9 @@ impl Index {
             self.rebuild_recent();
         }
         self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+        if std::mem::take(&mut self.duplicate_keys_dirty) {
+            self.duplicates_revision = self.revision;
+        }
         self.recent.clear();
         self.recent.extend(
             self.newest
@@ -275,6 +284,9 @@ impl Index {
                     }
                     let other = &mut self.entries[alias];
                     let mut pending = None;
+                    if other.size != entry.size {
+                        self.duplicate_keys_dirty = true;
+                    }
                     if other.modified != entry.modified {
                         if self
                             .newest
@@ -304,6 +316,10 @@ impl Index {
         if let Some(id) = entry.file_id() {
             self.aliases.insert((id, pos));
         }
+        // A new row, or a replaced row whose folder flag or size changed, moves the duplicate keys.
+        self.duplicate_keys_dirty |= pos == self.len()
+            || self.entries[pos].is_dir != entry.is_dir
+            || self.entries[pos].size != entry.size;
         if pos == self.len() {
             self.positions.insert(Arc::clone(&entry.path), pos);
             self.entries.push(entry);
@@ -318,6 +334,8 @@ impl Index {
             return false;
         };
         self.forget(pos);
+        // `swap_remove` moves the last row into `pos`, so every stored position may be stale.
+        self.duplicate_keys_dirty = true;
         self.entries.swap_remove(pos);
         if let Some(moved) = self.entries.get(pos) {
             if let Some(slot) = self.positions.get_mut(moved.path.as_ref()) {
@@ -389,6 +407,27 @@ impl Index {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// True when `other` holds the same paths with equal rows, whatever order either walk produced
+    /// them in. Both `positions` maps are keyed by path, so they are walked in lockstep: each row is
+    /// compared once, with no copy and no sort.
+    #[must_use]
+    pub(super) fn same_content(&self, other: &Index) -> bool {
+        self.entries.len() == other.entries.len()
+            && self.positions.len() == other.positions.len()
+            && self
+                .positions
+                .iter()
+                .zip(other.positions.iter())
+                .all(|((path, &at), (other_path, &other_at))| {
+                    path == other_path
+                        && self
+                            .entries
+                            .get(at)
+                            .zip(other.entries.get(other_at))
+                            .is_some_and(|(mine, theirs)| mine == theirs)
+                })
     }
 }
 
@@ -564,33 +603,46 @@ pub(super) fn walk_entries(
 /// Each group lists its entries in path order. Empty files and folders are not duplicates.
 #[must_use]
 pub fn duplicate_groups(index: &Index, limit: usize) -> Vec<Vec<usize>> {
-    let mut by_key: std::collections::BTreeMap<(&str, u64), Vec<usize>> =
-        std::collections::BTreeMap::new();
-    for (position, entry) in index.entries.iter().enumerate() {
-        if entry.is_dir || entry.size == 0 {
-            continue;
-        }
-        by_key
-            .entry((entry.name(), entry.size))
-            .or_default()
-            .push(position);
-    }
-    let mut groups: Vec<Vec<usize>> = by_key
-        .into_values()
-        .filter(|group| group.len() >= 2)
-        .map(|mut group| {
-            group.sort_by(|a, b| index.entries[*a].path.cmp(&index.entries[*b].path));
-            group
-        })
+    // One flat sort by (name, size, path) instead of a map holding a Vec per key: after it every
+    // group is a contiguous run that is already in path order.
+    let mut keyed: Vec<(&str, u64, usize)> = index
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.is_dir && entry.size != 0)
+        .map(|(position, entry)| (entry.name(), entry.size, position))
         .collect();
-    groups.sort_by(|a, b| {
-        index.entries[b[0]]
-            .size
-            .cmp(&index.entries[a[0]].size)
-            .then_with(|| index.entries[a[0]].path.cmp(&index.entries[b[0]].path))
+    keyed.sort_by(|a, b| {
+        a.0.cmp(b.0)
+            .then(a.1.cmp(&b.1))
+            .then_with(|| index.entries[a.2].path.cmp(&index.entries[b.2].path))
     });
-    groups.truncate(limit);
-    groups
+    let mut runs: Vec<(u64, std::ops::Range<usize>)> = Vec::new();
+    let mut start = 0;
+    while start < keyed.len() {
+        let (name, size, _) = keyed[start];
+        let len = keyed[start..]
+            .iter()
+            .take_while(|key| key.0 == name && key.1 == size)
+            .count();
+        if len >= 2 {
+            runs.push((size, start..start + len));
+        }
+        start += len;
+    }
+    // Largest first, then by the first path of each group. Runs are already in (name, size) order,
+    // which the stable sort keeps as the final tie-break, as the map-based version did.
+    runs.sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| {
+            index.entries[keyed[a.1.start].2]
+                .path
+                .cmp(&index.entries[keyed[b.1.start].2].path)
+        })
+    });
+    runs.truncate(limit);
+    runs.into_iter()
+        .map(|(_, run)| keyed[run].iter().map(|key| key.2).collect())
+        .collect()
 }
 
 /// Home folder, the only root of the default index.
@@ -754,6 +806,33 @@ pub fn save_cache(path: &Path, index: &Index) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn same_content_ignores_walk_order_and_sees_any_row_change() {
+        let rows = || {
+            vec![
+                Entry::new("/h/b.txt".into(), false, 1, 0),
+                Entry::new("/h/a".into(), true, 0, 0),
+            ]
+        };
+        let forward = Index::new(rows(), false);
+        let mut backward_rows = rows();
+        backward_rows.reverse();
+        assert!(forward.same_content(&Index::new(backward_rows, false)));
+
+        let resized = vec![
+            Entry::new("/h/b.txt".into(), false, 2, 0),
+            Entry::new("/h/a".into(), true, 0, 0),
+        ];
+        assert!(!forward.same_content(&Index::new(resized, false)));
+        let renamed = vec![
+            Entry::new("/h/c.txt".into(), false, 1, 0),
+            Entry::new("/h/a".into(), true, 0, 0),
+        ];
+        assert!(!forward.same_content(&Index::new(renamed, false)));
+        let shorter = vec![Entry::new("/h/a".into(), true, 0, 0)];
+        assert!(!forward.same_content(&Index::new(shorter, false)));
+    }
+
+    #[test]
     fn duplicate_groups_pair_same_name_and_size_largest_first() {
         let entries = vec![
             Entry::new("/h/a/notes.txt".into(), false, 10, 0),
@@ -785,6 +864,132 @@ mod tests {
             ]
         );
         assert_eq!(duplicate_groups(&index, 1).len(), 1);
+    }
+
+    /// The map-based grouping `duplicate_groups` replaced: a `Vec` per (name, size), then sorted.
+    fn reference_groups(index: &Index, limit: usize) -> Vec<Vec<usize>> {
+        let mut by_key: BTreeMap<(&str, u64), Vec<usize>> = BTreeMap::new();
+        for (position, entry) in index.entries.iter().enumerate() {
+            if entry.is_dir || entry.size == 0 {
+                continue;
+            }
+            by_key
+                .entry((entry.name(), entry.size))
+                .or_default()
+                .push(position);
+        }
+        let mut groups: Vec<Vec<usize>> = by_key
+            .into_values()
+            .filter(|group| group.len() >= 2)
+            .map(|mut group| {
+                group.sort_by(|a, b| index.entries[*a].path.cmp(&index.entries[*b].path));
+                group
+            })
+            .collect();
+        groups.sort_by(|a, b| {
+            index.entries[b[0]]
+                .size
+                .cmp(&index.entries[a[0]].size)
+                .then_with(|| index.entries[a[0]].path.cmp(&index.entries[b[0]].path))
+        });
+        groups.truncate(limit);
+        groups
+    }
+
+    /// Deterministic index with few names and sizes, so many (name, size) keys collide. Folder
+    /// flags and zero sizes are mixed in, and paths sort differently from names.
+    fn crowded_index(count: usize, seed: u64) -> Index {
+        const NAMES: [&str; 6] = ["a.txt", "b.txt", "A.txt", "c", "d.bin", "a.txt.bak"];
+        const SIZES: [u64; 5] = [0, 1, 2, 3, 900];
+        let mut state = seed;
+        let mut next = move |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).unwrap_or(0) % bound
+        };
+        let entries = (0..count)
+            .map(|i| {
+                let name = NAMES[next(NAMES.len())];
+                let size = SIZES[next(SIZES.len())];
+                let is_dir = next(8) == 0;
+                Entry::new(format!("/h/{i}/{name}"), is_dir, size, 0)
+            })
+            .collect();
+        Index::new(entries, false)
+    }
+
+    #[test]
+    fn duplicate_groups_match_the_reference_on_crowded_indexes() {
+        for seed in 1..=8 {
+            let index = crowded_index(400, seed);
+            assert_ne!(reference_groups(&index, usize::MAX), [] as [std::vec::Vec<usize>; 0]);
+            for limit in [0, 1, 3, 6, usize::MAX] {
+                assert_eq!(
+                    duplicate_groups(&index, limit),
+                    reference_groups(&index, limit),
+                    "seed {seed}, limit {limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_groups_match_the_reference_after_edits() {
+        let mut index = crowded_index(300, 7);
+        let removed: Vec<String> = index
+            .entries
+            .iter()
+            .step_by(3)
+            .map(|entry| entry.path.to_string())
+            .collect();
+        for path in &removed {
+            assert!(index.remove(path));
+        }
+        // A grown file joins a group; a new file with the same name and size is added.
+        let kept = index.entries[0].path.to_string();
+        let size = index.entries[0].size + 1;
+        assert!(index.upsert(Entry::new(kept, false, size, 5)));
+        assert!(index.upsert(Entry::new("/h/new/a.txt".into(), false, 1, 5)));
+        index.publish();
+        for limit in [1, 6, usize::MAX] {
+            assert_eq!(
+                duplicate_groups(&index, limit),
+                reference_groups(&index, limit),
+                "limit {limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicates_revision_moves_only_for_duplicate_inputs() {
+        let mut index = Index::new(
+            vec![
+                Entry::new("/h/a/x.txt".into(), false, 10, 1),
+                Entry::new("/h/b/x.txt".into(), false, 10, 1),
+            ],
+            false,
+        );
+        let duplicates = index.duplicates_revision;
+        let revision = index.revision;
+        // Only the modification time changes: positions, names and sizes stay.
+        assert!(index.upsert(Entry::new("/h/a/x.txt".into(), false, 10, 2)));
+        index.publish();
+        assert!(index.revision > revision);
+        assert_eq!(index.duplicates_revision, duplicates);
+        // A size change moves the group key.
+        assert!(index.upsert(Entry::new("/h/a/x.txt".into(), false, 11, 2)));
+        index.publish();
+        assert!(index.duplicates_revision > duplicates);
+        // A removal shifts positions.
+        let after_size = index.duplicates_revision;
+        assert!(index.remove("/h/b/x.txt"));
+        index.publish();
+        assert!(index.duplicates_revision > after_size);
+        // Recent documents change neither positions nor keys.
+        let before_docs = index.duplicates_revision;
+        index.set_docs(vec!["/h/a/x.txt".into()]);
+        assert_eq!(index.duplicates_revision, before_docs);
     }
 
     use super::*;

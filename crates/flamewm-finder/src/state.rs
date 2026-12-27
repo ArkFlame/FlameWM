@@ -54,6 +54,7 @@ impl Finder {
         index: Shared,
         theme: SettingsSnapshot,
         pid_file: PathBuf,
+        rank_loader: rank::Loader,
     ) -> Self {
         let palette = Palette::for_theme(&theme);
         let mut app = Self {
@@ -65,7 +66,7 @@ impl Finder {
             hits: Hits::default(),
             hits_query: String::new(),
             hits_parsed: Query::default(),
-            hits_matches: Vec::new(),
+            hits_matches: Arc::default(),
             hits_history: Vec::new(),
             hits_revision: 0,
             // No real index predates the epoch, so the first rerank always ranks.
@@ -78,6 +79,7 @@ impl Finder {
             preview: None,
             preview_offset: 0,
             preview_loader: preview::Loader::default(),
+            rank_loader,
             grid: false,
             groups: Vec::new(),
             groups_revision: 0,
@@ -124,99 +126,50 @@ impl Finder {
         }
     }
 
-    /// Recomputes the results for the current query, keeping the selection where it is.
+    /// Recomputes the results for the current query, keeping the selection where it is. The scan runs
+    /// on the ranking worker (see `rank`): this only asks for it, and `accept_ranked` applies the
+    /// answer. Quick rows are cheap, so they are rebuilt here at once.
     pub(super) fn rerank(&mut self) {
         self.parsed = Query::parse(&self.query, &self.home);
         let now = now_secs();
         let files = palette::mode(&self.query) == Mode::Files;
-        // Reuse the previous ranking when the query, the index and the second are unchanged. The
-        // recency tiers (`search::recency_bonus`) switch at arbitrary second offsets, not at day
-        // boundaries, so a day-granular key would keep a stale tier. The worker delivers
-        // application, session and watcher messages in bursts, and each one used to rescore every
-        // entry again for the same text.
         let mut list_changed = false;
+        // Key on the parsed query, not the raw text: `Query::parse` splits on whitespace runs and
+        // lowercases terms, so edits that only change internal whitespace, trim, case or filter
+        // spelling parse identically and rank identically. The key alone decides reuse, because
+        // derived `Query` equality is stricter (term order, repeated `type:` filters).
         let parsed_key = query_cache_key(&self.parsed);
-        let fresh = if files {
-            let view = self.view();
-            // The match set does not depend on the second (only the order does), so the pool of
-            // matches survives a second boundary. Only a new index revision or edited terms rescan.
-            let same_index = view.revision == self.hits_revision;
-            // Key on the parsed query, not the raw text: `Query::parse` splits on whitespace
-            // runs and lowercases terms, so edits that only change internal whitespace
-            // (`a  b` vs `a b`), surrounding trim, case or filter spelling parse identically
-            // and `rank_pool` returns the same hits. Keying on trimmed text missed that
-            // reuse (perf only, never wrong hits). `hits_query` holds the canonical key of
-            // the cached parsed query, and the key alone decides reuse: derived `Query`
-            // equality is stricter than the key (term/type order and repeated `type:`
-            // filters), so requiring it would miss reuse for hits that rank identically.
-            let reused = same_index && now == self.hits_now && self.hits_query == parsed_key;
+        if files {
+            let revision = self.view().revision;
+            // Reuse the applied ranking when the query, the index and the second are unchanged. The
+            // recency tiers (`search::recency_bonus`) switch at arbitrary second offsets, not at day
+            // boundaries, so a day-granular key would keep a stale tier. An answer still in flight
+            // was for an older state, so it is dropped rather than left to land over these results.
+            let reused = revision == self.hits_revision
+                && now == self.hits_now
+                && self.hits_query == parsed_key;
             if reused {
-                None
+                self.rank_loader.cancel();
             } else {
-                // Typing only appends terms, so the previous matches are the candidate pool. A
-                // widening edit (Backspace, deleted word) instead reuses the newest superseded
-                // pool that still narrows to the current query. Only a new index or a change no
-                // retained pool covers scans the whole index.
-                let pool = if same_index && search::narrows(&self.hits_parsed, &self.parsed) {
-                    Some(self.hits_matches.as_slice())
-                } else if same_index {
-                    self.hits_history
-                        .iter()
-                        .rev()
-                        .find(|(past, _)| search::narrows(past, &self.parsed))
-                        .map(|(_, matches)| matches.as_slice())
-                } else {
-                    None
+                let stamp = rank::Stamp {
+                    key: parsed_key,
+                    revision,
+                    now,
                 };
-                Some((
-                    search::rank_pool(&view, &self.parsed, now, pool),
-                    view.revision,
-                ))
+                let pool = self.reusable_pool(revision);
+                self.rank_loader.request(stamp, self.parsed.clone(), pool);
             }
         } else {
-            None
-        };
-        if !files {
+            self.rank_loader.cancel();
             list_changed |= self.hits != Hits::default();
             self.hits = Hits::default();
-            self.hits_matches.clear();
+            self.hits_matches = Arc::default();
             self.hits_history.clear();
             // The cached ranking was dropped above; a later return to files mode must not
             // reuse it, even for the same text in the same second.
             self.hits_revision = u64::MAX;
             self.hits_query.clear();
             self.hits_parsed = Query::default();
-        } else if let Some((ranked, revision)) = fresh {
-            list_changed |= self.hits != ranked.hits;
-            if revision == self.hits_revision {
-                // Retire the outgoing pool for widening edits, unless this pass only rescored
-                // the same query (a new second), which would store a duplicate pool. Both
-                // sides are canonical keys (`query_cache_key` sorts terms and de-duplicates
-                // types), so a reordered or type-repeated query compares equal here: its
-                // pool is rescored in place above and must not be retired as a duplicate.
-                if !self.hits_parsed.is_empty() && self.hits_query != parsed_key {
-                    let past = self.hits_parsed.clone();
-                    let matches = std::mem::take(&mut self.hits_matches);
-                    self.hits_history.push((past, matches));
-                    while self.hits_history.len() > HITS_HISTORY_LIMIT {
-                        self.hits_history.remove(0);
-                    }
-                    let mut total: usize =
-                        self.hits_history.iter().map(|(_, pool)| pool.len()).sum();
-                    while total > HITS_HISTORY_TOTAL_LIMIT && self.hits_history.len() > 1 {
-                        total -= self.hits_history.remove(0).1.len();
-                    }
-                }
-            } else {
-                // Pools name positions in the old index; a new revision invalidates them all.
-                self.hits_history.clear();
-            }
-            self.hits = ranked.hits;
-            self.hits_matches = ranked.matches;
-            self.hits_parsed.clone_from(&self.parsed);
-            self.hits_revision = revision;
-            self.hits_now = now;
-            self.hits_query.clone_from(&parsed_key);
         }
         let quick = files && !self.query.trim().is_empty();
         let inputs = QuickInputs {
@@ -257,11 +210,90 @@ impl Finder {
         if list_changed {
             self.list_revision += 1;
         }
+        self.keep_selection_in_view();
+    }
+
+    /// Applies a ranking reply from the worker. Only the reply to the newest request is applied;
+    /// an older one was superseded, so it is dropped. A failed scan releases the wait for its request
+    /// and leaves the rows on screen, so Enter keeps working.
+    pub(super) fn accept_ranked(&mut self, reply: rank::Reply) {
+        let answer = match reply {
+            rank::Reply::Ranked(answer) => answer,
+            rank::Reply::Failed(generation) => {
+                self.rank_loader.abandon(generation);
+                return;
+            }
+        };
+        if !self.rank_loader.accept(answer.generation) {
+            return;
+        }
+        let rank::Answer {
+            stamp,
+            query,
+            ranked,
+            ..
+        } = answer;
+        let list_changed = self.hits != ranked.hits;
+        if stamp.revision == self.hits_revision {
+            // Retire the outgoing pool for widening edits, unless it answered the same query (a new
+            // second), which would store a duplicate pool. Both sides are canonical keys
+            // (`query_cache_key`), so a reordered or type-repeated query compares equal here.
+            if !self.hits_parsed.is_empty() && self.hits_query != stamp.key {
+                let past = self.hits_parsed.clone();
+                let matches = std::mem::take(&mut self.hits_matches);
+                self.hits_history.push((past, matches));
+                while self.hits_history.len() > HITS_HISTORY_LIMIT {
+                    self.hits_history.remove(0);
+                }
+                let mut total: usize = self.hits_history.iter().map(|(_, pool)| pool.len()).sum();
+                while total > HITS_HISTORY_TOTAL_LIMIT && self.hits_history.len() > 1 {
+                    total -= self.hits_history.remove(0).1.len();
+                }
+            }
+        } else {
+            // Pools name positions in the old index; a new revision invalidates them all.
+            self.hits_history.clear();
+        }
+        self.hits = ranked.hits;
+        self.hits_matches = Arc::new(ranked.matches);
+        self.hits_parsed = query;
+        self.hits_revision = stamp.revision;
+        self.hits_now = stamp.now;
+        self.hits_query = stamp.key;
+        if list_changed {
+            self.list_revision += 1;
+        }
+        self.keep_selection_in_view();
+        if self.overlay == Overlay::Preview {
+            self.refresh_preview();
+        }
+    }
+
+    /// The matches a ranking of the current query may be limited to: the applied pool when the query
+    /// only adds terms, else the newest retired pool that still narrows to it. `None` scans the whole
+    /// index. Pools of another revision name other entries, so they are never offered.
+    fn reusable_pool(&self, revision: u64) -> Option<Arc<Vec<usize>>> {
+        if revision != self.hits_revision {
+            return None;
+        }
+        // Typing only appends terms, so the previous matches are the candidate pool. A widening edit
+        // (Backspace, deleted word) instead reuses the newest superseded pool that still narrows.
+        if search::narrows(&self.hits_parsed, &self.parsed) {
+            return Some(Arc::clone(&self.hits_matches));
+        }
+        self.hits_history
+            .iter()
+            .rev()
+            .find(|(past, _)| search::narrows(past, &self.parsed))
+            .map(|(_, matches)| Arc::clone(matches))
+    }
+
+    /// Clamps the selection to the rows that exist and keeps it inside the painted window. A watcher
+    /// batch or a late app/frecency answer can shrink the list without a query edit (`refresh` resets
+    /// the window; this path does not), so the rows never go blank while results exist above them.
+    fn keep_selection_in_view(&mut self) {
         let len = self.item_count();
         self.selected = self.selected.min(len.saturating_sub(1));
-        // A watcher batch or a late app/frecency answer can shrink the list without a query edit
-        // (`refresh` resets the window; this path does not). Keep the selection inside the painted
-        // window so the rows never go blank while results still exist above it.
         if self.selected < self.first {
             self.first = self.selected;
         } else if self.selected >= self.first + ROW_SLOTS {
@@ -422,6 +454,11 @@ impl Finder {
     }
 
     pub(super) fn selected_entry(&self) -> Option<Entry> {
+        // While the answer to the newest query is outstanding, the rows are from an older query, so
+        // the selected row is not one the user is looking at for this query. Enter must not open it.
+        if self.rank_loader.is_pending() {
+            return None;
+        }
         match self.selected_item()? {
             Item::Entry(position) => self.ranked_entry(&self.view(), position).cloned(),
             _ => None,
@@ -530,12 +567,12 @@ impl Finder {
     fn refresh_groups(&mut self) {
         let (groups, revision) = {
             let view = self.view();
-            if view.revision == self.groups_revision {
+            if view.duplicates_revision == self.groups_revision {
                 return;
             }
             (
                 index::duplicate_groups(&view, DUPLICATE_SLOTS),
-                view.revision,
+                view.duplicates_revision,
             )
         };
         self.groups = groups;

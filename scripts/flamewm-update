@@ -112,10 +112,15 @@ if [[ "$mode" == package ]]; then
                 || fail 'installed package identity does not match the requested package' ;;
         *.pkg.tar.*)
             command -v pacman >/dev/null || fail 'pacman is required for an Arch package'
-            read -r name expected < <(pacman -Qp -- "$package")
-            [[ "$name" == flamewm && -n "$expected" ]] || fail 'the package is not flamewm'
+            # The Arch recipe is flamewm-git, which provides flamewm: accept either name, and
+            # verify the installed record under the package's own name (pacman -Q does not
+            # resolve a provided name).
+            pkginfo="$(pacman -Qp -- "$package")" || fail 'cannot read the Arch package metadata'
+            read -r name expected <<<"$pkginfo"
+            [[ ( "$name" == flamewm || "$name" == flamewm-git ) && -n "$expected" ]] \
+                || fail 'the package is not flamewm or flamewm-git'
             as_root pacman -U -- "$package"
-            [[ "$(pacman -Q flamewm)" == "flamewm $expected" ]] \
+            [[ "$(pacman -Q "$name")" == "$name $expected" ]] \
                 || fail 'installed package identity does not match the requested package' ;;
         *) fail 'expected a .deb or Arch .pkg.tar.* package' ;;
     esac

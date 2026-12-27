@@ -116,12 +116,16 @@ impl Service {
         // times. A moved window or workspace list needs the refresh; anything else only needs the
         // cheap key check (a Panels.SetEdge/SetSize/Pin moves that snapshot alone).
         let mut panels_moved = self.publish_displays();
-        if self.published_windows_generation.get() != Some(generation)
-            && let Some(sent) = self.publish_windows()
-        {
-            panels_moved = true;
-            if sent {
-                self.published_windows_generation.set(Some(generation));
+        if self.published_windows_generation.get() != Some(generation) {
+            match self.publish_windows() {
+                // Nothing moved: the cache already matches this generation, so later quiet turns skip the scan.
+                None => self.published_windows_generation.set(Some(generation)),
+                Some(sent) => {
+                    panels_moved = true;
+                    if sent {
+                        self.published_windows_generation.set(Some(generation));
+                    }
+                }
             }
         }
         panels_moved |= self.publish_workspaces();
@@ -139,9 +143,19 @@ impl Service {
     fn publish_output_brightness(&self) {
         let mirror = self.mirror.borrow();
         let pointer_connector = displays::output_at_point(&mirror.outputs, mirror.pointer)
-            .map(|output| output.connector.clone());
+            .map(|output| output.connector.as_str());
+        // Compare against the published copy by reference: the levels are cloned only when they moved.
+        let unchanged = {
+            let host = self.host.borrow();
+            let current = &host.system().snapshot().output_brightness;
+            current.pointer_connector.as_deref() == pointer_connector
+                && current.levels == mirror.output_levels
+        };
+        if unchanged {
+            return;
+        }
         let snapshot = OutputBrightnessSnapshot {
-            pointer_connector,
+            pointer_connector: pointer_connector.map(str::to_owned),
             levels: mirror.output_levels.clone(),
         };
         drop(mirror);

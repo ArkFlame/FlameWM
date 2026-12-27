@@ -25,11 +25,21 @@ pub_defs() {
     rg -n -o --glob '*.rs' '^\s*pub fn [A-Za-z_][A-Za-z0-9_]*' "${paths[@]}" || true
 }
 
+# A name's occurrences minus its own `pub fn` definitions are its references. Subtracting the
+# definitions matters: `fn new` defined in 40 crates would otherwise hide one unused `new`.
 found="$(awk '
     NR == FNR { count[$2] = $1; next }
     {
         split($1, where, ":")
-        if (count[$NF] <= 1) print where[1] ":" where[2], $NF
+        n++
+        site[n] = where[1] ":" where[2] " " $NF
+        name[n] = $NF
+        defs[$NF]++
+    }
+    END {
+        for (i = 1; i <= n; i++) {
+            if (count[name[i]] - defs[name[i]] <= 0) print site[i]
+        }
     }
 ' <(token_counts) <(pub_defs))"
 

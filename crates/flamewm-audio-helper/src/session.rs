@@ -69,6 +69,11 @@ pub trait Requests {
     fn recv_tick(&self, _period: Option<Duration>) -> Result<Option<String>, RecvTimeoutError> {
         self.recv().map(Some)
     }
+    /// Whether another request is already queued behind the one being served. A write that has
+    /// successors skips its snapshot publish, so a slider burst costs one publish, not one per step.
+    fn has_pending(&self) -> bool {
+        false
+    }
 }
 
 impl Requests for Receiver<String> {
@@ -117,34 +122,34 @@ pub fn serve(
                     "flamewm-audio-helper: volume {} is above the {MAX_VOLUME_PERCENT}% bound",
                     action.percent
                 );
-                reconcile(backend, publish);
+                reconcile(backend, publish, requests);
             }
             Ok(AudioRequest::Volume(action)) => match backend.set_volume(action) {
-                Ok(()) => reconcile(backend, publish),
+                Ok(()) => reconcile(backend, publish, requests),
                 Err(error) => {
                     eprintln!("flamewm-audio-helper: volume rejected: {error}");
-                    reconcile(backend, publish);
+                    reconcile(backend, publish, requests);
                 }
             },
             Ok(AudioRequest::Mute(action)) => match backend.set_mute(action) {
-                Ok(()) => reconcile(backend, publish),
+                Ok(()) => reconcile(backend, publish, requests),
                 Err(error) => {
                     eprintln!("flamewm-audio-helper: mute rejected: {error}");
-                    reconcile(backend, publish);
+                    reconcile(backend, publish, requests);
                 }
             },
             Ok(AudioRequest::DefaultOutput(action)) => match backend.set_default_output(action) {
-                Ok(()) => reconcile(backend, publish),
+                Ok(()) => reconcile(backend, publish, requests),
                 Err(error) => {
                     eprintln!("flamewm-audio-helper: default output rejected: {error}");
-                    reconcile(backend, publish);
+                    reconcile(backend, publish, requests);
                 }
             },
             Ok(AudioRequest::DefaultInput(action)) => match backend.set_default_input(action) {
-                Ok(()) => reconcile(backend, publish),
+                Ok(()) => reconcile(backend, publish, requests),
                 Err(error) => {
                     eprintln!("flamewm-audio-helper: default input rejected: {error}");
-                    reconcile(backend, publish);
+                    reconcile(backend, publish, requests);
                 }
             },
             Err(error) => {
@@ -154,7 +159,7 @@ pub fn serve(
                 // state gets its final ack with the true level instead of staying pending.
                 // Skipped only when the failed first ready wait already published for this line.
                 if !ack_published {
-                    reconcile(backend, publish);
+                    reconcile(backend, publish, requests);
                 }
             }
         }
@@ -166,8 +171,13 @@ pub fn serve(
 /// one shows the unchanged level instead of the one the key asked for. No dedupe: the subscription
 /// publishes outside this loop, so a comparison against the last snapshot seen here could be stale
 /// and suppress a needed update. A duplicate publish carries the same content and is harmless.
-fn reconcile(backend: &impl Backend, publish: &dyn Fn(&AudioSnapshot)) {
-    publish(&backend.snapshot());
+///
+/// Skipped while more requests are queued: each later request is either a write that reconciles
+/// again, or a `get` that publishes, so the last step of a burst still publishes the settled state.
+fn reconcile(backend: &impl Backend, publish: &dyn Fn(&AudioSnapshot), requests: &impl Requests) {
+    if !requests.has_pending() {
+        publish(&backend.snapshot());
+    }
 }
 
 #[cfg(test)]
@@ -570,5 +580,62 @@ mod tests {
             *backend.applied.borrow(),
             vec!["volume 50".to_owned(), "mute true".to_owned()]
         );
+    }
+
+    /// Request source that reports the lines behind the current one as pending, like the real queue.
+    struct BurstRequests {
+        lines: RefCell<std::collections::VecDeque<String>>,
+    }
+
+    impl Requests for BurstRequests {
+        fn recv_timeout(&self, _: Duration) -> Result<String, RecvTimeoutError> {
+            self.recv()
+        }
+
+        fn recv(&self) -> Result<String, RecvTimeoutError> {
+            self.lines
+                .borrow_mut()
+                .pop_front()
+                .ok_or(RecvTimeoutError::Disconnected)
+        }
+
+        fn has_pending(&self) -> bool {
+            !self.lines.borrow().is_empty()
+        }
+    }
+
+    #[test]
+    fn slider_burst_publishes_once_with_the_settled_level() {
+        let backend = FakeBackend::default();
+        backend.ready.store(true, Ordering::SeqCst);
+        let requests = BurstRequests {
+            lines: RefCell::new(
+                [
+                    "volume sink:1 10 1 1",
+                    "volume sink:1 20 1 1",
+                    "volume sink:1 30 1 1",
+                ]
+                .map(str::to_owned)
+                .into(),
+            ),
+        };
+        let published = RefCell::new(Vec::new());
+        serve(
+            &backend,
+            &requests,
+            &|snapshot| published.borrow_mut().push(snapshot.volume_percent),
+            Some(Duration::from_secs(1)),
+            READY_WAIT,
+        );
+        // Every step is applied, but only the last one, with the settled device level, is published.
+        assert_eq!(
+            *backend.applied.borrow(),
+            vec![
+                "volume 10".to_owned(),
+                "volume 20".to_owned(),
+                "volume 30".to_owned()
+            ]
+        );
+        assert_eq!(*published.borrow(), vec![30]);
     }
 }

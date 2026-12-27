@@ -128,7 +128,8 @@ impl App {
     /// grid, with no menu or rename open and the line exact with the cursor at its end.
     pub(super) fn ghost(&self) -> Option<String> {
         let pane = self.focused_pane()?;
-        if pane.view_offset != 0
+        // Clamped like `top_line`: the alt screen has no scrollback, so a stale offset there is not a scrolled view.
+        if pane.view_offset.min(pane.session.screen.scrollback_len()) != 0
             || !matches!(self.view, View::Terminal)
             || self.menu.is_some()
             || self.rename.is_some()

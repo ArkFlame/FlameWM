@@ -5,7 +5,7 @@
 //! After each turn it re-reads `watch()` and adjusts the engine registration if libdbus changed the
 //! read/write interest.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -76,12 +76,12 @@ pub fn sent_by_bus_daemon(message: &Message) -> bool {
     from_bus_daemon(message.sender().as_deref())
 }
 
-/// True for the backlog wake sent by [`BusPump::wake_for_backlog`]. The wake signature (object,
-/// interface, member) is public, and any session peer can address our unique name as the
-/// destination of a method call with it, so the sender must also be our own unique name: the bus
-/// stamps that on messages our connection sends and stamps the peer's unique name on spoofs.
+/// True for the wake sent by [`BusPump::wake_reactor`]. The wake signature (object,
+/// interface, member) is public, and any peer can address a signal of its own to our unique name
+/// with it, so the sender must also be our own unique name: the bus stamps that on messages our
+/// connection sends and stamps the peer's unique name on spoofs.
 fn is_own_wake(message: &Message, own_unique_name: Option<&str>) -> bool {
-    message.msg_type() == MessageType::MethodCall
+    message.msg_type() == MessageType::Signal
         && message.path().is_some_and(|path| &*path == WAKE_PATH)
         && message
             .interface()
@@ -92,10 +92,35 @@ fn is_own_wake(message: &Message, own_unique_name: Option<&str>) -> bool {
         && own_unique_name.is_some_and(|own| message.sender().is_some_and(|sender| &*sender == own))
 }
 
+/// The unicast signal that [`BusPump::wake_reactor`] sends to our own unique name. Pure: the caller
+/// stamps the sender when the bus delivers it.
+///
+/// A signal, not a method call: the default system policy (`<deny send_type="method_call"/>`) denies
+/// method calls to any destination, including this connection itself, while signals stay allowed.
+/// Signals need no reply, so no `NO_REPLY_EXPECTED` flag is set.
+fn wake_message(unique: &str) -> FlameResult<Message> {
+    let mut wake = Message::new_signal(WAKE_PATH, WAKE_INTERFACE, WAKE_MEMBER)
+        .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?;
+    let destination = dbus::strings::BusName::new(unique)
+        .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?;
+    wake.set_destination(Some(destination));
+    Ok(wake)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusWatch {
     pub fd: i32,
     pub events: FdEvents,
+}
+
+impl From<BusWatch> for flamewm_reactor::BusFdState {
+    fn from(watch: BusWatch) -> Self {
+        Self {
+            fd: watch.fd,
+            readable: watch.events.contains(FdEvents::READABLE),
+            writable: watch.events.contains(FdEvents::WRITABLE),
+        }
+    }
 }
 
 pub enum MessageDisposition {
@@ -114,6 +139,10 @@ pub struct BusPump {
     // One owner for the serial -> completion map of pending match calls. Shared with the
     // subscriptions so an explicit or drop-time `RemoveMatch` is acknowledged the same way.
     calls: Rc<MatchCalls>,
+    // Set once the fd has been handed to a reactor through `watch()`. Only then does a blocking
+    // call need a wake afterwards (see `rearm_after_call`); an unwatched pump is never driven by fd
+    // readiness, so a wake would only pile up unread in its queue.
+    watched: Cell<bool>,
 }
 
 impl BusPump {
@@ -130,6 +159,7 @@ impl BusPump {
         Self {
             channel: Rc::new(channel),
             calls: Rc::new(MatchCalls::default()),
+            watched: Cell::new(false),
         }
     }
 
@@ -148,8 +178,11 @@ impl BusPump {
         Ok(Self::adopt(channel))
     }
 
+    /// The fd and interest the reactor must poll. Handing it out marks this connection as
+    /// fd-driven, which is what makes a later blocking call re-arm the reactor.
     #[must_use]
     pub fn watch(&self) -> BusWatch {
+        self.watched.set(true);
         watch_contract(self.channel.watch())
     }
 
@@ -185,28 +218,32 @@ impl BusPump {
                     // Same protocol rule as the default reply below: a call with
                     // `NO_REPLY_EXPECTED` must not receive a reply. Handlers build the reply from
                     // the call without inspecting that flag, so the send gate lives here.
-                    if !message.get_no_reply() {
-                        self.send(reply)?;
+                    // A failed reply send is logged and dropped: it must not fail the pump, which
+                    // would tear down every other client and signal on this connection.
+                    if !message.get_no_reply()
+                        && let Err(error) = self.send(reply)
+                    {
+                        flamewm_api::diag_eprintln!("flamewm-dbus-reactor: reply dropped: {error}");
                     }
                 }
                 MessageDisposition::Unhandled => {
                     // `default_reply` (dbus 0.9) does not honour `NO_REPLY_EXPECTED`, so a
-                    // no-reply call would still get an `UnknownMethod` error. Our backlog wake is
-                    // sent no-reply; if its sender check ever fails it falls through to the
-                    // handler, and replying there would be a protocol violation. Spoofed
-                    // no-reply calls are ignored the same way.
+                    // no-reply call would still get an `UnknownMethod` error. Our wake is a signal,
+                    // which `default_reply` never answers; a spoofed wake fails the sender check
+                    // and reaches this arm, where it is ignored the same way.
                     if !message.get_no_reply()
                         && let Some(reply) = default_reply(&message)
+                        && let Err(error) = self.send(reply)
                     {
-                        self.channel.send(reply).map_err(|()| {
-                            FlameError::new(ErrorCode::IoFailure, "D-Bus default reply send failed")
-                        })?;
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-dbus-reactor: default reply dropped: {error}"
+                        );
                     }
                 }
             }
         }
         if Self::should_wake_for_backlog(visited, MAX_DISPATCH_PER_TURN) {
-            self.wake_for_backlog()?;
+            self.wake_reactor()?;
         }
         Ok(visited)
     }
@@ -223,20 +260,45 @@ impl BusPump {
 
     /// A turn that hits the visit bound may leave messages inside libdbus's own queue. Those are
     /// no longer in the socket, so the fd goes quiet and the engine would never call `on_ready`
-    /// again until unrelated traffic arrived. Sending ourselves a no-reply wake makes the socket
+    /// again until unrelated traffic arrived. Sending ourselves a wake signal makes the socket
     /// readable again; the wake is consumed without reaching the handler. The chain ends on the
     /// first turn that visits fewer than the bound, which is when the queue is empty.
-    fn wake_for_backlog(&self) -> FlameResult<()> {
+    fn wake_reactor(&self) -> FlameResult<()> {
         let Some(unique) = self.unique_name() else {
             return Ok(());
         };
-        let mut wake = Message::new_method_call(unique, WAKE_PATH, WAKE_INTERFACE, WAKE_MEMBER)
-            .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?;
-        wake.set_no_reply(true);
+        let wake = wake_message(unique)?;
         self.channel
             .send(wake)
             .map(|_| ())
             .map_err(|()| FlameError::new(ErrorCode::IoFailure, "D-Bus wake send failed"))
+    }
+
+    /// Queues a wake on this connection, so the reactor calls the owner's `on_ready` on its next turn
+    /// even when no bus traffic arrives. The pump consumes the wake and it never reaches a handler.
+    ///
+    /// # Errors
+    /// Returns the error when the wake cannot be queued.
+    pub fn wake(&self) -> FlameResult<()> {
+        self.wake_reactor()
+    }
+
+    /// Makes the reactor visit what a blocking call leaves behind. libdbus reads the socket while
+    /// it waits for the reply, and it keeps every other message it reads in its incoming queue:
+    /// only `pop_message` in [`Self::on_ready`] removes them. The reactor polls the fd
+    /// level-triggered, so once that read drained the socket nothing wakes it, and the queued
+    /// messages wait for unrelated traffic. A wake signal to our own name is fresh socket data,
+    /// so the next turn drains the queue through the normal bounded path. The wake is queued, not
+    /// dispatched, so the handler is never re-entered. Only fd-driven pumps need it: `watch()` is
+    /// the only way to give the fd to the reactor. A disconnected pump is skipped; its hangup
+    /// already makes the fd readable.
+    fn rearm_after_call(&self) {
+        if !self.watched.get() || !self.is_connected() {
+            return;
+        }
+        if let Err(error) = self.wake_reactor() {
+            flamewm_api::diag_eprintln!("flamewm-dbus-reactor: post-call wake failed: {error}");
+        }
     }
 
     /// Blocks the calling thread until the bus fd is ready for read/write or `timeout` elapses. It
@@ -298,7 +360,9 @@ impl BusPump {
     /// map specific service errors (for example logind's `NoSessionForPID`). Prefer
     /// [`BusPump::send_with_reply`] when any error will do.
     pub fn call(&self, message: Message, timeout: Duration) -> Result<Message, dbus::Error> {
-        self.channel.send_with_reply_and_block(message, timeout)
+        let reply = self.channel.send_with_reply_and_block(message, timeout);
+        self.rearm_after_call();
+        reply
     }
 
     /// False once libdbus has seen the peer close the connection (daemon killed, socket EOF).
@@ -322,12 +386,9 @@ impl BusPump {
         )
         .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
         .append2(name.to_owned(), 0x4_u32);
-        let reply = self
-            .channel
-            .send_with_reply_and_block(call, timeout)
-            .map_err(|error| {
-                FlameError::unavailable(format!("D-Bus name request failed: {error}"))
-            })?;
+        let reply = self.call(call, timeout).map_err(|error| {
+            FlameError::unavailable(format!("D-Bus name request failed: {error}"))
+        })?;
         let result: u32 = reply.read1().map_err(|error| {
             FlameError::unavailable(format!("D-Bus name request reply invalid: {error}"))
         })?;
@@ -748,6 +809,25 @@ mod tests {
         // Genuinely drained backlog: the wake is consumed, then pop returns None below the bound.
         assert!(!rearm(&[true], BOUND));
         assert!(!rearm(&[], BOUND));
+    }
+
+    /// The wake behind both the backlog chain and the post-call re-arm is a unicast signal to our own
+    /// name. Only our own sender can make it, so the handler never sees it and a peer cannot forge it.
+    #[test]
+    fn reactor_wake_is_a_unicast_signal_only_our_own_sender_can_make() {
+        let own = dbus::strings::BusName::new(":1.42").expect("valid bus name");
+        let mut wake = wake_message(":1.42").expect("wake");
+        wake.set_sender(Some(own.clone()));
+        assert_eq!(wake.msg_type(), MessageType::Signal);
+        assert_eq!(wake.destination().as_deref(), Some(":1.42"));
+        assert!(is_own_wake(&wake, Some(":1.42")));
+        assert!(!is_own_wake(&wake, Some(":1.77")));
+        assert!(!is_own_wake(&wake, None));
+        // The retired method-call form is not a wake: the default system policy denies it.
+        let mut call = Message::new_method_call(":1.42", WAKE_PATH, WAKE_INTERFACE, WAKE_MEMBER)
+            .expect("call");
+        call.set_sender(Some(own));
+        assert!(!is_own_wake(&call, Some(":1.42")));
     }
 
     #[test]

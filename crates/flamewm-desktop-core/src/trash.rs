@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
+use rustix::io::Errno;
 
 use crate::atomic_file::io_error;
 
@@ -310,26 +311,15 @@ fn reserve_unique(
     ))
 }
 
-/// Move `source` to `target` without replacing an existing entry (dangling symlinks included).
+/// Move `source` to `target` without replacing an existing entry (dangling symlinks included). The
+/// no-replace rule and its fallback for filesystems that reject the flag are the shared helper's.
 fn rename_no_replace(source: &Path, target: &Path) -> FlameResult<()> {
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        source,
-        rustix::fs::CWD,
-        target,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .map_err(|error| match error {
-        rustix::io::Errno::EXIST => {
+    crate::paste::rename_no_replace(source, target).map_err(|error| {
+        if error.raw_os_error() == Some(Errno::EXIST.raw_os_error()) {
             FlameError::new(ErrorCode::Conflict, "Trash entry already exists")
+        } else {
+            io_error("move item into Trash", error)
         }
-        rustix::io::Errno::NOSYS | rustix::io::Errno::NOTSUP => {
-            FlameError::new(ErrorCode::Unsupported, "atomic rename not supported")
-        }
-        other => FlameError::new(
-            ErrorCode::IoFailure,
-            format!("move item into Trash: {other}"),
-        ),
     })
 }
 

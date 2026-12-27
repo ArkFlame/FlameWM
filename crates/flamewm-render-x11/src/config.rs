@@ -116,6 +116,8 @@ pub struct SurfaceConfig {
     pub initially_visible: bool,
     pub x: i32,
     pub y: i32,
+    /// Optional ICCCM WM_CLASS identity. `None` leaves WM_CLASS unset.
+    pub identity: Option<X11WindowIdentity>,
     /// Opt-in hover-only XDND target: drags over the surface report the entry under the pointer
     /// (`text` of the enter/over events) so the shell can activate it after a hold.
     pub file_drop_hover: bool,
@@ -167,6 +169,7 @@ impl Default for SurfaceConfig {
             initially_visible: true,
             x: 0,
             y: 0,
+            identity: None,
             file_drop_hover: false,
         }
     }
@@ -424,7 +427,7 @@ impl From<SurfaceConfig> for X11Config {
             y: config.y,
             title: config.title,
             role: config.role.into(),
-            identity: None,
+            identity: config.identity,
             backdrop: None,
             file_drag: config.file_drop_hover.then(FileDragSlot::default),
             file_drag_hover_only: config.file_drop_hover,

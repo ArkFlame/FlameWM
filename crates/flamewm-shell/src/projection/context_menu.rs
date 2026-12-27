@@ -30,6 +30,7 @@ pub fn project_context_menu(
         "context-workspace-remove",
         "context-taskbar-settings",
         "context-taskbar-task-manager",
+        "context-taskbar-new-workspace",
         "context-start-add",
         "context-start-remove",
         "context-start-properties",
@@ -92,9 +93,10 @@ pub fn project_context_menu(
             }
         }
         crate::ContextMenuKind::Taskbar => {
-            for (row, menu_row) in crate::taskbar::context_menu::taskbar_menu()
-                .iter()
-                .enumerate()
+            for (row, menu_row) in
+                crate::taskbar::context_menu::taskbar_menu(snapshot.workspaces.as_ref())
+                    .iter()
+                    .enumerate()
             {
                 id.clear();
                 let _ = write!(id, "context-{}", menu_row.id);
@@ -400,6 +402,49 @@ mod tests {
             recorded.attribute("context-workspace-insert-after", "aria-disabled"),
             Some("false")
         );
+    }
+
+    #[test]
+    fn taskbar_new_workspace_row_is_shown_below_the_workspace_maximum_only() {
+        let taskbar_with = |count: usize| {
+            let snapshot = ShellSnapshot {
+                workspaces: Some(WorkspaceSnapshot {
+                    revision: 1,
+                    count,
+                    active_index: 0,
+                    last_index: None,
+                    occupancy: Vec::new(),
+                    names: Vec::new(),
+                }),
+                ..ShellSnapshot::default()
+            };
+            let state = ContextMenuState {
+                kind: ContextMenuKind::Taskbar,
+                revision: 1,
+                output: None,
+                interaction: None,
+                anchor: None,
+            };
+            let mut inner = NullDocument;
+            let mut document = Recording::new(&mut inner);
+            project_context_menu(
+                &mut document,
+                &snapshot,
+                &SettingsSnapshot::new(1),
+                Some(&state),
+                &[],
+                None,
+            )
+            .unwrap();
+            document.recorded.visible
+        };
+        let row = "context-taskbar-new-workspace";
+        let one = taskbar_with(1);
+        assert_eq!(one.get(row), Some(&true));
+        assert_eq!(one.get("context-taskbar-settings"), Some(&true));
+        let full = taskbar_with(flamewm_api::workspace::MAX_WORKSPACES);
+        assert_eq!(full.get(row), Some(&false));
+        assert_eq!(full.get("context-taskbar-task-manager"), Some(&true));
     }
 
     #[test]

@@ -98,6 +98,12 @@ where
         &self.primary
     }
 
+    /// Moves the rehome target to `output`. Call this before [`Self::output_removed`] for the old
+    /// primary: the primary is never rehomed, so windows left on it would stay hidden everywhere.
+    pub fn set_primary(&mut self, output: OutputId) {
+        self.primary = output;
+    }
+
     /// Workspace currently visible on `output`.
     ///
     /// In [`WorkspaceMode::Global`] `output` is ignored and the one global workspace is returned.
@@ -208,7 +214,8 @@ where
     /// Handle an output going away: its windows are rehomed to the primary output at the primary's
     /// current workspace, and the output's per-output cursor is dropped.
     ///
-    /// The primary itself is never removed — it is the rehome target — so removing it is a no-op.
+    /// The primary itself is never removed — it is the rehome target — so removing it is a no-op
+    /// until [`Self::set_primary`] names another output.
     /// In [`WorkspaceMode::Global`] this only updates bookkeeping: visibility already ignores the
     /// output, so the visible set is unchanged, as it is in today's global model.
     pub fn output_removed(&mut self, output: &OutputId) {
@@ -400,6 +407,21 @@ mod tests {
         m.output_removed(&"eDP-1");
         assert_eq!(m.window_output(&1), Some(&"eDP-1"));
         assert_eq!(m.window_workspace(&1), Some(0));
+    }
+
+    #[test]
+    fn removing_the_primary_rehomes_windows_once_a_new_primary_is_named() {
+        let mut m = per_output();
+        assert!(m.add_window(1, "eDP-1"));
+        assert!(m.add_window(2, "HDMI-1"));
+        m.set_primary("HDMI-1");
+        assert_eq!(m.primary_output(), &"HDMI-1");
+
+        m.output_removed(&"eDP-1");
+
+        assert_eq!(m.window_output(&1), Some(&"HDMI-1"));
+        assert_eq!(m.windows_visible(&"HDMI-1"), vec![2, 1]);
+        assert_eq!(m.windows_visible(&"eDP-1"), []);
     }
 
     #[test]

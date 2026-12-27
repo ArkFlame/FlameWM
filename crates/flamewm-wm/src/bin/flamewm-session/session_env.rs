@@ -1,9 +1,7 @@
 use super::*;
-use flamewm_reactor::pidfd;
 use flamewm_session_core::display_layout;
-use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, reap_after_kill};
+use flamewm_wm_x11::startup_safety::{KILL_REAP_LIMIT, reap_after_kill, wait_bounded};
 use std::fs;
-use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 pub(super) fn add_keyring_environment(
@@ -252,8 +250,31 @@ impl SessionRegistry {
         live: impl Fn(u32) -> bool,
         starttime: impl Fn(u32) -> Option<u64>,
     ) -> Vec<String> {
+        self.prune_stale_temporaries(&live, &starttime);
         let (alive, dead) = self.partition(live, starttime, true);
         unclaimed_assignments(&alive, &dead)
+    }
+
+    /// Removes `<pid>.tmp` files that a session left behind when it died between writing and
+    /// renaming them. A live session's temporary is kept: it may be mid-publish. Never published,
+    /// so their contents are not claims and are not returned.
+    fn prune_stale_temporaries(
+        &self,
+        live: &impl Fn(u32) -> bool,
+        starttime: &impl Fn(u32) -> Option<u64>,
+    ) {
+        for (pid, path) in self.entries_with_extension("tmp") {
+            if pid == self.pid {
+                continue;
+            }
+            let alive = match read_env_file(&path) {
+                Some(text) => entry_alive(pid, &text, live, starttime),
+                None => live(pid),
+            };
+            if !alive {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
 
     /// Reads every registry file and splits them into (alive, dead) by the injected checks.
@@ -266,7 +287,7 @@ impl SessionRegistry {
     ) -> (Vec<(u32, String)>, Vec<(u32, String)>) {
         let mut alive = Vec::new();
         let mut dead = Vec::new();
-        for (pid, path) in self.env_entries() {
+        for (pid, path) in self.entries_with_extension("env") {
             let Some(text) = read_env_file(&path) else {
                 continue;
             };
@@ -282,8 +303,8 @@ impl SessionRegistry {
         (alive, dead)
     }
 
-    /// `<pid>.env` files of this registry directory, with the pid they belong to.
-    fn env_entries(&self) -> Vec<(u32, PathBuf)> {
+    /// `<pid>.<extension>` files of this registry directory, with the pid they belong to.
+    fn entries_with_extension(&self, extension: &str) -> Vec<(u32, PathBuf)> {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -291,7 +312,7 @@ impl SessionRegistry {
             .flatten()
             .filter_map(|entry| {
                 let path = entry.path();
-                if path.extension().and_then(|ext| ext.to_str()) != Some("env") {
+                if path.extension().and_then(|ext| ext.to_str()) != Some(extension) {
                     return None;
                 }
                 let pid = path
@@ -580,44 +601,23 @@ pub(super) fn run_bounded_activation_command(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| format!("{program} could not start"))?;
-    // Opened while the child is still unreaped, so the pid cannot have been recycled. None means
-    // the kernel refused pidfd_open and the wait falls back to the 25ms sleep.
-    let mut watch: Option<OwnedFd> = pidfd::usable(pidfd::open(child.id()));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("exited with {status}")),
-            Err(_) => {
-                reap_after_kill(&mut child, KILL_REAP_LIMIT);
-                return Err("child status unavailable".to_owned());
-            }
-            Ok(None) if Instant::now() < deadline => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                wait_for_activation_exit(&mut watch, remaining);
-            }
-            Ok(None) => {
-                let reaped = reap_after_kill(&mut child, KILL_REAP_LIMIT);
-                return Err(if reaped {
-                    "timed out after 5s".to_owned()
-                } else {
-                    "timed out after 5s; child abandoned after SIGKILL".to_owned()
-                });
-            }
+    // The shared bounded wait: pidfd-driven, with a 10 ms poll only where pidfd is unavailable.
+    match wait_bounded(&mut child, Duration::from_secs(5)) {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(format!("exited with {status}")),
+        Err(_) => {
+            reap_after_kill(&mut child, KILL_REAP_LIMIT);
+            Err("child status unavailable".to_owned())
+        }
+        Ok(None) => {
+            let reaped = reap_after_kill(&mut child, KILL_REAP_LIMIT);
+            Err(if reaped {
+                "timed out after 5s".to_owned()
+            } else {
+                "timed out after 5s; child abandoned after SIGKILL".to_owned()
+            })
         }
     }
-}
-
-/// One wait step of the activation loop: sleeps in poll(2) on the pidfd for at most `remaining`,
-/// or for 25ms when there is no usable pidfd. A poll error drops the pidfd for the rest of the wait.
-fn wait_for_activation_exit(watch: &mut Option<OwnedFd>, remaining: Duration) {
-    if let Some(fd) = watch.as_ref() {
-        match pidfd::wait_readable(fd.as_fd(), remaining) {
-            Ok(_) => return,
-            Err(_) => *watch = None,
-        }
-    }
-    thread::sleep(Duration::from_millis(25));
 }
 
 /// Upper bound for every subprocess the session runs before the window manager exists. A wedged
@@ -763,52 +763,38 @@ fn prerequisites_succeeded(step: PreWmStep, steps: &[PreWmStep], done: &PreWmRes
         })
 }
 
-/// Starts every command in the wave at once and waits for all of them. Each child gets
-/// `PRE_WM_COMMAND_LIMIT` from the same instant, so the wave ends within one shared deadline
-/// instead of the sum of the individual limits.
-pub(super) fn run_wave(commands: Vec<(PreWmStep, Command)>) -> PreWmResults {
-    thread::scope(|scope| {
-        let running: Vec<_> = commands
-            .into_iter()
-            .map(|(step, mut command)| {
-                let handle =
-                    scope.spawn(move || output_bounded(&mut command, PRE_WM_COMMAND_LIMIT));
-                (step, handle)
-            })
-            .collect();
-        running
-            .into_iter()
-            .map(|(step, handle)| {
-                let result = handle
-                    .join()
-                    .unwrap_or_else(|_| Err(std::io::Error::other("pre-WM command panicked")));
-                (step, result)
-            })
-            .collect::<PreWmResults>()
-    })
-}
-
 /// Runs `steps` wave by wave. `command_for` builds a step's command from the results so far and
 /// may return `None` to skip it; a step also never runs unless its awaited prerequisites
-/// succeeded.
+/// succeeded. Each command starts the moment it is built, so a slow sibling builder does not hold
+/// back a command that is already ready. Each child gets `PRE_WM_COMMAND_LIMIT` from its own
+/// start. A wave ends only when all of its commands have finished; the next wave is built after.
 pub(super) fn run_pre_wm_waves(
     steps: &[PreWmStep],
     mut command_for: impl FnMut(PreWmStep, &mut PreWmResults) -> Option<Command>,
 ) -> PreWmResults {
-    let mut done = PreWmResults::new();
-    for wave in pre_wm_waves(steps) {
-        let mut commands = Vec::new();
-        for step in wave {
-            if !prerequisites_succeeded(step, steps, &done) {
-                continue;
+    thread::scope(|scope| {
+        let mut done = PreWmResults::new();
+        for wave in pre_wm_waves(steps) {
+            let mut running = Vec::new();
+            for step in wave {
+                if !prerequisites_succeeded(step, steps, &done) {
+                    continue;
+                }
+                if let Some(mut command) = command_for(step, &mut done) {
+                    let handle =
+                        scope.spawn(move || output_bounded(&mut command, PRE_WM_COMMAND_LIMIT));
+                    running.push((step, handle));
+                }
             }
-            if let Some(command) = command_for(step, &mut done) {
-                commands.push((step, command));
+            for (step, handle) in running {
+                let result = handle
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("pre-WM command panicked")));
+                done.insert(step, result);
             }
         }
-        done.extend(run_wave(commands));
-    }
-    done
+        done
+    })
 }
 
 fn program_command(
@@ -895,17 +881,31 @@ fn report_display_order(result: std::io::Result<Output>) {
 /// Gives each `SystemdService=` D-Bus unit the Plasma identity for this session, when a wallet is
 /// installed, and reloads the user manager if a drop-in changed. Without a wallet it removes
 /// leftovers from an earlier session instead.
-pub(super) fn sync_unit_identity() {
-    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
-        return;
-    };
+/// Writes the unit identity drop-ins. When they changed, the user-manager reload starts on its own
+/// thread and its handle is returned: the caller joins it before the window manager starts, since
+/// nothing before that point reads the unit files and no unit is activated before it.
+pub(super) fn sync_unit_identity() -> Option<thread::JoinHandle<()>> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
     let identity = flamewm_session_core::identity_variables();
     let dirs = flamewm_session_core::unit_identity::SERVICE_DIRS.map(Path::new);
     let pairs = identity.as_ref().map(<[(&str, &str); 3]>::as_slice);
     match flamewm_session_core::unit_identity::sync(&runtime, pairs, &dirs) {
-        Ok(true) => reload_user_manager(),
-        Ok(false) => (),
-        Err(error) => eprintln!("{SESSION_LOG_PREFIX}: unit identity not written: {error}"),
+        Ok(true) => spawn_user_manager_reload(),
+        Ok(false) => None,
+        Err(error) => {
+            eprintln!("{SESSION_LOG_PREFIX}: unit identity not written: {error}");
+            None
+        }
+    }
+}
+
+/// `reload_user_manager` on a thread, so it overlaps the pre-WM probes. A failed spawn runs it inline.
+fn spawn_user_manager_reload() -> Option<thread::JoinHandle<()>> {
+    if let Ok(handle) = thread::Builder::new()
+        .name("user-manager-reload".to_owned())
+        .spawn(reload_user_manager) { Some(handle) } else {
+        reload_user_manager();
+        None
     }
 }
 
@@ -935,6 +935,15 @@ pub(super) fn run_pre_wm_commands(
     environment: &BTreeMap<String, String>,
 ) -> Option<ActivationEnvironmentSnapshot> {
     let store = display_layout::load_store();
+    // The lid state is one UPower call that can take up to its full second. It starts now, so it
+    // overlaps the probe wave, and is joined only when the display restore is built. Without a
+    // thread the read would hold back the activation publish, which does not depend on it.
+    let mut lid_probe = thread::Builder::new()
+        .name("lid-state".to_owned())
+        .spawn(|| flamewm_integrations_linux::power::read_lid_closed_once(Duration::from_secs(1)))
+        .ok();
+    // Drop-ins are written before the waves; their reload is joined before this function returns.
+    let unit_reload = sync_unit_identity();
     // The display steps run even without a saved layout: a shut lid with an external output still
     // hides the built-in panel.
     let steps = [
@@ -963,11 +972,13 @@ pub(super) fn run_pre_wm_commands(
             let query =
                 display_layout::DisplayQuery::parse(&String::from_utf8_lossy(&query.stdout));
             // The same UPower reader the window manager uses; a silent bus leaves the lid unknown.
-            let lid = display_layout::lid_state_from(
-                flamewm_integrations_linux::power::read_lid_closed_once(
-                    std::time::Duration::from_secs(1),
-                ),
-            );
+            let closed = match lid_probe.take() {
+                Some(probe) => probe.join().ok().flatten(),
+                None => {
+                    flamewm_integrations_linux::power::read_lid_closed_once(Duration::from_secs(1))
+                }
+            };
+            let lid = display_layout::lid_state_from(closed);
             let arguments = display_layout::restore_arguments(&store, &query, lid)?;
             Some(program_command("xrandr", arguments))
         }
@@ -978,7 +989,10 @@ pub(super) fn run_pre_wm_commands(
     if let Some(result) = done.remove(&PreWmStep::DisplayApply) {
         report_display_order(result);
     }
-    sync_unit_identity();
+    if let Some(reload) = unit_reload {
+        // The window manager must not start before the drop-ins are loaded.
+        let _ = reload.join();
+    }
     if activation.is_none() {
         for (step, name) in [
             (PreWmStep::BusctlProbe, "busctl --version"),
@@ -1150,6 +1164,40 @@ mod wave_tests {
         assert!(!done.contains_key(&ActivationPublish));
         assert!(done.get(&ManagerBaseline).is_some_and(Result::is_ok));
     }
+
+    #[test]
+    fn a_later_wave_is_built_only_after_the_earlier_wave_has_finished() {
+        let steps = [ManagerBaseline, ActivationPublish];
+        let mut built = Vec::new();
+        let done = run_pre_wm_waves(&steps, |step, results| {
+            if step == ActivationPublish {
+                // The baseline must already be recorded: the publish reads it to build its snapshot.
+                assert!(results.get(&ManagerBaseline).is_some_and(Result::is_ok));
+            }
+            built.push(step);
+            Some(program_command("true", Vec::<&str>::new()))
+        });
+        assert_eq!(built, vec![ManagerBaseline, ActivationPublish]);
+        assert_eq!(done.len(), 2);
+        assert!(done.values().all(Result::is_ok));
+    }
+
+    #[test]
+    fn a_failed_command_stops_only_its_dependents() {
+        let steps = [
+            BusctlProbe,
+            ManagerBaseline,
+            ActivationPublish,
+            DisplayQuery,
+        ];
+        let done = run_pre_wm_waves(&steps, |step, _| {
+            let program = if step == BusctlProbe { "false" } else { "true" };
+            Some(program_command(program, Vec::<&str>::new()))
+        });
+        assert!(!done.contains_key(&ActivationPublish));
+        assert!(done.get(&ManagerBaseline).is_some_and(Result::is_ok));
+        assert!(done.get(&DisplayQuery).is_some_and(Result::is_ok));
+    }
 }
 
 /// Tells the supervising wrapper that the session is usable: the window manager passed its
@@ -1287,6 +1335,31 @@ mod competing_session_tests {
 
         me.withdraw();
         assert!(!dir.join(format!("{}.env", std::process::id())).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_removes_dead_temporaries_and_keeps_live_ones() {
+        let dir = env::temp_dir().join(format!(
+            "flamewm-activation-tmp-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("registry dir");
+        let me = SessionRegistry {
+            dir: dir.clone(),
+            pid: std::process::id(),
+        };
+        let own = dir.join(format!("{}.tmp", std::process::id()));
+        // pid 1 is always alive on Linux; pid 4000000000 is beyond the kernel pid range.
+        fs::write(dir.join("4000000000.tmp"), "DISPLAY=:9\n").expect("dead temporary");
+        fs::write(dir.join("1.tmp"), "DISPLAY=:8\n").expect("live temporary");
+        fs::write(&own, "DISPLAY=:7\n").expect("own temporary");
+
+        assert_eq!(me.prune_dead(), [] as [std::string::String; 0]);
+        assert!(!dir.join("4000000000.tmp").exists());
+        assert!(dir.join("1.tmp").exists());
+        assert!(own.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

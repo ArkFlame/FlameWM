@@ -2,9 +2,15 @@ use flamewm_api::system::{
     AudioEndpointKind, AudioEndpointSnapshot, AudioMuteAction, AudioSnapshot, AudioStreamSnapshot,
     AudioTarget, AudioVolumeAction, MAX_VOLUME_PERCENT, ServiceAvailability,
 };
+use std::time::{Duration, Instant};
+
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
 use crate::backoff::next_reconnect_delay_ms;
+
+/// How long a connection must stay ready before its drop counts as a healthy session rather than a
+/// flap. Only then does the next reconnect start again from the first backoff step.
+pub const STABLE_CONNECTION: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PulseState {
@@ -70,6 +76,9 @@ pub struct PulseController {
     reconcile_in_flight: bool,
     /// A trigger arrived while a reconcile was in flight; one rerun covers the whole burst.
     reconcile_pending: bool,
+    /// When the current connection became ready. Its age at the next drop decides whether the
+    /// backoff restarts from the first step.
+    ready_since: Option<Instant>,
 }
 
 impl PulseController {
@@ -89,21 +98,34 @@ impl PulseController {
         self.status.state = PulseState::Connecting;
         self.reconcile_in_flight = false;
         self.reconcile_pending = false;
+        self.ready_since = None;
     }
 
-    pub fn ready(&mut self, captured_generation: u64) -> bool {
+    /// Marks the connection ready. Backoff counters are left alone: a server that accepts and then
+    /// drops at once must keep escalating the retry delay. See `server_restarted`.
+    pub fn ready(&mut self, captured_generation: u64, now: Instant) -> bool {
         if captured_generation != self.generation {
             return false;
         }
         self.status.state = PulseState::Ready;
         self.status.revision = self.status.revision.saturating_add(1);
-        self.reconnect_attempts = 0;
         self.reconnect_pending = false;
-        self.slow_retry_attempts = 0;
+        self.ready_since.get_or_insert(now);
         true
     }
 
-    pub fn server_restarted(&mut self) {
+    /// The connection dropped or never came up. Backoff restarts from the first step only when the
+    /// dropped connection had stayed ready for `STABLE_CONNECTION`; a shorter session is a flap and
+    /// keeps the escalated delay.
+    pub fn server_restarted(&mut self, now: Instant) {
+        let was_stable = self
+            .ready_since
+            .take()
+            .is_some_and(|since| now.saturating_duration_since(since) >= STABLE_CONNECTION);
+        if was_stable {
+            self.reconnect_attempts = 0;
+            self.slow_retry_attempts = 0;
+        }
         self.generation = self.generation.saturating_add(1).max(1);
         self.server_generation = self.server_generation.saturating_add(1).max(1);
         let revision = self.status.revision.saturating_add(1);
@@ -273,14 +295,14 @@ mod tests {
         pulse.connect_started();
         let generation = pulse.generation();
         let server_generation = pulse.server_generation();
-        pulse.server_restarted();
+        pulse.server_restarted(Instant::now());
         assert!(!pulse.reconcile(Vec::new(), Vec::new(), generation, server_generation));
     }
 
     #[test]
     fn server_restart_uses_bounded_reconnect_backoff() {
         let mut pulse = PulseController::default();
-        pulse.server_restarted();
+        pulse.server_restarted(Instant::now());
         assert_eq!(
             (0..=8)
                 .map(|_| pulse.next_reconnect_delay_ms())
@@ -296,6 +318,110 @@ mod tests {
                 Some(8_000),
                 None,
             ]
+        );
+    }
+
+    /// Drives `cycles` connect/ready/drop rounds, each dropping `up_for` after it became ready.
+    /// Returns the reconnect delay chosen after each drop.
+    fn drop_cycles(pulse: &mut PulseController, base: Instant, up_for: &[Duration]) -> Vec<u64> {
+        let mut at = base;
+        up_for
+            .iter()
+            .map(|&up| {
+                pulse.connect_started();
+                let generation = pulse.generation();
+                assert!(pulse.ready(generation, at));
+                at += up;
+                pulse.server_restarted(at);
+                pulse.next_reconnect_delay_ms().expect("delay while owed")
+            })
+            .collect()
+    }
+
+    // REGRESSION: a server that accepts then drops at once reset the counters on every ready(),
+    // so every retry came back at 300 ms forever. Flaps must keep escalating.
+    #[test]
+    fn flapping_connection_keeps_escalating_backoff() {
+        let mut pulse = PulseController::default();
+        let flaps = [Duration::from_millis(20); 4];
+        assert_eq!(
+            drop_cycles(&mut pulse, Instant::now(), &flaps),
+            [300, 600, 1_200, 2_400]
+        );
+    }
+
+    #[test]
+    fn stable_session_restarts_backoff_from_first_step() {
+        let mut pulse = PulseController::default();
+        let base = Instant::now();
+        let flaps = [Duration::from_millis(20); 3];
+        drop_cycles(&mut pulse, base, &flaps);
+        let stable = [STABLE_CONNECTION];
+        assert_eq!(
+            drop_cycles(&mut pulse, base + Duration::from_secs(1), &stable),
+            [300],
+            "a session that held for the stable window restarts the schedule"
+        );
+        assert_eq!(
+            drop_cycles(&mut pulse, base + Duration::from_secs(60), &flaps),
+            [600],
+            "after the reset, flaps escalate again from the second step"
+        );
+    }
+
+    #[test]
+    fn session_just_short_of_stable_window_keeps_backoff() {
+        let mut pulse = PulseController::default();
+        let base = Instant::now();
+        drop_cycles(&mut pulse, base, &[Duration::from_millis(20); 2]);
+        let almost = STABLE_CONNECTION.checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(drop_cycles(&mut pulse, base, &[almost]), [1_200]);
+    }
+
+    #[test]
+    fn stable_session_resets_the_slow_retry_too() {
+        let mut pulse = PulseController::default();
+        let base = Instant::now();
+        drop_cycles(&mut pulse, base, &[Duration::from_millis(20); 8]);
+        assert_eq!(
+            pulse.next_reconnect_delay_ms(),
+            None,
+            "fast schedule exhausted"
+        );
+        assert_eq!(pulse.next_slow_retry_delay_ms(), 5_000);
+        assert_eq!(pulse.next_slow_retry_delay_ms(), 10_000);
+        drop_cycles(
+            &mut pulse,
+            base + Duration::from_secs(1),
+            &[STABLE_CONNECTION],
+        );
+        assert_eq!(pulse.next_slow_retry_delay_ms(), 5_000);
+    }
+
+    #[test]
+    fn failed_connect_without_ready_does_not_reset() {
+        let mut pulse = PulseController::default();
+        let base = Instant::now();
+        drop_cycles(&mut pulse, base, &[Duration::from_millis(20); 2]);
+        pulse.connect_started();
+        pulse.server_restarted(base + STABLE_CONNECTION * 3);
+        assert_eq!(pulse.next_reconnect_delay_ms(), Some(1_200));
+    }
+
+    #[test]
+    fn refused_stale_ready_does_not_start_the_stable_timer() {
+        let mut pulse = PulseController::default();
+        let base = Instant::now();
+        drop_cycles(&mut pulse, base, &[Duration::from_millis(20); 2]);
+        pulse.connect_started();
+        let stale = pulse.generation();
+        pulse.connect_started();
+        assert!(!pulse.ready(stale, base));
+        pulse.server_restarted(base + STABLE_CONNECTION * 2);
+        assert_eq!(
+            pulse.next_reconnect_delay_ms(),
+            Some(1_200),
+            "a refused ready leaves no stable session behind"
         );
     }
 
@@ -379,7 +505,7 @@ mod tests {
         let mut pulse = PulseController::default();
         pulse.connect_started();
         let generation = pulse.generation();
-        assert!(pulse.ready(generation));
+        assert!(pulse.ready(generation, Instant::now()));
         assert!(pulse.reconcile(endpoints, Vec::new(), generation, pulse.server_generation()));
         pulse.snapshot()
     }
@@ -417,7 +543,7 @@ mod tests {
         let mut pulse = PulseController::default();
         pulse.connect_started();
         let generation = pulse.generation();
-        assert!(pulse.ready(generation));
+        assert!(pulse.ready(generation, Instant::now()));
         assert!(pulse.reconcile(
             vec![AudioEndpointSnapshot {
                 id: 4,

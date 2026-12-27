@@ -11,6 +11,7 @@ description = "FlameWM assistant core: ARK AI chat client, chat history store, s
 [dependencies]
 flamewm-api = { path = "../flamewm-api" }
 serde_json = { workspace = true }
+rustix = { workspace = true }
 
 [lints]
 workspace = true

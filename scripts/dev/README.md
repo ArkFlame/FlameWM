@@ -12,6 +12,7 @@ Defaults set by `scripts/dev/env.sh` (override via env vars):
 | `FLAME_TARGET_DIR` / `CARGO_TARGET_DIR` | `/run/media/linsaftw/SDD/target-shared` |
 | `CARGO_BUILD_JOBS` | `2` |
 | `RUST_TEST_THREADS` | `2` |
+| `RUSTFLAGS` | `-C link-arg=-fuse-ld=mold` when `mold` is on PATH and neither `RUSTFLAGS` nor `CARGO_ENCODED_RUSTFLAGS` is set |
 
 Commands run under `nice -n 10 ionice -c3`.
 
@@ -32,6 +33,7 @@ Incremental = touch `src/lib.rs`, then `cargo test -p <crate> --no-run`, steady-
 Rejected: `[[example]] test = false` for the three `flamewm-wm-wayland` probe examples. A/B on the
 wm-wayland test rebuild: before 9.8s / 8.1s, after 11.0s / 9.4s. No win within noise, so reverted.
 Duplicate crate versions (`cargo tree -d`) come from smithay's transitive deps and are not fixable here.
-No mold/lld/sccache is installed; `rust-lld` is not in the rustup sysroot. Installing one needs a system
-package, so it is not done.
+mold is used for dev builds (see the `RUSTFLAGS` row above) and is on PATH on the dev machine (`/usr/bin/mold`).
+lld and sccache are not used: `rust-lld` is not in the rustup sysroot, and sccache is not installed.
+Packaging scripts (`scripts/build-deb`, `scripts/package`) do not source `env.sh`, so this flag never reaches them.
 Global `~/.cargo/config.toml` sets `incremental = false` and dev `debug = 0`; account for that when comparing timings.

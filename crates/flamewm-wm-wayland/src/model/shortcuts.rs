@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use flamewm_api::chord::chord_tokens;
+
 use super::*;
 
 /// Modifier state for chord matching.
@@ -22,25 +24,24 @@ pub struct Chord {
 /// Ctrl, Alt or Super (Shift alone is not enough: `Shift+d` is how you type `D`), and an empty
 /// key never matches anything.
 pub(super) fn chord_can_fire(mods: Mods, key: &str) -> bool {
+    // `plus` is the keysym name of `+`, which the binding form spells as one character.
+    let typing = key == "plus" || flamewm_platform::shortcuts::is_typing_key(key);
     // Binding a printable key without a command modifier would fire while the user types.
-    !key.is_empty()
-        && (!flamewm_platform::shortcuts::is_typing_key(key) || mods.ctrl || mods.alt || mods.logo)
+    !key.is_empty() && (!typing || mods.ctrl || mods.alt || mods.logo)
 }
 
-/// Parses a normalized binding from `flamewm_platform::shortcuts`.
+/// Parses a normalized binding from `flamewm_platform::shortcuts`. The `+` key is kept, as the
+/// token `+`, and maps to the `plus` keysym name that key events carry.
 pub fn parse_chord(raw: &str) -> Option<Chord> {
     let mut mods = Mods::default();
     let mut key = None;
-    for part in raw
-        .split('+')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
+    for part in chord_tokens(raw) {
         match part.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => mods.ctrl = true,
             "alt" => mods.alt = true,
             "shift" => mods.shift = true,
             "super" | "logo" | "win" | "meta" => mods.logo = true,
+            "+" => key = Some("plus".to_owned()),
             other => key = Some(other.to_owned()),
         }
     }
@@ -189,5 +190,35 @@ mod tests {
     fn a_typing_key_without_a_command_modifier_never_fires() {
         let shortcuts = Shortcuts::from_chords([("typing".to_owned(), chord("d"))]);
         assert_eq!(shortcuts.action_for(Mods::default(), "d"), None);
+    }
+
+    #[test]
+    fn plus_key_binding_parses_to_the_plus_keysym_and_fires() {
+        let zoom_in = chord("Ctrl++");
+        assert_eq!(zoom_in.key, "plus");
+        assert!(zoom_in.mods.ctrl);
+        let shortcuts = Shortcuts::from_chords([("zoom-in".to_owned(), zoom_in)]);
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert_eq!(shortcuts.action_for(ctrl, "plus"), Some("zoom-in"));
+        assert_eq!(shortcuts.action_for(ctrl, "minus"), None);
+    }
+
+    #[test]
+    fn bare_plus_never_fires_while_typing() {
+        assert_eq!(chord("+").key, "plus");
+        let shortcuts = Shortcuts::from_chords([("typing".to_owned(), chord("+"))]);
+        assert_eq!(shortcuts.action_for(Mods::default(), "plus"), None);
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            shortcuts.action_for(shift, "plus"),
+            None,
+            "Shift alone types +"
+        );
     }
 }

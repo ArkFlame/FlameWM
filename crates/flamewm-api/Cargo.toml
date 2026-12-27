@@ -11,6 +11,8 @@ workspace = true
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
+# pidfd wait behind `child_wait`, shared by the assistant core and the screen recorder.
+rustix = { workspace = true, features = ["event", "process"] }
 
 [dev-dependencies]
 # Parse-only: the rules tests call `toml::from_str` and never serialise. Pinned to the toml 1.x line

@@ -1,6 +1,8 @@
 use super::*;
 
+use flamewm_api::child_wait;
 use flamewm_session_core::diagnostics::{BlastRadius, FailureCode, FailureRecord};
+use flamewm_session_core::{LOCK_REFUSED_DETAIL, LOCK_REFUSED_SUMMARY, lock_exit_refused};
 
 pub(super) const LOCK_SCREEN_BINARY: &str = "flamewm-lock";
 
@@ -48,16 +50,29 @@ pub(super) const LOCK_RESPAWN_WINDOW: Duration = Duration::from_secs(30);
 /// What the lock supervisor does after the lock process exits.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum LockSupervision {
-    Respawn { delay: Duration },
+    Respawn {
+        delay: Duration,
+    },
+    /// The locker refused before it locked anything: supervision ends, the flag is cleared and the
+    /// user is told why.
+    Refused,
     Stop,
 }
 
-/// A successful exit means the user unlocked, so supervision ends. Any other
-/// exit (non-zero status or a signal such as SIGKILL, which drops the grabs)
-/// respawns the lock; past the crash-loop cap the respawn delay grows instead.
-pub(super) fn decide(exit_status: ExitStatus, recent_restarts: usize) -> LockSupervision {
+/// A successful exit means the user unlocked, so supervision ends. The pre-lock refusal ends it too,
+/// but only on the first launch: a respawned locker that refuses may follow an instance that already
+/// locked the session, so it respawns like any other exit. Any other exit (non-zero status or a
+/// signal such as SIGKILL, which drops the grabs) respawns the lock; past the crash-loop cap the
+/// respawn delay grows instead.
+pub(super) fn decide(
+    exit_status: ExitStatus,
+    recent_restarts: usize,
+    first_launch: bool,
+) -> LockSupervision {
     if exit_status.success() {
         LockSupervision::Stop
+    } else if first_launch && lock_exit_refused(exit_status.code()) {
+        LockSupervision::Refused
     } else if recent_restarts >= LOCK_RESPAWN_CAP {
         LockSupervision::Respawn {
             delay: LOCK_CRASH_LOOP_DELAY,
@@ -113,6 +128,26 @@ fn append_lock_failure(record: FailureRecord) {
     }
 }
 
+/// Tells the user the lock did not start, through `notify-send` (the same channel the shell uses for
+/// failed actions). Bounded by [`LOCK_HELPER_TIMEOUT`], so a stuck notification daemon cannot hold the
+/// supervisor for long.
+fn notify_lock_refused() {
+    let result = run_bounded(
+        Command::new("notify-send")
+            .arg("--app-name=FlameWM")
+            .arg("--")
+            .arg(LOCK_REFUSED_SUMMARY)
+            .arg(LOCK_REFUSED_DETAIL)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        LOCK_HELPER_TIMEOUT,
+    );
+    if let Err(error) = result {
+        eprintln!("flamewm: lock refusal notice unavailable: {error}");
+    }
+}
+
 /// Owns the lock child for the lifetime of the lock screen: respawns it per
 /// [`decide`] and returns once supervision stops.
 pub(super) fn supervise_lock(
@@ -121,14 +156,28 @@ pub(super) fn supervise_lock(
     lock_state: std::sync::Arc<dyn LockStateWriter>,
     active: std::sync::Arc<AtomicBool>,
 ) {
+    let mut pid = child.id();
     let mut restarts: VecDeque<Instant> = VecDeque::new();
+    // Only the child from `start_lock_screen_with` may be a pre-lock refusal; a respawned child can
+    // follow an instance that locked the session.
+    let mut first_launch = true;
     loop {
         let status = match child.wait() {
-            Ok(status) => status,
+            Ok(status) => Some(status),
             Err(error) => {
-                eprintln!("flamewm: lock screen wait failed: {error}");
-                release_lock_session(&active);
-                return;
+                // The exit status is lost, so an unlock cannot be told from a crash here. Treat the
+                // exit as a crash: wait until the process is gone, then respawn. Only a reported
+                // successful exit ends supervision.
+                eprintln!(
+                    "flamewm: lock screen wait failed: {error}; respawning once the lock process is gone"
+                );
+                append_lock_failure(lock_failure_record(
+                    "x11-lock-wait",
+                    format!("lock screen wait failed: {error}; exit status unknown, respawning"),
+                    false,
+                ));
+                wait_until_lock_gone(pid);
+                None
             }
         };
         let now = Instant::now();
@@ -138,51 +187,138 @@ pub(super) fn supervise_lock(
         {
             restarts.pop_front();
         }
-        match decide(status, restarts.len()) {
-            LockSupervision::Stop => {
-                // Only this supervisor clears the root property, and only after a
-                // successful child exit; crashes leave the session marked locked.
-                if let Err(error) = lock_state.write(false) {
-                    eprintln!("flamewm: session lock state clear failed: {error}");
-                }
-                // Last (single-instance) supervisor exits: release the slot only
-                // after the property is cleared, never before.
-                release_lock_session(&active);
+        let decision = match status {
+            Some(status) => decide(status, restarts.len(), first_launch),
+            None => LockSupervision::Respawn {
+                delay: LOCK_RESPAWN_DELAY,
+            },
+        };
+        match decision {
+            LockSupervision::Stop => break,
+            LockSupervision::Refused => {
+                append_lock_failure(lock_failure_record(
+                    "x11-lock-refused",
+                    "flamewm-lock refused before locking: its PAM service is missing or incomplete; the session stays unlocked",
+                    false,
+                ));
+                // Clear the flag before the notice, so the desktop is not held blank while it is sent.
+                end_supervision(&*lock_state, &active);
+                notify_lock_refused();
                 return;
             }
             LockSupervision::Respawn { delay } => {
                 if delay == LOCK_CRASH_LOOP_DELAY {
+                    let exit = status.map_or_else(|| "status lost".to_owned(), |s| s.to_string());
                     append_lock_failure(lock_failure_record(
                         "x11-lock-crash-loop",
-                        format!("lock screen exited ({status}) in a crash loop"),
+                        format!("lock screen exited ({exit}) in a crash loop"),
                         true,
                     ));
                     eprintln!(
-                        "flamewm: lock screen exited ({status}) in a crash loop; respawning after {delay:?}"
+                        "flamewm: lock screen exited ({exit}) in a crash loop; respawning after {delay:?}"
                     );
                 }
                 thread::sleep(delay);
                 restarts.push_back(Instant::now());
+                first_launch = false;
                 // Fail closed: with no lock client the desktop would be exposed, so a failed
-                // respawn is retried at the crash-loop delay instead of ending supervision.
-                // `loginctl lock-session` only signals a client, which is gone, so it is asked
-                // once for any other locker that is listening.
+                // respawn is retried, with a delay that grows to the crash-loop delay, instead of
+                // ending supervision. `loginctl lock-session` only signals a client, which is gone,
+                // so it is asked once for any other locker that is listening.
                 child = respawn_until_started(
                     || spawn_lock_process(&program, &[]),
                     || {
-                        let _ = Command::new("loginctl").arg("lock-session").status();
+                        let _ = request_loginctl_lock();
                     },
                     thread::sleep,
                     append_lock_failure,
                 );
+                // A later lost exit status must wait on the child that is running now, not the first one.
+                pid = child.id();
             }
         }
     }
+    // Only this supervisor clears the root flag: after a reported successful exit, or after a refusal
+    // on the first launch (returned above). Crashes and lost exit statuses respawn instead.
+    end_supervision(&*lock_state, &active);
+}
+
+/// Attempts made to clear the root flag before the failure is recorded.
+pub(super) const LOCK_STATE_CLEAR_ATTEMPTS: u32 = 5;
+/// Wait before the first clear retry; each later retry doubles it.
+pub(super) const LOCK_STATE_CLEAR_DELAY: Duration = Duration::from_millis(100);
+/// Poll interval while a child whose exit status was lost is still running.
+const LOCK_GONE_POLL: Duration = Duration::from_millis(250);
+
+/// Whether process `pid` still runs. Reads `/proc/<pid>/stat`: a missing entry, a zombie or a dead
+/// state means the lock client has stopped. An unreadable `/proc` also reads as stopped.
+fn lock_child_alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // The command name is in parentheses and may hold spaces or `)`; the state follows the last `)`.
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next())
+        .is_some_and(|state| !matches!(state, 'Z' | 'X'))
+}
+
+/// Blocks while process `pid` still runs. Without an exit status this is the only signal that the
+/// lock client has stopped holding the session.
+fn wait_until_lock_gone(pid: u32) {
+    while lock_child_alive(pid) {
+        thread::sleep(LOCK_GONE_POLL);
+    }
+}
+
+/// Clears the root flag with bounded retries. A failed write has already reconnected the channel
+/// (see [`ReconnectingLockState`]), so each retry runs on a fresh connection. Returns whether the
+/// clear landed; on give-up it records a failure and returns `false`.
+fn clear_lock_state(
+    lock_state: &dyn LockStateWriter,
+    mut sleep: impl FnMut(Duration),
+    mut record: impl FnMut(FailureRecord),
+) -> bool {
+    for attempt in 0..LOCK_STATE_CLEAR_ATTEMPTS {
+        let Err(error) = lock_state.write(false) else {
+            return true;
+        };
+        eprintln!(
+            "flamewm: session lock state clear failed (attempt {}): {error}",
+            attempt + 1
+        );
+        if attempt + 1 < LOCK_STATE_CLEAR_ATTEMPTS {
+            sleep(LOCK_STATE_CLEAR_DELAY * 2u32.pow(attempt));
+        }
+    }
+    record(lock_failure_record(
+        "x11-lock-state-clear",
+        format!(
+            "session lock state stayed set after {LOCK_STATE_CLEAR_ATTEMPTS} clear attempts; the session may show as locked"
+        ),
+        false,
+    ));
+    false
+}
+
+/// Ends supervision once no lock client can hold the session: clears the root flag, then releases
+/// the single-instance slot, so a new lock starts only after the flag is clean.
+fn end_supervision(lock_state: &dyn LockStateWriter, active: &AtomicBool) {
+    clear_lock_state(lock_state, thread::sleep, append_lock_failure);
+    release_lock_session(active);
+}
+
+/// Delay before retry `attempt` (0-based) of a failed respawn. It starts at [`LOCK_RESPAWN_DELAY`],
+/// doubles, and stops at [`LOCK_CRASH_LOOP_DELAY`]: a transient spawn error is retried within about
+/// a second, and a persistent one settles at the cap.
+pub(super) fn respawn_retry_delay(attempt: u32) -> Duration {
+    LOCK_RESPAWN_DELAY
+        .saturating_mul(2u32.saturating_pow(attempt))
+        .min(LOCK_CRASH_LOOP_DELAY)
 }
 
 /// Retries `spawn` until it yields a child. Each failure writes a typed failure record through
 /// `record`, calls `ask_loginctl` once for the whole retry run (also recorded), then waits
-/// [`LOCK_CRASH_LOOP_DELAY`] through `sleep` before the next attempt.
+/// [`respawn_retry_delay`] through `sleep` before the next attempt.
 pub(super) fn respawn_until_started<T>(
     mut spawn: impl FnMut() -> std::io::Result<T>,
     mut ask_loginctl: impl FnMut(),
@@ -190,19 +326,22 @@ pub(super) fn respawn_until_started<T>(
     mut record: impl FnMut(FailureRecord),
 ) -> T {
     let mut asked_loginctl = false;
+    let mut attempt = 0;
     loop {
         match spawn() {
             Ok(child) => return child,
             Err(error) => {
+                let delay = respawn_retry_delay(attempt);
+                attempt = attempt.saturating_add(1);
                 record(lock_failure_record(
                     "x11-lock-respawn",
                     format!(
-                        "lock screen respawn failed: {error}; retrying in {LOCK_CRASH_LOOP_DELAY:?}; the desktop may be unlocked until the lock client starts"
+                        "lock screen respawn failed: {error}; retrying in {delay:?}; the desktop may be unlocked until the lock client starts"
                     ),
                     true,
                 ));
                 eprintln!(
-                    "flamewm: lock screen respawn failed: {error}; retrying in {LOCK_CRASH_LOOP_DELAY:?}; blast_radius=works:session|degraded:lock-screen (the desktop may be unlocked until the lock client starts)"
+                    "flamewm: lock screen respawn failed: {error}; retrying in {delay:?}; blast_radius=works:session|degraded:lock-screen (the desktop may be unlocked until the lock client starts)"
                 );
                 if !asked_loginctl {
                     asked_loginctl = true;
@@ -213,9 +352,45 @@ pub(super) fn respawn_until_started<T>(
                         true,
                     ));
                 }
-                sleep(LOCK_CRASH_LOOP_DELAY);
+                sleep(delay);
             }
         }
+    }
+}
+
+/// Session-root writer that reopens its X connection when a write fails. A dead connection (X
+/// restart, broken socket) is replaced instead of failing every later write, so the clear is not
+/// lost to one stale channel.
+pub(super) struct ReconnectingLockState {
+    channel: Mutex<Option<SessionLockChannel>>,
+}
+
+impl ReconnectingLockState {
+    pub(super) fn new(channel: SessionLockChannel) -> Self {
+        Self {
+            channel: Mutex::new(Some(channel)),
+        }
+    }
+}
+
+impl LockStateWriter for ReconnectingLockState {
+    fn write(&self, locked: bool) -> FlameResult<()> {
+        let mut slot = self.channel.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(channel) = slot.take() {
+            match channel.write(locked) {
+                Ok(()) => {
+                    *slot = Some(channel);
+                    return Ok(());
+                }
+                Err(error) => {
+                    eprintln!("flamewm: session lock state write failed; reconnecting: {error}");
+                }
+            }
+        }
+        let channel = connect_lock_channel(LOCK_HELPER_TIMEOUT)?;
+        let result = channel.write(locked);
+        *slot = Some(channel);
+        result
     }
 }
 
@@ -241,12 +416,74 @@ fn release_lock_session(active: &AtomicBool) {
     active.store(false, Ordering::Release);
 }
 
+/// Upper bound for the helper work that can wait on another service: opening the lock channel and
+/// the `loginctl` request. It bounds how long the WM event loop can be held, and a helper that
+/// misses it fails the lock action instead of being reported as locked.
+pub(super) const LOCK_HELPER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Opens the lock channel on a helper thread and waits at most `timeout` for it. After a timeout
+/// the helper finishes on its own and drops the unused connection.
+fn connect_lock_channel(timeout: Duration) -> FlameResult<SessionLockChannel> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::Builder::new()
+        .name("flamewm-lock-connect".to_owned())
+        .spawn(move || {
+            let _ = sender.send(SessionLockChannel::connect());
+        })
+        .map_err(FlameError::io)?;
+    receiver.recv_timeout(timeout).unwrap_or_else(|error| {
+        Err(FlameError::unavailable(format!(
+            "lock channel did not open: {error}"
+        )))
+    })
+}
+
+/// Reaps a child that was just killed. A process stuck in uninterruptible sleep can survive SIGKILL,
+/// and a `wait` on the caller's thread would block the lock request or the WM without a bound. The
+/// wait runs on a detached thread instead.
+fn reap_detached(child: Child) {
+    // If no thread can start, the child is dropped unreaped, as before.
+    let _ = child_wait::reap_on_thread(child, "flamewm-lock-reap".into());
+}
+
+/// Runs `command` and waits at most `timeout`. A child still running at the deadline is killed and
+/// reaped, and the call returns `TimedOut`.
+fn run_bounded(command: &mut Command, timeout: Duration) -> std::io::Result<ExitStatus> {
+    let mut child = command.spawn()?;
+    let poll = Duration::from_millis(10);
+    let outcome = match child_wait::wait_until(&mut child, timeout, poll, poll) {
+        Ok(Some(status)) => Ok(status),
+        Ok(None) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "command did not finish in time",
+        )),
+        Err(error) => Err(error),
+    };
+    if outcome.is_err() {
+        let _ = child.kill();
+        reap_detached(child);
+    }
+    outcome
+}
+
+/// Asks logind for a lock through `loginctl lock-session`, bounded by [`LOCK_HELPER_TIMEOUT`].
+fn request_loginctl_lock() -> std::io::Result<ExitStatus> {
+    run_bounded(
+        Command::new("loginctl").arg("lock-session"),
+        LOCK_HELPER_TIMEOUT,
+    )
+}
+
 /// Starts the lock screen. The lock binary is spawned detached; a supervisor
 /// thread respawns it if it crashes so the screen cannot silently unlock.
+/// The channel and `loginctl` steps run on the caller's thread with a bound of
+/// [`LOCK_HELPER_TIMEOUT`] each.
 pub fn start_lock_screen() -> FlameResult<()> {
     match current_lock_program() {
         LockProgram::Screen(program) => {
-            let channel = std::sync::Arc::new(SessionLockChannel::connect()?);
+            let channel = std::sync::Arc::new(ReconnectingLockState::new(connect_lock_channel(
+                LOCK_HELPER_TIMEOUT,
+            )?));
             start_lock_screen_with(
                 program,
                 spawn_supervisor_thread,
@@ -254,10 +491,7 @@ pub fn start_lock_screen() -> FlameResult<()> {
                 active_lock_flag(),
             )
         }
-        LockProgram::Loginctl => run_loginctl_lock(
-            || Command::new("loginctl").arg("lock-session").status(),
-            None,
-        ),
+        LockProgram::Loginctl => run_loginctl_lock(request_loginctl_lock, None),
     }
 }
 
@@ -317,8 +551,7 @@ fn start_lock_screen_with(
 ) -> FlameResult<()> {
     acquire_lock_session(&active)?;
     // Mark the session locked before the child exists: no reader can then see a
-    // live lock client with an unlocked root property. A failed supervisor start
-    // leaves the property set rather than exposing the session.
+    // live lock client with an unlocked root property.
     if let Err(error) = lock_state.write(true) {
         release_lock_session(&active);
         return Err(error);
@@ -326,7 +559,8 @@ fn start_lock_screen_with(
     let child = match spawn_lock_process(&program, &[]) {
         Ok(child) => child,
         Err(error) => {
-            release_lock_session(&active);
+            // No lock client was started, so nothing holds the session: clear the flag.
+            end_supervision(&*lock_state, &active);
             return Err(FlameError::io(error));
         }
     };
@@ -335,15 +569,16 @@ fn start_lock_screen_with(
         program,
         "flamewm-lock-supervisor",
         SupervisorSlot::clone(&slot),
-        lock_state,
+        std::sync::Arc::clone(&lock_state),
         active.clone(),
     );
     if let Err(error) = started {
         if let Some(mut child) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = child.kill();
-            let _ = child.wait();
+            reap_detached(child);
         }
-        release_lock_session(&active);
+        // The child was killed above, so no lock client holds the session: clear the flag.
+        end_supervision(&*lock_state, &active);
         return Err(FlameError::io(error));
     }
     Ok(())
@@ -400,10 +635,12 @@ pub(super) fn spawn_preview_once(
         match child.try_wait() {
             Ok(None) => return Ok(()),
             Ok(Some(_)) => {}
-            // Unknown status: kill and reap so the replaced child is not left as a zombie.
+            // Unknown status: kill, then reap off-thread so no zombie is left behind.
             Err(_) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                if let Some(stuck) = slot.take() {
+                    reap_detached(stuck);
+                }
             }
         }
     }
@@ -676,11 +913,15 @@ mod lock_supervision_tests {
         ExitStatus::from_raw(signal)
     }
 
+    fn refusal() -> ExitStatus {
+        exited(i32::from(flamewm_session_core::LOCK_REFUSED_EXIT_CODE))
+    }
+
     #[test]
     fn successful_exit_unlocks_and_ends_supervision() {
-        assert_eq!(decide(exited(0), 0), LockSupervision::Stop);
+        assert_eq!(decide(exited(0), 0, true), LockSupervision::Stop);
         assert_eq!(
-            decide(exited(0), LOCK_RESPAWN_CAP - 1),
+            decide(exited(0), LOCK_RESPAWN_CAP - 1, false),
             LockSupervision::Stop
         );
     }
@@ -690,9 +931,9 @@ mod lock_supervision_tests {
         let respawn = LockSupervision::Respawn {
             delay: Duration::from_millis(500),
         };
-        assert_eq!(decide(exited(1), 0), respawn);
-        assert_eq!(decide(killed(9), 0), respawn);
-        assert_eq!(decide(killed(9), LOCK_RESPAWN_CAP - 1), respawn);
+        assert_eq!(decide(exited(1), 0, true), respawn);
+        assert_eq!(decide(killed(9), 0, true), respawn);
+        assert_eq!(decide(killed(9), LOCK_RESPAWN_CAP - 1, false), respawn);
     }
 
     #[test]
@@ -700,16 +941,54 @@ mod lock_supervision_tests {
         let backoff = LockSupervision::Respawn {
             delay: LOCK_CRASH_LOOP_DELAY,
         };
-        assert_eq!(decide(killed(9), LOCK_RESPAWN_CAP), backoff);
-        assert_eq!(decide(exited(1), LOCK_RESPAWN_CAP + 3), backoff);
+        assert_eq!(decide(killed(9), LOCK_RESPAWN_CAP, false), backoff);
+        assert_eq!(decide(exited(1), LOCK_RESPAWN_CAP + 3, false), backoff);
     }
 
-    /// Three failed spawns then success: the child comes back after exactly three sleeps of the
-    /// crash-loop delay, loginctl is asked once, and every retry plus the loginctl fallback emits
-    /// a typed failure record. No real sleeping, processes or log writes: the spawn result is a
-    /// token and the sleep, loginctl and record hooks only capture calls.
     #[test]
-    fn failed_respawns_retry_at_crash_loop_delay_and_ask_loginctl_once() {
+    fn refusal_on_first_launch_ends_supervision_without_respawn() {
+        assert_eq!(decide(refusal(), 0, true), LockSupervision::Refused);
+        assert_eq!(
+            decide(refusal(), LOCK_RESPAWN_CAP + 3, true),
+            LockSupervision::Refused
+        );
+    }
+
+    #[test]
+    fn refusal_from_a_respawned_locker_still_respawns() {
+        // A respawned locker can refuse while an earlier instance already locked the session, so
+        // ending here would clear the flag over a live lock. It keeps respawning instead.
+        let respawn = LockSupervision::Respawn {
+            delay: LOCK_RESPAWN_DELAY,
+        };
+        assert_eq!(decide(refusal(), 0, false), respawn);
+    }
+
+    #[test]
+    fn refusal_code_from_a_signal_is_not_a_refusal() {
+        // Raw 78 is signal 78, not exit status 78: `code()` is `None`.
+        let respawn = LockSupervision::Respawn {
+            delay: LOCK_RESPAWN_DELAY,
+        };
+        assert_eq!(decide(killed(78), 0, true), respawn);
+    }
+
+    #[test]
+    fn respawn_retry_delay_doubles_from_the_respawn_delay_and_caps() {
+        assert_eq!(respawn_retry_delay(0), LOCK_RESPAWN_DELAY);
+        assert_eq!(respawn_retry_delay(1), Duration::from_millis(1000));
+        assert_eq!(respawn_retry_delay(2), Duration::from_millis(2000));
+        assert_eq!(respawn_retry_delay(3), Duration::from_millis(4000));
+        assert_eq!(respawn_retry_delay(4), LOCK_CRASH_LOOP_DELAY);
+        assert_eq!(respawn_retry_delay(u32::MAX), LOCK_CRASH_LOOP_DELAY);
+    }
+
+    /// Three failed spawns then success: the child comes back after three sleeps that back off
+    /// from the respawn delay, loginctl is asked once, and every retry plus the loginctl fallback
+    /// emits a typed failure record. No real sleeping, processes or log writes: the spawn result is
+    /// a token and the sleep, loginctl and record hooks only capture calls.
+    #[test]
+    fn failed_respawns_back_off_and_ask_loginctl_once() {
         let mut attempts = 0;
         let mut sleeps = Vec::new();
         let mut loginctl_calls = 0;
@@ -728,7 +1007,14 @@ mod lock_supervision_tests {
             |record| records.push(record),
         );
         assert_eq!(started, 4);
-        assert_eq!(sleeps, vec![LOCK_CRASH_LOOP_DELAY; 3]);
+        assert_eq!(
+            sleeps,
+            [
+                Duration::from_millis(500),
+                Duration::from_millis(1000),
+                Duration::from_millis(2000)
+            ]
+        );
         assert_eq!(loginctl_calls, 1);
         assert_eq!(
             records.iter().map(|r| r.stage.as_str()).collect::<Vec<_>>(),
@@ -816,6 +1102,74 @@ mod lock_start_tests {
         )
     }
 
+    /// Fails its first `failures` writes, then accepts them, and logs every attempt.
+    struct FlakyLockState {
+        failures: Mutex<u32>,
+        writes: std::sync::Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl LockStateWriter for FlakyLockState {
+        fn write(&self, locked: bool) -> FlameResult<()> {
+            self.writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(locked);
+            let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(FlameError::io("connection lost"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn clear_retries_with_doubling_delay_until_it_lands() {
+        let writes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let state = FlakyLockState {
+            failures: Mutex::new(2),
+            writes: std::sync::Arc::clone(&writes),
+        };
+        let mut delays = Vec::new();
+        let mut records = Vec::new();
+        assert!(clear_lock_state(
+            &state,
+            |delay| delays.push(delay),
+            |record| records.push(record),
+        ));
+        assert_eq!(
+            *writes.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![false, false, false]
+        );
+        assert_eq!(
+            delays,
+            vec![LOCK_STATE_CLEAR_DELAY, LOCK_STATE_CLEAR_DELAY * 2]
+        );
+        assert_eq!(records, [] as [flamewm_api::failure_record::FailureRecord; 0]);
+    }
+
+    #[test]
+    fn clear_gives_up_after_bounded_attempts_and_records_the_failure() {
+        let writes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let state = FlakyLockState {
+            failures: Mutex::new(u32::MAX),
+            writes: std::sync::Arc::clone(&writes),
+        };
+        let mut delays = Vec::new();
+        let mut records = Vec::new();
+        assert!(!clear_lock_state(
+            &state,
+            |delay| delays.push(delay),
+            |record| records.push(record),
+        ));
+        assert_eq!(
+            writes.lock().unwrap_or_else(PoisonError::into_inner).len(),
+            LOCK_STATE_CLEAR_ATTEMPTS as usize
+        );
+        assert_eq!(delays.len(), LOCK_STATE_CLEAR_ATTEMPTS as usize - 1);
+        assert_eq!(records.len(), 1);
+    }
+
     /// Writes an executable `sh` script and proves it is exec-ready before returning. Exec of a
     /// just-written script races with a fork in a parallel test thread that still holds the write
     /// fd and fails with `ETXTBSY` (26). A successful exec shows no such fork remains, and the
@@ -879,14 +1233,20 @@ mod lock_start_tests {
         assert!(result.is_err());
         assert_eq!(
             *writes.lock().unwrap_or_else(PoisonError::into_inner),
-            vec![true],
-            "session must be marked locked before the child spawns"
+            vec![true, false],
+            "session must be marked locked before the child spawns, and cleared once it is reaped"
         );
         assert!(!active.load(Ordering::Acquire));
         let pid = observed
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .expect("lock child was spawned");
+        // The child is killed and reaped on a detached thread, so poll: `kill -0` also succeeds for a
+        // killed child that is not yet reaped.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pid_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(
             !pid_alive(pid),
             "lock child {pid} survived a failed supervisor spawn"

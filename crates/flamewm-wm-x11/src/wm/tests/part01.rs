@@ -59,7 +59,7 @@ fn desktop_menu_popup_raise_is_kept_while_the_desktop_stays_below() {
 }
 
 #[test]
-fn destroyed_window_races_are_not_fatal_but_other_errors_are() {
+fn manage_skips_only_destroyed_window_races_and_every_turn_survives_x_errors() {
     use x11rb::x11_utils::X11Error;
     let error = |kind: ErrorKind| {
         ReplyOrIdError::X11Error(X11Error {
@@ -93,7 +93,14 @@ fn destroyed_window_races_are_not_fatal_but_other_errors_are() {
     };
     assert!(ignore_destroyed_window_race(Err(reply(ErrorKind::Window))).is_ok());
     assert!(ignore_destroyed_window_race(Ok(())).is_ok());
-    assert!(ignore_destroyed_window_race(Err(reply(ErrorKind::Value))).is_err());
+    // One policy with event dispatch: a rejected value is survived, a lost connection is not.
+    assert!(ignore_destroyed_window_race(Err(reply(ErrorKind::Value))).is_ok());
+    assert!(
+        ignore_destroyed_window_race(Err(ReplyError::ConnectionError(
+            x11rb::errors::ConnectionError::UnknownError
+        )))
+        .is_err()
+    );
 }
 
 #[test]

@@ -48,10 +48,50 @@ pub fn control_request_for_click(
         })
 }
 
+/// Switch a file drag held over pager `cell` requests. `None` for an empty cell, a missing
+/// snapshot, or the workspace that is already active: a hover never switches to the current one.
+#[must_use]
+pub fn hover_request_for_cell(
+    snapshot: Option<&WorkspaceSnapshot>,
+    cell: usize,
+) -> Option<ControlRequest> {
+    let snapshot = snapshot?;
+    let index = cell_index(cell, snapshot.count)?;
+    if index == snapshot.active_index {
+        return None;
+    }
+    control_request_for_click(Some(snapshot), index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use flamewm_shell_core::workspaces as core;
+
+    #[test]
+    fn hover_request_switches_only_to_another_workspace() {
+        let snap = snapshot(4, 1);
+        let active_cell = pager_cell(1, snap.count).expect("active cell");
+        assert_eq!(hover_request_for_cell(Some(&snap), active_cell), None);
+        let mut switches = 0;
+        for cell in 1..=PAGER_CELLS {
+            match cell_index(cell, snap.count) {
+                Some(index) if index != 1 => {
+                    switches += 1;
+                    assert_eq!(
+                        hover_request_for_cell(Some(&snap), cell),
+                        Some(ControlRequest::ActivateWorkspace {
+                            index,
+                            expected_revision: 1,
+                        })
+                    );
+                }
+                _ => assert_eq!(hover_request_for_cell(Some(&snap), cell), None),
+            }
+        }
+        assert_eq!(switches, 3, "every other workspace is reachable by hover");
+        assert_eq!(hover_request_for_cell(None, 1), None);
+    }
 
     fn snapshot(count: usize, active_index: usize) -> WorkspaceSnapshot {
         WorkspaceSnapshot {

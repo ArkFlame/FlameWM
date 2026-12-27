@@ -1,8 +1,10 @@
 use super::*;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, TryLockError};
 use std::time::Instant;
+
+use crate::catalog_watch::install_catalog_watch;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WindowApplicationIdentity {
@@ -141,9 +143,9 @@ impl ApplicationCatalog {
     /// identical to `from_dirs`: every call sees the same changes an uncached scan would see.
     /// Shares the process-wide bounded discovery cache with [`Self::discover`] and the shared
     /// catalog, so a root set is scanned and parsed once across launchers instead of once per
-    /// entry point. Production freshness is the zero-window stamp revalidation on every call;
-    /// no production watcher currently feeds [`SharedApplicationCatalog::invalidate_from_watch`],
-    /// whose invalidation (when called) drops the same parsed entries every launcher reads.
+    /// entry point. Production freshness is the zero-window stamp revalidation on every call.
+    /// The inotify watch feeds [`SharedApplicationCatalog::invalidate_from_watch`] for the shared
+    /// catalog's roots; that drops the same parsed entries every launcher reads.
     pub fn from_dirs_shared(dirs: &[PathBuf]) -> FlameResult<Arc<Self>> {
         // Zero window: stat every stamp on every call, matching an uncached scan's freshness.
         discover_views(dirs, false, Duration::ZERO, false)
@@ -445,77 +447,187 @@ fn catalog_env() -> CatalogEnv {
 }
 
 #[derive(Debug, Default)]
-struct CatalogRefresh {
+struct ScanCache {
     inputs: Option<CatalogInputs>,
     parsed: ParsedEntries,
     validated: Option<Instant>,
-    views: [Option<Arc<ApplicationCatalog>>; 2],
-    dirty_views: [bool; 2],
-    /// Environment the current views were filtered with; a change rebuilds the views only.
-    env: Option<CatalogEnv>,
 }
 
-impl CatalogRefresh {
-    fn view(
+impl ScanCache {
+    /// Stat-validates the cache against `dirs` and rescans when an input changed. Returns whether
+    /// it rescanned. This is the I/O the scan lock serializes; the state lock is not held here.
+    fn revalidate(
         &mut self,
         dirs: &[PathBuf],
-        handlers: bool,
         file_window: Duration,
         force: bool,
-    ) -> FlameResult<Arc<ApplicationCatalog>> {
-        let checked = Instant::now();
+        checked: Instant,
+    ) -> FlameResult<bool> {
         // Directory and desktop-file stamps are trusted for `file_window` after the last
         // validation: the first call at least `file_window` after the last validation sees a
         // change. `force` and a zero window (watch-driven refresh paths) always stat every stamp.
         let stamps_fresh = within_revalidate_window(self.validated, checked, file_window);
-        if force
-            || !self.inputs.as_ref().is_some_and(|inputs| {
+        if !force
+            && self.inputs.as_ref().is_some_and(|inputs| {
                 inputs.roots == dirs
                     && (stamps_fresh
                         || (inputs.dirs.iter().all(stamp_unchanged)
                             && inputs.files.values().all(stamp_unchanged)))
             })
         {
-            #[cfg(test)]
-            DISCOVERY_READS.with(|reads| reads.set(reads.get() + 1));
-            let inputs = CatalogInputs::scan(dirs)?;
-            inputs.update_parsed(&mut self.parsed);
-            self.inputs = Some(inputs);
-            self.dirty_views.fill(true);
-            self.validated = Some(checked);
-        } else if !stamps_fresh {
-            self.validated = Some(checked);
-        }
-        let env = catalog_env();
-        if self.env.as_ref() != Some(&env) {
-            self.dirty_views.fill(true);
-            self.env = Some(env);
-        }
-        let slot = usize::from(handlers);
-        let view = &mut self.views[slot];
-        if self.dirty_views[slot] {
-            let entries = catalog_entries(&self.parsed, handlers);
-            if view.as_ref().is_none_or(|old| old.applications != entries) {
-                *view = Some(Arc::new(ApplicationCatalog::from_entries(entries)));
+            if !stamps_fresh {
+                self.validated = Some(checked);
             }
-            self.dirty_views[slot] = false;
+            return Ok(false);
         }
-        Ok(Arc::clone(view.as_ref().expect("catalog view initialized")))
+        #[cfg(test)]
+        DISCOVERY_READS.with(|reads| reads.set(reads.get() + 1));
+        let inputs = CatalogInputs::scan(dirs)?;
+        inputs.update_parsed(&mut self.parsed);
+        self.inputs = Some(inputs);
+        self.validated = Some(checked);
+        Ok(true)
     }
+}
 
-    /// Drops parsed entries under a changed path and forces the next `view` to rescan.
+/// Published views and the cache of one root set. Only the scanning caller takes `cache` out.
+#[derive(Debug, Default)]
+struct RefreshState {
+    cache: ScanCache,
+    views: [Option<Arc<ApplicationCatalog>>; 2],
+    dirty_views: [bool; 2],
+    /// Environment the current views were filtered with; a change rebuilds the views only.
+    env: Option<CatalogEnv>,
+    /// Bumped by every invalidation and expiry. A scan started before a bump drops what it read.
+    generation: u64,
+}
+
+impl RefreshState {
+    /// Drops parsed entries under the changed paths and forces the next refresh to rescan.
     /// `inputs = None` is what makes a change that parses to nothing new (a new file in a
     /// root, a deleted shadowed file) visible despite unchanged parsed entries.
-    fn invalidate_watch(&mut self, event: CatalogWatchInvalidation<'_>) {
+    fn invalidate(&mut self, event: CatalogWatchInvalidation<'_>) {
         match event {
             CatalogWatchInvalidation::Paths([]) => return,
             CatalogWatchInvalidation::Paths(paths) => {
-                self.parsed
+                self.cache
+                    .parsed
                     .retain(|_, entry| !paths.iter().any(|path| entry.path.starts_with(path)));
             }
-            CatalogWatchInvalidation::Overflow => self.parsed.clear(),
+            CatalogWatchInvalidation::Overflow => self.cache.parsed.clear(),
         }
-        self.inputs = None;
+        self.cache.inputs = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Forces the next refresh to rescan everything. Views are kept: a rebuild compares entries.
+    fn expire(&mut self) {
+        self.cache = ScanCache::default();
+        self.generation = self.generation.wrapping_add(1);
+        self.dirty_views.fill(true);
+    }
+}
+
+/// Refresh state for one root set, behind two locks. `scan` is held for a whole stat walk and
+/// parse; `state` only for memory work. An invalidation never waits behind a scan, and a UI-facing
+/// read of an already published view never waits either.
+#[derive(Debug, Default)]
+struct CatalogRefresh {
+    scan: Mutex<()>,
+    state: Mutex<RefreshState>,
+}
+
+/// Stat-walk spacing for shared refreshes (launcher open, dock safety net) while the inotify watch
+/// covers the application dirs. Non-inotify changes (symlinked desktop files, network mounts) are
+/// picked up within this window; a watched change is never held back by it.
+const WATCHED_STAMP_WINDOW: Duration = Duration::from_secs(300);
+
+impl CatalogRefresh {
+    fn lock_scan(&self) -> MutexGuard<'_, ()> {
+        self.scan.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, RefreshState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reader for UI-facing callers. While a scan of this root set runs, returns the view published
+    /// before it instead of waiting; the scan's result lands when it finishes. Only the first
+    /// build, which has no published view yet, waits.
+    fn view_or_published(
+        &self,
+        dirs: &[PathBuf],
+        handlers: bool,
+        file_window: Duration,
+        force: bool,
+    ) -> FlameResult<Arc<ApplicationCatalog>> {
+        let scan = match self.scan.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let published = self.lock_state().views[usize::from(handlers)].clone();
+                if let Some(view) = published {
+                    return Ok(view);
+                }
+                self.lock_scan()
+            }
+        };
+        self.view_locked(&scan, dirs, handlers, file_window, force)
+    }
+
+    /// Validates the cache and rebuilds the view. `_scan` proves the caller holds the scan lock, so
+    /// no other scan of this root set runs meanwhile; the state lock covers memory work only.
+    fn view_locked(
+        &self,
+        _scan: &MutexGuard<'_, ()>,
+        dirs: &[PathBuf],
+        handlers: bool,
+        file_window: Duration,
+        force: bool,
+    ) -> FlameResult<Arc<ApplicationCatalog>> {
+        let checked = Instant::now();
+        // The scan works on a copy taken out of the state, so readers keep the published views and
+        // invalidations never wait on the stat walk or the parse.
+        let (mut cache, generation) = {
+            let mut state = self.lock_state();
+            (std::mem::take(&mut state.cache), state.generation)
+        };
+        let scanned = cache.revalidate(dirs, file_window, force, checked);
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        if state.generation != generation {
+            // An invalidation landed during the scan: nothing read before it is trusted.
+            cache = ScanCache::default();
+        }
+        state.cache = cache;
+        if scanned? {
+            state.dirty_views.fill(true);
+        }
+        let env = catalog_env();
+        if state.env.as_ref() != Some(&env) {
+            state.dirty_views.fill(true);
+            state.env = Some(env);
+        }
+        let slot = usize::from(handlers);
+        if state.dirty_views[slot] {
+            let entries = catalog_entries(&state.cache.parsed, handlers);
+            let view = &mut state.views[slot];
+            if view.as_ref().is_none_or(|old| old.applications != entries) {
+                *view = Some(Arc::new(ApplicationCatalog::from_entries(entries)));
+            }
+            state.dirty_views[slot] = false;
+        }
+        Ok(Arc::clone(
+            state.views[slot]
+                .as_ref()
+                .expect("catalog view initialized"),
+        ))
+    }
+
+    /// Watch-driven invalidation of this root set. Takes only the state lock, so it never waits
+    /// behind a running scan; a scan that is running drops what it read (see `view_locked`).
+    fn invalidate_watch(&self, event: CatalogWatchInvalidation<'_>) {
+        self.lock_state().invalidate(event);
     }
 
     /// [`Self::invalidate_watch`] for a cached root set this invalidation did not originate
@@ -524,31 +636,26 @@ impl CatalogRefresh {
     /// file), and a batch naming an ancestor of a root (a renamed parent directory)
     /// expires it too; `Path::starts_with` is componentwise, so a sibling sharing a
     /// string prefix never matches. Untouched sets keep their stamps and parsed entries.
-    fn invalidate_watch_for_roots(
-        &mut self,
-        event: CatalogWatchInvalidation<'_>,
-        roots: &[PathBuf],
-    ) {
-        match event {
-            CatalogWatchInvalidation::Paths([]) => return,
-            CatalogWatchInvalidation::Paths(paths) => {
-                let touched = paths.iter().any(|path| {
-                    roots
-                        .iter()
-                        .any(|root| path.starts_with(root) || root.starts_with(path))
-                });
-                if !touched
-                    && !self
-                        .parsed
-                        .values()
-                        .any(|entry| paths.iter().any(|path| entry.path.starts_with(path)))
-                {
-                    return;
-                }
+    /// The check and the invalidation share one state lock, so no parse can slip between them.
+    fn invalidate_watch_for_roots(&self, event: CatalogWatchInvalidation<'_>, roots: &[PathBuf]) {
+        let mut state = self.lock_state();
+        if let CatalogWatchInvalidation::Paths(paths) = event {
+            let touched = paths.iter().any(|path| {
+                roots
+                    .iter()
+                    .any(|root| path.starts_with(root) || root.starts_with(path))
+            });
+            if !touched
+                && !state
+                    .cache
+                    .parsed
+                    .values()
+                    .any(|entry| paths.iter().any(|path| entry.path.starts_with(path)))
+            {
+                return;
             }
-            CatalogWatchInvalidation::Overflow => {}
         }
-        self.invalidate_watch(event);
+        state.invalidate(event);
     }
 }
 
@@ -594,7 +701,7 @@ fn within_revalidate_window(validated: Option<Instant>, now: Instant, window: Du
 /// longer reach through the map.
 const MAX_CACHED_ROOT_SETS: usize = 8;
 
-type DiscoveryCaches = Mutex<BTreeMap<Vec<PathBuf>, Arc<Mutex<CatalogRefresh>>>>;
+type DiscoveryCaches = Mutex<BTreeMap<Vec<PathBuf>, Arc<CatalogRefresh>>>;
 
 fn discovery_caches() -> &'static DiscoveryCaches {
     static CACHES: OnceLock<DiscoveryCaches> = OnceLock::new();
@@ -622,15 +729,13 @@ fn discovery_cache_order() -> &'static Mutex<Vec<Vec<PathBuf>>> {
 /// just-published state expired for the next refresh. There is no interleaving
 /// between a holder's stamp check, scan, and publish, and the map/order locks are
 /// already dropped here, so the map -> order -> refresh ordering is never inverted.
-fn expire_evicted_refresh(refresh: &Mutex<CatalogRefresh>) {
-    let mut refresh = refresh.lock().unwrap_or_else(PoisonError::into_inner);
-    refresh.inputs = None;
-    refresh.parsed.clear();
-    refresh.validated = None;
-    refresh.dirty_views.fill(true);
+/// Expiry only takes the state lock, so it never waits behind a scan. Holders that already run a
+/// scan drop its result (see `view_locked`), and every later holder rescans.
+fn expire_evicted_refresh(refresh: &CatalogRefresh) {
+    refresh.lock_state().expire();
 }
 
-fn discovery_cache_for(dirs: &[PathBuf]) -> Arc<Mutex<CatalogRefresh>> {
+fn discovery_cache_for(dirs: &[PathBuf]) -> Arc<CatalogRefresh> {
     // Evicted entries are expired after the map/order locks drop, keeping the
     // map -> refresh lock ordering unchanged.
     let (result, evicted) = {
@@ -695,10 +800,7 @@ fn discover_views(
     file_window: Duration,
     force: bool,
 ) -> FlameResult<Arc<ApplicationCatalog>> {
-    discovery_cache_for(dirs)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .view(dirs, handlers, file_window, force)
+    discovery_cache_for(dirs).view_or_published(dirs, handlers, file_window, force)
 }
 
 #[cfg(test)]
@@ -735,10 +837,7 @@ fn expire_file_windows() {
         .unwrap_or_else(PoisonError::into_inner)
         .values()
     {
-        refresh
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .validated = None;
+        refresh.lock_state().cache.validated = None;
     }
 }
 
@@ -752,10 +851,7 @@ fn hold_file_windows() {
         .unwrap_or_else(PoisonError::into_inner)
         .values()
     {
-        refresh
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .validated = Some(Instant::now() + Duration::from_secs(3600));
+        refresh.lock_state().cache.validated = Some(Instant::now() + Duration::from_secs(3600));
     }
 }
 
@@ -858,7 +954,7 @@ impl ApplicationCatalog {
 #[derive(Debug)]
 pub struct SharedApplicationCatalog {
     current: RwLock<Arc<ApplicationCatalog>>,
-    refresh: Arc<Mutex<CatalogRefresh>>,
+    refresh: Arc<CatalogRefresh>,
     /// Bumped (under the `current` write lock) every time a new snapshot is published.
     revision: std::sync::atomic::AtomicU64,
     /// One launch per application id at a time; see [`LaunchInFlight`].
@@ -971,8 +1067,8 @@ impl Drop for LaunchPermit<'_> {
 /// constructs one: production freshness comes from stamp revalidation in
 /// [`SharedApplicationCatalog::refresh_if_dirs_changed`] and the zero-window
 /// [`ApplicationCatalog::from_dirs_shared`] check, so this type and
-/// [`SharedApplicationCatalog::invalidate_from_watch`] are a tested invalidation hook
-/// reserved for a future watcher owned outside this crate.
+/// [`SharedApplicationCatalog::invalidate_from_watch`] are the invalidation hook the inotify
+/// watch (`catalog_watch`) drives for the shared catalog.
 #[derive(Debug, Clone, Copy)]
 pub enum CatalogWatchInvalidation<'a> {
     /// Changed paths, including both paths of a rename, expressed relative to the same
@@ -1080,13 +1176,10 @@ impl SharedApplicationCatalog {
         if let CatalogWatchInvalidation::Paths([]) = event {
             return;
         }
-        self.refresh
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .invalidate_watch(event);
+        self.refresh.invalidate_watch(event);
         // Snapshot the cached root sets after dropping `self.refresh`, so the
         // map -> refresh lock order used everywhere else is never inverted.
-        let cached: Vec<(Vec<PathBuf>, Arc<Mutex<CatalogRefresh>>)> = {
+        let cached: Vec<(Vec<PathBuf>, Arc<CatalogRefresh>)> = {
             let caches = discovery_caches()
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -1097,16 +1190,25 @@ impl SharedApplicationCatalog {
                 .collect()
         };
         for (dirs, refresh) in &cached {
-            refresh
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .invalidate_watch_for_roots(event, dirs);
+            refresh.invalidate_watch_for_roots(event, dirs);
         }
     }
 
     fn refresh(&self, dirs: &[PathBuf], force: bool) -> FlameResult<CatalogDelta> {
-        let mut refresh = self.refresh.lock().unwrap_or_else(PoisonError::into_inner);
-        let next = refresh.view(dirs, false, Duration::ZERO, force)?;
+        // Held across the publish below, so two refreshes of this root set can never publish out
+        // of scan order. Readers take `current` without this lock.
+        let scan = self.refresh.lock_scan();
+        // While the inotify watch covers the roots, every change it sees invalidates the cached
+        // inputs, so the next view rescans whatever the window. The window only spares the stat
+        // walk for an open or tick that lands soon after a validation.
+        let stamp_window = if crate::catalog_watch::catalog_watch_active() {
+            WATCHED_STAMP_WINDOW
+        } else {
+            Duration::ZERO
+        };
+        let next = self
+            .refresh
+            .view_locked(&scan, dirs, false, stamp_window, force)?;
         let mut guard = self.current.write().unwrap_or_else(PoisonError::into_inner);
         if Arc::ptr_eq(&guard, &next) {
             return Ok(CatalogDelta::default());
@@ -1151,12 +1253,15 @@ fn shared_catalog_cell() -> &'static std::sync::OnceLock<SharedApplicationCatalo
 #[must_use]
 pub fn shared_application_catalog() -> &'static SharedApplicationCatalog {
     shared_catalog_cell().get_or_init(|| {
+        // Watch before the first scan: a change made while the scan runs is then queued for the
+        // reactor instead of being missed until the fallback revalidation.
+        install_catalog_watch(cached_application_dirs());
         let shared = SharedApplicationCatalog {
             current: RwLock::default(),
             // The same refresh `discover` reads for the XDG dirs: one parse cache for
             // every launcher, published here as the generation-carrying `current`
-            // snapshot. Freshness is stamp revalidation on refresh, not a watcher:
-            // no production watcher calls `invalidate_from_watch` today.
+            // snapshot. Freshness is the inotify watch (`catalog_watch`) plus stamp
+            // revalidation on refresh; the watch feeds `invalidate_from_watch`.
             refresh: discovery_cache_for(cached_application_dirs()),
             revision: std::sync::atomic::AtomicU64::new(0),
             launch_in_flight: LaunchInFlight::default(),
@@ -1193,6 +1298,75 @@ pub fn warm_application_catalog_in_background() {
 /// Gated rescan for launch-time consumers: a no-op unless an XDG application dir changed.
 pub fn refresh_installed_applications_if_changed() -> FlameResult<CatalogDelta> {
     shared_application_catalog().refresh_if_dirs_changed(cached_application_dirs())
+}
+
+/// A background refresh is queued or running. Ordering is `SeqCst` throughout: the flags are
+/// the only handoff between the worker and the UI thread's polls, so no weaker pairing is needed.
+static REFRESH_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set by every request. The worker clears it before each scan, so a request that lands during a
+/// scan makes the worker scan once more instead of trusting a scan that may have read the dir early.
+static REFRESH_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Last failed background refresh. A persistent error (a broken catalog dir) logs once, not per
+/// request; a success clears it so a later recurrence logs again.
+static REFRESH_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// True while a background refresh is queued or running. A UI turn that wants the result soon polls
+/// at a short deadline while this holds, instead of scanning the dirs itself.
+#[must_use]
+pub fn catalog_refresh_in_flight() -> bool {
+    REFRESH_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Runs [`refresh_installed_applications_if_changed`] on one worker thread so no UI turn stats or
+/// parses the application dirs. Requests coalesce: at most one worker runs at a time. The published
+/// snapshot bumps the revision as any refresh does. A failed spawn is logged and the next request
+/// retries it.
+pub fn refresh_installed_applications_in_background() {
+    use std::sync::atomic::Ordering::SeqCst;
+    REFRESH_REQUESTED.store(true, SeqCst);
+    if REFRESH_IN_FLIGHT
+        .compare_exchange(false, true, SeqCst, SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("app-catalog-refresh".to_owned())
+        .spawn(refresh_worker);
+    if let Err(error) = spawned {
+        REFRESH_IN_FLIGHT.store(false, SeqCst);
+        eprintln!("flamewm-applications: catalog refresh not spawned: {error}");
+    }
+}
+
+fn refresh_worker() {
+    use std::sync::atomic::Ordering::SeqCst;
+    loop {
+        REFRESH_REQUESTED.store(false, SeqCst);
+        note_background_refresh(refresh_installed_applications_if_changed());
+        if !REFRESH_REQUESTED.load(SeqCst) {
+            break;
+        }
+    }
+    REFRESH_IN_FLIGHT.store(false, SeqCst);
+    // A request that landed after the check above but before the flag cleared has no worker yet.
+    if REFRESH_REQUESTED.load(SeqCst) {
+        refresh_installed_applications_in_background();
+    }
+}
+
+fn note_background_refresh(result: FlameResult<CatalogDelta>) {
+    let mut last = REFRESH_ERROR.lock().unwrap_or_else(PoisonError::into_inner);
+    match result {
+        Ok(_) => *last = None,
+        Err(error) => {
+            let text = format!("{error:?}");
+            if last.as_deref() != Some(text.as_str()) {
+                eprintln!("flamewm-applications: background catalog refresh failed: {text}");
+                *last = Some(text);
+            }
+        }
+    }
 }
 
 /// Resolves `app` in `shared`; on a miss, runs the mtime-gated refresh over `dirs` and retries
@@ -1968,6 +2142,44 @@ mod discovery_cache_tests {
         assert_eq!(names_for_search(&next, "second"), ["Second"]);
         assert_eq!(names_for_search(&next, "first").len(), 0);
         assert_eq!(search_index_builds(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ui_read_and_watch_invalidation_do_not_wait_behind_a_running_scan() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_dir();
+        write_entry(&root, "First");
+        let dirs = vec![root.clone()];
+        let refresh = Arc::new(CatalogRefresh::default());
+        let published = {
+            let scan = refresh.lock_scan();
+            refresh
+                .view_locked(&scan, &dirs, false, Duration::ZERO, false)
+                .expect("first build")
+        };
+        // Another caller holds the scan lock, as the worker does while it stats and parses.
+        let scan = refresh.lock_scan();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_refresh = Arc::clone(&refresh);
+        let worker_dirs = dirs.clone();
+        std::thread::spawn(move || {
+            worker_refresh.invalidate_watch(CatalogWatchInvalidation::Overflow);
+            let read = worker_refresh.view_or_published(&worker_dirs, false, Duration::ZERO, false);
+            let _ = tx.send(read);
+        });
+        let read = rx.recv_timeout(Duration::from_secs(5));
+        // Release the scan before asserting, so a failure cannot leave the thread blocked.
+        drop(scan);
+        let read = read
+            .expect("UI read and watch invalidation must not wait for the running scan")
+            .expect("reader gets a view");
+        assert!(
+            Arc::ptr_eq(&published, &read),
+            "the reader gets the view published before the scan"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

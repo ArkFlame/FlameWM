@@ -331,10 +331,20 @@ pub(crate) fn flush_persist_if_due(
     result
 }
 
+/// Serializes on the UI turn and queues the write: the fsync runs on the save worker, never here.
+/// A failed write is logged by the worker, so this only reports a refused (oversized) store.
 fn persist(state: &mut DesktopState) -> Result<(), String> {
     sticky_persist_counter().increment();
-    sticky_persistence::persist(&state.sticky.path, &state.sticky.store)
-        .map_err(|error| format!("{error:?}"))
+    let text = sticky_persistence::serialized_for_save(&state.sticky.store)
+        .map_err(|error| format!("{error:?}"))?;
+    let path = state.sticky.path.clone();
+    let job_path = path.clone();
+    flamewm_api::disk_io::submit(
+        path,
+        "sticky state",
+        Box::new(move || sticky_persistence::write_serialized(&job_path, &text)),
+    );
+    Ok(())
 }
 
 fn schedule_persist(state: &mut DesktopState) {
@@ -369,14 +379,16 @@ pub(crate) fn clamp_notes_to_work_area(state: &mut DesktopState) {
     schedule_persist(state);
 }
 
+/// Queues the pending save now (move and resize commits). Queued writes to one file run in order,
+/// so a newer save cannot be overwritten by an older queued one. Shutdown waits for the queue.
 pub(crate) fn flush_now(state: &mut DesktopState) {
     if !state.sticky.persist_pending {
         return;
     }
-    match sticky_persistence::persist(&state.sticky.path, &state.sticky.store) {
+    match persist(state) {
         // Clear the armed save too, or the debounce timer rewrites the same file once more.
         Ok(()) => state.sticky.mark_persisted(),
-        Err(error) => eprintln!("desktop: sticky notes flush failed: {error:?}; pending save kept"),
+        Err(error) => eprintln!("desktop: sticky notes flush failed: {error}; pending save kept"),
     }
 }
 

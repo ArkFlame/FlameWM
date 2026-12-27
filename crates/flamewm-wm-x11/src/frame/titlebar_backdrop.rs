@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use flamewm_api::background::WallpaperFit;
 use flamewm_image_core::wallpaper::DEFAULT_WALLPAPER_PATH;
 use flamewm_render_x11::backdrop::{BlurredCanvas, blur_radius_px, desktop_canvas};
-use flamewm_ui_core::surface::saturate_rgb;
 
 /// Backdrop used when no wallpaper pixels are available (frame background colour).
 pub const FALLBACK_BACKDROP: [u8; 3] = [0x1b, 0x1e, 0x20];
@@ -214,17 +213,6 @@ pub fn blend_over(src: u8, alpha: u8, dst: u8) -> u8 {
     ((u32::from(src) * a + u32::from(dst) * (255 - a) + 127) / 255) as u8
 }
 
-/// Scales each opaque ARGB32 word's colour saturation by `percent` (100 is identity). The per-pixel
-/// op commutes with the blur that built the canvas, so saturating the crop matches saturating it.
-fn saturate_words(words: &mut [u32], percent: u32) {
-    if percent == 100 {
-        return;
-    }
-    for word in words.iter_mut() {
-        *word = (*word & 0xff00_0000) | saturate_rgb(*word & 0x00ff_ffff, percent);
-    }
-}
-
 /// Opaque RGBA of `rgb @ alpha` over each opaque ARGB32 word of `backdrop`.
 fn compose_words(backdrop: &[u32], rgb: (u8, u8, u8), alpha: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(backdrop.len() * 4);
@@ -410,8 +398,8 @@ fn titlebar_in(
         .and_then(|(_, canvas)| canvas.as_ref())
     {
         Some(canvas) => {
-            let mut backdrop = canvas.crop(origin, (width, height));
-            saturate_words(&mut backdrop, crate::live_settings::saturation_percent());
+            // The same desktop crop the panels and menus composite over: no colour boost here.
+            let backdrop = canvas.crop(origin, (width, height));
             let mut pixels = compose_words(&backdrop, rgb, alpha);
             antialias_top_corners(&mut pixels, &backdrop, width, height, corner_radius);
             pixels
@@ -562,8 +550,7 @@ mod tests {
             .flat_map(|i| [(i % 64 * 4) as u8, (i / 64 * 8) as u8, 7, 255])
             .collect();
         let canvas = BlurredCanvas::new(64, 32, rgba, 0, 80);
-        let mut crop = canvas.crop((10, 4), (20, 6));
-        saturate_words(&mut crop, crate::live_settings::saturation_percent());
+        let crop = canvas.crop((10, 4), (20, 6));
         let expected = compose_words(&crop, (0, 0, 0), 127);
         let key = CanvasKey {
             generation: state.generation,
@@ -622,15 +609,6 @@ mod tests {
             state.source.as_ref(),
             Some(WallpaperSource::Image { outputs, .. }) if outputs == &[(0, 0, 32, 16)]
         ));
-    }
-
-    #[test]
-    fn saturation_is_identity_at_100_and_desaturates_at_0() {
-        let mut words = [0xff20_40c0_u32, 0xff80_8080];
-        saturate_words(&mut words, 100);
-        assert_eq!(words, [0xff20_40c0, 0xff80_8080]);
-        saturate_words(&mut words, 0);
-        assert_eq!(words, [0xff44_4444, 0xff80_8080]);
     }
 
     #[test]

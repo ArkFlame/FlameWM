@@ -130,9 +130,11 @@ fn top_line(screen: &Screen, options: &GridOptions) -> usize {
         .saturating_sub(screen.rows() + options.view_offset.min(screen.scrollback_len()))
 }
 
-/// Whether the cursor is drawn: the live view only, and only while the child has not hidden it.
+/// Whether the cursor is drawn: the live view only, and only while the child has not hidden it. The offset is clamped
+/// to the scrollback, which is empty on the alt screen, so a stale offset kept from scrolling back does not hide the
+/// cursor of a full-screen program.
 fn cursor_drawn(screen: &Screen, options: &GridOptions) -> bool {
-    options.cursor && options.view_offset == 0 && screen.cursor_visible
+    options.cursor && options.view_offset.min(screen.scrollback_len()) == 0 && screen.cursor_visible
 }
 
 /// Rows of runs for the live grid or scrollback view. Adjacent cells with equal colours and weight merge.
@@ -305,8 +307,8 @@ pub struct RunCache {
     /// Row decode scratch: a scrollback line is turned back into cells into this buffer, so a rebuild frame only
     /// allocates the runs it keeps.
     decoded: Line,
-    /// Row run scratch: each rebuilt row reuses the previous row's run strings here, so a rebuild frame only
-    /// allocates the baked `Arc` copy.
+    /// Row run scratch: each rebuilt row reuses the previous row's run slots and their `String` capacity. The baked
+    /// row is a clone of those runs, so each kept run still allocates its text once more.
     row_runs: Vec<Run>,
     /// Rows rebuilt by the last `update`.
     pub rebuilt: usize,
@@ -534,7 +536,8 @@ impl RunCache {
                 &decoded
             };
             let n = runs_for_line(line, screen, palette, options, index, row, &mut runs);
-            self.rows[row] = Row::from(runs[..n].to_vec());
+            // Cloned straight into the shared row: no intermediate `Vec` allocation and copy.
+            self.rows[row] = Row::from(&runs[..n]);
         }
         self.rebuilt = rebuilt;
         self.decoded = decoded;

@@ -251,22 +251,14 @@ pub fn scale_rgb_to_rgba_area(
     let mut pixels = vec![0u8; pixel_count];
     let x_taps = TapTable::new(src_w, target_w);
     let y_taps = TapTable::new(src_h, target_h);
-    let columns: Vec<(usize, usize, usize)> = (0..target_w)
-        .map(|x| {
-            (
-                x_taps.first[x],
-                x_taps.offsets[x] as usize,
-                x_taps.offsets[x + 1] as usize,
-            )
-        })
-        .collect();
+    // Same column taps as `scale_area`, looked up once for every row.
+    let columns: Vec<(usize, &[f32])> = (0..target_w).map(|x| x_taps.tap(x)).collect();
     for y in 0..target_h {
         let (first_row, row_weights) = y_taps.tap(y);
         let out_row = &mut pixels[y * target_w * 4..(y + 1) * target_w * 4];
-        for (out, &(first_col, col_start, col_end)) in
+        for (out, &(first_col, col_weights)) in
             out_row.as_chunks_mut::<4>().0.iter_mut().zip(&columns)
         {
-            let col_weights = &x_taps.weights[col_start..col_end];
             let mut acc = [0f32; 3];
             let mut row_base = (first_row * src_w + first_col) * 3;
             for row_weight in row_weights {

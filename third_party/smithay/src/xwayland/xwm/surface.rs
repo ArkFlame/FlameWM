@@ -292,6 +292,7 @@ impl X11Surface {
     /// If `rect` is `None` a synthetic configure event with the existing state will be send.
     pub fn configure(&self, rect: impl Into<Option<Rectangle<i32, Logical>>>) -> Result<(), X11SurfaceError> {
         let rect = rect.into();
+        let synthetic = rect.is_none();
         if self.is_override_redirect() && rect.is_some() {
             return Err(X11SurfaceError::UnsupportedForOverrideRedirect);
         }
@@ -321,6 +322,11 @@ impl X11Surface {
                 send_configure_notify(&conn, &self.window, rect, false)?;
             } else {
                 conn.configure_window(self.window, &aux)?;
+                // A synthetic configure answers a request the WM left unchanged. The server then sends no
+                // ConfigureNotify, so the client keeps its own size; ICCCM 4.1.5 wants one with the real rect.
+                if synthetic {
+                    send_configure_notify(&conn, &self.window, rect, false)?;
+                }
             }
             conn.flush()?;
 
@@ -465,6 +471,16 @@ impl X11Surface {
             .map(|s| s.to_f64().to_logical(client_scale).to_i32_round());
         std::mem::drop(state);
         res.or_else(|| self.min_size())
+    }
+
+    /// Returns the ICCCM resize grid in client (X) pixels as `(base, increment)`. The base is
+    /// `WM_NORMAL_HINTS` `PBaseSize`, else the minimum size, else zero. `None` when no increment is set.
+    pub fn resize_grid(&self) -> Option<((i32, i32), (i32, i32))> {
+        let state = self.state.lock().unwrap();
+        let hints = state.normal_hints.as_ref()?;
+        let increment = hints.size_increment?;
+        let base = hints.base_size.or(hints.min_size).unwrap_or((0, 0));
+        Some((base, increment))
     }
 
     /// Returns if the window is in the maximized state

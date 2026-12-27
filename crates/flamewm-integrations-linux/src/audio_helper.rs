@@ -39,6 +39,11 @@ const RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(30);
 const ORDERED_CAP: usize = 32;
 /// Cap on distinct targets with a pending value, so the latest-value map stays bounded too.
 const PENDING_VALUES_CAP: usize = 64;
+/// Longest a caller waits for queue room before its request fails with Unavailable. The caller is
+/// the compositor thread, so a stalled helper must not hold it for longer than this.
+const ENQUEUE_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+const WRITER_STOPPED: &str = "audio helper writer thread is not running";
+const QUEUE_FULL: &str = "audio helper request queue is full";
 
 /// Delay before the next spawn after `failures` consecutive failures. Pure: 1 failure waits 1 s,
 /// 2 wait 2 s, 3 wait 4 s, 4 wait 8 s, 5 wait 16 s, and 6 or more wait the 30 s cap.
@@ -55,23 +60,30 @@ fn schedule_retry(process: &mut Process) {
 
 type SnapshotCallback = Box<dyn FnMut(AudioSnapshot) + Send>;
 
-/// One running helper. `id` lets a reader thread reap only the child it was started for.
+/// One running helper. `id` lets a reader thread reap only the child it was started for. `stdin`
+/// is None while the writer thread holds it for one write, so the lock is never held during I/O.
 struct Session {
     id: u64,
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
 }
 
 #[derive(Default)]
 struct Process {
     next_id: u64,
     session: Option<Session>,
+    /// Set by Drop. A writer that is still spawning must not install a helper after this.
+    shutdown: bool,
     /// Generations of the last published snapshot, so a synthesized Unavailable keeps its place.
     last_generation: u64,
     last_server_generation: u64,
     /// Earliest instant a failed spawn may be retried; None while no backoff is pending.
     retry_at: Option<std::time::Instant>,
     failures: u8,
+    /// Set by the reader thread in the same critical section that takes an exited session out.
+    /// It stays set until the reader records its verdict (backoff or none), and no request may
+    /// spawn or check the backoff in between; see `Core::await_reap`.
+    reaping: bool,
 }
 
 /// Per-target latest value or ordered action waiting for the writer thread.
@@ -90,6 +102,9 @@ struct QueueState {
     ordered: VecDeque<AudioRequest>,
     latest: BTreeMap<RequestKey, VersionedRequest>,
     next_version: u64,
+    /// A `get` is queued and has not been taken by the writer yet. A later `get` adds nothing: the
+    /// snapshot the writer requests when it takes the queued one is at least as new.
+    get_pending: bool,
     closed: bool,
 }
 
@@ -114,24 +129,22 @@ enum Pop {
 }
 
 impl RequestQueue {
-    /// Queue one request. Blocks only when a cap is reached, never on the helper itself.
-    fn push(&self, request: AudioRequest) -> bool {
+    /// Queue one request. Waits at most `ENQUEUE_WAIT` for room when a cap is reached, and never
+    /// waits on the helper itself. Returns the reason when the request was not queued.
+    fn push(&self, request: AudioRequest) -> Result<(), &'static str> {
+        let deadline = std::time::Instant::now() + ENQUEUE_WAIT;
         let mut state = lock(&self.state);
         if state.closed {
-            return false;
+            return Err(WRITER_STOPPED);
         }
         if let Some(key) = request.coalesce_key() {
-            while !state.latest.contains_key(&key)
-                && state.latest.len() >= PENDING_VALUES_CAP
-                && !state.closed
-            {
-                state = self
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
+            state = self
+                .wait_for_room(state, deadline, |queue| {
+                    queue.latest.contains_key(&key) || queue.latest.len() < PENDING_VALUES_CAP
+                })
+                .ok_or(QUEUE_FULL)?;
             if state.closed {
-                return false;
+                return Err(WRITER_STOPPED);
             }
             state.next_version = state.next_version.wrapping_add(1);
             let version = state.next_version;
@@ -139,19 +152,43 @@ impl RequestQueue {
                 .latest
                 .insert(key, VersionedRequest { version, request });
         } else {
-            while state.ordered.len() >= ORDERED_CAP && !state.closed {
-                state = self
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+            let is_get = request == AudioRequest::Get;
+            if is_get && state.get_pending {
+                return Ok(());
             }
+            state = self
+                .wait_for_room(state, deadline, |queue| queue.ordered.len() < ORDERED_CAP)
+                .ok_or(QUEUE_FULL)?;
             if state.closed {
-                return false;
+                return Err(WRITER_STOPPED);
             }
+            state.get_pending |= is_get;
             state.ordered.push_back(request);
         }
         self.wake.notify_all();
-        true
+        Ok(())
+    }
+
+    /// Wait until `has_room` holds, the queue closes, or `deadline` passes. Returns the guard when
+    /// the caller may proceed (room or closed), or None when the deadline passed with no room.
+    fn wait_for_room<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, QueueState>,
+        deadline: std::time::Instant,
+        has_room: impl Fn(&QueueState) -> bool,
+    ) -> Option<MutexGuard<'a, QueueState>> {
+        while !has_room(&state) && !state.closed {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            state = self
+                .wake
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        Some(state)
     }
 
     /// Take the next request. With `hold_until`, waits for that instant first so a request queued
@@ -198,23 +235,25 @@ impl RequestQueue {
         if state.closed {
             return;
         }
-        match item.value {
-            Some((key, version)) => {
-                let superseded = state
-                    .latest
-                    .get(&key)
-                    .is_some_and(|entry| entry.version > version);
-                if !superseded {
-                    state.latest.insert(
-                        key,
-                        VersionedRequest {
-                            version,
-                            request: item.request,
-                        },
-                    );
-                }
+        if let Some((key, version)) = item.value {
+            let superseded = state
+                .latest
+                .get(&key)
+                .is_some_and(|entry| entry.version > version);
+            if !superseded {
+                state.latest.insert(
+                    key,
+                    VersionedRequest {
+                        version,
+                        request: item.request,
+                    },
+                );
             }
-            None => state.ordered.push_front(item.request),
+        } else {
+            if item.request == AudioRequest::Get {
+                state.get_pending = true;
+            }
+            state.ordered.push_front(item.request);
         }
         self.wake.notify_all();
     }
@@ -232,6 +271,9 @@ impl QueueState {
 
     fn pop_next(&mut self) -> Option<Dequeued> {
         if let Some(request) = self.ordered.pop_front() {
+            if request == AudioRequest::Get {
+                self.get_pending = false;
+            }
             return Some(Dequeued {
                 request,
                 value: None,
@@ -254,6 +296,8 @@ struct Core {
     on_snapshot: Arc<Mutex<SnapshotCallback>>,
     process: Arc<Mutex<Process>>,
     requests: Arc<RequestQueue>,
+    /// Notified when a reader thread records its verdict and clears `Process::reaping`.
+    reaped: Arc<Condvar>,
 }
 
 /// Lazily spawned audio helper; holds no libpulse state in the WM process.
@@ -300,6 +344,7 @@ impl AudioHelper {
             on_snapshot: Arc::new(Mutex::new(deduped)),
             process: Arc::new(Mutex::new(Process::default())),
             requests: Arc::clone(&requests),
+            reaped: Arc::new(Condvar::new()),
         });
         let writer_core = Arc::clone(&core);
         let writer = thread::Builder::new()
@@ -334,15 +379,14 @@ impl AudioHelper {
         self.send(&AudioRequest::DefaultInput(action))
     }
 
-    /// Queue one request for the writer thread. Never blocks on the helper; fails only when the
-    /// writer has stopped.
+    /// Queue one request for the writer thread. Never waits on the helper, and waits for queue room
+    /// for at most `ENQUEUE_WAIT`; fails with Unavailable when the writer has stopped or the queue
+    /// stays full.
     fn send(&self, request: &AudioRequest) -> FlameResult<()> {
         let queue = self.requests.as_ref().ok_or_else(writer_stopped)?;
-        if queue.push(*request) {
-            Ok(())
-        } else {
-            Err(writer_stopped())
-        }
+        queue
+            .push(*request)
+            .map_err(|reason| FlameError::new(ErrorCode::Unavailable, reason))
     }
 
     #[cfg(test)]
@@ -355,10 +399,7 @@ impl AudioHelper {
 }
 
 fn writer_stopped() -> FlameError {
-    FlameError::new(
-        ErrorCode::Unavailable,
-        "audio helper writer thread is not running",
-    )
+    FlameError::new(ErrorCode::Unavailable, WRITER_STOPPED)
 }
 
 impl Core {
@@ -383,46 +424,60 @@ impl Core {
                 self.requests.requeue(item);
             }
         }
-        if let Some(session) = lock(&self.process).session.take() {
+        let session = lock(&self.process).session.take();
+        if let Some(session) = session {
             retire(session.child);
         }
     }
 
     /// Write one encoded request, spawning or respawning the helper as needed.
+    ///
+    /// The process lock guards only the session bookkeeping. The stdin is taken out of the session
+    /// for the write, so a write blocked on a full pipe (a helper that stopped reading) holds no
+    /// lock: the reader thread and Drop can always take it and kill the child, which unblocks the
+    /// write with an error.
     fn deliver(&self, line: &str) -> FlameResult<()> {
-        let mut process = lock(&self.process);
-        if process
-            .retry_at
-            .is_some_and(|at| std::time::Instant::now() < at)
         {
-            return Err(FlameError::new(
-                ErrorCode::Unavailable,
-                "audio helper is backing off",
-            ));
+            let mut process = self.await_reap(lock(&self.process));
+            if process
+                .retry_at
+                .is_some_and(|at| std::time::Instant::now() < at)
+            {
+                return Err(FlameError::new(
+                    ErrorCode::Unavailable,
+                    "audio helper is backing off",
+                ));
+            }
+            process.retry_at = None;
         }
-        process.retry_at = None;
         for _attempt in 0..2 {
-            reap_exited(&mut process);
-            if process.session.is_none() && self.spawn(&mut process).is_err() {
+            if !self.ensure_session() {
                 break;
             }
-            let Some(session) = process.session.as_mut() else {
+            let Some((id, mut stdin)) = self.checkout() else {
                 break;
             };
             // An accepted write proves nothing: a helper that dies at connect still takes the line
             // into its pipe. The failure count resets only when a helper reports it is available.
-            if writeln!(session.stdin, "{line}")
-                .and_then(|()| session.stdin.flush())
-                .is_ok()
-            {
+            let written = writeln!(stdin, "{line}")
+                .and_then(|()| stdin.flush())
+                .is_ok();
+            if self.checkin(id, stdin, written) {
                 return Ok(());
             }
-            if let Some(session) = process.session.take() {
-                retire(session.child);
+        }
+        {
+            let mut process = lock(&self.process);
+            if process.shutdown {
+                return Err(writer_stopped());
+            }
+            // `retry_at` was cleared at the top of this call, so a set value means `ensure_session`
+            // already armed the window for a crash it reaped. A reap still in flight means the reader
+            // will record the verdict itself. Arming in either case would double the delay.
+            if process.retry_at.is_none() && !process.reaping {
+                schedule_retry(&mut process);
             }
         }
-        schedule_retry(&mut process);
-        drop(process);
         publish_unavailable(&self.on_snapshot, &self.process);
         Err(FlameError::new(
             ErrorCode::Unavailable,
@@ -430,7 +485,85 @@ impl Core {
         ))
     }
 
-    fn spawn(&self, process: &mut Process) -> FlameResult<()> {
+    /// Blocks while a reader thread is still collecting an exited helper. Its verdict is recorded in
+    /// the same critical section that clears `reaping`, so the caller sees either the backoff that
+    /// the crash armed or a clean slate. Without this wait a request could spawn in the gap between
+    /// the reader taking the session and arming the backoff, and the arm would then hit the new
+    /// healthy helper.
+    fn await_reap<'a>(&self, mut process: MutexGuard<'a, Process>) -> MutexGuard<'a, Process> {
+        while process.reaping {
+            process = self
+                .reaped
+                .wait(process)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        process
+    }
+
+    /// Ensure a live session exists, reaping an exited one and spawning a helper when none is
+    /// running. Only the writer thread spawns, so no other thread can install a session meanwhile.
+    /// Returns false when no helper could be started, a backoff is armed, or Drop has begun.
+    fn ensure_session(&self) -> bool {
+        {
+            let mut process = self.await_reap(lock(&self.process));
+            if process.shutdown {
+                return false;
+            }
+            // A crash the reader recorded while this call waited for its verdict: do not respawn
+            // inside the backoff window.
+            if process
+                .retry_at
+                .is_some_and(|at| std::time::Instant::now() < at)
+            {
+                return false;
+            }
+            // A crash the writer reaps before the reader thread sees EOF must arm the same retry
+            // window the reader would. Respawning at once would skip the backoff.
+            if let Some(status) = reap_exited(&mut process)
+                && !status.success()
+            {
+                schedule_retry(&mut process);
+                return false;
+            }
+            if process.session.is_some() {
+                return true;
+            }
+        }
+        // The fork and exec run without the lock.
+        let Ok((child, stdin, stdout)) = self.spawn_child() else {
+            return false;
+        };
+        let mut process = lock(&self.process);
+        if process.shutdown || process.session.is_some() {
+            drop(process);
+            retire(child);
+            return false;
+        }
+        process.next_id = process.next_id.wrapping_add(1);
+        let id = process.next_id;
+        let callback = Arc::clone(&self.on_snapshot);
+        let shared = Arc::clone(&self.process);
+        let reaped = Arc::clone(&self.reaped);
+        // The reader blocks on the process lock until the session below is installed, so it can
+        // never see its own session missing and skip the reap.
+        let reader = thread::Builder::new()
+            .name("flamewm-audio-reader".to_owned())
+            .spawn(move || read_events(stdout, &callback, &shared, &reaped, id));
+        if reader.is_err() {
+            drop(process);
+            retire(child);
+            return false;
+        }
+        process.session = Some(Session {
+            id,
+            child,
+            stdin: Some(stdin),
+        });
+        true
+    }
+
+    /// Start the helper process with piped stdin and stdout.
+    fn spawn_child(&self) -> FlameResult<(Child, ChildStdin, ChildStdout)> {
         let mut child = Command::new(&self.program)
             .args(&self.args)
             .stdin(Stdio::piped())
@@ -450,28 +583,52 @@ impl Core {
                 format!("{HELPER_BINARY} pipes are missing"),
             ));
         };
-        process.next_id = process.next_id.wrapping_add(1);
-        let id = process.next_id;
-        let callback = Arc::clone(&self.on_snapshot);
-        let shared = Arc::clone(&self.process);
-        // The reader blocks on the process lock held here until the session is installed.
-        let reader = thread::Builder::new()
-            .name("flamewm-audio-reader".to_owned())
-            .spawn(move || read_events(stdout, &callback, &shared, id));
-        if let Err(error) = reader {
-            retire(child);
-            return Err(FlameError::new(ErrorCode::IoFailure, error.to_string()));
+        Ok((child, stdin, stdout))
+    }
+
+    /// Take the session's stdin for one write. Returns the session id with it.
+    fn checkout(&self) -> Option<(u64, ChildStdin)> {
+        let mut process = lock(&self.process);
+        let session = process.session.as_mut()?;
+        let stdin = session.stdin.take()?;
+        Some((session.id, stdin))
+    }
+
+    /// Give the stdin back after a write. Returns true when the write succeeded and the session
+    /// is still the one it was taken from. A failed write retires that session, outside the lock.
+    fn checkin(&self, id: u64, stdin: ChildStdin, written: bool) -> bool {
+        let mut process = lock(&self.process);
+        if process.session.as_ref().is_none_or(|s| s.id != id) {
+            // The reader or Drop already took this session; the write went to a dead helper.
+            return false;
         }
-        process.session = Some(Session { id, child, stdin });
-        Ok(())
+        if written {
+            if let Some(session) = process.session.as_mut() {
+                session.stdin = Some(stdin);
+            }
+            return true;
+        }
+        let failed = process.session.take();
+        drop(process);
+        if let Some(session) = failed {
+            retire(session.child);
+        }
+        false
     }
 }
 
 impl Drop for AudioHelper {
     fn drop(&mut self) {
-        // Kill the live helper first so a writer blocked on its stdin wakes with an error, then
-        // close the queue (waking any backoff wait) and join the writer.
-        if let Some(session) = lock(&self.core.process).session.take() {
+        // Mark shutdown and take the live session under the lock, then kill it outside the lock.
+        // The kill unblocks a writer stuck on a full stdin pipe; `shutdown` stops a writer that is
+        // still spawning from installing a new helper. Then close the queue (waking any backoff
+        // wait) and join the writer.
+        let session = {
+            let mut process = lock(&self.core.process);
+            process.shutdown = true;
+            process.session.take()
+        };
+        if let Some(session) = session {
             retire(session.child);
         }
         self.requests.take();
@@ -486,6 +643,7 @@ fn read_events(
     stdout: ChildStdout,
     callback: &Mutex<SnapshotCallback>,
     process: &Mutex<Process>,
+    reaped: &Condvar,
     id: u64,
 ) {
     let mut decoder = SnapshotDecoder::default();
@@ -541,33 +699,42 @@ fn read_events(
     // and is left alone), kills it so the wait is bounded, and collects the status here. The
     // status is always known, so a crash always arms the retry window; no detached reaper thread
     // is needed and no request can race the exit.
-    let child = {
+    //
+    // The session leaves the process and `reaping` is set in one critical section. A request
+    // waits on that flag (`Core::await_reap`), so none can respawn before the verdict below.
+    let taken = {
         let mut process = lock(process);
         if process
             .session
             .as_ref()
             .is_some_and(|session| session.id == id)
         {
-            process.session.take().map(|session| session.child)
+            process.reaping = true;
+            process.session.take()
         } else {
             None
         }
     };
-    let Some(mut child) = child else {
+    let Some(Session { mut child, .. }) = taken else {
         return;
     };
     let _ = child.kill();
-    let Ok(status) = child.wait() else {
-        return;
-    };
-    // A successful exit hides nothing.
-    if status.success() {
-        return;
+    let crashed = child.wait().is_ok_and(|status| !status.success());
+    // The verdict and the cleared flag share one critical section, so a waiting request wakes to
+    // either a backoff or a clean slate, never to the gap between them. A clean exit arms nothing.
+    {
+        let mut process = lock(process);
+        process.reaping = false;
+        if crashed {
+            // A backend that died mid-session must not be respawned at once on the next request.
+            schedule_retry(&mut process);
+        }
     }
-    // A backend that died mid-session must not be respawned at once on the next request, and its
-    // controls must be hidden.
-    schedule_retry(&mut lock(process));
-    publish_unavailable(callback, process);
+    reaped.notify_all();
+    if crashed {
+        // Its controls must be hidden.
+        publish_unavailable(callback, process);
+    }
 }
 
 /// Reap the helper if it has already exited. Returns its status when it was collected.
@@ -589,8 +756,10 @@ fn reap_exited(process: &mut Process) -> Option<ExitStatus> {
 }
 
 /// Stop and collect a helper that is no longer usable. Returns its status when it is already
-/// collected. `retire` runs under the process mutex, so a child stuck in uninterruptible I/O must
-/// not hold that lock in `wait`: an exit that is not yet visible goes to a detached reaper.
+/// collected. Callers take the child out of the process lock first, so a child stuck in
+/// uninterruptible I/O never holds that lock in `wait`: an exit that is not yet visible goes to a
+/// detached reaper. The one caller that still runs it under the lock is `reap_exited`'s error
+/// path, which needs a failing `waitpid`; it does no I/O on the helper.
 fn retire(mut child: Child) -> Option<ExitStatus> {
     let _ = child.kill();
     if let Ok(Some(status)) = child.try_wait() {
@@ -757,7 +926,7 @@ mod tests {
             session: Some(Session {
                 id: 1,
                 child,
-                stdin,
+                stdin: Some(stdin),
             }),
             ..Process::default()
         };
@@ -772,6 +941,45 @@ mod tests {
         assert_eq!(status.code(), Some(3));
         assert!(process.session.is_none());
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    // REGRESSION: a crash that the writer reaps before the reader thread sees EOF must arm the retry
+    // window. Respawning at once skipped the backoff and reported no Unavailable.
+    #[test]
+    fn writer_reaped_crash_arms_retry_instead_of_respawning() {
+        let helper = AudioHelper::new(
+            PathBuf::from("/no/such/flamewm-audio-helper"),
+            Vec::new(),
+            Box::new(|_| {}),
+        )
+        .expect("writer thread starts");
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .expect("spawn fake child");
+        let pid = child.id();
+        // No reader thread is started for this session, so only the writer path can reap it.
+        lock(&helper.core.process).session = Some(Session {
+            id: 1,
+            child,
+            stdin: None,
+        });
+        // Wait for the exit without reaping it: a zombie's `stat` state field is `Z`.
+        wait_for(|| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit(')')
+                    .next()
+                    .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+            })
+        });
+        assert!(
+            !helper.core.ensure_session(),
+            "a crashed helper must back off, not respawn"
+        );
+        let process = lock(&helper.core.process);
+        assert!(process.session.is_none());
+        assert_eq!(process.failures, 1);
+        assert!(process.retry_at.is_some());
     }
 
     // REGRESSION: a helper that never reads stdin must not block the caller once its pipe is full
@@ -847,5 +1055,75 @@ mod tests {
         assert_eq!(delays, vec![1, 2, 4, 8, 16, 30, 30]);
         assert_eq!(backoff_delay(0).as_secs(), 1);
         assert_eq!(backoff_delay(u8::MAX), RETRY_CAP);
+    }
+
+    // REGRESSION: a request that arrives while the reader is collecting an exited helper must not
+    // spawn a replacement before the crash verdict is recorded. The verdict is recorded from the
+    // test here, in either order the threads may run, so the outcome does not depend on timing.
+    #[test]
+    fn spawn_in_reap_window_waits_for_crash_verdict() {
+        let helper = AudioHelper::new(
+            PathBuf::from("/bin/sh"),
+            vec!["-c".to_owned(), "sleep 30".to_owned()],
+            Box::new(|_| {}),
+        )
+        .expect("writer thread starts");
+        lock(&helper.core.process).reaping = true;
+        let core = Arc::clone(&helper.core);
+        let attempt = thread::spawn(move || core.ensure_session());
+        {
+            let mut process = lock(&helper.core.process);
+            process.reaping = false;
+            process.failures = 1;
+            process.retry_at = Some(std::time::Instant::now() + Duration::from_secs(60));
+        }
+        helper.core.reaped.notify_all();
+        assert!(!attempt.join().expect("attempt thread"));
+        let process = lock(&helper.core.process);
+        assert!(
+            process.session.is_none(),
+            "a request in the reap window must not respawn past a crash"
+        );
+    }
+
+    // REGRESSION: after a clean exit the verdict arms nothing, so the same window spawns at once and
+    // the replacement is not held behind a backoff.
+    #[test]
+    fn spawn_in_reap_window_proceeds_after_clean_exit() {
+        let helper = AudioHelper::new(
+            PathBuf::from("/bin/sh"),
+            vec!["-c".to_owned(), "sleep 30".to_owned()],
+            Box::new(|_| {}),
+        )
+        .expect("writer thread starts");
+        lock(&helper.core.process).reaping = true;
+        let core = Arc::clone(&helper.core);
+        let attempt = thread::spawn(move || core.ensure_session());
+        lock(&helper.core.process).reaping = false;
+        helper.core.reaped.notify_all();
+        assert!(attempt.join().expect("attempt thread"));
+        let process = lock(&helper.core.process);
+        assert!(process.session.is_some());
+        assert!(
+            process.retry_at.is_none(),
+            "a clean exit must not arm backoff"
+        );
+        assert_eq!(process.failures, 0);
+    }
+
+    // REGRESSION: a clean exit observed by the real reader thread leaves no reap in flight and no
+    // backoff behind it.
+    #[test]
+    fn clean_exit_records_verdict_without_backoff() {
+        let (_seen, helper) = recorder();
+        helper.request_snapshot().expect("queue first request");
+        wait_for_spawn_and_exit(&helper);
+        wait_for(|| !lock(&helper.core.process).reaping);
+        let process = lock(&helper.core.process);
+        assert!(
+            process.retry_at.is_none(),
+            "a clean exit must not arm backoff"
+        );
+        assert!(process.session.is_none());
     }
 }

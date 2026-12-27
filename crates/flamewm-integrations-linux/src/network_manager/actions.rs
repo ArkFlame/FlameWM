@@ -27,6 +27,27 @@ pub(super) struct SecretContext {
     pub(super) reply: Option<Message>,
 }
 
+/// Owns a submitted Wi-Fi password until its single consumer takes it. Any early error return
+/// drops the guard, which wipes the text instead of leaving it in freed heap memory.
+pub(super) struct SecretGuard(String);
+
+impl SecretGuard {
+    pub(super) fn new(secret: String) -> Self {
+        Self(secret)
+    }
+
+    /// Moves the password out for `NetworkManager`; the guard keeps an empty string.
+    pub(super) fn take(&mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for SecretGuard {
+    fn drop(&mut self) {
+        flamewm_api::system::wipe_secret_string(&mut self.0);
+    }
+}
+
 /// Which password request is open. A new network's password creates its profile on submit;
 /// a saved profile's password is accepted only as the answer to `NetworkManager`'s own request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -687,6 +708,7 @@ impl NetworkManagerProvider {
         generation: u64,
         secret: String,
     ) -> FlameResult<()> {
+        let mut secret = SecretGuard::new(secret);
         if self
             .secret_context
             .as_ref()
@@ -695,12 +717,13 @@ impl NetworkManagerProvider {
             // NetworkManager is waiting on its SecretAgent request; its reply carries the password.
             let NetworkIntent::SubmitSecret { secret, .. } = self
                 .controller
-                .request_submit_secret(request_id, generation, secret)?
+                .request_submit_secret(request_id, generation, secret.take())?
             else {
                 return Err(FlameError::unsupported(
                     "unexpected NetworkManager secret intent",
                 ));
             };
+            let mut secret = SecretGuard::new(secret);
             self.secret_prompt = None;
             let Some(context) = self.secret_context.take() else {
                 return Err(FlameError::new(
@@ -713,7 +736,7 @@ impl NetworkManagerProvider {
                     reply,
                     context.setting_name,
                     context.secret_key,
-                    secret,
+                    secret.take(),
                 )?)?;
             }
             return Ok(());
@@ -726,10 +749,10 @@ impl NetworkManagerProvider {
         };
         match secret_submit_plan(&prompt) {
             SecretSubmitPlan::CreateProfile { access_point } => {
-                self.create_secured_profile(request_id, generation, access_point, secret)
+                self.create_secured_profile(request_id, generation, access_point, secret.take())
             }
             SecretSubmitPlan::UpdateSavedProfile { access_point } => {
-                self.update_saved_profile(request_id, generation, access_point, secret)
+                self.update_saved_profile(request_id, generation, access_point, secret.take())
             }
         }
     }
@@ -743,11 +766,12 @@ impl NetworkManagerProvider {
         access_point: String,
         secret: String,
     ) -> FlameResult<()> {
+        let mut secret = SecretGuard::new(secret);
         let device = self.device_for_access_point(&access_point)?;
         let profile = self.profile_for_access_point(&access_point)?;
-        let NetworkIntent::SubmitSecret { secret, .. } = self
-            .controller
-            .request_submit_secret(request_id, generation, secret)?
+        let NetworkIntent::SubmitSecret { secret, .. } =
+            self.controller
+                .request_submit_secret(request_id, generation, secret.take())?
         else {
             return Err(FlameError::unsupported(
                 "unexpected NetworkManager secret intent",
@@ -772,11 +796,12 @@ impl NetworkManagerProvider {
         access_point: String,
         secret: String,
     ) -> FlameResult<()> {
+        let mut secret = SecretGuard::new(secret);
         let device = self.device_for_access_point(&access_point)?;
         let ssid = self.ssid_bytes_for_access_point(&access_point)?;
-        let NetworkIntent::SubmitSecret { secret, .. } = self
-            .controller
-            .request_submit_secret(request_id, generation, secret)?
+        let NetworkIntent::SubmitSecret { secret, .. } =
+            self.controller
+                .request_submit_secret(request_id, generation, secret.take())?
         else {
             return Err(FlameError::unsupported(
                 "unexpected NetworkManager secret intent",

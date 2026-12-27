@@ -371,7 +371,8 @@ enum Transient {
 
 /// Resolved panel placement inputs: snapshot rects plus derived work
 /// area and Start layout. Stored in `ShellSurfaces`; recomputed by
-/// `sync_panel_context` on panel/display snapshot change (pure/state,
+/// `sync_panel_context` on panel/display snapshot change, and rebuilt when
+/// the native device scale it was derived from changes (pure/state,
 /// main.rs wiring reserved for J07).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelPlacementContext {
@@ -381,6 +382,8 @@ pub struct PanelPlacementContext {
     pub start_layout: flamewm_shell_core::StartSurfaceLayout,
     pub display_generation: u64,
     pub panels_revision: u64,
+    /// Native device scale (thousandths) that `work_area` and `start_layout` were derived with.
+    pub device_scale_thousandths: u32,
 }
 
 impl PanelPlacementContext {
@@ -391,7 +394,8 @@ impl PanelPlacementContext {
         display_generation: u64,
         panels_revision: u64,
     ) -> Self {
-        let layout_panel = panel_native_logical_rect(panel.geometry);
+        let device_scale_thousandths = native_device_scale_thousandths();
+        let layout_panel = panel_logical_rect_at(panel.geometry, device_scale_thousandths);
         let work_area = work_area_for_panel(output.geometry, layout_panel, panel.edge);
         let start_layout = start_surface_layout(
             panel.output.clone(),
@@ -407,6 +411,7 @@ impl PanelPlacementContext {
             start_layout,
             display_generation,
             panels_revision,
+            device_scale_thousandths,
         }
     }
 }
@@ -702,6 +707,25 @@ pub struct ShellSurfaces {
     /// Display and panel generations under which every panel's native rect was last verified
     /// equal to its synced geometry. Cleared by `sync_panel_context`.
     native_verified: std::cell::Cell<Option<(u64, u64)>>,
+    /// Inputs and outcome of the last `sync_panel_context` attempt that did not land: a refusal
+    /// (`Ok(false)`, no panel resolved) or a failure (`Err`). Drift checks skip the resync while
+    /// those inputs are unchanged and, after a failure, until its retry deadline. Cleared when a
+    /// sync succeeds.
+    sync_memo: Option<SyncMemo>,
+}
+
+/// Snapshot facts a held panel sync was decided on, compared by value rather than by the
+/// generation counters, so an output hotplug, `RandR` change, panel change or native scale change
+/// re-enables the sync at once. `retry_at` is set only after a failure, which retries on a bounded
+/// backoff; a refusal waits for its inputs to change. `failures` counts consecutive failures on
+/// these inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncMemo {
+    outputs: Vec<flamewm_api::display::OutputSnapshot>,
+    panels: Vec<flamewm_api::panels::PanelSnapshot>,
+    device_scale_thousandths: u32,
+    failures: u8,
+    retry_at: Option<std::time::Instant>,
 }
 
 /// Pure drift probe over native panel rects. `probe` returns `None` when a rect cannot be read,
@@ -772,6 +796,7 @@ fn create_panel_surface(
             initially_visible: panel_snapshot.visible,
             x: window.x,
             y: window.y,
+            identity: None,
         },
     )?;
     // The window is `logical * scale` device pixels tall while the bar is
@@ -808,9 +833,23 @@ fn create_panel_surface(
 /// pixels using its device scale. Panel snapshots already contain native pixels.
 #[must_use]
 pub fn panel_native_logical_rect(rect: flamewm_api::Rect) -> flamewm_api::Rect {
+    panel_logical_rect_at(rect, native_device_scale_thousandths())
+}
+
+/// The native device scale in thousandths, from the cache `flamewm_ui_x11::device_scale` reads.
+/// The cache only changes when `flamewm-render-x11` re-reads the root property (its refresh points).
+#[must_use]
+pub fn native_device_scale_thousandths() -> u32 {
+    (flamewm_ui_x11::device_scale() * 1000.0).round() as u32
+}
+
+fn panel_logical_rect_at(
+    rect: flamewm_api::Rect,
+    device_scale_thousandths: u32,
+) -> flamewm_api::Rect {
     flamewm_api::panels::logical_rect(
         rect,
-        (flamewm_ui_x11::device_scale() * 100.0).round() as u16,
+        (f64::from(device_scale_thousandths) / 1000.0 * 100.0).round() as u16,
     )
 }
 
@@ -833,6 +872,7 @@ pub fn create_dock_label_surface(
             initially_visible: false,
             x: rect.0,
             y: rect.1,
+            identity: None,
         },
     )
 }
@@ -886,6 +926,7 @@ pub fn create_dock_surface(
             initially_visible: false,
             x: rect.0,
             y: rect.1,
+            identity: None,
         },
     )?;
     let mut cleanup_error = None;
@@ -967,6 +1008,7 @@ fn popup_config(title: &str, role: SurfaceRole, rect: flamewm_api::Rect) -> Surf
         initially_visible: false,
         x: rect.x,
         y: rect.y,
+        identity: None,
     }
 }
 

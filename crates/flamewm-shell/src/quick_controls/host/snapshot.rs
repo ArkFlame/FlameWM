@@ -8,15 +8,34 @@ pub struct NetworkSecret(String);
 
 impl NetworkSecret {
     pub fn push_str(&mut self, text: &str) {
-        self.0.push_str(text);
+        if self.0.capacity() - self.0.len() >= text.len() {
+            self.0.push_str(text);
+            return;
+        }
+        // Growing reallocates and leaves the old bytes in the freed block. Copy into a new
+        // buffer, then wipe the old one.
+        let mut grown =
+            String::with_capacity((self.0.len() + text.len()).max(self.0.capacity() * 2));
+        grown.push_str(&self.0);
+        grown.push_str(text);
+        self.clear();
+        self.0 = grown;
     }
 
     pub fn pop(&mut self) {
-        let _ = self.0.pop();
+        if self.0.pop().is_none() {
+            return;
+        }
+        // `String::pop` leaves the removed bytes in the spare capacity. Move the rest into a fresh
+        // buffer; `clear` wipes the old allocation, spare bytes included.
+        let mut kept = String::with_capacity(self.0.capacity());
+        kept.push_str(&self.0);
+        self.clear();
+        self.0 = kept;
     }
 
     pub fn clear(&mut self) {
-        crate::polkit_dialog::wipe_string(&mut self.0);
+        flamewm_api::system::wipe_secret_string(&mut self.0);
     }
 
     #[must_use]
@@ -85,7 +104,6 @@ pub struct QuickControlSnapshot {
     pub network_secret: NetworkSecret,
     pub network_secret_request: Option<(u64, u64)>,
     pub network_secret_focused: bool,
-    pub network_secret_visible: bool,
     pub network_filter_focused: bool,
     pub network_secret_error: bool,
     pub network_secret_submit_id: Option<u64>,
@@ -103,6 +121,9 @@ pub struct QuickControlSnapshot {
     /// Owned by the snapshot itself, so separate helper instances and snapshot
     /// replacements never share a fence through pointer identity.
     pub bluetooth_start_enqueued_at: Option<std::time::Instant>,
+    /// When the last Bluetooth discovery stop was accepted by the mutation queue. Fences
+    /// repeated stops while the snapshot still reports discovering; cleared by a start.
+    pub bluetooth_stop_enqueued_at: Option<std::time::Instant>,
     /// Access point whose ">" details row is expanded (AP path identity).
     pub network_details_path: Option<String>,
     /// Presentation settings for the shared menu background and popup backdrop.
@@ -148,7 +169,6 @@ impl QuickControlSnapshot {
             network_secret: NetworkSecret::default(),
             network_secret_request: None,
             network_secret_focused: false,
-            network_secret_visible: false,
             network_filter_focused: false,
             network_secret_error: false,
             network_secret_submit_id: None,
@@ -158,6 +178,7 @@ impl QuickControlSnapshot {
             bluetooth_forget_confirmation: None,
             bluetooth_discovery_requested: false,
             bluetooth_start_enqueued_at: None,
+            bluetooth_stop_enqueued_at: None,
             network_details_path: None,
             settings: SettingsSnapshot::new(0),
         }
@@ -294,5 +315,22 @@ mod tests {
         assert!(!snapshot.store_settings(SettingsSnapshot::new(4)));
         assert!(snapshot.store_settings(SettingsSnapshot::new(5)));
         assert_eq!(snapshot.settings.revision, 5);
+    }
+
+    #[test]
+    fn network_secret_edits_keep_characters_in_order_across_growth() {
+        let mut secret = NetworkSecret::default();
+        secret.push_str("ab");
+        secret.push_str("é€");
+        secret.pop();
+        secret.push_str("xyz0123456789");
+        assert_eq!(secret.as_str(), "abéxyz0123456789");
+        secret.pop();
+        secret.pop();
+        assert_eq!(secret.as_str(), "abéxyz01234567");
+        secret.clear();
+        assert!(secret.is_empty());
+        secret.pop();
+        assert!(secret.is_empty());
     }
 }

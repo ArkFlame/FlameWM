@@ -2,23 +2,21 @@
 //! verified cross-device moves, conflict policy and the undo journal.
 //! All filesystem I/O runs on the worker thread; the UI only sends requests.
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{lchown, symlink, MetadataExt};
+use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{
-    lgetxattr, lgetxattr_query, llistxattr, llistxattr_query, lsetxattr, renameat_with,
-    RenameFlags, XattrFlags, CWD,
-};
+use rustix::fs::{renameat_with, RenameFlags, CWD};
 use rustix::io::Errno;
 
-use flamewm_desktop_core::paste::{check_removable, check_writable_directory};
+use flamewm_desktop_core::paste::{
+    check_removable, check_writable_directory, keep_owner_and_xattrs, open_regular_source,
+    remove_scratch_tree, rename_no_replace, sync_parent, tree_snapshot,
+};
 
 use crate::{destination_for, duplicate_destination, validate_transfer_destination, BatchReport};
 
@@ -367,7 +365,7 @@ pub fn forget_staging(staging: &Path) {
 #[must_use] pub fn cleanup_staging() -> usize {
     let entries = std::mem::take(&mut *lock_staging());
     for entry in &entries {
-        let _ = remove_entry(entry);
+        let _ = discard_staging(entry);
     }
     if !entries.is_empty() {
         staging_registry().idle.notify_all();
@@ -398,9 +396,14 @@ pub fn forget_staging(staging: &Path) {
     }
 }
 
+/// Renames `from` to `to`. Without `replace` the rename never replaces an existing entry, and a filesystem
+/// that rejects `NOREPLACE` gets the shared check-then-rename fallback.
 pub(crate) fn rename_into(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
-    let flags = if replace { RenameFlags::empty() } else { RenameFlags::NOREPLACE };
-    renameat_with(CWD, from, CWD, to, flags).map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
+    if !replace {
+        return rename_no_replace(from, to);
+    }
+    renameat_with(CWD, from, CWD, to, RenameFlags::empty())
+        .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
 }
 
 fn staging_path(to: &Path) -> PathBuf {
@@ -417,6 +420,16 @@ fn remove_entry(path: &Path) -> io::Result<()> {
     }
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }
+}
+
+/// Removes a staging entry this process created. A copy can leave folders that were already finished with a
+/// read-only mode, and `remove_dir_all` cannot empty those, so the shared scratch removal makes each folder
+/// owner-writable first. Symlinks are unlinked, never followed.
+fn discard_staging(path: &Path) -> io::Result<()> {
+    if removal_fails() {
+        return Err(io::Error::other("injected removal failure"));
+    }
+    remove_scratch_tree(path)
 }
 
 /// Copy chunk for the block device behind `dev`, resolved once per device from sysfs. A rotating
@@ -505,35 +518,6 @@ struct CopyWalk {
     kind: CopyKind,
 }
 
-/// Carries over what a cross-device move would otherwise lose: every extended attribute (ACLs, file
-/// capabilities, `SELinux` labels, user attributes) and the owner. A refusal is an error, so the move
-/// keeps its source. Never follows a symlink.
-fn keep_metadata(from: &Path, to: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    copy_xattrs(from, to).map_err(|error| io::Error::new(error.kind(), format!(
-        "{}: extended attributes could not be kept: {error}", from.display())))?;
-    lchown(to, Some(meta.uid()), Some(meta.gid())).map_err(|error| io::Error::new(error.kind(), format!(
-        "{}: owner could not be kept: {error}", from.display())))
-}
-
-fn copy_xattrs(from: &Path, to: &Path) -> io::Result<()> {
-    let names_len = match llistxattr_query(from) {
-        Ok(len) => len,
-        // A filesystem without extended attributes has none to lose.
-        Err(error) if error == Errno::NOTSUP => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    if names_len == 0 { return Ok(()); }
-    let mut names = vec![0_u8; names_len];
-    let used = llistxattr(from, &mut names[..])?;
-    for name in names[..used].split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
-        let name = OsStr::from_bytes(name);
-        let mut value = vec![0_u8; lgetxattr_query(from, name)?];
-        let read = lgetxattr(from, name, &mut value[..])?;
-        lsetxattr(to, name, &value[..read], XattrFlags::empty())?;
-    }
-    Ok(())
-}
-
 fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
     sink: &mut impl TransferSink, walk: &mut CopyWalk, depth: usize) -> io::Result<()> {
     // Same bound the counting pass applies: recursion depth stays bounded, so a hostile tree
@@ -545,7 +529,7 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
     let keep = walk.kind == CopyKind::MoveSource;
     if meta.file_type().is_symlink() {
         symlink(fs::read_link(from)?, to)?;
-        return if keep { keep_metadata(from, to, &meta) } else { Ok(()) };
+        return if keep { keep_owner_and_xattrs(from, to, &meta) } else { Ok(()) };
     }
     if meta.is_dir() {
         fs::create_dir(to)?;
@@ -567,7 +551,7 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
         if let Ok(dir) = &dir {
             let _ = meta.modified().and_then(|modified| dir.set_modified(modified));
         }
-        if keep { keep_metadata(from, to, &meta)?; }
+        if keep { keep_owner_and_xattrs(from, to, &meta)?; }
         fs::set_permissions(to, meta.permissions())?;
         return match dir {
             Ok(dir) if keep => dir.sync_all(),
@@ -579,7 +563,8 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
         return Err(io::Error::new(io::ErrorKind::Unsupported, "not a regular file"));
     }
     if walk.buffer.len() != walk.chunk { walk.buffer.resize(walk.chunk, 0); }
-    let mut input = File::open(from)?;
+    // Opened without blocking or following links: a FIFO or symlink swapped in after the type check is refused.
+    let mut input = open_regular_source(from)?;
     let mut output = fs::OpenOptions::new().write(true).create_new(true).open(to)?;
     let mut written = 0_u64;
     loop {
@@ -600,8 +585,9 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
         let _ = output.set_modified(modified);
     }
     // A cross-device move flushes last, once owner, attributes and mode are set, so the flush covers them.
-    if keep { keep_metadata(from, to, &meta)?; }
-    fs::set_permissions(to, meta.permissions())?;
+    if keep { keep_owner_and_xattrs(from, to, &meta)?; }
+    // Through the open handle, not the path: the path could be swapped for a symlink after the create.
+    output.set_permissions(meta.permissions())?;
     if keep { output.sync_all()?; }
     walk.totals.bytes += written;
     Ok(())
@@ -611,15 +597,6 @@ fn copy_tree_with(from: &Path, to: &Path, cancel: &CancellationToken,
 /// so a path created after the existence check is never overwritten.
 fn publish(staging: &Path, to: &Path, replace: bool) -> io::Result<()> {
     rename_into(staging, to, replace)
-}
-
-/// Flushes the directory entries of `path`'s parent, so a rename or create in it survives a power loss.
-fn sync_parent(path: &Path) -> io::Result<()> {
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    File::open(parent)?.sync_all()
 }
 
 /// Copy `from` to `to` through a unique same-directory staging entry.
@@ -654,10 +631,11 @@ fn copy_publish_counting(from: &Path, to: &Path, replace: bool, cancel: &Cancell
     register_staging(&staging);
     let result = copy_tree(from, &staging, cancel, sink, CopyKind::Plain)
         .and_then(|totals| publish(&staging, to, replace).map(|()| totals));
-    forget_staging(&staging);
+    // Removed before it is forgotten: `await_staging_idle` must not report idle while a partial copy remains.
     if result.is_err() {
-        let _ = remove_entry(&staging);
+        let _ = discard_staging(&staging);
     }
+    forget_staging(&staging);
     result
 }
 
@@ -731,21 +709,20 @@ pub(crate) fn cross_device_move(from: &Path, to: &Path, replace: bool, cancel: &
                     "{error}; original kept at {}: {restore}", parked.display())),
             }
         }));
+    // A failed copy is removed before it is forgotten, so the window close never sees idle over a partial copy.
+    if committed.is_err() {
+        let _ = discard_staging(&staging);
+    }
     forget_staging(&staging);
-    let before = match committed {
-        Ok(before) => before,
-        Err(error) => {
-            let _ = remove_entry(&staging);
-            return Err(error);
-        }
-    };
+    let before = committed?;
     // The published copy's entry and the park must reach the disk before the original is deleted; a
     // power loss must not leave the source gone while the copy is not durable. A failed flush keeps the
     // original, like a changed source does below.
     let flushed = sync_parent(to).and_then(|()| sync_parent(from));
     // A process that held the source open can still have written to it between the verification and
     // the park. The copy is already published, so keep the parked original instead of deleting it.
-    let unchanged = parked_unchanged(tree_fingerprint(&parked, cancel), before);
+    // This re-check ignores cancel: once published, a cancel must not strand a duplicate of the item.
+    let unchanged = parked_unchanged(tree_fingerprint(&parked, &CancellationToken::new()), before);
     // The copy is at `to` from here on, so these are warnings: returning `Err` would hide the move from
     // the journal and the cut clipboard while the destination already holds it.
     let kept = match (flushed, unchanged) {
@@ -776,38 +753,7 @@ fn parked_unchanged(after: io::Result<u64>, before: u64) -> bool {
 /// symlinks). Two walks differ when any file was rewritten, added, removed or touched in between,
 /// including nested ones that leave the root's own mtime alone. Unreadable entries are an error.
 fn tree_fingerprint(root: &Path, cancel: &CancellationToken) -> io::Result<u64> {
-    use std::hash::{Hash, Hasher};
-    use std::os::unix::fs::MetadataExt;
-    let mut sum = 0u64;
-    let mut items = 0u64;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(path) = pending.pop() {
-        if cancel.is_cancelled() { return Err(cancelled()); }
-        items += 1;
-        if items > MAX_COUNT_ITEMS {
-            return Err(io::Error::other("tree too large to verify"));
-        }
-        let meta = fs::symlink_metadata(&path)?;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        // Relative to the root, so the same tree fingerprints equal before and after it is renamed.
-        let rel = path.strip_prefix(root).unwrap_or(path.as_path());
-        rel.hash(&mut hasher);
-        meta.len().hash(&mut hasher);
-        meta.modified().ok().hash(&mut hasher);
-        // ino and ctime catch a rewrite that restores size and mtime. A rename keeps the inode but
-        // bumps the renamed root's own ctime, so only entries below the root contribute it.
-        meta.ino().hash(&mut hasher);
-        if !rel.as_os_str().is_empty() {
-            (meta.ctime(), meta.ctime_nsec()).hash(&mut hasher);
-        }
-        sum = sum.wrapping_add(hasher.finish());
-        if meta.is_dir() {
-            for child in fs::read_dir(&path)? {
-                pending.push(child?.path());
-            }
-        }
-    }
-    Ok(sum)
+    tree_snapshot(root, MAX_COUNT_ITEMS, &|| cancel.is_cancelled()).map(|totals| totals.fingerprint)
 }
 
 /// Copies `from` into `staging` and checks the copy's counts against a fresh walk of the source. The
@@ -1216,6 +1162,7 @@ pub fn transfer_drop_batch_with(sources: &[PathBuf], directory: &Path, force_cop
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::fs::XattrFlags;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     struct Scratch(PathBuf);

@@ -12,6 +12,15 @@ const REACTOR_DEFERRAL_LIMIT: u32 = 64;
 const HOVER_TRAILING_LIMIT: u32 = 8;
 
 impl X11App {
+    /// Runs one document callback with this window's own Xft backend as the layout measure, so text
+    /// a callback lays out matches paint. `ensure_xft` opens the backend first, so a callback that
+    /// runs before the first paint also uses it and never opens the thread-wide default measure.
+    /// `f` must not reach `self`: the backend is borrowed for its whole run.
+    pub(crate) fn with_callback_text<R>(&mut self, scale: f32, f: impl FnOnce() -> R) -> R {
+        self.ensure_xft();
+        crate::xft::scoped_text_measure(self.xft.as_mut(), scale, f)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn event_loop_with_reactor<F, R, P>(
         &mut self,
@@ -113,7 +122,8 @@ impl X11App {
                 deferred_reactor_turns += 1;
             } else {
                 deferred_reactor_turns = 0;
-                on_reactor(document)?;
+                let scale = document.ui_scale();
+                self.with_callback_text(scale, || on_reactor(document))?;
             }
             // A backdrop requested in this reactor turn is installed before the paint gate below.
             self.apply_window_backdrop_request(document);
@@ -140,8 +150,11 @@ impl X11App {
             }
             self.single_event = true;
             // SAFETY: The caller owns the live X11 display and app resources.
-            unsafe { self.event_loop(document, on_action)? };
+            let handled = unsafe { self.event_loop(document, on_action) };
+            // Cleared on the error path too: a callback error must not leave the next turn in
+            // single-event mode, where the loop would return after one event.
             self.single_event = false;
+            handled?;
             // An X event can change the title (a click on a tab, a key that changes folder); the loop may block
             // before the next turn, so the request is applied here as well.
             self.apply_window_title_request(document);

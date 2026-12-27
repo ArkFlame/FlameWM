@@ -884,6 +884,9 @@ pub enum SettingsJob {
     RefreshPanels,
 }
 
+/// Most `GetSystem` reads a brightness write makes while the WM publishes its new level.
+const OUTPUT_BRIGHTNESS_READS: usize = 3;
+
 /// Runs one job against `client`, as the control worker does. A write first refreshes the section
 /// it reads its revision from, so a change made elsewhere is never written over. The job's own
 /// refresh and write share the client's cache, so a later job in the same queue sees this one's
@@ -941,7 +944,17 @@ fn run_job<T: ControlTransport>(
             client.set_shell_scale(percent)
         }
         SettingsJob::SetOutputBrightness { connector, percent } => {
-            client.set_output_brightness(&connector, percent)
+            client.set_output_brightness(&connector, percent)?;
+            // The WM applies the level after its bus pass, so an early read can still show the old
+            // level. Re-read until it shows the written one, at most a few times. The reads carry
+            // the published level back in the reply, so the UI slider shows it when its hold ends.
+            for _ in 0..OUTPUT_BRIGHTNESS_READS {
+                client.refresh_system()?;
+                if client.output_brightness_percent(&connector) == Some(percent) {
+                    break;
+                }
+            }
+            Ok(())
         }
         SettingsJob::SetPanelEdge { output, edge } => {
             maybe_refresh(refresh_first, || client.refresh_panels())?;
@@ -1068,6 +1081,7 @@ pub struct SettingsState {
     displays: Option<DisplaySnapshot>,
     shortcuts: Option<ShortcutSnapshot>,
     panels: Option<PanelsSnapshot>,
+    system: Option<SystemSnapshot>,
     pending_display_transaction: Option<TransactionId>,
     hotkey_capture_lease: Option<u64>,
     hotkey_capture: Option<HotkeyCapture>,
@@ -1081,6 +1095,7 @@ impl<T: ControlTransport> SettingsClient<T> {
             displays: self.displays.clone(),
             shortcuts: self.shortcuts.clone(),
             panels: self.panels.clone(),
+            system: self.system.clone(),
             pending_display_transaction: self.ui.pending_display_transaction,
             hotkey_capture_lease: self.ui.hotkey_capture_lease,
             hotkey_capture: self.ui.hotkey_capture.clone(),
@@ -1106,6 +1121,9 @@ impl<T: ControlTransport> SettingsClient<T> {
         }
         if state.panels.is_some() {
             self.panels = state.panels;
+        }
+        if state.system.is_some() {
+            self.system = state.system;
         }
         self.ui.hotkey_capture_lease = state.hotkey_capture_lease;
         self.ui.hotkey_capture = state.hotkey_capture;

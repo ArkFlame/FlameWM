@@ -259,3 +259,56 @@ fn ribbon_width_stepper_moves_by_half_a_pixel_in_tenths() {
         "each click moves the width by exactly 5 tenths",
     );
 }
+
+#[test]
+fn surface_opacity_step_with_custom_surface_off_turns_the_group_on() {
+    // The stored value resolves to the default while the Surfaces switch is off, so a step there
+    // must write the switch in the same transaction or the chosen value changes nothing.
+    let (requests, mut transport) = recording_transport();
+    let mut before = SettingsSnapshot::new(1);
+    before
+        .values
+        .insert("surfaceOpacity".to_owned(), SettingValue::Percent(50));
+    let mut after = SettingsSnapshot::new(2);
+    after
+        .values
+        .insert("surfaceOpacity".to_owned(), SettingValue::Percent(45));
+    after
+        .values
+        .insert("surfaceCustom".to_owned(), SettingValue::Boolean(true));
+    transport.responses.extend([
+        Ok(ControlResponse::Settings(before)),
+        Ok(ControlResponse::Settings(after)),
+    ]);
+    let mut application = settings_application(transport);
+    let mut document = ProbeDocument::default();
+
+    application
+        .handle_action(&release("settings.surface-opacity.down"), &mut document)
+        .expect("opacity step");
+
+    let transactions: Vec<Vec<(String, Option<SettingValue>)>> = requests
+        .borrow()
+        .iter()
+        .filter_map(|request| match request {
+            ControlRequest::ApplySettings(transaction) => Some(
+                transaction
+                    .changes
+                    .iter()
+                    .map(|change| (change.key.clone(), change.value.clone()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        transactions,
+        vec![vec![
+            ("surfaceOpacity".to_owned(), Some(SettingValue::Percent(45))),
+            (
+                "surfaceCustom".to_owned(),
+                Some(SettingValue::Boolean(true))
+            ),
+        ]],
+    );
+}

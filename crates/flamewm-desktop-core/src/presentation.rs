@@ -348,6 +348,7 @@ mod tests {
             "var(--desktop-hover-border)",
             "var(--accent-strong)",
             "var(--accent-soft)",
+            "var(--accent-select)",
             "var(--accent)",
         ] {
             assert!(css.contains(token), "desktop.css/menu.css lack {token}");

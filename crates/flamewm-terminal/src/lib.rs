@@ -23,6 +23,7 @@ pub mod themes;
 pub mod ui;
 pub mod view;
 pub mod wake;
+pub mod wake_timer;
 
 extern crate self as flamewm_terminal;
 

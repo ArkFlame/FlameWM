@@ -10,11 +10,11 @@
 //! An explicit user eject or unmount forgets the UUID before the action runs.
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -270,81 +270,17 @@ pub fn udisks_args(action: &str, device: &str) -> Result<Vec<String>, String> {
 /// Upper bound for one `udisksctl` call. udisks2 can block while a filesystem is flushed, but a
 /// remount pass holds the shared state mutex, so a hung child must not stall the worker forever.
 pub const UDISKS_TIMEOUT: Duration = Duration::from_secs(60);
-/// Child output kept in memory. Bytes past it are discarded, not left unread, so the child never
-/// blocks on a full pipe.
-const CHILD_OUTPUT_CAP: u64 = 64 * 1024;
-
-fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = (&mut pipe).take(CHILD_OUTPUT_CAP).read_to_end(&mut buffer);
-        let _ = io::copy(&mut pipe, &mut io::sink());
-        buffer
-    })
-}
-
-/// Waits at most `timeout` for the waiter thread's answer. On timeout `kill` is sent once and the
-/// call returns at once: a child in uninterruptible sleep ignores SIGKILL until its I/O ends, and
-/// the waiter thread reaps it then. Waiting for that reap here would stall the caller as long as
-/// the device hangs.
-fn wait_bounded(
-    program: &str,
-    receiver: &mpsc::Receiver<io::Result<std::process::ExitStatus>>,
-    timeout: Duration,
-    kill: impl FnOnce(),
-) -> Result<std::process::ExitStatus, String> {
-    match receiver.recv_timeout(timeout) {
-        Ok(Ok(status)) => Ok(status),
-        Ok(Err(error)) => Err(format!("{program} wait failed: {error}")),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            kill();
-            Err(format!("{program} timed out after {} s", timeout.as_secs()))
-        }
-        Err(error) => Err(format!("{program} wait failed: {error}")),
-    }
-}
-
-/// Runs `program args` and waits at most `timeout`. On timeout the child is killed and the waiter
-/// thread reaps it. Both pipes are drained on their own threads, so a chatty child cannot block on
-/// a full pipe.
+/// Runs `program args` and waits at most `timeout`. On timeout the child is killed and reaped. Output
+/// comes from the shared bounded helper, so a grandchild that keeps a pipe open cannot block the
+/// caller: pipes are collected for one short grace period after the child exits, then abandoned.
 pub fn run_bounded(program: &str, args: &[String], timeout: Duration) -> Result<Output, String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("{program} unavailable: {error}"))?;
-    let stdout = child.stdout.take().map(drain_pipe);
-    let stderr = child.stderr.take().map(drain_pipe);
-    let pidfd = match rustix::process::pidfd_open(
-        rustix::process::Pid::from_child(&child),
-        rustix::process::PidfdFlags::empty(),
-    ) {
-        Ok(pidfd) => pidfd,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("{program} wait failed: {error}"));
-        }
-    };
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = sender.send(child.wait());
-    });
-    let status = wait_bounded(program, &receiver, timeout, || {
-        let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
-    })?;
-    let collect = |handle: Option<thread::JoinHandle<Vec<u8>>>| {
-        handle
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default()
-    };
-    Ok(Output {
-        status,
-        stdout: collect(stdout),
-        stderr: collect(stderr),
-    })
+    flamewm_platform::subprocess::output_bounded(Command::new(program).args(args), timeout).map_err(
+        |error| match error.kind() {
+            io::ErrorKind::NotFound => format!("{program} unavailable: {error}"),
+            io::ErrorKind::TimedOut => format!("{program} timed out after {} s", timeout.as_secs()),
+            _ => format!("{program} wait failed: {error}"),
+        },
+    )
 }
 
 /// Runs `udisksctl` for one device operation. Returns trimmed stdout on success, a bounded stderr message on failure.
@@ -444,6 +380,9 @@ pub fn remount_pass(memory: &Mutex<Memory>) {
             path.display()
         );
     }
+    // The udisks calls below can each block for up to `UDISKS_TIMEOUT`; the state is settled, so
+    // release the lock first and let a device event queue behind a flush instead of behind all mounts.
+    drop(memory);
     for block in &plan.mount {
         let result = udisks_action("mount", &format!("/dev/{block}"));
         if let Some(line) = mount_failure_line(block, &result) {
@@ -472,18 +411,28 @@ impl RemovableMountWorker {
     pub fn start() -> Self {
         let memory = Arc::new(Mutex::new(Memory::load(&state_path())));
         let initial = Arc::clone(&memory);
-        let _ = thread::Builder::new()
+        if let Err(error) = thread::Builder::new()
             .name("removable-mounts".into())
             .spawn(move || {
                 background::lower_current_thread();
                 remount_pass(&initial);
-            });
+            })
+        {
+            eprintln!("removable-mounts: initial mount pass not started: {error}");
+        }
         // The notify closure runs on the device-watch thread; lowering is idempotent and rare.
-        let watch = DeviceWatch::spawn(move || {
+        let watch = match DeviceWatch::spawn(move || {
             background::lower_current_thread();
             remount_pass(&memory);
-        })
-        .ok();
+        }) {
+            Ok(watch) => Some(watch),
+            Err(error) => {
+                eprintln!(
+                    "removable-mounts: device watch unavailable, no hot-plug remount: {error}"
+                );
+                None
+            }
+        };
         Self { _watch: watch }
     }
 }
@@ -658,20 +607,18 @@ mod tests {
     }
 
     #[test]
-    fn wait_bounded_returns_at_the_bound_when_the_child_is_never_reaped() {
-        // The sender stays alive and silent: a waiter stuck on a child in D state that ignores
-        // SIGKILL.
-        let (sender, receiver) = mpsc::channel::<io::Result<std::process::ExitStatus>>();
-        let mut killed = false;
+    fn bounded_run_returns_when_a_grandchild_keeps_the_pipes_open() {
+        // The background `sleep` inherits both pipes and outlives the shell, so neither pipe sees EOF.
+        let args = vec!["-c".to_owned(), "sleep 10 & echo out".to_owned()];
         let started = Instant::now();
-        let error = wait_bounded("stuck", &receiver, Duration::from_millis(50), || {
-            killed = true;
-        })
-        .expect_err("a silent waiter must time out");
-        assert!(error.contains("timed out"), "{error}");
-        assert!(killed, "the kill is sent before the call returns");
-        assert!(started.elapsed() < Duration::from_secs(5));
-        drop(sender);
+        let output = run_bounded("sh", &args, Duration::from_secs(30)).expect("sh exits");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "out");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -38,12 +38,27 @@ pub(super) fn bus_retry_delay(attempt: u32) -> Duration {
         .min(BUS_RETRY_CAP)
 }
 
+/// Panel node of the notification bell: the centre anchors to its root rect.
+const BELL_NODE_ID: &str = "tray-notifications";
+
+/// The taskbar the centre opened from: its output, and the bell's root rect on that panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CenterAnchor {
+    output: flamewm_api::OutputId,
+    icon: Option<flamewm_api::Rect>,
+}
+
 pub(super) struct NotificationHost {
     provider: flamewm_integrations_linux::notifications::NotificationProvider,
     surface: SurfaceHandle,
     visible: Option<flamewm_integrations_linux::notifications::NotificationView>,
     center: Option<SurfaceHandle>,
+    /// Toast home: the primary output.
     placement: NotificationPlacement,
+    /// Placement of the centre while it is open (or the last one it had).
+    center_placement: NotificationPlacement,
+    /// Where the centre opened. `None` means no taskbar origin, so it follows the primary output.
+    center_anchor: Option<CenterAnchor>,
     center_open: bool,
     center_view: notification_center::CenterView,
     /// Latest popup backdrop percents for the centre, reapplied before each show.
@@ -253,6 +268,13 @@ impl NotificationHost {
             return Ok(None);
         }
         let Some(placement) = placement::for_snapshot(snapshot) else {
+            // Without a connected output there is nowhere to place the toast, so the host is not
+            // created for this session. Record it like the other degrade causes: a silent drop
+            // here would look like notifications that simply never arrive.
+            record_notifications_unavailable(
+                "notification host not started: no connected output in the startup snapshot"
+                    .to_owned(),
+            );
             let _ = provider.stop();
             return Ok(None);
         };
@@ -271,6 +293,7 @@ impl NotificationHost {
                     initially_visible: false,
                     x: toast.x,
                     y: toast.y,
+                    identity: None,
                 },
             )
             .map_err(|error| format!("create notification surface: {error:?}"))?;
@@ -310,6 +333,8 @@ impl NotificationHost {
             visible: None,
             center: None,
             placement,
+            center_placement: placement,
+            center_anchor: None,
             center_open: false,
             center_view: notification_center::CenterView::default(),
             backdrop: Some(backdrop),
@@ -397,16 +422,19 @@ impl NotificationHost {
         self.icons.as_ref().is_some_and(IconLoader::wake_drain)
     }
 
-    /// Wake fd of the notification image decode worker, registered on the shell reactor so a
-    /// finished decode wakes the loop that applies it.
-    pub(super) fn image_wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
-        self.provider.image_wake_fd()
+    /// Hands the image decode wake's read end to the shell's reactor registration, once per
+    /// provider. The registration owns it; see `ImageWake`.
+    pub(super) fn take_image_wake(
+        &mut self,
+    ) -> Option<flamewm_integrations_linux::notifications::ImageWake> {
+        self.provider.take_image_wake()
     }
 
-    /// Drains the image wake and applies finished decodes. False means the wake pipe is dead and
-    /// the source must be unregistered; the ramped poll stays as the fallback.
-    pub(super) fn on_image_wake(&mut self) -> bool {
-        self.provider.on_image_wake(std::time::Instant::now())
+    /// Applies the decodes that finished since the last turn. The image registration drains its
+    /// wake before calling this.
+    pub(super) fn apply_finished_images(&mut self) {
+        self.provider
+            .apply_finished_images(std::time::Instant::now());
     }
 
     pub(super) fn on_ready(&mut self) -> Result<(), String> {
@@ -416,13 +444,40 @@ impl NotificationHost {
             .map_err(|error| error.message)
     }
 
+    /// Installs a provider over a session connection a worker already opened, so the reactor never
+    /// dials. The dead provider is stopped first: its name is released and its history save is
+    /// queued before the fresh provider loads the history file. Its toasts were closed by `stop`;
+    /// the dirty flags make the next tick reproject the toasts and the centre. A failure leaves the
+    /// stopped provider in place for the next retry.
+    pub(super) fn reconnect_bus(
+        &mut self,
+        pump: flamewm_dbus_reactor::BusPump,
+    ) -> Result<(), String> {
+        if let Err(error) = self.provider.stop() {
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: notification release before reconnect failed (nonfatal): {}",
+                error.message
+            );
+        }
+        let mut provider =
+            flamewm_integrations_linux::notifications::NotificationProvider::from_pump(pump);
+        // `false` means another daemon owns the name. The provider then keeps its owner watch,
+        // exactly as the startup path does, so it is not a failure here.
+        provider.start().map_err(|error| error.message)?;
+        self.provider = provider;
+        self.active_dirty = true;
+        self.center_revision = None;
+        Ok(())
+    }
+
     /// Installs the centre's opt-in desktop-layer backdrop. The runtime expects it before each
     /// first show, so the open path reapplies it as well as settings updates.
-    /// Toast rect for the visible notification: the compact height when it has no action row.
-    fn toast_rect(&self) -> flamewm_api::Rect {
+    /// Toast rect for the visible notification in `placement`: the compact height when it has no
+    /// action row.
+    fn toast_rect_in(&self, placement: &NotificationPlacement) -> flamewm_api::Rect {
         match self.visible.as_ref() {
-            Some(notification) if notification.actions.is_empty() => self.placement.toast_compact,
-            _ => self.placement.toast,
+            Some(notification) if notification.actions.is_empty() => placement.toast_compact,
+            _ => placement.toast,
         }
     }
 
@@ -515,11 +570,22 @@ impl NotificationHost {
         let Some(placement) = placement::for_snapshot(snapshot) else {
             return;
         };
-        if placement == self.placement {
+        // An open centre follows its anchor (the clicked output and bell); without one it follows
+        // the primary output like the toasts.
+        let center_placement = match self.center_anchor.as_ref() {
+            Some(anchor) => placement::for_output(snapshot, Some(&anchor.output), anchor.icon)
+                .unwrap_or(self.center_placement),
+            None => placement,
+        };
+        if placement == self.placement && center_placement == self.center_placement {
             return;
         }
-        let scale = flamewm_shell::runtime::panel_ui_scale(placement.scale_percent);
-        let update = |runtime: &mut SurfaceRuntime, surface, rect: flamewm_api::Rect, visible| {
+        let update = |runtime: &mut SurfaceRuntime,
+                      surface,
+                      scale_percent: u16,
+                      rect: flamewm_api::Rect,
+                      visible| {
+            let scale = flamewm_shell::runtime::panel_ui_scale(scale_percent);
             runtime.apply_output_scale(surface, scale)?;
             runtime.move_resize(
                 surface,
@@ -539,7 +605,8 @@ impl NotificationHost {
         if let Err(error) = update(
             runtime,
             self.surface,
-            self.toast_rect(),
+            placement.scale_percent,
+            self.toast_rect_in(&placement),
             self.visible.is_some(),
         ) {
             flamewm_api::diag_eprintln!(
@@ -548,7 +615,13 @@ impl NotificationHost {
             return;
         }
         if let Some(center) = self.center {
-            if let Err(error) = update(runtime, center, placement.center, self.center_open) {
+            if let Err(error) = update(
+                runtime,
+                center,
+                center_placement.scale_percent,
+                center_placement.center,
+                self.center_open,
+            ) {
                 flamewm_api::diag_eprintln!(
                     "flamewm-shell: notification center placement failed (nonfatal): {error:?}"
                 );
@@ -556,12 +629,40 @@ impl NotificationHost {
             }
         }
         self.placement = placement;
+        self.center_placement = center_placement;
     }
 
+    /// Anchors the centre to the taskbar that received the bell click: its output, and the bell's
+    /// root rect on `panel`, the surface the click came from. With no output, it follows the
+    /// primary output.
+    fn anchor_center(
+        &mut self,
+        runtime: &SurfaceRuntime,
+        snapshot: &ShellSnapshot,
+        origin: Option<&flamewm_api::OutputId>,
+        panel: SurfaceHandle,
+    ) {
+        self.center_anchor = origin.map(|output| CenterAnchor {
+            output: output.clone(),
+            icon: flamewm_shell::runtime::retained_source_rect(runtime, panel, BELL_NODE_ID),
+        });
+        let anchored = self
+            .center_anchor
+            .as_ref()
+            .and_then(|anchor| placement::for_output(snapshot, Some(&anchor.output), anchor.icon));
+        self.center_placement = anchored
+            .or_else(|| placement::for_snapshot(snapshot))
+            .unwrap_or(self.placement);
+    }
+
+    /// Handles the centre and bell events the shell router must not see. `origin` is the output of
+    /// the panel that received `event`, when it is a panel surface: the bell opens the centre there.
     pub(super) fn handle_event(
         &mut self,
         event: &SurfaceEvent,
         runtime: &mut SurfaceRuntime,
+        snapshot: &ShellSnapshot,
+        origin: Option<&flamewm_api::OutputId>,
     ) -> bool {
         if event.action.phase == flamewm_ui_x11::ActionPhase::Release
             && self.center == Some(event.surface)
@@ -618,6 +719,9 @@ impl NotificationHost {
             // The bell release that closed the centre by outside press is the same click.
             if !notification_center::latch_consumes_open(&mut self.closed_by_press, Instant::now())
             {
+                if !self.center_open {
+                    self.anchor_center(runtime, snapshot, origin, event.surface);
+                }
                 self.toggle_center(runtime);
             }
             return true;
@@ -667,6 +771,7 @@ impl NotificationHost {
     fn toggle_center(&mut self, runtime: &mut SurfaceRuntime) {
         if self.center_open {
             self.center_open = false;
+            self.center_anchor = None;
             self.center_focus = None;
             self.center_revision = None;
             self.center_active.clear();
@@ -742,7 +847,7 @@ impl NotificationHost {
     fn create_center(&self, runtime: &mut SurfaceRuntime) -> Result<SurfaceHandle, String> {
         let document = decode_document(NOTIFICATION_CENTER_ARTIFACT)
             .map_err(|error| format!("decode notification center UI: {error:?}"))?;
-        let rect = self.placement.center;
+        let rect = self.center_placement.center;
         let center = runtime
             .create_surface(
                 UiTemplate::new(document),
@@ -755,12 +860,13 @@ impl NotificationHost {
                     initially_visible: false,
                     x: rect.x,
                     y: rect.y,
+                    identity: None,
                 },
             )
             .map_err(|error| format!("create notification center surface: {error:?}"))?;
         if let Err(error) = runtime.apply_output_scale(
             center,
-            flamewm_shell::runtime::panel_ui_scale(self.placement.scale_percent),
+            flamewm_shell::runtime::panel_ui_scale(self.center_placement.scale_percent),
         ) {
             let _ = runtime.destroy(center);
             return Err(format!("scale notification center: {error:?}"));
@@ -1207,7 +1313,8 @@ impl NotificationHost {
                 source: format!("notification-icon-{}", notification.id),
                 width: image.width,
                 height: image.height,
-                pixels: image.rgba.clone(),
+                // `RuntimeImage` owns a `Vec`, so the shared pixels are copied once here.
+                pixels: image.rgba.to_vec(),
             };
             return self.set_icon(runtime, Some(icon));
         }
@@ -1435,7 +1542,7 @@ impl NotificationHost {
                     Ok(())
                 })
                 .map_err(|error| format!("project notification: {error:?}"))?;
-            let rect = self.toast_rect();
+            let rect = self.toast_rect_in(&self.placement);
             runtime
                 .move_resize(
                     self.surface,

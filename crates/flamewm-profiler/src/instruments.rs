@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
+use crate::slots::{LabelCache, OVERFLOW_LABEL, cached_slot, claim};
 use crate::span as registry;
 use crate::{enabled, nearest_rank, now_cpu_ns, now_mono_ns};
 
@@ -260,56 +261,48 @@ static COUNTERS: [CounterSlot; MAX_COUNTERS] = counter_slots!(
 thread_local! {
     /// Resolved counter label -> slot pairs for this thread, so rebinding a
     /// counter skips the 128-slot registry scan.
-    static COUNTER_SLOTS: std::cell::RefCell<Vec<(&'static str, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static COUNTER_SLOTS: LabelCache = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn counter_slot(label: &'static str) -> usize {
-    let cached = COUNTER_SLOTS.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(cached, _)| cached.as_ptr() == label.as_ptr() && cached.len() == label.len())
-            .map(|(_, idx)| *idx)
-    });
-    if let Some(idx) = cached {
-        return idx;
-    }
-    let idx = resolve_counter_slot(label);
-    COUNTER_SLOTS.with(|cache| cache.borrow_mut().push((label, idx)));
-    idx
+    cached_slot(&COUNTER_SLOTS, label, resolve_counter_slot)
 }
 
 fn resolve_counter_slot(label: &'static str) -> usize {
-    for (i, slot) in COUNTERS.iter().enumerate() {
-        if crate::read_label(&slot.label) == Some(label) {
-            return i;
-        }
-    }
-    for (i, slot) in COUNTERS.iter().enumerate() {
-        let mut guard = slot.label.write().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(label);
-            return i;
-        }
-        if *guard == Some(label) {
-            return i;
-        }
-    }
-    MAX_COUNTERS - 1
+    claim(
+        &COUNTERS,
+        |slot| &slot.label,
+        MAX_COUNTERS - 1,
+        OVERFLOW_LABEL,
+        label,
+    )
 }
 
 /// Monotonic event counter under a static label.
+///
+/// Inert when profiling is off: [`CounterPoint::new`] then skips the label lookup, and
+/// [`CounterPoint::increment_by`] skips the atomic add.
 pub struct CounterPoint {
-    idx: usize,
+    /// `None` when profiling is off, so the point never touches the shared registry.
+    slot: Option<usize>,
 }
 
 impl CounterPoint {
     /// Bind a counter to a static label.
     #[must_use]
     pub fn new(label: &'static str) -> Self {
+        if enabled() {
+            Self::bind(label)
+        } else {
+            Self { slot: None }
+        }
+    }
+
+    /// Bind a counter whether or not profiling is on. [`CounterPoint::new`] calls this when
+    /// profiling is on; the profiler's own tests call it directly.
+    pub(crate) fn bind(label: &'static str) -> Self {
         Self {
-            idx: counter_slot(label),
+            slot: Some(counter_slot(label)),
         }
     }
 
@@ -320,7 +313,9 @@ impl CounterPoint {
 
     /// Increment by `n`.
     pub fn increment_by(&self, n: u64) {
-        COUNTERS[self.idx].value.fetch_add(n, Ordering::Relaxed);
+        if let Some(idx) = self.slot {
+            COUNTERS[idx].value.fetch_add(n, Ordering::Relaxed);
+        }
     }
 }
 
@@ -390,12 +385,28 @@ mod tests {
     fn counter_reset_drains() {
         let _guard = crate::span::TEST_LOCK.lock().unwrap();
         counter_reset_for_test();
-        let c = CounterPoint::new("t_ctr_reset");
+        let c = CounterPoint::bind("t_ctr_reset");
         c.increment_by(7);
         let rows = counter_snapshot_and_reset();
         assert!(rows.iter().any(|(l, v)| *l == "t_ctr_reset" && *v == 7));
         let rows2 = counter_snapshot_and_reset();
         assert!(!rows2.iter().any(|(l, _)| *l == "t_ctr_reset"));
+    }
+
+    #[test]
+    fn new_is_inert_when_profiling_is_off() {
+        let _guard = crate::span::TEST_LOCK.lock().unwrap();
+        if enabled() {
+            return;
+        }
+        let c = CounterPoint::new("t_ctr_inert");
+        assert!(c.slot.is_none());
+        c.increment_by(5);
+        assert!(
+            !counter_snapshot_and_reset()
+                .iter()
+                .any(|(l, _)| *l == "t_ctr_inert")
+        );
     }
 
     #[test]
@@ -407,7 +418,7 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..THREADS {
                 scope.spawn(|| {
-                    let counter = CounterPoint::new("t_ctr_concurrent_same_label");
+                    let counter = CounterPoint::bind("t_ctr_concurrent_same_label");
                     for _ in 0..INCREMENTS {
                         counter.increment();
                     }
@@ -508,7 +519,7 @@ mod tests {
         let _guard = crate::span::TEST_LOCK.lock().unwrap();
         counter_reset_for_test();
         for i in 0..N {
-            CounterPoint::new(cap_ctr_label(i)).increment();
+            CounterPoint::bind(cap_ctr_label(i)).increment();
         }
         // Snapshot owner path: counter_snapshot_and_reset drains values.
         let rows = counter_snapshot_and_reset();

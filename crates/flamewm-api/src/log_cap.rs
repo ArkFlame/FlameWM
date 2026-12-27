@@ -135,16 +135,55 @@ impl CappedWriter {
         }
     }
 
-    /// Writes `bytes`, rotating first when the file would pass the cap. Errors are dropped.
+    /// Writes `bytes` as one unit, rotating first when the file would pass the cap. Errors are
+    /// dropped.
     pub fn write_bytes(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         self.follow_path();
-        if self.len > 0 && self.len + bytes.len() as u64 > self.max {
-            self.file = None;
-            let _ = rotate_generations(&self.path, self.keep);
-            self.reopen();
+        self.write_units(bytes, <[u8]>::len);
+    }
+
+    /// Writes newline-terminated lines as the same units [`Self::write_bytes`] would be called
+    /// with one per line, so rotation points are identical. The name is checked once for the
+    /// whole batch, and consecutive lines that fit under the cap go out in one syscall.
+    pub fn write_lines(&mut self, lines: &[u8]) {
+        if lines.is_empty() {
+            return;
+        }
+        self.follow_path();
+        self.write_units(lines, |rest| {
+            rest.iter()
+                .position(|&b| b == b'\n')
+                .map_or(rest.len(), |i| i + 1)
+        });
+    }
+
+    /// Writes `buf` unit by unit; `unit_len` returns the length of the unit at the front of its
+    /// argument. Before each unit, the rotation check uses the length the file would have if the
+    /// unit were written on its own, so the cut points match a write per unit.
+    fn write_units(&mut self, buf: &[u8], unit_len: fn(&[u8]) -> usize) {
+        let mut group = 0..0;
+        while group.end < buf.len() {
+            let unit = unit_len(&buf[group.end..]) as u64;
+            let queued = self.len + (group.end - group.start) as u64;
+            if queued > 0 && queued + unit > self.max {
+                self.write_group(&buf[group.clone()]);
+                self.file = None;
+                let _ = rotate_generations(&self.path, self.keep);
+                self.reopen();
+                group = group.end..group.end;
+            }
+            group.end += unit as usize;
+        }
+        self.write_group(&buf[group]);
+    }
+
+    /// One syscall for `bytes`, which never crosses a rotation point. Errors are dropped.
+    fn write_group(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
         }
         if let Some(file) = self.file.as_mut()
             && file.write_all(bytes).is_ok()
@@ -159,10 +198,16 @@ impl CappedWriter {
 #[derive(Debug)]
 pub struct LogSink {
     out: CappedWriter,
+    /// Line in progress; reused across lines.
     partial: Vec<u8>,
     partial_dropped: u64,
-    last: Option<Vec<u8>>,
+    /// Previous emitted line, valid when `has_last`; swapped with `partial`, so no allocation
+    /// per line.
+    last: Vec<u8>,
+    has_last: bool,
     suppressed: u64,
+    /// Complete output lines for the current `feed` call, written as one batch.
+    pending: Vec<u8>,
 }
 
 impl LogSink {
@@ -172,12 +217,15 @@ impl LogSink {
             out,
             partial: Vec::new(),
             partial_dropped: 0,
-            last: None,
+            last: Vec::new(),
+            has_last: false,
             suppressed: 0,
+            pending: Vec::new(),
         }
     }
 
-    /// Consumes `bytes`; every complete line is emitted or counted.
+    /// Consumes `bytes`; every complete line is emitted or counted. The output of the call is
+    /// written to the file in one batch.
     pub fn feed(&mut self, mut bytes: &[u8]) {
         while let Some(end) = bytes.iter().position(|&b| b == b'\n') {
             self.push_partial(&bytes[..end]);
@@ -185,6 +233,7 @@ impl LogSink {
             bytes = &bytes[end + 1..];
         }
         self.push_partial(bytes);
+        self.flush_pending();
     }
 
     /// Writes any unterminated line and the pending repeat count. Call once at end of input.
@@ -193,6 +242,7 @@ impl LogSink {
             self.finish_line();
         }
         self.flush_repeats();
+        self.flush_pending();
     }
 
     fn push_partial(&mut self, bytes: &[u8]) {
@@ -204,9 +254,9 @@ impl LogSink {
     }
 
     fn finish_line(&mut self) {
-        let line = std::mem::take(&mut self.partial);
         let dropped = std::mem::take(&mut self.partial_dropped);
-        if dropped == 0 && self.last.as_deref() == Some(line.as_slice()) {
+        if dropped == 0 && self.has_last && self.partial == self.last {
+            self.partial.clear();
             self.suppressed += 1;
             if self.suppressed >= PROGRESS_EVERY {
                 self.flush_repeats();
@@ -214,22 +264,30 @@ impl LogSink {
             return;
         }
         self.flush_repeats();
-        let mut out = Vec::with_capacity(line.len() + 1);
-        out.extend_from_slice(&line);
+        self.pending.extend_from_slice(&self.partial);
         if dropped > 0 {
-            out.extend_from_slice(format!(" [line truncated: {dropped} bytes dropped]").as_bytes());
+            let _ = write!(self.pending, " [line truncated: {dropped} bytes dropped]");
         }
-        out.push(b'\n');
-        self.last = (dropped == 0).then_some(line);
-        self.out.write_bytes(&out);
+        self.pending.push(b'\n');
+        self.has_last = dropped == 0;
+        std::mem::swap(&mut self.partial, &mut self.last);
+        self.partial.clear();
     }
 
     fn flush_repeats(&mut self) {
         if self.suppressed > 0 {
-            let note = format!("[previous line repeated {} more times]\n", self.suppressed);
-            self.out.write_bytes(note.as_bytes());
+            let _ = writeln!(
+                self.pending,
+                "[previous line repeated {} more times]",
+                self.suppressed
+            );
             self.suppressed = 0;
         }
+    }
+
+    fn flush_pending(&mut self) {
+        self.out.write_lines(&self.pending);
+        self.pending.clear();
     }
 }
 

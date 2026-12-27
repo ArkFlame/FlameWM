@@ -999,12 +999,14 @@ fn finish_sleep_quiesce(session_drm: &Rc<RefCell<Drm>>, sleep_quiesced: &std::ce
 /// A tracked lock client: its exit flag, the plan to relaunch it, and launch instants. The reaper
 /// pings the event loop on exit, so this is read on wake and never polled.
 /// `exit_latched` keeps an exit seen once, because `take_exited` clears the reaper flag on read.
+/// `retry_armed` is set while one retry timer is pending, so a crash loop never stacks timers.
 #[derive(Default)]
 struct LockRelaunch {
     handle: Option<crate::session_lock::LockSpawnHandle>,
     command: Option<crate::session_lock::LockCommand>,
     history: Vec<Instant>,
     exit_latched: bool,
+    retry_armed: bool,
 }
 
 /// What one supervisor pass does. Pure so the decision is tested without a Wayland state.
@@ -1015,12 +1017,16 @@ enum LockPollDecision {
     Wait,
     /// Client exited, session still locked, no lock surface left, and the limit allows another launch.
     Relaunch,
-    /// Drop the handle: unlocked, or exited with no relaunch allowed.
+    /// Client exited, session still locked, no lock surface left, but the limit is reached. Keep the
+    /// handle and re-check after `RELAUNCH_RETRY_DELAY`: a locked session is never left without a client.
+    Retry,
+    /// Drop the handle: the session is unlocked.
     Stop,
 }
 
 /// Decides one supervisor pass. Unlock always stops. An exit is only acted on once the lock surface is
 /// gone, because Wayland tears the dead client's surface down after the reaper reports the exit.
+/// While locked, a surface-less exit is relaunched or retried, never dropped.
 fn lock_poll_decision(
     exit_latched: bool,
     session_locked: bool,
@@ -1036,7 +1042,7 @@ fn lock_poll_decision(
     if relaunch_allowed {
         LockPollDecision::Relaunch
     } else {
-        LockPollDecision::Stop
+        LockPollDecision::Retry
     }
 }
 
@@ -1085,15 +1091,17 @@ fn install_lock_shortcut_supervisor(
 
 /// Inserts the supervisor's one ping source and installs its wake. The source runs
 /// [`poll_lock_relaunch`] only when pinged: by a tracked client's reaper on exit, by unlock, and by
-/// client dispatch while a dead locker's surface is pending. An idle lock therefore wakes nothing.
+/// client dispatch while a dead locker's surface is pending. A relaunch held back by the limit is
+/// retried by a single timer (see [`arm_lock_retry`]). An idle lock therefore wakes nothing.
 fn install_lock_supervisor(
     handle: &LoopHandle<'static, State>,
     relaunch: &Rc<RefCell<LockRelaunch>>,
 ) -> Result<(), Box<dyn Error>> {
     let (ping, ping_source) = make_ping()?;
     let shared = Rc::clone(relaunch);
+    let loop_handle = handle.clone();
     handle.insert_source(ping_source, move |(), (), state| {
-        poll_lock_relaunch(&shared, state);
+        poll_lock_relaunch(&shared, &loop_handle, state);
     })?;
     crate::session_lock::install_lock_supervisor_wake(ping);
     Ok(())
@@ -1120,8 +1128,13 @@ fn spawn_tracked_into(
 
 /// One supervisor pass, run when the loop is pinged (locker exit, unlock, or client dispatch while a
 /// dead locker's surface is pending). Latches the client's exit, then applies [`lock_poll_decision`].
-/// Relaunches the same plan only once the lock surface is gone and the limit allows it. Never unlocks.
-fn poll_lock_relaunch(relaunch: &RefCell<LockRelaunch>, state: &mut State) {
+/// Relaunches the same plan only once the lock surface is gone and the limit allows it; otherwise a
+/// retry timer re-runs this pass. Never unlocks.
+fn poll_lock_relaunch(
+    relaunch: &Rc<RefCell<LockRelaunch>>,
+    loop_handle: &LoopHandle<'static, State>,
+    state: &mut State,
+) {
     let mut r = relaunch.borrow_mut();
     // No handle: already stopped, or this is a stale ping from a client that was dropped.
     let Some(exited_now) = r
@@ -1159,13 +1172,48 @@ fn poll_lock_relaunch(relaunch: &RefCell<LockRelaunch>, state: &mut State) {
             }
             None => stop_lock_relaunch(&mut r),
         },
-        LockPollDecision::Stop => {
-            if state.session_locked && r.exit_latched && !surface_present {
-                flamewm_api::diag_eprintln!(
-                    "flamewm-wayland: lock client exited while locked detail=relaunch_limit"
-                );
-            }
-            stop_lock_relaunch(&mut r);
+        LockPollDecision::Retry => {
+            crate::session_lock::set_lock_teardown_pending(false);
+            arm_lock_retry(&mut r, relaunch, loop_handle);
+        }
+        LockPollDecision::Stop => stop_lock_relaunch(&mut r),
+    }
+}
+
+/// Arms the one retry timer that re-runs [`poll_lock_relaunch`] after `RELAUNCH_RETRY_DELAY`. A timer
+/// already pending is kept, so pings during a crash loop never stack timers. The timer drops itself
+/// once it has run; the pass it runs re-arms it only while the limit still holds.
+fn arm_lock_retry(
+    r: &mut LockRelaunch,
+    relaunch: &Rc<RefCell<LockRelaunch>>,
+    loop_handle: &LoopHandle<'static, State>,
+) {
+    if r.retry_armed {
+        return;
+    }
+    let shared = Rc::clone(relaunch);
+    let retry_handle = loop_handle.clone();
+    let inserted = loop_handle.insert_source(
+        smithay::reexports::calloop::timer::Timer::from_duration(
+            crate::session_lock::RELAUNCH_RETRY_DELAY,
+        ),
+        move |_, (), state| {
+            shared.borrow_mut().retry_armed = false;
+            poll_lock_relaunch(&shared, &retry_handle, state);
+            smithay::reexports::calloop::timer::TimeoutAction::Drop
+        },
+    );
+    match inserted {
+        Ok(_) => {
+            r.retry_armed = true;
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: lock client exited while locked detail=relaunch_limit retry_ms={}",
+                crate::session_lock::RELAUNCH_RETRY_DELAY.as_millis()
+            );
+        }
+        // Not armed: the next supervisor ping retries. The loop is alive here, so this is not expected.
+        Err(error) => {
+            flamewm_api::diag_eprintln!("flamewm-wayland: lock relaunch retry not armed: {error}");
         }
     }
 }
@@ -1358,10 +1406,11 @@ mod lock_relaunch_decision_tests {
     }
 
     #[test]
-    fn surface_gone_after_exit_at_limit_stops() {
+    fn surface_gone_after_exit_at_limit_retries_while_locked() {
+        // Locked with no client: the limit pauses the relaunch, it never ends supervision.
         assert_eq!(
             lock_poll_decision(true, true, false, false),
-            LockPollDecision::Stop
+            LockPollDecision::Retry
         );
     }
 
@@ -1381,8 +1430,8 @@ mod lock_relaunch_decision_tests {
         );
     }
 
-    /// Pins every row of the table, so a later edit cannot stop on a surface-less exit while the
-    /// session is still locked unless the limit is exhausted. Stopping never unlocks anything.
+    /// Pins every row of the table, so a later edit cannot stop while the session is still locked.
+    /// Only an unlock stops supervision; a surface-less exit is relaunched or retried.
     #[test]
     fn every_row_matches_the_documented_table() {
         for exit_latched in [false, true] {
@@ -1396,7 +1445,7 @@ mod lock_relaunch_decision_tests {
                         } else if allowed {
                             LockPollDecision::Relaunch
                         } else {
-                            LockPollDecision::Stop
+                            LockPollDecision::Retry
                         };
                         assert_eq!(
                             lock_poll_decision(exit_latched, session_locked, surface, allowed),

@@ -77,11 +77,10 @@ button:active { background:var(--pressed-fill); }
 .usage-track { width:114px; height:4px; flex-grow:0; background:var(--card); border-radius:2px; }
 .usage-fill { width:0px; height:4px; background:var(--accent); border-radius:2px; }
 
-.context { position:absolute; top:105px; left:330px; width:210px; padding:5px; display:flex; flex-direction:column; background:var(--menu); border:1px solid var(--rim); border-radius:11px; }
-.menu-row { justify-content:flex-start; width:198px; height:31px; padding-left:11px; gap:9px; border-radius:3px; }
-/* Menu icons sit left of the label; the set is drawn in a fixed stroke colour (see icons/). */
-.menu-ico { width:16px; height:16px; flex-grow:0; }
-.menu-row:hover { background:var(--hover-fill); }
+/* Context popup: the shared `.context-menu` panel and `.menu-row` rows (ui/shared/menu.css) supply
+   padding, border, radius, row geometry and the selected style. Only placement and this theme's
+   surface fill stay here. */
+.context { position:absolute; top:105px; left:330px; width:210px; background:var(--menu); }
 
 .progress-popup { position:absolute; bottom:42px; right:18px; width:300px; height:132px; padding:13px; border:1px solid var(--rim); border-radius:11px; background:var(--menu); display:flex; flex-direction:column; gap:9px; }
 .progress-head { display:flex; flex-direction:row; align-items:center; justify-content:space-between; width:274px; }

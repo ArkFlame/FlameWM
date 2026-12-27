@@ -1,7 +1,10 @@
 //! Memory gauges and `/proc/self/smaps` parser.
 
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock};
+
+use crate::enabled;
+use crate::slots::{LabelCache, OVERFLOW_LABEL, cached_slot, claim};
 
 const MAX_GAUGES: usize = 32;
 
@@ -35,62 +38,56 @@ static GAUGES: [GaugeSlot; MAX_GAUGES] = gauge_slots!(
 thread_local! {
     /// Resolved gauge label -> slot pairs for this thread. Gauges are rebound
     /// from allocation-heavy paths, so the registry scan must not repeat.
-    static GAUGE_SLOTS: std::cell::RefCell<Vec<(&'static str, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static GAUGE_SLOTS: LabelCache = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn gauge_slot(label: &'static str) -> usize {
-    let cached = GAUGE_SLOTS.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(cached, _)| cached.as_ptr() == label.as_ptr() && cached.len() == label.len())
-            .map(|(_, idx)| *idx)
-    });
-    if let Some(idx) = cached {
-        return idx;
-    }
-    let idx = resolve_gauge_slot(label);
-    GAUGE_SLOTS.with(|cache| cache.borrow_mut().push((label, idx)));
-    idx
+    cached_slot(&GAUGE_SLOTS, label, resolve_gauge_slot)
 }
 
 fn resolve_gauge_slot(label: &'static str) -> usize {
-    for (i, slot) in GAUGES.iter().enumerate() {
-        if crate::read_label(&slot.label) == Some(label) {
-            return i;
-        }
-    }
-    for (i, slot) in GAUGES.iter().enumerate() {
-        let mut guard = slot.label.write().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(label);
-            return i;
-        }
-        if *guard == Some(label) {
-            return i;
-        }
-    }
-    MAX_GAUGES - 1
+    claim(
+        &GAUGES,
+        |slot| &slot.label,
+        MAX_GAUGES - 1,
+        OVERFLOW_LABEL,
+        label,
+    )
 }
 
 /// Current/peak memory gauge under a static label (bytes).
+///
+/// Inert when profiling is off: [`MemoryGauge::set`] stores nothing, and the readers return zero.
 pub struct MemoryGauge {
-    idx: usize,
+    /// `None` when profiling is off, so the gauge never touches the shared registry.
+    slot: Option<usize>,
 }
 
 impl MemoryGauge {
     /// Bind a gauge to a static label.
     #[must_use]
     pub fn new(label: &'static str) -> Self {
+        if enabled() {
+            Self::bind(label)
+        } else {
+            Self { slot: None }
+        }
+    }
+
+    /// Bind a gauge whether or not profiling is on. [`MemoryGauge::new`] calls this when profiling
+    /// is on; the profiler's own tests call it directly.
+    pub(crate) fn bind(label: &'static str) -> Self {
         Self {
-            idx: gauge_slot(label),
+            slot: Some(gauge_slot(label)),
         }
     }
 
     /// Set the current value; peak tracks the maximum.
     pub fn set(&self, bytes: u64) {
-        let slot = &GAUGES[self.idx];
+        let Some(idx) = self.slot else {
+            return;
+        };
+        let slot = &GAUGES[idx];
         slot.current.store(bytes, Ordering::Relaxed);
         // Peak only grows: skip the locked read-modify-write unless this value
         // can raise it (a racing maximum is still atomic).
@@ -99,16 +96,18 @@ impl MemoryGauge {
         }
     }
 
-    /// Read the current value.
+    /// Read the current value. Zero when profiling is off.
     #[must_use]
     pub fn current(&self) -> u64 {
-        GAUGES[self.idx].current.load(Ordering::Relaxed)
+        self.slot
+            .map_or(0, |idx| GAUGES[idx].current.load(Ordering::Relaxed))
     }
 
-    /// Read the peak value.
+    /// Read the peak value. Zero when profiling is off.
     #[must_use]
     pub fn peak(&self) -> u64 {
-        GAUGES[self.idx].peak.load(Ordering::Relaxed)
+        self.slot
+            .map_or(0, |idx| GAUGES[idx].peak.load(Ordering::Relaxed))
     }
 }
 
@@ -165,7 +164,7 @@ mod tests {
     #[test]
     fn gauge_registration_tracks_current_and_peak_in_snapshot() {
         let _guard = crate::span::TEST_LOCK.lock().unwrap();
-        let gauge = MemoryGauge::new("t_gauge_current_peak");
+        let gauge = MemoryGauge::bind("t_gauge_current_peak");
         gauge.set(13);
         gauge.set(8);
 

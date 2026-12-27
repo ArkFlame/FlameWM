@@ -16,10 +16,9 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={}", src.join(file).display());
     }
-    println!(
-        "cargo:rerun-if-changed={}",
-        src.join("../base/base.css").display()
-    );
+    for shared in ["../base/base.css", "../shared/menu.css"] {
+        println!("cargo:rerun-if-changed={}", src.join(shared).display());
+    }
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     for (html, name) in [
         ("assistant.html", "flamewm-assistant.rwr"),

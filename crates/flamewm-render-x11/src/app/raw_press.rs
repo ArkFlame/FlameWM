@@ -101,9 +101,13 @@ impl X11App {
         P: FnMut(&RawPress, &mut RuntimeDocument) -> Result<(), String>,
     {
         let presses = std::mem::take(&mut self.raw_presses);
-        for press in &presses {
-            on_press(press, document)?;
-        }
+        let scale = document.ui_scale();
+        self.with_callback_text(scale, || -> Result<(), String> {
+            for press in &presses {
+                on_press(press, document)?;
+            }
+            Ok(())
+        })?;
         if !presses.is_empty() {
             unsafe { self.redraw_if_dirty(document)? };
         }

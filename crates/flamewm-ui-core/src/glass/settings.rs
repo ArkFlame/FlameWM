@@ -94,18 +94,33 @@ fn taskbar_custom_tint_from_settings(snapshot: &SettingsSnapshot) -> Option<u32>
     }
 }
 
-/// `glassBlurPx` in logical px, clamped to 54. The glass key is the live one; the legacy
-/// `surfaceBlurPercent` seeds it only while the glass key is absent, so a desktop that already
-/// carries `glassBlurPx` skips one settings lookup.
+/// `glassBlurPx` in logical px, clamped to 54. Ownership follows the glass switch, the same rule
+/// as `glass_opacity_from_settings`. With `glassCustom` on, the glass key is live and
+/// `surfaceBlurPercent` only fills in when it is absent. Otherwise the Surfaces blur slider's
+/// `surfaceBlurPercent` is live: it writes that key alone, so a `glassBlurPx` mirror left by a
+/// preset must not shadow it.
 pub(crate) fn glass_blur_px_from_settings(snapshot: &SettingsSnapshot) -> u8 {
-    match percent_u8_key(snapshot, "glassBlurPx") {
-        Some(px) => px.min(54),
-        None => match snapshot.values.get("surfaceBlurPercent") {
-            Some(SettingValue::Percent(value)) => (u16::from((*value).min(100)) * 40 / 100) as u8,
-            _ => Appearance::default().glass_blur_px,
-        }
-        .min(54),
-    }
+    let glass = percent_u8_key(snapshot, "glassBlurPx").map(|px| px.min(54));
+    let surface = match snapshot.values.get("surfaceBlurPercent") {
+        Some(SettingValue::Percent(value)) => Some(surface_blur_px(*value)),
+        _ => None,
+    };
+    let custom = matches!(
+        snapshot.values.get("glassCustom"),
+        Some(SettingValue::Boolean(true))
+    );
+    let px = if custom {
+        glass.or(surface)
+    } else {
+        surface.or(glass)
+    };
+    px.unwrap_or(Appearance::default().glass_blur_px).min(54)
+}
+
+/// `surfaceBlurPercent` in logical px: `percent / 100 * 40`, rounded to nearest. The presets in
+/// `glass.rs` round the same way, so a preset's mirrored `glassBlurPx` equals its percent.
+fn surface_blur_px(percent: u8) -> u8 {
+    ((u32::from(percent.min(100)) * 40 + 50) / 100) as u8
 }
 
 /// `reduceTransparency` or high contrast, the exact flat-material rule `appearance_from_settings`
@@ -437,5 +452,75 @@ mod appearance_cache_tests {
             assert_eq!(appearance_from_settings(&snapshot), direct);
             assert_eq!(appearance_from_settings(&snapshot), direct);
         }
+    }
+}
+
+#[cfg(test)]
+mod blur_owner_tests {
+    use super::*;
+
+    fn blur(pairs: &[(&str, SettingValue)]) -> u8 {
+        let mut snapshot = SettingsSnapshot::new(1);
+        for (key, value) in pairs {
+            snapshot.values.insert((*key).into(), value.clone());
+        }
+        glass_blur_px_from_settings(&snapshot)
+    }
+
+    /// The Dark preset writes `glassBlurPx` 28 beside `surfaceBlurPercent` 70. The Surfaces slider
+    /// then moves only `surfaceBlurPercent`, and the regular glass must follow it.
+    #[test]
+    fn surfaces_slider_is_live_over_a_preset_glass_mirror() {
+        assert_eq!(
+            blur(&[
+                ("glassBlurPx", SettingValue::Percent(28)),
+                ("surfaceBlurPercent", SettingValue::Percent(35)),
+            ]),
+            14
+        );
+    }
+
+    #[test]
+    fn custom_glass_group_owns_its_blur_key() {
+        assert_eq!(
+            blur(&[
+                ("glassCustom", SettingValue::Boolean(true)),
+                ("glassBlurPx", SettingValue::Percent(12)),
+                ("surfaceBlurPercent", SettingValue::Percent(70)),
+            ]),
+            12
+        );
+    }
+
+    #[test]
+    fn missing_keys_fall_back_in_order() {
+        assert_eq!(blur(&[("glassBlurPx", SettingValue::Percent(12))]), 12);
+        assert_eq!(
+            blur(&[("surfaceBlurPercent", SettingValue::Percent(50))]),
+            20
+        );
+        assert_eq!(
+            blur(&[
+                ("glassCustom", SettingValue::Boolean(true)),
+                ("surfaceBlurPercent", SettingValue::Percent(50)),
+            ]),
+            20
+        );
+        assert_eq!(blur(&[]), Appearance::default().glass_blur_px);
+    }
+
+    #[test]
+    fn glass_px_is_clamped_to_54() {
+        assert_eq!(blur(&[("glassBlurPx", SettingValue::Percent(90))]), 54);
+    }
+
+    #[test]
+    fn surface_percent_rounds_to_nearest_px_like_the_presets() {
+        assert_eq!(surface_blur_px(4), 2);
+        assert_eq!(surface_blur_px(3), 1);
+        assert_eq!(surface_blur_px(70), 28);
+        assert_eq!(surface_blur_px(33), 13);
+        assert_eq!(surface_blur_px(100), 40);
+        assert_eq!(surface_blur_px(250), 40);
     }
 }

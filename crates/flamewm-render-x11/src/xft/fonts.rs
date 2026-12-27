@@ -1,6 +1,19 @@
 use super::*;
 
+/// Adds `FLAMEWM_RENDER_FONT_FILES` to the process-wide fontconfig config. Every `XftBackend`
+/// calls this, and each call would re-add the files and rebuild the whole font set, so the first
+/// result is cached and returned unchanged to later backends.
 pub(super) unsafe fn register_application_fonts(api: FontconfigApi) -> Result<(), String> {
+    static REGISTERED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    REGISTERED
+        .get_or_init(|| {
+            // SAFETY: the caller's contract on `api` (see `XftBackend::new`) holds for this call.
+            unsafe { register_into_current_config(api) }
+        })
+        .clone()
+}
+
+unsafe fn register_into_current_config(api: FontconfigApi) -> Result<(), String> {
     let Some(value) = env::var_os("FLAMEWM_RENDER_FONT_FILES") else {
         return Ok(());
     };
@@ -179,9 +192,16 @@ pub(super) fn default_text_measure(
     size: f32,
     weight: u16,
 ) -> f32 {
-    DEFAULT_XFT.with(|cell| match cell.get_or_init(open_default_xft) {
-        Some(xft) => xft.measure(family, size, weight, text),
-        None => xft_measure_estimate(text, size).0,
+    DEFAULT_XFT.with(|cell| {
+        let xft = cell.get_or_init(|| {
+            // Only the first layout on each thread opens a display and an Xft backend.
+            let _span = flamewm_profiler::start("xft.default_open");
+            open_default_xft()
+        });
+        match xft {
+            Some(xft) => xft.measure(family, size, weight, text),
+            None => xft_measure_estimate(text, size).0,
+        }
     })
 }
 

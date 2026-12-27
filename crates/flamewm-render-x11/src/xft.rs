@@ -143,6 +143,9 @@ struct FontconfigApi {
 struct FontKey {
     pixels: u16,
     weight: u16,
+    /// Faces that rasterize the A8 text-shadow masks: greyscale coverage (`rgba=none`), because an 8-bit
+    /// alpha target cannot hold subpixel colour fringes. Draw and measure faces take the user's settings.
+    gray: bool,
 }
 
 /// Upper bound on rows per text-mask pixmap batch (bounds the batch to a few MB).
@@ -211,6 +214,9 @@ const MAX_MEASURE_ENTRIES: usize = 4096;
 /// Longest text kept as a measure key; a whole paragraph is measured once per layout anyway and
 /// would pin its bytes in a cache that only saves repeated prefix measurements.
 const MAX_MEASURE_TEXT_BYTES: usize = 256;
+
+/// Allocated Xft colours kept; at the cap one entry is freed (`XftColorFree`) before each new insert.
+const MAX_COLOR_ENTRIES: usize = 256;
 
 mod backend;
 

@@ -45,8 +45,9 @@ pub mod progress;
 /// the library, where the band selection state is defined.
 #[path = "app/marquee.rs"]
 mod marquee;
-/// Row widgets in the template. The list viewport decides how many of them are shown.
-pub const ROW_SLOTS: usize = 24;
+/// Row widgets in the template. The list viewport decides how many of them are shown: the window plus
+/// `scroll::OVERSCAN_ROWS` painted rows on each side (see `scroll::max_window_rows`).
+pub const ROW_SLOTS: usize = 30;
 
 thread_local! {
     static LOCAL_NOW: RefCell<Option<(std::time::Instant, chrono::DateTime<chrono::Local>)>>
@@ -71,10 +72,10 @@ pub fn local_now() -> chrono::DateTime<chrono::Local> {
     })
 }
 
-/// Window row shown by DOM list slot `slot`. The smooth-scroll glide keeps slot 0 as a buffer above
-/// the window, so slot k shows window row k-1. Paint and hit-testing both use this mapping.
+/// Listing row shown by DOM list slot `slot`. The first `scroll::OVERSCAN_ROWS` slots are the band above
+/// the window, so slot k shows listing row `origin + k - OVERSCAN_ROWS`. Paint and hit-testing both use this mapping.
 #[must_use] pub fn row_slot_index(origin: usize, slot: usize) -> isize {
-    origin as isize + slot as isize - 1
+    origin as isize + slot as isize - scroll::OVERSCAN_ROWS as isize
 }
 pub const MAX_LISTED_ENTRIES: usize = 100_000;
 /// Navigation steps kept per tab. COSMIC Files (`.vendor/cosmic-epoch/cosmic-files/src/tab.rs:3504`)
@@ -381,7 +382,8 @@ impl Tab {
     }
     fn apply_facts_for_sort(&mut self, facts: Vec<(usize, Entry)>, sort: view::ColumnSort) -> bool {
         let mut applied = false;
-        let mut sort_key_changed = false;
+        // Indexes of rows whose comparator fields changed. Only pairs touching these can leave the order.
+        let mut reordered: Vec<usize> = Vec::new();
         let mut name_changed = false;
         let mut moved = std::collections::HashMap::new();
         // Which fact fields the comparator actually reads: every column groups by `directory`
@@ -402,7 +404,9 @@ impl Tab {
             match self.entries.get_mut(index) {
                 Some(row) if row.path == fact.path => {
                     applied = true;
-                    sort_key_changed |= changes_sort_key(row, &fact);
+                    if changes_sort_key(row, &fact) {
+                        reordered.push(index);
+                    }
                     name_changed |= row.name != fact.name;
                     *row = fact;
                 }
@@ -415,10 +419,12 @@ impl Tab {
             let resolved: Vec<(usize, Entry)> = moved.into_iter()
                 .filter_map(|(path, fact)| self.entry_row_of(&path).map(|row| (row, fact)))
                 .collect();
-            for (row, fact) in resolved {
-                if let Some(row) = self.entries.get_mut(row) {
+            for (index, fact) in resolved {
+                if let Some(row) = self.entries.get_mut(index) {
                     applied = true;
-                    sort_key_changed |= changes_sort_key(row, &fact);
+                    if changes_sort_key(row, &fact) {
+                        reordered.push(index);
+                    }
                     name_changed |= row.name != fact.name;
                     *row = fact;
                 }
@@ -430,18 +436,37 @@ impl Tab {
             // not read (it tests `name`), so the index stays valid unless a name actually changed.
             if name_changed { self.structure_epoch+=1; }
         }
-        // A changed sort key only needs a re-sort when the listing actually left its order. The
-        // check is one linear pass, cheaper than sorting a batch that landed in place, and it is
-        // skipped entirely when no fact touched a field the comparator reads.
-        if sort_key_changed && !view::is_sorted_by(&self.entries, sort) {
+        // A changed sort key only needs a re-sort when the listing actually left its order. Rows were
+        // rewritten in place, so on a listing already flagged sorted only the pairs on either side of a
+        // rewritten row can have changed: check those, not the whole listing (a 100k-row folder would
+        // otherwise pay one full pass per fill batch). An unflagged listing gets the full check.
+        if reordered.is_empty() {
+            return false;
+        }
+        let out_of_order = if self.sorted {
+            reordered.iter().any(|&index| {
+                let pair_ok = |left: usize| match (self.entries.get(left), self.entries.get(left + 1)) {
+                    (Some(a), Some(b)) => view::column_order(a, b, sort) != std::cmp::Ordering::Greater,
+                    _ => true,
+                };
+                (index == 0 || pair_ok(index - 1)) && pair_ok(index)
+            })
+        } else {
+            !view::is_sorted_by(&self.entries, sort)
+        };
+        if out_of_order {
             self.sorted=false;
             return true;
         }
         false
     }
-    pub fn clear_entries(&mut self) { self.entries.clear(); self.sorted=true; self.partial=false; self.revision+=1; self.structure_epoch+=1; }
+    /// Empties the listing. The indexes are dropped too: the epoch bump already marks them stale, and
+    /// every reader rebuilds a stale index before use, so this only frees the old listing's copies sooner.
+    pub fn clear_entries(&mut self) { self.entries.clear(); *self.path_index.get_mut()=None; *self.filter_cache.get_mut()=None; self.sorted=true; self.partial=false; self.revision+=1; self.structure_epoch+=1; }
     /// Frees the listing of a hidden tab (capacity included). Path, selection and scroll are kept.
-    pub fn release_entries(&mut self) { self.entries=Vec::new(); self.sorted=true; self.revision+=1; self.structure_epoch+=1; }
+    /// The path and filter indexes go too: each holds a copy of every path or a row list for the
+    /// listing just freed, and both rebuild on the next lookup.
+    pub fn release_entries(&mut self) { self.entries=Vec::new(); *self.path_index.get_mut()=None; *self.filter_cache.get_mut()=None; self.sorted=true; self.revision+=1; self.structure_epoch+=1; }
     /// Applies a complete, already sorted listing onto the rows a tab already shows. Rows are matched
     /// by path (their stable id), so the common watcher event — nothing changed — keeps every `Entry`,
     /// the revision and the projection caches keyed on it (row labels, thumbnail pass). Only added,

@@ -111,9 +111,10 @@ fn startup_settings_apply(live_seen: bool) -> bool {
 /// Sequence, placed origin and stage size of one shown frame.
 type ShownFrame = (u64, (u32, u32), (u32, u32));
 
-/// The window state. Pixels never live here except inside the document after a frame arrives.
+/// Generation, display size, visible rect and stage origin of one viewport request.
 type ViewRequest = (u64, (u32, u32), Rect, (u32, u32));
 
+/// The window state. Pixels never live here except inside the document after a frame arrives.
 struct App {
     theme: SettingsSnapshot,
     palette: Palette,
@@ -559,10 +560,6 @@ fn quit() -> ! {
 }
 
 fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::WindowBackdrop {
-    let text = |key: &str| match snapshot.values.get(key) {
-        Some(SettingValue::Text(value)) => value.clone(),
-        _ => String::new(),
-    };
     let blur = match snapshot.values.get("surfaceBlurPercent") {
         Some(SettingValue::Percent(value)) => (*value).min(100),
         _ => 80,
@@ -571,11 +568,11 @@ fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::Win
         Some(SettingValue::Percent(value)) => (*value).min(100),
         _ => flamewm_api::settings_groups::DEFAULT_SURFACE_OPACITY,
     };
-    let fit = text("wallpaperFit");
     flamewm_ui_x11::backdrop::WindowBackdrop {
-        wallpaper: text("wallpaper"),
-        fit: if fit.is_empty() { "fill".into() } else { fit },
-        packaged_root: flamewm_api::paths::workspace_packaged_root(),
+        wallpaper: flamewm_ui_x11::backdrop::desktop_source(
+            snapshot,
+            &flamewm_api::paths::workspace_packaged_root(),
+        ),
         opacity_percent: opacity,
         blur_percent: blur,
     }

@@ -1,4 +1,6 @@
-//! Pure plan validation behind `zwlr_output_management_v1`.
+//! Pure plan validation behind `zwlr_output_manager_v1` (the manager global; its configurations are
+//! `zwlr_output_configuration_v1`). The global is privileged: `security_context` hides it from
+//! sandboxed clients.
 //!
 //! A client builds a configuration out of heads (connector names), each with an enable flag, a
 //! mode, a position, a scale and a transform. Heads the plan leaves out keep their current

@@ -297,24 +297,38 @@ pub fn trash_icon_name(full: bool) -> &'static str {
     }
 }
 
+/// Every app id the identity check may consult: the queried id plus each window's id.
+fn known_app_ids<'a>(app_id: &'a str, windows: &'a [WindowSnapshot]) -> Vec<&'a str> {
+    std::iter::once(app_id)
+        .chain(windows.iter().map(|window| window.app_id.as_str()))
+        .collect()
+}
+
+/// Whether one window is listed in the taskbar and belongs to `app_id`.
+fn window_listed_for_app(app_id: &str, known: &[&str], window: &WindowSnapshot) -> bool {
+    !window.skip_taskbar
+        && window.state != WindowState::Hidden
+        && flamewm_api::app_identity::same_identity_among(app_id, window.app_id.as_str(), known)
+}
+
 /// Visible, taskbar-listed windows matching `app_id` with canonical app identity matching.
 #[must_use]
 pub fn windows_for_app<'a>(app_id: &str, windows: &'a [WindowSnapshot]) -> Vec<&'a WindowSnapshot> {
-    let known: Vec<&str> = std::iter::once(app_id)
-        .chain(windows.iter().map(|window| window.app_id.as_str()))
-        .collect();
+    let known = known_app_ids(app_id, windows);
     windows
         .iter()
-        .filter(|window| {
-            !window.skip_taskbar
-                && window.state != WindowState::Hidden
-                && flamewm_api::app_identity::same_identity_among(
-                    app_id,
-                    window.app_id.as_str(),
-                    &known,
-                )
-        })
+        .filter(|window| window_listed_for_app(app_id, &known, window))
         .collect()
+}
+
+/// Same predicate as [`windows_for_app`] without collecting the matches: stops at the
+/// first listed window. Use it where only presence matters (dock preview eligibility).
+#[must_use]
+pub fn has_windows_for_app(app_id: &str, windows: &[WindowSnapshot]) -> bool {
+    let known = known_app_ids(app_id, windows);
+    windows
+        .iter()
+        .any(|window| window_listed_for_app(app_id, &known, window))
 }
 
 /// Most dock preview cards a popup renders. Further windows stay listed by the app only.
@@ -370,15 +384,21 @@ impl DockEntryState {
 /// Classifies one dock app from the current window snapshot.
 #[must_use]
 pub fn dock_entry_state(app_id: &str, windows: &[WindowSnapshot]) -> DockEntryState {
-    let matching = windows_for_app(app_id, windows);
-    DockEntryState {
-        windows: matching.len(),
-        focused: matching.iter().any(|window| window.focused),
-        minimized: !matching.is_empty()
-            && matching
-                .iter()
-                .all(|window| window.state == WindowState::Minimized),
+    // One pass over the listed windows: counts, focus and minimized are folded in place, so no
+    // match list is collected. `minimized` stays false when nothing matches.
+    let known = known_app_ids(app_id, windows);
+    let mut state = DockEntryState::default();
+    let mut all_minimized = true;
+    for window in windows
+        .iter()
+        .filter(|window| window_listed_for_app(app_id, &known, window))
+    {
+        state.windows += 1;
+        state.focused |= window.focused;
+        all_minimized &= window.state == WindowState::Minimized;
     }
+    state.minimized = state.windows > 0 && all_minimized;
+    state
 }
 
 /// Delay before hovering a dock entry opens its window preview popup.
@@ -907,6 +927,7 @@ mod entry_state_tests {
         assert_eq!(state.windows, 1);
         assert!(state.focused);
         assert_eq!(windows_for_app("firefox", &windows).len(), 1);
+        assert!(has_windows_for_app("firefox", &windows));
 
         // Ambiguous reverse-DNS last segments stay apart.
         let ambiguous = [
@@ -914,6 +935,51 @@ mod entry_state_tests {
             window(2, "org.b.foo.desktop", WindowState::Normal, false, false),
         ];
         assert_eq!(dock_entry_state("foo", &ambiguous).windows, 0);
+        assert!(!has_windows_for_app("foo", &ambiguous));
+    }
+
+    #[test]
+    fn has_windows_for_app_agrees_with_windows_for_app() {
+        let cases: [(&str, [WindowSnapshot; 3]); 3] = [
+            (
+                "dolphin",
+                [
+                    window(
+                        1,
+                        "org.kde.dolphin.desktop",
+                        WindowState::Normal,
+                        false,
+                        false,
+                    ),
+                    window(2, "org.kde.konsole", WindowState::Normal, false, false),
+                    window(3, "dolphin", WindowState::Hidden, false, false),
+                ],
+            ),
+            (
+                "foo",
+                [
+                    window(1, "org.a.foo.desktop", WindowState::Normal, false, false),
+                    window(2, "org.b.foo.desktop", WindowState::Normal, false, false),
+                    window(3, "bar", WindowState::Normal, false, false),
+                ],
+            ),
+            (
+                "firefox",
+                [
+                    window(1, "firefox_firefox", WindowState::Minimized, false, false),
+                    window(2, "Firefox.desktop", WindowState::Normal, false, true),
+                    window(3, "firefox", WindowState::Normal, false, false),
+                ],
+            ),
+        ];
+        for (app_id, windows) in &cases {
+            assert_eq!(
+                has_windows_for_app(app_id, windows),
+                !windows_for_app(app_id, windows).is_empty(),
+                "app {app_id}"
+            );
+        }
+        assert!(!has_windows_for_app("missing", &cases[0].1));
     }
 }
 

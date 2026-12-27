@@ -11,13 +11,18 @@
 # Never collected: browser profiles, cookies, password or wallet stores, keyrings, SSH or GPG keys,
 # clipboard contents, shell history, user documents, settings files. Only the explicit list above is read.
 # Redaction (sed, applied to every text part): home directory -> ~, user name -> <user>, host name ->
-# <host>, /run/user/<uid> -> /run/user/<uid>, e-mail addresses -> <email>, IPv4 addresses -> <ip>.
+# <host>, /run/user/<n> -> /run/user/<uid>, e-mail addresses -> <email>, IPv4 addresses -> <ip>.
+# Fail closed: if redaction or the leftover check fails, no archive is written.
 set -uo pipefail
+umask 077
 
 OUT_DIR=${1:-${XDG_STATE_HOME:-$HOME/.local/state}/flamewm/reports}
 mkdir -p "$OUT_DIR" || { echo "flamewm-report: cannot create $OUT_DIR" >&2; exit 2; }
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/flamewm-report.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT
+
+# Escapes a literal for use in a sed basic regex delimited by '#'.
+sed_escape() { printf '%s' "$1" | sed 's/[][\\.*^$#&]/\\&/g'; }
 B="$WORK/flamewm-report"
 mkdir -p "$B"
 
@@ -33,9 +38,9 @@ CACHE_DIR=${XDG_CACHE_HOME:-$HOME/.cache}/flamewm
   echo "kernel=$(uname -sr)"
   echo "distro=$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME")"
   echo "session_type=${XDG_SESSION_TYPE:-unset} desktop=${XDG_CURRENT_DESKTOP:-unset}"
-  dpkg-query -W -f='package=${Package} version=${Version} status=${Status}\n' 'flamewm*' 2>/dev/null | rg -v 'not-installed' || echo "flamewm packages=none"
+  dpkg-query -W -f='package=${Package} version=${Version} status=${Status}\n' 'flamewm*' 2>/dev/null | grep -v 'not-installed' || echo "flamewm packages=none"
   command -v flamewm >/dev/null && echo "flamewm_binary=$(command -v flamewm)"
-  command -v lspci >/dev/null && lspci -k 2>/dev/null | rg -A3 -i 'vga|3d|display' | head -40
+  command -v lspci >/dev/null && lspci -k 2>/dev/null | grep -A3 -i -E 'vga|3d|display' | head -40
 } > "$B/versions.txt" 2>&1
 
 # layout.txt: connector state from the kernel, no user files.
@@ -67,23 +72,43 @@ else
 fi
 
 # Redaction over every text part, in place. Filenames stay; contents change.
-REDACT=(-e "s#$HOME#~#g")
-[ -n "$USER_NAME" ] && REDACT+=(-e "s#\b$USER_NAME\b#<user>#g")
-[ -n "$HOST_NAME" ] && REDACT+=(-e "s#\b$HOST_NAME\b#<host>#g")
+# Literals are escaped, so a home path or host name with regex or sed metacharacters cannot break a rule.
+REDACT=()
+[ -n "$HOME" ] && REDACT+=(-e "s#$(sed_escape "$HOME")#~#g")
+[ -n "$USER_NAME" ] && REDACT+=(-e "s#\\b$(sed_escape "$USER_NAME")\\b#<user>#g")
+[ -n "$HOST_NAME" ] && REDACT+=(-e "s#\\b$(sed_escape "$HOST_NAME")\\b#<host>#g")
 REDACT+=(-e 's#/run/user/[0-9]\+#/run/user/<uid>#g'
          -e 's#[A-Za-z0-9._%+-]\+@[A-Za-z0-9.-]\+\.[A-Za-z]\{2,\}#<email>#g'
          -e 's#\b[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\b#<ip>#g')
+redact_failed=0
 for f in "$B"/*.txt "$B"/*.log; do
   [ -f "$f" ] || continue
-  sed -i "${REDACT[@]}" "$f"
+  sed -i "${REDACT[@]}" "$f" || redact_failed=1
 done
+if (( redact_failed )); then
+  echo "flamewm-report: redaction failed; no archive was written" >&2
+  exit 3
+fi
 
-# Verify no obvious leftovers before packing.
-leak=$(rg -l -e "$HOME" -e "/home/" "$B" 2>/dev/null || true)
-if [ -n "$leak" ]; then
-  printf '%s\n' "$leak" | while IFS= read -r f; do sed -i -e 's#/home/[^/ ]*#/home/<user>#g' "$f"; done
+# Leftovers: other users' home paths are masked; this account's home must not survive at all.
+# grep -F is used (not rg) so the check runs wherever grep does, and a failure to run it stops the report.
+hits=$(grep -rlF -- "/home/" "$B" 2>/dev/null) || true
+if [ -n "$hits" ]; then
+  while IFS= read -r f; do
+    sed -i 's#/home/[^/ ]*#/home/<user>#g' "$f" \
+      || { echo "flamewm-report: redaction failed; no archive was written" >&2; exit 3; }
+  done <<<"$hits"
+fi
+if [ "${#HOME}" -gt 1 ] && grep -rqF -- "$HOME" "$B" 2>/dev/null; then
+  echo "flamewm-report: home directory still present after redaction; no archive was written" >&2
+  exit 3
 fi
 
 ARCHIVE="$OUT_DIR/flamewm-report-$STAMP.tar.gz"
-tar -C "$WORK" -czf "$ARCHIVE" flamewm-report
+# Entries are owned by root:root (numeric), so tar headers carry no account or user name.
+if ! tar -C "$WORK" --owner=0 --group=0 --numeric-owner -czf "$ARCHIVE" flamewm-report; then
+  rm -f -- "$ARCHIVE"
+  echo "flamewm-report: archive failed" >&2
+  exit 3
+fi
 echo "flamewm-report: wrote $ARCHIVE (local only; nothing was uploaded)"

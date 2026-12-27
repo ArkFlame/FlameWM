@@ -52,8 +52,16 @@ impl<C: Connection> Wm<'_, C> {
         if !self.unredirect_fullscreen || !self.redirect_frames {
             return;
         }
-        let clients: Vec<Window> = self.clients.keys().copied().collect();
-        for client in clients {
+        // A client that is neither fullscreen nor unredirected computes `want == false` and
+        // `unredirected == false`, so it needs no request and no visit. Most events have no such
+        // client, and then the filter collects nothing and allocates nothing.
+        let candidates: Vec<Window> = self
+            .clients
+            .iter()
+            .filter(|(_, state)| state.is_fullscreen() || state.unredirected)
+            .map(|(client, _)| *client)
+            .collect();
+        for client in candidates {
             self.reconcile_frame_redirect(client);
         }
     }
@@ -104,8 +112,21 @@ impl<C: Connection> Wm<'_, C> {
     /// Opaque means a 24-bit visual (not ARGB depth 32) and no `_NET_WM_WINDOW_OPACITY` below
     /// full. Any X error counts as translucent, so the frame stays redirected.
     fn probe_opaque(&self, client: Window) -> bool {
+        // Both requests are sent before either reply is awaited: one round trip, not two.
+        let atom = self.unredirect_opacity_atom;
         let Ok(geometry_cookie) = self.conn.get_geometry(client) else {
             return false;
+        };
+        let property_cookie = if atom == 0 {
+            None
+        } else {
+            let Ok(cookie) = self
+                .conn
+                .get_property(false, client, atom, AtomEnum::CARDINAL, 0, 1)
+            else {
+                return false;
+            };
+            Some(cookie)
         };
         let Ok(geometry) = geometry_cookie.reply() else {
             return false;
@@ -113,15 +134,8 @@ impl<C: Connection> Wm<'_, C> {
         if geometry.depth == 32 {
             return false;
         }
-        let atom = self.unredirect_opacity_atom;
-        if atom == 0 {
+        let Some(property_cookie) = property_cookie else {
             return true;
-        }
-        let Ok(property_cookie) =
-            self.conn
-                .get_property(false, client, atom, AtomEnum::CARDINAL, 0, 1)
-        else {
-            return false;
         };
         let Ok(property) = property_cookie.reply() else {
             return false;

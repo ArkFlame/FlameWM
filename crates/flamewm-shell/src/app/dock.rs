@@ -9,22 +9,12 @@ use flamewm_shell::dock::{self, DockSettings};
 use flamewm_shell::icon_loader::IconTarget;
 use flamewm_shell_core::autohide::{AutoHide, PointerSurface};
 use flamewm_shell_core::dock::{
-    dock_entry_state, drag_off_removes, hover_scaled_rect, move_pinned, slot_at, windows_for_app,
-    DockEntryState, DockPreviewHover, Edge, HOVER_SCALE, MAX_PREVIEW_CARDS, OVERFLOW_SLOT_ID,
-    TRASH_SLOT_ID,
+    dock_entry_state, drag_off_removes, has_windows_for_app, hover_scaled_rect, move_pinned,
+    slot_at, windows_for_app, DockEntryState, DockPreviewHover, Edge, HOVER_SCALE,
+    MAX_PREVIEW_CARDS, OVERFLOW_SLOT_ID, TRASH_SLOT_ID,
 };
 use flamewm_ui_document::UiDocumentAccess;
 use flamewm_ui_x11::{ActionPhase, DockEdge, SurfaceEvent};
-
-/// Metadata the dock needs from the desktop catalog fallback: the label and icon of an app a
-/// pinned slot names but the shell snapshot does not list. The rest of a
-/// `DesktopApplication` (argv, keywords, categories, comment, generic name, startup class) has
-/// no dock consumer, so it is parsed once and dropped instead of retained for the process life.
-pub(crate) struct CatalogEntry {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) icon_name: String,
-}
 
 /// Pointer distance (surface px) before a pressed pinned slot becomes a drag.
 const DRAG_START_PX: f32 = 6.0;
@@ -56,10 +46,30 @@ impl DockLabelDelay {
         }
     }
 }
-/// Minimum spacing between dock catalog staleness checks. `sync_dock` runs on every reactor
-/// tick, and the zero-window stamp revalidation stats every catalog dir and file, so an
-/// unthrottled check per tick would repeat that pass for every pointer-motion burst.
+/// Base delay of the not-ready catalog poll backoff (see [`catalog_not_ready_poll_interval`]). Once
+/// the catalog is ready, revalidation spacing comes from [`catalog_revalidate_interval`].
+/// `sync_dock` runs on every reactor tick, and the zero-window stamp revalidation stats every
+/// catalog dir and file, so an unthrottled check per tick would repeat that pass for every
+/// pointer-motion burst.
 const CATALOG_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Revalidation spacing while the inotify watch covers the application dirs: a safety net for
+/// changes the watch cannot report (symlinked desktop files, network mounts).
+const CATALOG_WATCHED_REVALIDATE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(300);
+/// Revalidation spacing when the watch is unavailable or its budget is spent: the only way to see
+/// installs and removals, so it stays slow but bounded.
+const CATALOG_POLLED_REVALIDATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Spacing between ready-catalog revalidations, chosen by whether the inotify watch is active.
+fn catalog_revalidate_interval() -> std::time::Duration {
+    if flamewm_applications::catalog_watch_active() {
+        CATALOG_WATCHED_REVALIDATE_INTERVAL
+    } else {
+        CATALOG_POLLED_REVALIDATE_INTERVAL
+    }
+}
+/// Spacing of the tick while a background catalog refresh is in flight (see `next_deadline`).
+const CATALOG_REFRESH_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 /// Cap for the not-ready catalog poll backoff. Matches the visible clock's worst-case
 /// boundary (<=60s), so readiness pickup stays bounded by 60s even with a hidden clock,
 /// while a permanently failed warm spawn costs at most one early-out tick per minute
@@ -132,13 +142,8 @@ pub(crate) struct DockStage {
     /// `SharedApplicationCatalog::revision()` read before `catalog_source` was last taken. While
     /// the shared revision still equals this, the catalog snapshot cannot have changed.
     pub(crate) catalog_revision: Option<u64>,
-    /// Last gated stamp revalidation of the shared catalog (see `CATALOG_REFRESH_INTERVAL`).
+    /// Last gated stamp revalidation of the shared catalog (see [`catalog_revalidate_interval`]).
     catalog_checked: Option<std::time::Instant>,
-    /// `Debug` text of the last `refresh_if_dirs_changed` failure already reported. The rescan
-    /// is timer-driven (every `CATALOG_REFRESH_INTERVAL` while enabled), so a persistent error
-    /// (e.g. a broken catalog dir) must log once per distinct error, not once per attempt
-    /// forever; cleared on success so a later recurrence logs again.
-    catalog_refresh_error: Option<String>,
     /// Not-ready catalog polls elapsed so far; indexes
     /// [`catalog_not_ready_poll_interval`]. Reset when the catalog becomes ready (and
     /// wholesale when the dock is disabled, via `DockStage::default()`).
@@ -150,6 +155,9 @@ pub(crate) struct DockStage {
     /// Last computed layout and frame, keyed by everything that can change them. The open menu
     /// is not part of the key: opening it must not relayout the dock.
     layout_cache: Option<DockLayoutCache>,
+    /// Icon names last written to the slots, in slot order. A catalog refresh can change an app's
+    /// icon while its display name stays the same, so the unchanged test compares these as well.
+    shown_icon_names: Vec<String>,
     /// Values, rect and orientation last written to the dock status strip. Cleared while the
     /// taskbar owns the status items (or before the first strip write).
     status: projection::DockStatusCache,
@@ -200,9 +208,14 @@ impl DockStage {
                     .unwrap_or_else(|| std::time::Instant::now() + CATALOG_REFRESH_INTERVAL),
             );
         }
+        // A background catalog refresh is publishing: poll soon so the rebuild follows it.
+        if flamewm_applications::catalog_refresh_in_flight() {
+            return Some(std::time::Instant::now() + CATALOG_REFRESH_POLL);
+        }
+        let interval = catalog_revalidate_interval();
         Some(self.catalog_checked.map_or_else(
-            || std::time::Instant::now() + CATALOG_REFRESH_INTERVAL,
-            |checked| checked + CATALOG_REFRESH_INTERVAL,
+            || std::time::Instant::now() + interval,
+            |checked| checked + interval,
         ))
     }
 
@@ -324,17 +337,32 @@ pub(crate) fn catalog_snapshot_stale<T: ?Sized>(
     }
 }
 
-/// Dock fallback rows for one catalog snapshot: id, name and icon of each application.
-fn catalog_entries(catalog: &flamewm_applications::ApplicationCatalog) -> Vec<CatalogEntry> {
-    catalog
-        .all()
-        .into_iter()
-        .map(|app| CatalogEntry {
-            id: app.id.as_str().to_owned(),
-            name: app.name,
-            icon_name: app.icon_name,
-        })
-        .collect()
+/// Icon name one dock slot shows: the trash glyph for the trash slot, else its resolved app icon.
+fn slot_icon_name<'a>(
+    entry: &flamewm_shell_core::dock::DockEntry,
+    resolved: Option<(&'a str, &'a str)>,
+    trash_full: bool,
+) -> &'a str {
+    if entry.app_id == TRASH_SLOT_ID {
+        return flamewm_shell_core::dock::trash_icon_name(trash_full);
+    }
+    resolved.map_or("", |(_, icon)| icon)
+}
+
+/// Whether the icons last written to the slots still match the current ones. Compares in place:
+/// it runs on every idle dock tick, so it must not build the name list.
+fn slot_icon_names_match(
+    shown: &[String],
+    entries: &[flamewm_shell_core::dock::DockEntry],
+    resolved: &[Option<(&str, &str)>],
+    trash_full: bool,
+) -> bool {
+    shown.len() == entries.len()
+        && entries
+            .iter()
+            .zip(resolved)
+            .zip(shown)
+            .all(|((entry, resolved), shown)| shown == slot_icon_name(entry, *resolved, trash_full))
 }
 
 /// Whether a pointer hold must be applied to the dock: the surface or its inside state differs
@@ -534,41 +562,27 @@ impl ShellLoop {
         // Pointer motion is the bulk of the event stream; only a domain change, a settings
         // revision change, or an owned animation (auto-hide, drag, menu) needs a rebuild.
         let now = std::time::Instant::now();
-        // Apps installed or removed since the last launch/launcher refresh bump no revision
-        // here, so the idle test below would keep serving the stale pinned fallback until an
-        // unrelated rebuild. Revalidate stamps before that test, throttled: the zero-window
-        // check stats every dir and file, which is too much per tick but bounded once per
-        // `CATALOG_REFRESH_INTERVAL`. A published snapshot bumps the revision, so the idle
-        // test then falls through to a rebuild instead of returning early.
+        // Apps installed or removed bump no revision here by themselves. The inotify watch refreshes
+        // the shared catalog on its reactor callback; this throttled revalidation is the safety net
+        // (every `catalog_revalidate_interval`) and the only path while the watch is inactive. The
+        // zero-window check stats every dir and file, which is too much per tick. A published
+        // snapshot bumps the revision, so the idle test then falls through to a rebuild instead of
+        // returning early.
         if self
             .dock_stage
             .catalog_checked
-            .is_none_or(|at| now.duration_since(at) >= CATALOG_REFRESH_INTERVAL)
+            .is_none_or(|at| now.duration_since(at) >= catalog_revalidate_interval())
         {
-            if let Some(shared) = flamewm_applications::ready_shared_application_catalog() {
+            if flamewm_applications::ready_shared_application_catalog().is_some() {
                 // Ready: the not-ready poll backoff is spent; the regular 5s rescan
                 // deadline (`catalog_checked` below) takes over from here.
                 self.dock_stage.catalog_not_ready_attempts = 0;
                 self.dock_stage.catalog_not_ready_deadline = None;
-                // Stamp before the call so a persistent scan error cannot retry every tick.
+                // Stamp before the request so a persistent scan error cannot retry every tick.
                 self.dock_stage.catalog_checked = Some(now);
-                match shared
-                    .refresh_if_dirs_changed(flamewm_applications::cached_application_dirs())
-                {
-                    Ok(_) => self.dock_stage.catalog_refresh_error = None,
-                    Err(error) => {
-                        // Log once per distinct error (see `catalog_refresh_error`): this
-                        // attempt recurs every `CATALOG_REFRESH_INTERVAL` while enabled, unlike
-                        // the event-driven rebuild failures below, which log per attempt.
-                        let text = format!("{error:?}");
-                        if self.dock_stage.catalog_refresh_error.as_deref() != Some(text.as_str()) {
-                            flamewm_api::diag_eprintln!(
-                                "flamewm-shell: dock catalog rescan failed: {text}"
-                            );
-                            self.dock_stage.catalog_refresh_error = Some(text);
-                        }
-                    }
-                }
+                // The stat walk runs on the catalog worker, not this turn. Its published snapshot
+                // reaches the idle test on a later tick; `next_deadline` polls while it runs.
+                flamewm_applications::refresh_installed_applications_in_background();
             } else if self
                 .dock_stage
                 .catalog_not_ready_deadline
@@ -650,22 +664,19 @@ impl ShellLoop {
         // next dock pass after it lands rebuilds from it. The gated stamp revalidation above already
         // ran this pass, so this snapshot is at most `CATALOG_REFRESH_INTERVAL` stale.
         // Revision is read before the snapshot: a refresh in between only causes one extra refetch.
+        // The revision is the cheap test: while it is unchanged the snapshot is the same `Arc`, so the
+        // per-tick `RwLock` read and `Arc` clone are skipped.
         let shared = flamewm_applications::ready_shared_application_catalog();
         let shared_revision = shared.map(flamewm_applications::SharedApplicationCatalog::revision);
-        let shared_catalog = shared.map(flamewm_applications::SharedApplicationCatalog::current);
-        if self.dock_catalog.is_none()
-            || catalog_snapshot_stale(
+        if shared_revision != self.dock_stage.catalog_revision {
+            let shared_catalog =
+                shared.map(flamewm_applications::SharedApplicationCatalog::current);
+            if catalog_snapshot_stale(
                 self.dock_stage.catalog_source.as_ref(),
                 shared_catalog.as_ref(),
-            )
-        {
-            self.dock_catalog = Some(
-                shared_catalog
-                    .as_deref()
-                    .map(catalog_entries)
-                    .unwrap_or_default(),
-            );
-            self.dock_stage.catalog_source.clone_from(&shared_catalog);
+            ) {
+                self.dock_stage.catalog_source.clone_from(&shared_catalog);
+            }
             self.dock_stage.catalog_revision = shared_revision;
         }
         let geometry = output.geometry;
@@ -830,7 +841,11 @@ impl ShellLoop {
                 }
             }
         };
-        let catalog: &[CatalogEntry] = self.dock_catalog.as_deref().unwrap_or(&[]);
+        let catalog: &[flamewm_applications::DesktopEntry] = self
+            .dock_stage
+            .catalog_source
+            .as_deref()
+            .map_or(&[], flamewm_applications::ApplicationCatalog::entries);
         let lookup = |id: &str| -> Option<(&str, &str)> {
             snapshot
                 .applications
@@ -840,8 +855,13 @@ impl ShellLoop {
                 .or_else(|| {
                     catalog
                         .iter()
-                        .find(|app| app.id == id)
-                        .map(|app| (app.name.as_str(), app.icon_name.as_str()))
+                        .find(|entry| entry.application.id.as_str() == id)
+                        .map(|entry| {
+                            (
+                                entry.application.name.as_str(),
+                                entry.application.icon_name.as_str(),
+                            )
+                        })
                 })
         };
         // One catalog/snapshot lookup per entry, shared by the name, icon and label
@@ -879,6 +899,12 @@ impl ShellLoop {
                 && last.2 == names
                 && self.dock_entries == layout.entries
                 && last.3 == squared
+                && slot_icon_names_match(
+                    &self.dock_stage.shown_icon_names,
+                    &layout.entries,
+                    &resolved,
+                    self.dock_trash_full,
+                )
         });
         if !unchanged {
             let fallback_icon_px = (settings.icon_size * scale).round().max(1.0) as u32;
@@ -887,11 +913,7 @@ impl ShellLoop {
                 .iter()
                 .zip(&resolved)
                 .map(|(entry, resolved)| {
-                    if entry.app_id == TRASH_SLOT_ID {
-                        return flamewm_shell_core::dock::trash_icon_name(self.dock_trash_full)
-                            .to_owned();
-                    }
-                    (*resolved).map_or_else(String::new, |(_, icon)| icon.to_owned())
+                    slot_icon_name(entry, *resolved, self.dock_trash_full).to_owned()
                 })
                 .collect();
             let app_labels: Vec<String> = layout
@@ -957,6 +979,7 @@ impl ShellLoop {
                 // `dock_entries` is the single retained copy of the entries; the retained key
                 // compares against it, so a rebuild clones them once instead of twice.
                 self.dock_entries.clone_from(&layout.entries);
+                self.dock_stage.shown_icon_names = icon_names;
                 self.dock_last = Some((frame.clone(), placed, names, squared));
                 // A rebuilt slot table may put a different app under the stationary pointer.
                 // Drop the old identity until the next real hover event hit-tests the new geometry.
@@ -1144,7 +1167,7 @@ impl ShellLoop {
             return false;
         }
         let snapshot = self.shell.snapshot();
-        !windows_for_app(&entry.app_id, &snapshot.windows).is_empty()
+        has_windows_for_app(&entry.app_id, &snapshot.windows)
     }
 
     /// Applies the state machine's open/close result to the preview surface.
@@ -1217,12 +1240,21 @@ impl ShellLoop {
             .find(|app| app.id.as_str() == entry.app_id.as_str())
             .map(|app| (app.name.clone(), app.icon_name.clone()))
             .or_else(|| {
-                self.dock_catalog.as_ref().and_then(|catalog| {
-                    catalog
-                        .iter()
-                        .find(|app| app.id == entry.app_id)
-                        .map(|app| (app.name.clone(), app.icon_name.clone()))
-                })
+                self.dock_stage
+                    .catalog_source
+                    .as_deref()
+                    .and_then(|catalog| {
+                        catalog
+                            .entries()
+                            .iter()
+                            .find(|candidate| candidate.application.id.as_str() == entry.app_id)
+                            .map(|candidate| {
+                                (
+                                    candidate.application.name.clone(),
+                                    candidate.application.icon_name.clone(),
+                                )
+                            })
+                    })
             })
             .unwrap_or_else(|| (entry.app_id.clone(), String::new()));
         let cards: Vec<(String, String)> = card_windows
@@ -1688,9 +1720,9 @@ impl ShellLoop {
         else {
             return;
         };
-        let vertical = dock::dock_settings(self.settings_cache.as_ref())
-            .edge
-            .is_vertical();
+        // The frame's edge is the one the slots were laid out on. Reading the settings here would
+        // rebuild the whole `DockSettings` (the pinned list included) on every drag motion.
+        let vertical = frame.edge.is_vertical();
         let (origin_x, origin_y) = flamewm_shell_core::dock::drag_preview_origin(
             (base.x, base.y),
             drag.start,
@@ -1830,9 +1862,9 @@ impl ShellLoop {
         match event.action.phase {
             ActionPhase::Press => {
                 self.close_dock_menu(runtime);
-                if self.dock_preview_entry.is_some() {
-                    self.dismiss_dock_preview(runtime);
-                }
+                // A press also cancels a preview still inside its open delay, so a click that
+                // lands before the cards appear does not pop them up over the window it activates.
+                self.dismiss_dock_preview(runtime);
                 // Capture focus now, before the click can change it: the release decides from the
                 // press-time focus so a dock click cannot first focus the app and then treat it
                 // as already focused (which would never minimise).

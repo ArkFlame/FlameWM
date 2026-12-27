@@ -76,7 +76,13 @@ impl State {
         };
         let location = event.position_transformed(self.output_size);
         // The focus argument serves drag-and-drop targeting only; the contact keeps its down focus.
-        let focus = self.pointer_target(location).focus;
+        // smithay's default touch grab drops it, so the hit test runs only while a grab is active
+        // (a touch-started drag-and-drop). Motion is the highest-rate touch report.
+        let focus = if handle.is_grabbed() {
+            self.pointer_target(location).focus
+        } else {
+            None
+        };
         handle.motion(
             self,
             focus,

@@ -154,7 +154,7 @@ impl RendererSurfaceState {
         let new_buffer = matches!(attrs.buffer, Some(BufferAssignment::NewBuffer(_)));
         match attrs.buffer.take() {
             Some(BufferAssignment::NewBuffer(buffer)) => {
-                self.buffer_dimensions = buffer_dimensions(&buffer);
+                self.set_buffer_dimensions(buffer_dimensions(&buffer));
                 if self.buffer_dimensions.is_none() {
                     // This results in us rendering nothing (can happen e.g. for failed egl-buffer-calls),
                     // but it is better than crashing the compositor for a bad buffer
@@ -348,6 +348,19 @@ impl RendererSurfaceState {
     /// Gets the [`SurfaceView`] of this surface
     pub fn view(&self) -> Option<SurfaceView> {
         self.surface_view
+    }
+
+    /// Stores the pixel size of the newly attached buffer.
+    ///
+    /// Damage is kept in pixels of the buffer it was reported against. If the size changes, damage
+    /// from earlier commits (e.g. a 32 px wide rect from a surface that shrank to 10 px and committed
+    /// again before a render) is out of bounds for the cached texture, so it is dropped. Consumers then
+    /// see a full-buffer damage. Scale and transform do not change the buffer's pixel grid, so they keep it.
+    fn set_buffer_dimensions(&mut self, dimensions: Option<Size<i32, BufferCoord>>) {
+        if dimensions != self.buffer_dimensions {
+            self.damage.reset();
+        }
+        self.buffer_dimensions = dimensions;
     }
 
     fn reset(&mut self) {
@@ -686,4 +699,37 @@ where
     }
 
     Ok(Some(render_damage))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resized_buffer_drops_damage_of_the_old_buffer() {
+        let mut state = RendererSurfaceState::default();
+        state.set_buffer_dimensions(Some(Size::from((32, 32))));
+        let seen = state.current_commit();
+
+        // Damage from a commit that was never rendered, against the 32x32 buffer.
+        state.damage.add([Rectangle::from_size(Size::from((32, 32)))]);
+        // Surface shrinks and commits again before a render.
+        state.set_buffer_dimensions(Some(Size::from((10, 10))));
+
+        // Anyone who last saw `seen` must get a full redraw, not the stale 32 px rect.
+        assert!(state.damage.damage_since(Some(seen)).is_none());
+    }
+
+    #[test]
+    fn unchanged_buffer_size_keeps_damage() {
+        let mut state = RendererSurfaceState::default();
+        state.set_buffer_dimensions(Some(Size::from((32, 32))));
+        let seen = state.current_commit();
+
+        state.damage.add([Rectangle::from_size(Size::from((8, 8)))]);
+        state.set_buffer_dimensions(Some(Size::from((32, 32))));
+
+        let damage = state.damage.damage_since(Some(seen)).expect("damage is kept");
+        assert_eq!(damage.iter().count(), 1);
+    }
 }

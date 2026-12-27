@@ -46,10 +46,9 @@ pub fn parse_html(input: &str) -> Result<ParsedHtml, String> {
     let bytes = input.as_bytes();
 
     while cursor < bytes.len() {
-        if bytes[cursor] != b'<' {
-            let next = input[cursor..]
-                .find('<')
-                .map_or(bytes.len(), |offset| cursor + offset);
+        if !is_markup_start(bytes, cursor) {
+            // Text runs to the next `<` that opens markup; a lone `<` such as in `a < b` stays text.
+            let next = next_markup_start(bytes, cursor + 1);
             let raw = &input[cursor..next];
             // Decode first, then collapse: `&#10;` and `&#32;` act as the whitespace they name, as in
             // a browser. `&nbsp;` decodes to U+00A0, which is not ASCII whitespace, so it survives.
@@ -139,10 +138,30 @@ pub fn parse_html(input: &str) -> Result<ParsedHtml, String> {
                 text: String::new(),
             },
         );
+        cursor = end + 1;
         if !self_closing && !void {
             stack.push(index);
+            if is_raw_text_element(&nodes[index].tag) {
+                // The body of `<style>` and `<script>` is text up to its own closing tag: `<`, `>`
+                // and `&` in it are not markup or entities, and whitespace is kept as written.
+                let close = find_raw_text_end(bytes, cursor, &nodes[index].tag);
+                if close > cursor {
+                    push_node(
+                        &mut nodes,
+                        index,
+                        HtmlNode {
+                            kind: HtmlNodeKind::Text,
+                            tag: "#text".to_string(),
+                            attrs: BTreeMap::new(),
+                            parent: Some(index),
+                            children: Vec::new(),
+                            text: input[cursor..close].to_string(),
+                        },
+                    );
+                }
+                cursor = close;
+            }
         }
-        cursor = end + 1;
     }
 
     if stack.len() != 1 {
@@ -319,6 +338,55 @@ fn is_void_element(tag: &str) -> bool {
             | "track"
             | "wbr"
     )
+}
+
+/// Whether the `<` at `at` opens markup: a tag, closing tag, comment or declaration. Any other `<`
+/// is text, as in a browser.
+fn is_markup_start(bytes: &[u8], at: usize) -> bool {
+    bytes[at] == b'<'
+        && matches!(bytes.get(at + 1).copied(), Some(next) if next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
+}
+
+/// Byte index of the next markup-opening `<` at or after `from`, or the input length.
+fn next_markup_start(bytes: &[u8], mut from: usize) -> usize {
+    while let Some(offset) = bytes[from..].iter().position(|&byte| byte == b'<') {
+        let at = from + offset;
+        if is_markup_start(bytes, at) {
+            return at;
+        }
+        from = at + 1;
+    }
+    bytes.len()
+}
+
+/// Elements whose content is raw text, not markup.
+fn is_raw_text_element(tag: &str) -> bool {
+    matches!(tag, "style" | "script")
+}
+
+/// Byte index of the `</tag` that closes a raw-text element whose content starts at `from`, or the
+/// input length when it is never closed. The name match is ASCII case-insensitive and must end at a
+/// tag delimiter, so `</styles>` does not close `<style>`.
+fn find_raw_text_end(bytes: &[u8], from: usize, tag: &str) -> usize {
+    let closing_len = tag.len() + 2;
+    let mut at = from;
+    while let Some(offset) = bytes[at..].iter().position(|&byte| byte == b'<') {
+        let start = at + offset;
+        if let Some(head) = bytes.get(start..start + closing_len) {
+            let name_matches = head[0] == b'<'
+                && head[1] == b'/'
+                && head[2..].eq_ignore_ascii_case(tag.as_bytes());
+            let delimited = matches!(
+                bytes.get(start + closing_len).copied(),
+                None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+            );
+            if name_matches && delimited {
+                return start;
+            }
+        }
+        at = start + 1;
+    }
+    bytes.len()
 }
 
 /// Collapses whitespace runs and trims, borrowing `input` when it is already collapsed. Text nodes
@@ -507,5 +575,27 @@ mod tests {
             .position(|node| node.attrs.get("id").map(String::as_str) == Some("x"))
             .expect("div#x");
         assert_eq!(parsed.attr(div, "id"), Some("x"));
+    }
+
+    #[test]
+    fn style_body_is_raw_text_kept_as_written() {
+        // CSS is not HTML: `&amp;`, `<` and runs of whitespace inside <style> reach the stylesheet
+        // parser unchanged.
+        let parsed = parse_html("<style>\n  a > b { content: \"&amp; <x>\"; }\n</style><p>1 < 2</p>")
+            .unwrap();
+        assert!(parsed.embedded_css.contains("\n  a > b { content: \"&amp; <x>\"; }\n"));
+        assert_eq!(text_nodes(&parsed).last(), Some(&"1 < 2"));
+    }
+
+    #[test]
+    fn lone_less_than_is_text() {
+        let parsed = parse_html("<p>a < b <i>c</i></p>").unwrap();
+        assert_eq!(text_nodes(&parsed), ["a < b", "c"]);
+    }
+
+    #[test]
+    fn unclosed_style_is_an_error_not_a_panic() {
+        assert!(parse_html("<style>a { color: red; }").is_err());
+        assert!(parse_html("<style>a { color: red; }</styles>").is_err());
     }
 }

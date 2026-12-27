@@ -17,6 +17,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use flamewm_api::system::{
@@ -39,9 +40,17 @@ const SAMPLE_RATE: f64 = 48_000.0;
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(8);
-/// While a filter process runs, how often its exit is checked. The process has no event the helper
-/// can wait on, so this is the one periodic wake-up left, and only while a filter is loaded.
-const OWNER_CHECK: Duration = Duration::from_secs(1);
+/// Wakes the serve loop so it runs a reconcile pass. Called from the filter's reader thread when the
+/// filter process exits, so an idle helper with a running filter sleeps instead of checking on a timer.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+/// How long a filter taken out of the path stays loaded while streams are still on it. The default
+/// is moved off it first, so the streams follow; removing the filter earlier would cut playback.
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(2);
+/// Shutdown polls the server for the handoff this long before the helper exits.
+const SHUTDOWN_HANDOFF_POLL: Duration = Duration::from_millis(20);
+/// After a retired filter is dropped, a new one waits this long, so the server has removed the old
+/// chain first. The removal is normally a Pulse event that wakes the loop sooner; this is the fallback.
+const RESTART_RECHECK: Duration = Duration::from_millis(250);
 
 /// State read by the pulse callback and by request handlers.
 struct Shared {
@@ -63,6 +72,14 @@ struct Runner {
     backoff: Option<Duration>,
     stamp: Option<SystemTime>,
     loaded: bool,
+    /// Filters taken out of the path, each with the deadline after which it is removed regardless.
+    /// They are dropped by [`Runner::drop_retired`] once no stream is left on a filter sink.
+    retiring: Vec<(Owner, Instant)>,
+    /// Set when a pass dropped a retired filter: no new filter is loaded before this deadline, which
+    /// also wakes the loop for the pass that loads it if the server sends no event.
+    restart_at: Option<Instant>,
+    /// Set once the unowned-sink line is logged, so it is not repeated on every pass.
+    orphan_reported: bool,
 }
 
 impl Runner {
@@ -72,6 +89,24 @@ impl Runner {
         self.running_target = None;
         self.running_params = None;
         self.started_at = None;
+    }
+
+    /// Like [`Runner::stop`], but the filter stays loaded until [`Runner::drop_retired`] sees the
+    /// handoff done. The caller has already asked the server to move the default off the filter.
+    fn retire(&mut self, now: Instant) {
+        if let Some(owner) = self.owner.take() {
+            self.retiring.push((owner, now + HANDOFF_TIMEOUT));
+        }
+        self.running_target = None;
+        self.running_params = None;
+        self.started_at = None;
+    }
+
+    /// Removes retired filters once the default is off the filter sink and no stream is on one, or
+    /// once their deadline passes.
+    fn drop_retired(&mut self, raw: &AudioSnapshot, now: Instant) {
+        self.retiring
+            .retain(|(_, deadline)| !retirement_finished(raw, *deadline, now));
     }
 
     fn back_off(&mut self, now: Instant) {
@@ -85,13 +120,14 @@ pub struct Equalizer {
     shared: Mutex<Shared>,
     runner: Mutex<Runner>,
     path: Option<PathBuf>,
+    waker: Waker,
 }
 
 impl Equalizer {
     /// Reads the settings file and prepares the routing state. Nothing is loaded until the first
-    /// [`tick`](Self::tick).
+    /// [`tick`](Self::tick). `waker` is called when a loaded filter exits.
     #[must_use]
-    pub fn new(path: Option<PathBuf>) -> Arc<Self> {
+    pub fn new(path: Option<PathBuf>, waker: Waker) -> Arc<Self> {
         let settings = path.as_deref().map(Settings::load).unwrap_or_default();
         Arc::new(Self {
             shared: Mutex::new(Shared {
@@ -100,6 +136,7 @@ impl Equalizer {
             }),
             runner: Mutex::new(Runner::default()),
             path,
+            waker,
         })
     }
 
@@ -111,37 +148,47 @@ impl Equalizer {
     }
 
     /// The next moment a reconcile pass is needed without any Pulse event or settings change: the
-    /// start deadline of a running filter, the retry after a failed start, and a slow
-    /// check that the filter process is still alive. `None` when nothing is pending, so an idle
-    /// helper sleeps. Deadlines already passed are not returned: the pass that saw them has run.
+    /// start deadline of a running filter, the retry after a failed start, and the restart and
+    /// retirement deadlines. A running filter's exit wakes the loop through the [`Waker`] instead.
+    /// `None` when nothing is pending, so an idle helper sleeps. Deadlines already passed are not
+    /// returned: the pass that saw them has run.
     pub fn tick_after(&self, now: Instant) -> Option<Duration> {
         let runner = self.runner();
-        let mut next: Option<Instant> = None;
-        let mut due = |at: Instant| {
-            if at > now {
-                next = Some(next.map_or(at, |earliest| earliest.min(at)));
-            }
+        let own = if runner.owner.is_some() {
+            runner.started_at.map(|started| started + START_TIMEOUT)
+        } else {
+            runner.retry_at
         };
-        if runner.owner.is_some() {
-            due(now + OWNER_CHECK);
-            if let Some(started) = runner.started_at {
-                due(started + START_TIMEOUT);
-            }
-        } else if let Some(retry) = runner.retry_at {
-            due(retry);
-        }
-        next.map(|at| at - now)
+        earliest_after(
+            now,
+            own.into_iter()
+                .chain(runner.restart_at)
+                .chain(runner.retiring.iter().map(|(_, deadline)| *deadline)),
+        )
     }
 
     /// Puts the default back on the real output and removes the filter, before the helper exits.
+    /// Waits, bounded, for the server to report the default off the filter, so the filter is not
+    /// removed while streams still point at it.
     pub fn shutdown(&self, pulse: &PulseAdapter) {
         let mut runner = self.runner();
-        let raw = pulse.snapshot();
         let target = self.lock().target.clone();
-        if let Some(target) = target {
-            restore_default(pulse, &raw, &target);
+        runner.retire(Instant::now());
+        let deadline = Instant::now() + HANDOFF_TIMEOUT;
+        loop {
+            // On every pass, so a move the server refused on a stale snapshot is retried.
+            let raw = pulse.snapshot();
+            if let Some(target) = &target {
+                restore_default(pulse, &raw, target);
+            }
+            runner.drop_retired(&raw, Instant::now());
+            if runner.retiring.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(SHUTDOWN_HANDOFF_POLL);
         }
         runner.stop();
+        runner.retiring.clear();
     }
 
     fn runner(&self) -> MutexGuard<'_, Runner> {
@@ -186,6 +233,9 @@ impl Equalizer {
             return Ok(());
         }
         self.lock().target = Some(endpoint.name.clone());
+        // The window manager already shows the new output. Re-point the server default now, rather than
+        // on the next pass, so audio does not stay on the old device until a timer or a Pulse event.
+        self.tick(pulse);
         Ok(())
     }
 
@@ -211,11 +261,37 @@ impl Equalizer {
     fn reconcile(&self, pulse: &PulseAdapter, runner: &mut Runner, now: Instant) {
         let raw = pulse.snapshot();
         if raw.availability != ServiceAvailability::Available {
+            // Without Pulse no handoff can be observed, so only a retired filter's deadline removes it.
+            // `tick_after` still returns that deadline, so the serve loop wakes for it.
+            if drop_expired(&mut runner.retiring, now) {
+                runner.restart_at = Some(now + RESTART_RECHECK);
+            }
             return;
         }
         self.reload(runner);
+        let retiring_before = runner.retiring.len();
+        runner.drop_retired(&raw, now);
+        // A filter dropped on this pass may still be listed in `raw`, and its removal must reach the
+        // server before a new chain loads under the same name. The removal is a Pulse event; the
+        // restart deadline covers a server that sends none.
+        let dropped = runner.retiring.len() < retiring_before;
+        if dropped {
+            runner.restart_at = Some(now + RESTART_RECHECK);
+        }
+        // A retired filter stays in the path until its streams have moved. Keep the default on the real
+        // output meanwhile: the move made at retire time may have been refused, and nothing retries it.
+        if !runner.retiring.is_empty() {
+            let target = self.lock().target.clone();
+            if let Some(target) = target {
+                restore_default(pulse, &raw, &target);
+            }
+        }
         if runner.owner.as_mut().is_some_and(Owner::has_exited) {
             eprintln!("flamewm-audio-helper: equalizer filter exited; restarting");
+            // The dead filter may still be the default: hand the default back before the restart wait.
+            if let Some(target) = self.lock().target.clone() {
+                restore_default(pulse, &raw, &target);
+            }
             runner.stop();
             runner.back_off(now);
         }
@@ -233,7 +309,20 @@ impl Equalizer {
                 if let Some(target) = target {
                     restore_default(pulse, &raw, &target);
                 }
-                runner.stop();
+                runner.retire(now);
+            }
+            // A sink is loaded that no owner here holds, and nothing retired is pending: it is left in
+            // place, since this helper has no handle to remove it safely. Logged once per appearance.
+            let settled = runner.restart_at.is_none_or(|at| now >= at);
+            if filter_present && runner.owner.is_none() && runner.retiring.is_empty() && settled {
+                if !runner.orphan_reported {
+                    eprintln!(
+                        "flamewm-audio-helper: equalizer sink {SINK_NODE_NAME} is loaded without an owner; left in place"
+                    );
+                    runner.orphan_reported = true;
+                }
+            } else if !filter_present {
+                runner.orphan_reported = false;
             }
             return;
         }
@@ -247,7 +336,7 @@ impl Equalizer {
         if runner.owner.is_some() && runner.running_target.as_deref() != Some(target.as_str()) {
             // Route to the real output before the filter goes away, so nothing points at a dead node.
             restore_default(pulse, &raw, &target);
-            runner.stop();
+            runner.retire(now);
         }
         // Before the sink is announced pw-cli cannot find it; the pass that sees it sends the curve.
         if filter_present
@@ -259,7 +348,7 @@ impl Equalizer {
                 Err(error) => {
                     eprintln!("flamewm-audio-helper: equalizer could not be updated: {error}");
                     restore_default(pulse, &raw, &target);
-                    runner.stop();
+                    runner.retire(now);
                 }
             }
         }
@@ -271,15 +360,23 @@ impl Equalizer {
         {
             eprintln!("flamewm-audio-helper: equalizer sink did not appear; giving up for now");
             restore_default(pulse, &raw, &target);
-            runner.stop();
+            runner.retire(now);
             runner.back_off(now);
         }
-        if runner.owner.is_none() && runner.retry_at.is_none_or(|retry| now >= retry) {
+        // A retired filter still holds the chain name until it is removed: never load a second one.
+        if start_allowed(
+            runner.owner.is_some(),
+            !runner.retiring.is_empty(),
+            dropped,
+            runner.retry_at,
+            now,
+        ) {
             let Ok(args) = graph::filter_chain_args(&bands, preamp, SAMPLE_RATE, &target) else {
                 return;
             };
             restore_default(pulse, &raw, &target);
-            match Owner::start(&args) {
+            let waker = Arc::clone(&self.waker);
+            match Owner::start(&args, move || waker()) {
                 Ok(owner) => {
                     runner.owner = Some(owner);
                     runner.running_target = Some(target.clone());
@@ -386,6 +483,47 @@ fn is_real_sink_named(raw: &AudioSnapshot, name: &str) -> bool {
         .any(|e| is_real_sink(e) && e.name == name)
 }
 
+/// Whether the default has left the filter and no stream is still on one of its sinks.
+fn handed_off(raw: &AudioSnapshot) -> bool {
+    raw.sink_name != SINK_NODE_NAME
+        && !raw.streams.iter().any(|stream| {
+            raw.endpoints
+                .iter()
+                .any(|e| is_filter_sink(e) && e.id == stream.endpoint_id)
+        })
+}
+
+/// Whether a retired filter can be removed: its handoff is done, or its deadline has passed.
+fn retirement_finished(raw: &AudioSnapshot, deadline: Instant, now: Instant) -> bool {
+    now >= deadline || handed_off(raw)
+}
+
+/// Whether a new filter may be loaded on this pass: none runs, no retired one is loaded, the pass did
+/// not just drop one, and no retry back-off is pending.
+fn start_allowed(
+    filter_running: bool,
+    retiring: bool,
+    dropped: bool,
+    retry_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    !filter_running && !retiring && !dropped && retry_at.is_none_or(|retry| now >= retry)
+}
+
+/// Drops retired filters whose deadline has passed, for passes that cannot see the handoff. Returns
+/// whether any was dropped.
+fn drop_expired<T>(retiring: &mut Vec<(T, Instant)>, now: Instant) -> bool {
+    let before = retiring.len();
+    retiring.retain(|(_, deadline)| now < *deadline);
+    retiring.len() < before
+}
+
+/// The wait until the earliest of `deadlines` still ahead of `now`. Deadlines already passed are not
+/// returned: the pass that saw them has run.
+fn earliest_after(now: Instant, deadlines: impl Iterator<Item = Instant>) -> Option<Duration> {
+    deadlines.filter(|at| *at > now).min().map(|at| at - now)
+}
+
 /// The view the window manager gets. With the filter in the path (its sink exists and a real output
 /// is known), the filter's sink is hidden, the real output is the default and carries the level
 /// and mute, and streams on the filter are shown on the real output. Anything else is unchanged.
@@ -471,17 +609,21 @@ mod tests {
         }
     }
 
+    fn no_wake() -> Waker {
+        Arc::new(|| {})
+    }
+
     /// With nothing loaded, pending or retrying, the equalizer asks for no tick at all.
     #[test]
     fn idle_equalizer_needs_no_tick() {
-        let equalizer = Equalizer::new(None);
+        let equalizer = Equalizer::new(None, no_wake());
         assert_eq!(equalizer.tick_after(Instant::now()), None);
     }
 
     /// A failed start is retried at its deadline, not on a fixed tick before it.
     #[test]
     fn retry_deadline_is_the_only_wake_up() {
-        let equalizer = Equalizer::new(None);
+        let equalizer = Equalizer::new(None, no_wake());
         let now = Instant::now();
         equalizer.runner().retry_at = Some(now + Duration::from_secs(3));
         let after = equalizer.tick_after(now).expect("retry is pending");
@@ -537,5 +679,93 @@ mod tests {
         plain.endpoints.retain(|e| !is_filter_sink(e));
         plain.streams.clear();
         assert_eq!(project(plain.clone(), Some("alsa_output.real")), plain);
+    }
+
+    #[test]
+    fn handoff_needs_the_default_and_every_stream_off_the_filter() {
+        let mut raw = snapshot_with_filter();
+        assert!(!handed_off(&raw), "the default is still on the filter");
+        raw.sink_name = "alsa_output.real".to_owned();
+        assert!(!handed_off(&raw), "the Music stream is still on the filter");
+        raw.streams[0].endpoint_id = 1;
+        assert!(!handed_off(&raw), "the filter's own stream is still on it");
+        raw.streams[1].endpoint_id = 1;
+        assert!(handed_off(&raw));
+    }
+
+    #[test]
+    fn a_filter_sink_already_gone_holds_no_stream() {
+        let mut raw = snapshot_with_filter();
+        raw.endpoints.retain(|e| !is_filter_sink(e));
+        raw.sink_name = "alsa_output.real".to_owned();
+        assert!(handed_off(&raw));
+    }
+
+    #[test]
+    fn a_retired_filter_is_removed_at_handoff_or_at_its_deadline() {
+        let now = Instant::now();
+        let deadline = now + HANDOFF_TIMEOUT;
+        let mut raw = snapshot_with_filter();
+        assert!(!retirement_finished(&raw, deadline, now));
+        assert!(
+            retirement_finished(&raw, deadline, deadline),
+            "deadline reached"
+        );
+        raw.sink_name = "alsa_output.real".to_owned();
+        raw.streams.clear();
+        assert!(retirement_finished(&raw, deadline, now), "handed off early");
+    }
+
+    #[test]
+    fn a_new_filter_waits_for_the_retired_one_and_the_back_off() {
+        let now = Instant::now();
+        assert!(start_allowed(false, false, false, None, now));
+        assert!(
+            !start_allowed(true, false, false, None, now),
+            "a filter runs"
+        );
+        assert!(
+            !start_allowed(false, true, false, None, now),
+            "a retired filter is loaded"
+        );
+        assert!(
+            !start_allowed(false, false, true, None, now),
+            "this pass dropped one"
+        );
+        let retry = now + Duration::from_secs(1);
+        assert!(!start_allowed(false, false, false, Some(retry), now));
+        assert!(start_allowed(false, false, false, Some(retry), retry));
+    }
+
+    #[test]
+    fn the_wait_is_the_earliest_deadline_still_ahead() {
+        let now = Instant::now();
+        let secs = Duration::from_secs;
+        assert_eq!(earliest_after(now, std::iter::empty::<Instant>()), None);
+        assert_eq!(earliest_after(now, [now].into_iter()), None);
+        assert_eq!(
+            earliest_after(now, [now + secs(5), now + secs(2), now].into_iter()),
+            Some(secs(2))
+        );
+    }
+
+    /// Without Pulse a retired filter goes at its deadline only: entries still ahead of their deadline
+    /// stay, and the drop reports whether anything went.
+    #[test]
+    fn drop_expired_removes_only_entries_past_their_deadline() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(2);
+        let mut retiring = vec![("old", now), ("new", later)];
+        assert!(
+            drop_expired(&mut retiring, now),
+            "the past deadline is dropped"
+        );
+        assert_eq!(retiring, vec![("new", later)]);
+        assert!(
+            !drop_expired(&mut retiring, now),
+            "nothing else has expired"
+        );
+        assert!(drop_expired(&mut retiring, later));
+        assert_eq!(retiring, [] as [(&str, std::time::Instant); 0]);
     }
 }

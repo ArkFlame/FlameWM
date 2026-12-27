@@ -6,7 +6,6 @@ pub(crate) fn clear_network_secret(snapshot: &mut QuickControlSnapshot) {
     snapshot.network_secret_request = None;
     snapshot.network_secret_submit_id = None;
     snapshot.network_secret_error = false;
-    snapshot.network_secret_visible = false;
     snapshot.network_secret_focused = false;
 }
 
@@ -160,7 +159,6 @@ pub(crate) fn submit_network_secret(
         crate::control_actions::enqueue_network_secret(dispatcher, identity, request);
     snapshot.network_secret.clear();
     snapshot.network_secret_masked_len = 0;
-    snapshot.network_secret_visible = false;
     if snapshot.network_secret_submit_id.is_none() {
         snapshot.network_secret_error = true;
     }
@@ -294,14 +292,20 @@ pub(crate) fn scroll_network_rows(snapshot: &mut QuickControlSnapshot, dy: f32) 
     let network = &snapshot.system.network;
     // The projection's pixel model sets the limit: the last row can scroll fully into view
     // and no further, even when the card is not a whole number of rows tall.
-    let max_offset = VirtualListModel {
+    let model = VirtualListModel {
         row_count: filtered_network_count(network, &snapshot.network_query),
         row_height: NETWORK_ROW_PITCH,
         viewport_height: network_viewport_height(network),
+        scroll_offset: snapshot.network_scroll_offset,
+    };
+    let max_offset = VirtualListModel {
         scroll_offset: u32::MAX,
+        ..model
     }
     .clamped_offset();
-    let row = (snapshot.network_scroll_offset / NETWORK_ROW_PITCH) as usize;
+    // A rescan can shrink the list under a stored offset past its end. Step from the offset the
+    // user sees, so the first notch moves the list instead of being spent on the stale position.
+    let row = (model.clamped_offset() / NETWORK_ROW_PITCH) as usize;
     let next = if dy > 0.0 {
         row.saturating_add(1)
     } else {
@@ -373,5 +377,22 @@ mod row_tests {
             scroll_network_rows(&mut snapshot, -1.0);
         }
         assert_eq!(snapshot.network_scroll_offset, 0);
+    }
+
+    #[test]
+    fn first_notch_after_a_rescan_shrinks_the_list_moves_the_visible_rows() {
+        let mut snapshot = QuickControlSnapshot::new(Default::default());
+        let network = &mut std::rc::Rc::make_mut(&mut snapshot.system).network;
+        network.access_points = (0..9)
+            .map(|i| flamewm_api::system::NetworkAccessPointSnapshot {
+                path: format!("/ap/{i}"),
+                ssid: format!("Network {i}"),
+                ..Default::default()
+            })
+            .collect();
+        // 9 rows are 450px; the 336px card clamps the offset to 114. The stored 264 is stale.
+        snapshot.network_scroll_offset = 264;
+        scroll_network_rows(&mut snapshot, -1.0);
+        assert_eq!(snapshot.network_scroll_offset, 50);
     }
 }

@@ -600,16 +600,10 @@ impl Watcher {
         // would then republish identical content: a second revision bump and
         // `on_change` for no observable change, which `commit` avoids by
         // reporting no-ops. Paths are unique in both indexes, so equality of
-        // the path-sorted entries (plus `truncated`; `doc_paths` was just
+        // the path-keyed rows (plus `truncated`; `doc_paths` was just
         // copied from the current index) is content equality, whatever the
-        // walk order. Neither side is path-sorted to begin with (walk is
-        // breadth-first over `read_dir` order; `upsert` appends and removals
-        // `swap_remove`), so the sort is not redundant — but stability is:
-        // unique keys make the unstable order identical, without merge
-        // sort's auxiliary buffer. The cost is two sorts of at most
-        // `MAX_ENTRIES` path references, paid only here — a deferred
-        // overflow rebuild, coalesced by `OVERFLOW_REBUILD_COALESCE` and
-        // already dominated by the fresh walk and watch diff above.
+        // walk order. `Index::same_content` walks both path-ordered maps in
+        // lockstep, so the check copies and sorts nothing under the read lock.
         // Entries and watches need no such guard: `upsert` is
         // keyed by path, the rebuild replaces the whole index, and watches
         // were synced above by pathname and inode.
@@ -617,14 +611,7 @@ impl Watcher {
             let current = shared.read();
             current.truncated == fresh.truncated
                 && current.doc_paths == fresh.doc_paths
-                && current.entries.len() == fresh.entries.len()
-                && {
-                    let mut old: Vec<&Entry> = current.entries.iter().collect();
-                    let mut new: Vec<&Entry> = fresh.entries.iter().collect();
-                    old.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-                    new.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-                    old == new
-                }
+                && current.same_content(&fresh)
         };
         if unchanged {
             return false;

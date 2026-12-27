@@ -152,6 +152,7 @@ impl ShellSurfaces {
             start_motion: false,
             popup_slide: None,
             native_verified: std::cell::Cell::new(None),
+            sync_memo: None,
         })
     }
 
@@ -181,6 +182,15 @@ impl ShellSurfaces {
         self.start_flyout_shown = false;
         self.start_rect = None;
         Ok(())
+    }
+
+    /// Unmaps the task menu at once, skipping any slide-out, before its content is replaced by the
+    /// next menu. A menu that is still sliding out would otherwise show the new content mid-slide.
+    pub fn unmap_task_menu_now(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), flamewm_ui_x11::UiBackendError> {
+        runtime.hide_now(self.task_menu)
     }
 
     /// Close only the context-menu surface; the control owner decides whether an underlying

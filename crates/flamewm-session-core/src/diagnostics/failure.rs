@@ -21,6 +21,7 @@ use crate::{ChildExit, ProcessSupervisorPolicy, SupervisorDecision, SupervisorPo
 pub use flamewm_api::failure_record::{
     BlastRadius, FailureCode, FailureRecord, format_startup_failure, unix_seconds_now,
 };
+use flamewm_api::log_cap::generation_path;
 
 /// One startup stage's monotonic timestamp, in milliseconds from the session clock origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,18 +92,20 @@ impl StageTimingTable {
 
 /// Append one failure record to a log file, creating the file (and its parent directory) if
 /// needed. The session log path comes from [`super::session_log_path`]. When the log has reached
-/// [`super::LOG_ROTATE_BYTES`], the current file is rotated to `<name>.1` first (older generations
-/// shift up and are capped), so this record starts a fresh bounded log. Failure to write
-/// is returned to the caller, never raised as a panic.
+/// [`super::LOG_ROTATE_BYTES`] it is capped in place first ([`truncate_if_full`]), so this record
+/// starts a fresh bounded log without moving the file away from the writers that still hold it.
+/// Failure to write is returned to the caller, never raised as a panic.
 pub fn append_record(path: &Path, record: &FailureRecord) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    rotate_if_oversized(path)?;
     let mut file = open_log_no_follow(path)?;
-    writeln!(file, "{}", record.to_log_line())
+    // A failed cap must not drop the record, so its error is reported only after the write.
+    let capped = truncate_if_full(path, &file, super::LOG_ROTATE_BYTES);
+    writeln!(file, "{}", record.to_log_line())?;
+    capped.map(|_| ())
 }
 
 /// Opens the log for append and refuses to follow a symlink at its final component. The `/tmp`
@@ -148,15 +151,123 @@ pub fn open_log_no_follow(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-/// Rotate `path` once it has reached the size cap: `.1` takes the full file and older generations
-/// shift up, keeping [`flamewm_api::log_cap::KEEP_GENERATIONS`] of them. A missing file means
-/// there is nothing to rotate.
-fn rotate_if_oversized(path: &Path) -> io::Result<()> {
-    let len = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-    if len < super::LOG_ROTATE_BYTES {
-        return Ok(());
+/// Caps a log that other writers hold open, once it has reached `cap` bytes. The file is copied to
+/// `<path>.1` and `live` is then truncated in place; older generations move one step up first
+/// (`KEEP_GENERATIONS` are kept). A rename would leave the session and its children appending to the
+/// rotated inode, uncapped, for the rest of the session. Writers open the log for append, so after the
+/// truncate their next write lands at offset 0 and no sparse hole is left. Lines written between the
+/// copy and the truncate are lost; that keeps the cap hard. `live` must be the open handle for `path`.
+/// When `path` no longer names that file, nothing is moved, copied or truncated, and the result is
+/// `false`. Rotations of one log take turns on an exclusive `flock` of `live`; the size is checked
+/// again under the lock, so a process that waited on a rotation another process already finished
+/// does not shift the generations a second time.
+///
+/// # Errors
+/// Returns the first error of the lock, the copy, the shift or the truncate. A copy that fails
+/// removes its staged file and leaves every generation and `live` as they were.
+pub fn truncate_if_full(path: &Path, live: &fs::File, cap: u64) -> io::Result<bool> {
+    if live.metadata()?.len() < cap {
+        return Ok(false);
     }
-    flamewm_api::log_cap::rotate_generations(path, flamewm_api::log_cap::KEEP_GENERATIONS)
+    live.lock()?;
+    let rotated = rotate_locked(path, live, cap);
+    let _ = live.unlock();
+    rotated
+}
+
+/// The rotation itself, run while the caller holds the lock on `live`.
+fn rotate_locked(path: &Path, live: &fs::File, cap: u64) -> io::Result<bool> {
+    if live.metadata()?.len() < cap {
+        return Ok(false);
+    }
+    let mut source = open_log_for_copy(path)?;
+    if !same_file(&source, live)? {
+        return Ok(false);
+    }
+    // The copy is staged under its own name and only becomes `.1` after the older generations have
+    // shifted, so a copy that fails (a full disk, say) destroys no generation and no log line.
+    let staged = staging_path(path);
+    if let Err(error) = copy_to_staged(&mut source, &staged) {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+    let moved = shift_generations(path, flamewm_api::log_cap::KEEP_GENERATIONS)
+        .and_then(|()| fs::rename(&staged, generation_path(path, 1)));
+    if let Err(error) = moved {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+    live.set_len(0)?;
+    Ok(true)
+}
+
+/// Writes a private copy of `source` to `staged`. A stale file left there by an interrupted rotation
+/// is replaced first; the lock held by the caller keeps other rotators away from that name.
+fn copy_to_staged(source: &mut fs::File, staged: &Path) -> io::Result<()> {
+    if let Err(error) = fs::remove_file(staged)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    let mut copy = create_private_file(staged)?;
+    io::copy(source, &mut copy)?;
+    Ok(())
+}
+
+/// `<path>.tmp`: where a rotation stages its copy before the copy becomes generation 1.
+fn staging_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+/// Moves each generation of `path` one step older and drops the oldest, so `.1` is free. Missing
+/// generations are skipped. A rename moves a planted link as a link; nothing is followed.
+fn shift_generations(path: &Path, keep: u32) -> io::Result<()> {
+    let missing_ok = |result: io::Result<()>| match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    missing_ok(fs::remove_file(generation_path(path, keep)))?;
+    for n in (1..keep).rev() {
+        missing_ok(fs::rename(
+            generation_path(path, n),
+            generation_path(path, n + 1),
+        ))?;
+    }
+    Ok(())
+}
+
+/// Read handle for the copy. A symlink at the final component is refused, as it is for appends.
+fn open_log_for_copy(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(flamewm_api::safe_config::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Creates the generation exclusively, so a symlink planted at its name is never followed. The new
+/// file is private to its owner, as the log is.
+fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Whether two open files refer to the same inode.
+fn same_file(a: &fs::File, b: &fs::File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (a, b) = (a.metadata()?, b.metadata()?);
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
 }
 
 thread_local! {
@@ -530,6 +641,95 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).expect("fresh log"),
             format!("{}\n", record.to_log_line())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A writer that opened the log before the cap keeps appending to the live file afterwards. A
+    /// rename-based rotation would send those writes to the generation instead.
+    #[cfg(unix)]
+    #[test]
+    fn truncate_if_full_keeps_an_open_writer_on_the_live_file() {
+        use std::io::Write as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-truncate-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let path = dir.join("session.log");
+        let mut live = open_log_no_follow(&path).expect("open live log");
+        live.write_all(&[b'x'; 64]).expect("fill to the cap");
+        std::fs::write(super::super::rotated_log_path(&path), "older\n").expect("old generation");
+
+        assert!(truncate_if_full(&path, &live, 64).expect("cap the full log"));
+        assert_eq!(std::fs::metadata(&path).expect("live log").len(), 0);
+        assert_eq!(
+            std::fs::read_to_string(format!("{}.2", path.display())).expect("shifted generation"),
+            "older\n"
+        );
+        assert_eq!(
+            std::fs::metadata(super::super::rotated_log_path(&path))
+                .expect("generation")
+                .len(),
+            64
+        );
+        writeln!(live, "after").expect("append through the old handle");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("live text"),
+            "after\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncate_if_full_leaves_a_log_under_the_cap_alone() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-truncate-small-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let path = dir.join("session.log");
+        std::fs::write(&path, "short\n").expect("seed a small log");
+        let live = open_log_no_follow(&path).expect("open live log");
+
+        assert!(!truncate_if_full(&path, &live, 1024).expect("check the small log"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("live text"),
+            "short\n"
+        );
+        assert!(!super::super::rotated_log_path(&path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink planted at the generation name is replaced, and its target is never written.
+    #[cfg(unix)]
+    #[test]
+    fn truncate_if_full_does_not_write_through_a_planted_generation_symlink() {
+        use std::io::Write as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-truncate-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep\n").expect("victim file");
+        let path = dir.join("session.log");
+        let generation = super::super::rotated_log_path(&path);
+        std::os::unix::fs::symlink(&victim, &generation).expect("planted symlink");
+        let mut live = open_log_no_follow(&path).expect("open live log");
+        live.write_all(&[b'x'; 64]).expect("fill to the cap");
+
+        assert!(truncate_if_full(&path, &live, 64).expect("cap the full log"));
+        assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep\n");
+        assert!(
+            !std::fs::symlink_metadata(&generation)
+                .expect("generation")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::metadata(&generation).expect("generation").len(),
+            64
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

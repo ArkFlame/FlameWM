@@ -95,12 +95,11 @@ static REPORTED_STAGES: AtomicU16 = AtomicU16::new(0);
 /// Longest `detail` field; longer messages are cut instead of dumping state.
 pub(crate) const MAX_DETAIL: usize = 64;
 
-/// How long a presented session may go without `XWayland` becoming ready before it gives the VT back.
-///
-/// Ordered after the tty backend's 8 s first-frame deadline (a failed flip reports first) and before
-/// the session wrapper's 25 s readiness timeout, so this compositor-side gate is the one that names
-/// the failure instead of a wrapper kill.
-pub(crate) const CONTENT_DEADLINE_MS: u64 = 15_000;
+/// How long a presented session may go without `XWayland` becoming ready before the compositor logs it as
+/// slow (`stage=xwayland status=fail detail=slow_no_desktop,continuing`). It never stops the session: a slow
+/// start on a loaded machine is still a start, and a truly stuck loop is the freeze watchdog's case.
+/// Sized well above a slow `XWayland` start (27 s observed on a thrashing machine).
+pub(crate) const CONTENT_DEADLINE_MS: u64 = 90_000;
 
 /// Start instant of this process, for the `t=` field of every stage line. A stage that takes seconds
 /// (DRM master, libinput, EGL, `XWayland`) is then visible in the log and in the session wrapper's

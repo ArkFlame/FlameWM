@@ -15,10 +15,12 @@ impl ShellLoop {
             if !raw_press_is_outside_quick_popups(observation.child_window_title.as_deref()) {
                 continue;
             }
-            self.dismiss_latch = Some(DismissLatch {
-                group: quick_popup_group(kind),
-                at: Instant::now(),
-            });
+            self.popup_machine.handle(
+                PopupEvent::Dismissed {
+                    group: Some(quick_popup_group(kind)),
+                },
+                Instant::now(),
+            );
             self.close_quick_control_nonfatal();
         }
     }
@@ -267,12 +269,13 @@ impl ShellLoop {
                         const MAX_SECRET_CHARS: usize = 1024;
                         let room =
                             MAX_SECRET_CHARS.saturating_sub(self.network_secret.chars().count());
-                        let clean: String = value
+                        let mut clean: String = value
                             .chars()
                             .filter(|c| !c.is_control())
                             .take(room)
                             .collect();
                         self.network_secret.push_str(&clean);
+                        flamewm_api::system::wipe_secret_string(&mut clean);
                     }
                     _ => {}
                 }
@@ -452,7 +455,8 @@ impl ShellLoop {
         );
         if event.action.phase == ActionPhase::Release
             && event.action.inside
-            && latch_consumes_opener(&mut self.dismiss_latch, action, Instant::now())
+            && self.popup_machine.handle(PopupEvent::OpenerRelease { action }, Instant::now())
+                == PopupOutcome::Consumed
         {
             return Ok(());
         }
@@ -461,10 +465,9 @@ impl ShellLoop {
             // Toggle-closed and close share the same teardown; the early
             // return is what prevents the same-turn OpenPopover reopen.
             OutsideReleaseDecision::Close | OutsideReleaseDecision::ToggleTrayVolumeClosed => {
-                self.dismiss_latch = self.open_popup_group().map(|group| DismissLatch {
-                    group,
-                    at: Instant::now(),
-                });
+                let group = self.open_popup_group();
+                self.popup_machine
+                    .handle(PopupEvent::Dismissed { group }, Instant::now());
                 self.shell.dispatch("popover.close");
                 // C04: geometry-invalidating or menu-opening paths also drop
                 // any helper popup on the same turn (nonfatal, loop survives).
@@ -567,13 +570,20 @@ impl ShellLoop {
         {
             let payload = event.action.text.as_deref().unwrap_or_default();
             if let Some((modifiers, key)) = flamewm_shell::launcher::parse_typed_key(payload) {
-                // KDE rail: Right/Enter opens the flyout, Left returns to the closed rail.
+                // KDE rail: Right opens the selected category and moves into its flyout. Left
+                // leaves the flyout for the rail first; on the rail it closes the flyout.
                 if key == "Right" {
-                    self.open_start_flyout(runtime)?;
+                    if !self.start_in_flyout_selection() {
+                        self.enter_start_flyout(runtime)?;
+                    }
                     return Ok(());
                 }
                 if key == "Left" {
-                    self.close_start_flyout(runtime)?;
+                    if self.start_in_flyout_selection() {
+                        self.leave_start_flyout_selection(runtime)?;
+                    } else {
+                        self.close_start_flyout(runtime)?;
+                    }
                     return Ok(());
                 }
                 if key == "Space" || key == "space" {
@@ -596,12 +606,18 @@ impl ShellLoop {
                         self.apply_controls(runtime)?;
                         return Ok(());
                     }
+                    let on_rail = !self.start_in_flyout_selection()
+                        && self.start_query.trim().is_empty()
+                        && self.start_model.view
+                            == flamewm_shell_core::start_menu::StartView::Categories;
                     if start_enter_opens_flyout(
                         self.start_category,
                         &self.start_query,
                         self.start_model.view,
-                    ) {
-                        self.open_start_flyout(runtime)?;
+                    ) || on_rail
+                    {
+                        // Enter on the rail is Right: open the category and move into it.
+                        self.enter_start_flyout(runtime)?;
                     } else {
                         self.launch_start_slot(
                             runtime,
@@ -612,7 +628,8 @@ impl ShellLoop {
                 }
                 if key == "Tab" || key == "ISO_Left_Tab" {
                     let backwards = key == "ISO_Left_Tab"
-                        || modifiers.split('+').any(|modifier| modifier == "Shift");
+                        || flamewm_api::chord::chord_tokens(modifiers)
+                            .any(|modifier| modifier == "Shift");
                     self.move_start_selection(runtime, if backwards { -1 } else { 1 })?;
                     return Ok(());
                 }

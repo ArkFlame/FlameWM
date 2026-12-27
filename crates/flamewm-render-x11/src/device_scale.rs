@@ -10,16 +10,21 @@ use std::os::raw::{c_int, c_long, c_ulong, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::xlib::{Atom, Display, XDefaultScreen, XFree, XInternAtom, XRootWindow};
+use crate::xlib::{Atom, Display, Window, XDefaultScreen, XEvent, XFree, XRootWindow};
 use crate::xlib_ext::XGetWindowProperty;
 
 /// The compositor publishes the scale in thousandths of a unit.
 const UNIT: u32 = 1000;
 const SUCCESS: c_int = 0;
 const FALSE: c_int = 0;
-const ONLY_IF_EXISTS: c_int = 1;
 /// Predefined `XA_CARDINAL` atom.
 const XA_CARDINAL: Atom = 6;
+const PROPERTY_NOTIFY: c_int = 28;
+/// `PropertyChangeMask` (`1L << 22`).
+const PROPERTY_CHANGE_MASK: c_long = 1 << 22;
+/// Root-watch claim of this module. Scene claims count up from 1 (`new_root_claim`), so the top id
+/// never collides with them.
+const WATCH_CLAIM: u64 = u64::MAX;
 
 static DEVICE_SCALE_THOUSANDTHS: AtomicU32 = AtomicU32::new(UNIT);
 
@@ -61,8 +66,7 @@ pub unsafe fn refresh(display: *mut Display) {
 /// # Safety
 /// `display` must be a live Xlib display connection.
 unsafe fn read_thousandths(display: *mut Display) -> Option<u32> {
-    let name = c"_FLAMEWM_DEVICE_SCALE";
-    let atom = unsafe { XInternAtom(display, name.as_ptr(), ONLY_IF_EXISTS) };
+    let atom = crate::app::intern_cached(display, "_FLAMEWM_DEVICE_SCALE", true);
     if atom == 0 {
         return None;
     }
@@ -104,6 +108,60 @@ unsafe fn read_thousandths(display: *mut Display) -> Option<u32> {
         unsafe { XFree(data.cast::<c_void>()) };
     }
     value
+}
+
+/// Selects `PropertyChange` on the root for this process, so a republished device scale arrives as
+/// a `PropertyNotify` (see [`is_scale_event`]). The union of masks shared with the other root
+/// claims is what gets selected.
+///
+/// # Safety
+/// `display` must be a live Xlib display connection.
+pub unsafe fn watch(display: *mut Display) {
+    // SAFETY: `display` is live per the caller contract.
+    let root = unsafe { XRootWindow(display, XDefaultScreen(display)) };
+    unsafe {
+        crate::app::live_backdrop::set_root_claim(display, root, WATCH_CLAIM, PROPERTY_CHANGE_MASK)
+    };
+}
+
+/// Drops the claim made by [`watch`]. Call before the display closes.
+///
+/// # Safety
+/// `display` must be a live Xlib display connection.
+pub unsafe fn unwatch(display: *mut Display) {
+    // SAFETY: `display` is live per the caller contract.
+    let root = unsafe { XRootWindow(display, XDefaultScreen(display)) };
+    unsafe { crate::app::live_backdrop::release_root_claim(display, root, WATCH_CLAIM) };
+}
+
+/// Leading fields of `XPropertyEvent`, which every `PropertyNotify` shares. Read through a pointer
+/// so `XEvent` needs no new union member. Field types match Xlib's on both LP64 and ILP32.
+#[repr(C)]
+#[allow(dead_code)]
+struct PropertyPrefix {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: Window,
+    atom: Atom,
+}
+
+/// Whether `event` is a `PropertyNotify` for `_FLAMEWM_DEVICE_SCALE` on the root of `display`.
+///
+/// # Safety
+/// `display` must be live and `event` a complete event read from it.
+pub unsafe fn is_scale_event(display: *mut Display, event: &XEvent) -> bool {
+    // SAFETY: `type_` is the first member of every `XEvent` variant.
+    if unsafe { event.type_ } != PROPERTY_NOTIFY {
+        return false;
+    }
+    // SAFETY: a PropertyNotify event is laid out as `PropertyPrefix` at the start of the union.
+    let note = unsafe { &*(event as *const XEvent).cast::<PropertyPrefix>() };
+    // SAFETY: `display` is live per the caller contract.
+    let root = unsafe { XRootWindow(display, XDefaultScreen(display)) };
+    let atom = crate::app::intern_cached(display, "_FLAMEWM_DEVICE_SCALE", true);
+    atom != 0 && note.window == root && note.atom == atom
 }
 
 fn scale(value: i32, factor: f64) -> i32 {

@@ -229,8 +229,11 @@ fn unreadable_dir_degrades_to_defaults_with_one_notice() {
     assert_eq!(notice.matches("flamewm:").count(), 1, "{notice}");
     assert!(!notice.contains('\n'), "{notice}");
     assert!(notice.contains("using defaults"), "{notice}");
-    if notice.contains("unreadable") {
-        assert!(notice.contains("preservation failed"), "{notice}");
+    if notice.contains("could not be read") {
+        assert!(notice.contains("(I/O error)"), "{notice}");
+        assert!(notice.contains("not quarantined"), "{notice}");
+        assert!(notice.contains("saving is refused"), "{notice}");
+        assert!(path.exists(), "{notice}");
     } else {
         assert!(notice.contains("unparsable"), "{notice}");
     }

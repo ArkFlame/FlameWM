@@ -236,6 +236,10 @@ impl X11App {
     }
 
     pub(crate) unsafe fn present_scene(&mut self) -> Result<(), String> {
+        // The first presentation maps the window, so its span is the window's first paint.
+        let _first_paint = self
+            .initial_map_pending
+            .then(|| flamewm_profiler::start("x11.first_paint"));
         self.reset_gc_clip();
         {
             let _copy_guard = flamewm_profiler::start("render.copy");

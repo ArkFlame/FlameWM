@@ -92,7 +92,16 @@ pub fn blur_rgba(pixels: &mut [u8], width: u32, height: u32, radius: f32) {
     }
     let result = CPU.with(|cpu| cpu.borrow_mut().blur_rgba(pixels, width, height, radius));
     if let Err(error) = result {
-        eprintln!("flamewm-render-x11: backdrop blur skipped: {error}");
+        // Runs once per blurred backdrop per frame: a persistent failure prints once per reason.
+        static BLUR_SKIPPED: std::sync::Mutex<flamewm_api::repeat_log::RepeatLog> =
+            std::sync::Mutex::new(flamewm_api::repeat_log::RepeatLog::new());
+        let fresh = BLUR_SKIPPED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .should_emit(&error);
+        if fresh {
+            eprintln!("flamewm-render-x11: backdrop blur skipped: {error}");
+        }
     }
 }
 

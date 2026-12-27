@@ -1,4 +1,6 @@
 use super::*;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) const SESSION_SUPERVISOR_PID: &str = "FLAMEWM_SESSION_SUPERVISOR_PID";
 pub(super) const SESSION_LOGOUT_OWNER: &str = "FLAMEWM_SESSION_LOGOUT_OWNER";
@@ -31,11 +33,20 @@ pub fn request_session_logout() {
 
 /// Record the requested logout for the session wrapper. Best effort: a missing or unwritable
 /// marker never blocks the logout itself.
+///
+/// The wrapper's directory is private to this uid. The file is created exclusively (`O_CREAT|O_EXCL`,
+/// which also refuses a symlink at the final path component) with mode 0600. An existing marker is
+/// left as it is, which matches the wrapper's reader: it accepts only a regular file, not a symlink.
 pub(super) fn record_logout_marker(marker: Option<&OsStr>) {
     let Some(marker) = marker.filter(|marker| !marker.is_empty()) else {
         return;
     };
-    let _ = std::fs::write(marker, b"logout\n");
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)
+        .and_then(|mut file| file.write_all(b"logout\n"));
 }
 
 pub fn take_session_logout_request() -> bool {
@@ -132,5 +143,23 @@ mod session_logout_tests {
         let _ = std::fs::remove_file(&marker);
         record_logout_marker(None);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn logout_marker_is_never_written_through_a_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-x11-logout-link-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target");
+        let marker = dir.join("marker");
+        std::fs::write(&target, b"keep\n").unwrap();
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        record_logout_marker(Some(marker.as_os_str()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -14,7 +14,7 @@ pub fn taskbar_backdrop_percents(snapshot: &SettingsSnapshot) -> (u8, u8) {
 #[must_use]
 pub fn dock_backdrop_percents(snapshot: &SettingsSnapshot) -> (u8, u8) {
     if flamewm_api::settings_groups::dock_surface_custom(snapshot) {
-        let effective = flamewm_api::settings_groups::dock_effective_snapshot(snapshot);
+        let effective = flamewm_api::settings_groups::dock_effective_snapshot_cow(snapshot);
         flamewm_ui_core::glass::window_backdrop_material(
             &effective,
             percent_setting(&effective, "surfaceOpacity", DEFAULT_SURFACE_OPACITY),

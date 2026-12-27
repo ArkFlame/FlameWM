@@ -3,13 +3,14 @@
 //! Fixed-size static registry keyed by `&'static str` labels. Steady-state
 //! `start`/`stop` performs no allocation and spawns no thread.
 
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{PoisonError, RwLock};
+
+use crate::slots::{LabelCache, OVERFLOW_LABEL, cached_slot, claim};
 
 pub(crate) const MAX_SPANS: usize = 128;
 /// Reserved bucket for labels that arrive after the registry is full. Never claimed by a real label.
 const OVERFLOW_SLOT: usize = MAX_SPANS - 1;
-const OVERFLOW_LABEL: &str = "profiler.overflow";
 const MAX_DEPTH: usize = 32;
 
 /// Fixed wall-time histogram buckets (inclusive upper bounds, ns).
@@ -86,59 +87,24 @@ thread_local! {
     /// Resolved label -> slot pairs for this thread. The registry scan below is
     /// 128 lock reads and spans start many times per frame, so each label
     /// resolves once per thread and every later start compares one pointer.
-    static LABEL_SLOTS: std::cell::RefCell<Vec<(&'static str, usize)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static LABEL_SLOTS: LabelCache = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Resolve a static label to a registry slot, claiming an empty slot once.
 pub(crate) fn slot_for(label: &'static str) -> usize {
-    let cached = LABEL_SLOTS.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(cached, _)| cached.as_ptr() == label.as_ptr() && cached.len() == label.len())
-            .map(|(_, idx)| *idx)
-    });
-    if let Some(idx) = cached {
-        return idx;
-    }
-    let idx = resolve_slot(label);
-    LABEL_SLOTS.with(|cache| cache.borrow_mut().push((label, idx)));
-    idx
+    cached_slot(&LABEL_SLOTS, label, resolve_slot)
 }
 
+/// Real labels only ever claim `0..OVERFLOW_SLOT`; labels past that are counted in the reserved
+/// overflow bucket, so the timings never land under a real label's name.
 fn resolve_slot(label: &'static str) -> usize {
-    resolve_in(&SLOTS, label)
-}
-
-/// Finds or claims the slot for `label`. Real labels only ever claim `0..OVERFLOW_SLOT`; once
-/// those are full, the label is counted in the reserved overflow bucket, which keeps its fixed
-/// label, so the timings never land under a real label's name.
-fn resolve_in(slots: &[SpanSlot], label: &'static str) -> usize {
-    let claimable = &slots[..OVERFLOW_SLOT];
-    for (i, slot) in claimable.iter().enumerate() {
-        if crate::read_label(&slot.label) == Some(label) {
-            return i;
-        }
-    }
-    for (i, slot) in claimable.iter().enumerate() {
-        let mut guard = slot.label.write().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(label);
-            return i;
-        }
-        if *guard == Some(label) {
-            return i;
-        }
-    }
-    let mut guard = slots[OVERFLOW_SLOT]
-        .label
-        .write()
-        .unwrap_or_else(PoisonError::into_inner);
-    if guard.is_none() {
-        *guard = Some(OVERFLOW_LABEL);
-    }
-    OVERFLOW_SLOT
+    claim(
+        &SLOTS,
+        |slot| &slot.label,
+        OVERFLOW_SLOT,
+        OVERFLOW_LABEL,
+        label,
+    )
 }
 
 fn hist_bucket(wall_inclusive_ns: u64) -> usize {
@@ -642,19 +608,25 @@ mod overflow_tests {
     #[test]
     fn full_registry_sends_new_labels_to_the_reserved_bucket() {
         let slots: Vec<SpanSlot> = (0..MAX_SPANS).map(|_| SpanSlot::new()).collect();
+        let resolve = |label: &'static str| {
+            claim(
+                &slots,
+                |slot| &slot.label,
+                OVERFLOW_SLOT,
+                OVERFLOW_LABEL,
+                label,
+            )
+        };
         for n in 0..OVERFLOW_SLOT {
             let label: &'static str = Box::leak(format!("t_overflow_fill_{n}").into_boxed_str());
-            assert_eq!(resolve_in(&slots, label), n);
+            assert_eq!(resolve(label), n);
         }
         let label_of = |i: usize| *slots[i].label.read().unwrap();
         assert_eq!(label_of(OVERFLOW_SLOT), None);
-        assert_eq!(resolve_in(&slots, "t_overflow_dropped"), OVERFLOW_SLOT);
-        assert_eq!(
-            resolve_in(&slots, "t_overflow_dropped_again"),
-            OVERFLOW_SLOT
-        );
+        assert_eq!(resolve("t_overflow_dropped"), OVERFLOW_SLOT);
+        assert_eq!(resolve("t_overflow_dropped_again"), OVERFLOW_SLOT);
         assert_eq!(label_of(OVERFLOW_SLOT), Some(OVERFLOW_LABEL));
         assert_eq!(label_of(OVERFLOW_SLOT - 1), Some("t_overflow_fill_126"));
-        assert_eq!(resolve_in(&slots, "t_overflow_fill_0"), 0);
+        assert_eq!(resolve("t_overflow_fill_0"), 0);
     }
 }

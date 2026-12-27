@@ -1,6 +1,59 @@
 //! Pure timing and geometry for the explorer list: the sub-row scroll glide, resize coalescing,
 //! and scrollbar thumb maths. No UI or clock reads happen here; callers pass `Instant`s in.
+use crate::ROW_SLOTS;
+use std::ops::Range;
 use std::time::{Duration, Instant};
+
+/// Rows drawn past each edge of the window (counted in list rows, never items). Their text, icons and
+/// thumbnails are prepared before they scroll in. A wheel notch moves three rows, so one notch reveals
+/// only rows that are already complete.
+pub const OVERSCAN_ROWS: usize = 3;
+
+/// Most rows the window can show: every DOM slot except the overscan band on both sides.
+#[must_use]
+pub const fn max_window_rows() -> usize {
+    ROW_SLOTS - 2 * OVERSCAN_ROWS
+}
+
+/// DOM slots that hold a painted row for a window of `rows`: the window plus the overscan band on both sides.
+#[must_use]
+pub fn painted_slots(rows: usize) -> usize {
+    (rows + 2 * OVERSCAN_ROWS).min(ROW_SLOTS)
+}
+
+/// Listing rows (`start..end`) that the painted slots show for the window at `origin`, clipped to `total`.
+#[must_use]
+pub fn overscan_range(origin: usize, rows: usize, total: usize) -> Range<usize> {
+    let end = origin
+        .saturating_add(rows)
+        .saturating_add(OVERSCAN_ROWS)
+        .min(total);
+    let start = origin.saturating_sub(OVERSCAN_ROWS).min(end);
+    start..end
+}
+
+/// Order in which the list paints its DOM slots. The window comes first, top to bottom. Then the overscan
+/// band nearest the window: the leading side (where the list is moving) before the trailing side. Unused
+/// slots come last. Every slot in `0..ROW_SLOTS` appears exactly once. `direction` < 0 means the list moved up.
+#[must_use]
+pub fn slot_order(rows: usize, direction: isize) -> Vec<usize> {
+    let painted = painted_slots(rows);
+    let lead_end = OVERSCAN_ROWS.min(painted);
+    let visible_end = (OVERSCAN_ROWS + rows).min(painted);
+    let mut order = Vec::with_capacity(ROW_SLOTS);
+    order.extend(lead_end..visible_end);
+    let above = (0..lead_end).rev();
+    let below = visible_end..painted;
+    if direction < 0 {
+        order.extend(above);
+        order.extend(below);
+    } else {
+        order.extend(below);
+        order.extend(above);
+    }
+    order.extend(painted..ROW_SLOTS);
+    order
+}
 
 /// Length of one glide. Every wheel step restarts it from the displayed position, so a burst settles this long after its last step.
 pub const GLIDE_DURATION: Duration = Duration::from_millis(70);
@@ -20,6 +73,8 @@ pub fn max_lead(rows: usize) -> f32 {
 pub struct RowGlide {
     from: f32,
     start: Option<Instant>,
+    /// Sign of the last origin step: -1 up, 1 down, 0 before any step. Decides which overscan band is prepared first.
+    direction: isize,
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -48,8 +103,12 @@ impl RowGlide {
     /// The window origin moved by `step` rows. The rows stay where they are on screen, then glide to rest.
     /// The starting offset is clamped, so repeated steps cannot pile up. A jump of more than `rows` snaps.
     pub fn origin_moved(&mut self, step: isize, now: Instant, rows: usize) {
+        let direction = step.signum();
         if step.unsigned_abs() > rows {
-            *self = Self::default();
+            *self = Self {
+                direction,
+                ..Self::default()
+            };
             return;
         }
         let lead = max_lead(rows);
@@ -57,7 +116,14 @@ impl RowGlide {
         *self = Self {
             from,
             start: Some(now),
+            direction,
         };
+    }
+
+    /// Sign of the last origin step (-1 up, 1 down, 0 none yet). It survives a snap, so the overscan order stays right.
+    #[must_use]
+    pub fn direction(&self) -> isize {
+        self.direction
     }
 }
 
@@ -129,6 +195,77 @@ pub fn drag_origin(track: f32, total: usize, rows: usize, start_origin: usize, d
     let rows_per_px = (total - rows) as f32 / travel;
     let target = start_origin as f32 + dy * rows_per_px;
     target.round().clamp(0.0, (total - rows) as f32) as usize
+}
+
+#[cfg(test)]
+mod overscan_tests {
+    use super::*;
+
+    #[test]
+    fn range_at_the_top_starts_at_row_zero_and_keeps_three_rows_below() {
+        assert_eq!(overscan_range(0, 10, 100), 0..13);
+        assert_eq!(overscan_range(1, 10, 100), 0..14);
+    }
+
+    #[test]
+    fn range_at_the_bottom_ends_at_the_last_row_and_keeps_three_above() {
+        assert_eq!(overscan_range(90, 10, 100), 87..100);
+        // Origin past the end (after a shrinking filter): nothing to draw, and no underflow.
+        assert_eq!(overscan_range(200, 10, 100), 100..100);
+    }
+
+    #[test]
+    fn short_and_empty_listings_are_clipped_on_both_ends() {
+        assert_eq!(overscan_range(0, 10, 5), 0..5);
+        assert_eq!(overscan_range(0, 10, 0), 0..0);
+    }
+
+    #[test]
+    fn middle_window_has_exactly_three_rows_each_side() {
+        assert_eq!(overscan_range(50, 10, 100), 47..63);
+    }
+
+    #[test]
+    fn painted_slots_are_the_window_plus_both_bands_within_the_template() {
+        assert_eq!(painted_slots(1), 1 + 2 * OVERSCAN_ROWS);
+        assert_eq!(painted_slots(10), 16);
+        assert_eq!(painted_slots(max_window_rows()), ROW_SLOTS);
+        assert_eq!(painted_slots(ROW_SLOTS * 2), ROW_SLOTS);
+    }
+
+    #[test]
+    fn largest_window_leaves_exactly_room_for_both_bands() {
+        assert_eq!(max_window_rows() + 2 * OVERSCAN_ROWS, ROW_SLOTS);
+    }
+
+    #[test]
+    fn slot_order_visits_every_slot_exactly_once() {
+        for rows in [1, 2, 10, max_window_rows(), ROW_SLOTS] {
+            for direction in [-1, 0, 1] {
+                let mut order = slot_order(rows, direction);
+                order.sort_unstable();
+                assert_eq!(order, (0..ROW_SLOTS).collect::<Vec<_>>(), "rows {rows}");
+            }
+        }
+    }
+
+    #[test]
+    fn window_comes_first_then_the_leading_band_then_the_trailing_band() {
+        // Four rows: window in slots 3..7. Moving down, the band below (7, 8, 9) leads; moving up, the band above leads.
+        assert_eq!(&slot_order(4, 1)[..10], &[3, 4, 5, 6, 7, 8, 9, 2, 1, 0]);
+        assert_eq!(&slot_order(4, -1)[..10], &[3, 4, 5, 6, 2, 1, 0, 7, 8, 9]);
+    }
+
+    #[test]
+    fn glide_keeps_its_direction_after_a_snap() {
+        let t0 = Instant::now();
+        let mut glide = RowGlide::default();
+        glide.origin_moved(3, t0, 10);
+        assert_eq!(glide.direction(), 1);
+        glide.origin_moved(-25, t0, 10);
+        assert_eq!(glide.direction(), -1);
+        assert_eq!(glide.offset(t0), 0.0);
+    }
 }
 
 #[cfg(test)]

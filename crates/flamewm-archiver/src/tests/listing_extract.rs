@@ -3,7 +3,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::{Scratch, make_tar, make_tar_gz, make_zip};
-use crate::{ArchiveError, CancelToken, Kind, Progress, extract, extract_once, list};
+use crate::{
+    ArchiveError, CancelToken, Kind, Progress, extract, extract_once, list, list_cancellable,
+    visit_cancellable,
+};
 
 #[test]
 fn lists_zip_entries_with_kinds_and_sizes() {
@@ -274,4 +277,61 @@ fn cancelled_extract_keeps_the_entries_it_finished() {
         !dest.join("b.bin").exists(),
         "the unfinished entry is absent"
     );
+}
+
+#[test]
+fn cancelled_listing_returns_cancelled_for_every_streamed_format() {
+    let dir = Scratch::new("cancel-list");
+    let zip = dir.path().join("c.zip");
+    let tgz = dir.path().join("c.tar.gz");
+    make_zip(&zip, &[("a.txt", Some(b"a")), ("b.txt", Some(b"b"))]);
+    make_tar_gz(&tgz, &[("a.txt", b'0', b"a"), ("b.txt", b'0', b"b")]);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    for archive in [&zip, &tgz] {
+        let err = list_cancellable(archive, &cancel).unwrap_err();
+        assert!(matches!(err, ArchiveError::Cancelled), "got {err}");
+    }
+}
+
+#[test]
+fn listing_with_a_live_token_matches_plain_list() {
+    let dir = Scratch::new("live-list");
+    let archive = dir.path().join("live.tar.gz");
+    make_tar_gz(
+        &archive,
+        &[("d", b'5', b""), ("d/x.bin", b'0', b"12345678")],
+    );
+    let live = CancelToken::new();
+    let with_token = list_cancellable(&archive, &live).expect("list");
+    assert_eq!(with_token, list(&archive).expect("plain list"));
+}
+
+/// Cancelling from inside the walk stops it before the next entry: exactly the entries visited
+/// before the cancel are seen, and the walk reports `Cancelled`, not the error the stop surfaced as.
+#[test]
+fn visit_cancelled_mid_walk_stops_before_the_next_entry() {
+    let dir = Scratch::new("cancel-visit");
+    let archive = dir.path().join("walk.tar.gz");
+    make_tar_gz(
+        &archive,
+        &[
+            ("a", b'0', b"1"),
+            ("b", b'0', b"2"),
+            ("c", b'0', b"3"),
+            ("d", b'0', b"4"),
+        ],
+    );
+    let cancel = CancelToken::new();
+    let mut seen = Vec::new();
+    let err = visit_cancellable(&archive, &cancel, |entry, _| {
+        seen.push(entry.path);
+        if seen.len() == 2 {
+            cancel.cancel();
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(matches!(err, ArchiveError::Cancelled), "got {err}");
+    assert_eq!(seen, vec![PathBuf::from("a"), PathBuf::from("b")]);
 }

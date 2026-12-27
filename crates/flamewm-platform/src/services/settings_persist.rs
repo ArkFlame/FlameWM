@@ -2,20 +2,27 @@
 //!
 //! Live settings state is committed in memory by `SettingsService`; this writer only decides when
 //! that text reaches disk. A burst of `schedule` calls (a slider drag) collapses into one atomic
-//! write of the newest text, issued once the burst has been quiet for [`SETTINGS_IDLE_DEBOUNCE`]
-//! or has run for [`SETTINGS_MAX_DEFER`]. The writer thread blocks on its channel while nothing is
-//! pending, so an idle compositor arms no timer and wakes for nothing. A write that keeps failing
-//! retries on a capped exponential backoff (see [`WRITE_RETRY_MAX_DELAY`]) and reports each
-//! distinct failure once, plus one line when it recovers.
+//! write of the newest state, issued once the burst has been quiet for [`SETTINGS_IDLE_DEBOUNCE`]
+//! or has run for [`SETTINGS_MAX_DEFER`]. The write deadlines are due times on the shared
+//! `flamewm_api::disk_io` worker, so this module starts no thread of its own and an idle compositor
+//! wakes for nothing. A write that keeps failing retries on a capped exponential backoff (see
+//! [`WRITE_RETRY_MAX_DELAY`]) and reports each distinct failure once, plus one line when it recovers.
 //!
-//! Every write goes through this one thread in submission order, so a synchronous `write_now`
-//! always supersedes any older pending text and a stale debounced write can never land last.
+//! Writes are serialized by one sink lock, and each write takes the newest pending state under it,
+//! so a stale debounced write can never land after a newer one. A `write_now` that lands supersedes
+//! older pending state; one that fails keeps it for the retry, because callers commit a change in
+//! memory only after its write succeeds, so the file must keep matching the older text. [`flush`]
+//! writes pending state on the caller's thread and returns its outcome, which is how logout makes
+//! the settings durable.
+//!
+//! [`flush`]: SettingsWriter::flush
 
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use flamewm_api::disk_io::{self, Job};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
 use crate::settings::ProductSettings;
@@ -36,11 +43,13 @@ pub enum PersistPayload {
     Text(String),
 }
 
-/// Pause before the first retry of a failed debounced write. Each further consecutive failure
-/// doubles it, up to [`WRITE_RETRY_MAX_DELAY`].
+/// Pause before the first retry of a failed write. Each further consecutive failure doubles it,
+/// up to [`WRITE_RETRY_MAX_DELAY`].
 const WRITE_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Longest pause between retries while a write keeps failing (read-only home, full disk).
 const WRITE_RETRY_MAX_DELAY: Duration = Duration::from_secs(300);
+/// Owner label for `disk_io` jobs, used in its failure logs.
+const OWNER: &str = "settings";
 
 /// Pause before retry number `failures` (1 for the first failure in a row).
 fn retry_delay(failures: u32) -> Duration {
@@ -51,28 +60,129 @@ fn retry_delay(failures: u32) -> Duration {
 }
 
 /// Writes one line to stderr. Best-effort: `eprintln!` would panic on a closed stderr and kill
-/// the writer thread.
+/// the worker.
 fn report_line(line: &str) {
     let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{line}\n"));
 }
 
 type Sink = Box<dyn FnMut(PersistPayload) -> FlameResult<()> + Send>;
 
-enum Command {
-    /// Newest live state; written after the debounce window unless superseded.
-    Schedule(Arc<Mutex<Option<PersistPayload>>>),
-    /// Write this state now (superseding pending state) and reply with the outcome.
-    WriteNow(PersistPayload, Sender<FlameResult<()>>),
-    /// Write pending text now and reply with the outcome of that write or of an earlier
-    /// background failure that has not been reported yet.
-    Flush(Sender<FlameResult<()>>),
+/// Debounce windows of one writer.
+#[derive(Debug, Clone, Copy)]
+struct Windows {
+    idle: Duration,
+    max_defer: Duration,
 }
 
-/// Owns the settings-writer thread. Dropping it flushes pending text and joins the thread.
+struct State {
+    /// Newest state not yet written.
+    pending: Option<PersistPayload>,
+    /// When the current burst's first change arrived, or when the pending retry was set.
+    first_pending: Instant,
+    /// When the pending state last changed.
+    last_scheduled: Instant,
+    /// Consecutive failed writes; sets the pause before the next retry.
+    failures: u32,
+    /// Background failure that no caller has received yet.
+    background_error: Option<String>,
+}
+
+impl State {
+    /// When the pending state is due: quiet for `idle` since its last change, or `max_defer` since
+    /// its first.
+    fn deadline(&self, windows: Windows) -> Instant {
+        (self.last_scheduled + windows.idle).min(self.first_pending + windows.max_defer)
+    }
+
+    /// Records a failed write of `payload` and returns when to try again. The payload is kept only
+    /// when nothing newer is pending: a newer state is already armed and must not be replaced.
+    fn keep_for_retry(&mut self, payload: PersistPayload, windows: Windows) -> Instant {
+        self.failures = self.failures.saturating_add(1);
+        if self.pending.is_none() {
+            let later = Instant::now() + retry_delay(self.failures);
+            self.first_pending = later;
+            self.last_scheduled = later;
+            self.pending = Some(payload);
+        }
+        self.deadline(windows)
+    }
+}
+
+/// State shared by a writer and the `disk_io` jobs that write for it.
+struct Shared {
+    /// Identifies this writer's job in the `disk_io` queue. It is the settings path for
+    /// [`SettingsWriter::spawn`], and a unique name for [`SettingsWriter::with_sink`].
+    key: PathBuf,
+    windows: Windows,
+    /// Serializes writes. Held from taking the pending state to that write's outcome.
+    sink: Mutex<Sink>,
+    state: Mutex<State>,
+}
+
+impl Shared {
+    fn lock_sink(&self) -> MutexGuard<'_, Sink> {
+        self.sink.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A `disk_io` job that writes whatever is pending when it runs.
+    fn job(self: &Arc<Self>) -> Job {
+        let shared = Arc::clone(self);
+        Box::new(move || {
+            shared.write_due();
+            Ok(())
+        })
+    }
+
+    /// Queues the write for `due`. Runs inline on the caller only when the `disk_io` queue is full.
+    fn schedule_at(self: &Arc<Self>, due: Instant) {
+        disk_io::submit_at(due, self.key.clone(), OWNER, self.job());
+    }
+
+    /// Queues a retry for `due`. Never runs inline, so a full queue cannot recurse: the state then
+    /// stays pending until the next schedule or flush.
+    fn arm_retry(self: &Arc<Self>, due: Instant) {
+        let _ = disk_io::try_submit_at(due, self.key.clone(), OWNER, self.job());
+    }
+
+    /// Writes `payload` through the sink. On failure the payload stays pending for a retry.
+    fn write_or_keep(
+        self: &Arc<Self>,
+        sink: &mut Sink,
+        payload: PersistPayload,
+    ) -> FlameResult<()> {
+        match sink(payload.clone()) {
+            Ok(()) => {
+                self.lock_state().failures = 0;
+                Ok(())
+            }
+            Err(error) => {
+                let due = self.lock_state().keep_for_retry(payload, self.windows);
+                self.arm_retry(due);
+                Err(error)
+            }
+        }
+    }
+
+    /// Body of a `disk_io` job: writes the pending state if one is still there. Its outcome goes to
+    /// `background_error` for the next flush, and the `disk_io` job itself always succeeds.
+    fn write_due(self: &Arc<Self>) {
+        let mut sink = self.lock_sink();
+        let taken = self.lock_state().pending.take();
+        let Some(payload) = taken else {
+            return;
+        };
+        let outcome = self.write_or_keep(&mut sink, payload);
+        self.lock_state().background_error = outcome.err().map(|error| error.message);
+    }
+}
+
+/// Owns the debounced settings writer. Dropping it writes any pending state.
 pub struct SettingsWriter {
-    tx: Option<Sender<Command>>,
-    scheduled: Mutex<Option<Arc<Mutex<Option<PersistPayload>>>>>,
-    thread: Option<JoinHandle<()>>,
+    shared: Arc<Shared>,
 }
 
 impl std::fmt::Debug for SettingsWriter {
@@ -81,16 +191,22 @@ impl std::fmt::Debug for SettingsWriter {
     }
 }
 
+static NEXT_WRITER_KEY: AtomicU64 = AtomicU64::new(0);
+
 impl SettingsWriter {
     /// Starts a writer that persists to `path` with the production debounce windows.
     #[must_use]
-    pub fn spawn(path: std::path::PathBuf) -> Self {
+    pub fn spawn(path: PathBuf) -> Self {
         // Notice of the last failure printed. A write that keeps failing is retried on a timer, so
         // the sink prints each distinct failure once instead of once per attempt.
         let mut reported: Option<String> = None;
-        Self::with_sink(
-            SETTINGS_IDLE_DEBOUNCE,
-            SETTINGS_MAX_DEFER,
+        let key = path.clone();
+        Self::build(
+            key,
+            Windows {
+                idle: SETTINGS_IDLE_DEBOUNCE,
+                max_defer: SETTINGS_MAX_DEFER,
+            },
             Box::new(move |payload| {
                 let (snapshot, clamped) = match payload {
                     PersistPayload::Snapshot(snapshot) => (snapshot, false),
@@ -127,15 +243,26 @@ impl SettingsWriter {
     /// Starts a writer with explicit windows and sink. Tests use an in-memory sink.
     #[must_use]
     pub fn with_sink(idle: Duration, max_defer: Duration, sink: Sink) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("flamewm-settings-writer".to_owned())
-            .spawn(move || run(&rx, idle, max_defer, sink))
-            .expect("settings writer thread must start");
+        let id = NEXT_WRITER_KEY.fetch_add(1, Ordering::Relaxed);
+        let key = PathBuf::from(format!("flamewm-settings-writer-{id}"));
+        Self::build(key, Windows { idle, max_defer }, sink)
+    }
+
+    fn build(key: PathBuf, windows: Windows, sink: Sink) -> Self {
+        let now = Instant::now();
         Self {
-            tx: Some(tx),
-            scheduled: Mutex::new(None),
-            thread: Some(thread),
+            shared: Arc::new(Shared {
+                key,
+                windows,
+                sink: Mutex::new(sink),
+                state: Mutex::new(State {
+                    pending: None,
+                    first_pending: now,
+                    last_scheduled: now,
+                    failures: 0,
+                    background_error: None,
+                }),
+            }),
         }
     }
 
@@ -150,187 +277,92 @@ impl SettingsWriter {
         self.schedule_payload(PersistPayload::Snapshot(snapshot));
     }
 
-    /// Writes serialized `text` before returning. Any pending older state is discarded.
+    /// Writes serialized `text` before returning. Pending older state is discarded only when this
+    /// write lands; if it fails, that older state stays pending for the retry.
     pub fn write_now(&self, text: String) -> FlameResult<()> {
-        self.request(|reply| Command::WriteNow(PersistPayload::Text(text), reply))
+        self.write_now_payload(PersistPayload::Text(text))
     }
 
     /// Writes an already-parsed snapshot before returning, with the same validation and
     /// degraded-write reporting as the text path but without re-parsing serialized text.
     pub fn write_now_snapshot(&self, snapshot: ProductSettings) -> FlameResult<()> {
-        self.request(|reply| Command::WriteNow(PersistPayload::Snapshot(snapshot), reply))
+        self.write_now_payload(PersistPayload::Snapshot(snapshot))
     }
 
-    /// Writes any pending text before returning.
+    /// Writes any pending state before returning. Also reports a background failure that no caller
+    /// has seen yet, once.
     pub fn flush(&self) -> FlameResult<()> {
-        self.request(Command::Flush)
+        let shared = &self.shared;
+        let mut guard = shared.lock_sink();
+        let taken = shared.lock_state().pending.take();
+        let result = match taken {
+            Some(payload) => shared.write_or_keep(&mut guard, payload),
+            None => Ok(()),
+        };
+        let background = shared.lock_state().background_error.take();
+        match (result, background) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Some(message)) => Err(FlameError::new(ErrorCode::IoFailure, message)),
+            (Ok(()), None) => Ok(()),
+        }
     }
 
     fn schedule_payload(&self, payload: PersistPayload) {
-        if let Some(tx) = &self.tx {
-            let mut scheduled = self
-                .scheduled
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(slot) = scheduled.as_ref() {
-                let mut pending = slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if pending.is_some() {
-                    *pending = Some(payload);
-                    return;
-                }
+        let shared = &self.shared;
+        let now = Instant::now();
+        let due = {
+            let mut state = shared.lock_state();
+            // A repeat of the pending state carries no new information. Keeping the running
+            // deadline avoids restarting a debounce that is already running.
+            if state.pending.as_ref() == Some(&payload) {
+                return;
             }
-            let slot = Arc::new(Mutex::new(Some(payload)));
-            let _ = tx.send(Command::Schedule(Arc::clone(&slot)));
-            *scheduled = Some(slot);
-        }
+            if state.pending.is_none() {
+                state.first_pending = now;
+            }
+            state.last_scheduled = now;
+            state.pending = Some(payload);
+            state.deadline(shared.windows)
+        };
+        shared.schedule_at(due);
     }
 
-    fn request(&self, build: impl FnOnce(Sender<FlameResult<()>>) -> Command) -> FlameResult<()> {
-        let Some(tx) = &self.tx else {
-            return Ok(());
+    fn write_now_payload(&self, payload: PersistPayload) -> FlameResult<()> {
+        let shared = &self.shared;
+        let mut guard = shared.lock_sink();
+        // The older pending state is superseded only when this write lands.
+        let superseded = shared.lock_state().pending.take();
+        let sink: &mut Sink = &mut guard;
+        let result = sink(payload);
+        let retry = {
+            let mut state = shared.lock_state();
+            state.background_error = None;
+            match (&result, superseded) {
+                (Ok(()), _) => {
+                    state.failures = 0;
+                    None
+                }
+                (Err(_), Some(older)) => Some(state.keep_for_retry(older, shared.windows)),
+                (Err(_), None) => None,
+            }
         };
-        let (reply_tx, reply_rx) = mpsc::channel();
-        let sent = {
-            let mut scheduled = self
-                .scheduled
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *scheduled = None;
-            tx.send(build(reply_tx))
-        };
-        if sent.is_err() {
-            return Err(FlameError::new(
-                ErrorCode::IoFailure,
-                "settings writer thread is not running",
-            ));
+        drop(guard);
+        if let Some(due) = retry {
+            shared.arm_retry(due);
         }
-        reply_rx.recv().unwrap_or_else(|_| {
-            Err(FlameError::new(
-                ErrorCode::IoFailure,
-                "settings writer thread exited before replying",
-            ))
-        })
+        result
     }
 }
 
 impl Drop for SettingsWriter {
     fn drop(&mut self) {
-        // Disconnecting the channel makes the thread flush pending text, then exit.
-        drop(self.tx.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn run(rx: &Receiver<Command>, idle: Duration, max_defer: Duration, mut sink: Sink) {
-    let mut pending: Option<PersistPayload> = None;
-    let mut first_pending = Instant::now();
-    let mut last_scheduled = first_pending;
-    // Background failure not yet reported to a caller; surfaced by the next flush or write.
-    let mut background_error: Option<String> = None;
-    // Consecutive failed background attempts; sets the pause before the next retry.
-    let mut failures: u32 = 0;
-
-    loop {
-        let command = if pending.is_some() {
-            let deadline = (last_scheduled + idle).min(first_pending + max_defer);
-            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(command) => command,
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(payload) = pending.take() {
-                        match sink(payload.clone()) {
-                            Ok(()) => {
-                                failures = 0;
-                                // The file is current again, so an earlier failure no caller has
-                                // seen yet is stale and must not surface on the next flush.
-                                background_error = None;
-                            }
-                            Err(error) => {
-                                background_error = Some(error.message);
-                                failures = failures.saturating_add(1);
-                                // Keep the unsaved state and try again after a pause (disk full,
-                                // read-only home): dropping it would leave the file stale until the
-                                // next edit. The pause doubles with each failure, so a write that
-                                // keeps failing wakes less and less often. A newer `Schedule`
-                                // replaces it and writes promptly.
-                                let later = Instant::now() + retry_delay(failures);
-                                first_pending = later;
-                                last_scheduled = later;
-                                pending = Some(payload);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(payload) = pending.take()
-                        && let Err(error) = sink(payload)
-                    {
-                        // No caller is left to receive this error once the channel is gone.
-                        eprintln!(
-                            "flamewm: settings write on shutdown failed: {}",
-                            error.message
-                        );
-                    }
-                    return;
-                }
-            }
-        } else {
-            match rx.recv() {
-                Ok(command) => command,
-                Err(_) => return,
-            }
-        };
-
-        match command {
-            Command::Schedule(slot) => {
-                let Some(payload) = slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                else {
-                    continue;
-                };
-                // A repeat of the pending state carries no new information. Keeping the original
-                // deadline avoids resetting a debounce that is already running, so a burst of
-                // identical republishes cannot defer the write or churn the writer thread.
-                if pending.as_ref().is_some_and(|pending| pending == &payload) {
-                    continue;
-                }
-                let now = Instant::now();
-                if pending.is_none() {
-                    first_pending = now;
-                }
-                last_scheduled = now;
-                pending = Some(payload);
-            }
-            Command::WriteNow(payload, reply) => {
-                pending = None;
-                let result = sink(payload);
-                if result.is_ok() {
-                    failures = 0;
-                }
-                background_error = None;
-                let _ = reply.send(result);
-            }
-            Command::Flush(reply) => {
-                let result = match pending.take() {
-                    Some(payload) => sink(payload),
-                    None => Ok(()),
-                };
-                if result.is_ok() {
-                    failures = 0;
-                }
-                let result = match (result, background_error.take()) {
-                    (Err(error), _) => Err(error),
-                    (Ok(()), Some(message)) => Err(FlameError::new(ErrorCode::IoFailure, message)),
-                    (Ok(()), None) => Ok(()),
-                };
-                let _ = reply.send(result);
-            }
+        // Writes pending state now. A retry still queued after this finds nothing pending, or
+        // retries on its own schedule.
+        if let Err(error) = self.flush() {
+            eprintln!(
+                "flamewm: settings write on shutdown failed: {}",
+                error.message
+            );
         }
     }
 }
@@ -362,60 +394,48 @@ mod tests {
     }
 
     #[test]
-    fn queued_schedules_use_one_latest_value_slot() {
-        let (tx, rx) = mpsc::channel();
-        let writer = SettingsWriter {
-            tx: Some(tx),
-            scheduled: Mutex::new(None),
-            thread: None,
+    fn keep_for_retry_restores_payload_only_when_nothing_newer_is_pending() {
+        let windows = Windows {
+            idle: Duration::from_secs(1),
+            max_defer: Duration::from_secs(2),
         };
-        for step in 0..1000 {
-            writer.schedule(format!("v{step}"));
-        }
-        let Command::Schedule(slot) = rx.try_recv().expect("scheduled command") else {
-            panic!("expected schedule");
+        let now = Instant::now();
+        let mut state = State {
+            pending: None,
+            first_pending: now,
+            last_scheduled: now,
+            failures: 0,
+            background_error: None,
         };
+        let due = state.keep_for_retry(PersistPayload::Text("old".to_owned()), windows);
+        assert_eq!(state.pending, Some(PersistPayload::Text("old".to_owned())));
+        assert_eq!(state.failures, 1);
+        assert!(due > now, "the retry waits for the backoff");
+
+        state.pending = Some(PersistPayload::Text("newer".to_owned()));
+        state.keep_for_retry(PersistPayload::Text("older".to_owned()), windows);
         assert_eq!(
-            slot.lock().expect("slot").take(),
-            Some(PersistPayload::Text("v999".to_owned()))
+            state.pending,
+            Some(PersistPayload::Text("newer".to_owned())),
+            "a newer state is never replaced by an older one"
         );
-        assert!(rx.try_recv().is_err());
-        writer.schedule("next".to_owned());
-        assert!(matches!(rx.try_recv(), Ok(Command::Schedule(_))));
+        assert_eq!(state.failures, 2);
     }
 
     #[test]
-    fn flush_barrier_separates_schedule_slots_in_submission_order() {
-        let (tx, rx) = mpsc::channel();
-        let writer = SettingsWriter {
-            tx: Some(tx),
-            scheduled: Mutex::new(None),
-            thread: None,
-        };
-        writer.schedule("before".to_owned());
-        std::thread::scope(|scope| {
-            let flush = scope.spawn(|| writer.flush());
-            let Command::Schedule(before) = rx.recv().expect("schedule") else {
-                panic!("expected schedule");
-            };
-            let Command::Flush(reply) = rx.recv().expect("flush") else {
-                panic!("expected flush");
-            };
-            writer.schedule("after".to_owned());
-            assert_eq!(
-                before.lock().expect("slot").take(),
-                Some(PersistPayload::Text("before".to_owned()))
-            );
-            reply.send(Ok(())).expect("flush reply");
-            flush.join().expect("flush thread").expect("flush result");
-            let Command::Schedule(after) = rx.recv().expect("schedule") else {
-                panic!("expected schedule");
-            };
-            assert_eq!(
-                after.lock().expect("slot").take(),
-                Some(PersistPayload::Text("after".to_owned()))
-            );
-        });
+    fn identical_pending_state_is_not_queued_twice() {
+        let writer = SettingsWriter::with_sink(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            failing_sink(),
+        );
+        writer.schedule("same".to_owned());
+        let first_due = writer.shared.lock_state().deadline(writer.shared.windows);
+        writer.schedule("same".to_owned());
+        let second_due = writer.shared.lock_state().deadline(writer.shared.windows);
+        assert_eq!(first_due, second_due, "a repeat keeps the running deadline");
+        // Stop the 60 s job from outliving the test: discard the pending state before drop.
+        writer.shared.lock_state().pending = None;
     }
 
     #[test]
@@ -502,7 +522,64 @@ mod tests {
     }
 
     #[test]
-    fn drop_flushes_pending_text_before_joining() {
+    fn failed_write_now_keeps_older_pending_text_for_the_retry() {
+        // The older text is committed in memory. Callers do not commit a rejected change, so the
+        // newer "bad" text must never land and the older text must survive the failed write.
+        let log: Log = Arc::default();
+        let sink_log = Arc::clone(&log);
+        let writer = SettingsWriter::with_sink(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Box::new(move |payload| {
+                let PersistPayload::Text(text) = payload else {
+                    return Ok(());
+                };
+                if text == "bad" {
+                    return Err(FlameError::new(ErrorCode::IoFailure, "disk full"));
+                }
+                sink_log.lock().expect("log").push(text);
+                Ok(())
+            }),
+        );
+        writer.schedule("old".to_owned());
+        assert!(
+            writer.write_now("bad".to_owned()).is_err(),
+            "newer write fails"
+        );
+        writer.flush().expect("older pending text is still written");
+        assert_eq!(*log.lock().expect("log"), vec!["old".to_owned()]);
+    }
+
+    #[test]
+    fn failed_flush_keeps_pending_text_for_the_retry() {
+        let log: Log = Arc::default();
+        let sink_log = Arc::clone(&log);
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sink_failing = Arc::clone(&failing);
+        let writer = SettingsWriter::with_sink(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Box::new(move |payload| {
+                if sink_failing.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(FlameError::new(ErrorCode::IoFailure, "disk full"));
+                }
+                let PersistPayload::Text(text) = payload else {
+                    return Ok(());
+                };
+                sink_log.lock().expect("log").push(text);
+                Ok(())
+            }),
+        );
+        writer.schedule("live".to_owned());
+        assert!(writer.flush().is_err(), "failed flush reports its error");
+        assert!(log.lock().expect("log").is_empty());
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        writer.flush().expect("retained pending text is written");
+        assert_eq!(*log.lock().expect("log"), vec!["live".to_owned()]);
+    }
+
+    #[test]
+    fn drop_flushes_pending_text() {
         let log: Log = Arc::default();
         let writer = SettingsWriter::with_sink(
             Duration::from_secs(60),
@@ -527,15 +604,31 @@ mod tests {
 
     #[test]
     fn background_failure_is_reported_by_the_next_flush_once() {
+        // Only the first attempt fails. The background write fails, the flush retries and lands,
+        // and the background failure is still reported by that flush, exactly once.
+        let log: Log = Arc::default();
+        let sink_log = Arc::clone(&log);
+        let mut attempts = 0;
         let writer = SettingsWriter::with_sink(
             Duration::from_millis(20),
             Duration::from_secs(5),
-            failing_sink(),
+            Box::new(move |payload| {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(FlameError::new(ErrorCode::IoFailure, "disk full"));
+                }
+                let PersistPayload::Text(text) = payload else {
+                    return Ok(());
+                };
+                sink_log.lock().expect("log").push(text);
+                Ok(())
+            }),
         );
-        writer.schedule("lost".to_owned());
+        writer.schedule("kept".to_owned());
         std::thread::sleep(Duration::from_millis(100));
         assert!(writer.flush().is_err(), "background failure must surface");
         assert!(writer.flush().is_ok(), "failure is reported once");
+        assert_eq!(*log.lock().expect("log"), vec!["kept".to_owned()]);
     }
 
     #[test]
@@ -590,7 +683,7 @@ mod tests {
             std::fs::read_to_string(scratch.0.join("not-a-dir")).expect("blocker"),
             "blocker"
         );
-        // The writer thread survives the failure and keeps reporting it on later requests.
+        // The writer survives the failure and keeps reporting it on later requests.
         let again = writer
             .write_now("again".to_owned())
             .expect_err("still unwritable");
@@ -608,7 +701,11 @@ mod tests {
             .flush()
             .expect_err("debounced save failure must surface on flush");
         assert_eq!(error.code, ErrorCode::IoFailure);
-        assert!(writer.flush().is_ok(), "reported once, then clear");
+        // The state stays pending, so the path still fails on the next attempt, and nothing is lost.
+        assert!(
+            writer.flush().is_err(),
+            "still unwritable, so retained state fails again"
+        );
     }
 
     #[test]

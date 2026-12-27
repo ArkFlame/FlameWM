@@ -274,36 +274,66 @@ impl Drop for CategoryCacheProbe {
     }
 }
 
-/// The single semantic owner of Start row fills: pointer hover is a faint
-/// accent wash, keyboard selection is the stronger fill plus the ring below.
-/// No CSS rule fills a Start row; this pair is the only row-background style.
+/// The one selected-row style of the Start menu: the category hover. Its wash is the row
+/// fill and its edge is the row ring. Every Start row kind (rail category, app row, session
+/// row) paints it for hover, keyboard and the open category alike, so there is one look.
+/// Owned by `flamewm_ui_core::context_menu`, shared with `ui/shared/menu.css`.
+pub const SELECTED_ROW_WASH_ALPHA: u8 = flamewm_ui_core::context_menu::MENU_SELECT_WASH_ALPHA;
+/// Edge alpha of the shared selected-row style (see [`SELECTED_ROW_WASH_ALPHA`]).
+pub const SELECTED_ROW_EDGE_ALPHA: u8 = flamewm_ui_core::context_menu::MENU_SELECT_EDGE_ALPHA;
+
+/// Wash of the shared selected-row style.
+#[must_use]
+pub fn selected_row_wash() -> UiColor {
+    UiColor {
+        a: SELECTED_ROW_WASH_ALPHA,
+        ..task_accent()
+    }
+}
+
+/// Edge of the shared selected-row style.
+#[must_use]
+pub fn selected_row_edge() -> UiColor {
+    UiColor {
+        a: SELECTED_ROW_EDGE_ALPHA,
+        ..task_accent()
+    }
+}
+
+/// Row fill for a Start row: the shared selected-row wash whenever the row is highlighted by
+/// hover or keyboard, otherwise none.
 #[must_use]
 pub fn start_row_fill(
     highlight: Option<flamewm_shell_core::selection::Highlight>,
 ) -> Option<UiColor> {
-    let accent = task_accent();
-    match highlight {
-        Some(flamewm_shell_core::selection::Highlight::Keyboard(_)) => {
-            Some(UiColor { a: 0x38, ..accent })
-        }
-        Some(flamewm_shell_core::selection::Highlight::Hover(_)) => {
-            Some(UiColor { a: 0x20, ..accent })
-        }
-        None => None,
-    }
+    highlight.map(|_| selected_row_wash())
 }
 
-/// Keyboard focus ring for a Start row; hover never paints it.
+/// Row ring for a Start row: the shared selected-row edge whenever the row is highlighted.
 #[must_use]
 pub fn start_row_ring(
     highlight: Option<flamewm_shell_core::selection::Highlight>,
 ) -> Option<UiColor> {
-    match highlight {
-        Some(flamewm_shell_core::selection::Highlight::Keyboard(_)) => Some(UiColor {
-            a: ACCENT_OUTLINE_ALPHA,
-            ..task_accent()
-        }),
-        _ => None,
+    highlight.map(|_| selected_row_edge())
+}
+
+#[cfg(test)]
+mod selected_row_style_tests {
+    use super::{selected_row_edge, selected_row_wash, start_row_fill, start_row_ring};
+    use flamewm_shell_core::selection::Highlight;
+
+    #[test]
+    fn hover_and_keyboard_rows_share_the_category_selection_style() {
+        for highlight in [Highlight::Hover(3), Highlight::Keyboard(3)] {
+            assert_eq!(start_row_fill(Some(highlight)), Some(selected_row_wash()));
+            assert_eq!(start_row_ring(Some(highlight)), Some(selected_row_edge()));
+        }
+    }
+
+    #[test]
+    fn unhighlighted_row_paints_nothing() {
+        assert_eq!(start_row_fill(None), None);
+        assert_eq!(start_row_ring(None), None);
     }
 }
 
@@ -338,15 +368,8 @@ pub fn project_start(
         let selected =
             visible && !searching && model.view == StartView::Categories && value == category;
         if selected {
-            let accent = task_accent();
-            document.background(&category_node, UiColor { a: 0x66, ..accent })?;
-            document.border(
-                &category_node,
-                UiColor {
-                    a: ACCENT_OUTLINE_ALPHA,
-                    ..accent
-                },
-            )?;
+            document.background(&category_node, selected_row_wash())?;
+            document.border(&category_node, selected_row_edge())?;
         } else {
             document.background_clear(&category_node)?;
             document.border_clear(&category_node)?;

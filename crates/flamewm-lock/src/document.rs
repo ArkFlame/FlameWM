@@ -1,5 +1,6 @@
 //! Lock screen document: compiled template, layout-driven geometry, theme,
 //! the per-output background, and the icon and avatar pixels.
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use flamewm_ui_document::{RuntimeImage, UiColor, UiDocumentAccess, UiTemplate, decode_document};
@@ -94,12 +95,14 @@ pub fn self_test() -> Result<(), String> {
 
 /// Applies the settings that do not change while the lock is shown: the
 /// background, the reference-layout geometry and fonts, icons, labels, and theme.
+/// The background is installed by shared handle: the document and the caller's `background`
+/// hold one raster, so no pixels are copied per output.
 pub fn apply_document<V: UiDocumentAccess>(
     view: &mut V,
     settings: &LockSettings,
     width: u32,
     height: u32,
-    background: RuntimeImage,
+    background: &SharedBackground,
 ) -> Result<(), String> {
     let layout = LockLayout::for_output(width, height);
     let s = layout.fit.s;
@@ -107,7 +110,7 @@ pub fn apply_document<V: UiDocumentAccess>(
     view.background("lock-root", UiColor { r, g, b, a: 255 })?;
     apply_typography(view, settings)?;
 
-    view.image_rgba8(BACKGROUND_ID, background)?;
+    set_background_base(view, background)?;
     place(
         view,
         BACKGROUND_ID,
@@ -262,14 +265,15 @@ pub fn apply_power<V: UiDocumentAccess>(
     height: u32,
     power: &PowerView,
 ) -> Result<(), String> {
-    let layout = LockLayout::for_output(width, height);
     for (index, enabled) in power.enabled.iter().enumerate() {
-        let icon = snapped(layout.power_icons[index]);
-        let mut image = svg_image(POWER_ICONS[index], px(icon))?;
-        if !enabled {
-            image = dimmed(image);
-        }
-        view.image_rgba8(&format!("lock-power-{index}"), image)?;
+        let icon = power_icon(width, height, index, *enabled)?;
+        view.image_rgba8_shared(
+            &format!("lock-power-{index}"),
+            icon.source,
+            icon.width,
+            icon.height,
+            icon.pixels,
+        )?;
     }
     let confirming = power.confirm.is_some();
     for id in [
@@ -300,6 +304,59 @@ fn dimmed(mut image: RuntimeImage) -> RuntimeImage {
     image
 }
 
+/// A rasterised power icon with its pixels behind a shared handle, so a repaint re-installs it
+/// without a copy and the document sees the same allocation (an unchanged image).
+#[derive(Clone)]
+struct PowerIcon {
+    source: String,
+    width: u32,
+    height: u32,
+    pixels: Arc<Vec<u8>>,
+}
+
+/// Power icons rasterised so far, keyed by `(width, height, index, enabled)`, oldest first. The icon
+/// bytes are fixed and the output size fixes the box, so an entry never goes stale. Four output
+/// sizes of four icons in two states fit.
+const POWER_ICON_CACHE_LEN: usize = 32;
+
+thread_local! {
+    static POWER_ICON_CACHE: RefCell<Vec<((u32, u32, usize, bool), PowerIcon)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// The power icon `index` for an output of `width` x `height`, dimmed when `enabled` is false.
+/// Rasterised once per key; later repaints clone the cached handle.
+fn power_icon(width: u32, height: u32, index: usize, enabled: bool) -> Result<PowerIcon, String> {
+    let key = (width, height, index, enabled);
+    if let Some(icon) = POWER_ICON_CACHE.with_borrow(|cache| {
+        cache
+            .iter()
+            .find(|(cached, _)| *cached == key)
+            .map(|(_, icon)| icon.clone())
+    }) {
+        return Ok(icon);
+    }
+    let layout = LockLayout::for_output(width, height);
+    let icon = snapped(layout.power_icons[index]);
+    let mut image = svg_image(POWER_ICONS[index], px(icon))?;
+    if !enabled {
+        image = dimmed(image);
+    }
+    let icon = PowerIcon {
+        source: image.source,
+        width: image.width,
+        height: image.height,
+        pixels: Arc::new(image.pixels),
+    };
+    POWER_ICON_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= POWER_ICON_CACHE_LEN {
+            cache.remove(0);
+        }
+        cache.push((key, icon.clone()));
+    });
+    Ok(icon)
+}
+
 /// Replaces the background picture with an owned image (solid colour or wallpaper).
 pub fn set_background<V: UiDocumentAccess>(
     view: &mut V,
@@ -308,8 +365,8 @@ pub fn set_background<V: UiDocumentAccess>(
     view.image_rgba8(BACKGROUND_ID, image)
 }
 
-/// A wallpaper a lock surface keeps to restore after the Ribbons screensaver. It is held by
-/// handle, so installing it in the document shares the one allocation instead of copying it.
+/// A cover raster held by handle. The wallpaper cache, each output surface and its document share
+/// one allocation: cloning the handle bumps a count instead of copying pixels.
 #[derive(Clone)]
 pub struct SharedBackground {
     source: String,
@@ -330,8 +387,20 @@ impl From<RuntimeImage> for SharedBackground {
     }
 }
 
-/// Installs a [`SharedBackground`] by handle, with no pixel copy. A wallpaper change always
-/// redraws, so the fresh variant's skipped pixel compare costs nothing.
+impl From<SharedBackground> for RuntimeImage {
+    /// Hands the pixels back as an owned image; copies only while another handle still shares them.
+    fn from(base: SharedBackground) -> Self {
+        Self {
+            source: base.source,
+            width: base.width,
+            height: base.height,
+            pixels: Arc::unwrap_or_clone(base.pixels),
+        }
+    }
+}
+
+/// Installs a [`SharedBackground`] by handle, with no pixel copy. A handle the document does not
+/// already hold is a change; re-installing the same allocation is a no-op with no compare.
 pub fn set_background_base<V: UiDocumentAccess>(
     view: &mut V,
     base: &SharedBackground,
@@ -574,13 +643,13 @@ mod tests {
         }
     }
 
-    fn background(width: u32, height: u32) -> RuntimeImage {
-        RuntimeImage {
+    fn background(width: u32, height: u32) -> SharedBackground {
+        SharedBackground::from(RuntimeImage {
             source: "test".to_string(),
             width,
             height,
             pixels: background::flat(width, height, [0, 0, 0]),
-        }
+        })
     }
 
     fn sample_time() -> LocalTime {
@@ -601,7 +670,7 @@ mod tests {
             &LockSettings::default(),
             width,
             height,
-            background(width, height),
+            &background(width, height),
         )
         .expect("apply document");
         document
@@ -758,7 +827,7 @@ mod tests {
             &LockSettings::default(),
             width,
             height,
-            background(width, height),
+            &background(width, height),
         )
         .expect("apply document");
         let layout = LockLayout::for_output(width, height);
@@ -892,7 +961,7 @@ mod tests {
             ..LockSettings::default()
         };
         let mut document = Recorder::default();
-        apply_document(&mut document, &settings, 1280, 720, background(1280, 720))
+        apply_document(&mut document, &settings, 1280, 720, &background(1280, 720))
             .expect("apply document");
         assert_eq!(document.font_defaults, Some((3.0, true)));
     }

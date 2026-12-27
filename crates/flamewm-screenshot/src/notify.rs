@@ -18,6 +18,9 @@ const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
 const DBUS_NAME: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound on draining queued bus writes before a fire-and-forget connection is dropped. A healthy
+/// bus drains in one write, so this only caps a stalled daemon.
+const FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
 /// Total bound on the caller's wait for the reader's notification id: the two bounded setup
 /// replies (`AddMatch`, `Notify`) plus a small allowance for `BusPump::connect`, which has no
 /// timeout of its own.
@@ -31,6 +34,18 @@ const WAIT_FOREVER: Duration = Duration::from_millis(i32::MAX as u64);
 const WAKE_PATH: &str = "/org/flamewm/ScreenshotStop";
 const WAKE_INTERFACE: &str = "org.flamewm.ScreenshotStop";
 const WAKE_MEMBER: &str = "Wake";
+
+/// Drains the queued writes of a fire-and-forget connection. A zero-timeout wait is not a flush: it
+/// makes one pass and returns, so the message can still be queued when the pump is dropped right
+/// after. `flush_outgoing` keeps writing until the queue is empty or the bound expires, and a
+/// failure is reported instead of lost.
+fn flush_before_drop(pump: &BusPump, what: &str) {
+    match pump.flush_outgoing(FLUSH_TIMEOUT) {
+        Ok(true) => {}
+        Ok(false) => eprintln!("FlameWM: {what} not delivered: bus flush timed out"),
+        Err(error) => eprintln!("FlameWM: {what} not delivered: {error}"),
+    }
+}
 
 /// Builds an `org.freedesktop.Notifications.Notify` call. `actions` is a flat key/label list.
 fn notify_call(
@@ -164,7 +179,7 @@ pub fn captured(saved: Option<&Path>, copied: bool) {
     }
     // Flush the queued call without waiting for a reply: notification service activation
     // must never add latency to the capture/clipboard path.
-    let _ = pump.wait_ready(Duration::ZERO);
+    flush_before_drop(&pump, "screenshot notification");
 }
 
 /// Visible "Stop recording" control: a persistent notification whose Stop action sets `stop`.
@@ -298,7 +313,7 @@ fn close_and_wake(id: u32, reader: &str) {
     if let Ok(wake) = wake_call(reader) {
         let _ = pump.send(wake);
     }
-    let _ = pump.wait_ready(Duration::ZERO);
+    flush_before_drop(&pump, "recording stop notification");
 }
 
 impl Drop for StopIndicator {

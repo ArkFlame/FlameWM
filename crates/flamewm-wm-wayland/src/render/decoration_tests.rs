@@ -183,6 +183,7 @@ fn outline_radius_is_square_for_every_layout_state() {
         flamewm_window_core::SnapTarget::LeftHalf,
         work,
         Rect::new(10, 40, 300, 200),
+        (0, 0),
     );
     assert_eq!(ring(&model), 0, "snapped draws a rectangular ring");
     model.maximize_to(1, work, Rect::new(10, 40, 300, 200));

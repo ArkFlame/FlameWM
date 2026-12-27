@@ -88,16 +88,19 @@ fn word_chars(line: &[crate::screen::Cell]) -> Vec<char> {
 }
 
 impl super::Pane {
-    /// Clears the selection and drag anchor when the capped scrollback dropped lines since the last check. Dropped
-    /// lines renumber every absolute index the selection holds, so the span would otherwise point at other text.
+    /// Clears the selection and drag anchor when the capped scrollback dropped lines since the last check, or when the
+    /// screen switched between primary and alternate. Dropped lines renumber every absolute index the selection holds,
+    /// and a switch changes what the indices name, so the span would otherwise point at other text.
     /// An erase of the saved lines (ED 3 from the child) also ends the view's offset: it would otherwise reappear
     /// as soon as new output refilled the scrollback that the offset points into.
     pub(super) fn sync_selection_with_scrollback(&mut self) {
         let drops = self.session.screen.scrollback_drops();
-        if drops == self.selection_drops {
+        let alt = self.session.screen.alt_active();
+        if drops == self.selection_drops && alt == self.selection_alt {
             return;
         }
         self.selection_drops = drops;
+        self.selection_alt = alt;
         self.selection = None;
         self.drag_anchor = None;
         self.view_offset = self.view_offset.min(self.session.screen.scrollback_len());
@@ -215,6 +218,7 @@ impl App {
         if !self.copy_selection_in(id) {
             return;
         }
+        self.ensure_clipboard();
         let Some(text) = self.pane(id).map(|pane| pane.selection_text.as_str()) else {
             return;
         };
@@ -282,12 +286,21 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// Connects the system clipboard on first use. A failed connect is retried on the next use, so a
+    /// session without a reachable X server stays in-process at the cost of one failed connect per use.
+    fn ensure_clipboard(&mut self) {
+        if self.clipboard.is_none() {
+            self.clipboard = flamewm_clipboard::Clipboard::connect().ok();
+        }
+    }
+
     /// Ctrl+Shift+C: the selection goes to the system CLIPBOARD. Without an X connection it stays in-process.
     pub fn copy_to_clipboard(&mut self) {
         let Some(id) = self.focused_id() else { return };
         if !self.copy_selection_in(id) {
             return;
         }
+        self.ensure_clipboard();
         let Some(text) = self.pane(id).map(|pane| pane.selection_text.as_str()) else {
             return;
         };
@@ -303,6 +316,7 @@ impl App {
 
     /// Ctrl+Shift+V: the system CLIPBOARD text, or the in-process selection when the system read yields nothing.
     pub fn paste(&mut self) {
+        self.ensure_clipboard();
         let system = match &self.clipboard {
             Some(clipboard) => match clipboard.get_text() {
                 Ok(text) => text,
@@ -319,6 +333,7 @@ impl App {
 
     /// Middle-click: the PRIMARY selection, or the in-process selection when PRIMARY yields nothing.
     pub(super) fn paste_primary(&mut self) {
+        self.ensure_clipboard();
         let system = match &self.clipboard {
             Some(clipboard) => clipboard.get_primary_text().unwrap_or_else(|error| {
                 eprintln!("flamewm-terminal: primary selection: {error}");
@@ -355,6 +370,9 @@ impl App {
         if !self.send_to(id, paste_bytes(&text, bracketed)) {
             return;
         }
+        // The first suggestion lookup after a deferred history open needs the store loaded; a paste can be the first
+        // thing a window does, so it loads here too. Once loaded, `refresh` syncs at most once a second.
+        self.history.refresh();
         if let Some(pane) = self.pane_mut(id) {
             // Pasted text sent to a program that is not the shell at its prompt (a password, a REPL) is never recorded.
             if !super::keyboard::pane_at_prompt(pane) {

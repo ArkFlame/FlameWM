@@ -169,7 +169,7 @@ fn on_message(state: &mut State, drm: &Rc<RefCell<Drm>>, message: ToMain) {
             }
             // The same power wake commit as the in-loop path, once per batch.
             if state.output_power.has_pending() {
-                outputs::commit_power(&mut drm.borrow_mut(), state);
+                outputs::commit_power(&mut drm.borrow_mut(), state, None);
             }
         }
         ToMain::Open { path, flags, reply } => {

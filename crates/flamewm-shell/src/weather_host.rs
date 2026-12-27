@@ -34,6 +34,10 @@ const WEATHER_RETRY_CAP: Duration = Duration::from_secs(60 * 60);
 /// Caps the shift so `1 << shift` stays small; 30 s << 7 already exceeds the one hour cap.
 const WEATHER_RETRY_MAX_SHIFT: u32 = 7;
 
+/// Minimum gap between a fetch start and a network-up edge that clears its pending retry. Set to
+/// the shortest refresh interval (one minute), so an edge never blocks a stale refresh.
+const NETWORK_UP_RETRY_SPACING: Duration = Duration::from_secs(60);
+
 fn weather_retry_delay(consecutive_failures: u8, cap: Duration) -> Duration {
     let shift = u32::from(consecutive_failures.saturating_sub(1)).min(WEATHER_RETRY_MAX_SHIFT);
     WEATHER_RETRY_BASE.saturating_mul(1_u32 << shift).min(cap)
@@ -191,11 +195,16 @@ impl WeatherHost {
     }
 
     /// Records network availability. Coming back online fetches once (on the next visible tick)
-    /// when the data is stale or a retry was pending; no fetch is started here.
+    /// when the data is stale or a retry was pending; no fetch is started here. A retry that
+    /// is pending inside [`NETWORK_UP_RETRY_SPACING`] keeps its backoff deadline, so a flapping
+    /// link cannot restart a failing fetch on every up-edge.
     pub fn set_online(&mut self, online: bool, now: Instant) {
         let came_online = online && !self.online;
         self.online = online;
-        if came_online && (self.retry_at.is_some() || self.is_stale(now)) {
+        let spaced = self
+            .last_started
+            .is_none_or(|started| now.duration_since(started) >= NETWORK_UP_RETRY_SPACING);
+        if came_online && spaced && (self.retry_at.is_some() || self.is_stale(now)) {
             self.retry_at = None;
             self.fetch_when_visible = true;
         }
@@ -896,6 +905,32 @@ mod tests {
         );
         host.tick(later, fetch);
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn network_up_edges_inside_the_spacing_keep_a_pending_retry() {
+        fn fail(_: WeatherLocation) -> mpsc::Receiver<WeatherResult> {
+            answer(Err(WeatherError::Transport))
+        }
+        let start = Instant::now();
+        let mut host = WeatherHost::new();
+        host.apply_settings(settings(true, true));
+        host.set_tray_visible(true, start);
+        host.tick(start, fail);
+        host.tick(start, fail);
+        let retry = start + WEATHER_RETRY_BASE;
+        assert_eq!(host.next_deadline(start), Some(retry));
+
+        // A flap inside the spacing leaves the backoff deadline where it was.
+        host.set_online(false, start);
+        host.set_online(true, start + Duration::from_secs(10));
+        assert_eq!(host.next_deadline(start), Some(retry));
+
+        // An edge after the spacing clears the retry and fetches now.
+        let later = start + NETWORK_UP_RETRY_SPACING;
+        host.set_online(false, later);
+        host.set_online(true, later);
+        assert_eq!(host.next_deadline(later), Some(later));
     }
 
     #[test]

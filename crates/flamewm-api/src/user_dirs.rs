@@ -115,7 +115,11 @@ pub fn flamewm_user_roots() -> Vec<PathBuf> {
 /// entries are reported and not descended into. Symlinks are never followed.
 #[must_use]
 pub fn check_user_trees(roots: &[PathBuf], max_depth: usize, max_entries: usize) -> TreeReport {
-    let uid = current_uid().unwrap_or(u32::MAX);
+    // Without a known uid every entry would look foreign, so the user would be told to chown files
+    // they own. Report nothing instead.
+    let Some(uid) = current_uid() else {
+        return TreeReport::default();
+    };
     check_trees_for(roots, uid, max_depth, max_entries)
 }
 

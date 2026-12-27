@@ -38,7 +38,12 @@ WORKSPACE_MANIFESTS='^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/conf
 
 base="${FLAMEWM_CHECK_BASE:-}"
 if [ -z "$base" ]; then
-  base="$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || echo HEAD)"
+  base="$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || true)"
+  if [ -z "$base" ]; then
+    # No upstream main: committed changes on this branch would be invisible, so say so.
+    echo "check-changed: no origin/main or main to diff against; checking uncommitted changes only (set FLAMEWM_CHECK_BASE to override)" >&2
+    base=HEAD
+  fi
 fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT

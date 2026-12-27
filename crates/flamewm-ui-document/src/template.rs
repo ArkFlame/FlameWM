@@ -196,6 +196,8 @@ pub trait UiDocumentAccess {
     fn image_rgb8(&mut self, id: &str, image: RuntimeImage) -> Result<(), String>;
     fn image_rgba8(&mut self, id: &str, image: RuntimeImage) -> Result<(), String>;
     /// Like `image_rgba8`, but the document keeps `pixels` by shared handle instead of copying them.
+    /// The default hands `image_rgba8` an owned `Vec`: it moves the buffer out when the handle is the
+    /// only one, and copies it only while the caller still holds another clone.
     fn image_rgba8_shared(
         &mut self,
         id: &str,
@@ -204,7 +206,7 @@ pub trait UiDocumentAccess {
         height: u32,
         pixels: Arc<Vec<u8>>,
     ) -> Result<(), String> {
-        let pixels = Vec::clone(&pixels);
+        let pixels = Arc::try_unwrap(pixels).unwrap_or_else(|shared| Vec::clone(&shared));
         self.image_rgba8(
             id,
             RuntimeImage {
@@ -401,11 +403,7 @@ impl UiDocument {
     /// Read-only: owned by `flamewm_render_core::LayoutEngine`. `None` when the
     /// id is absent from the template.
     pub fn layout_box_by_id(&self, id: &str, viewport: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
-        let index = self.document.node_by_id(id)?;
-        // Layout-keyed: paint-only edits (colors) keep the retained boxes valid.
-        let layout = self.document.cached_layout(viewport);
-        let rect = layout.boxes.get(index as usize)?.rect;
-        Some((rect.x, rect.y, rect.width, rect.height))
+        layout_box_in(&self.document, id, viewport)
     }
 
     pub fn text(&mut self, id: &str, text: String) -> Result<(), String> {
@@ -752,12 +750,21 @@ impl UiDocumentAccess for UiDocumentView<'_> {
     }
 
     fn layout_box(&self, id: &str, viewport: (f32, f32)) -> Option<(f32, f32, f32, f32)> {
-        let document: &RuntimeDocument = &*self.document;
-        let index = document.node_by_id(id)?;
-        let layout = document.cached_layout(viewport);
-        let rect = layout.boxes.get(index as usize)?.rect;
-        Some((rect.x, rect.y, rect.width, rect.height))
+        layout_box_in(&*self.document, id, viewport)
     }
+}
+
+/// Layout box `(x, y, width, height)` of node `id` in `document` at CSS `viewport`. Layout-keyed:
+/// paint-only edits (colours) keep the retained boxes valid. Shared by both `UiDocumentAccess` owners.
+fn layout_box_in(
+    document: &RuntimeDocument,
+    id: &str,
+    viewport: (f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    let index = document.node_by_id(id)?;
+    let layout = document.cached_layout(viewport);
+    let rect = layout.boxes.get(index as usize)?.rect;
+    Some((rect.x, rect.y, rect.width, rect.height))
 }
 
 impl From<UiColor> for flamewm_render_core::Color {

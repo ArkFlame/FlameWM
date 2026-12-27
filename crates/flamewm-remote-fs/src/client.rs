@@ -10,18 +10,22 @@ use crate::pool::Pool;
 use crate::shell;
 use crate::transport::{
     ConnKey, MAX_COLLECTED, Proc, ReadEvent, SshConnector, Transport, WriteFail, classify, collect,
-    ensure_private_dir,
+    ensure_private_dir, handshake_bound,
 };
 use crate::url::Url;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Workers reserved for transfers. A transfer holds its worker for its whole duration, so they
+/// get their own lane: a listing or stat must never queue behind a long copy.
+const TRANSFER_WORKERS: usize = 3;
 const FIRST_PAGE: usize = 64;
 const PAGE: usize = 512;
 /// Coalesce transfer progress to one event per this many bytes or this interval.
@@ -120,6 +124,8 @@ pub struct HostKeyPrompt {
 pub struct Reply<T>(Receiver<Result<T, Error>>);
 
 impl<T> Reply<T> {
+    /// Blocks until the request finishes (bounded by the idle and connect timeouts, and by the
+    /// request's cancel token). Never call this on a UI thread; poll or move it to a worker.
     pub fn wait(self) -> Result<T, Error> {
         self.0
             .recv()
@@ -138,10 +144,45 @@ pub(crate) struct Shared {
 
 type Job = Box<dyn FnOnce(&Shared) + Send>;
 
+/// Spawns `count` workers (at least one) draining one queue, and returns its sender.
+fn spawn_workers(shared: &Arc<Shared>, count: usize, label: &str) -> Sender<Job> {
+    let (tx, rx) = channel::<Job>();
+    let rx = Arc::new(Mutex::new(rx));
+    for i in 0..count.max(1) {
+        let rx = Arc::clone(&rx);
+        let shared = Arc::clone(shared);
+        thread::Builder::new()
+            .name(format!("{label}-{i}"))
+            .spawn(move || {
+                loop {
+                    // Lock only while receiving; never while running the job.
+                    let job = {
+                        let Ok(guard) = rx.lock() else { break };
+                        guard.recv()
+                    };
+                    match job {
+                        // A panicking job must not take its worker with it: the pool never
+                        // respawns, so the worker would be gone for the rest of the session. The
+                        // job's reply sender drops while unwinding, so its caller sees the stop.
+                        Ok(job) => {
+                            let _ = catch_unwind(AssertUnwindSafe(|| job(&shared)));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .expect("spawn flamewm-rfs worker");
+    }
+    tx
+}
+
 /// Cheap handle to the shared worker pool; clones may move to any thread.
 #[derive(Clone)]
 pub struct RemoteFs {
+    /// Listings, stats and other short requests.
     tx: Sender<Job>,
+    /// Downloads and uploads, kept off `tx` so they cannot starve short requests.
+    xfer: Sender<Job>,
     cache: Arc<Mutex<ListCache>>,
 }
 
@@ -166,29 +207,9 @@ impl RemoteFs {
             keygen: config.keygen,
             idle: config.idle_timeout,
         });
-        let (tx, rx) = channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
-        for i in 0..config.workers.max(1) {
-            let rx = Arc::clone(&rx);
-            let shared = Arc::clone(&shared);
-            thread::Builder::new()
-                .name(format!("flamewm-rfs-{i}"))
-                .spawn(move || {
-                    loop {
-                        // Lock only while receiving; never while running the job.
-                        let job = {
-                            let Ok(guard) = rx.lock() else { break };
-                            guard.recv()
-                        };
-                        match job {
-                            Ok(job) => job(&shared),
-                            Err(_) => break,
-                        }
-                    }
-                })
-                .expect("spawn flamewm-rfs worker");
-        }
-        Self { tx, cache }
+        let tx = spawn_workers(&shared, config.workers, "flamewm-rfs");
+        let xfer = spawn_workers(&shared, TRANSFER_WORKERS, "flamewm-rfs-xfer");
+        Self { tx, xfer, cache }
     }
 
     fn submit<T: Send + 'static>(
@@ -315,12 +336,13 @@ impl RemoteFs {
         })
     }
 
-    /// Copy a remote file to `local` via a `.flamewm-part` temp file, renamed on success.
+    /// Copy a remote file to `local` via a `.flamewm-part` temp file. Never replaces an existing
+    /// `local`: a file that appears meanwhile fails with `AlreadyExists`.
     #[must_use]
     pub fn download(&self, url: &Url, local: &Path, cancel: &Cancel) -> Receiver<TransferEvent> {
         let (tx, rx) = channel();
         let (url, local, cancel) = (url.clone(), local.to_path_buf(), cancel.clone());
-        let _ = self.tx.send(Box::new(move |sh: &Shared| {
+        let _ = self.xfer.send(Box::new(move |sh: &Shared| {
             let event = match download_job(sh, &url, &local, &cancel, &tx) {
                 Ok(bytes) => TransferEvent::Done { bytes },
                 Err(e) => TransferEvent::Failed(e),
@@ -330,13 +352,16 @@ impl RemoteFs {
         rx
     }
 
-    /// Copy `local` to the remote path via a temp file and atomic rename. The remote temp file is
-    /// removed on failure or cancellation.
+    /// Copy `local` to the remote path via a temp file and an atomic rename over `url`, replacing an
+    /// existing file as uploads always have. The remote temp file is removed on failure or
+    /// cancellation, so a broken stream never replaces the old file. A directory at `url` fails with
+    /// `AlreadyExists` and is left untouched. The explorer picks a free name first, so it never
+    /// replaces by accident.
     #[must_use]
     pub fn upload(&self, local: &Path, url: &Url, cancel: &Cancel) -> Receiver<TransferEvent> {
         let (tx, rx) = channel();
         let (local, url, cancel) = (local.to_path_buf(), url.clone(), cancel.clone());
-        let _ = self.tx.send(Box::new(move |sh: &Shared| {
+        let _ = self.xfer.send(Box::new(move |sh: &Shared| {
             // Only a completed upload changes the destination listing; a failed or cancelled one
             // leaves it untouched, so skip the cache invalidation (whose generation bump would
             // also discard unrelated in-flight listings).
@@ -575,6 +600,9 @@ fn list_stream(
     // Bytes of `carry` already scanned for the link marker, so each read scans only new bytes.
     let mut link_scan = 0usize;
     let mut start = 0usize;
+    // Bytes of `carry` already known to hold no newline past `start`, so a long unterminated
+    // line is scanned once rather than again on every read.
+    let mut newline_scan = 0usize;
     loop {
         if cancel.is_cancelled() {
             proc.kill();
@@ -587,12 +615,13 @@ fn list_stream(
                 if links.is_none() {
                     links = split_link_prefix_bounded_from(&mut carry, &mut link_scan);
                     start = 0;
+                    newline_scan = 0;
                 }
                 let Some(known) = links.as_ref() else {
                     continue;
                 };
-                while let Some(offset) = carry[start..].iter().position(|&b| b == b'\n') {
-                    let pos = start + offset;
+                while let Some(offset) = carry[newline_scan..].iter().position(|&b| b == b'\n') {
+                    let pos = newline_scan + offset;
                     if let Err(e) = ensure_listing_room(total + page.len()) {
                         proc.kill();
                         return Err(e);
@@ -612,6 +641,7 @@ fn list_stream(
                         page.push(e);
                     }
                     start = pos + 1;
+                    newline_scan = start;
                     // Check per line: one read may carry many rows, and the first page must stay small.
                     if page.len() >= limit {
                         let chunk: Arc<[Entry]> = Arc::from(std::mem::take(&mut page));
@@ -621,10 +651,13 @@ fn list_stream(
                         limit = PAGE;
                     }
                 }
+                // The loop ends with no newline in `carry[newline_scan..]`.
+                newline_scan = carry.len();
                 if start > 0 {
                     // Compact consumed bytes once per read instead of shifting the buffer per line.
                     carry.drain(..start);
                     start = 0;
+                    newline_scan = carry.len();
                 }
                 // An unterminated line never reaches the parser, so bound the carry itself:
                 // past the byte cap it cannot become an accepted entry, only memory growth.
@@ -797,6 +830,10 @@ fn download_job(
     cancel: &Cancel,
     tx: &Sender<TransferEvent>,
 ) -> Result<u64, Error> {
+    // `..` or a bare root has no file name to publish under; refuse before any network work.
+    if local.file_name().is_none() {
+        return Err(Error::Io("destination has no file name".into()));
+    }
     let key = ensure_cancelled(sh, url, cancel)?;
     // Held for the whole download, including the size probe, so idle eviction cannot close the
     // master under the `cat` stream.
@@ -820,7 +857,15 @@ fn download_job(
         .write(true)
         .create_new(true)
         .open(&part)?;
-    let mut proc = sh.transport.spawn(&key, &shell::cat(&path), false)?;
+    let mut proc = match sh.transport.spawn(&key, &shell::cat(&path), false) {
+        Ok(proc) => proc,
+        Err(e) => {
+            // The part file already exists; a failed spawn must not leave it behind.
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
     let mut done = 0u64;
     let mut last = Instant::now();
     let mut last_sent = 0u64;
@@ -875,7 +920,11 @@ fn download_job(
             }
             if let Err(e) = publish_no_replace(&part, local) {
                 let _ = std::fs::remove_file(&part);
-                return Err(e.into());
+                return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    Error::AlreadyExists(local.display().to_string())
+                } else {
+                    e.into()
+                });
             }
             Ok(done)
         }
@@ -889,7 +938,8 @@ fn download_job(
 /// Move `part` to `target` without replacing anything: a file that appeared after the caller's
 /// `destination_for` check fails with `AlreadyExists` instead of being overwritten. `hard_link`
 /// is atomic and fails on an existing entry (including a dangling symlink) and does not follow it.
-/// Filesystems without hard links fall back to a check-then-rename, which keeps a small race.
+/// Filesystems without hard links claim `target` with `create_new` (`O_EXCL`, which refuses any
+/// existing name, symlink included), then rename over only that empty placeholder.
 fn publish_no_replace(part: &Path, target: &Path) -> std::io::Result<()> {
     match std::fs::hard_link(part, target) {
         Ok(()) => {
@@ -898,10 +948,20 @@ fn publish_no_replace(part: &Path, target: &Path) -> std::io::Result<()> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(already_exists(target)),
         Err(_) => {
-            if std::fs::symlink_metadata(target).is_ok() {
-                return Err(already_exists(target));
+            if let Err(e) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)
+            {
+                return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    already_exists(target)
+                } else {
+                    e
+                });
             }
-            std::fs::rename(part, target)
+            std::fs::rename(part, target).inspect_err(|_| {
+                let _ = std::fs::remove_file(target);
+            })
         }
     }
 }
@@ -1049,16 +1109,12 @@ fn probe_host_key(sh: &Shared, url: &Url, cancel: &Cancel) -> Result<HostKeyProm
     let host = url.host.clone();
     let port = url.port_or_default();
     // `-T` only bounds the TCP connect. A peer that accepts the socket and then stalls would block
-    // `output()` forever, so run it through the bounded collector like every other remote call.
+    // `output()` forever, so run it through the bounded collector like every other remote call,
+    // with the handshake bound so a stalled peer does not hold the dialog for the idle timeout.
     let mut cmd = std::process::Command::new(&sh.keyscan);
     cmd.args(["-T", "10", "-p", &port.to_string(), &host]);
-    let out = collect(
-        Proc::spawn(cmd, false)?,
-        &host,
-        sh.idle,
-        cancel,
-        MAX_COLLECTED,
-    )?;
+    let bound = handshake_bound(sh.transport.connect_timeout_secs, sh.idle);
+    let out = collect(Proc::spawn(cmd, false)?, &host, bound, cancel, MAX_COLLECTED)?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let (key_type, line) =
         pick_host_key(&text).ok_or_else(|| Error::ConnectionLost("no host key offered".into()))?;
@@ -1136,8 +1192,44 @@ fn known_hosts_path() -> Result<PathBuf, Error> {
     Ok(PathBuf::from(home).join(".ssh").join("known_hosts"))
 }
 
+/// The `known_hosts` entry to append for `prompt`. It must be exactly one line of
+/// `<host-or-[host]:port> <key-type> <key>` naming the host the user was shown; a prompt carrying
+/// anything else (embedded newline, another host) is refused rather than written.
+fn checked_known_hosts_line(prompt: &HostKeyPrompt) -> Result<&str, Error> {
+    let line = prompt.known_hosts_line.trim();
+    let bracketed = format!("[{}]:{}", prompt.host, prompt.port);
+    let well_formed = !line.chars().any(char::is_control)
+        && matches!(
+            line.split_whitespace().collect::<Vec<_>>().as_slice(),
+            [name, key_type, key, ..]
+                if (*name == prompt.host || *name == bracketed)
+                    && (key_type.starts_with("ssh-")
+                        || key_type.starts_with("ecdsa-sha2-")
+                        || key_type.starts_with("sk-"))
+                    && !key.is_empty()
+        );
+    if well_formed {
+        Ok(line)
+    } else {
+        Err(Error::InvalidUrl(
+            "host key entry does not match the probed host".into(),
+        ))
+    }
+}
+
+/// Bytes to write before a new entry: a newline when `existing` is non-empty and lacks one, so
+/// the entry is not joined onto the file's last line.
+fn known_hosts_separator(existing: &str) -> &'static str {
+    if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    }
+}
+
 fn trust_host_key(prompt: &HostKeyPrompt) -> Result<(), Error> {
     use std::os::unix::fs::OpenOptionsExt;
+    let line = checked_known_hosts_line(prompt)?;
     let path = known_hosts_path()?;
     if let Some(dir) = path.parent() {
         ensure_private_dir(dir)?;
@@ -1150,15 +1242,13 @@ fn trust_host_key(prompt: &HostKeyPrompt) -> Result<(), Error> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.into()),
     };
-    if existing
-        .lines()
-        .any(|l| l.trim() == prompt.known_hosts_line.trim())
-    {
+    if existing.lines().any(|l| l.trim() == line) {
         return Ok(());
     }
+    let host_name = line.split_whitespace().next();
     if existing
         .lines()
-        .any(|l| l.split_whitespace().next() == prompt.known_hosts_line.split_whitespace().next())
+        .any(|l| l.split_whitespace().next() == host_name)
     {
         // Same host name with a different key: never replace automatically.
         return Err(Error::HostKeyChanged {
@@ -1171,7 +1261,8 @@ fn trust_host_key(prompt: &HostKeyPrompt) -> Result<(), Error> {
         .append(true)
         .mode(0o600)
         .open(&path)?;
-    writeln!(f, "{}", prompt.known_hosts_line.trim_end())?;
+    write!(f, "{}", known_hosts_separator(&existing))?;
+    writeln!(f, "{line}")?;
     Ok(())
 }
 
@@ -1287,5 +1378,45 @@ mod tests {
             "fingerprint waited {:?}",
             started.elapsed()
         );
+    }
+
+    fn prompt(host: &str, port: u16, line: &str) -> HostKeyPrompt {
+        HostKeyPrompt {
+            host: host.into(),
+            port,
+            key_type: "ssh-ed25519".into(),
+            fingerprint_sha256: "SHA256:x".into(),
+            known_hosts_line: line.into(),
+        }
+    }
+
+    #[test]
+    fn host_key_line_must_be_one_entry_for_the_probed_host() {
+        let good = prompt("h.example", 22, "h.example ssh-ed25519 AAAAC3Nza");
+        assert_eq!(
+            checked_known_hosts_line(&good).unwrap(),
+            "h.example ssh-ed25519 AAAAC3Nza"
+        );
+        let bracketed = prompt("h.example", 2222, "[h.example]:2222 ssh-ed25519 AAAA");
+        assert!(checked_known_hosts_line(&bracketed).is_ok());
+        let injected = prompt(
+            "h.example",
+            22,
+            "h.example ssh-ed25519 AAAA\nevil.example ssh-ed25519 BBBB",
+        );
+        assert!(checked_known_hosts_line(&injected).is_err(), "newline");
+        let other_host = prompt("h.example", 22, "evil.example ssh-ed25519 AAAA");
+        assert!(checked_known_hosts_line(&other_host).is_err(), "host");
+        let no_key = prompt("h.example", 22, "h.example ssh-ed25519");
+        assert!(checked_known_hosts_line(&no_key).is_err(), "no key data");
+        let blank = prompt("h.example", 22, "   ");
+        assert!(checked_known_hosts_line(&blank).is_err(), "blank");
+    }
+
+    #[test]
+    fn known_hosts_entry_never_joins_the_previous_line() {
+        assert_eq!(known_hosts_separator(""), "");
+        assert_eq!(known_hosts_separator("a ssh-rsa K\n"), "");
+        assert_eq!(known_hosts_separator("a ssh-rsa K"), "\n");
     }
 }

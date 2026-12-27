@@ -1,7 +1,6 @@
 //! On-demand UI facade for the process monitor: document painting, cached row/sort state,
 //! and every user interaction that runs on the X11 thread.
 //! The sampler and window lifecycle stay in the crate root facade.
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
@@ -224,10 +223,11 @@ pub(super) struct Application {
     /// query changes, so a repaint for hover, a click or a scroll never re-sorts the whole table.
     hits: Vec<usize>,
     hits_dirty: bool,
-    /// Last CPU sort key per PID, paired with start time so PID reuse starts a fresh ranking.
-    cpu_sort_keys: HashMap<u32, (u64, f64)>,
-    /// Alternate map retains the previous allocation while the current sample's keys are rebuilt.
-    cpu_sort_keys_next: HashMap<u32, (u64, f64)>,
+    /// Last CPU sort key per process as `(pid, start, key)`, ascending by pid like the snapshot.
+    /// The start time pairs each key with one process, so PID reuse starts a fresh ranking.
+    cpu_sort_keys: Vec<(u32, u64, f64)>,
+    /// Alternate vector keeps the previous allocation while the current sample's keys are rebuilt.
+    cpu_sort_keys_next: Vec<(u32, u64, f64)>,
     /// CPU sort key of each snapshot process, indexed like `snapshot.processes`. The comparator
     /// reads this slice instead of hashing the PID map twice per comparison; capacity is kept
     /// across samples.
@@ -286,8 +286,8 @@ impl Application {
                 .collect(),
             hits: Vec::new(),
             hits_dirty: true,
-            cpu_sort_keys: HashMap::new(),
-            cpu_sort_keys_next: HashMap::new(),
+            cpu_sort_keys: Vec::new(),
+            cpu_sort_keys_next: Vec::new(),
             cpu_keys: Vec::new(),
             folded_query: String::new(),
             folded_source: String::new(),
@@ -383,32 +383,43 @@ impl Application {
         let processes = &self.snapshot.processes;
         let query = self.folded_query.as_str();
         self.hits.clear();
-        // Ping-pong the maps: prior keys remain available for hysteresis, while the cleared
-        // alternate reuses its capacity. Exited PIDs drop out without allocating a map per sample.
+        // Ping-pong the vectors: prior keys remain available for hysteresis, while the cleared
+        // alternate reuses its capacity. Exited PIDs drop out without any per-sample allocation.
         // The same pass also builds the filtered hit list and, for a CPU sort, the per-process
-        // key slice the comparator reads: no second walk of the snapshot and no PID hash lookup
-        // per comparison.
+        // key slice the comparator reads: no second walk of the snapshot and no hash per process.
         let cpu_sort = sort == Sort::Cpu;
         let mut cpu_sort_keys = std::mem::take(&mut self.cpu_sort_keys_next);
         cpu_sort_keys.clear();
         self.cpu_keys.clear();
         if cpu_sort {
             self.cpu_keys.reserve(processes.len());
+            cpu_sort_keys.reserve(processes.len());
         }
+        // Both the snapshot and the previous keys are ascending by pid, so one forward cursor finds
+        // each process's previous key. Only the CPU comparator reads the hysteresis keys, so other
+        // sorts skip the lookup and leave the keys empty: a later CPU sort starts from current
+        // values.
+        let previous = &self.cpu_sort_keys;
+        let mut previous_at = 0_usize;
         for (index, process) in processes.iter().enumerate() {
-            // Only the CPU comparator reads the hysteresis keys, so other sorts skip the per-process
-            // lookup and insert; the map is left empty and a later CPU sort starts from current values.
             if cpu_sort {
-                let cpu = match self.cpu_sort_keys.get(&process.pid) {
-                    Some(&(start, cpu))
-                        if start == process.start
+                while previous
+                    .get(previous_at)
+                    .is_some_and(|&(pid, _, _)| pid < process.pid)
+                {
+                    previous_at += 1;
+                }
+                let cpu = match previous.get(previous_at) {
+                    Some(&(pid, start, cpu))
+                        if pid == process.pid
+                            && start == process.start
                             && (cpu - process.cpu).abs() < CPU_SORT_HYSTERESIS =>
                     {
                         cpu
                     }
                     _ => process.cpu,
                 };
-                cpu_sort_keys.insert(process.pid, (process.start, cpu));
+                cpu_sort_keys.push((process.pid, process.start, cpu));
                 self.cpu_keys.push(cpu);
             }
             if process_matches(process, query) {
@@ -697,6 +708,21 @@ impl Application {
         flamewm_ui_x11::surface_style::project_surface_outline(doc, "task-manager", &self.theme)?;
         doc.color_variable("--accent", UiColor::from_rgb(accent, 255))?;
         doc.color_variable("--accent-soft", UiColor::from_rgb(accent, 42))?;
+        // Menu selected-row style (ui/shared/menu.css): the Start category wash and outline.
+        doc.color_variable(
+            "--accent-select",
+            UiColor::from_rgb(
+                accent,
+                flamewm_ui_core::context_menu::MENU_SELECT_WASH_ALPHA,
+            ),
+        )?;
+        doc.color_variable(
+            "--accent-select-edge",
+            UiColor::from_rgb(
+                accent,
+                flamewm_ui_core::context_menu::MENU_SELECT_EDGE_ALPHA,
+            ),
+        )?;
         // Text and overlay tokens follow the appearance; the root defaults in task-manager.css are Dark.
         flamewm_ui_document::appearance_tokens::project_appearance_tokens(doc, &self.theme)?;
         doc.color_variable(

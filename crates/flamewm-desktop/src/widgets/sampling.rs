@@ -220,13 +220,17 @@ impl WidgetState {
         key.0 == samples.generation
     }
 
+    /// Serializes on the UI turn and queues the write. The quarantine read and the fsync run on the
+    /// save worker; a failure is logged there.
     pub(crate) fn persist(&self) {
-        if let Err(error) = flamewm_widgets_core::widgets::persist(&self.path, &self.store) {
-            super::super::log_limit::emit(
-                "widget state save failed",
-                format_args!("desktop: widget state save failed: {error:?}"),
-            );
-        }
+        let text = flamewm_widgets_core::widgets::serialize(&self.store);
+        let path = self.path.clone();
+        let job_path = path.clone();
+        flamewm_api::disk_io::submit(
+            path,
+            "widget state",
+            Box::new(move || flamewm_widgets_core::widgets::persist_serialized(&job_path, &text)),
+        );
     }
 
     pub(crate) fn is_editing(&self) -> bool {

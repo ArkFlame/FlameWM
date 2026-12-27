@@ -17,6 +17,10 @@ pub(super) struct Hints<'a> {
     pub(super) desktop_entry: Option<&'a str>,
 }
 
+/// Hint entries inspected per notification. Clients send a handful of hints, so a peer that sends
+/// millions cannot hold the reactor in this scan; entries past the window are ignored.
+pub(super) const MAX_HINT_ENTRIES: usize = 64;
+
 pub(super) fn parse_hints(mut hints: Iter<'_>) -> Hints<'_> {
     let mut parsed = Hints {
         urgency: NotificationUrgency::Normal,
@@ -27,7 +31,11 @@ pub(super) fn parse_hints(mut hints: Iter<'_>) -> Hints<'_> {
         image_path: None,
         desktop_entry: None,
     };
-    while let Some(mut entry) = hints.recurse(ArgType::DictEntry) {
+    let mut scanned = 0;
+    while scanned < MAX_HINT_ENTRIES
+        && let Some(mut entry) = hints.recurse(ArgType::DictEntry)
+    {
+        scanned += 1;
         hints.next();
         let Ok(key) = entry.read::<&str>() else {
             continue;

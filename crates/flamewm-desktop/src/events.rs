@@ -535,11 +535,28 @@ pub(crate) fn double_click_pressed(state: &DesktopState, id: &str, x: f32, y: f3
     )
 }
 
-pub(crate) fn open_item(state: &DesktopState, index: usize) -> Result<(), String> {
-    let Some(item) = state.model.items().nth(index) else {
+pub(crate) fn open_item(state: &mut DesktopState, index: usize) -> Result<(), String> {
+    // A new open supersedes a double-click still held for a launcher's first read.
+    state.deferred_open = None;
+    let Some((kind, path)) = state
+        .model
+        .items()
+        .nth(index)
+        .map(|item| (item.kind, item.path.clone()))
+    else {
         return Ok(());
     };
-    if let Err(error) = open_item_inner(state, item.kind, &item.path) {
+    // A launcher whose first read is still on the launcher worker has no cache entry yet. Hold the
+    // open and run it when that read lands (`refresh_launcher_results`), instead of refusing it.
+    if open_waits_for_parse(
+        kind == DesktopItemKind::DesktopLauncher,
+        state.launchers.contains_key(&path),
+        state.launcher_pending.contains_key(&path),
+    ) {
+        state.deferred_open = Some((path, Instant::now()));
+        return Ok(());
+    }
+    if let Err(error) = open_item_inner(state, kind, &path) {
         // Double-click/open boundary: spawn intent failure is logged and
         // counted; the event loop stays alive. Child exit after a successful
         // spawn is not a Flame error and never reaches this path.
@@ -549,20 +566,52 @@ pub(crate) fn open_item(state: &DesktopState, index: usize) -> Result<(), String
     Ok(())
 }
 
+/// Starts one open on a worker. The UI turn only reads the in-memory launcher cache, because the
+/// trust check, symlink resolution, `.desktop` parsing, and the opener all touch the file system
+/// (a dead network mount can block any of them). The worker gets `kind` and an owned copy of
+/// `path` captured at the double-click, so a refresh before it runs cannot retarget the open to
+/// another row. The worker writes no desktop state, so it needs no generation tag; its failures
+/// go through the same report and counter as before.
 pub(crate) fn open_item_inner(
     state: &DesktopState,
     kind: DesktopItemKind,
     path: &Path,
 ) -> Result<(), String> {
+    if launcher_open_kind(kind == DesktopItemKind::DesktopLauncher) == LauncherOpen::DesktopEntry {
+        let launchable = state.launchers.get(path).is_some_and(|meta| meta.valid);
+        if !launchable {
+            return Err(format!(
+                "desktop entry is not launchable: {}",
+                path.display()
+            ));
+        }
+    }
+    // The browser secret probe sleeps and makes blocking D-Bus calls before the spawn, so the
+    // whole open runs on a worker like the file tools. The event thread must stay live while a
+    // locked or hung KWallet is probed.
+    let target = path.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("flamewm-desktop-open".to_owned())
+        .spawn(move || {
+            // A panic must be counted like a failed spawn, not dropped with the record.
+            let outcome = flamewm_session_core::diagnostics::guard("desktop-open", move || {
+                run_open_item(kind, &target)
+            })
+            .unwrap_or_else(|record| Err(format!("panicked: {}", record.cause)));
+            if let Err(error) = outcome {
+                report_action_failure("open item", error);
+                spawn_failure_counter().increment();
+            }
+        });
+    spawned
+        .map(|_| ())
+        .map_err(|error| format!("start open item: {error}"))
+}
+
+/// Worker body of [`open_item_inner`]: the same checks, in the same order, as the UI turn ran them.
+fn run_open_item(kind: DesktopItemKind, path: &Path) -> Result<(), String> {
     match launcher_open_kind(kind == DesktopItemKind::DesktopLauncher) {
         LauncherOpen::DesktopEntry => {
-            let launchable = state.launchers.get(path).is_some_and(|meta| meta.valid);
-            if !launchable {
-                return Err(format!(
-                    "desktop entry is not launchable: {}",
-                    path.display()
-                ));
-            }
             if !flamewm_applications::desktop_file_is_trusted(path) {
                 notify_untrusted_launcher(path);
                 return Err(format!(
@@ -576,37 +625,15 @@ pub(crate) fn open_item_inner(
             let entry = DesktopEntry::from_placed_file_with_id(path, id.clone())
                 .map_err(|error| format!("{error:?}"))?
                 .ok_or_else(|| format!("desktop entry is not launchable: {}", path.display()))?;
-            // The browser secret probe sleeps and makes blocking D-Bus calls before the
-            // spawn, so the whole launch runs on a worker like the file tools. The event
-            // thread must stay live while a locked or hung KWallet is probed.
-            let target = path.to_path_buf();
-            let spawned = std::thread::Builder::new()
-                .name("flamewm-desktop-open".to_owned())
-                .spawn(move || {
-                    // A panic must be counted like a failed spawn, not dropped with the record.
-                    let outcome =
-                        flamewm_session_core::diagnostics::guard("desktop-open", move || {
-                            // Same process-wide in-flight owner as the other launch paths, keyed by
-                            // the canonical desktop id and this entry's path, so a duplicate
-                            // activation of the same entry is coalesced while a different entry
-                            // stays independent.
-                            flamewm_applications::shared_application_catalog()
-                                .launch_coalesced_target(&id, &target, || {
-                                    entry.launch(&ApplicationLaunchOptions::default())
-                                })
-                                .unwrap_or(Ok(()))
-                                .map_err(|error| format!("{error:?}"))
-                        })
-                        .unwrap_or_else(|record| Err(format!("panicked: {}", record.cause)));
-                    if let Err(error) = outcome {
-                        report_action_failure("open item", error);
-                        spawn_failure_counter().increment();
-                    }
-                });
-            if let Err(error) = spawned {
-                return Err(format!("start open item: {error}"));
-            }
-            Ok(())
+            // Same process-wide in-flight owner as the other launch paths, keyed by the canonical
+            // desktop id and this entry's path, so a duplicate activation of the same entry is
+            // coalesced while a different entry stays independent.
+            flamewm_applications::shared_application_catalog()
+                .launch_coalesced_target(&id, path, || {
+                    entry.launch(&ApplicationLaunchOptions::default())
+                })
+                .unwrap_or(Ok(()))
+                .map_err(|error| format!("{error:?}"))
         }
         LauncherOpen::RegularFile if kind == DesktopItemKind::Directory => {
             flamewm_applications::open_directory(path).map_err(|error| format!("{error:?}"))
@@ -614,9 +641,7 @@ pub(crate) fn open_item_inner(
         LauncherOpen::RegularFile => {
             // The listing can predate a retarget: a link that now names a desktop entry must
             // take the launcher path, never the plain-file opener.
-            let retargeted = std::fs::canonicalize(path)
-                .is_ok_and(|target| flamewm_desktop_core::model::is_desktop_entry_path(&target));
-            if retargeted {
+            if resolves_to_desktop_entry(std::fs::canonicalize(path)) {
                 return Err(format!(
                     "desktop entry must be opened from its launcher: {}",
                     path.display()
@@ -628,13 +653,59 @@ pub(crate) fn open_item_inner(
     }
 }
 
+/// True when a resolved path names a `.desktop` entry. A path that cannot be resolved is not one.
+fn resolves_to_desktop_entry(resolved: std::io::Result<PathBuf>) -> bool {
+    resolved.is_ok_and(|target| flamewm_desktop_core::model::is_desktop_entry_path(&target))
+}
+
+/// Longest file name shown in a notification, in characters. Longer names end in an ellipsis.
+const NOTIFICATION_NAME_CHARS: usize = 80;
+
+/// Format and bidi-control characters that can hide or reorder text in a notification.
+fn is_hidden_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Makes a file name safe to put in notification text: control and hidden format characters are
+/// dropped, the markup characters are escaped, and the length is capped.
+fn notification_name(name: &std::ffi::OsStr) -> String {
+    let visible: Vec<char> = name
+        .to_string_lossy()
+        .chars()
+        .filter(|&ch| !ch.is_control() && !is_hidden_format_char(ch))
+        .collect();
+    if visible.is_empty() {
+        return "(unnamed)".to_owned();
+    }
+    let mut out = String::new();
+    for &ch in visible.iter().take(NOTIFICATION_NAME_CHARS) {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    if visible.len() > NOTIFICATION_NAME_CHARS {
+        out.push('…');
+    }
+    out
+}
+
 fn notify_untrusted_launcher(path: &Path) {
     let name = path.file_name().unwrap_or(path.as_os_str());
     let mut command = std::process::Command::new("notify-send");
     command
         .arg("--app-name=FlameWM Desktop")
         .arg("--")
-        .arg(format!("Launcher blocked: {}", name.to_string_lossy()))
+        .arg(format!("Launcher blocked: {}", notification_name(name)))
         .arg("It is not marked executable. If you trust it, run chmod +x on it and open it again.");
     if let Err(error) = flamewm_applications::spawn_reaped(&mut command) {
         eprintln!("desktop: notification unavailable: {error}");
@@ -699,4 +770,20 @@ pub(crate) fn pointer_point(action: &UiActionEvent, bounds: Rect) -> Point {
         (action.x.round() as i32).clamp(bounds.x, max_x),
         (action.y.round() as i32).clamp(bounds.y, max_y),
     )
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+
+    #[test]
+    fn retarget_check_names_only_desktop_entries() {
+        let entry = PathBuf::from("/apps/app.desktop");
+        let notes = PathBuf::from("/docs/notes.txt");
+        assert!(resolves_to_desktop_entry(Ok(entry)));
+        assert!(!resolves_to_desktop_entry(Ok(notes)));
+        assert!(!resolves_to_desktop_entry(Err(
+            std::io::ErrorKind::NotFound.into()
+        )));
+    }
 }

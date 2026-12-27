@@ -9,6 +9,7 @@
 
 use crate::capture::{self, Image, Rect};
 use crate::outputs::Grid;
+use flamewm_api::child_wait;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::io;
@@ -597,11 +598,12 @@ pub fn finish_encoder(child: &mut Child, flush: bool) -> io::Result<ExitStatus> 
         // ffmpeg's flush is usually quick; widen the exit probe so a slow one
         // does not cost forty wakeups a second for the whole deadline.
         let mut pause = Duration::from_millis(25);
+        let pidfd = child_wait::pidfd(child);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) if Instant::now() < deadline => {
-                    thread::park_timeout(pause);
+                    child_wait::park(pidfd.as_ref(), pause);
                     pause = (pause * 2).min(Duration::from_millis(100));
                 }
                 Ok(None) => break,

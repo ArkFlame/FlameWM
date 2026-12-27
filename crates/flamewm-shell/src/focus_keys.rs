@@ -14,8 +14,8 @@ pub fn tab_focus_after(payload: &str, focus: Option<usize>, stops: usize) -> Opt
     if key != "Tab" && key != "ISO_Left_Tab" {
         return None;
     }
-    let backward =
-        key == "ISO_Left_Tab" || modifiers.split('+').any(|modifier| modifier == "Shift");
+    let backward = key == "ISO_Left_Tab"
+        || flamewm_api::chord::chord_tokens(modifiers).any(|modifier| modifier == "Shift");
     Some(match (focus, backward) {
         (None, false) => 0,
         (None, true) => stops - 1,

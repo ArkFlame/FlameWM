@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use flamewm_api::FlameResult;
 use flamewm_dbus_reactor::{
-    ArgType, BusKind, BusPump, BusWatch, Iter, Message, MessageDisposition, MessageItem,
-    MessageItemArray, MessageType, Signature,
+    ArgType, BusKind, BusPump, BusWatch, Iter, MatchCallOutcome, MatchSubscription, Message,
+    MessageDisposition, MessageItem, MessageItemArray, MessageType, Signature,
 };
 
 use crate::icon_cache::{IconCache, IconCacheKey};
@@ -40,6 +41,10 @@ const MENU_INTERFACE: &str = "com.canonical.dbusmenu";
 const MAX_LAYOUT_WIRE_DEPTH: usize = 32;
 /// Total dbusmenu nodes accepted from one `GetLayout` reply, across all depths.
 const MAX_LAYOUT_NODES: usize = 4096;
+/// Total `a{sv}` property entries accepted from one `GetLayout` reply, across all nodes.
+const MAX_LAYOUT_PROPS: usize = 32768;
+/// Total text bytes retained from one `GetLayout` reply, after per-value truncation.
+const MAX_LAYOUT_TEXT_BYTES: usize = 1024 * 1024;
 /// Longest `IconThemePath` accepted, in bytes.
 const MAX_THEME_PATH_BYTES: usize = 4096;
 /// Directory levels and entries examined when looking for an `IconName` under `IconThemePath`.
@@ -48,6 +53,15 @@ const MAX_THEME_SCAN_ENTRIES: usize = 2048;
 /// Largest icon file taken from `IconThemePath`, in bytes. The shell decodes the file on its
 /// thread, so a tray glyph larger than this is left to the standard theme.
 const MAX_THEME_ICON_BYTES: u64 = 1024 * 1024;
+/// Memoised theme lookups held at once, and directories one lookup may list and still be cached.
+/// The cache is emptied when full, so its size is fixed whatever the items send.
+const MAX_THEME_CACHE_ENTRIES: usize = 64;
+const MAX_THEME_CACHE_DIRS: usize = 64;
+/// Age every listed directory must reach before its walk is cached. See `ThemeIconCache::settle`.
+const THEME_MTIME_SETTLE: Duration = Duration::from_secs(2);
+/// How long a request to an item may go unanswered before it is treated as failed. A hung
+/// application then cannot hold its layout or refresh slot forever.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `org.kde.StatusNotifierItem` methods the tray forwards on user input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +180,9 @@ enum Pending {
 struct WatcherState {
     registry: Registry,
     pending: HashMap<u32, Pending>,
+    /// When each serial in `pending` was sent. Entries outlive their replies until the next expiry
+    /// sweep drops them, so the map stays bounded by the requests sent within one `REQUEST_TIMEOUT`.
+    sent_at: HashMap<u32, Instant>,
     layouts: BTreeMap<ItemKey, LayoutReply>,
     iconless_reported: BTreeSet<ItemKey>,
     /// Signal-driven refreshes waiting for the end of the current bus drain. A burst of `New*`
@@ -180,6 +197,64 @@ struct WatcherState {
     needs_full: BTreeSet<ItemKey>,
     /// Single byte-bounded owner of decoded ARGB. Item snapshots keep only keys.
     icons: IconCache,
+    /// Answers to `IconName` lookups under item theme directories, reused while those directories
+    /// are unchanged. Animated icons send a `GetAll` per frame, so the walk must not repeat.
+    theme_icons: ThemeIconCache,
+    /// Rate limit for diagnostics about rejected registrations.
+    rejections: RejectLog,
+}
+
+/// Admits at most one rejection diagnostic per `INTERVAL`. The rest are counted, and the count is
+/// printed with the next line, so a client that sends registrations in a loop cannot flood stderr.
+#[derive(Default)]
+struct RejectLog {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RejectLog {
+    const INTERVAL: Duration = Duration::from_secs(10);
+
+    /// `Some(n)` when a line may be written now, where `n` rejections were suppressed since the last.
+    fn admit(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < Self::INTERVAL)
+        {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
+/// One finished `IconName` walk under a theme directory.
+struct ThemeLookup {
+    /// The canonical directory the walk started from. A retargeted `IconThemePath` misses on this.
+    dir: PathBuf,
+    /// Each directory the walk listed, with the mtime read before its entries were.
+    listed: Vec<(PathBuf, SystemTime)>,
+    /// The first matching file the walk met, before the size check.
+    found: Option<PathBuf>,
+}
+
+/// Memoised `IconName` lookups, keyed by the raw `IconThemePath` and `IconName`. A stored answer is
+/// reused only while every directory its walk listed still has the mtime it had then.
+struct ThemeIconCache {
+    lookups: HashMap<(String, String), ThemeLookup>,
+    /// A walk is stored only when every directory it listed is at least this old. Filesystems stamp
+    /// mtimes coarsely, so a change made in the same stamp as the listing would look like no change.
+    settle: Duration,
+}
+
+impl Default for ThemeIconCache {
+    fn default() -> Self {
+        Self {
+            lookups: HashMap::new(),
+            settle: THEME_MTIME_SETTLE,
+        }
+    }
 }
 
 /// The pump and its state are one lifetime: `pending` is keyed by serials assigned by that
@@ -190,28 +265,39 @@ struct WatcherState {
 pub struct TrayWatcher {
     pump: BusPump,
     state: WatcherState,
+    /// The two signal rules, queued without waiting for the daemon. Dropping them queues `RemoveMatch`.
+    matches: Vec<MatchSubscription>,
 }
 
 impl TrayWatcher {
     /// Claims the watcher name and registers this process as a host. Fails if another watcher
     /// already owns the name.
     pub fn connect() -> FlameResult<Self> {
-        let pump = BusPump::connect(BusKind::Session)?;
+        Self::from_pump(BusPump::connect(BusKind::Session)?)
+    }
+
+    /// [`TrayWatcher::connect`] over a session connection that is already open. The shell's
+    /// reconnect opens the connection on a worker thread; the two name requests are the only
+    /// round trips awaited here. The signal rules are queued, and `on_ready` checks their replies.
+    pub fn from_pump(pump: BusPump) -> FlameResult<Self> {
         pump.own_name(WATCHER_NAME)?;
         let host = format!("org.kde.StatusNotifierHost-{}", std::process::id());
         pump.own_name(&host)?;
         let mut state = WatcherState::default();
         // The host name is ours, so this cannot exceed capacity on an empty registry.
         let _ = state.registry.add_host(&host);
-        add_match(
-            &pump,
+        let matches = [
             "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg2=''",
-        )?;
-        add_match(
-            &pump,
             "type='signal',interface='org.kde.StatusNotifierItem'",
-        )?;
-        Ok(Self { pump, state })
+        ]
+        .into_iter()
+        .map(|rule| pump.add_match(rule))
+        .collect::<FlameResult<Vec<_>>>()?;
+        Ok(Self {
+            pump,
+            state,
+            matches,
+        })
     }
 
     #[must_use]
@@ -221,11 +307,18 @@ impl TrayWatcher {
 
     /// Drains pending bus traffic. Returns the number of messages visited.
     pub fn on_ready(&mut self) -> FlameResult<usize> {
-        let Self { pump, state } = self;
+        let Self {
+            pump,
+            state,
+            matches,
+        } = self;
         let visited = pump.on_ready(|message| state.handle(pump, message));
+        state.expire_pending(pump, Instant::now());
         // Sent once per item after the whole drain, even when the drain itself reported an error.
         state.flush_dirty(pump);
-        visited
+        let visited = visited?;
+        match_acks(matches, Instant::now())?;
+        Ok(visited)
     }
 
     /// Current items in key order with their reduced properties.
@@ -269,7 +362,10 @@ impl TrayWatcher {
 
     /// Takes the reply to the last `request_layout` for this item, if it has arrived.
     pub fn take_layout(&mut self, key: &ItemKey) -> Option<LayoutReply> {
-        self.state.layouts.remove(key)
+        // A menu the application never answers reads as `Failed` once its request times out.
+        let Self { pump, state, .. } = self;
+        state.expire_pending(pump, Instant::now());
+        state.layouts.remove(key)
     }
 
     /// Gives up on this item's layout: drops its pending request and any reply, so a late
@@ -342,18 +438,33 @@ impl WatcherState {
         }
     }
 
+    /// Writes one rejection diagnostic unless the rate limit holds it back. The message is built
+    /// only when a line is written.
+    fn log_rejection(&mut self, describe: impl FnOnce() -> String) {
+        let Some(suppressed) = self.rejections.admit(Instant::now()) else {
+            return;
+        };
+        if suppressed > 0 {
+            eprintln!("flamewm-tray: {suppressed} earlier registration rejections suppressed");
+        }
+        eprintln!("{}", describe());
+    }
+
     fn register_item(&mut self, pump: &BusPump, message: &Message) -> MessageDisposition {
         let Some(argument) = single_string(message) else {
-            eprintln!(
+            self.log_rejection(|| {
                 "flamewm-tray: skip StatusNotifierItem registration: expected one string argument"
-            );
+                    .to_owned()
+            });
             return MessageDisposition::Unhandled;
         };
         let sender = message.sender();
         let Ok(key) = parse_registration(&argument, sender.as_deref()) else {
-            eprintln!(
-                "flamewm-tray: skip malformed StatusNotifierItem registration {argument:?} from {sender:?}"
-            );
+            self.log_rejection(|| {
+                format!(
+                    "flamewm-tray: skip malformed StatusNotifierItem registration {argument:?} from {sender:?}"
+                )
+            });
             return MessageDisposition::Unhandled;
         };
         let registrant = sender.as_deref().unwrap_or_default();
@@ -364,42 +475,59 @@ impl WatcherState {
                     "StatusNotifierItemRegistered",
                     Some(&key.registry_string()),
                 );
-                if !key.service().starts_with(':') && !self.request_owner(pump, &key) {
-                    // Pending table full: retry on the next drain so the well-known name still resolves.
-                    self.owner_retry.insert(key.clone());
-                }
-                if !self.request_props(pump, &key, Refresh::EVERYTHING) {
-                    // Pending table full: retry on the next drain instead of leaving the item blank
-                    // until its first signal.
-                    self.mark_dirty(key.clone(), Refresh::EVERYTHING);
-                }
+                self.refresh_registered(pump, &key);
+            }
+            // A well-known name can be re-claimed by a new process before the old owner's
+            // `NameOwnerChanged` is seen, and that process registers again. Re-read the owner and
+            // the props so the entry follows the current process, not the recorded one.
+            Ok(Registration::Known) if !key.service().starts_with(':') => {
+                self.refresh_registered(pump, &key);
             }
             Ok(Registration::Known) => {}
             Err(_) => {
-                eprintln!(
-                    "flamewm-tray: skip StatusNotifierItem {}: item registry full or sender {registrant:?} at its item limit",
-                    key.registry_string()
-                );
+                self.log_rejection(|| {
+                    format!(
+                        "flamewm-tray: skip StatusNotifierItem {}: item registry full or sender {registrant:?} at its item limit",
+                        key.registry_string()
+                    )
+                });
                 return MessageDisposition::Unhandled;
             }
         }
         MessageDisposition::Reply(message.method_return())
     }
 
+    /// Re-reads an item's owner (well-known names only) and every property. A request the pending
+    /// table refuses is kept for the next drain instead of dropped.
+    fn refresh_registered(&mut self, pump: &BusPump, key: &ItemKey) {
+        if !key.service().starts_with(':') && !self.request_owner(pump, key) {
+            // Pending table full: retry on the next drain so the well-known name still resolves.
+            self.owner_retry.insert(key.clone());
+        }
+        if !self.request_props(pump, key, Refresh::EVERYTHING) {
+            // Pending table full: retry on the next drain instead of leaving the item blank
+            // until its first signal.
+            self.mark_dirty(key.clone(), Refresh::EVERYTHING);
+        }
+    }
+
     fn register_host(&mut self, pump: &BusPump, message: &Message) -> MessageDisposition {
         let Some(argument) = single_string(message) else {
-            eprintln!(
+            self.log_rejection(|| {
                 "flamewm-tray: skip StatusNotifierHost registration: expected one string argument"
-            );
+                    .to_owned()
+            });
             return MessageDisposition::Unhandled;
         };
         match self.registry.add_host(&argument) {
             Ok(Registration::Added) => emit(pump, "StatusNotifierHostRegistered", None),
             Ok(Registration::Known) => {}
             Err(_) => {
-                eprintln!(
-                    "flamewm-tray: skip StatusNotifierHost {argument}: host registry full or invalid name"
-                );
+                self.log_rejection(|| {
+                    format!(
+                        "flamewm-tray: skip StatusNotifierHost {argument}: host registry full or invalid name"
+                    )
+                });
                 return MessageDisposition::Unhandled;
             }
         }
@@ -410,6 +538,7 @@ impl WatcherState {
         let Some(serial) = message.get_reply_serial() else {
             return;
         };
+        self.sent_at.remove(&serial);
         match self.pending.remove(&serial) {
             Some(Pending::Props(key, refresh)) => {
                 // Lazy walk: entries outside `refresh` are stepped over undecoded, so a title or
@@ -424,19 +553,26 @@ impl WatcherState {
                     // reduces it to keys, so item clones cannot grow icon RAM. Each key is
                     // computed once and the buffer is moved into the cache, not hashed and
                     // cloned a second time by the snapshot projection below.
-                    let icon_pixmaps = self.admit_pixmaps(props.remove("IconPixmap"));
+                    // Icons that live snapshots show stay pinned while this reply is admitted, and
+                    // so do the keys admitted earlier in the reply: an eviction may only take an
+                    // unpinned entry. This item's own old keys are not pinned, since it replaces them.
+                    let mut pinned = self.live_icons(Some(&key));
+                    let icon_pixmaps = self.admit_pixmaps(props.remove("IconPixmap"), &mut pinned);
                     let attention_icon_pixmaps =
-                        self.admit_pixmaps(props.remove("AttentionIconPixmap"));
+                        self.admit_pixmaps(props.remove("AttentionIconPixmap"), &mut pinned);
                     let mut fresh = crate::item::ItemProps::from_owned_props(props);
                     fresh.icon_pixmaps = icon_pixmaps;
                     fresh.attention_icon_pixmaps = attention_icon_pixmaps;
                     // An icon found under the item's own theme directory is handed to the shell as
                     // an absolute path, which the icon resolver loads directly; otherwise the name
                     // stays a theme name and the standard theme answers it.
-                    if let Some(path) = themed_icon_file(&theme_root, &fresh.icon_name) {
+                    if let Some(path) = self.theme_icons.resolve(&theme_root, &fresh.icon_name) {
                         fresh.icon_name = path;
                     }
-                    if let Some(path) = themed_icon_file(&theme_root, &fresh.attention_icon_name) {
+                    if let Some(path) = self
+                        .theme_icons
+                        .resolve(&theme_root, &fresh.attention_icon_name)
+                    {
                         fresh.attention_icon_name = path;
                     }
                     // Non-icon refreshes never decode IconPixmap, so the cached keys survive.
@@ -488,31 +624,73 @@ impl WatcherState {
         let Some(serial) = message.get_reply_serial() else {
             return;
         };
-        // Every failed call frees its slot. Props keep the item's last good state. A failed layout
-        // is answered as Failed instead of left pending. A failed AboutToShow is optional in
-        // dbusmenu, so the layout is still read. A failed owner lookup means a well-known name
-        // with no owner: such an item can never be removed by a bus event, so it is dropped.
-        match self.pending.remove(&serial) {
-            Some(Pending::Layout(key)) => {
+        self.sent_at.remove(&serial);
+        if let Some(pending) = self.pending.remove(&serial) {
+            self.failed(pump, pending);
+        }
+    }
+
+    /// Settles a request that failed, whether the bus answered with an error or it timed out.
+    /// Props keep the item's last good state. A failed layout is answered as Failed instead of left
+    /// pending. A failed `AboutToShow` is optional in dbusmenu, so the layout is still read. A failed
+    /// owner lookup means a well-known name with no owner: such an item can never be removed by a
+    /// bus event, so it is dropped.
+    fn failed(&mut self, pump: &BusPump, pending: Pending) {
+        match pending {
+            Pending::Layout(key) => {
                 self.layouts.insert(key, LayoutReply::Failed);
             }
-            Some(Pending::AboutToShow(key, menu_path)) => self.fetch_layout(pump, key, &menu_path),
-            Some(Pending::Owner(key)) => self.forget_item(pump, &key),
+            Pending::AboutToShow(key, menu_path) => self.fetch_layout(pump, key, &menu_path),
+            Pending::Owner(key) => self.forget_item(pump, &key),
             // The last good props stay, but the item is refreshed in full on its next signal.
-            Some(Pending::Props(key, _)) => {
+            Pending::Props(key, _) => {
                 self.needs_full.insert(key);
             }
-            None => {}
         }
+    }
+
+    /// Settles every request unanswered for longer than `REQUEST_TIMEOUT`. An owner lookup is not
+    /// given up on: it is asked again on the next drain, since a slow daemon may still answer.
+    fn expire_pending(&mut self, pump: &BusPump, now: Instant) {
+        for pending in self.take_expired(now) {
+            match pending {
+                Pending::Owner(key) => {
+                    self.owner_retry.insert(key);
+                }
+                pending => self.failed(pump, pending),
+            }
+        }
+    }
+
+    /// Removes every request sent at least `REQUEST_TIMEOUT` before `now` and returns the ones still
+    /// unanswered. Replies already handled leave only a stale `sent_at` entry, which is dropped here.
+    fn take_expired(&mut self, now: Instant) -> Vec<Pending> {
+        let overdue: Vec<u32> = self
+            .sent_at
+            .iter()
+            .filter(|(_, sent)| now.saturating_duration_since(**sent) >= REQUEST_TIMEOUT)
+            .map(|(serial, _)| *serial)
+            .collect();
+        overdue
+            .into_iter()
+            .filter_map(|serial| {
+                self.sent_at.remove(&serial);
+                self.pending.remove(&serial)
+            })
+            .collect()
+    }
+
+    /// Records `pending` as sent under `serial`, so `take_expired` can time it out.
+    fn track(&mut self, serial: u32, pending: Pending) {
+        self.sent_at.insert(serial, Instant::now());
+        self.pending.insert(serial, pending);
     }
 
     /// Sends the `GetLayout` that follows an `AboutToShow`. Only the current request reaches here:
     /// a superseding or cancelled request has already removed its `AboutToShow` entry.
     fn fetch_layout(&mut self, pump: &BusPump, key: ItemKey, menu_path: &str) {
         match send_get_layout(pump, &key, menu_path) {
-            Some(serial) => {
-                self.pending.insert(serial, Pending::Layout(key));
-            }
+            Some(serial) => self.track(serial, Pending::Layout(key)),
             None => {
                 self.layouts.insert(key, LayoutReply::Failed);
             }
@@ -579,14 +757,21 @@ impl WatcherState {
         if !new_owner.is_empty() {
             return;
         }
-        for key in self.registry.remove_for_name(name) {
+        // The bus broadcasts every name change, and nearly all are unrelated clients. Only a
+        // removal has state to drop, so anything else stops before the per-item sweep.
+        let gone = self.registry.remove_for_name(name);
+        let host_gone = self.registry.remove_host(name);
+        if gone.is_empty() && !host_gone {
+            return;
+        }
+        for key in &gone {
             emit(
                 pump,
                 "StatusNotifierItemUnregistered",
                 Some(&key.registry_string()),
             );
         }
-        if self.registry.remove_host(name) {
+        if host_gone {
             emit(pump, "StatusNotifierHostUnregistered", None);
         }
         self.drop_stale_state();
@@ -596,9 +781,17 @@ impl WatcherState {
     /// items with identical pixmaps, so the live set is the union over every item: a key stays
     /// while at least one owner holds it, and only fully unreferenced entries are released.
     fn prune_icons(&mut self) {
-        let live: BTreeSet<IconCacheKey> = self
-            .registry
+        let live = self.live_icons(None);
+        self.icons.retain_keys(&live);
+    }
+
+    /// Keys referenced by the registered items' snapshots, leaving out `except` when given. The
+    /// union covers every owner, so a content key shared by several items stays live while any
+    /// item holds it.
+    fn live_icons(&self, except: Option<&ItemKey>) -> BTreeSet<IconCacheKey> {
+        self.registry
             .items()
+            .filter(|(key, _)| except != Some(*key))
             .flat_map(|(_, item)| {
                 item.props
                     .icon_pixmaps
@@ -606,16 +799,24 @@ impl WatcherState {
                     .chain(&item.props.attention_icon_pixmaps)
                     .copied()
             })
-            .collect();
-        self.icons.retain_keys(&live);
+            .collect()
     }
 
     /// Admits one decoded `IconPixmap`-family property into the bounded cache and returns its keys.
-    fn admit_pixmaps(&mut self, value: Option<PropValue>) -> Vec<IconCacheKey> {
+    /// Every admitted key joins `pinned`, so later admissions in the same reply cannot evict it.
+    fn admit_pixmaps(
+        &mut self,
+        value: Option<PropValue>,
+        pinned: &mut BTreeSet<IconCacheKey>,
+    ) -> Vec<IconCacheKey> {
         match value {
             Some(PropValue::Pixmaps(pixmaps)) => pixmaps
                 .into_iter()
-                .map(|pixmap| self.icons.admit_owned(pixmap))
+                .map(|pixmap| {
+                    let key = self.icons.admit_owned(pixmap, pinned);
+                    pinned.insert(key);
+                    key
+                })
                 .collect(),
             _ => Vec::new(),
         }
@@ -660,7 +861,7 @@ impl WatcherState {
         }
     }
 
-    /// `false` when the pending table was full and nothing was sent.
+    /// `false` when nothing was sent (see [`WatcherState::request`]).
     fn request_owner(&mut self, pump: &BusPump, key: &ItemKey) -> bool {
         self.request(
             pump,
@@ -673,7 +874,7 @@ impl WatcherState {
         )
     }
 
-    /// `false` when the pending table was full and nothing was sent.
+    /// `false` when nothing was sent (see [`WatcherState::request`]).
     fn request_props(&mut self, pump: &BusPump, key: &ItemKey, refresh: Refresh) -> bool {
         // A failure can land after a signal's `mark_dirty` but before the flush of the same drain,
         // so the full-refresh rule is applied here too, where every `GetAll` is built.
@@ -698,8 +899,8 @@ impl WatcherState {
         )
     }
 
-    /// `false` only when the pending table is full and this request would add a new slot; a build
-    /// or send failure still counts as handled, as before.
+    /// `false` when nothing was sent: the pending table is full and this request would add a new
+    /// slot, or libdbus refused the send. A build failure is permanent and still counts as handled.
     fn request(
         &mut self,
         pump: &BusPump,
@@ -720,26 +921,29 @@ impl WatcherState {
         let Ok(call) = build(service) else {
             return true;
         };
-        if let Ok(serial) = pump.send(call) {
-            // One outstanding request per (kind, item): a chatty item that re-announces itself or
-            // never answers must not consume the shared pending budget and starve other items.
-            self.pending
-                .retain(|_, existing| !existing.same_slot(&pending));
-            self.pending.insert(serial, pending);
-        }
+        // A refused send left nothing outstanding, so it reports "not sent" and the caller keeps
+        // its refresh or owner lookup for the next drain instead of dropping it.
+        let Ok(serial) = pump.send(call) else {
+            return false;
+        };
+        // One outstanding request per (kind, item): a chatty item that re-announces itself or
+        // never answers must not consume the shared pending budget and starve other items.
+        self.pending
+            .retain(|_, existing| !existing.same_slot(&pending));
+        self.track(serial, pending);
         true
     }
 }
 
 impl WatcherState {
     /// Records the one outstanding layout request, which starts with its `AboutToShow` at `serial`.
-    /// Any other item's pending request and retained reply are superseded, so at most one
-    /// `MenuNode` tree is held at a time.
+    /// Any other item's layout request and retained layout reply are superseded, so at most one
+    /// `MenuNode` tree is held at a time. Property refreshes in flight are left alone.
     fn begin_layout(&mut self, key: &ItemKey, menu_path: &str, serial: u32) {
         self.layouts.clear();
         self.pending
             .retain(|_, pending| !matches!(pending, Pending::Layout(_) | Pending::AboutToShow(..)));
-        self.pending.insert(
+        self.track(
             serial,
             Pending::AboutToShow(key.clone(), menu_path.to_owned()),
         );
@@ -812,14 +1016,22 @@ fn tooltip_title_from_wire(entry: &mut Iter<'_>) -> Option<String> {
 
 /// Wire form of [`menu_props`]: walks the `a{sv}` and keeps the `s`/`b`/`i` values the menu reducer
 /// reads. Every other value, including the `ay` icon data, is stepped over undecoded.
-fn menu_props_from_wire(fields: &mut Iter<'_>) -> Option<BTreeMap<String, MenuValue>> {
+fn menu_props_from_wire(
+    fields: &mut Iter<'_>,
+    budget: &mut LayoutBudget,
+) -> Option<BTreeMap<String, MenuValue>> {
     let mut dict = fields.recurse(ArgType::Array)?;
     let mut props = BTreeMap::new();
     while matches!(dict.arg_type(), ArgType::DictEntry) {
+        // Every entry is charged, kept or not, so a reply with endless ignored entries still stops.
+        if budget.props == 0 {
+            return None;
+        }
+        budget.props -= 1;
         let mut entry = dict.recurse(ArgType::DictEntry)?;
         let name = entry.get::<&str>();
         entry.next();
-        if let (Some(name), Some(value)) = (name, menu_value_from_wire(&mut entry)) {
+        if let (Some(name), Some(value)) = (name, menu_value_from_wire(&mut entry, budget)) {
             props.insert(name.to_owned(), value);
         }
         dict.next();
@@ -827,22 +1039,46 @@ fn menu_props_from_wire(fields: &mut Iter<'_>) -> Option<BTreeMap<String, MenuVa
     Some(props)
 }
 
-/// One `a{sv}` value of a menu node, or `None` for a type the menu reducer does not read.
-fn menu_value_from_wire(entry: &mut Iter<'_>) -> Option<MenuValue> {
+/// One `a{sv}` value of a menu node, or `None` for a type the menu reducer does not read or a
+/// string that does not fit the reply's text budget.
+fn menu_value_from_wire(entry: &mut Iter<'_>, budget: &mut LayoutBudget) -> Option<MenuValue> {
     let mut variant = entry.recurse(ArgType::Variant)?;
     match variant.arg_type() {
-        ArgType::String => variant
-            .get::<&str>()
-            .map(|text| MenuValue::Str(truncate_on_boundary(text, MAX_ITEM_TEXT_BYTES).to_owned())),
+        ArgType::String => {
+            let text = truncate_on_boundary(variant.get::<&str>()?, MAX_ITEM_TEXT_BYTES);
+            if text.len() > budget.text_bytes {
+                return None;
+            }
+            budget.text_bytes -= text.len();
+            Some(MenuValue::Str(text.to_owned()))
+        }
         ArgType::Boolean => variant.get::<bool>().map(MenuValue::Bool),
         ArgType::Int32 => variant.get::<i32>().map(MenuValue::Int),
         _ => None,
     }
 }
 
-/// Decodes a `GetLayout` reply `(u revision, (ia{sv}av) root)` straight from the wire. The depth
-/// and node limits apply while walking, so a hostile wide tree stops at the budget instead of being
-/// fully materialised as `MessageItem`s first. Returns `None` for any other reply shape.
+/// What one `GetLayout` reply may still spend while it is decoded: nodes, property entries and
+/// retained text bytes. Charged as the wire is walked, so a hostile reply stops at the bound.
+struct LayoutBudget {
+    nodes: usize,
+    props: usize,
+    text_bytes: usize,
+}
+
+impl LayoutBudget {
+    const fn new() -> Self {
+        Self {
+            nodes: MAX_LAYOUT_NODES,
+            props: MAX_LAYOUT_PROPS,
+            text_bytes: MAX_LAYOUT_TEXT_BYTES,
+        }
+    }
+}
+
+/// Decodes a `GetLayout` reply `(u revision, (ia{sv}av) root)` straight from the wire. The depth,
+/// node, property and text limits apply while walking, so a hostile wide tree stops at the budget
+/// instead of being fully materialised as `MessageItem`s first. Returns `None` for any other shape.
 fn layout_from_wire(message: &Message) -> Option<MenuNode> {
     let mut args = message.iter_init();
     if !matches!(args.arg_type(), ArgType::UInt32) {
@@ -852,7 +1088,7 @@ fn layout_from_wire(message: &Message) -> Option<MenuNode> {
     if !matches!(args.arg_type(), ArgType::Struct | ArgType::Variant) {
         return None;
     }
-    let mut budget = MAX_LAYOUT_NODES;
+    let mut budget = LayoutBudget::new();
     let node = menu_node_from_wire(&mut args, 0, &mut budget)?;
     // The reply is exactly the revision and one root.
     args.next();
@@ -860,18 +1096,22 @@ fn layout_from_wire(message: &Message) -> Option<MenuNode> {
 }
 
 /// Wire form of [`menu_node`]: `it` is positioned at one node (a struct, or a variant holding it).
-fn menu_node_from_wire(it: &mut Iter<'_>, depth: usize, budget: &mut usize) -> Option<MenuNode> {
-    if depth > MAX_LAYOUT_WIRE_DEPTH || *budget == 0 {
+fn menu_node_from_wire(
+    it: &mut Iter<'_>,
+    depth: usize,
+    budget: &mut LayoutBudget,
+) -> Option<MenuNode> {
+    if depth > MAX_LAYOUT_WIRE_DEPTH || budget.nodes == 0 {
         return None;
     }
-    *budget -= 1;
+    budget.nodes -= 1;
     let mut fields = if matches!(it.arg_type(), ArgType::Variant) {
         it.recurse(ArgType::Variant)?.recurse(ArgType::Struct)?
     } else {
         it.recurse(ArgType::Struct)?
     };
     let id = fields.read::<i32>().ok()?;
-    let props = menu_props_from_wire(&mut fields)?;
+    let props = menu_props_from_wire(&mut fields, budget)?;
     fields.next();
     let mut children = Vec::new();
     let mut array = match fields.arg_type() {
@@ -1159,19 +1399,75 @@ fn pixmaps_from_wire(entry: &mut Iter<'_>) -> Option<Vec<IconPixmap>> {
     Some(out)
 }
 
-/// The file an item's `IconName` names inside its `IconThemePath` directory, as the item's
-/// private icon directory is meant to be read: `<name>.svg` or `<name>.png` at the top, then the
-/// first such file in a bounded walk of the subdirectories. `None` leaves the name to the theme.
-fn themed_icon_file(root: &str, name: &str) -> Option<String> {
-    // A name with a separator (an absolute `IconName`, say) cannot be a file inside the theme
-    // directory; walking the whole budget for it would only miss.
-    if name.is_empty() || name.contains('/') {
-        return None;
+impl ThemeIconCache {
+    /// The file an item's `IconName` names inside its `IconThemePath` directory, as the item's
+    /// private icon directory is meant to be read: `<name>.svg` or `<name>.png` at the top, then the
+    /// first such file in a bounded walk of the subdirectories. `None` leaves the name to the theme.
+    ///
+    /// A finished walk is reused while every directory it listed keeps its mtime. Adding, removing
+    /// or renaming an entry changes its directory's mtime, so a changed icon is found on the next
+    /// lookup. The size limit is checked on every call, whatever the cache says.
+    fn resolve(&mut self, root: &str, name: &str) -> Option<String> {
+        // A name with a separator (an absolute `IconName`, say) cannot be a file inside the theme
+        // directory; walking the whole budget for it would only miss.
+        if name.is_empty() || name.contains('/') {
+            return None;
+        }
+        let dir = theme_root_dir(root)?;
+        let key = (root.to_owned(), name.to_owned());
+        if let Some(lookup) = self.lookups.get(&key)
+            && lookup.dir == dir
+            && lookup
+                .listed
+                .iter()
+                .all(|(listed, modified)| dir_mtime(listed) == Some(*modified))
+        {
+            return lookup.found.as_deref().and_then(sized_icon_path);
+        }
+        let mut walk = WalkLog::default();
+        let mut budget = MAX_THEME_SCAN_ENTRIES;
+        let found = find_named_icon(&dir, name, MAX_THEME_SCAN_DEPTH, &mut budget, &mut walk);
+        let answer = found.as_deref().and_then(sized_icon_path);
+        let now = SystemTime::now();
+        let settled = walk.listed.iter().all(|(_, modified)| {
+            now.duration_since(*modified)
+                .is_ok_and(|age| age >= self.settle)
+        });
+        if !walk.unreplayable && settled && walk.listed.len() <= MAX_THEME_CACHE_DIRS {
+            if self.lookups.len() >= MAX_THEME_CACHE_ENTRIES {
+                self.lookups.clear();
+            }
+            self.lookups.insert(
+                key,
+                ThemeLookup {
+                    dir,
+                    listed: walk.listed,
+                    found,
+                },
+            );
+        }
+        answer
     }
-    let dir = theme_root_dir(root)?;
-    let mut budget = MAX_THEME_SCAN_ENTRIES;
-    let path = find_named_icon(&dir, name, MAX_THEME_SCAN_DEPTH, &mut budget)?;
-    if std::fs::metadata(&path).ok()?.len() > MAX_THEME_ICON_BYTES {
+}
+
+/// What one `find_named_icon` walk listed, so `ThemeIconCache` can tell whether its answer still
+/// holds.
+#[derive(Default)]
+struct WalkLog {
+    /// Each directory listed, with the mtime read before its entries were.
+    listed: Vec<(PathBuf, SystemTime)>,
+    /// Set when an entry or directory could not be read. Such a walk cannot be replayed from mtimes.
+    unreplayable: bool,
+}
+
+/// The modification time of the directory itself, not of its entries.
+fn dir_mtime(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).and_then(|meta| meta.modified()).ok()
+}
+
+/// `path` as text when it is an icon file within `MAX_THEME_ICON_BYTES`.
+fn sized_icon_path(path: &Path) -> Option<String> {
+    if std::fs::metadata(path).ok()?.len() > MAX_THEME_ICON_BYTES {
         return None;
     }
     path.to_str().map(str::to_owned)
@@ -1256,19 +1552,36 @@ fn usable_theme_root(root: &str) -> bool {
 /// Searches `dir` for `name.svg` or `name.png`. A directory's own matching files win over its
 /// subdirectories, which are then searched depth-first. `budget` caps the entries examined across
 /// the whole walk. Symlinks are skipped whatever they point at, so an item cannot reach a file or
-/// directory outside its own icon directory through one.
-fn find_named_icon(dir: &Path, name: &str, depth: usize, budget: &mut usize) -> Option<PathBuf> {
+/// directory outside its own icon directory through one. Every directory listed is logged in `walk`.
+fn find_named_icon(
+    dir: &Path,
+    name: &str,
+    depth: usize,
+    budget: &mut usize,
+    walk: &mut WalkLog,
+) -> Option<PathBuf> {
+    // The mtime is read before the listing. A change made during the listing then leaves the
+    // recorded mtime older than the directory, so the next lookup walks again.
+    let (Some(modified), Ok(listing)) = (dir_mtime(dir), std::fs::read_dir(dir)) else {
+        walk.unreplayable = true;
+        return None;
+    };
+    walk.listed.push((dir.to_path_buf(), modified));
     let mut subdirs = Vec::new();
-    for entry in std::fs::read_dir(dir).ok()? {
+    for entry in listing {
         if *budget == 0 {
+            // Entries past the budget are unlisted, so a change among them is invisible to the mtimes.
+            walk.unreplayable = true;
             return None;
         }
         *budget -= 1;
         let Ok(entry) = entry else {
+            walk.unreplayable = true;
             continue;
         };
         // `file_type` does not follow links; an unreadable entry is skipped rather than assumed.
         let Ok(kind) = entry.file_type() else {
+            walk.unreplayable = true;
             continue;
         };
         if kind.is_symlink() {
@@ -1289,7 +1602,7 @@ fn find_named_icon(dir: &Path, name: &str, depth: usize, budget: &mut usize) -> 
     }
     subdirs
         .into_iter()
-        .find_map(|subdir| find_named_icon(&subdir, name, depth - 1, budget))
+        .find_map(|subdir| find_named_icon(&subdir, name, depth - 1, budget, walk))
 }
 
 /// True when `file_name` is `<name>.svg` or `<name>.png`, or is `<name>` itself when the name
@@ -1394,17 +1707,24 @@ fn emit(pump: &BusPump, member: &str, argument: Option<&str>) {
     let _ = pump.send(signal);
 }
 
-fn add_match(pump: &BusPump, rule: &str) -> FlameResult<()> {
-    let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "AddMatch")
-        .map_err(|error| {
-            flamewm_api::FlameError::new(flamewm_api::ErrorCode::InvalidArgument, error)
-        })?
-        .append1(rule.to_owned());
-    let reply = pump.send_with_reply(call, std::time::Duration::from_secs(2))?;
-    if reply.msg_type() == MessageType::Error {
-        return Err(flamewm_api::FlameError::unavailable(
-            "cannot watch StatusNotifier signals",
-        ));
+/// The failure a match rule's acknowledgment reports, or `None` while it is pending or accepted.
+fn match_failure(outcome: MatchCallOutcome) -> Option<String> {
+    match outcome {
+        MatchCallOutcome::Ready | MatchCallOutcome::Pending => None,
+        MatchCallOutcome::Failed(error) => Some(error),
+        MatchCallOutcome::Expired => Some("no reply from the bus daemon".to_owned()),
+    }
+}
+
+/// Fails once any signal rule was refused or went unanswered past the reactor's bound.
+fn match_acks(matches: &[MatchSubscription], now: Instant) -> FlameResult<()> {
+    for subscription in matches {
+        if let Some(error) = match_failure(subscription.poll(now)) {
+            return Err(flamewm_api::FlameError::unavailable(format!(
+                "cannot watch StatusNotifier signals ({}): {error}",
+                subscription.rule()
+            )));
+        }
     }
     Ok(())
 }
@@ -1617,6 +1937,53 @@ mod layout_slot_tests {
 }
 
 #[cfg(test)]
+mod request_timeout_tests {
+    use super::*;
+
+    fn item(service: &str) -> ItemKey {
+        ItemKey::new(service, "/StatusNotifierItem").expect("item key")
+    }
+
+    #[test]
+    fn only_requests_unanswered_past_the_timeout_are_taken_and_only_once() {
+        let mut state = WatcherState::default();
+        let silent = item(":1.6");
+        let answered = item(":1.7");
+        state.track(40, Pending::Layout(silent.clone()));
+        state.track(41, Pending::Props(answered, Refresh::EVERYTHING));
+        // The second request was answered: its serial leaves `pending` and only a stale timestamp.
+        state.pending.remove(&41);
+
+        let later = Instant::now() + REQUEST_TIMEOUT;
+        assert_eq!(
+            state.take_expired(later),
+            vec![Pending::Layout(silent.clone())]
+        );
+        assert!(state.sent_at.is_empty());
+        assert!(state.take_expired(later).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_request_is_not_taken() {
+        let mut state = WatcherState::default();
+        state.track(50, Pending::Layout(item(":1.8")));
+        assert!(state.take_expired(Instant::now()).is_empty());
+        assert_eq!(state.pending.len(), 1);
+    }
+
+    #[test]
+    fn match_acks_fail_only_when_the_bus_refused_or_never_answered() {
+        assert_eq!(match_failure(MatchCallOutcome::Ready), None);
+        assert_eq!(match_failure(MatchCallOutcome::Pending), None);
+        assert_eq!(
+            match_failure(MatchCallOutcome::Failed("denied".to_owned())),
+            Some("denied".to_owned())
+        );
+        assert!(match_failure(MatchCallOutcome::Expired).is_some());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1697,11 +2064,14 @@ mod tests {
         let key = item.icon_pixmaps[0];
         let mut cache = IconCache::new();
         assert_eq!(
-            cache.insert(IconPixmap {
-                width: 1,
-                height: 1,
-                argb: vec![9, 9, 9, 9],
-            }),
+            cache.insert(
+                IconPixmap {
+                    width: 1,
+                    height: 1,
+                    argb: vec![9, 9, 9, 9],
+                },
+                &BTreeSet::new()
+            ),
             Some(key)
         );
         assert_eq!(
@@ -1786,11 +2156,12 @@ mod tests {
             assert!(!usable_theme_root(hostile), "{hostile:?}");
         }
         // A root that exists nowhere yields no file, so the name stays a theme name.
+        let mut cache = ThemeIconCache::default();
         assert_eq!(
-            themed_icon_file("/nonexistent/flamewm-theme-root", "app-status"),
+            cache.resolve("/nonexistent/flamewm-theme-root", "app-status"),
             None
         );
-        assert_eq!(themed_icon_file("/usr/share", ""), None);
+        assert_eq!(cache.resolve("/usr/share", ""), None);
     }
 
     /// A directory under the system temp dir, unique to one test and removed on drop. No new
@@ -1821,7 +2192,66 @@ mod tests {
     }
 
     fn resolved(root: &Path, name: &str) -> Option<PathBuf> {
-        themed_icon_file(root.to_str().expect("utf-8 root"), name).map(PathBuf::from)
+        ThemeIconCache::default()
+            .resolve(root.to_str().expect("utf-8 root"), name)
+            .map(PathBuf::from)
+    }
+
+    #[test]
+    fn cached_lookup_follows_changes_in_the_theme_directory() {
+        let scratch = ScratchDir::new("cache-refresh");
+        let root = scratch.0.to_str().expect("utf-8 root").to_owned();
+        let first = scratch.touch("app-status.png");
+        // Zero settle time, so the walk is stored at once and the cache is what gets exercised.
+        let mut cache = ThemeIconCache {
+            settle: Duration::ZERO,
+            ..ThemeIconCache::default()
+        };
+        let first_text = first.to_str().expect("utf-8 path").to_owned();
+        assert_eq!(cache.resolve(&root, "app-status"), Some(first_text.clone()));
+        // Same directory, unchanged: the stored answer is served.
+        assert_eq!(cache.resolve(&root, "app-status"), Some(first_text));
+
+        // Directory mtimes can be coarse, so the change waits past one tick before it is made.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::remove_file(&first).expect("remove icon");
+        assert_eq!(cache.resolve(&root, "app-status"), None);
+
+        std::thread::sleep(Duration::from_millis(20));
+        let second = scratch.touch("app-status.svg");
+        assert_eq!(
+            cache.resolve(&root, "app-status"),
+            Some(second.to_str().expect("utf-8 path").to_owned())
+        );
+    }
+
+    #[test]
+    fn lookup_cache_stays_within_its_entry_bound() {
+        let scratch = ScratchDir::new("cache-bound");
+        scratch.touch("present.png");
+        let root = scratch.0.to_str().expect("utf-8 root").to_owned();
+        let mut cache = ThemeIconCache {
+            settle: Duration::ZERO,
+            ..ThemeIconCache::default()
+        };
+        for index in 0..(MAX_THEME_CACHE_ENTRIES * 2) {
+            cache.resolve(&root, &format!("missing-{index}"));
+        }
+        assert!(cache.lookups.len() <= MAX_THEME_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn rejection_log_admits_one_line_per_interval_and_counts_the_rest() {
+        let mut log = RejectLog::default();
+        let start = Instant::now();
+        assert_eq!(log.admit(start), Some(0));
+        assert_eq!(log.admit(start + Duration::from_secs(1)), None);
+        assert_eq!(log.admit(start + Duration::from_secs(2)), None);
+        assert_eq!(log.admit(start + RejectLog::INTERVAL), Some(2));
+        assert_eq!(
+            log.admit(start + RejectLog::INTERVAL + Duration::from_millis(1)),
+            None
+        );
     }
 
     #[test]

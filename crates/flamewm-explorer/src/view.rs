@@ -157,20 +157,25 @@ where
 /// Comparable form of the Type label that borrows the extension instead of formatting a String.
 #[derive(PartialEq, Eq)]
 enum TypeOrder<'a> {
+    /// A label that sorts before "File": an extension whose lowercased first byte is below 'F'
+    /// (a digit such as "7z", or the empty extension of "name.").
+    Early(&'a str),
     /// No extension: labelled "File".
     Plain,
     Folder,
     Link,
+    /// Every other extension: its lowercased label sorts after "Link".
     Extension(&'a str),
 }
 
 impl TypeOrder<'_> {
     fn rank(&self) -> u8 {
         match self {
-            Self::Plain => 0,
-            Self::Folder => 1,
-            Self::Link => 2,
-            Self::Extension(_) => 3,
+            Self::Early(_) => 0,
+            Self::Plain => 1,
+            Self::Folder => 2,
+            Self::Link => 3,
+            Self::Extension(_) => 4,
         }
     }
 }
@@ -178,8 +183,13 @@ impl TypeOrder<'_> {
 impl Ord for TypeOrder<'_> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
-            (Self::Extension(a), Self::Extension(b)) => cmp_ignore_ascii_case(a, b),
-            // The rank order matches the byte order of the labels: "File" < "Folder" < "Link" < "<ext> file".
+            // Within a group the extensions compare as their "<ext> file" labels do: the label's
+            // space separator sorts before every printable byte, so a shorter prefix comes first.
+            (Self::Early(a), Self::Early(b)) | (Self::Extension(a), Self::Extension(b)) => {
+                cmp_ignore_ascii_case(a, b)
+            }
+            // The rank order matches the byte order of the labels: "<digit> file" and " file" < "File"
+            // < "Folder" < "Link" < "<ext> file".
             _ => self.rank().cmp(&other.rank()),
         }
     }
@@ -201,9 +211,18 @@ fn type_order(entry: &Entry) -> TypeOrder<'_> {
         return TypeOrder::Folder;
     }
     match entry.path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if sorts_before_file(ext) => TypeOrder::Early(ext),
         Some(ext) => TypeOrder::Extension(ext),
         None => TypeOrder::Plain,
     }
+}
+
+/// Whether the extension's lowercased label sorts before "File", which is its first byte below 'F'
+/// after lowercasing (uppercase letters fold to 'a'..='e', above 'F'). An empty extension gives " file".
+fn sorts_before_file(ext: &str) -> bool {
+    ext.as_bytes()
+        .first()
+        .is_none_or(|byte| byte.to_ascii_lowercase() < b'F')
 }
 
 /// Orders two strings as their `to_ascii_lowercase` forms would, without allocating either copy.
@@ -590,6 +609,25 @@ mod tests {
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         // Folders first, then "File" (no extension), then the lowercased extension labels in order.
         assert_eq!(names, ["zdir", "README", "Photo.JPG", "a.txt"]);
+    }
+
+    #[test]
+    fn type_column_keeps_digit_extensions_before_file_as_their_labels_did() {
+        let mut entries = vec![
+            entry("notes.txt", false, 0, 0),
+            entry("README", false, 0, 0),
+            entry("archive.7z", false, 0, 0),
+        ];
+        sort_entries(
+            &mut entries,
+            ColumnSort {
+                column: Column::Type,
+                descending: false,
+            },
+        );
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        // "7z file" sorts before "File" as a label does, and "txt file" after it.
+        assert_eq!(names, ["archive.7z", "README", "notes.txt"]);
     }
 
     #[test]

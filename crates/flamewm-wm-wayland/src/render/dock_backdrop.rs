@@ -967,7 +967,10 @@ fn advance_dock_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(
 /// Installs a dock blur the worker has finished. Runs on the render loop from the calloop ping. A result
 /// that the lock, flat glass or an opaque cover no longer allows is dropped, so a locked session never
 /// shows the old Dock backdrop. A job that failed drops its reply and only triggers a redraw here.
+/// Only a consumed result (a finished or failed blur) asks for a frame; a ping that finds the Dock's
+/// blur still running, or the desktop's own result, needs none from here.
 pub(super) fn finish_pending_dock(state: &mut State) {
+    let mut settled = false;
     let received = DOCK_PENDING.with_borrow_mut(|slot| {
         let received = match slot.as_ref() {
             Some(DockPending {
@@ -977,9 +980,13 @@ pub(super) fn finish_pending_dock(state: &mut State) {
             _ => return None,
         };
         match received {
-            Ok(pixels) => slot.take().map(|pending| (pending.capture, pixels)),
+            Ok(pixels) => {
+                settled = true;
+                slot.take().map(|pending| (pending.capture, pixels))
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                settled = true;
                 *slot = None;
                 None
             }
@@ -990,7 +997,9 @@ pub(super) fn finish_pending_dock(state: &mut State) {
     {
         install_dock(state, capture, pixels);
     }
-    state.request_redraw();
+    if settled {
+        state.request_redraw();
+    }
 }
 
 /// Corner radii and material a site is captured under: a Dock uses the shared Dock material, a

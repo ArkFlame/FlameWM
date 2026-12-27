@@ -2,6 +2,8 @@
 
 use super::*;
 use flamewm_api::system::BrightnessSnapshot;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use std::time::Instant;
 
 /// While queued writes are unanswered the device still reports the old level, so the next key must
 /// step from the newest queued target instead of re-reading that stale observation.
@@ -110,7 +112,7 @@ impl Service {
 
     /// One volume media key, capped by the shared "raise maximum volume" setting.
     pub fn media_audio_key(&self, key: MediaAudioKey) {
-        let cap = volume_cap(&self.host.borrow().settings_snapshot());
+        let cap = volume_cap(self.host.borrow().settings_snapshot_ref());
         if let Err(error) = self.host.borrow_mut().media_audio_key(key, cap) {
             flamewm_api::diag_eprintln!(
                 "flamewm-wayland: audio key {key:?} was not applied: {error:?}"
@@ -146,7 +148,9 @@ impl Service {
     /// Dispatches `NetworkManager` bus traffic and publishes its snapshot when it changed. Runs from
     /// the provider's own fd readiness, and once at install for the initial reconcile.
     pub(super) fn drain_network(&self) {
-        let snapshot = {
+        // The key is read after the dispatch, so replies consumed here are reflected. The snapshot is
+        // rebuilt only when the key moved: a quiet reactor turn clones nothing.
+        let key = {
             let mut network = self.network.borrow_mut();
             if let Err(error) = network.on_ready() {
                 flamewm_api::diag_eprintln!(
@@ -158,10 +162,49 @@ impl Service {
                     "flamewm-wayland: NetworkManager reconcile failed: {error}"
                 );
             }
-            network.snapshot()
+            (network.revision(), network.provider().is_some())
         };
+        if self.network_published_key.get() == Some(key) {
+            return;
+        }
+        let snapshot = self.network.borrow().snapshot();
+        self.network_published_key.set(Some(key));
         if self.host.borrow_mut().system_mut().update_network(snapshot) {
             self.publish_system();
+        }
+    }
+
+    /// Arms one calloop timer for the earliest `NetworkManager` request expiry. A lost reply sends no
+    /// bus or fd event, so without this the sweep waits for an unrelated wake. The timer is re-armed
+    /// only when its instant moves. Its callback clears the record before draining, so the drain never
+    /// leaves a stale token behind; the expired entry is cleared by that drain's sweep.
+    pub(super) fn arm_network_wake(&self, state: &State) {
+        let target = self.network.borrow().next_deadline(Instant::now());
+        let armed = self.network_wake.get();
+        if armed.map(|(at, _)| at) == target {
+            return;
+        }
+        if let Some((_, token)) = armed {
+            state.loop_handle.remove(token);
+        }
+        self.network_wake.set(None);
+        let Some(at) = target else {
+            return;
+        };
+        let inserted = state
+            .loop_handle
+            .insert_source(Timer::from_deadline(at), |_, (), state| {
+                if let Some(service) = state.control.clone() {
+                    service.network_wake.set(None);
+                    service.drain_network();
+                }
+                TimeoutAction::Drop
+            });
+        match inserted {
+            Ok(token) => self.network_wake.set(Some((at, token))),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-wayland: NetworkManager expiry wake could not be armed: {error}"
+            ),
         }
     }
 
@@ -179,14 +222,20 @@ impl Service {
     }
 
     fn drain_power_read(&self, relist: bool) {
-        let snapshot = {
+        // The poll bumps the revision only when its snapshot changed, so an unchanged read skips the copy.
+        let revision = {
             let mut sysfs = self.power_sysfs.borrow_mut();
             if relist {
                 sysfs.invalidate_listing();
             }
             sysfs.poll(std::time::Instant::now());
-            sysfs.snapshot()
+            sysfs.revision()
         };
+        if self.power_published_revision.get() == Some(revision) {
+            return;
+        }
+        let snapshot = self.power_sysfs.borrow().snapshot();
+        self.power_published_revision.set(Some(revision));
         if self.host.borrow_mut().system_mut().update_power(snapshot) {
             self.publish_system();
         }

@@ -1,7 +1,7 @@
 use flamewm_api::panels::PanelsSnapshot;
 use flamewm_api::settings::{SettingValue, SettingsTransaction};
 use flamewm_api::window::WindowSnapshot;
-use flamewm_api::workspace::WorkspaceSnapshot;
+use flamewm_api::workspace::{WorkspaceSnapshot, MAX_WORKSPACES};
 use flamewm_ui_core::context_menu::{settings_row, MenuRow, MenuRowKind};
 use flamewm_ui_core::MenuEntry;
 
@@ -145,6 +145,10 @@ pub const TASK_OVERFLOW_MENU_ROWS: usize = 16;
 /// Taskbar-background actions, with stable ids used by the context-menu projection.
 pub const TASKBAR_ROW_SETTINGS: &str = "taskbar-settings";
 pub const TASKBAR_ROW_TASK_MANAGER: &str = "taskbar-task-manager";
+/// Adds a workspace at the end through the pager's insert-after control. Shown only while the
+/// product maximum leaves room for one (see [`taskbar_new_workspace_action`]).
+pub const TASKBAR_ROW_NEW_WORKSPACE: &str = "taskbar-new-workspace";
+pub const TASKBAR_NEW_WORKSPACE_ACTION: &str = "taskbar.menu.new-workspace";
 
 /// One-row status-indicator menu. The row id is the element id suffix
 /// (`context-status-disable`); the action comes from `taskbar::status`.
@@ -220,9 +224,22 @@ pub fn disable_request(
     }))
 }
 
+/// The taskbar's "New workspace" is the pager's insert-after on the last workspace, so the new one
+/// lands at the end. `None` without a snapshot and at the product maximum.
 #[must_use]
-pub fn taskbar_menu() -> Vec<MenuRow> {
-    vec![
+pub fn taskbar_new_workspace_action(snapshot: &WorkspaceSnapshot) -> Option<ContextAction> {
+    let index = snapshot.count.checked_sub(1)?;
+    (snapshot.count < MAX_WORKSPACES).then_some(ContextAction::InsertWorkspaceAfter {
+        index,
+        expected_revision: snapshot.revision,
+    })
+}
+
+/// Taskbar-background rows. The "New workspace" row is hidden (absent), not disabled, at the
+/// product maximum, so the menu never offers an add that the platform would refuse.
+#[must_use]
+pub fn taskbar_menu(workspaces: Option<&WorkspaceSnapshot>) -> Vec<MenuRow> {
+    let mut rows = vec![
         settings_row(TASKBAR_ROW_SETTINGS),
         MenuRow {
             id: TASKBAR_ROW_TASK_MANAGER,
@@ -232,7 +249,18 @@ pub fn taskbar_menu() -> Vec<MenuRow> {
             visible: true,
             kind: MenuRowKind::Action,
         },
-    ]
+    ];
+    if workspaces.and_then(taskbar_new_workspace_action).is_some() {
+        rows.push(MenuRow {
+            id: TASKBAR_ROW_NEW_WORKSPACE,
+            label: "New workspace",
+            icon: Some("list-add"),
+            enabled: true,
+            visible: true,
+            kind: MenuRowKind::Action,
+        });
+    }
+    rows
 }
 
 /// Visible context-menu row count for a menu kind. Row identity is the
@@ -254,7 +282,7 @@ pub fn visible_row_count_for_kind(
         crate::ContextMenuKind::Workspace { index } => {
             workspaces.map_or(0, |snapshot| workspace_menu(snapshot, *index).len())
         }
-        crate::ContextMenuKind::Taskbar => taskbar_menu().len(),
+        crate::ContextMenuKind::Taskbar => taskbar_menu(workspaces).len(),
         crate::ContextMenuKind::StatusIndicator { indicator } => {
             status_indicator_menu(indicator).len()
         }
@@ -312,8 +340,8 @@ mod taskbar_menu_tests {
             .filter(|line| !line.contains("data-action=\"task.overflow."))
             .collect();
         // Move to next screen, pin, unpin, close, favorite add/remove, Properties, workspace x3,
-        // settings, task manager, status controls, Disable icon, Cancel and Ok.
-        assert_eq!(rows.len(), 18);
+        // settings, task manager, new workspace, status controls, Disable icon, Cancel and Ok.
+        assert_eq!(rows.len(), 19);
         assert_eq!(tray.len(), crate::tray_host::TRAY_MENU_ROWS);
         for line in rows {
             if line.contains("role=\"menuitemcheckbox\"") {
@@ -370,6 +398,10 @@ mod taskbar_menu_tests {
                 format!("context-{TASKBAR_ROW_TASK_MANAGER}"),
                 "taskbar.menu.task-manager",
             ),
+            (
+                format!("context-{TASKBAR_ROW_NEW_WORKSPACE}"),
+                "taskbar.menu.new-workspace",
+            ),
         ];
         for (id, action) in expected {
             let row = row_for(TASK_MENU_HTML, &id);
@@ -379,7 +411,7 @@ mod taskbar_menu_tests {
 
     #[test]
     fn taskbar_kind_size_matches_its_single_settings_row() {
-        let rows = taskbar_menu();
+        let rows = taskbar_menu(None);
         assert_eq!(rows.len(), 2);
         let size = context_menu_size(rows.len());
         assert_eq!(size.width, MENU_MIN_WIDTH);
@@ -437,7 +469,7 @@ mod taskbar_menu_tests {
 
     #[test]
     fn taskbar_settings_row_is_the_only_visible_taskbar_row() {
-        let policy_ids: Vec<String> = taskbar_menu()
+        let policy_ids: Vec<String> = taskbar_menu(None)
             .iter()
             .map(|row| format!("context-{}", row.id))
             .collect();
@@ -452,7 +484,7 @@ mod taskbar_menu_tests {
 
     #[test]
     fn taskbar_background_menu_has_exactly_one_flamewm_settings_row() {
-        let rows = taskbar_menu();
+        let rows = taskbar_menu(None);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], settings_row(TASKBAR_ROW_SETTINGS));
         assert_eq!(rows[1].label, "Task Manager");
@@ -571,5 +603,97 @@ mod taskbar_menu_tests {
         assert!(html.contains(
             "preferences-desktop.svg\" width=\"16\" height=\"16\"><span>FlameWM Settings</span>"
         ));
+        assert!(html.contains(
+            "data-action=\"taskbar.menu.new-workspace\"><img src=\"assets/breeze/list-add.svg\" width=\"16\" height=\"16\"><span>New workspace</span>"
+        ));
+    }
+
+    fn topology(count: usize) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            revision: 4,
+            count,
+            active_index: 0,
+            last_index: None,
+            occupancy: Vec::new(),
+            names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn new_workspace_row_is_offered_only_when_a_workspace_can_be_added() {
+        assert!(!taskbar_menu(None)
+            .iter()
+            .any(|row| row.id == TASKBAR_ROW_NEW_WORKSPACE));
+        for count in [1, MAX_WORKSPACES - 1] {
+            let rows = taskbar_menu(Some(&topology(count)));
+            assert_eq!(rows.len(), 3, "count {count}");
+            assert_eq!(rows[2].id, TASKBAR_ROW_NEW_WORKSPACE);
+            assert_eq!(rows[2].label, "New workspace");
+            assert_eq!(rows[2].kind, MenuRowKind::Action);
+        }
+        // At the maximum the row is absent, so the menu is two rows tall again.
+        let rows = taskbar_menu(Some(&topology(MAX_WORKSPACES)));
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.id != TASKBAR_ROW_NEW_WORKSPACE));
+    }
+
+    #[test]
+    fn new_workspace_action_reuses_the_pager_insert_after_control() {
+        let snapshot = topology(1);
+        assert_eq!(
+            taskbar_new_workspace_action(&snapshot),
+            Some(ContextAction::InsertWorkspaceAfter {
+                index: 0,
+                expected_revision: 4,
+            })
+        );
+        assert_eq!(
+            taskbar_new_workspace_action(&snapshot).map(ContextAction::into_control_request),
+            Some(flamewm_control_core::ControlRequest::InsertWorkspaceAfter {
+                index: 0,
+                expected_revision: 4,
+            })
+        );
+        // The new workspace goes after the last one, whatever the active index is.
+        let mut third = topology(3);
+        third.active_index = 2;
+        assert!(matches!(
+            taskbar_new_workspace_action(&third),
+            Some(ContextAction::InsertWorkspaceAfter { index: 2, .. })
+        ));
+        assert!(taskbar_new_workspace_action(&topology(MAX_WORKSPACES)).is_none());
+        assert!(taskbar_new_workspace_action(&topology(0)).is_none());
+    }
+
+    #[test]
+    fn new_workspace_row_id_maps_to_its_dispatched_action() {
+        let suffix = TASKBAR_ROW_NEW_WORKSPACE
+            .strip_prefix("taskbar-")
+            .expect("taskbar row ids carry the taskbar prefix");
+        assert_eq!(
+            TASKBAR_NEW_WORKSPACE_ACTION,
+            format!("taskbar.menu.{suffix}")
+        );
+    }
+
+    #[test]
+    fn taskbar_menu_height_counts_only_the_rows_it_shows() {
+        let snapshot = crate::runtime::ShellSnapshot::default();
+        let count = |workspaces: Option<&WorkspaceSnapshot>| {
+            visible_row_count_for_kind(
+                &snapshot.panels,
+                &snapshot.windows,
+                &snapshot.displays.outputs,
+                workspaces,
+                &crate::ContextMenuKind::Taskbar,
+            )
+        };
+        assert_eq!(count(None), 2);
+        assert_eq!(count(Some(&topology(1))), 3);
+        assert_eq!(count(Some(&topology(MAX_WORKSPACES))), 2);
+        let size = context_menu_size(count(Some(&topology(1))));
+        assert_eq!(size.height, 2 * MENU_PADDING + 3 * ROW_HEIGHT);
+        let size = context_menu_size(count(Some(&topology(MAX_WORKSPACES))));
+        assert_eq!(size.height, 2 * MENU_PADDING + 2 * ROW_HEIGHT);
     }
 }

@@ -129,7 +129,7 @@ impl XftBackend {
                 let mut band_top = 0u32;
                 let mut bands = Vec::with_capacity(specs.len());
                 for (spec, &(width, height)) in specs.iter().zip(dims) {
-                    let font = unsafe { self.font_for(spec.size, spec.weight) }?;
+                    let font = unsafe { self.font_for_mask(spec.size, spec.weight) }?;
                     let clip = XRectangle {
                         x: 0,
                         y: band_top.min(i16::MAX as u32) as i16,
@@ -138,7 +138,7 @@ impl XftBackend {
                     };
                     unsafe { set_clip(draw, 0, 0, &clip, 1) };
                     // Same per-character face split as `draw_glyphs`, so a fallback character is coverage too.
-                    let key = fallback::font_key(spec.size, spec.weight);
+                    let key = fallback::font_key(spec.size, spec.weight, true);
                     let drawn = flamewm_render_core::visual_text(spec.text);
                     let runs = unsafe { self.face_runs(key, font, &drawn) };
                     let baseline =
@@ -280,7 +280,7 @@ impl XftBackend {
                 return Err("XftDrawCreateAlpha returned NULL".to_string());
             }
             let draw_result = (|| {
-                let font = unsafe { self.font_for(size, weight) }?;
+                let font = unsafe { self.font_for_mask(size, weight) }?;
                 let white = XftColor {
                     pixel: 0,
                     color: XRenderColor {
@@ -290,7 +290,7 @@ impl XftBackend {
                         alpha: 65535,
                     },
                 };
-                let key = fallback::font_key(size, weight);
+                let key = fallback::font_key(size, weight, true);
                 let drawn = flamewm_render_core::visual_text(text);
                 let runs = unsafe { self.face_runs(key, font, &drawn) };
                 let baseline = pad as c_int + size.ceil() as c_int;

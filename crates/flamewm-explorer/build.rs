@@ -45,6 +45,14 @@ fn main() {
         "cargo:rerun-if-changed={}",
         root.join("ui/base/tokens.css").display()
     );
+    // explorer.html links the shared context-menu sheet as `../shared/menu.css`.
+    fs::create_dir_all(dest.join("shared")).expect("stage shared dir");
+    fs::copy(root.join("ui/shared/menu.css"), dest.join("shared/menu.css"))
+        .expect("stage shared menu CSS");
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("ui/shared/menu.css").display()
+    );
     // Images resolve relative to the staged HTML, so the bundled SVG icons ship beside it.
     let staged_icons = staged.join("icons");
     fs::create_dir_all(&staged_icons).expect("stage icons");

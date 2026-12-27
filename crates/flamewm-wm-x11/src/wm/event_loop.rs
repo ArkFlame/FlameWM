@@ -123,8 +123,11 @@ where
     )
     .map_err(|error| crate::startup_failure::startup_stage("become-wm", error))?;
     crate::startup_failure::mark_startup_stage("become-wm");
+    // Read before anything is published: publishing replaces the previous instance's desktop,
+    // focus and stacking on the root window.
+    let inherited = wm.read_inherited_session();
     wm.publish_desktop_state()?;
-    wm.scan_existing()
+    wm.scan_existing(&inherited)
         .map_err(|error| crate::startup_failure::startup_stage("scan", error))?;
     crate::startup_failure::mark_startup_stage("scan");
     if let Err(error) = wm.select_raw_keys() {
@@ -200,14 +203,22 @@ where
         let wait = wm.xres.cap_wait(wait);
         emit_resize_summary();
         emit_move_summary();
-        wm.reconcile_frame_shadows()?;
+        // Shadow repaint touches client frames: it takes the same fate as event dispatch (an X error
+        // is survived, a lost connection or exhausted ids still ends the WM).
+        super::event_errors::survive_or_propagate(
+            "frame shadows",
+            wm.reconcile_frame_shadows(),
+            super::event_errors::event_error_fate,
+        )?;
         // A deferred client-list publish requested after the last drain (edge-drag or workspace
         // ticks) must reach the root before this turn blocks, so nothing is stale across the wait.
         wm.flush_client_list_publish()?;
         // A bounded drain that stopped at its cap leaves buffered X events that will not make the
         // registered fd readable again (x11rb already read them into userspace). Reschedule at
         // once so the next turn drains them instead of parking until an unrelated event.
-        let wait = if drained.truncated {
+        // A switcher republish marked by the drain above is run by the next hook's pump, so it
+        // wakes the loop the same way; nothing else runs that pump before the block below.
+        let wait = if drained.truncated || wm.switcher_republish_due {
             Some(std::time::Duration::ZERO)
         } else {
             wait
@@ -233,7 +244,7 @@ where
             return Ok(());
         }
         wm.drain_catalog_icon_results();
-        wm.refresh_titlebar_backdrop()?;
+        super::ignore_destroyed_window_race(wm.refresh_titlebar_backdrop())?;
     }
 }
 

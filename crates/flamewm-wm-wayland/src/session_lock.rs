@@ -21,6 +21,8 @@ use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
 
+use flamewm_session_core::{LOCK_REFUSED_DETAIL, LOCK_REFUSED_SUMMARY, lock_exit_refused};
+
 use crate::lock_cover::LockCover;
 use crate::state::State;
 
@@ -31,6 +33,44 @@ pub struct LockedOutput {
     /// Connector name of the output, the key `LockCover` tracks coverage by.
     pub output_name: String,
     pub surface: LockSurface,
+}
+
+/// Mirror of `State::session_locked` for code that has no `&State`, such as the global filters that
+/// smithay runs during registry dispatch. Written only by `lock` (set) and `unlock` (cleared). A lock
+/// client that dies without unlocking leaves it set: smithay marks the lock defunct and never calls
+/// `unlock`, so the session stays locked until a client unlocks it.
+static SESSION_LOCK_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Whether the session is locked right now (see [`SESSION_LOCK_HELD`]).
+#[must_use]
+pub fn session_lock_held() -> bool {
+    SESSION_LOCK_HELD.load(Ordering::Acquire)
+}
+
+fn set_session_lock_held(held: bool) {
+    SESSION_LOCK_HELD.store(held, Ordering::Release);
+    write_session_lock_marker(held);
+}
+
+/// Crash guard for the session supervisor (`scripts/flamewm-wayland-session`): the file named by
+/// `FLAMEWM_SESSION_LOCK_MARKER` exists exactly while the session is locked. The supervisor ends a locked
+/// session whose compositor crashed instead of restarting it unlocked. Without the variable (a compositor
+/// started outside the wrapper) nothing is recorded.
+fn write_session_lock_marker(held: bool) {
+    let Some(path) = std::env::var_os("FLAMEWM_SESSION_LOCK_MARKER") else {
+        return;
+    };
+    let result = if held {
+        std::fs::write(&path, b"locked\n")
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, held, "session lock marker not updated");
+    }
 }
 
 fn install_lock_global(
@@ -304,6 +344,10 @@ impl SessionLockHandler for State {
                 }
             },
         );
+        set_session_lock_held(true);
+        // Text input and an input method's keyboard grab end with the session. `focus_changed` may not run
+        // here if the lock starts with no lock surface, so the lock start releases them directly.
+        crate::handlers::release_input_methods_for_lock(self);
         // A key held across the lock would keep its modifier latched for the lock client (a Super
         // whose release is lost to the lock), and a bare-Super tap armed before it would open the
         // launcher on a release after unlock. Release what the seat holds while the previous
@@ -336,6 +380,7 @@ impl SessionLockHandler for State {
 
     fn unlock(&mut self) {
         self.session_locked = false;
+        set_session_lock_held(false);
         // Wake the relaunch supervisor so it stops tracking the locker now, not at the locker's exit.
         ping_lock_supervisor();
         // A tap armed or a key swallowed during the lock must not act on a release after unlock.
@@ -740,6 +785,25 @@ impl LockSpawnHandle {
     }
 }
 
+/// Tells the user a lock client refused to start, through `notify-send`. Sent without waiting for the
+/// notice daemon: the reaper thread has nothing else to do.
+fn notify_lock_refused() {
+    let mut command = std::process::Command::new("notify-send");
+    command
+        .arg("--app-name=FlameWM")
+        .arg("--")
+        .arg(LOCK_REFUSED_SUMMARY)
+        .arg(LOCK_REFUSED_DETAIL)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Err(error) =
+        flamewm_integrations_linux::realtime::spawn_user_program_reaped(&mut command)
+    {
+        flamewm_api::diag_eprintln!("flamewm-wayland: lock refusal notice unavailable: {error}");
+    }
+}
+
 /// Starts `command` on its own thread, so the event loop never waits on fork or exec. The child is
 /// reaped on that thread too, so an exited locker leaves no zombie behind. The returned handle
 /// reports the exit; see [`LockSpawnHandle`]. `wake` is pinged after the exit is recorded (or the
@@ -758,25 +822,45 @@ pub fn spawn_lock_client_tracked(
     let spawned = std::thread::Builder::new()
         .name("flamewm-lock-spawn".to_owned())
         .spawn(move || {
-            match std::process::Command::new(&command.program)
+            let refused = match std::process::Command::new(&command.program)
                 .args(&command.args)
                 .env("WAYLAND_DISPLAY", &socket)
                 .env_remove("DISPLAY")
                 .spawn()
             {
-                Ok(mut child) => {
-                    let _ = child.wait();
-                }
+                Ok(mut child) => child
+                    .wait()
+                    .is_ok_and(|status| lock_exit_refused(status.code())),
                 Err(error) => {
                     flamewm_api::diag_eprintln!(
                         "flamewm-wayland: lock client {} did not start: {error}",
                         command.program
                     );
+                    false
                 }
-            }
+            };
             reaper_flag.store(true, Ordering::Release);
             if let Some(wake) = &reaper_wake {
                 wake.ping();
+            }
+            // Sent after the wake, so a slow notice never delays the relaunch decision. A refused relaunch
+            // while the session is still locked leaves it covered and is relaunched, so only a first-launch
+            // refusal (session not locked) is reported as unlocked.
+            if refused {
+                let held = session_lock_held();
+                let outcome = if held {
+                    "stays locked"
+                } else {
+                    "stays unlocked"
+                };
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: lock client {} refused before locking; the session {}",
+                    command.program,
+                    outcome
+                );
+                if !held {
+                    notify_lock_refused();
+                }
             }
         });
     if let Err(error) = spawned {
@@ -893,8 +977,16 @@ pub const RELAUNCH_LIMIT: usize = 3;
 #[cfg_attr(not(test), allow(dead_code))]
 pub const RELAUNCH_WINDOW: Duration = Duration::from_secs(60);
 
+/// Delay before the supervisor re-checks [`relaunch_allowed`] while the session is still locked and
+/// the limit is reached. Same as the X11 supervisor's crash-loop delay (`LOCK_CRASH_LOOP_DELAY` in
+/// `flamewm-x11-desktop/src/lock.rs`), so both backends retry a dead locker at the same pace.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const RELAUNCH_RETRY_DELAY: Duration = Duration::from_secs(5);
+
 /// Whether another lock-client launch may happen at `now`, given the instants of earlier launches.
-/// Only launches strictly inside the window count, so old ones age out. Pure, so it is testable.
+/// Only launches strictly inside the window count, so old ones age out. A `false` answer is a pause,
+/// not a stop: while locked the supervisor retries every [`RELAUNCH_RETRY_DELAY`]. Pure, so it is
+/// testable.
 #[must_use]
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn relaunch_allowed(history: &[Instant], now: Instant) -> bool {
@@ -1150,6 +1242,41 @@ mod tests {
         assert!(!relaunch_allowed(&history, at(59)));
         // at(0) is exactly the window old, so it ages out and one slot reopens.
         assert!(relaunch_allowed(&history, at(60)));
+    }
+
+    #[test]
+    fn a_crash_loop_is_paced_and_never_gives_up_while_locked() {
+        // Model the supervisor: a re-check every RELAUNCH_RETRY_DELAY while locked, launching when allowed.
+        let t0 = Instant::now();
+        let mut history: Vec<Instant> = Vec::new();
+        let mut launches: Vec<Instant> = Vec::new();
+        let mut now = t0;
+        for _ in 0..(10 * 60 / RELAUNCH_RETRY_DELAY.as_secs()) {
+            now += RELAUNCH_RETRY_DELAY;
+            history.retain(|at| now.saturating_duration_since(*at) < RELAUNCH_WINDOW);
+            if relaunch_allowed(&history, now) {
+                history.push(now);
+                launches.push(now);
+            }
+        }
+        // Never gives up: every whole minute of the ten holds at least one launch.
+        for minute in 0..10 {
+            let start = t0 + Duration::from_secs(60 * minute);
+            assert!(
+                launches
+                    .iter()
+                    .any(|at| *at >= start && at.duration_since(start) < RELAUNCH_WINDOW),
+                "no launch in minute {minute}"
+            );
+        }
+        // Bounded: no window of RELAUNCH_WINDOW ever holds more than RELAUNCH_LIMIT launches.
+        for first in &launches {
+            let inside = launches
+                .iter()
+                .filter(|at| *at >= first && at.duration_since(*first) < RELAUNCH_WINDOW)
+                .count();
+            assert!(inside <= RELAUNCH_LIMIT);
+        }
     }
 
     #[test]

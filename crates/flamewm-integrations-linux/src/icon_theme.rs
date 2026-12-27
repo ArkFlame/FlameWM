@@ -22,6 +22,7 @@ pub use walk::*;
 mod lookup;
 pub use lookup::*;
 mod watch;
+pub(crate) use watch::IndexWatcher;
 use watch::*;
 mod theme_roots;
 pub use theme_roots::*;

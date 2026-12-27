@@ -9,7 +9,7 @@ pub use mutation_queue::drain_queue_inline;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::CString;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbus::arg::messageitem::MessageItem;
 use dbus::arg::{ArgType, Iter, IterAppend};
@@ -27,7 +27,7 @@ use flamewm_control_wire::{
     encode_call, encode_reply, encode_signal,
 };
 use flamewm_dbus_reactor::{
-    BusKind, BusPump, MatchSubscription, MessageDisposition, PendingConnect,
+    BusKind, BusPump, MatchCallOutcome, MatchSubscription, MessageDisposition, PendingConnect,
 };
 use flamewm_platform::host::PlatformHost;
 
@@ -328,7 +328,7 @@ fn handle_call<E: EnginePorts>(
         .member()
         .ok_or_else(|| FlameError::invalid("missing member"))?
         .to_string();
-    let args = read_args(message)?;
+    let args = read_call_args(message)?;
     let call = WireCall::new(interface, member, args).with_now_ms(now_ms);
     let request = decode_call(&call).map_err(to_flame_error)?;
     // The sender string is only meaningful for capture-lease authorization; formatting it for
@@ -786,10 +786,7 @@ fn publish_resource_status(
     let Some(publisher) = publisher else {
         return Ok(());
     };
-    let fullscreen_active = publisher
-        .snapshot()
-        .ok()
-        .map(|status| status.fullscreen_active());
+    let fullscreen_active = publisher.fullscreen_active().ok();
     publish_signal_owned(
         pump,
         published,
@@ -912,8 +909,8 @@ impl ControlClient {
 
 pub struct ControlSignalClient {
     pump: BusPump,
-    /// Match rules owned by this connection; all are removed together on drop.
-    rules: Vec<String>,
+    /// Match rules owned by this connection. Dropping them queues each `RemoveMatch`.
+    matches: Vec<MatchSubscription>,
 }
 
 impl ControlSignalClient {
@@ -940,16 +937,13 @@ impl ControlSignalClient {
 
     fn connect_rules(kind: BusKind, rules: impl IntoIterator<Item = String>) -> FlameResult<Self> {
         let pump = BusPump::connect(kind)?;
-        let mut client = Self {
-            pump,
-            rules: Vec::new(),
-        };
-        for rule in rules {
-            // Record before AddMatch so a failed or timed-out call is still cleaned up on drop.
-            client.rules.push(rule);
-            add_match_rule(&client.pump, client.rules.last().expect("rule just pushed"))?;
-        }
-        Ok(client)
+        // Queued rather than awaited, so connecting never blocks on the daemon's AddMatch reply.
+        // `on_ready` reports a refused or unanswered rule. A failed rule drops the handles already made.
+        let matches = rules
+            .into_iter()
+            .map(|rule| pump.add_match(&rule))
+            .collect::<FlameResult<Vec<_>>>()?;
+        Ok(Self { pump, matches })
     }
 
     pub fn connect_session() -> FlameResult<Self> {
@@ -970,14 +964,17 @@ impl ControlSignalClient {
     }
 
     pub fn on_ready(&self, mut handler: impl FnMut(ControlSignal)) -> FlameResult<usize> {
-        self.pump
+        let visited = self
+            .pump
             .on_ready(|message| match decode_bus_signal(message) {
                 Some(signal) => {
                     handler(signal);
                     MessageDisposition::Handled
                 }
                 None => MessageDisposition::Unhandled,
-            })
+            })?;
+        match_acks(&self.matches, Instant::now())?;
+        Ok(visited)
     }
 
     /// False once the bus connection is gone. A dead connection can stay readable, so the owner of
@@ -1009,36 +1006,41 @@ fn signal_rule_scoped(interface: Option<&str>, member: Option<&str>) -> String {
     )
 }
 
-fn match_rule_message(member: &str, rule: &str) -> FlameResult<Message> {
-    let call = Message::new_method_call(
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        member,
-    )
-    .map_err(|error| FlameError::invalid(&error))?;
-    Ok(call.append1(rule))
-}
-
-fn add_match_rule(pump: &BusPump, rule: &str) -> FlameResult<()> {
-    let call = match_rule_message("AddMatch", rule)?;
-    pump.send_with_reply(call, Duration::from_secs(5))
-        .map(|_| ())
-}
-
-/// Queues one non-blocking `RemoveMatch` during drop; a failed cleanup is not recoverable there.
-fn remove_match_rule(pump: &BusPump, rule: &str) {
-    if let Ok(mut call) = match_rule_message("RemoveMatch", rule) {
-        call.set_no_reply(true);
-        let _ = pump.send(call);
+/// The failure a match rule's acknowledgment reports, or `None` while it is pending or accepted.
+fn match_failure(outcome: MatchCallOutcome) -> Option<String> {
+    match outcome {
+        MatchCallOutcome::Ready | MatchCallOutcome::Pending => None,
+        MatchCallOutcome::Failed(error) => Some(error),
+        MatchCallOutcome::Expired => Some("no reply from the bus daemon".to_owned()),
     }
 }
 
-impl Drop for ControlSignalClient {
-    fn drop(&mut self) {
-        for rule in &self.rules {
-            remove_match_rule(&self.pump, rule);
+/// Fails once any of `matches` was refused or went unanswered past the reactor's bound.
+fn match_acks(matches: &[MatchSubscription], now: Instant) -> FlameResult<()> {
+    for subscription in matches {
+        if let Some(error) = match_failure(subscription.poll(now)) {
+            return Err(FlameError::unavailable(format!(
+                "cannot subscribe to {}: {error}",
+                subscription.rule()
+            )));
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod match_ack_tests {
+    use super::*;
+
+    #[test]
+    fn only_refused_or_unanswered_rules_are_failures() {
+        assert_eq!(match_failure(MatchCallOutcome::Ready), None);
+        assert_eq!(match_failure(MatchCallOutcome::Pending), None);
+        assert_eq!(
+            match_failure(MatchCallOutcome::Failed("denied".to_owned())),
+            Some("denied".to_owned())
+        );
+        assert!(match_failure(MatchCallOutcome::Expired).is_some());
     }
 }
 
@@ -1204,12 +1206,26 @@ fn append_variant(out: &mut IterAppend<'_>, value: &WireValue) -> Result<(), Str
 }
 
 /// Reads a message's arguments straight from the wire. A byte payload is copied out of the
-/// message as one slice, not rebuilt as a `MessageItem` per byte.
+/// message as one slice, not rebuilt as a `MessageItem` per byte. Replies and signals come from
+/// the service this process talks to, so they are read without a budget.
 fn read_args(message: &Message) -> FlameResult<Vec<WireValue>> {
+    read_args_within(message, usize::MAX)
+}
+
+/// Reads a peer-sent method call's arguments. Any client on the session bus can send one, so the
+/// decoded size is capped at [`MAX_CALL_DECODE_COST`] before the handler runs.
+fn read_call_args(message: &Message) -> FlameResult<Vec<WireValue>> {
+    read_args_within(message, MAX_CALL_DECODE_COST)
+}
+
+fn read_args_within(message: &Message, cost_limit: usize) -> FlameResult<Vec<WireValue>> {
     let mut iter = Iter::new(message);
+    let mut budget = DecodeBudget {
+        remaining: cost_limit,
+    };
     let mut values = Vec::new();
     while iter.arg_type() != ArgType::Invalid {
-        values.push(read_value(&mut iter, 0)?);
+        values.push(read_value(&mut iter, 0, &mut budget)?);
         if !iter.next() {
             break;
         }
@@ -1217,11 +1233,40 @@ fn read_args(message: &Message) -> FlameResult<Vec<WireValue>> {
     Ok(values)
 }
 
+/// Upper bound on the memory one peer-sent call may decode into. Wire size is not decoded size: a
+/// 128 MiB array of one-byte strings would otherwise become millions of `String`s. 16 MiB covers
+/// the largest legitimate call (launch arguments, at most 2 x 1024 x 4 KiB) with room to spare.
+const MAX_CALL_DECODE_COST: usize = 16 * 1024 * 1024;
+
+/// Charged per decoded value on top of its payload bytes, approximating the `WireValue` and
+/// allocation overhead, so many empty values cannot exceed the budget either.
+const VALUE_OVERHEAD: usize = 48;
+
+/// Running cost of one decode. Going over it fails the whole read, so the partial result is dropped.
+struct DecodeBudget {
+    remaining: usize,
+}
+
+impl DecodeBudget {
+    fn charge(&mut self, payload_bytes: usize) -> FlameResult<()> {
+        let cost = payload_bytes.saturating_add(VALUE_OVERHEAD);
+        self.remaining = self
+            .remaining
+            .checked_sub(cost)
+            .ok_or_else(|| FlameError::invalid("D-Bus call arguments are too large"))?;
+        Ok(())
+    }
+}
+
 /// libdbus refuses messages nested deeper than 32 levels; cap the decoder the same way so a
 /// hostile container chain cannot exhaust the stack.
 const MAX_VALUE_DEPTH: u32 = 32;
 
-fn read_value(iter: &mut Iter<'_>, depth: u32) -> FlameResult<WireValue> {
+fn read_value(
+    iter: &mut Iter<'_>,
+    depth: u32,
+    budget: &mut DecodeBudget,
+) -> FlameResult<WireValue> {
     if depth > MAX_VALUE_DEPTH {
         return Err(FlameError::invalid("D-Bus value nesting too deep"));
     }
@@ -1233,37 +1278,59 @@ fn read_value(iter: &mut Iter<'_>, depth: u32) -> FlameResult<WireValue> {
         ArgType::Int64 => iter.get::<i64>().map(WireValue::I64),
         ArgType::Double => iter.get::<f64>().map(WireValue::Double),
         ArgType::String => iter.get::<String>().map(WireValue::String),
-        ArgType::Array => return read_array(iter, depth),
+        ArgType::Array => return read_array(iter, depth, budget),
         ArgType::Variant => {
             let mut inner = iter
                 .recurse(ArgType::Variant)
                 .ok_or_else(|| FlameError::invalid("D-Bus variant has no value"))?;
-            return read_value(&mut inner, depth + 1);
+            return read_value(&mut inner, depth + 1, budget);
         }
         _ => None,
     };
-    value.ok_or_else(|| FlameError::invalid("unsupported D-Bus value"))
+    let value = value.ok_or_else(|| FlameError::invalid("unsupported D-Bus value"))?;
+    let payload = if let WireValue::String(text) = &value {
+        text.len()
+    } else {
+        0
+    };
+    budget.charge(payload)?;
+    Ok(value)
 }
 
-fn read_array(iter: &mut Iter<'_>, depth: u32) -> FlameResult<WireValue> {
+fn read_array(
+    iter: &mut Iter<'_>,
+    depth: u32,
+    budget: &mut DecodeBudget,
+) -> FlameResult<WireValue> {
+    budget.charge(0)?;
     // Borrow the signature through `Deref<str>`: the owned copy is not needed to compare it.
     let signature = iter.signature();
     if &*signature == "ay" {
         let bytes = iter
             .get::<&[u8]>()
             .ok_or_else(|| FlameError::invalid("D-Bus byte array is malformed"))?;
+        budget.charge(bytes.len())?;
         return Ok(WireValue::Bytes(std::sync::Arc::new(bytes.to_vec())));
-    }
-    if &*signature == "as" {
-        // A non-string element from a client fails the get; it is an error, never a panic.
-        let strings = iter
-            .get::<Vec<String>>()
-            .ok_or_else(|| FlameError::invalid("D-Bus string array element must be string"))?;
-        return Ok(WireValue::StringArray(strings));
     }
     let mut elements = iter
         .recurse(ArgType::Array)
         .ok_or_else(|| FlameError::invalid("D-Bus array is malformed"))?;
+    if &*signature == "as" {
+        // Element by element rather than `Vec<String>`, so the budget stops a long array before
+        // it is fully built. A non-string element from a client fails the get: an error, not a panic.
+        let mut strings = Vec::new();
+        while elements.arg_type() != ArgType::Invalid {
+            let text = elements
+                .get::<String>()
+                .ok_or_else(|| FlameError::invalid("D-Bus string array element must be string"))?;
+            budget.charge(text.len())?;
+            strings.push(text);
+            if !elements.next() {
+                break;
+            }
+        }
+        return Ok(WireValue::StringArray(strings));
+    }
     if signature.starts_with("a{") {
         let mut out = std::collections::BTreeMap::new();
         while elements.arg_type() != ArgType::Invalid {
@@ -1273,8 +1340,14 @@ fn read_array(iter: &mut Iter<'_>, depth: u32) -> FlameResult<WireValue> {
             let key = pair
                 .get::<String>()
                 .ok_or_else(|| FlameError::invalid("D-Bus dictionary key must be string"))?;
+            budget.charge(key.len())?;
             pair.next();
-            out.insert(key, read_value(&mut pair, depth + 1)?);
+            let value = read_value(&mut pair, depth + 1, budget)?;
+            // D-Bus dictionary keys are unique. A repeated key would silently keep the last value,
+            // so refuse the whole call instead.
+            if out.insert(key, value).is_some() {
+                return Err(FlameError::invalid("D-Bus dictionary key is repeated"));
+            }
             if !elements.next() {
                 break;
             }
@@ -1283,7 +1356,7 @@ fn read_array(iter: &mut Iter<'_>, depth: u32) -> FlameResult<WireValue> {
     }
     let mut values = Vec::new();
     while elements.arg_type() != ArgType::Invalid {
-        values.push(read_value(&mut elements, depth + 1)?);
+        values.push(read_value(&mut elements, depth + 1, budget)?);
         if !elements.next() {
             break;
         }
@@ -1449,6 +1522,27 @@ mod tests {
             Message::new_signal(OBJECT_PATH, "org.flamewm.Test", "Strings").expect("signal");
         append_wire_values(&mut message, vec![string_array.clone()]).expect("append");
         assert_eq!(read_args(&message).expect("read"), vec![string_array]);
+    }
+
+    #[test]
+    fn call_decode_budget_refuses_an_oversized_string_array() {
+        // Cost: array 48 + four elements of (64 + 48) = 496.
+        let strings = WireValue::StringArray(vec!["x".repeat(64); 4]);
+        let mut message =
+            Message::new_signal(OBJECT_PATH, "org.flamewm.Test", "Budget").expect("signal");
+        append_wire_values(&mut message, vec![strings.clone()]).expect("append");
+        assert!(
+            read_args_within(&message, 200).is_err(),
+            "two elements already exceed 200"
+        );
+        assert_eq!(
+            read_args_within(&message, 1024).expect("fits"),
+            vec![strings.clone()]
+        );
+        assert_eq!(
+            read_call_args(&message).expect("default budget"),
+            vec![strings]
+        );
     }
 
     #[test]
@@ -1697,6 +1791,53 @@ mod tests {
                 flamewm_control_core::BUS_NAME
             )
         );
+    }
+
+    /// Consumers name narrowed subscriptions by hand. Pin those interface and member pairs to what
+    /// the encoder writes, so a rename cannot silently stop delivery.
+    #[test]
+    fn narrowed_subscription_names_match_the_encoded_signals() {
+        use flamewm_control_core::{IFACE_PANELS, IFACE_RESOURCE_SCHEDULER, IFACE_SHORTCUTS};
+        let cases = [
+            (
+                ControlSignal::SettingsSnapshotChanged {
+                    snapshot: flamewm_api::settings::SettingsSnapshot::new(0),
+                },
+                IFACE_SETTINGS,
+                "SettingsSnapshotChanged",
+            ),
+            (
+                ControlSignal::PanelsSnapshotChanged {
+                    snapshot: flamewm_api::panels::PanelsSnapshot {
+                        revision: 1,
+                        panels: Vec::new(),
+                        tasks: Vec::new(),
+                        pinned_apps: Vec::new(),
+                    },
+                },
+                IFACE_PANELS,
+                "PanelsSnapshotChanged",
+            ),
+            (
+                ControlSignal::ShortcutsChanged { revision: 1 },
+                IFACE_SHORTCUTS,
+                "ShortcutsChanged",
+            ),
+            (
+                ControlSignal::ResourceStatusChanged {
+                    fullscreen_active: Some(true),
+                },
+                IFACE_RESOURCE_SCHEDULER,
+                "StatusChanged",
+            ),
+        ];
+        for (signal, interface, member) in cases {
+            let wire = encode_signal(&signal);
+            assert_eq!(
+                (wire.interface.as_str(), wire.member.as_str()),
+                (interface, member)
+            );
+        }
     }
 
     fn signal_message(signal: &ControlSignal) -> Message {

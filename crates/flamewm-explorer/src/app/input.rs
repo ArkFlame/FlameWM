@@ -423,7 +423,7 @@ impl ExplorerApp {
         for (slot, flag) in selected
             .iter_mut()
             .enumerate()
-            .take(ROW_SLOTS.min(rows + 2))
+            .take(flamewm_explorer::scroll::painted_slots(rows))
         {
             if let Some(entry) = self.entry_at(flamewm_explorer::row_slot_index(origin, slot)) {
                 *flag = tab.selected_paths.contains(&entry.path);
@@ -434,8 +434,14 @@ impl ExplorerApp {
 
     pub(crate) fn event(&mut self, e: &UiActionEvent) {
         self.event_action(e);
-        // Hover never changes the selection, so it cannot move the preview target.
-        if e.phase != UiActionPhase::Hover {
+        // Hover, and a motion with no drag in progress, never change the selection, so they cannot move
+        // the preview target. Skipping them avoids cloning the selected entry on every pointer move.
+        let idle_motion = e.phase == UiActionPhase::Motion
+            && self.row_drag.is_none()
+            && self.rubber.is_none()
+            && self.col_drag.is_none()
+            && self.scroll_drag.is_none();
+        if e.phase != UiActionPhase::Hover && !idle_motion {
             self.sync_preview();
         }
     }
@@ -1371,13 +1377,15 @@ impl ExplorerApp {
         if name == "menu" || name == "keysym(0xff67)" || (name == "f10" && shift) {
             let x = SIDEBAR_WIDTH + 8.0;
             let top = list_top(self.model.tabs.len() > 1);
+            // Window rows (0 = first visible row), not DOM slots: the overscan band above the window
+            // would otherwise shift the search onto rows that are not on screen.
             let selected = self.selected().and_then(|path| {
-                (1..=self.visible_rows())
-                    .find(|&slot| self.row_entry(slot).is_some_and(|entry| entry.path == path))
-                    .map(|slot| (path, slot))
+                (0..self.visible_rows())
+                    .find(|&row| self.chosen(row).is_some_and(|entry| entry.path == path))
+                    .map(|row| (path, row))
             });
-            if let Some((path, slot)) = selected {
-                self.open_entry_context(path, x, top + (slot as f32 - 0.5) * ROW_HEIGHT, shift);
+            if let Some((path, row)) = selected {
+                self.open_entry_context(path, x, top + (row as f32 + 0.5) * ROW_HEIGHT, shift);
             } else {
                 self.open_background_context(x, top + 8.0);
             }

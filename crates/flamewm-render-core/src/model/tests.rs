@@ -137,6 +137,60 @@ mod paint_revision_tests {
     }
 
     #[test]
+    fn real_scroll_is_a_structure_change_because_layout_bakes_the_offset_in() {
+        // The X11 render path translates the laid-out boxes by the retained scroll offset after
+        // each compute (`translate_scrolled_content`). A scroll must therefore invalidate the
+        // retained layout; a paint-only classification would reuse boxes shifted for the old
+        // offset. A scroll that clamps to the current offset changes nothing.
+        let mut doc = fixture_document(
+            vec![fixture_node(NodeKind::Element, "scroll", "", None)],
+            vec![],
+        );
+        let _ = doc.take_damage();
+        let mark = doc.change_mark();
+        doc.apply_scroll_delta(0, ScrollDelta { dx: 0.0, dy: 24.0 }, (0.0, 48.0));
+        assert_eq!(doc.change_since(mark), LayoutChange::Structure);
+        doc.apply_scroll_delta(
+            0,
+            ScrollDelta {
+                dx: 0.0,
+                dy: 1000.0,
+            },
+            (0.0, 48.0),
+        );
+        let mark = doc.change_mark();
+        doc.apply_scroll_delta(0, ScrollDelta { dx: 0.0, dy: 5.0 }, (0.0, 48.0));
+        assert_eq!(doc.change_since(mark), LayoutChange::Unchanged);
+    }
+
+    #[test]
+    fn hover_relayout_gate_skips_paint_only_restyles_and_catches_box_changes() {
+        // `hover_moves_layout` gates the relayout a hover change would otherwise pay for. Colour,
+        // opacity and cursor hovers keep the retained layout; a width hover must relayout.
+        let mut doc = fixture_document(
+            vec![
+                fixture_node(NodeKind::Element, "row", "", None),
+                fixture_node(NodeKind::Element, "other", "", None),
+            ],
+            vec![],
+        );
+        let mut paint_only = Style::default();
+        paint_only.opacity = 0.5;
+        doc.document.nodes[0].hover_style = Some(std::sync::Arc::new(paint_only));
+        assert!(!doc.hover_moves_layout(None, Some(0)));
+        assert!(!doc.hover_moves_layout(Some(0), None));
+
+        let mut box_change = Style::default();
+        box_change.width = Length::Px(40.0);
+        doc.document.nodes[0].hover_style = Some(std::sync::Arc::new(box_change));
+        assert!(doc.hover_moves_layout(None, Some(0)));
+        assert!(doc.hover_moves_layout(Some(0), Some(1)));
+        // A node without a hover style owes nothing, and an out-of-range index names no node.
+        assert!(!doc.hover_moves_layout(Some(1), None));
+        assert!(!doc.hover_moves_layout(None, Some(99)));
+    }
+
+    #[test]
     fn geometry_and_text_edits_still_bump_layout_revision() {
         let mut doc = fixture_document(
             vec![fixture_node(NodeKind::Element, "box", "", None)],

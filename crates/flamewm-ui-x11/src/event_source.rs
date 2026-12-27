@@ -13,16 +13,19 @@ where
     runtime
         .controller
         .pump_events(|event: &SurfaceControllerEvent, _document| {
-            on_event(to_surface_event(event));
+            on_event(to_surface_event(event.clone()));
             Ok(())
         })
         .map_err(UiBackendError::Renderer)
 }
 
-fn to_surface_event(event: &SurfaceControllerEvent) -> SurfaceEvent {
+/// Single owner of the controller-event → surface-event mapping, shared by [`pump_events`] and
+/// [`run_surface_runtime_until`]. Takes the event by value so the loop moves the action instead of
+/// cloning it.
+fn to_surface_event(event: SurfaceControllerEvent) -> SurfaceEvent {
     SurfaceEvent {
         surface: crate::SurfaceHandle::from_id(event.surface),
-        action: event.event.clone(),
+        action: event.event,
     }
 }
 
@@ -66,13 +69,7 @@ where
             .run_with_reactor_step(reactor)
             .map_err(UiBackendError::Renderer)?;
         for event in events {
-            on_event(
-                SurfaceEvent {
-                    surface: crate::SurfaceHandle::from_id(event.surface),
-                    action: event.event,
-                },
-                runtime,
-            )?;
+            on_event(to_surface_event(event), runtime)?;
         }
         if !keep_running(runtime) {
             break;

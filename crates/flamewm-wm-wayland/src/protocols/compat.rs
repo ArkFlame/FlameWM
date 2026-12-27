@@ -30,6 +30,7 @@ use smithay::{
     delegate_xdg_activation,
 };
 
+use crate::session_lock::session_lock_held;
 use crate::state::{ClientState, State};
 use flamewm_wm_wayland::protocols::security_context::{
     ClientKind, SandboxInfo, data_control_visible, may_see_global,
@@ -134,13 +135,12 @@ impl CompatState {
         // Pointer gestures reach clients only through this global; the input path feeds it.
         let _pointer_gestures = PointerGesturesState::new::<State>(display);
         let primary_selection = PrimarySelectionState::new::<State>(display);
-        // Sandboxed clients never see data control. The session-lock half of the policy needs a
-        // `session_locked` flag shared with the lock handler (see docs/fusion/hunks/security-context.md
-        // section 5); until State carries it, the filter passes `false` and only the sandbox gate applies.
+        // Sandboxed clients never see data control, and nobody does while the session is locked. The
+        // filter reads the live lock flag, so a bind refused during the lock stays refused.
         let data_control = DataControlState::new::<State, _>(
             display,
             Some(&primary_selection),
-            |client: &Client| data_control_visible(&client_kind(client), false),
+            |client: &Client| data_control_visible(&client_kind(client), session_lock_held()),
         );
         Self {
             primary_selection,

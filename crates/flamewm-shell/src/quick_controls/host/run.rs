@@ -77,8 +77,10 @@ fn ms_until_next_local_midnight(now: chrono::DateTime<chrono::Local>) -> u64 {
 
 /// Arms the open calendar's one-shot midnight wake. The popup's "today" marker only moves at
 /// local midnight, so a long-open popup would otherwise keep yesterday's date until the next
-/// action. The timer exists only while the popup is open and re-arms itself after firing; a
-/// stale callback (popup closed or reopened) is fenced by the generation.
+/// action. At most one wake is pending: the reactor cannot cancel a timer from a handle, so a
+/// close leaves its wake in place and the wake clears `calendar_day` when it fires. The next
+/// open then arms afresh, and reopening before midnight reuses the pending wake instead of
+/// stacking another one per open. A stale callback is fenced by the generation.
 fn arm_calendar_midnight(
     state: &std::rc::Rc<std::cell::RefCell<HostState>>,
     handle: &flamewm_reactor::ReactorHandle,
@@ -106,9 +108,13 @@ fn arm_calendar_midnight(
     let registered = handle.register_timer(delay, move || {
         {
             let mut host = timer_state.borrow_mut();
-            if host.calendar_midnight != generation
-                || host.surfaces.open != Some(QuickControlKind::Calendar)
-            {
+            if host.calendar_midnight != generation {
+                return;
+            }
+            // This wake has fired, so none is pending. Taking the armed day here lets a
+            // closed popup re-arm on its next open; a closed popup stops at this point.
+            let armed_day = host.calendar_day.take();
+            if host.surfaces.open != Some(QuickControlKind::Calendar) {
                 return;
             }
             // Only a changed local date makes the projected "today" stale. A timer
@@ -123,10 +129,9 @@ fn arm_calendar_midnight(
             // that boundary instead of spinning on a zero delay.
             let now = chrono::Local::now();
             let today = (now.year(), now.month() as u8, now.day() as u8);
-            if host.calendar_day != Some(today) {
+            if armed_day != Some(today) {
                 host.system_reprojection_pending = true;
             }
-            host.calendar_day = None;
         }
         arm_calendar_midnight(&timer_state, &timer_handle);
     });
@@ -181,8 +186,15 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
     flamewm_debug::init_process("flamewm-quick-control");
     // Subscribe before the initial load: a change between a load and a later AddMatch is never
     // delivered, so the host would keep a stale (e.g. unavailable) power-profile snapshot.
-    let signal_client = ControlSignalClient::connect(BusKind::Session)
-        .map_err(|error| HostError::Control(format!("subscribe control signals: {error}")))?;
+    // Only the two members `apply_control_signal` acts on; the bus daemon drops the rest.
+    let signal_client = ControlSignalClient::connect_session_scoped_signals(&[
+        (
+            flamewm_control_core::IFACE_SETTINGS,
+            "SettingsSnapshotChanged",
+        ),
+        (flamewm_control_core::IFACE_SYSTEM, "SystemSnapshotChanged"),
+    ])
+    .map_err(|error| HostError::Control(format!("subscribe control signals: {error}")))?;
     let client = ControlClient::connect(BusKind::Session).map_err(|error| {
         HostError::Control(format!("connect control session: {}", error.message))
     })?;
@@ -237,29 +249,21 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
     let signal_client: &'static ControlSignalClient = Box::leak(Box::new(signal_client));
     {
         let signal_state = std::rc::Rc::clone(&state);
-        let watch = signal_client.watch();
-        let interest = match (
-            watch
-                .events
-                .contains(flamewm_api::ports::FdEvents::READABLE),
-            watch
-                .events
-                .contains(flamewm_api::ports::FdEvents::WRITABLE),
-        ) {
-            (true, true) => calloop::Interest::BOTH,
-            (false, true) => calloop::Interest::WRITE,
-            _ => calloop::Interest::READ,
-        };
+        // Interest follows the live connection: write interest only while output is queued.
         reactor
-            .register_raw_fd_with_action(watch.fd, interest, move |_, _| {
-                let ready =
-                    signal_client.on_ready(|signal| apply_control_signal(&signal_state, signal));
-                if ready.is_err() || !signal_client.is_connected() {
-                    // A dead connection stays readable and would keep waking this host.
-                    return flamewm_reactor::FdAction::Remove;
-                }
-                flamewm_reactor::FdAction::Continue
-            })
+            .register_bus_fd(
+                signal_client.watch().into(),
+                move || Some(signal_client.watch().into()),
+                move |_, _| {
+                    let ready = signal_client
+                        .on_ready(|signal| apply_control_signal(&signal_state, signal));
+                    if ready.is_err() || !signal_client.is_connected() {
+                        // A dead connection stays readable and would keep waking this host.
+                        return flamewm_reactor::FdAction::Remove;
+                    }
+                    flamewm_reactor::FdAction::Continue
+                },
+            )
             .map_err(|error| HostError::Control(format!("register control signal fd: {error}")))?;
     }
     // the callback reopens its own nonblocking handle per readiness.
@@ -299,11 +303,13 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                 // Popup network actions: a failure becomes the visible status line; a success clears it.
                 let action_outcomes = crate::control_actions::take_network_action_outcomes();
                 if !action_outcomes.is_empty() {
+                    // The newest failure in the batch stands; a success after it must not clear it.
                     let mut state = outcome_state.borrow_mut();
-                    for outcome in action_outcomes {
-                        state.snapshot.network_action_error = outcome.result.err();
-                        state.system_reprojection_pending = true;
-                    }
+                    state.snapshot.network_action_error = action_outcomes
+                        .into_iter()
+                        .filter_map(|outcome| outcome.result.err())
+                        .next_back();
+                    state.system_reprojection_pending = true;
                 }
                 let outcomes = crate::control_actions::take_network_secret_outcomes();
                 if !outcomes.is_empty() {
@@ -465,16 +471,10 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                 result?;
             }
             // The open calendar shows "today", which only moves at local midnight: keep one
-            // one-shot wake armed exactly while it is open. Every other popup has no date
-            // consumer, so it arms nothing and a closed host stays fully idle.
+            // one-shot wake armed while it is open. A wake left pending by a close fires once at
+            // midnight and clears itself; no other popup has a date consumer, so none arms one.
             if tick_state.borrow().surfaces.open == Some(QuickControlKind::Calendar) {
                 arm_calendar_midnight(&tick_state, &calendar_wake);
-            } else {
-                let mut state = tick_state.borrow_mut();
-                if state.calendar_day.is_some() {
-                    state.calendar_day = None;
-                    state.calendar_midnight = state.calendar_midnight.wrapping_add(1);
-                }
             }
             Ok(())
         },

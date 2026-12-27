@@ -18,7 +18,8 @@ use flamewm_control_dbus::{ControlSignal, ControlSignalClient};
 use flamewm_reactor::{FdAction, Reactor, ReactorHandle, WakeDeadline};
 use flamewm_ui_x11::{
     ActionPhase, RuntimeImage, SurfaceConfig, SurfaceHandle, SurfaceInputMode, SurfaceRole,
-    SurfaceRuntime, UiBackendError, run_surface_runtime_with_reactor_access, surface_visibility,
+    SurfaceRuntime, UiBackendError, X11WindowIdentity, run_surface_runtime_with_reactor_access,
+    surface_visibility,
 };
 
 use crate::document;
@@ -30,7 +31,7 @@ use crate::power::{
 use crate::preview::PreviewInput;
 use crate::ribbons::{FRAME_INTERVAL, RibbonFrames};
 use crate::screensaver::{Phase, Screensaver};
-use crate::secret::PasswordBuffer;
+use crate::secret::{PasswordBuffer, push_key, wipe_keys};
 use crate::wake::Waker;
 
 mod change;
@@ -282,8 +283,13 @@ fn lock_on(
             if read.pointer || read.raw_input || read.keys.presses > 0 {
                 activity_counter.set(true);
             }
+            // The drained batch is moved key by key, then its allocation is wiped before it is freed.
+            let mut incoming = read.keys.keys;
             let mut queue = keys.borrow_mut();
-            queue.keys.extend(read.keys.keys);
+            for &key in &incoming {
+                push_key(&mut queue.keys, key);
+            }
+            wipe_keys(&mut incoming);
             queue.presses += read.keys.presses;
             FdAction::Continue
         })

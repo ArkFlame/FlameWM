@@ -27,4 +27,7 @@ pub use format::Format;
 pub use progress::{CancelToken, Progress, Summary};
 pub use safe_path::sanitize;
 pub use sevenz::parse_listing;
-pub use visit::{Entry, Kind, Listing, list, list_stamped, visit, visit_with_password};
+pub use visit::{
+    Entry, Kind, Listing, list, list_cancellable, list_stamped, visit, visit_cancellable,
+    visit_with_password,
+};

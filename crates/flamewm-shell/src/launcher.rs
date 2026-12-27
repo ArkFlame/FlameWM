@@ -8,10 +8,10 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use flamewm_api::applications::DesktopApplication;
-use flamewm_api::DesktopAppId;
+use flamewm_api::{DesktopAppId, ErrorCode, FlameError};
 use flamewm_shell_core::selection::ListSelection;
 use flamewm_shell_core::StartModel;
 use flamewm_ui_x11::UiDocumentAccess;
@@ -48,123 +48,33 @@ fn save_recents_durably(stored: &crate::recents::Recents, path: &Path) -> std::i
     stored.save(path)
 }
 
-/// Single saver for the one launcher-recents file. A thread per launch raced on
-/// the shared `.tmp` sibling and could rename a stale snapshot over a newer one.
-/// Here one worker saves snapshots in generation order and coalesces a burst to
-/// the latest pending snapshot, so a stale save can never overwrite newer state
-/// and saves never run concurrently. Writes go through
-/// [`save_recents_durably`]: the `.tmp` sibling is synced before rename and the
-/// parent directory after, so even power loss cannot publish an unsynced file
-/// (a process crash mid-write already left the old file, and any orphan `.tmp`,
-/// untouched because load reads only the target path).
+/// Queues one launcher-recents snapshot on the shared disk-IO worker. The worker runs one write at a
+/// time, in submission order, and a newer snapshot for the same file replaces a queued older one, so
+/// a stale save can never overwrite newer state and saves never run concurrently. Writes go through
+/// [`save_recents_durably`]: the `.tmp` sibling is synced before rename and the parent directory
+/// after, so even power loss cannot publish an unsynced file (a process crash mid-write already left
+/// the old file, and any orphan `.tmp`, untouched because load reads only the target path).
 ///
-/// Lifecycle: the worker is spawned lazily once per process by `recents_saver`
-/// (a `OnceLock` static), never per `LauncherState`, so recreating launcher
-/// state cannot leak threads. It is detached and lives until process exit; a
-/// hard exit (`process::exit`, signals) can still cut a save short, but normal
-/// teardown drops the `LauncherState` owned by the app, and its `Drop` impl
-/// drains the saver (see `flush_pending`) so a pending or in-flight save is
-/// not lost on ordinary exit.
-struct RecentsSaver {
-    inner: Mutex<RecentsSaverInner>,
-    ready: Condvar,
-    saved: Condvar,
+/// Durability at logout: `LauncherState`'s `Drop` calls [`flush_recents_saves`], which waits for
+/// every queued save before teardown returns. A hard exit (`process::exit`, signals) can still cut a
+/// save short.
+fn enqueue_recents_save(path: PathBuf, stored: crate::recents::Recents) {
+    let write_path = path.clone();
+    flamewm_api::disk_io::submit(
+        path,
+        "launcher recents",
+        Box::new(move || {
+            save_recents_durably(&stored, &write_path)
+                .map_err(|error| FlameError::new(ErrorCode::IoFailure, error.to_string()))
+        }),
+    );
 }
 
-#[derive(Default)]
-struct RecentsSaverInner {
-    generation: u64,
-    completed: u64,
-    pending: Option<(u64, PathBuf, crate::recents::Recents)>,
-}
-
-impl RecentsSaver {
-    fn lock_inner(&self) -> MutexGuard<'_, RecentsSaverInner> {
-        self.inner.lock().unwrap_or_else(|poisoned| {
-            flamewm_api::diag_eprintln!("flamewm-shell: launcher recents saver lock poisoned");
-            poisoned.into_inner()
-        })
-    }
-
-    fn enqueue(&self, path: PathBuf, stored: crate::recents::Recents) {
-        let mut inner = self.lock_inner();
-        inner.generation = inner.generation.saturating_add(1);
-        let generation = inner.generation;
-        inner.pending = Some((generation, path, stored));
-        self.ready.notify_one();
-    }
-
-    /// Blocks until every snapshot enqueued so far has been saved (or its save
-    /// attempt finished). [`LauncherState`]'s `Drop` impl calls this so process
-    /// teardown cannot abandon a queued or in-flight save.
-    fn flush_pending(&self) {
-        let mut inner = self.lock_inner();
-        let target = inner.generation;
-        while inner.completed < target {
-            inner = self
-                .saved
-                .wait(inner)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-
-    fn run(&self) {
-        loop {
-            let (generation, path, stored) = {
-                let mut inner = self.lock_inner();
-                loop {
-                    if let Some(job) = inner.pending.take() {
-                        break job;
-                    }
-                    inner = self
-                        .ready
-                        .wait(inner)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
-            };
-            // A panicking save must not kill the worker: `flush_pending`
-            // waits on `completed`, so a dead worker would hang teardown.
-            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                save_recents_durably(&stored, &path)
-            }));
-            match attempt {
-                Ok(Err(error)) => {
-                    flamewm_api::diag_eprintln!(
-                        "flamewm-shell: launcher recents save failed: {error}"
-                    );
-                }
-                Ok(Ok(())) => {}
-                Err(_) => {
-                    flamewm_api::diag_eprintln!("flamewm-shell: launcher recents save panicked");
-                }
-            }
-            let mut inner = self.lock_inner();
-            inner.completed = inner.completed.max(generation);
-            self.saved.notify_all();
-        }
-    }
-}
-
-static RECENTS_SAVER: OnceLock<Arc<RecentsSaver>> = OnceLock::new();
-
-fn recents_saver() -> &'static Arc<RecentsSaver> {
-    RECENTS_SAVER.get_or_init(|| {
-        let saver = Arc::new(RecentsSaver {
-            inner: Mutex::new(RecentsSaverInner::default()),
-            ready: Condvar::default(),
-            saved: Condvar::default(),
-        });
-        let worker = Arc::clone(&saver);
-        std::thread::spawn(move || worker.run());
-        saver
-    })
-}
-
-/// Drains the saver if it was ever started, without spawning the worker just
-/// to flush nothing (e.g. a state that never persisted).
-fn flush_recents_saver() {
-    if let Some(saver) = RECENTS_SAVER.get() {
-        saver.flush_pending();
+/// Waits until every queued recents save has run. Logout must not return before the newest snapshot
+/// is on disk, so this waits as long as the saves take and reports each interval it is still waiting.
+fn flush_recents_saves() {
+    while !flamewm_api::disk_io::wait_idle(Duration::from_secs(10)) {
+        flamewm_api::diag_eprintln!("flamewm-shell: still waiting for launcher recents to save");
     }
 }
 
@@ -216,7 +126,7 @@ impl Default for LauncherState {
 impl Drop for LauncherState {
     fn drop(&mut self) {
         if self.recents_path.is_some() {
-            flush_recents_saver();
+            flush_recents_saves();
         }
     }
 }
@@ -481,7 +391,7 @@ impl LauncherState {
         for id in self.recent.iter().take(RECENT_LIMIT).rev() {
             stored.push(id.as_str());
         }
-        recents_saver().enqueue(path, stored);
+        enqueue_recents_save(path, stored);
     }
 
     /// Result order for the current query. Uses the cache filled by `refresh` while the
@@ -516,6 +426,11 @@ impl LauncherState {
         self.hovered_slot = None;
         self.first = 0;
         self.refresh(model);
+        // A typed query highlights the top result, as Kickoff does, so the row Enter launches is
+        // the one drawn highlighted. An empty query (open, or cleared) keeps no highlight.
+        if !self.query.trim().is_empty() {
+            self.selection.jump(0, self.count);
+        }
     }
 
     fn refresh(&mut self, model: &StartModel) {
@@ -745,7 +660,7 @@ pub fn parse_typed_key(payload: &str) -> Option<(&str, &str)> {
 /// Selection delta for a navigation key: Up/Down, or Ctrl+K / Ctrl+J. Start uses this too.
 #[must_use]
 pub fn navigation_delta(modifiers: &str, key: &str) -> Option<isize> {
-    let ctrl = modifiers.split('+').any(|modifier| modifier == "Ctrl");
+    let ctrl = flamewm_api::chord::chord_tokens(modifiers).any(|modifier| modifier == "Ctrl");
     match key {
         "Up" => Some(-1),
         "Down" => Some(1),
@@ -771,7 +686,7 @@ pub fn launcher_move(modifiers: &str, key: &str) -> Option<LauncherMove> {
     if let Some(delta) = navigation_delta(modifiers, key) {
         return Some(LauncherMove::By(delta));
     }
-    let shift = modifiers.split('+').any(|modifier| modifier == "Shift");
+    let shift = flamewm_api::chord::chord_tokens(modifiers).any(|modifier| modifier == "Shift");
     match key {
         "Tab" if shift => Some(LauncherMove::By(-1)),
         "Tab" => Some(LauncherMove::By(1)),
@@ -967,6 +882,32 @@ mod tests {
         assert_eq!(state.window(), 0..0);
     }
 
+    #[test]
+    fn typing_highlights_the_top_result_that_enter_launches() {
+        let model = model();
+        let mut state = LauncherState::default();
+        state.open(&model);
+        assert_eq!(
+            state.selection.highlighted(),
+            None,
+            "an empty query shows no highlight"
+        );
+        assert!(state.type_text(&model, "a"));
+        assert_eq!(state.selection.highlighted(), Some(0));
+        assert_eq!(
+            state.app_at(&model, state.selected()).unwrap().name,
+            "Alpha"
+        );
+        state.move_by(1);
+        assert_eq!(state.selected(), 1, "Down continues from the top result");
+        assert!(state.backspace(&model));
+        assert_eq!(
+            state.selection.highlighted(),
+            None,
+            "clearing the query removes the highlight again"
+        );
+    }
+
     fn app(id: &str, name: &str) -> DesktopApplication {
         DesktopApplication {
             id: DesktopAppId::new(id),
@@ -1069,5 +1010,20 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn typed_plus_key_survives_the_payload_and_the_modifier_parse() {
+        // `Ctrl++` arrives as modifiers "Ctrl", key "+". The key field is never split on `+`.
+        let payload = "Ctrl\u{1f}+\u{1f}+";
+        let (modifiers, key) = parse_typed_key(payload).expect("typed key parses");
+        assert_eq!((modifiers, key), ("Ctrl", "+"));
+        assert_eq!(navigation_delta(modifiers, key), None);
+        assert_eq!(
+            launcher_move("Ctrl+Shift", "Tab"),
+            Some(LauncherMove::By(-1))
+        );
+        assert_eq!(launcher_move("", "Tab"), Some(LauncherMove::By(1)));
+        assert_eq!(navigation_delta("Ctrl+", "j"), Some(1));
     }
 }

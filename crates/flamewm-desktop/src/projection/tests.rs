@@ -774,6 +774,37 @@ fn apply_icon_theme_installs_requested_chain_and_bumps_generation() {
 }
 
 #[test]
+fn pending_theme_chain_resolves_once_per_theme_until_it_changes() {
+    let calls = std::cell::Cell::new(0_u32);
+    let resolve = |name: &str| {
+        calls.set(calls.get() + 1);
+        vec![name.to_owned(), "hicolor".to_owned()]
+    };
+    let mut pending = None;
+
+    let first = pending_theme_chain(&mut pending, "alpha", resolve);
+    assert_eq!(first, ["alpha", "hicolor"]);
+    // The caller stores the chain while the rebuild is pending; the next tick reuses it.
+    pending = Some(("alpha".to_owned(), first.clone()));
+    let again = pending_theme_chain(&mut pending, "alpha", resolve);
+    assert_eq!(again, first);
+    assert_eq!(
+        calls.get(),
+        1,
+        "a pending theme must not resolve its chain again"
+    );
+    assert!(
+        pending.is_none(),
+        "taking the chain empties the slot until the caller stores it"
+    );
+
+    pending = Some(("alpha".to_owned(), again));
+    let other = pending_theme_chain(&mut pending, "beta", resolve);
+    assert_eq!(other, ["beta", "hicolor"]);
+    assert_eq!(calls.get(), 2, "a different theme name resolves afresh");
+}
+
+#[test]
 fn apply_icon_theme_stays_satisfied_after_watch_refresh() {
     let _theme_guard = THEME_STATE_LOCK
         .lock()

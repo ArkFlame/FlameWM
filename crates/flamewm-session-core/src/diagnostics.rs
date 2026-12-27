@@ -15,7 +15,7 @@ pub mod failure;
 pub use failure::{
     BlastRadius, FailureCode, FailureRecord, RestartDecision, RestartPolicy, StageTiming,
     StageTimingTable, append_record, format_startup_failure, guard, install_panic_hook,
-    open_log_no_follow, unix_seconds_now,
+    open_log_no_follow, truncate_if_full, unix_seconds_now,
 };
 
 /// Severity ordered from least to most serious.
@@ -332,12 +332,6 @@ pub fn describe_exit(exit: ChildExit) -> String {
     }
 }
 
-/// POSIX single-quote escaping so `text` is one literal word in `sh -c`.
-#[must_use]
-pub fn shell_quote(text: &str) -> String {
-    flamewm_api::shell::single_quote(text)
-}
-
 /// Script run by the replacement for a missing desktop or shell component. It paints a plain
 /// root background (when `xsetroot` exists), prints the reason to stderr (the session log), shows
 /// an `xmessage` notice for the desktop and window-manager roles, and then stays alive so the
@@ -365,7 +359,7 @@ pub fn fallback_script_with_cause(
     let message = format!(
         "FlameWM: the {role} component ({binary}) {cause}. {state} Details: {log}. Run flamewm-session --check for a full report."
     );
-    let quoted = shell_quote(&message);
+    let quoted = flamewm_api::shell::single_quote(&message);
     let mut script = format!(
         "msg={quoted}\n\
          command -v xsetroot >/dev/null 2>&1 && xsetroot -solid '#1e1e1e' 2>/dev/null\n\
@@ -619,8 +613,8 @@ mod tests {
 
     #[test]
     fn shell_quote_keeps_single_quotes_literal() {
-        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
-        assert_eq!(shell_quote("$(rm)"), "'$(rm)'");
+        assert_eq!(flamewm_api::shell::single_quote("a'b"), "'a'\\''b'");
+        assert_eq!(flamewm_api::shell::single_quote("$(rm)"), "'$(rm)'");
     }
 
     #[test]

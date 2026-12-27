@@ -45,6 +45,13 @@ impl ShellLoop {
         }
     }
 
+    /// Live descriptor state of the KIO job-view bus; `None` once the provider is gone.
+    pub(crate) fn job_view_bus_state(&self) -> Option<flamewm_reactor::BusFdState> {
+        self.job_view_provider
+            .as_ref()
+            .map(|provider| provider.watch().into())
+    }
+
     pub(crate) fn job_view_ready(&mut self) {
         let Some(provider) = self.job_view_provider.as_mut() else {
             return;
@@ -85,6 +92,13 @@ impl ShellLoop {
         let watch = provider.watch();
         self.launcher_entry_provider = Some(provider);
         Some(watch)
+    }
+
+    /// Live descriptor state of the Unity launcher bus; `None` once the provider is gone.
+    pub(crate) fn launcher_entry_bus_state(&self) -> Option<flamewm_reactor::BusFdState> {
+        self.launcher_entry_provider
+            .as_ref()
+            .map(|provider| provider.watch().into())
     }
 
     pub(crate) fn launcher_entry_ready(&mut self) {
@@ -191,7 +205,7 @@ impl ShellLoop {
             flamewm_api::system::SystemAction::SubmitNetworkSecret {
                 request_id: secret.request_id,
                 generation: snapshot.system.network.generation,
-                secret: self.network_secret.clone(),
+                secret: self.network_secret.as_str().to_owned(),
             }
         } else {
             flamewm_api::system::SystemAction::CancelNetworkSecret {

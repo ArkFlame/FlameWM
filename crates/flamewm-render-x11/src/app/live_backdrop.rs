@@ -276,6 +276,29 @@ fn store_frames(cache: &mut LiveCache, frames: Vec<Window>) -> Rc<[Window]> {
     frames
 }
 
+/// Stores the frame list a property read returned. A list equal to the cached one changes nothing,
+/// so a WM that rewrites its list unchanged costs one read, not a recomposition. A different list
+/// stales the pixels and the root order, and each window that newly joined it gets its cached
+/// attributes re-queried, since it may have changed while it was not listed.
+fn settle_frames(cache: &mut LiveCache, frames: Vec<Window>) -> Rc<[Window]> {
+    let same = cache
+        .frames
+        .as_ref()
+        .filter(|known| known[..] == frames[..])
+        .map(Rc::clone);
+    if let Some(known) = same {
+        cache.frames_dirty.set(false);
+        return known;
+    }
+    let previous = cache.frames.as_deref().unwrap_or(&[]);
+    for window in frames.iter().filter(|window| !previous.contains(*window)) {
+        cache.invalidate_window(*window);
+    }
+    cache.note_damage();
+    cache.invalidate_stack();
+    store_frames(cache, frames)
+}
+
 /// Stores a freshly queried stacking order and returns the slice `frames_behind` will borrow.
 fn store_stack(cache: &mut LiveCache, stack: Vec<Window>) -> Rc<[Window]> {
     let stack: Rc<[Window]> = stack.into();
@@ -340,6 +363,9 @@ pub(crate) struct LiveScene {
     /// made any input stale, the next refresh is a no-op without any X round trip.
     clean: Option<CleanKey>,
     cache: LiveCache,
+    /// This scene's claim on the root's event mask, and the display key it was made under.
+    root_claim: u64,
+    claim_display: usize,
 }
 
 /// Identity of one composed live image; see [`LiveScene::last_small`].
@@ -370,13 +396,13 @@ fn hash_pixels(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Records `key` as the composed image and reports whether it equalled the previous one, so the
-/// blur and upload can be skipped.
 /// Clears the composed-image key so the next composition is never skipped.
 fn forget_key(last: &mut Option<SmallKey>) {
     *last = None;
 }
 
+/// Records `key` as the composed image and reports whether it equalled the previous one, so the
+/// blur and upload can be skipped.
 fn is_unchanged(last: &mut Option<SmallKey>, key: SmallKey) -> bool {
     if *last == Some(key) {
         return true;
@@ -545,10 +571,17 @@ fn classify_event(event: &XEvent, ctx: &ClassifyContext<'_>) -> (bool, bool) {
             let was_behind = ctx.behind.iter().any(|b| b.window == configure.window);
             (true, was_behind || overlaps(moved, ctx.rect))
         }
-        // A frame mapped for the first time is not listed yet, so every map counts.
+        // Only a listed frame or our own top-level is composed or ordered against the frames.
+        // Another root child is never composed, so its map changes neither the pixels nor the
+        // frames' order.
+        // A frame listed after its map is caught by its PropertyNotify: the re-read list stales the
+        // root order when it differs (see `settle_frames`).
         MAP_NOTIFY => {
             // SAFETY: the discriminator selects XMapEvent.
             let window = unsafe { event.xmap.window };
+            if window != ctx.own_top && !ctx.frames.contains(&window) {
+                return (true, false);
+            }
             ctx.cache.invalidate_stack();
             ctx.cache.invalidate_window(window);
             (true, true)
@@ -558,8 +591,9 @@ fn classify_event(event: &XEvent, ctx: &ClassifyContext<'_>) -> (bool, bool) {
             // XPropertyEvent and fits in XEvent. Only `atom` is read.
             let property = unsafe { *(event as *const XEvent).cast::<XPropertyEventFields>() };
             if property.atom == ctx.frames_atom {
+                // Only the list is marked stale: the refresh re-reads it, and a list equal to the
+                // cached one changes nothing (see `settle_frames`).
                 ctx.cache.invalidate_frames();
-                ctx.cache.note_damage();
                 (true, true)
             } else if property.atom == ctx.lock_atom && ctx.lock_atom != 0 {
                 // A lock change invalidates the cached value and forces a real composition.
@@ -626,6 +660,112 @@ unsafe fn query_tree(display: *mut Display, window: Window) -> (Vec<Window>, Win
     (list, parent)
 }
 
+/// Event-mask claims on the root windows of this process, one table per (connection, root).
+///
+/// `XSelectInput` replaces the whole mask of the client's connection, so no user may select on the
+/// root directly. Each user holds a claim, and the mask applied is the union of every live claim:
+/// releasing one claim never clears another user's events (the surface controller's root watch, or
+/// a sibling scene).
+#[derive(Default)]
+struct RootClaims {
+    claims: Vec<(u64, c_long)>,
+    /// Mask last applied with `XSelectInput`; `None` until the first application.
+    applied: Option<c_long>,
+}
+
+impl RootClaims {
+    /// Sets `claim`'s bits, replacing the bits it held before.
+    fn set(&mut self, claim: u64, mask: c_long) {
+        match self.claims.iter_mut().find(|(id, _)| *id == claim) {
+            Some(slot) => slot.1 = mask,
+            None => self.claims.push((claim, mask)),
+        }
+    }
+
+    fn remove(&mut self, claim: u64) {
+        self.claims.retain(|(id, _)| *id != claim);
+    }
+
+    /// The mask to apply now when the union differs from the one last applied; records it.
+    fn take_change(&mut self) -> Option<c_long> {
+        let mask = self.claims.iter().fold(0, |union, (_, bits)| union | bits);
+        (self.applied != Some(mask)).then(|| {
+            self.applied = Some(mask);
+            mask
+        })
+    }
+}
+
+thread_local! {
+    /// Keyed by the display address and root. The address is only compared, never dereferenced, so
+    /// an entry of a closed display cannot be misused.
+    static ROOT_CLAIMS: RefCell<HashMap<(usize, Window), RootClaims>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Claim of the surface controller's root watch (`SurfaceController::watch_root_changes`).
+pub(crate) const ROOT_WATCH_CLAIM: u64 = 0;
+
+/// Source of claim ids for scenes. Starts above [`ROOT_WATCH_CLAIM`], so ids never collide.
+static NEXT_ROOT_CLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A fresh claim id for one scene.
+pub(crate) fn new_root_claim() -> u64 {
+    NEXT_ROOT_CLAIM.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Applies `change` to the claims of `root` under `display_key`. Returns the mask to select when
+/// the union of the claims moved.
+fn update_root_claims(
+    display_key: usize,
+    root: Window,
+    change: impl FnOnce(&mut RootClaims),
+) -> Option<c_long> {
+    ROOT_CLAIMS.with_borrow_mut(|tables| {
+        let claims = tables.entry((display_key, root)).or_default();
+        change(claims);
+        claims.take_change()
+    })
+}
+
+/// Sets `claim`'s event mask on `root` and selects the union of all claims when it changed.
+///
+/// # Safety
+///
+/// `display` must be live.
+pub(crate) unsafe fn set_root_claim(display: *mut Display, root: Window, claim: u64, mask: c_long) {
+    if let Some(union) =
+        update_root_claims(display as usize, root, |claims| claims.set(claim, mask))
+    {
+        // SAFETY: the caller guarantees `display` is live.
+        unsafe { XSelectInput(display, root, union) };
+    }
+}
+
+/// Drops `claim` from `root` and re-selects the union of the remaining claims when it changed.
+///
+/// # Safety
+///
+/// `display` must be live.
+pub(crate) unsafe fn release_root_claim(display: *mut Display, root: Window, claim: u64) {
+    if let Some(union) = update_root_claims(display as usize, root, |claims| claims.remove(claim)) {
+        // SAFETY: the caller guarantees `display` is live.
+        unsafe { XSelectInput(display, root, union) };
+    }
+}
+
+/// Drops `claim` from the table without an X request, for a scene dropped unreleased. The applied
+/// mask keeps its bits until the next change: a superset, never a loss.
+fn forget_root_claim(display_key: usize, root: Window, claim: u64) {
+    let _ = ROOT_CLAIMS.try_with(|tables| {
+        if let Ok(mut tables) = tables.try_borrow_mut()
+            && let Some(claims) = tables.get_mut(&(display_key, root))
+        {
+            claims.remove(claim);
+        }
+    });
+}
+
 impl LiveScene {
     /// A surface can be sampled before its first map. The cached root stack
     /// then has no anchor for it, so the composition contains only the desktop.
@@ -647,22 +787,24 @@ impl LiveScene {
         }
         let extensions = unsafe { Extensions::load(display) }.ok()?;
         let root = unsafe { XRootWindow(display, screen) };
-        let name = std::ffi::CString::new(crate::backdrop::REDIRECTED_FRAMES_PROPERTY).ok()?;
-        let frames_atom = unsafe { XInternAtom(display, name.as_ptr(), 0) };
+        let frames_atom =
+            crate::app::intern_cached(display, crate::backdrop::REDIRECTED_FRAMES_PROPERTY, false);
         // Property notifications for the published desktop frame also change what lies behind the
         // window. `only_if_exists` avoids creating an atom nobody publishes.
-        let desktop_name = std::ffi::CString::new(crate::backdrop::DESKTOP_FRAME_PROPERTY).ok()?;
-        let desktop_atom = unsafe { XInternAtom(display, desktop_name.as_ptr(), 1) };
+        let desktop_atom =
+            crate::app::intern_cached(display, crate::backdrop::DESKTOP_FRAME_PROPERTY, true);
         // The lock supervisor publishes this CARDINAL on the root; intern even before it exists
         // so a property created later still matches the event and the cached read.
-        let lock_name = std::ffi::CString::new("_FLAMEWM_SESSION_LOCKED").ok()?;
-        let lock_atom = unsafe { XInternAtom(display, lock_name.as_ptr(), 0) };
-        // SAFETY: live display; root substructure and property changes are the events that
-        // invalidate the cached frame list and stacking order.
+        let lock_atom = crate::app::intern_cached(display, "_FLAMEWM_SESSION_LOCKED", false);
+        // Root substructure and property changes invalidate the cached frame list and stacking
+        // order. The claim adds them to the root mask without replacing other users' bits.
+        let root_claim = new_root_claim();
+        // SAFETY: live display; the claim is made only once every fallible step above succeeded.
         unsafe {
-            XSelectInput(
+            set_root_claim(
                 display,
                 root,
+                root_claim,
                 SUBSTRUCTURE_NOTIFY_MASK | PROPERTY_CHANGE_MASK,
             )
         };
@@ -685,6 +827,8 @@ impl LiveScene {
             last_small: None,
             clean: None,
             cache: LiveCache::default(),
+            root_claim,
+            claim_display: display as usize,
         })
     }
 
@@ -716,13 +860,6 @@ impl LiveScene {
         )
     }
 
-    /// Composes what lies behind `window` at root `rect` and returns it as opaque ARGB32 words of
-    /// the window's size, blurred per `blur_percent`. `None` when the WM publishes no redirected
-    /// frames (the caller falls back to the desktop layer).
-    ///
-    /// # Safety
-    ///
-    /// `display` must be live; `window` is this app's window on it.
     /// Forgets the last composed image. A surface whose backdrop was cleared must not get
     /// `Unchanged` back for pixels another surface's install already covered: its next compose
     /// sends the pixels again.
@@ -777,6 +914,13 @@ impl LiveScene {
         }
     }
 
+    /// Composes what lies behind `window` at root `rect` and returns it as opaque ARGB32 words of
+    /// the window's size, blurred per `blur_percent`. `None` when the WM publishes no redirected
+    /// frames (the caller falls back to the desktop layer).
+    ///
+    /// # Safety
+    ///
+    /// `display` must be live; `window` is this app's window on it.
     pub(crate) unsafe fn compose(
         &mut self,
         display: *mut Display,
@@ -828,6 +972,19 @@ impl LiveScene {
         }
         let locked = unsafe { self.session_locked(display, false) };
         let frames = unsafe { self.redirected_frames(display) }?;
+        // The list was rewritten unchanged and nothing else is stale: the image still holds.
+        if no_op_refresh(
+            self.clean,
+            rect,
+            size,
+            blur_percent,
+            self.cache.invalidated(),
+        ) {
+            self.frames = frames;
+            self.rect = rect;
+            self.last_refresh = Some(Instant::now());
+            return Some(LiveFrame::Unchanged);
+        }
         let target = unsafe { self.ensure_target(display, screen, size) }?;
         self.rect = rect;
         self.last_refresh = Some(Instant::now());
@@ -939,7 +1096,7 @@ impl LiveScene {
             offset += items as std::os::raw::c_long;
         }
         frames.truncate(MAX_FRAMES);
-        Some(store_frames(&mut self.cache, frames))
+        Some(settle_frames(&mut self.cache, frames))
     }
 
     unsafe fn ensure_target(
@@ -1305,14 +1462,22 @@ impl LiveScene {
             if let Some((_, picture)) = self.desktop.take() {
                 self.api.free_picture(display, picture);
             }
-            // SAFETY: live display; this scene made the only root selection of this client.
-            XSelectInput(display, self.root, 0);
+            // SAFETY: live display; drops this scene's claim and re-selects the rest of the mask.
+            release_root_claim(display, self.root, self.root_claim);
         }
         self.behind.clear();
         self.frames = Rc::from([]);
         self.last_small = None;
         self.clean = None;
         self.cache = LiveCache::default();
+    }
+}
+
+impl Drop for LiveScene {
+    fn drop(&mut self) {
+        // A scene dropped without `release` (teardown, a failed display) must not keep its bits in
+        // the claim table. A released scene has already left it, so this is then a no-op.
+        forget_root_claim(self.claim_display, self.root, self.root_claim);
     }
 }
 
@@ -1435,7 +1600,8 @@ mod tests {
 
     #[test]
     fn frame_changes_behind_refresh_and_others_do_not() {
-        assert_eq!(classify_root(MAP_NOTIFY, 0x777), (true, true));
+        assert_eq!(classify_root(MAP_NOTIFY, 0x400), (true, true));
+        assert_eq!(classify_root(MAP_NOTIFY, 0x777), (true, false));
         assert_eq!(classify_root(UNMAP_NOTIFY, 0x400), (true, true));
         assert_eq!(classify_root(UNMAP_NOTIFY, 0x777), (true, false));
         assert_eq!(classify_root(CONFIGURE_NOTIFY, 0x400), (true, true));
@@ -1472,13 +1638,14 @@ mod tests {
         );
         assert!(!cache.invalidated());
 
-        // The WM's redirected-frame list changed: re-read the property and re-sample pixels.
+        // The WM's redirected-frame list was written: re-read it at the refresh. Whether the pixels
+        // are stale is decided there, by comparing the list (`settle_frames`).
         assert_eq!(
             classify_event(&property_event(ROOT, FRAMES_ATOM), &ctx),
             (true, true)
         );
         assert!(cache.frames_dirty.get());
-        assert!(cache.damaged.get());
+        assert!(!cache.damaged.get());
         cache.clear_invalidation();
         assert!(!cache.invalidated());
 
@@ -1817,5 +1984,130 @@ mod tests {
             "cache and two borrowers, no Vec copy"
         );
         assert!(!cache.frames_dirty.get());
+    }
+
+    const WATCH_BITS: c_long = (1 << 19) | (1 << 17) | (1 << 22);
+    const SCENE_BITS: c_long = (1 << 19) | (1 << 22);
+
+    #[test]
+    fn root_mask_is_the_union_of_live_claims() {
+        let mut claims = RootClaims::default();
+        claims.set(ROOT_WATCH_CLAIM, WATCH_BITS);
+        claims.set(1, SCENE_BITS);
+        assert_eq!(claims.take_change(), Some(WATCH_BITS | SCENE_BITS));
+        assert_eq!(
+            claims.take_change(),
+            None,
+            "an unchanged union selects nothing"
+        );
+        claims.set(2, SCENE_BITS);
+        assert_eq!(
+            claims.take_change(),
+            None,
+            "a second scene adds no new bits"
+        );
+    }
+
+    #[test]
+    fn releasing_one_scene_keeps_the_root_watch_and_other_scenes() {
+        // Regression: a scene's release selected root mask 0, silencing the surface controller's
+        // root watch and every other scene's events.
+        let mut claims = RootClaims::default();
+        claims.set(ROOT_WATCH_CLAIM, WATCH_BITS);
+        claims.set(1, SCENE_BITS);
+        claims.set(2, SCENE_BITS);
+        claims.take_change();
+        claims.remove(1);
+        assert_eq!(
+            claims.take_change(),
+            None,
+            "scene 2 still holds the same bits"
+        );
+        claims.remove(2);
+        assert_eq!(
+            claims.take_change(),
+            Some(WATCH_BITS),
+            "the watch keeps its bits once the scene bits go"
+        );
+        assert_eq!(claims.claims, vec![(ROOT_WATCH_CLAIM, WATCH_BITS)]);
+        claims.remove(ROOT_WATCH_CLAIM);
+        assert_eq!(
+            claims.take_change(),
+            Some(0),
+            "the last release clears the mask"
+        );
+    }
+
+    #[test]
+    fn setting_a_claim_replaces_its_bits() {
+        let mut claims = RootClaims::default();
+        claims.set(1, WATCH_BITS);
+        claims.take_change();
+        claims.set(1, SCENE_BITS);
+        assert_eq!(claims.take_change(), Some(SCENE_BITS));
+        assert_eq!(claims.claims.len(), 1);
+    }
+
+    #[test]
+    fn unrelated_root_children_do_not_invalidate_the_composition() {
+        let cache = LiveCache::default();
+        cache.clear_invalidation();
+        let frames = [0x400];
+        let ctx = context(&cache, &frames, &[], (0, 0, 100, 100));
+        assert_eq!(
+            classify_event(&root_event(MAP_NOTIFY, 0x777), &ctx),
+            (true, false)
+        );
+        assert!(
+            !cache.invalidated(),
+            "an unlisted map keeps the root order cached"
+        );
+        assert_eq!(
+            classify_event(&root_event(MAP_NOTIFY, 0x400), &ctx),
+            (true, true)
+        );
+        assert!(cache.stack_dirty.get());
+        cache.clear_invalidation();
+        assert_eq!(
+            classify_event(&root_event(MAP_NOTIFY, 0x500), &ctx),
+            (true, true),
+            "our own top-level is always ordered against the frames"
+        );
+        assert!(cache.stack_dirty.get());
+    }
+
+    #[test]
+    fn identical_frame_list_changes_nothing() {
+        let mut cache = LiveCache::default();
+        let first = settle_frames(&mut cache, vec![0x10, 0x11]);
+        cache.clear_invalidation();
+        cache.invalidate_frames();
+        let again = settle_frames(&mut cache, vec![0x10, 0x11]);
+        assert!(Rc::ptr_eq(&first, &again), "an equal list keeps its slice");
+        assert!(
+            !cache.invalidated(),
+            "a rewritten but equal list stales nothing"
+        );
+    }
+
+    #[test]
+    fn changed_frame_list_stales_pixels_and_root_order_and_requeries_new_windows() {
+        let mut cache = LiveCache::default();
+        settle_frames(&mut cache, vec![0x10, 0x11]);
+        cache.attrs.insert(0x10, Some((0, 0, 10, 10)));
+        cache.clear_invalidation();
+        cache.invalidate_frames();
+        let next = settle_frames(&mut cache, vec![0x10, 0x12]);
+        assert_eq!(&*next, &[0x10, 0x12]);
+        assert!(cache.damaged.get());
+        assert!(cache.stack_dirty.get());
+        assert!(
+            cache.dirty_windows.borrow().contains(&0x12),
+            "a newly listed window is re-queried"
+        );
+        assert!(
+            !cache.dirty_windows.borrow().contains(&0x10),
+            "a window that stayed listed keeps its cached attributes"
+        );
     }
 }

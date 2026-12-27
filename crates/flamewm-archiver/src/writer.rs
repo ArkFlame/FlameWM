@@ -1,9 +1,12 @@
 //! Format-agnostic writer used by create, add and remove.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::io::Errno;
 
 use bzip2::Compression as BzLevel;
 use bzip2::write::BzEncoder;
@@ -16,7 +19,7 @@ use zstd::stream::write::Encoder as ZstdEncoder;
 
 use crate::error::{ArchiveError, Result};
 use crate::format::Format;
-use crate::progress::{COPY_BUFFER, Reporter, Tracked, copy_tracked};
+use crate::progress::{COPY_BUFFER, CancelToken, Reporter, Tracked, copy_tracked};
 
 pub enum Writer {
     /// Zip with an optional AES-256 password applied to every file entry.
@@ -27,11 +30,6 @@ pub enum Writer {
 }
 
 impl Writer {
-    pub fn create(format: Format, path: &Path, password: Option<&str>) -> Result<Self> {
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        Self::from_file(format, file, password)
-    }
-
     /// Wraps an already-created archive file (newly created, never reused or followed).
     pub(crate) fn from_file(format: Format, file: File, password: Option<&str>) -> Result<Self> {
         Ok(match format {
@@ -226,13 +224,74 @@ impl Drop for PartialGuard {
     }
 }
 
-/// Syncs the closed `.partial` file before renaming it over `out`, then
-/// best-effort syncs the parent directory so the rename itself is durable.
-/// File sync and rename failures are returned; the caller decides how to
-/// clean up the still-armed partial.
-pub(crate) fn sync_and_rename(partial: &Path, out: &Path) -> io::Result<()> {
+/// Refuses a create whose `out` already exists (dangling symlinks included), before any work.
+/// Publishing is no-replace too, so a file that appears later is still never overwritten.
+pub(crate) fn refuse_existing(out: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(out) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", out.display()),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Moves `src` to `target` without replacing an existing `target`. Uses `renameat2(RENAME_NOREPLACE)`,
+/// atomic where the kernel and filesystem support it. Otherwise files fall back to `hard_link`
+/// (fails atomically with `AlreadyExists`) then unlink; directories, and filesystems without hard
+/// links, re-check right before `rename`, leaving a window one syscall wide.
+pub(crate) fn rename_no_replace(src: &Path, target: &Path, is_dir: bool) -> io::Result<()> {
+    let exists = || {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", target.display()),
+        )
+    };
+    match renameat_with(CWD, src, CWD, target, RenameFlags::NOREPLACE) {
+        Ok(()) => return Ok(()),
+        // EEXIST is a real refusal; INVAL, NOSYS and OPNOTSUPP mean this kernel or filesystem
+        // lacks the flag, so fall through to the portable path.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
+        Err(err) => return Err(io::Error::from_raw_os_error(err.raw_os_error())),
+    }
+    if !is_dir {
+        match fs::hard_link(src, target) {
+            Ok(()) => {
+                let _ = fs::remove_file(src);
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(exists()),
+            Err(_) => {}
+        }
+    }
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(exists());
+    }
+    fs::rename(src, target)
+}
+
+/// Syncs the closed `.partial` file, then publishes it at `out`: a plain rename when `replace` (edit
+/// rewrites its own archive), otherwise a no-replace move that fails with `AlreadyExists` if `out` exists.
+/// Then best-effort syncs the parent directory so the rename itself is durable.
+/// The cancel token is checked again after the sync and before the rename: the sync can take seconds
+/// on a large archive, and a cancel that arrives during it must not publish (or, for edit, overwrite).
+/// Cancel, sync and rename failures are returned; the caller decides how to clean up the still-armed partial.
+pub(crate) fn sync_and_rename(
+    partial: &Path,
+    out: &Path,
+    replace: bool,
+    cancel: &CancelToken,
+) -> Result<()> {
     File::open(partial)?.sync_all()?;
-    fs::rename(partial, out)?;
+    if cancel.is_cancelled() {
+        return Err(ArchiveError::Cancelled);
+    }
+    if replace {
+        fs::rename(partial, out)?;
+    } else {
+        rename_no_replace(partial, out, false)?;
+    }
     if let Some(parent) = out.parent() {
         let parent = if parent.as_os_str().is_empty() {
             Path::new(".")

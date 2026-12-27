@@ -1,6 +1,7 @@
 //! Typed settings snapshot and user identity for the lock screen.
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,19 +17,51 @@ use crate::settings::LockSettings;
 /// defaults. The keyboard grab is already held, so this delays decoration, never input.
 pub const SERVICE_BUDGET: Duration = Duration::from_millis(500);
 
+/// Most abandoned query threads allowed to stay blocked at once. A wedged service would otherwise
+/// add one blocked thread per query; past this bound [`within`] refuses to spawn and answers `None`
+/// straight away, so the caller falls back to defaults instead of growing the thread count.
+const MAX_ABANDONED_WORKERS: usize = 4;
+
+/// Abandoned workers still blocked. Each one decrements it when it finally returns.
+static ABANDONED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+/// Worker lifecycle shared with the caller: the worker sets `DONE` when its query returns, the
+/// caller sets `ABANDONED` when the budget ends first. Whichever side comes second settles the count.
+const RUNNING: u8 = 0;
+const DONE: u8 = 1;
+const ABANDONED: u8 = 2;
+
+/// Marks the worker `DONE` when it exits, including by panic, and settles the abandoned count
+/// when the caller had already given up on it.
+struct Settle(Arc<AtomicU8>);
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        if self.0.swap(DONE, Ordering::AcqRel) == ABANDONED {
+            ABANDONED_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Runs `query` on its own thread and returns its answer within `budget`, or `None`. The worker
 /// receives the caller's deadline so its own D-Bus calls cannot outlast the caller's wait; a
 /// query still blocked when the deadline passes (usually in `connect`) is abandoned, because
-/// libdbus cannot interrupt a blocked connect.
+/// libdbus cannot interrupt a blocked connect. Abandoned workers are capped at
+/// [`MAX_ABANDONED_WORKERS`]; beyond that no new worker is started.
 pub(crate) fn within<T: Send + 'static>(
     budget: Duration,
     query: impl FnOnce(Instant) -> Option<T> + Send + 'static,
 ) -> Option<T> {
+    if ABANDONED_WORKERS.load(Ordering::Acquire) >= MAX_ABANDONED_WORKERS {
+        return None;
+    }
     let deadline = Instant::now() + budget;
     let (sender, receiver) = mpsc::channel();
+    let state = Arc::new(AtomicU8::new(RUNNING));
+    let worker_state = Arc::clone(&state);
     let worker = thread::Builder::new()
         .name("flamewm-lock-query".to_string())
         .spawn(move || {
+            let _settle = Settle(worker_state);
             let _ = sender.send(query(deadline));
         })
         .ok()?;
@@ -42,11 +75,13 @@ pub(crate) fn within<T: Send + 'static>(
             let _ = worker.join();
             None
         }
-        // Budget spent. If the worker just finished at the boundary, reap it; otherwise it is
-        // still blocked (usually in `connect`) and detaching is the only option that keeps the
-        // caller's wait bounded.
+        // Budget spent. If the worker finished at the boundary, reap it; otherwise it is still
+        // blocked (usually in `connect`) and detaching is the only option that keeps the caller's
+        // wait bounded. Its `Settle` guard decrements the count when it eventually returns.
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            if worker.is_finished() {
+            if state.swap(ABANDONED, Ordering::AcqRel) == RUNNING {
+                ABANDONED_WORKERS.fetch_add(1, Ordering::AcqRel);
+            } else {
                 let _ = worker.join();
             }
             None
@@ -106,11 +141,9 @@ fn fetch_snapshot(deadline: Instant) -> Option<flamewm_api::settings::SettingsSn
     }
 }
 
-/// Returns connected output rectangles clipped to the X root. A full-root fallback keeps
-/// lock coverage when the display service is unavailable or has no usable outputs.
-#[must_use]
 /// The saved UI scale (issue #501): the lock lays out in css pixels at this scale, as the shell
 /// does. 1.0 when the display service does not answer.
+#[must_use]
 pub fn output_ui_scale() -> f32 {
     within(SERVICE_BUDGET, fetch_displays)
         .and_then(|displays| {
@@ -125,6 +158,8 @@ pub fn output_ui_scale() -> f32 {
         .unwrap_or(1.0)
 }
 
+/// Returns connected output rectangles clipped to the X root. A full-root fallback keeps
+/// lock coverage when the display service is unavailable or has no usable outputs.
 pub fn lock_output_rects(root: Rect) -> Vec<Rect> {
     output_rects_from_snapshot(within(SERVICE_BUDGET, fetch_displays).as_ref(), root)
 }
@@ -327,6 +362,51 @@ mod username_tests {
         });
         assert_eq!(answer, None);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn abandoned_queries_are_capped_and_reclaimed() {
+        use super::{ABANDONED_WORKERS, MAX_ABANDONED_WORKERS};
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex, mpsc};
+
+        // Every blocked query waits on one gate; the test opens it at the end.
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        let mut blocked = 0_usize;
+        while ABANDONED_WORKERS.load(Ordering::Acquire) < MAX_ABANDONED_WORKERS && blocked < 64 {
+            let gate = Arc::clone(&gate);
+            let answer = within(Duration::from_millis(5), move |_| {
+                let _ = gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
+                Some(())
+            });
+            assert_eq!(answer, None);
+            blocked += 1;
+        }
+        assert!(ABANDONED_WORKERS.load(Ordering::Acquire) >= MAX_ABANDONED_WORKERS);
+
+        let started = Instant::now();
+        assert_eq!(within(Duration::from_secs(5), |_| Some(1)), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a refused query must not wait for its budget"
+        );
+
+        for _ in 0..blocked {
+            release.send(()).expect("gate is open");
+        }
+        let mut reclaimed = false;
+        for _ in 0..400 {
+            if ABANDONED_WORKERS.load(Ordering::Acquire) < MAX_ABANDONED_WORKERS {
+                reclaimed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(reclaimed, "released workers must give their slots back");
     }
 
     #[test]

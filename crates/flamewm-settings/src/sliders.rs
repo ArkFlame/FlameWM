@@ -236,6 +236,7 @@ pub(crate) fn project_slider(
     document.attribute(&id, "aria-valuemax", &maximum.to_string())?;
     document.attribute(&id, "aria-valuenow", &value.to_string())?;
     document.attribute(&id, "aria-valuetext", &label)?;
+    set_control_available(document, &id, true)?;
     if matches!(unit, ValueUnit::Kelvin) {
         let kelvin = u16::try_from(value).unwrap_or(flamewm_api::blue_light::DEFAULT_KELVIN);
         let [r, g, b] = flamewm_api::blue_light::temperature_gains(kelvin);
@@ -256,6 +257,39 @@ pub(crate) fn project_slider(
     id.clear();
     let _ = write!(id, "{slug}-thumb");
     document.position(&id, fill as f32, GLASS_SLIDER_THUMB_TOP as f32)
+}
+
+/// Marks a control available or unavailable: `aria-disabled` for assistive tech, and the
+/// `.is-disabled` dimming (opacity 0.5) for sight. Its action handlers refuse writes while unavailable.
+pub(crate) fn set_control_available(
+    document: &mut impl UiDocumentAccess,
+    id: &str,
+    available: bool,
+) -> Result<(), String> {
+    document.attribute(
+        id,
+        "aria-disabled",
+        if available { "false" } else { "true" },
+    )?;
+    document.opacity(id, if available { 1.0 } else { 0.5 })
+}
+
+/// Projects a slider whose value is unread: a blank value pill, an empty fill and thumb, and a
+/// dimmed track that says `Unavailable`, the same shape as the display sliders without a target.
+pub(crate) fn project_unavailable_slider(
+    document: &mut impl UiDocumentAccess,
+    slug: &str,
+) -> Result<(), String> {
+    document.text(&format!("{slug}-value"), "\u{200b}".to_owned())?;
+    let track = format!("{slug}-track");
+    set_control_available(document, &track, false)?;
+    document.attribute(&track, "aria-valuetext", "Unavailable")?;
+    document.size(
+        &format!("{slug}-fill"),
+        0.0,
+        GLASS_SLIDER_TRACK_HEIGHT as f32,
+    )?;
+    document.position(&format!("{slug}-thumb"), 0.0, GLASS_SLIDER_THUMB_TOP as f32)
 }
 
 pub(crate) fn glass_slider(action: &str) -> Option<&'static GlassSlider> {
@@ -388,7 +422,6 @@ pub(crate) fn display_brightness_from_slider(text: &str) -> Result<u8, String> {
 // One authority for the speed bounds: the motion policy that consumes the value.
 pub(crate) const ANIMATION_SPEED_MIN: i64 = flamewm_api::motion::MIN_SPEED;
 pub(crate) const ANIMATION_SPEED_MAX: i64 = flamewm_api::motion::MAX_SPEED;
-pub(crate) const ANIMATION_SPEED_DEFAULT: i64 = flamewm_api::motion::DEFAULT_SPEED;
 pub(crate) const ANIMATION_SPEED_STEP: f64 = 5.0;
 /// The slider track is the shared `.slider-track` in ui/settings.css.
 pub(crate) const ANIMATION_SPEED_TRACK_WIDTH: f64 = GLASS_SLIDER_TRACK_WIDTH;

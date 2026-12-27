@@ -77,6 +77,10 @@ struct State {
     /// Open append handle for `file`, opened on the first write and reopened by
     /// `follow_live_file` when the name no longer refers to the file it holds.
     handle: Option<fs::File>,
+    /// `(dev, ino)` of `handle`, read once when it is opened. Lets each line check the live name
+    /// with one `stat` instead of a `stat` plus an fstat of the handle. `None` whenever `handle` is
+    /// `None`, and also when its metadata could not be read, which reopens the file on each line.
+    handle_id: Option<(u64, u64)>,
     /// Last emission per event id.
     last_emit: HashMap<&'static str, Instant>,
     /// Whether the CAP marker was already written for this file.
@@ -90,6 +94,7 @@ impl State {
         State {
             file: None,
             handle: None,
+            handle_id: None,
             last_emit: HashMap::new(),
             capped: false,
             len: 0,
@@ -102,10 +107,8 @@ impl State {
     /// lines follow external rotation and never reach a file the name no longer points at. Runs
     /// before the cap check, so `len` and `capped` describe the file that is actually written.
     fn follow_live_file(&mut self, path: &std::path::Path) {
-        let current = match (&self.handle, fs::symlink_metadata(path)) {
-            (Some(handle), Ok(live)) => handle
-                .metadata()
-                .is_ok_and(|opened| opened.dev() == live.dev() && opened.ino() == live.ino()),
+        let current = match (self.handle_id, fs::symlink_metadata(path)) {
+            (Some((dev, ino)), Ok(live)) => live.dev() == dev && live.ino() == ino,
             _ => false,
         };
         if current {
@@ -116,11 +119,9 @@ impl State {
             self.capped = false;
         }
         self.handle = open_log(path);
-        self.len = self
-            .handle
-            .as_ref()
-            .and_then(|file| file.metadata().ok())
-            .map_or(0, |meta| meta.len());
+        let opened = self.handle.as_ref().and_then(|file| file.metadata().ok());
+        self.handle_id = opened.as_ref().map(|meta| (meta.dev(), meta.ino()));
+        self.len = opened.map_or(0, |meta| meta.len());
         self.capped = false;
     }
 }
@@ -192,6 +193,7 @@ pub fn init_process_in(dir: &std::path::Path, process_name: &str, is_enabled: bo
     if let Ok(mut guard) = state().lock() {
         guard.file.clone_from(&file);
         guard.handle = None;
+        guard.handle_id = None;
         guard.capped = false;
         guard.len = len;
     }
@@ -308,15 +310,24 @@ pub fn emit(id: DebugEventId, cooldown: Duration, message: impl FnOnce() -> Stri
     }
     // Cooldown passed: build the message exactly once.
     let text = message();
-    let mut guard = state().lock().ok();
-    let Some(guard) = guard.as_deref_mut() else {
+    let Ok(mut guard) = state().lock() else {
         return;
     };
     let Some(path) = guard.file.clone() else {
         return;
     };
+    // Another thread may have emitted this id while `message` ran. Re-check under the lock, so a
+    // burst across threads still writes at most one line per cooldown. Single-threaded behaviour
+    // is unchanged: nothing else can move `last_emit` between the two locks.
+    if guard
+        .last_emit
+        .get(id.0)
+        .is_some_and(|last| now.duration_since(*last) < cooldown)
+    {
+        return;
+    }
     guard.last_emit.insert(id.0, now);
-    write_line(&path, &format!("{} {}", id.0, text), guard);
+    write_line(&path, &format!("{} {}", id.0, text), &mut guard);
 }
 
 #[cfg(test)]

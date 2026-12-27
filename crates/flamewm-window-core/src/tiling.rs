@@ -12,6 +12,8 @@
 
 use flamewm_api::Rect;
 
+use crate::inset_tile;
+
 /// Split `rect` into `count` horizontal bands (stacked top to bottom) with exact integer
 /// coverage: remainder pixels are given to the first rows.
 fn split_rows(rect: Rect, count: usize) -> Vec<Rect> {
@@ -48,39 +50,6 @@ fn split_cols(rect: Rect, count: usize) -> Vec<Rect> {
         x += width;
     }
     out
-}
-
-/// Inset a zero-gap `tile` so shared edges leave `gap` pixels and edges on the work-area border
-/// are inset by the full `gap`. Returns `None` when the inset leaves no valid area.
-fn with_gap(tile: Rect, work_area: Rect, gap: i32) -> Option<Rect> {
-    if gap <= 0 {
-        return Some(tile);
-    }
-    let leading = gap - gap / 2; // ceil(gap / 2): left/top of a shared edge
-    let trailing = gap / 2; // floor(gap / 2): right/bottom of a shared edge
-    let left = if tile.x <= work_area.x { gap } else { leading };
-    let top = if tile.y <= work_area.y { gap } else { leading };
-    let right = if tile.right() >= work_area.right() {
-        gap
-    } else {
-        trailing
-    };
-    let bottom = if tile.bottom() >= work_area.bottom() {
-        gap
-    } else {
-        trailing
-    };
-    let width = tile.width.saturating_sub(left.saturating_add(right));
-    let height = tile.height.saturating_sub(top.saturating_add(bottom));
-    if width <= 0 || height <= 0 {
-        return None;
-    }
-    Some(Rect::new(
-        tile.x.saturating_add(left),
-        tile.y.saturating_add(top),
-        width,
-        height,
-    ))
 }
 
 /// Fraction of `extent` taken by the first half of a dwindle split, clamped so neither side is
@@ -125,7 +94,7 @@ pub fn master_stack(
     }
     if stack > 0 {
         let area = Rect::new(
-            work_area.x + master_w,
+            work_area.x.saturating_add(master_w),
             work_area.y,
             work_area.width - master_w,
             work_area.height,
@@ -134,7 +103,7 @@ pub fn master_stack(
     }
     tiles
         .into_iter()
-        .filter_map(|tile| with_gap(tile, work_area, gap))
+        .filter_map(|tile| inset_tile(tile, work_area, gap))
         .collect()
 }
 
@@ -156,7 +125,7 @@ pub fn columns(work_area: Rect, n: usize, column_count: usize, gap: i32) -> Vec<
     }
     tiles
         .into_iter()
-        .filter_map(|tile| with_gap(tile, work_area, gap))
+        .filter_map(|tile| inset_tile(tile, work_area, gap))
         .collect()
 }
 
@@ -168,7 +137,7 @@ pub fn monocle(work_area: Rect, n: usize, gap: i32) -> Vec<Rect> {
     if n == 0 || !work_area.is_valid() {
         return Vec::new();
     }
-    match with_gap(work_area, work_area, gap) {
+    match inset_tile(work_area, work_area, gap) {
         Some(full) => vec![full; n],
         None => Vec::new(),
     }
@@ -192,13 +161,23 @@ pub fn dwindle(work_area: Rect, n: usize, split_ratio: f32, gap: i32) -> Vec<Rec
             let w = split_extent(current.width, ratio);
             (
                 Rect::new(current.x, current.y, w, current.height),
-                Rect::new(current.x + w, current.y, current.width - w, current.height),
+                Rect::new(
+                    current.x.saturating_add(w),
+                    current.y,
+                    current.width - w,
+                    current.height,
+                ),
             )
         } else {
             let h = split_extent(current.height, ratio);
             (
                 Rect::new(current.x, current.y, current.width, h),
-                Rect::new(current.x, current.y + h, current.width, current.height - h),
+                Rect::new(
+                    current.x,
+                    current.y.saturating_add(h),
+                    current.width,
+                    current.height - h,
+                ),
             )
         };
         tiles.push(first);
@@ -208,7 +187,7 @@ pub fn dwindle(work_area: Rect, n: usize, split_ratio: f32, gap: i32) -> Vec<Rec
     tiles.push(current);
     tiles
         .into_iter()
-        .filter_map(|tile| with_gap(tile, work_area, gap))
+        .filter_map(|tile| inset_tile(tile, work_area, gap))
         .collect()
 }
 

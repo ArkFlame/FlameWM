@@ -56,6 +56,7 @@ mod labels;
 mod location;
 mod nav;
 mod nodes;
+mod output_hold;
 mod pager;
 mod probe_worker;
 mod render_backend_row;
@@ -132,8 +133,12 @@ pub struct SettingsApplication<T: ControlTransport> {
     monitor_drag: Option<(usize, f32, u64, OutputId)>,
     /// Non-authoritative drag preview, bound to the original output and generation.
     scale_drag: Option<(OutputId, u64, u16)>,
-    /// Brightness drag preview for the selected external output: its connector and the percent.
-    brightness_drag: Option<(String, u8)>,
+    /// Brightness drag in progress for the selected external output: its connector.
+    brightness_drag: Option<String>,
+    /// Brightness released on an external output, shown until the WM publishes that output again.
+    brightness_hold: Option<output_hold::OutputHold<String, u8>>,
+    /// Scale released on an output, shown until the WM publishes that output again.
+    scale_hold: Option<output_hold::OutputHold<OutputId, u16>>,
     /// Arrow keys affect scale only after the slider is focused by pointer.
     scale_slider_focused: bool,
     /// Installed font families, scanned once per window and again on "Rescan fonts" (fontconfig is slow and
@@ -249,6 +254,8 @@ mod display_pager_fixture_tests;
 mod nav_focus_reveal_tests;
 #[cfg(test)]
 mod nav_indicator_layout_tests;
+#[cfg(test)]
+mod settings_write_gate_tests;
 #[cfg(test)]
 mod test_transport;
 #[cfg(test)]

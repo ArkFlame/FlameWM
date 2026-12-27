@@ -24,6 +24,8 @@ SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd -- "$SELF_DIR/.." && pwd)
 cd "$ROOT" || exit 1
 
+# Shared target dir, mold and nice, as in gate and dev/check.sh; the job cap is fixed here.
+. "$ROOT/scripts/dev/env.sh"
 export CARGO_BUILD_JOBS=2
 export RUST_TEST_THREADS=2
 
@@ -61,15 +63,31 @@ if [ "$list_mode" -eq 1 ]; then
   exit 0
 fi
 
+# Runs cargo test and fails unless it passed at least one test. A filter that matches nothing exits 0
+# in cargo, so a renamed or moved fault module would otherwise pass without running.
+run_suite() {
+  local log passed rc
+  log="$(mktemp)"
+  "${FLAME_NICE[@]}" cargo test "$@" 2>&1 | tee "$log"
+  rc=${PIPESTATUS[0]}
+  passed="$(awk '/^test result: ok\. [0-9]+ passed/ { n += $4 } END { print n + 0 }' "$log")"
+  rm -f "$log"
+  if [ "$rc" -ne 0 ]; then return 1; fi
+  if [ "$passed" -lt 1 ]; then
+    printf 'run-fault-tests: no tests ran for: cargo test %s\n' "$*" >&2
+    return 1
+  fi
+}
+
 failed=0
 for entry in "${CASES[@]}"; do
   IFS='|' read -r pkg filter path extra <<<"$entry"
   printf '\n== cargo test -p %s%s -- %s ==\n' "$pkg" "${extra:+ $extra}" "$filter"
   if [ -n "$extra" ]; then
     # $extra is a curated, fixed feature flag, not user input.
-    cargo test -p "$pkg" $extra -- "$filter" || failed=$((failed + 1))
+    run_suite -p "$pkg" $extra -- "$filter" || failed=$((failed + 1))
   else
-    cargo test -p "$pkg" -- "$filter" || failed=$((failed + 1))
+    run_suite -p "$pkg" -- "$filter" || failed=$((failed + 1))
   fi
 done
 

@@ -65,41 +65,69 @@ pub fn scale_and_premultiply_into(
     });
 }
 
-/// One-dimensional resample weights for output index `dst` of `dst_len` from `src_len` texels.
-/// Downscaling uses exact area overlap (box filter) of the destination footprint; upscaling
-/// uses bilinear interpolation between texel centres. Weights sum to 1.
-fn axis_weights(src_len: u32, dst_len: u32, dst: u32) -> Vec<(usize, f32)> {
+/// Appends the one-dimensional resample taps for output index `dst` of `dst_len` from `src_len`
+/// texels to `taps`. Downscaling uses exact area overlap (box filter) of the destination footprint;
+/// upscaling uses bilinear interpolation between texel centres. Weights sum to 1.
+fn push_axis_taps(taps: &mut Vec<(usize, f32)>, src_len: u32, dst_len: u32, dst: u32) {
     let (src, dst_len) = (src_len.max(1), dst_len.max(1));
     if dst_len > src {
         let center = (dst as f32 + 0.5) * src as f32 / dst_len as f32 - 0.5;
         if center <= 0.0 {
-            return vec![(0, 1.0)];
+            taps.push((0, 1.0));
+            return;
         }
         if center >= (src - 1) as f32 {
-            return vec![((src - 1) as usize, 1.0)];
+            taps.push(((src - 1) as usize, 1.0));
+            return;
         }
         let base = center.floor();
         let frac = center - base;
         let first = base.clamp(0.0, (src - 1) as f32) as usize;
         let second = (first + 1).min((src - 1) as usize);
         if first == second || frac == 0.0 {
-            return vec![(first, 1.0)];
+            taps.push((first, 1.0));
+        } else {
+            taps.push((first, 1.0 - frac));
+            taps.push((second, frac));
         }
-        return vec![(first, 1.0 - frac), (second, frac)];
+        return;
     }
     let scale = src as f32 / dst_len as f32;
     let start = dst as f32 * scale;
     let end = start + scale;
-    let mut weights = Vec::new();
     let mut texel = start.floor() as usize;
     while (texel as f32) < end && texel < src as usize {
         let overlap = (texel as f32 + 1.0).min(end) - (texel as f32).max(start);
         if overlap > 0.0 {
-            weights.push((texel, overlap / scale));
+            taps.push((texel, overlap / scale));
         }
         texel += 1;
     }
-    weights
+}
+
+/// Resample taps for every output index along one axis, flattened: output `index` reads
+/// `taps[spans[index]..spans[index + 1]]`. Two allocations per axis, however large the image.
+struct AxisTaps {
+    taps: Vec<(usize, f32)>,
+    spans: Vec<usize>,
+}
+
+impl AxisTaps {
+    fn new(src_len: u32, dst_len: u32) -> Self {
+        let dst_len = dst_len.max(1);
+        let mut taps = Vec::new();
+        let mut spans = Vec::with_capacity(dst_len as usize + 1);
+        spans.push(0);
+        for dst in 0..dst_len {
+            push_axis_taps(&mut taps, src_len, dst_len, dst);
+            spans.push(taps.len());
+        }
+        Self { taps, spans }
+    }
+
+    fn get(&self, index: usize) -> &[(usize, f32)] {
+        &self.taps[self.spans[index]..self.spans[index + 1]]
+    }
 }
 
 /// Filtered resample of premultiplied pixels into ARGB32 words: area-average when
@@ -117,15 +145,16 @@ pub fn resample_premultiplied_into(
 ) {
     let (sw, sh, dw, dh) = (src_w.max(1), src_h.max(1), dst_w.max(1), dst_h.max(1));
     let stride = dw as usize;
-    // Weights depend on one axis index only: compute each once instead of
-    // re-deriving (and re-allocating) them for every pixel.
-    let x_weights: Vec<Vec<(usize, f32)>> = (0..dw).map(|x| axis_weights(sw, dw, x)).collect();
+    // Taps depend on one axis index only: build each axis once instead of
+    // re-deriving them for every pixel.
+    let x_taps = AxisTaps::new(sw, dw);
+    let y_taps = AxisTaps::new(sh, dh);
     // Horizontal pass: sw -> dw, rows at source height, premultiplied f32 channels.
     let mut wide = vec![[0.0f32; 4]; stride * sh as usize];
     for y in 0..sh {
-        for (x, weights) in x_weights.iter().enumerate() {
+        for x in 0..stride {
             let mut acc = [0.0f32; 4];
-            for &(sx, w) in weights {
+            for &(sx, w) in x_taps.get(x) {
                 let (a, r, g, b) = pixel(sx as u32, y);
                 acc[0] += w * a as f32;
                 acc[1] += w * r as f32;
@@ -137,12 +166,11 @@ pub fn resample_premultiplied_into(
     }
     out.clear();
     out.reserve(stride * dh as usize);
-    for y in 0..dh {
-        let y_weights = axis_weights(sh, dh, y);
-        for x in 0..dw {
+    for y in 0..dh as usize {
+        for x in 0..stride {
             let mut acc = [0.0f32; 4];
-            for &(sy, w) in &y_weights {
-                let px = wide[sy * stride + x as usize];
+            for &(sy, w) in y_taps.get(y) {
+                let px = wide[sy * stride + x];
                 for ch in 0..4 {
                     acc[ch] += w * px[ch];
                 }

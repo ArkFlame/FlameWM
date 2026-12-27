@@ -484,6 +484,11 @@ impl ShellLoop {
         runtime: &SurfaceRuntime,
         snapshot: &ShellSnapshot,
     ) -> bool {
+        // A held sync (refused or failed) leaves the placement stale, so the counters below would
+        // report drift on every tick. Skip until its inputs change, or until a failure's retry is due.
+        if self.surfaces.sync_held(snapshot, std::time::Instant::now()) {
+            return false;
+        }
         let (display_generation, panels_revision) = self.surfaces.placement_generation();
         snapshot.displays.generation != display_generation
             || snapshot.panels.revision != panels_revision
@@ -647,11 +652,15 @@ impl ShellLoop {
             })
             .collect();
         match self.surfaces.sync_panel_context(runtime, snapshot) {
-            Ok(true) => (),
+            Ok(true) => self.surfaces.forget_sync_memo(),
             Ok(false) => {
-                flamewm_api::diag_eprintln!(
-                    "flamewm-shell: panel context sync refused (missing output/panel)"
+                crate::log_limit::emit(
+                    "panel context sync refused",
+                    format_args!(
+                        "flamewm-shell: panel context sync refused (missing output/panel)"
+                    ),
                 );
+                self.surfaces.remember_refused_sync(snapshot);
                 self.recover_refused_panel_sync(runtime, &panels_before, scale_only_start_popup);
                 return false;
             }
@@ -660,6 +669,8 @@ impl ShellLoop {
                     "panel surface sync failed",
                     format_args!("flamewm-shell: panel surface sync failed: {error}"),
                 );
+                self.surfaces
+                    .remember_failed_sync(snapshot, std::time::Instant::now());
                 self.recover_refused_panel_sync(runtime, &panels_before, scale_only_start_popup);
                 return false;
             }

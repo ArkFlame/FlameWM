@@ -122,7 +122,7 @@ impl Rasterizer {
         self.core.resize(n, 0.0);
         self.transmit.clear();
         self.transmit.resize(n, [1.0; 3]);
-        self.low.clear();
+        // `low` is fully overwritten by the encode pass below, so it needs no zero fill.
         self.low.resize(n, [0; 3]);
 
         let inv = 1.0 / k as f32;

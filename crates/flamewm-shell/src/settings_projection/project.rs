@@ -12,8 +12,8 @@ pub fn project(
     // The Dock paints its `dock.surface*` overrides while `dock.surfaceCustom` is on.
     let dock_view;
     let snapshot = if surface == SurfaceKind::Dock {
-        dock_view = flamewm_api::settings_groups::dock_effective_snapshot(snapshot);
-        &dock_view
+        dock_view = flamewm_api::settings_groups::dock_effective_snapshot_cow(snapshot);
+        &*dock_view
     } else {
         snapshot
     };
@@ -48,7 +48,7 @@ pub fn project(
         integer_setting(snapshot, "textScalePercent", 100).clamp(100, 200) as f32 / 100.0,
     )?;
     // A dark text shadow reads as a halo on the light chrome, so Light draws none.
-    let light = flamewm_ui_core::glass::appearance_from_settings(snapshot).light;
+    let light = flamewm_ui_core::glass::appearance_is_light(snapshot);
     document.ui_text_shadow(bool_setting(snapshot, "textShadow", true) && !light)?;
     project_accent_tokens(document, snapshot)?;
     // The classic/separate panel overwrites the root border with a transparent one below. Writing

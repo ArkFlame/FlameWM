@@ -862,7 +862,9 @@ impl ImportMemWl for GlesRenderer {
                 self.gl
                     .PixelStorei(ffi::UNPACK_ROW_LENGTH, stride / pixelsize as i32);
 
-                if upload_full || damage.is_empty() {
+                // A region wider or taller than the texture is a stale rect from an older buffer size:
+                // glTexSubImage2D rejects it (GL_INVALID_VALUE), so upload the whole buffer instead.
+                if upload_full || damage.is_empty() || !damage_within(damage, width, height) {
                     trace!("Uploading shm texture");
                     self.gl.TexImage2D(
                         ffi::TEXTURE_2D,
@@ -911,6 +913,18 @@ impl ImportMemWl for GlesRenderer {
         })
         .map_err(GlesError::BufferAccessError)?
     }
+}
+
+/// True when every damage rect lies inside a `width` x `height` texture, so a partial upload of it is valid.
+fn damage_within(damage: &[Rectangle<i32, BufferCoord>], width: i32, height: i32) -> bool {
+    damage.iter().all(|region| {
+        region.loc.x >= 0
+            && region.loc.y >= 0
+            && region.size.w >= 0
+            && region.size.h >= 0
+            && region.loc.x + region.size.w <= width
+            && region.loc.y + region.size.h <= height
+    })
 }
 
 const SUPPORTED_MEM_FORMATS_2: &[Fourcc] = &[

@@ -18,10 +18,15 @@ pub(super) fn show_drag_ghost(
     x: f32,
     y: f32,
 ) -> Result<(), String> {
-    let Some(output) = state.drag_ghost.as_ref().map(|ghost| ghost.output.clone()) else {
+    // Read the scale through a shared borrow: cloning the ghost's output id here allocated once per
+    // pointer flush for the whole drag.
+    let Some(scale) = state
+        .drag_ghost
+        .as_ref()
+        .map(|ghost| grid_for_output(state, &ghost.output).visual_scale_percent())
+    else {
         return Ok(());
     };
-    let scale = grid_for_output(state, &output).visual_scale_percent();
     let Some(ghost) = state.drag_ghost.as_mut() else {
         return Ok(());
     };
@@ -112,10 +117,13 @@ pub(super) fn sync_drag_ghost(
         // Nothing left to project (or the chrome was not fully shown).
         return Ok(());
     }
-    let Some(output) = state.drag_ghost.as_ref().map(|ghost| ghost.output.clone()) else {
+    let Some(scale) = state
+        .drag_ghost
+        .as_ref()
+        .map(|ghost| grid_for_output(state, &ghost.output).visual_scale_percent())
+    else {
         return Ok(());
     };
-    let scale = grid_for_output(state, &output).visual_scale_percent();
     let Some(ghost) = state.drag_ghost.as_mut() else {
         return Ok(());
     };

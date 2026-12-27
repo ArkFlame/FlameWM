@@ -3,8 +3,9 @@
 Status: plan only. No measurements exist yet. Every size and CPU figure below is an
 expectation to be confirmed, not a result. Source: working-tree `Cargo.toml`
 `[profile.release.package.*]` overrides, and `docs/swarm/pool/p81-release-profile-size.md`.
-The `git diff` was not run (no-git rule for this unit), so the pre-change values are taken
-from the p81 record: the eight UI-only bins were `"s"` and are now `"z"`.
+The `git diff` was not run (no-git rule for this unit). The table below matches the working-tree
+`Cargo.toml` `[profile.release.package.*]` overrides: the eight UI-only bins are `"s"` (no `"z"`
+override exists), and `flamewm-terminal` has no override. The p81 record lists the same eight as `"s"`.
 
 ## Current overrides (working tree)
 
@@ -16,15 +17,15 @@ from the p81 record: the eight UI-only bins were `"s"` and are now `"z"`.
 | flamewm-shell | s | s | yes, panel latency | keep s |
 | flamewm-apps | s | s | no (UI plumbing) | keep s, revisit after measuring |
 | flamewm-lock | s | s | yes, critical path | keep s |
-| flamewm-terminal | s | new (p81) | glyphs in ui/render crates | keep s |
-| flamewm-archiver-app | z | s | no | keep z, measure |
-| flamewm-assistant | z | s | no | keep z, measure |
-| flamewm-explorer | z | s | no | keep z, measure |
-| flamewm-finder | z | s | no | keep z, measure |
-| flamewm-imageviewer | z | s | decode is in image-core at 3 | keep z, measure decode path |
-| flamewm-settings | z | s | no | keep z, measure |
-| flamewm-task-manager | z | s | no (/proc sampling) | keep z, measure |
-| flamewm-audio-helper | z | s | no (audio reads in ui-core at 3) | keep z, measure |
+| flamewm-terminal | 3 (no override) | new (p81) | glyphs in ui/render crates | not in Cargo.toml: add `s` or drop row |
+| flamewm-archiver-app | s | s | no | z candidate, measure first |
+| flamewm-assistant | s | s | no | z candidate, measure first |
+| flamewm-explorer | s | s | no | z candidate, measure first |
+| flamewm-finder | s | s | no | z candidate, measure first |
+| flamewm-imageviewer | s | s | decode is in image-core at 3 | z candidate, measure decode path |
+| flamewm-settings | s | s | no | z candidate, measure first |
+| flamewm-task-manager | s | s | no (/proc sampling) | z candidate, measure first |
+| flamewm-audio-helper | s | s | no (audio reads in ui-core at 3) | z candidate, measure first |
 
 Unlisted crates (`-x11`, `-ui-core`, `-render-core`, `-image-core`, `-render-x11`, `-wm-x11`,
 `-ui-x11`) stay at the profile default of 3. They are the hot code.
@@ -45,7 +46,7 @@ Unlisted crates (`-x11`, `-ui-core`, `-render-core`, `-image-core`, `-render-x11
 - Keep a `z` override only if the measured size or RSS gain is at least 1% of the
   binary (or at least 100 KiB resident) AND the CPU share change in the bench is no more
   than +0.5 percentage points for the package's process.
-- Otherwise revert that package to `"s"`.
+- Otherwise leave that package at `"s"`, the working-tree value.
 - Never move `-wm`, `-desktop`, `-shell`, `-lock`, `-apps`, `-terminal` to `z` without
   this measurement, since they sit on the latency path.
 
@@ -56,7 +57,7 @@ the variants do not overwrite each other.
 
 1. Variant A (current tree): build release with `CARGO_TARGET_DIR=<scratch>/A`. Copy the
    bins to `<scratch>/A-bins/`.
-2. Variant B (revert all eight `z` back to `"s"` in a scratch copy of `Cargo.toml`, never in
+2. Variant B (set all eight UI-only bins to `"z"` in a scratch copy of `Cargo.toml`, never in
    the repo): build with `CARGO_TARGET_DIR=<scratch>/B`. Copy to `<scratch>/B-bins/`.
 3. Size, per binary:
    `scripts/measure-panic-profile size A=<scratch>/A-bins/flamewm-archiver-app B=<scratch>/B-bins/flamewm-archiver-app`

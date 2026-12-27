@@ -143,7 +143,7 @@ pub(super) fn resume_device(
 /// removed, the new one stored and `paused` cleared only after the connector scan succeeds. The
 /// device, GBM, renderer and outputs are torn down and swapped before the scan, so a scan failure
 /// leaves them rebuilt but empty with `paused` still set (nothing reads them while paused), the
-/// old notifier registered, and one budgeted retry scheduled that rebuilds everything again from
+/// old notifier registered, and a retry scheduled that rebuilds everything again from
 /// a duplicate of the same descriptor (see `arm_rebuild_retry`).
 pub(super) fn rebuild(
     state: &mut State,
@@ -254,9 +254,11 @@ fn rebuild_attempt(
     Ok(())
 }
 
-/// Schedules the next rebuild after `failed` failed attempts, on the same budget and delays as the
-/// kept-fd resume. The descriptor travels with the timer so the retry rebuilds from it again.
-/// Once the budget is spent nothing is scheduled: the device stays paused and an error line says so.
+/// Schedules the next rebuild after `failed` failed attempts, on the same delays as the kept-fd resume.
+/// The descriptor travels with the timer so the retry rebuilds from it again. Past the bounded schedule
+/// the retry keeps the idle delay while the session is active, so the display does not stay paused until
+/// a VT switch. If the timer cannot be armed the descriptor is released and the chain ends: the next
+/// logind event retries (`ActivateSession` runs the kept-fd resume, a Resume brings a new descriptor).
 fn arm_rebuild_retry(drm: &Rc<RefCell<Drm>>, fd: OwnedFd, failed: u32) {
     let handle = {
         let mut d = drm.borrow_mut();
@@ -266,14 +268,14 @@ fn arm_rebuild_retry(drm: &Rc<RefCell<Drm>>, fd: OwnedFd, failed: u32) {
         }
         d.handle.clone()
     };
-    let Some(delay) = kept_fd_retry_delay(failed) else {
+    if failed == KEPT_FD_RESUME_ATTEMPTS {
         flamewm_api::diag_eprintln!(
-            "flamewm-wayland: ERROR device rebuild failed {failed} times; the display stays paused until \
-             a VT switch back to this session delivers a resume"
+            "flamewm-wayland: ERROR device rebuild failed {failed} times; retrying every \
+             {KEPT_FD_IDLE_RETRY_MS}ms while the session is active"
         );
         stage_line(Stage::Drm, StageStatus::Fail, "rebuild_exhausted");
-        return;
-    };
+    }
+    let (delay, failed) = next_retry_step(failed);
     let mut held = Some(fd);
     let again = Rc::clone(drm);
     match handle.insert_source(Timer::from_duration(delay), move |_, (), state| {
@@ -294,8 +296,10 @@ fn arm_rebuild_retry(drm: &Rc<RefCell<Drm>>, fd: OwnedFd, failed: u32) {
         }
         Err(error) => {
             flamewm_api::diag_eprintln!(
-                "flamewm-wayland: device rebuild retry could not be armed: {error}"
+                "flamewm-wayland: device rebuild retry could not be armed: {error}; \
+                 the next logind event retries"
             );
+            stage_line(Stage::Drm, StageStatus::Fail, "rebuild_retry_unarmed");
         }
     }
 }

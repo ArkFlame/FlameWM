@@ -93,8 +93,20 @@ impl ShellLoop {
                     flamewm_api::diag_eprintln!("flamewm-shell: tray menu close failed: {error:?}");
                 }
             } else {
-                self.shell
-                    .open_tray_menu(menu.key, menu.menu_path, menu.rows, menu.pointer);
+                // The menu opens where the item was clicked. Tray presses are consumed before the
+                // router, so the shell's selected output may be another monitor's; the root pointer
+                // of the click names the clicked output instead.
+                let output = flamewm_shell::runtime::output_at_root_point(
+                    &self.shell.snapshot().displays.outputs,
+                    menu.pointer,
+                );
+                self.shell.open_tray_menu(
+                    menu.key,
+                    menu.menu_path,
+                    menu.rows,
+                    menu.pointer,
+                    output,
+                );
                 if let Err(error) = self.apply_controls(runtime) {
                     flamewm_api::diag_eprintln!("flamewm-shell: tray menu open failed: {error:?}");
                 }

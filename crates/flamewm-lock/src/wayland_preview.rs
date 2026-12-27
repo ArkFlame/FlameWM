@@ -11,7 +11,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 use crate::ribbons::{RibbonFrames, frame_interval};
 use crate::settings::SaverConfig;
-use crate::wayland::{BufferCache, rgba_to_wl_argb8888};
+use flamewm_ui_wayland::shm::BufferCache;
 
 struct Surface {
     wl: wl_surface::WlSurface,
@@ -57,9 +57,8 @@ impl Preview {
                 let frames = surface
                     .frames
                     .get_or_insert_with(|| RibbonFrames::new(width, height, &self.saver, now));
-                let mut image = frames.frame(now);
-                rgba_to_wl_argb8888(&mut image.pixels);
-                if let Err(error) = self.buffers.write(&slot, &image.pixels) {
+                let pixels = frames.frame_shared(now);
+                if let Err(error) = self.buffers.write(&slot, pixels.as_slice()) {
                     self.buffers.release_acquired(&slot);
                     return Err(error.to_string());
                 }

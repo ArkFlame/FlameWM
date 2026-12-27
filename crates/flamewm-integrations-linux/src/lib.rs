@@ -18,6 +18,7 @@ pub(crate) mod tracing {
 }
 
 pub mod absent_service;
+pub mod agent_registration;
 pub mod airplane;
 pub mod audio_helper;
 pub mod audio_protocol;
@@ -241,16 +242,22 @@ impl LinuxIntegrationRuntime {
         }
     }
 
-    /// Time until the next lazy reconnect attempt (MPRIS, `NetworkManager` or `PowerProfiles`);
-    /// `None` while all are connected. The WM arms this as a reactor wake so
-    /// an idle session picks up a bus that appears later -- including a
-    /// `NetworkManager` slot whose dormant fd never fires on its own.
+    /// Time until the next deadline the integrations need a turn for: a lazy reconnect (MPRIS,
+    /// `NetworkManager`, `UPower`, `PowerProfiles`), or the timeout of a request whose reply may
+    /// never come. `None` when nothing is armed. The WM arms this as a reactor wake so an idle
+    /// session picks up a bus that appears later, and expires a lost reply, with no polling.
     #[must_use]
     pub fn next_retry_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        let network_deadline = self
+            .network_manager
+            .next_deadline(now)
+            .map(|at| at.saturating_duration_since(now));
         [
             self.mpris.next_retry_in(now),
             self.network_manager.next_retry_in(now),
-            self.power_profiles.next_retry_in(now),
+            network_deadline,
+            self.power.next_deadline_in(now),
+            self.power_profiles.next_deadline_in(now),
         ]
         .into_iter()
         .flatten()
@@ -269,9 +276,16 @@ impl LinuxIntegrationRuntime {
         let network_recovered = !network_was_connected && self.network_manager.provider().is_some();
         let network_changed = self.network_manager.reconcile()?;
         let media_changed = self.mpris.reconcile();
-        // A dropped system-bus connection is retried here: the dormant fd never wakes the loop.
-        let profiles_recovered = self.power_profiles.retry_if_due(std::time::Instant::now());
-        Ok(network_changed || network_recovered || media_changed || profiles_recovered)
+        // A dropped system-bus connection is retried here, and a lost reply is expired here: the
+        // dormant fd never wakes the loop, and the deadline wake lands on a turn with no fd event.
+        let now = std::time::Instant::now();
+        let profiles_recovered = self.power_profiles.tick(now);
+        let power_recovered = self.power.tick(now);
+        Ok(network_changed
+            || network_recovered
+            || media_changed
+            || profiles_recovered
+            || power_recovered)
     }
 
     #[must_use]
@@ -381,12 +395,8 @@ impl LinuxIntegrationRuntime {
     /// waiting, and the reactor drains its reply through [`Self::drain_brightness`], so the compositor
     /// thread never blocks on logind (up to its 2 s timeout).
     pub fn set_brightness(&mut self, action: BrightnessAction) -> FlameResult<()> {
-        self.brightness.set_queued(true);
-        let result = self
-            .brightness
-            .set_percent(action.percent, action.generation);
-        self.brightness.set_queued(false);
-        result
+        self.brightness
+            .set_percent_queued(action.percent, action.generation)
     }
 
     /// System-bus fd carrying queued `SetBrightness` replies. Handed out once, and only while a write
@@ -431,6 +441,13 @@ impl LinuxIntegrationRuntime {
     /// One CPU sample while the battery menu is open. Returns true when the published value changed.
     pub fn sample_power_cpu(&mut self) -> bool {
         self.power.sample_cpu()
+    }
+
+    /// Whether the battery-menu CPU sampler is enabled. The window manager arms its sample deadline
+    /// only when this is true, so a shell-side menu flag without this owner samples nothing.
+    #[must_use]
+    pub fn power_cpu_sampling(&self) -> bool {
+        self.power.battery_menu_open()
     }
 
     /// Route every optional integration command to its native state owner.

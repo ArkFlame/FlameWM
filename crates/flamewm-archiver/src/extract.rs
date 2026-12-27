@@ -337,7 +337,7 @@ fn first_normal(path: &Path) -> Option<OsString> {
 /// succeeds), so `remove_dir_all` could delete foreign files. `remove_dir`
 /// refuses a non-empty directory, leaving any partial output in place instead
 /// of deleting files this call cannot prove are its own.
-fn remove_created_dest(dest: &Path, created: bool) {
+pub(crate) fn remove_created_dest(dest: &Path, created: bool) {
     if created {
         let _ = fs::remove_dir(dest);
     }

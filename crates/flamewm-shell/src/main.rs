@@ -14,11 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use flamewm_api::ports::FdEvents;
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_control_dbus::{ControlClient, ControlSignalClient};
 use flamewm_control_wire::ControlSignal;
 use flamewm_dbus_reactor::{BusKind, BusWatch};
+use flamewm_integrations_linux::agent_registration::OnRegisterFailure;
 use flamewm_integrations_linux::bluetooth_agent::{BluetoothAgent, BLUETOOTH_AGENT_CAN_ANSWER};
 use flamewm_integrations_linux::notifications;
 use flamewm_integrations_linux::polkit_agent::{AuthOutcome, PolkitAgent, PolkitEvent};

@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 flamewm-desktop-core = { path = "../flamewm-desktop-core" }
+rustix = { workspace = true }
 
 [lints]
 workspace = true

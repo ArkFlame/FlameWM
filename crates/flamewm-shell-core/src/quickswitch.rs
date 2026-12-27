@@ -100,16 +100,31 @@ impl QuickSwitchModel {
     }
 
     pub fn remove(&mut self, window: WindowRef) {
-        let Some(selected) = self.selected else {
+        let Some(removed_at) = self
+            .candidates
+            .iter()
+            .position(|candidate| candidate.window == window)
+        else {
             return;
         };
-        self.candidates
-            .retain(|candidate| candidate.window != window);
+        // Track the selected window, not its index: removing a candidate ahead of the
+        // selection shifts the selected candidate down one slot.
+        let selected = self.selected_window();
+        self.candidates.remove(removed_at);
         if self.candidates.is_empty() {
             self.selected = None;
             return;
         }
-        self.selected = Some(selected.min(self.candidates.len() - 1));
+        self.selected = match selected {
+            None => self
+                .selected
+                .map(|index| index.min(self.candidates.len() - 1)),
+            Some(kept) if kept == window => Some(removed_at.min(self.candidates.len() - 1)),
+            Some(kept) => self
+                .candidates
+                .iter()
+                .position(|candidate| candidate.window == kept),
+        };
     }
 
     #[must_use]
@@ -235,6 +250,39 @@ mod tests {
         );
         model.remove(WindowRef::new(2, 1));
         assert_ne!(model.selected_window(), Some(WindowRef::new(2, 1)));
+    }
+
+    // REGRESSION: removing a candidate ahead of the selection must keep the same window selected.
+    #[test]
+    fn removal_ahead_of_selection_keeps_selected_window() {
+        let source = vec![candidate(1, 0), candidate(2, 0), candidate(3, 0)];
+        let mut model = QuickSwitchModel::default();
+        let _ = model.begin(
+            &source,
+            0,
+            Some(WindowRef::new(1, 1)),
+            QuickSwitchOptions::default(),
+            false,
+        );
+        assert_eq!(model.selected_window(), Some(WindowRef::new(2, 1)));
+        model.remove(WindowRef::new(1, 1));
+        assert_eq!(model.selected_window(), Some(WindowRef::new(2, 1)));
+        assert_eq!(model.candidates().len(), 2);
+    }
+
+    #[test]
+    fn removing_selected_candidate_selects_its_successor() {
+        let source = vec![candidate(1, 0), candidate(2, 0), candidate(3, 0)];
+        let mut model = QuickSwitchModel::default();
+        let _ = model.begin(
+            &source,
+            0,
+            Some(WindowRef::new(1, 1)),
+            QuickSwitchOptions::default(),
+            false,
+        );
+        model.remove(WindowRef::new(2, 1));
+        assert_eq!(model.selected_window(), Some(WindowRef::new(3, 1)));
     }
 
     #[test]

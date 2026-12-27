@@ -9,7 +9,7 @@
 //! `Decision` arrives from the prompt UI, or until `PROMPT_TIMEOUT` expires it to `Rejected`
 //! (D-bt fail-fast: a pairing never hangs). Capability `KeyboardDisplay` is announced because the
 //! queue can answer PIN, passkey and confirmation prompts. Registration stays behind
-//! `BLUETOOTH_AGENT_CAN_ANSWER`, which is false until a prompt card drives `decide`.
+//! `BLUETOOTH_AGENT_CAN_ANSWER`, which is true because the pairing card drives `decide`.
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -21,11 +21,12 @@ use dbus::{Message, MessageType, Path};
 use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 
+use crate::agent_registration::OnRegisterFailure;
 use crate::bluetooth::{
     BLUEZ_SERVICE, MATCH_OWNER, add_match_message, address_from_path, bluez_owner_change,
     device_name, device_props_message,
 };
-use crate::sender_pin::{OwnerPin, access_denied, name_owner};
+use crate::sender_pin::{OwnerPin, access_denied, name_owner, reply_from_owner};
 
 pub const AGENT_MANAGER_IFACE: &str = "org.bluez.AgentManager1";
 pub const AGENT_MANAGER_PATH: &str = "/org/bluez";
@@ -44,12 +45,13 @@ pub const MAX_PENDING: usize = 8;
 /// `BlueZ` PIN codes are 1 to 16 characters; passkeys are 0 to 999999.
 const MAX_PIN_LEN: usize = 16;
 const MAX_PASSKEY: u32 = 999_999;
-/// Registration gate, mirroring `POLKIT_AGENT_CAN_ANSWER`. Stays false until a prompt card answers
-/// through `BluetoothAgent::decide`; the shell does not register the agent while it is false.
+/// Registration gate, mirroring `POLKIT_AGENT_CAN_ANSWER`. True: the pairing card answers every prompt
+/// through `BluetoothAgent::decide`. The shell does not register the agent while it is false.
 pub const BLUETOOTH_AGENT_CAN_ANSWER: bool = true;
 const REGISTER: &str = "RegisterAgent";
 const REQUEST_DEFAULT: &str = "RequestDefaultAgent";
 const UNREGISTER: &str = "UnregisterAgent";
+/// Longest a registration step waits for its reply, and the bound on the shutdown flush.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Agent methods that carry no decision (display notices, cancel, release). They get an empty
@@ -57,8 +59,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const ACKNOWLEDGED_METHODS: [&str; 4] =
     ["DisplayPinCode", "DisplayPasskey", "Cancel", "Release"];
 
-/// A decision the agent is waiting for, shown to the user by the prompt UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A decision the agent is waiting for, shown to the user by the prompt UI. `Debug` is manual: see
+/// the impl below, which keeps typed secrets out of logs.
+#[derive(Clone, PartialEq, Eq)]
 pub enum PromptKind {
     /// `RequestConfirmation`: confirm that `passkey` is shown on the device.
     Confirm { device: String, passkey: u32 },
@@ -113,13 +116,65 @@ impl PromptKind {
     }
 }
 
+impl core::fmt::Debug for PromptKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // The PIN and the display passkey are typed on the device, so neither value is printed.
+        // The confirmation passkey is compared on screen rather than typed, so it stays visible.
+        const REDACTED: &str = "<redacted>";
+        match self {
+            Self::Confirm { device, passkey } => f
+                .debug_struct("Confirm")
+                .field("device", device)
+                .field("passkey", passkey)
+                .finish(),
+            Self::Authorize { device } => {
+                f.debug_struct("Authorize").field("device", device).finish()
+            }
+            Self::AuthorizeService { device, uuid } => f
+                .debug_struct("AuthorizeService")
+                .field("device", device)
+                .field("uuid", uuid)
+                .finish(),
+            Self::PinCode { device } => f.debug_struct("PinCode").field("device", device).finish(),
+            Self::Passkey { device } => f.debug_struct("Passkey").field("device", device).finish(),
+            Self::DisplayPasskey {
+                device, entered, ..
+            } => f
+                .debug_struct("DisplayPasskey")
+                .field("device", device)
+                .field("passkey", &REDACTED)
+                .field("entered", entered)
+                .finish(),
+            Self::DisplayPinCode { device, .. } => f
+                .debug_struct("DisplayPinCode")
+                .field("device", device)
+                .field("pin", &REDACTED)
+                .finish(),
+        }
+    }
+}
+
 /// The answer chosen by the prompt UI. `Accept` carries the typed value for PIN and passkey
 /// prompts, and `None` for confirmations and authorizations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Decision {
     Accept(Option<String>),
     Reject,
     Cancel,
+}
+
+impl core::fmt::Debug for Decision {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            // The typed PIN or passkey is a secret: `Debug` shows only whether one was given.
+            Self::Accept(value) => f
+                .debug_tuple("Accept")
+                .field(&value.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Reject => f.write_str("Reject"),
+            Self::Cancel => f.write_str("Cancel"),
+        }
+    }
 }
 
 /// One queued call with its three prepared replies, built from the call while it is borrowed.
@@ -491,6 +546,173 @@ fn take_name_reply(
     MessageDisposition::Handled
 }
 
+/// One registration call, in the order `BlueZ` requires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// `RegisterAgent`. Only its success lets the default request go out.
+    Register,
+    /// `RequestDefaultAgent`. Its success makes this agent the one that answers prompts.
+    Default,
+}
+
+impl Step {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Register => "RegisterAgent",
+            Self::Default => "RequestDefaultAgent",
+        }
+    }
+
+    /// Whether `BlueZ` may hold the registration once this step has failed, so it must be
+    /// withdrawn. Only the default step runs after a successful register.
+    fn bluez_may_hold(self) -> bool {
+        matches!(self, Self::Default)
+    }
+}
+
+/// What a reply or a missed deadline means for the registration. Pure: no bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// `RegisterAgent` succeeded: `RequestDefaultAgent` goes out now.
+    RequestDefault,
+    /// `RequestDefaultAgent` succeeded: this agent answers prompts.
+    Active,
+    /// The awaited step was refused by `BlueZ`.
+    Failed(Step),
+    /// The awaited step got no reply in time. `BlueZ` may still accept it late, so it is withdrawn.
+    TimedOut(Step),
+}
+
+/// Where the registration stands. Each reply is matched by its serial, and each step has a
+/// deadline. The agent performs the sends; this only records what is awaited. Pure: no bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    /// A step is in flight, sent at `since`.
+    Awaiting {
+        step: Step,
+        serial: u32,
+        since: Instant,
+    },
+    /// The default request succeeded.
+    Active,
+    /// A step failed or timed out, and nothing is in flight.
+    Failed,
+}
+
+impl Registration {
+    /// Whether `serial` is the reply the awaited step waits for.
+    fn awaits(&self, serial: u32) -> bool {
+        matches!(*self, Self::Awaiting { serial: awaited, .. } if awaited == serial)
+    }
+
+    /// Applies the reply `serial` to the step awaited. `None` when the reply is not the awaited one.
+    /// A successful register leaves the state awaiting it: the caller sends the default request and
+    /// records that as the new step.
+    fn answer(&mut self, serial: u32, accepted: bool) -> Option<Next> {
+        let Self::Awaiting {
+            step,
+            serial: awaited,
+            ..
+        } = *self
+        else {
+            return None;
+        };
+        if awaited != serial {
+            return None;
+        }
+        Some(match (step, accepted) {
+            (Step::Register, true) => Next::RequestDefault,
+            (Step::Default, true) => {
+                *self = Self::Active;
+                Next::Active
+            }
+            (step, false) => {
+                *self = Self::Failed;
+                Next::Failed(step)
+            }
+        })
+    }
+
+    /// Fails the awaited step once its reply is `REPLY_TIMEOUT` overdue.
+    fn expire(&mut self, now: Instant) -> Option<Next> {
+        let Self::Awaiting { step, since, .. } = *self else {
+            return None;
+        };
+        if now.saturating_duration_since(since) < REPLY_TIMEOUT {
+            return None;
+        }
+        *self = Self::Failed;
+        Some(Next::TimedOut(step))
+    }
+
+    /// When the awaited step times out. `None` once the registration is settled either way.
+    fn deadline(&self) -> Option<Instant> {
+        match *self {
+            Self::Awaiting { since, .. } => Some(since + REPLY_TIMEOUT),
+            Self::Active | Self::Failed => None,
+        }
+    }
+
+    /// Whether an owner gain starts a new registration. Not while a call is in flight: when that call
+    /// activated `BlueZ`, the owner is announced before its reply, and a second `RegisterAgent` would be
+    /// refused as a duplicate and mark the working registration failed. The reply settles it.
+    fn reregisters_on_owner_gain(self) -> bool {
+        !matches!(self, Self::Awaiting { .. })
+    }
+}
+
+/// Sends one registration call and returns the state that awaits its reply.
+fn send_step(bus: &BusPump, step: Step, now: Instant) -> FlameResult<Registration> {
+    let call = match step {
+        Step::Register => register_message()?,
+        Step::Default => request_default_message()?,
+    };
+    let serial = bus.send(call)?;
+    Ok(Registration::Awaiting {
+        step,
+        serial,
+        since: now,
+    })
+}
+
+/// Withdraws the registration after a failure. A failed withdrawal is logged, not returned: the
+/// registration is already marked failed.
+fn withdraw(bus: &BusPump) {
+    if let Err(error) = unregister_message().and_then(|call| bus.send(call)) {
+        eprintln!("flamewm-integrations-linux: bluetooth agent withdraw failed: {error}");
+    }
+}
+
+/// Carries out what `next` means: sends the default request after a successful register, or
+/// records the failure, withdraws when `BlueZ` may hold the registration, and reports it.
+fn advance_registration(
+    bus: &BusPump,
+    registration: &mut Registration,
+    on_failure: OnRegisterFailure,
+    next: Next,
+    now: Instant,
+) -> FlameResult<()> {
+    // `withdraw` says whether BlueZ may hold the registration: after a timeout it may accept late,
+    // and after a failed default request a successful register is still held.
+    let (step, cause, withdraw_now) = match next {
+        Next::Active => return Ok(()),
+        Next::RequestDefault => match send_step(bus, Step::Default, now) {
+            Ok(awaiting) => {
+                *registration = awaiting;
+                return Ok(());
+            }
+            Err(error) => (Step::Default, error.message, true),
+        },
+        Next::Failed(step) => (step, "refused".to_owned(), step.bluez_may_hold()),
+        Next::TimedOut(step) => (step, "timed out".to_owned(), true),
+    };
+    *registration = Registration::Failed;
+    if withdraw_now {
+        withdraw(bus);
+    }
+    on_failure.report("bluetooth agent", format!("{}: {cause}", step.name()))
+}
+
 /// Registered `BlueZ` pairing agent on a system-bus pump the caller owns.
 pub struct BluetoothAgent {
     pump: BusPump,
@@ -501,46 +723,58 @@ pub struct BluetoothAgent {
     lookups: BTreeMap<u32, String>,
     /// The `BlueZ` daemon's unique name. Only it may call the agent object.
     bluez: OwnerPin,
+    /// Progress of the registration; see [`Registration`].
+    registration: Registration,
+    /// A step that `expire_due` failed at its deadline, held until `on_ready` settles it. The bus
+    /// source must settle it: only its callback can retire the source before a redial.
+    lapsed: Option<Next>,
+    on_failure: OnRegisterFailure,
 }
 
 impl BluetoothAgent {
-    /// Registers over an open bus: `RegisterAgent`, then `RequestDefaultAgent`. When the default
-    /// request fails, the registration is withdrawn before the error is returned.
+    /// Starts registration over an open bus and returns at once: `RegisterAgent` is queued, and
+    /// `RequestDefaultAgent` goes out only after its success. Nothing here waits for a reply. The
+    /// owner watches the agent and drives `on_ready` until [`Self::is_registered`] is true. A failed
+    /// step is withdrawn when `BlueZ` may hold it, then reported as `on_failure` says.
     ///
     /// # Errors
-    /// Returns the encoding or bus error of either manager call.
-    pub fn register_on(pump: BusPump) -> FlameResult<Self> {
+    /// Returns the encoding or send error of the first registration call.
+    pub fn begin(pump: BusPump, on_failure: OnRegisterFailure) -> FlameResult<Self> {
         if let Err(error) = watch_owner(&pump) {
             eprintln!("flamewm-integrations-linux: bluetooth agent match failed: {error}");
         }
-        pump.send_with_reply(register_message()?, REPLY_TIMEOUT)?;
-        if let Err(error) = pump.send_with_reply(request_default_message()?, REPLY_TIMEOUT) {
-            if let Ok(call) = unregister_message() {
-                let _ = pump.send_with_reply(call, REPLY_TIMEOUT);
-            }
-            return Err(error);
-        }
+        let registration = send_step(&pump, Step::Register, Instant::now())?;
         Ok(Self {
             pump,
             prompts: PromptQueue::default(),
             names: BTreeMap::new(),
             lookups: BTreeMap::new(),
             bluez: OwnerPin::default(),
+            registration,
+            lapsed: None,
+            on_failure,
         })
     }
 
-    /// Opens the system bus and registers the agent.
+    /// Opens the system bus and starts the registration; see [`Self::begin`]. Blocks on the connect,
+    /// so a reactor thread must not call it.
     ///
     /// # Errors
-    /// Returns the bus error, or the registration error from `register_on`.
-    pub fn connect_system() -> FlameResult<Self> {
-        Self::register_on(BusPump::connect(BusKind::System)?)
+    /// Returns the bus error, or the send error of the first registration call.
+    pub fn connect_system(on_failure: OnRegisterFailure) -> FlameResult<Self> {
+        Self::begin(BusPump::connect(BusKind::System)?, on_failure)
     }
 
     /// Unique bus name the agent calls are sent to, once connected.
     #[must_use]
     pub fn unique_name(&self) -> Option<&str> {
         self.pump.unique_name()
+    }
+
+    /// True once `RequestDefaultAgent` has succeeded: the agent is the default and answers prompts.
+    #[must_use]
+    pub fn is_registered(&self) -> bool {
+        matches!(self.registration, Registration::Active)
     }
 
     #[must_use]
@@ -559,10 +793,13 @@ impl BluetoothAgent {
         label_for(&self.names, path)
     }
 
-    /// When the oldest pending prompt expires. The shell wakes then to call `expire_due`.
+    /// When the next prompt or registration step expires. The shell wakes then to call `expire_due`.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.prompts.next_deadline()
+        [self.prompts.next_deadline(), self.registration.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Pending decision requests for the prompt UI.
@@ -591,8 +828,9 @@ impl BluetoothAgent {
         Ok(decided)
     }
 
-    /// Dispatches incoming calls on `AGENT_PATH`, rejects prompts past their timeout, and sends the
-    /// replies that are ready. Other messages get the default handling.
+    /// Dispatches incoming calls on `AGENT_PATH`, advances the registration on its replies, rejects
+    /// prompts past their timeout, and sends the replies that are ready. Other messages get the
+    /// default handling.
     ///
     /// # Errors
     /// Returns the bus error from the pump turn.
@@ -604,10 +842,15 @@ impl BluetoothAgent {
             names,
             lookups,
             bluez,
+            registration,
+            on_failure,
+            ..
         } = self;
         let bus: &BusPump = pump;
+        let on_failure = *on_failure;
         let mut owner_lost = false;
         let mut owner_gained = false;
+        let mut registration_result: FlameResult<()> = Ok(());
         let visited = bus.on_ready_with_object_path(
             AGENT_PATH,
             |message| {
@@ -618,6 +861,35 @@ impl BluetoothAgent {
                 handle_agent_call(message, prompts, now)
             },
             |message| {
+                if let Some(serial) = message.get_reply_serial() {
+                    let awaited = registration.awaits(serial);
+                    let named = lookups.contains_key(&serial);
+                    if awaited || named {
+                        // Matched by serial and by sender. A reply with an awaited serial from any
+                        // other sender is dropped here, so it cannot consume the pending entry.
+                        let sender = message.sender().map(|value| value.to_string());
+                        if !reply_from_owner(bus, BLUEZ_SERVICE, sender.as_deref()) {
+                            return MessageDisposition::Unhandled;
+                        }
+                        if awaited
+                            && let Some(next) = registration
+                                .answer(serial, message.msg_type() == MessageType::MethodReturn)
+                        {
+                            let outcome = advance_registration(
+                                bus,
+                                &mut *registration,
+                                on_failure,
+                                next,
+                                now,
+                            );
+                            if registration_result.is_ok() {
+                                registration_result = outcome;
+                            }
+                            return MessageDisposition::Handled;
+                        }
+                        return take_name_reply(message, names, lookups);
+                    }
+                }
                 if let Some(lost) = bluez_owner_change(message) {
                     if lost {
                         owner_lost = true;
@@ -641,33 +913,74 @@ impl BluetoothAgent {
         if owner_gained {
             // A restarted daemon forgot the agent and the pinned owner name.
             self.bluez = OwnerPin::default();
-            if let Err(error) = self.reregister() {
+            if let Err(error) = self.reregister(now) {
                 eprintln!(
                     "flamewm-integrations-linux: bluetooth agent re-register failed: {error}"
                 );
             }
         }
         self.resolve_names()?;
-        self.expire_due()?;
-        Ok(visited)
+        self.prompts.expire(now);
+        let settled = self.settle_registration(now);
+        self.flush().and(settled)?;
+        registration_result.map(|()| visited)
     }
 
     /// Registers again after a `BlueZ` restart, which forgets every agent. The owner-change match
-    /// rule stays installed on the bus daemon, so no new subscription is needed.
-    fn reregister(&mut self) -> FlameResult<()> {
-        self.pump.send(register_message()?)?;
-        self.pump.send(request_default_message()?)?;
-        Ok(())
+    /// rule stays installed on the bus daemon, so no new subscription is needed. The reply is
+    /// handled by `on_ready`, as for the first registration. Skipped while a call is in flight, see
+    /// `Registration::reregisters_on_owner_gain`.
+    fn reregister(&mut self, now: Instant) -> FlameResult<()> {
+        if !self.registration.reregisters_on_owner_gain() {
+            return Ok(());
+        }
+        self.lapsed = None;
+        match send_step(&self.pump, Step::Register, now) {
+            Ok(registration) => {
+                self.registration = registration;
+                Ok(())
+            }
+            Err(error) => {
+                self.registration = Registration::Failed;
+                Err(error)
+            }
+        }
     }
 
-    /// Rejects prompts past their timeout and sends the replies. The shell calls this on every tick
-    /// so a prompt expires even when no bus traffic arrives.
+    /// Rejects prompts past their timeout, sends the replies, and lapses a registration step past its
+    /// deadline. The shell calls this on every tick so a prompt expires even when no bus traffic
+    /// arrives. A lapsed step is settled by `on_ready`, so a redial retires the bus source through
+    /// its own callback: this wakes that source.
     ///
     /// # Errors
-    /// Returns the bus error when a reply cannot be sent.
+    /// Returns the bus error when a reply cannot be sent or the wake cannot be queued.
     pub fn expire_due(&mut self) -> FlameResult<()> {
-        self.prompts.expire(Instant::now());
-        self.flush()
+        let now = Instant::now();
+        self.prompts.expire(now);
+        let woken = match self.registration.expire(now) {
+            Some(next) => {
+                self.lapsed = Some(next);
+                self.pump.wake()
+            }
+            None => Ok(()),
+        };
+        self.flush().and(woken)
+    }
+
+    /// Settles a lapsed registration step, or one whose deadline passed before the tick saw it. A
+    /// failure returns the error the redial policy needs; `Stay` only logs it.
+    fn settle_registration(&mut self, now: Instant) -> FlameResult<()> {
+        let next = self.lapsed.take().or_else(|| self.registration.expire(now));
+        match next {
+            Some(next) => advance_registration(
+                &self.pump,
+                &mut self.registration,
+                self.on_failure,
+                next,
+                now,
+            ),
+            None => Ok(()),
+        }
     }
 
     /// Asks `BlueZ` for the `Device1` name of each device the card may show, once per device, on this
@@ -696,9 +1009,15 @@ impl BluetoothAgent {
     pub fn shutdown(&mut self) -> FlameResult<()> {
         self.prompts.reject_all();
         self.flush()?;
-        self.pump
-            .send_with_reply(unregister_message()?, REPLY_TIMEOUT)
-            .map(|_| ())
+        self.pump.send(unregister_message()?)?;
+        // The exit path does not wait for BlueZ's reply. It waits only until the call has left.
+        if self.pump.flush_outgoing(REPLY_TIMEOUT)? {
+            Ok(())
+        } else {
+            Err(FlameError::unavailable(
+                "D-Bus unregister not sent before the deadline",
+            ))
+        }
     }
 
     fn flush(&mut self) -> FlameResult<()> {
@@ -765,6 +1084,16 @@ mod tests {
         let (id, _) = queue.prompts().next().expect("queued prompt");
         assert!(queue.decide(id, decision));
         queue.take_outbox().pop().expect("reply")
+    }
+
+    #[test]
+    fn decision_debug_redacts_typed_value() {
+        let typed = format!("{:?}", Decision::Accept(Some("123456".to_owned())));
+        assert_eq!(typed, "Accept(Some(\"<redacted>\"))");
+        assert!(!typed.contains("123456"));
+        assert_eq!(format!("{:?}", Decision::Accept(None)), "Accept(None)");
+        assert_eq!(format!("{:?}", Decision::Reject), "Reject");
+        assert_eq!(format!("{:?}", Decision::Cancel), "Cancel");
     }
 
     #[test]
@@ -1008,6 +1337,113 @@ mod tests {
                 [MessageItem::ObjectPath(path)] if *path == expected
             ));
         }
+    }
+
+    #[test]
+    fn debug_hides_the_typed_pin_and_display_passkey() {
+        let pin = PromptKind::DisplayPinCode {
+            device: DEVICE.to_owned(),
+            pin: "4831".to_owned(),
+        };
+        let text = format!("{pin:?}");
+        assert!(
+            text.contains("<redacted>") && !text.contains("4831"),
+            "{text}"
+        );
+
+        let passkey = PromptKind::DisplayPasskey {
+            device: DEVICE.to_owned(),
+            passkey: 482_931,
+            entered: 2,
+        };
+        let text = format!("{passkey:?}");
+        assert!(
+            text.contains("<redacted>") && !text.contains("482931"),
+            "{text}"
+        );
+        assert!(text.contains("entered: 2"), "{text}");
+
+        // A confirmation passkey is compared on screen, not typed, so it stays visible.
+        let confirm = PromptKind::Confirm {
+            device: DEVICE.to_owned(),
+            passkey: 123_456,
+        };
+        assert!(format!("{confirm:?}").contains("123456"));
+    }
+
+    fn awaiting(step: Step, serial: u32, since: Instant) -> Registration {
+        Registration::Awaiting {
+            step,
+            serial,
+            since,
+        }
+    }
+
+    #[test]
+    fn default_request_follows_only_an_accepted_register() {
+        let since = Instant::now();
+        let mut state = awaiting(Step::Register, 7, since);
+        assert_eq!(
+            state.answer(8, true),
+            None,
+            "another serial is not the reply"
+        );
+        assert_eq!(state, awaiting(Step::Register, 7, since));
+
+        // A refused register ends the registration; nothing is requested as default.
+        assert_eq!(state.answer(7, false), Some(Next::Failed(Step::Register)));
+        assert_eq!(state, Registration::Failed);
+
+        // An accepted register asks for the default next, and stays awaiting it until the caller
+        // records that request as sent.
+        let mut state = awaiting(Step::Register, 7, since);
+        assert_eq!(state.answer(7, true), Some(Next::RequestDefault));
+        assert_eq!(state, awaiting(Step::Register, 7, since));
+    }
+
+    #[test]
+    fn default_reply_activates_or_fails_the_agent() {
+        let since = Instant::now();
+        let mut state = awaiting(Step::Default, 9, since);
+        assert_eq!(state.answer(9, true), Some(Next::Active));
+        assert!(matches!(state, Registration::Active));
+        assert_eq!(state.deadline(), None);
+
+        let mut state = awaiting(Step::Default, 9, since);
+        assert_eq!(state.answer(9, false), Some(Next::Failed(Step::Default)));
+        assert_eq!(state, Registration::Failed);
+    }
+
+    #[test]
+    fn a_step_fails_only_at_its_deadline() {
+        let since = Instant::now();
+        let mut state = awaiting(Step::Register, 3, since);
+        assert_eq!(state.deadline(), Some(since + REPLY_TIMEOUT));
+        let just_before = (since + REPLY_TIMEOUT).checked_sub(Duration::from_millis(1)).unwrap();
+        assert_eq!(state.expire(just_before), None);
+        assert_eq!(
+            state.expire(since + REPLY_TIMEOUT),
+            Some(Next::TimedOut(Step::Register))
+        );
+        assert_eq!(state, Registration::Failed);
+        assert_eq!(state.deadline(), None);
+    }
+
+    #[test]
+    fn only_a_failed_default_step_can_leave_bluez_holding_the_registration() {
+        assert!(!Step::Register.bluez_may_hold());
+        assert!(Step::Default.bluez_may_hold());
+    }
+
+    #[test]
+    fn owner_gain_reregisters_only_when_no_call_is_in_flight() {
+        let since = Instant::now();
+        // BlueZ activated by our own RegisterAgent: the owner is announced before the reply. Keep it.
+        assert!(!awaiting(Step::Register, 4, since).reregisters_on_owner_gain());
+        assert!(!awaiting(Step::Default, 5, since).reregisters_on_owner_gain());
+        // The registration settled, then BlueZ restarted and forgot the agent: register again.
+        assert!(Registration::Active.reregisters_on_owner_gain());
+        assert!(Registration::Failed.reregisters_on_owner_gain());
     }
 }
 

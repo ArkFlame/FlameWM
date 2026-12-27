@@ -391,7 +391,7 @@ fn snapping_a_detached_window_clears_the_borderless_flag() {
     assert!(model.detach_fullscreen_borderless(1, (960, 540)));
     let floating_rect = model.get(1).unwrap().rect;
 
-    model.snap_to(1, SnapTarget::LeftHalf, RECT_A, floating_rect);
+    model.snap_to(1, SnapTarget::LeftHalf, RECT_A, floating_rect, (0, 0));
     let window = model.get(1).unwrap();
     assert!(!window.detached_borderless);
     assert!(!window.borderless_detached());
@@ -440,7 +440,7 @@ fn cover_round_trip_ignores_pre_cover_snapped_rect() {
     let mut model = WindowModel::new(1);
     model.configure(true, 2);
     model.add(1, floating(), 0);
-    model.snap_to(1, SnapTarget::LeftHalf, RECT_A, floating());
+    model.snap_to(1, SnapTarget::LeftHalf, RECT_A, floating(), (0, 0));
     let snapped = model.get(1).unwrap().clone();
     assert!(model.set_fullscreen_on(1, Some(OUT_A), RECT_A, true, FullscreenIntent::Borderless));
     assert!(model.get(1).unwrap().borderless_cover());

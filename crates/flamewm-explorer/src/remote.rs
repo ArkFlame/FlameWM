@@ -196,22 +196,18 @@ fn bridge_cancel(
     let (tx, rx) = sync_channel::<TransferEvent>(BRIDGE_EVENT_BOUND);
     let bridge_tx = tx.clone();
     let transfer_cancel = cancel.clone();
+    // Linked, not polled: an ops cancel cancels the transfer token as it happens, so the
+    // thread below never has to wake on a timer just to look at the ops token.
+    ops_token.link(cancel);
     let spawned = std::thread::Builder::new()
         .name("remote-cancel-bridge".into())
         .spawn(move || {
-            // The timeout exists only to notice an ops cancel; a transfer can run
-            // for minutes without an event, so widen it while the channel is quiet
-            // instead of polling at a fixed 40 Hz.
-            let mut wait = Duration::from_millis(25);
             loop {
-                match events.recv_timeout(wait) {
-                    Ok(event @ TransferEvent::Progress { .. }) => {
-                        wait = Duration::from_millis(25);
-                        match bridge_tx.try_send(event) {
-                            Ok(()) | Err(TrySendError::Full(_)) => {}
-                            Err(TrySendError::Disconnected(_)) => return,
-                        }
-                    }
+                match events.recv() {
+                    Ok(event @ TransferEvent::Progress { .. }) => match bridge_tx.try_send(event) {
+                        Ok(()) | Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Disconnected(_)) => return,
+                    },
                     Ok(mut event) => {
                         let deadline = Instant::now() + TERMINAL_RETRY_DEADLINE;
                         // A full bridge queue is transient; back off instead of a
@@ -244,13 +240,7 @@ fn bridge_cancel(
                             }
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => {
-                        wait = (wait * 2).min(Duration::from_millis(200));
-                        if ops_token.is_cancelled() {
-                            transfer_cancel.cancel();
-                        }
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(_) => return,
                 }
             }
         });
@@ -278,7 +268,8 @@ pub fn new_folder(fs: &impl RemoteOps, parent: &Url) -> Result<String, Error> {
         } else {
             format!("New Folder {n}")
         };
-        match fs.mkdir(&parent.join(&name)) {
+        let target = parent.try_join(&name)?;
+        match fs.mkdir(&target) {
             Ok(()) => return Ok(name),
             Err(Error::AlreadyExists(_)) => {}
             Err(error) => return Err(error),
@@ -432,13 +423,20 @@ fn copy_one(
                 ));
             }
             let target = free_remote_name(fs, folder, name)?;
-            Ok(drive(
+            match drive(
                 fs.upload(source, &target, &cancel_remote),
                 cancel,
                 &cancel_remote,
                 base,
                 progress,
-            )?)
+            ) {
+                Ok(bytes) => Ok(bytes),
+                // The no-replace move refused: an entry appeared after the free-name probe.
+                Err(Error::AlreadyExists(_)) => Err(CopyError::Refused(
+                    "already exists on the remote; not overwritten",
+                )),
+                Err(error) => Err(CopyError::Remote(error)),
+            }
         }
         (Some(from), None) => {
             let is_dir = match remote_kind {
@@ -473,7 +471,8 @@ fn free_remote_name(fs: &impl RemoteOps, folder: &Url, name: &str) -> Result<Url
         } else {
             format!("{name} ({n})")
         };
-        let url = folder.join(&candidate);
+        // `name` is a local file name: it can hold control bytes that a remote listing cannot carry.
+        let url = folder.try_join(&candidate)?;
         match fs.stat(&url) {
             Ok(_) => {}
             Err(Error::NotFound(_)) => return Ok(url),
@@ -491,8 +490,8 @@ fn drive(
     base: u64,
     progress: &mut impl FnMut(u64),
 ) -> Result<u64, Error> {
-    // Same as the cancel bridge: poll the local cancel on a widening interval
-    // between progress events instead of a fixed 50 ms tick.
+    // The local job token cannot notify, so poll it on a widening interval between progress
+    // events instead of a fixed 50 ms tick.
     let mut wait = Duration::from_millis(50);
     loop {
         match events.recv_timeout(wait) {

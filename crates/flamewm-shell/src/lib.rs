@@ -49,6 +49,8 @@ pub mod taskbar {
     pub mod drag_hover;
     #[path = "intent.rs"]
     pub mod intent;
+    #[path = "popup_machine.rs"]
+    pub mod popup_machine;
     #[path = "show_desktop.rs"]
     pub mod show_desktop;
     #[path = "status/mod.rs"]

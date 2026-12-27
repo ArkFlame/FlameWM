@@ -45,13 +45,7 @@ pub(crate) fn rasterize_path_with_origin(
             },
             "svg" => decode_svg,
             "png" => |path, bytes, size, origin| {
-                decode_natural(
-                    path,
-                    "PNG",
-                    flamewm_image_core::png::decode(bytes),
-                    size,
-                    origin,
-                )
+                decode_natural(path, "PNG", decode_png_icon(bytes), size, origin)
             },
             "webp" => decode_webp,
             _ => {
@@ -68,6 +62,15 @@ pub(crate) fn rasterize_path_with_origin(
 /// Largest icon file read for decoding. Theme icons are KB to a few MB; a larger file is refused
 /// before it is read whole, ahead of the decoders' own pixel budgets.
 const MAX_ICON_FILE_BYTES: u64 = 32 << 20;
+
+/// Largest natural PNG an icon decodes (16.7 Mpx, 64 MiB of RGBA). Icons are drawn at a few
+/// hundred pixels per edge, so the shared 100 Mpx decode budget would let one hostile header
+/// allocate about 400 MB in an icon worker. The header is checked before any pixel buffer exists.
+const MAX_ICON_NATURAL_PIXELS: u64 = 4096 * 4096;
+
+fn decode_png_icon(bytes: &[u8]) -> Result<flamewm_image_core::RgbaImage, String> {
+    flamewm_image_core::png::decode_capped(bytes, MAX_ICON_NATURAL_PIXELS)
+}
 
 fn read_raster_bytes(path: &Path) -> Result<Vec<u8>, RasterError> {
     use std::io::Read;
@@ -279,5 +282,17 @@ mod tests {
         let pixel = &raster.pixels[centre..centre + 4];
         // flame_default text is #f1f2f3; a flat black fallback would fail this.
         assert_eq!(pixel, [0xf1, 0xf2, 0xf3, 0xff]);
+    }
+
+    #[test]
+    fn oversized_png_header_is_refused_before_pixels_are_allocated() {
+        // Signature, IHDR length and type, then 20000 x 20000 (400 Mpx): only the header exists.
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&20_000_u32.to_be_bytes());
+        bytes.extend_from_slice(&20_000_u32.to_be_bytes());
+        let error = decode_png_icon(&bytes).expect_err("oversized icon PNG refused");
+        assert!(error.contains("pixel decode budget"), "{error}");
     }
 }

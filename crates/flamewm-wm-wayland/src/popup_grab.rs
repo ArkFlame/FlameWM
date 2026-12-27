@@ -29,28 +29,33 @@ pub(crate) fn press_dismisses_grab(
     grab_active && pressed && !inside_popup_tree
 }
 
-/// Titles of the shell's own X11 surfaces whose presses must not send a dismiss. The Start rail
-/// and flyout belong to Start. The panel hosts the Start button, whose release is the opener: a
-/// dismiss sent for the panel press can arrive after that release (the X11 release reaches the
-/// shell directly, the dismiss goes over the control bus), reopen Start and then close it again,
-/// so a fast click on Start did nothing (issue #532).
-const SHELL_START_TITLES: [&str; 3] = ["FlameWM start", "FlameWM start flyout", "FlameWM panel"];
+/// The shell's panel: it hosts the Start button, whose release is the opener. A dismiss sent for
+/// the panel press can arrive after that release (the X11 release reaches the shell directly, the
+/// dismiss goes over the control bus), reopen Start and then close it again, so a fast click on
+/// Start did nothing (issue #532).
+const SHELL_PANEL_TITLE: &str = "FlameWM panel";
 
 /// A press outside the shell's Start surfaces asks the shell to close Start. Native Wayland
 /// clients never reach the shell's X11 surfaces, so the shell cannot see these presses itself.
 /// `target_title` is the X11 title of the window under the pointer, `None` for the desktop or
-/// a native client. Releases and locked sessions never dismiss.
+/// a native client. Releases and locked sessions never dismiss. Presses on the panel or on any
+/// shell menu (Start, its flyout, the task menu, the desktop menu) never dismiss: the shell's
+/// dismiss closes every transient, so a press on a menu row would close that menu before its
+/// release activates the row (issue #658).
 pub(crate) fn press_dismisses_shell_start(
     pressed: bool,
     session_locked: bool,
     target_title: Option<&str>,
 ) -> bool {
-    pressed && !session_locked && !target_title.is_some_and(|t| SHELL_START_TITLES.contains(&t))
+    let shell_owned =
+        target_title.is_some_and(|t| t == SHELL_PANEL_TITLE || SHELL_MENU_TITLES.contains(&t));
+    pressed && !session_locked && !shell_owned
 }
 
 /// X11 titles of the shell's click-opened menus: Start and its flyout, the taskbar task menu and the
 /// desktop context menu. Each closes on Escape, so each takes the keyboard like an `xdg_popup` grab
 /// does (`KWin` leaves menus to the client's popup grab; these override-redirect windows have none).
+/// A press on one of them is never an outside press (see `press_dismisses_shell_start`).
 const SHELL_MENU_TITLES: [&str; 4] = [
     "FlameWM start",
     "FlameWM start flyout",
@@ -82,6 +87,22 @@ fn in_popup_tree(root: &WlSurface, focus: &WlSurface) -> bool {
     false
 }
 
+/// Whether a keyboard focus on a surface that is `being_removed` or already dead must move away.
+fn focus_is_stranded(alive: bool, being_removed: bool) -> bool {
+    !alive || being_removed
+}
+
+/// Ungrabs every popup of the chain topmost-first, each sending its `popup_done`. The root comes
+/// back once none remain, which ends the loop. Shared by a dismissal and a lock, which differ only
+/// in what they do with keyboard focus afterwards.
+fn ungrab_chain(mut state: PopupGrabState) {
+    while let Some(next) = state.grab.ungrab(PopupUngrabStrategy::Topmost) {
+        if next == state.root {
+            break;
+        }
+    }
+}
+
 impl State {
     /// Runs on every pointer button. An outside press dismisses the chain; a grab whose popups
     /// are all gone is released. The press itself is not consumed, so a titlebar drag or a click on
@@ -100,9 +121,6 @@ impl State {
         }
     }
 
-    /// Records a press that the shell must treat as an outside click on its Start surfaces. The
-    /// control loop drains the flag into one `TransientDismissRequested` signal; the press itself
-    /// is not consumed here.
     /// X11 title of the window owning `surface`. Override-redirect windows (the Start rail and
     /// flyout) live in `unmanaged`, not in the managed `x11` list, so both are searched.
     fn x11_title_for_surface(&self, surface: &WlSurface) -> Option<String> {
@@ -117,6 +135,9 @@ impl State {
             .map(smithay::xwayland::X11Surface::title)
     }
 
+    /// Records a press that the shell must treat as an outside click on its Start surfaces. The
+    /// control loop drains the flag into one `TransientDismissRequested` signal; the press itself
+    /// is not consumed here.
     pub(crate) fn note_shell_dismiss_press(&mut self, pressed: bool, focus: Option<&WlSurface>) {
         if !pressed {
             return;
@@ -138,18 +159,25 @@ impl State {
         }
     }
 
-    /// Dismisses the chain topmost-first. Each `Topmost` ungrab pops one popup and sends its
-    /// `popup_done`; the root comes back once none remain, which ends the loop.
+    /// Dismisses the chain topmost-first and hands keyboard focus back to the focused window.
     pub(crate) fn dismiss_popup_grab(&mut self) {
-        let Some(mut state) = self.popup_grab.take() else {
+        let Some(state) = self.popup_grab.take() else {
             return;
         };
-        while let Some(next) = state.grab.ungrab(PopupUngrabStrategy::Topmost) {
-            if next == state.root {
-                break;
-            }
-        }
+        ungrab_chain(state);
         self.restore_keyboard_focus();
+    }
+
+    /// Dismisses the chain when it hangs from `root`, which is being destroyed or hidden. A dead
+    /// root can never receive the key that would dismiss the menu, so the chain ends now.
+    pub(crate) fn dismiss_popup_grab_rooted_at(&mut self, root: &WlSurface) {
+        if self
+            .popup_grab
+            .as_ref()
+            .is_some_and(|grab| &grab.root == root)
+        {
+            self.dismiss_popup_grab();
+        }
     }
 
     /// Dismisses a popup grab whose root window is no longer on screen (minimised or moved to
@@ -178,12 +206,8 @@ impl State {
     /// gives it to the lock surface, and until then no client receives keys. Unlike
     /// `dismiss_popup_grab` it never refocuses a window, which would hand keys to an app mid-lock.
     pub(crate) fn dismiss_popup_grab_for_lock(&mut self) {
-        if let Some(mut state) = self.popup_grab.take() {
-            while let Some(next) = state.grab.ungrab(PopupUngrabStrategy::Topmost) {
-                if next == state.root {
-                    break;
-                }
-            }
+        if let Some(state) = self.popup_grab.take() {
+            ungrab_chain(state);
         }
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.unset_grab(self);
@@ -262,20 +286,19 @@ impl State {
         self.set_keyboard_focus_with_x11(surface, x11);
     }
 }
-fn focus_is_stranded(alive: bool, being_removed: bool) -> bool {
-    !alive || being_removed
-}
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        focus_is_stranded, menu_takes_keyboard, press_dismisses_grab, press_dismisses_shell_start,
+    };
+
     #[test]
     fn keyboard_focus_is_rehomed_from_a_dying_surface_only() {
-        assert!(super::focus_is_stranded(false, false));
-        assert!(super::focus_is_stranded(true, true));
-        assert!(!super::focus_is_stranded(true, false));
+        assert!(focus_is_stranded(false, false));
+        assert!(focus_is_stranded(true, true));
+        assert!(!focus_is_stranded(true, false));
     }
-
-    use super::{menu_takes_keyboard, press_dismisses_grab, press_dismisses_shell_start};
 
     #[test]
     fn outside_press_under_grab_dismisses() {
@@ -330,6 +353,35 @@ mod tests {
             false,
             Some("FlameWM panel")
         ));
+    }
+
+    /// A row press on the taskbar task menu or the desktop menu must not send the shell a dismiss:
+    /// the dismiss closes every transient, so the menu would close before its release activates
+    /// the row (issue #658). The check is by window title, so it does not depend on the output
+    /// the menu opened on.
+    #[test]
+    fn press_on_task_or_desktop_menu_row_keeps_shell_menus_open() {
+        assert!(!press_dismisses_shell_start(
+            true,
+            false,
+            Some("FlameWM task menu")
+        ));
+        assert!(!press_dismisses_shell_start(
+            true,
+            false,
+            Some("FlameWM desktop menu")
+        ));
+    }
+
+    #[test]
+    fn press_outside_every_shell_menu_still_dismisses() {
+        assert!(press_dismisses_shell_start(true, false, Some("Terminal")));
+        assert!(press_dismisses_shell_start(
+            true,
+            false,
+            Some("FlameWM launcher")
+        ));
+        assert!(press_dismisses_shell_start(true, false, None));
     }
 
     #[test]

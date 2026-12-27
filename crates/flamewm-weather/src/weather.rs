@@ -201,6 +201,21 @@ impl WeatherState {
             (Err(error), None) => Self::Error(error),
         }
     }
+
+    /// [`Self::finish_refresh`] for a fetch that may have been in flight while the settings
+    /// changed. A result that lands after the widget was turned off, or after the location was
+    /// cleared, must not resurrect a forecast: the state follows the current settings instead.
+    #[must_use]
+    pub fn finish_refresh_for(
+        self,
+        settings: &WeatherSettings,
+        result: Result<WeatherSnapshot, WeatherError>,
+    ) -> Self {
+        if !settings.enabled || settings.location.is_none() {
+            return self.begin_refresh(settings);
+        }
+        self.finish_refresh(result)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -768,6 +783,40 @@ mod tests {
         assert_eq!(
             WeatherState::Error(WeatherError::Transport).begin_refresh(&configured),
             WeatherState::Loading
+        );
+    }
+
+    #[test]
+    fn late_result_follows_current_settings() {
+        let configured = WeatherSettings {
+            enabled: true,
+            location: Some(berlin()),
+            units: TemperatureUnit::Celsius,
+        };
+        let turned_off = WeatherSettings {
+            enabled: false,
+            ..configured.clone()
+        };
+        let cleared = WeatherSettings {
+            location: None,
+            ..configured.clone()
+        };
+        let fetched = Ok(snapshot());
+        assert_eq!(
+            WeatherState::Loading.finish_refresh_for(&turned_off, fetched.clone()),
+            WeatherState::Disabled
+        );
+        assert_eq!(
+            WeatherState::Loading.finish_refresh_for(&cleared, fetched.clone()),
+            WeatherState::Unconfigured
+        );
+        assert_eq!(
+            WeatherState::Loading.finish_refresh_for(&configured, fetched.clone()),
+            WeatherState::Ready(snapshot())
+        );
+        assert_eq!(
+            WeatherState::Loading.finish_refresh_for(&configured, Err(WeatherError::Transport)),
+            WeatherState::Error(WeatherError::Transport)
         );
     }
 }

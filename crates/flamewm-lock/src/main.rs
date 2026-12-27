@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use flamewm_lock::instance::{Acquire, acquire};
-use flamewm_lock::{document, session, signals};
+use flamewm_lock::{document, pam, session, signals};
 
 fn main() -> ExitCode {
     #[cfg(feature = "wayland")]
@@ -106,6 +106,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Refuse after the instance lock and before any grab. Only the process holding the instance lock
+    // may refuse: a refusal from another process could clear the session flag over a live locker. Without
+    // a usable service file libpam takes the missing groups from the `other` rules, so a locked session
+    // could be left with no way to authenticate. The dedicated exit code tells the supervisor nothing
+    // was locked, so it ends instead of respawning; every other failure exits 1 and is respawned.
+    if !pam::service_configured() {
+        eprintln!(
+            "flamewm-lock: PAM service `{}` is missing, or lacks auth/account rules or an include, in /etc/pam.d or /usr/lib/pam.d; refusing to lock",
+            pam::SERVICE
+        );
+        return ExitCode::from(flamewm_session_core::LOCK_REFUSED_EXIT_CODE);
+    }
     let Some(username) = session::username() else {
         eprintln!("flamewm-lock: cannot determine the session user; not locking");
         return ExitCode::FAILURE;
@@ -228,10 +240,12 @@ fn present_wayland(username: &str) -> ExitCode {
                 .as_ref()
                 .ok_or_else(|| "lock template missing".to_string())?;
             let mut runtime = template.clone();
-            let background = document::background_image(settings, width, height);
+            let background = document::SharedBackground::from(document::background_image(
+                settings, width, height,
+            ));
             {
                 let mut access = UiDocumentView::from_runtime(&mut runtime, None);
-                document::apply_document(&mut access, settings, width, height, background)?;
+                document::apply_document(&mut access, settings, width, height, &background)?;
             }
             if base.sized.len() >= MAX_SIZED_DOCUMENTS {
                 base.sized.remove(0);

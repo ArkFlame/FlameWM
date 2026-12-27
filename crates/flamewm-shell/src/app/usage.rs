@@ -108,8 +108,7 @@ fn stamp_time(meta: &std::fs::Metadata) -> Option<SystemTime> {
 }
 
 /// Stats each file once; the change time and length are the only things read on a cache check,
-/// never the contents. Runs on the probe worker: one `metadata` call per credential file (at
-/// most two).
+/// never the contents. One `metadata` call per credential file (at most two).
 fn probe_key(
     providers: &[UsageProvider],
     files: Vec<PathBuf>,
@@ -138,18 +137,10 @@ fn probe_key(
     }
 }
 
-/// Widget visibility, re-probed when the key changed, the backstop expired, or `force` is set (a
-/// settings change). A hit reads no credential contents; a miss runs the same probe as before and
-/// stores its result. The first call has no cache entry, so it always probes.
-fn probe_widget_visible_cached(
-    providers: &[UsageProvider],
-    now: Instant,
-    force: bool,
-    cancellation: &UsageCancellation,
-) -> bool {
-    if cancellation.is_cancelled() {
-        return false;
-    }
+/// The probe key the widget probe would take now: the credential paths for `providers` (or the
+/// fixture file), each stat taken here, and the Command Code env presence.
+#[must_use]
+fn current_probe_key(providers: &[UsageProvider], cancellation: &UsageCancellation) -> ProbeKey {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
     let codex_home = std::env::var("CODEX_HOME").ok();
@@ -166,15 +157,42 @@ fn probe_widget_visible_cached(
     );
     let command_code_token =
         commandcode_token(std::env::var("COMMAND_CODE_API_KEY").ok().as_deref()).is_some();
-    let key = probe_key(providers, files, command_code_token, cancellation);
-    let mut slot = PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    probe_key(providers, files, command_code_token, cancellation)
+}
+
+/// Visibility from the probe cache, answered on the UI thread with no worker: the key takes two
+/// `metadata` calls, and the answer is served only when it matches and the backstop has not
+/// expired. `None` means a worker probe is needed.
+#[must_use]
+fn cached_widget_visible(providers: &[UsageProvider], now: Instant) -> Option<bool> {
+    let key = current_probe_key(providers, &UsageCancellation::default());
+    let slot = PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    cached_visibility(slot.as_ref(), &key, now)
+}
+
+/// Widget visibility, re-probed when the key changed, the backstop expired, or `force` is set (a
+/// settings change). A hit reads no credential contents; a miss runs the same probe as before and
+/// stores its result. The first call has no cache entry, so it always probes.
+fn probe_widget_visible_cached(
+    providers: &[UsageProvider],
+    now: Instant,
+    force: bool,
+    cancellation: &UsageCancellation,
+) -> bool {
+    if cancellation.is_cancelled() {
+        return false;
+    }
+    let key = current_probe_key(providers, cancellation);
     if !force {
+        let slot = PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(visible) = cached_visibility(slot.as_ref(), &key, now) {
             return visible;
         }
     }
+    // The cache lock is not held across the probe's file reads.
     let visible = flamewm_shell::usage_host::probe_widget_visible(providers, cancellation);
     if !cancellation.is_cancelled() {
+        let mut slot = PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         *slot = Some(ProbeCache {
             key,
             at: now,
@@ -240,8 +258,9 @@ pub(super) const fn usage_probe_period(game_active: bool) -> Duration {
     }
 }
 
-/// Next credentials-probe deadline. Armed only while the widget is visible: a hidden widget has
-/// nothing to refresh, and a settings change re-probes on the next tick without any timer.
+/// Next credentials-probe deadline. Armed only while the widget is visible: a hidden widget gets no
+/// timer and re-probes at the backstop on whichever tick runs next. A settings change re-probes on
+/// the next tick without any timer.
 #[must_use]
 pub(super) fn usage_probe_deadline(
     probed_at: Option<Instant>,
@@ -295,6 +314,7 @@ fn reproject_due(projected_at: Option<Instant>, now: Instant) -> bool {
 impl ShellLoop {
     /// Invalidate work on snapshot acceptance, even if re-enabled before the next tick.
     pub(super) fn disable_usage(&mut self) {
+        // Cancels the widget probe only. The in-flight fetch is cancelled by `self.usage.disable()`.
         if let Some(cancellation) = self.usage_cancellation.take() {
             cancellation.cancel();
         }
@@ -363,18 +383,13 @@ impl ShellLoop {
         // Credentials are read only by a fetch, and a fetch starts only while the popup is open and
         // the taskbar usage item is on. A hidden item keeps the network and credential reads off.
         let item_visible =
-            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
+            crate::entry::settings_projection::taskbar_usage_item(self.settings_cache.as_ref());
         self.usage
             .set_needed(self.surfaces.is_usage_open() && item_visible);
-        let cancellation = &mut self.usage_cancellation;
-        let changed = self.usage.tick(now, |providers| {
-            flamewm_shell::usage_host::spawn_usage_fetch(
-                providers,
-                wake.waker(),
-                cancellation
-                    .get_or_insert_with(UsageCancellation::default)
-                    .clone(),
-            )
+        // The host hands each fetch its own token, cancelled when that fetch is dropped. It is never
+        // the widget probe's token: a cancelled probe reports "hidden".
+        let changed = self.usage.tick(now, |providers, cancellation| {
+            flamewm_shell::usage_host::spawn_usage_fetch(providers, wake.waker(), cancellation)
         });
         if !self.surfaces.is_usage_open() {
             self.usage_projected_at = None;
@@ -415,16 +430,19 @@ impl ShellLoop {
             return None;
         }
         let visible = self.usage_probed_at.is_some()
-            && crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
+            && crate::entry::settings_projection::taskbar_usage_item(self.settings_cache.as_ref());
         let period = usage_probe_period(self.game_mode.active());
         usage_probe_deadline(self.usage_probed_at, visible, period)
     }
 
     /// Credentials probe for the tray widget: local file reads only, run when forced (a provider
-    /// or taskbar-item change; an interval-only change is not) and every `usage_probe_period`. A
-    /// changed result reprojects the panel tray at once. While the taskbar usage item is off
-    /// there is no probe at all; turning it on forces one, so the first tick after it probes at
-    /// once and the deadline re-arms from that probe.
+    /// or taskbar-item change; an interval-only change is not) and otherwise every
+    /// `usage_probe_period` (the backstop while hidden). A period that comes due is answered
+    /// inline from the probe cache when the credential stats still match, with no worker; only a
+    /// miss, a forced probe, or an expired backstop starts a worker. A changed result reprojects
+    /// the panel tray at once. While the taskbar usage item is off there is no probe at all;
+    /// turning it on forces one, so the first tick after it probes at once and the deadline
+    /// re-arms from that probe.
     fn probe_usage_widget(&mut self, runtime: &mut SurfaceRuntime, now: Instant, forced: bool) {
         // Apply a finished probe first. The worker sends its result before the wake, so it is queued.
         let mut dropped_stale = false;
@@ -488,10 +506,10 @@ impl ShellLoop {
         // applies visibility off.
         let item_enabled =
             crate::entry::settings_projection::usage_item_enabled(self.settings_cache.as_ref());
-        // A hidden widget (no login found) re-probes at the cache backstop: the probe cache already
-        // serves that result for this long, so a shorter period only spawns workers that return it.
+        // A hidden widget (no login found) re-probes at the cache backstop, not the probe interval,
+        // so a login that appears while hidden is noticed within one backstop.
         let shown =
-            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).usage;
+            crate::entry::settings_projection::taskbar_usage_item(self.settings_cache.as_ref());
         let period = if shown {
             usage_probe_period(self.game_mode.active())
         } else {
@@ -504,8 +522,16 @@ impl ShellLoop {
             return;
         }
         self.usage_probed_at = Some(now);
+        // An unforced probe whose credential stats match the cache is answered here, with no worker.
+        // A forced probe always re-reads the credentials on the worker.
+        if !forced {
+            if let Some(visible) = cached_widget_visible(&self.usage.enabled, now) {
+                self.apply_usage_widget_visible(runtime, visible);
+                return;
+            }
+        }
         let providers = self.usage.enabled.clone();
-        // Credential stats and reads run on a worker; the UI thread only applies the answer.
+        // A cache miss reads the credentials on a worker; the UI thread only applies the answer.
         let waker = self.result_wake.waker();
         let cancellation = self
             .usage_cancellation

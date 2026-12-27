@@ -348,10 +348,10 @@ fn edge_resize_moves_the_shared_seam_and_refuses_a_collapsed_tile() {
     model.configure(false, 0);
     model.add(1, floating, 0);
     model.add(2, floating, 0);
-    model.snap_to(1, SnapTarget::LeftHalf, WORK, floating);
-    model.snap_to(2, SnapTarget::RightHalf, WORK, floating);
+    model.snap_to(1, SnapTarget::LeftHalf, WORK, floating, (0, 0));
+    model.snap_to(2, SnapTarget::RightHalf, WORK, floating, (0, 0));
     assert_eq!(
-        model.resize_snapped_edge(1, Direction::Right, 100, WORK),
+        model.resize_snapped_edge(1, Direction::Right, 100, WORK, |_| (0, 0)),
         Some(2)
     );
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(0, 0, 600, 700));
@@ -362,20 +362,20 @@ fn edge_resize_moves_the_shared_seam_and_refuses_a_collapsed_tile() {
     );
     // The right tile moving its left edge left hands the same seam back.
     assert_eq!(
-        model.resize_snapped_edge(2, Direction::Left, 100, WORK),
+        model.resize_snapped_edge(2, Direction::Left, 100, WORK, |_| (0, 0)),
         Some(1)
     );
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(0, 0, 500, 700));
     // Pushing the seam past the 120 px minimum on the right tile is refused.
     assert_eq!(
-        model.resize_snapped_edge(1, Direction::Right, 400, WORK),
+        model.resize_snapped_edge(1, Direction::Right, 400, WORK, |_| (0, 0)),
         None
     );
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(0, 0, 500, 700));
     // A floating window has no snapped seam to move.
     model.add(3, floating, 0);
     assert_eq!(
-        model.resize_snapped_edge(3, Direction::Right, 100, WORK),
+        model.resize_snapped_edge(3, Direction::Right, 100, WORK, |_| (0, 0)),
         None
     );
 }
@@ -391,13 +391,13 @@ fn edge_resize_after_a_work_area_change_uses_the_new_tiles() {
     model.configure(false, 0);
     model.add(1, floating, 0);
     model.add(2, floating, 0);
-    model.snap_to(1, SnapTarget::LeftHalf, WORK, floating);
-    model.snap_to(2, SnapTarget::RightHalf, WORK, floating);
+    model.snap_to(1, SnapTarget::LeftHalf, WORK, floating, (0, 0));
+    model.snap_to(2, SnapTarget::RightHalf, WORK, floating, (0, 0));
     model.refit_output(1, bigger);
     model.refit_output(2, bigger);
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(0, 0, 600, 800));
     assert_eq!(
-        model.resize_snapped_edge(1, Direction::Right, 100, bigger),
+        model.resize_snapped_edge(1, Direction::Right, 100, bigger, |_| (0, 0)),
         Some(2)
     );
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(0, 0, 700, 800));
@@ -414,10 +414,10 @@ fn edge_resize_never_moves_a_tile_on_another_output() {
     model.configure(false, 0);
     model.add(1, floating, 0);
     model.add(2, floating, 0);
-    model.snap_to(1, SnapTarget::RightHalf, WORK, floating);
-    model.snap_to(2, SnapTarget::LeftHalf, output_b, floating);
+    model.snap_to(1, SnapTarget::RightHalf, WORK, floating, (0, 0));
+    model.snap_to(2, SnapTarget::LeftHalf, output_b, floating, (0, 0));
     assert_eq!(
-        model.resize_snapped_edge(1, Direction::Right, 100, WORK),
+        model.resize_snapped_edge(1, Direction::Right, 100, WORK, |_| (0, 0)),
         None
     );
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(500, 0, 500, 700));
@@ -444,7 +444,7 @@ fn snapped_modes_commit_every_shared_edge_and_corner_target() {
         let mut model = WindowModel::new(1);
         model.configure(true, 0);
         model.add(1, floating, 0);
-        model.snap_to(1, target, WORK, floating);
+        model.snap_to(1, target, WORK, floating, (0, 0));
         let window = model.get(1).unwrap();
         assert_eq!(window.mode, Mode::Snapped(target));
         assert_eq!(window.frame(), expected_frame, "{target:?}");
@@ -471,9 +471,9 @@ fn snap_preview_and_commit_share_margin_and_titlebar_conversion() {
     model.configure(true, 2);
     model.add(1, floating, 0);
     let preview = model
-        .snap_client_geometry(1, SnapTarget::LeftHalf, work)
+        .snap_client_geometry(1, SnapTarget::LeftHalf, work, (0, 0))
         .unwrap();
-    model.snap_to(1, SnapTarget::LeftHalf, work, floating);
+    model.snap_to(1, SnapTarget::LeftHalf, work, floating, (0, 0));
     let window = model.get(1).unwrap();
     assert_eq!(window.rect, preview);
     assert_eq!(window.frame(), Rect::new(2, 2, 497, 696));
@@ -482,7 +482,7 @@ fn snap_preview_and_commit_share_margin_and_titlebar_conversion() {
     assert_eq!(window.restore, floating);
 
     model.configure(false, 2);
-    model.snap_to(1, SnapTarget::BottomRightQuarter, work, floating);
+    model.snap_to(1, SnapTarget::BottomRightQuarter, work, floating, (0, 0));
     assert_eq!(model.get(1).unwrap().frame(), Rect::new(501, 351, 497, 347));
     assert_eq!(model.get(1).unwrap().rect, model.get(1).unwrap().frame());
 
@@ -490,7 +490,7 @@ fn snap_preview_and_commit_share_margin_and_titlebar_conversion() {
     model.configure(true, 2);
     model.add(1, floating, 0);
     let preview = model
-        .snap_client_geometry(1, SnapTarget::Maximize, work)
+        .snap_client_geometry(1, SnapTarget::Maximize, work, (0, 0))
         .unwrap();
     model.maximize_to(1, work, floating);
     assert_eq!(model.get(1).unwrap().rect, preview);

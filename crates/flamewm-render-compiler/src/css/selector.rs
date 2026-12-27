@@ -333,3 +333,44 @@ pub(crate) fn class_rule(
         order,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::html::parse_html;
+
+    fn node_with_class(html: &ParsedHtml, class: &str) -> usize {
+        html.nodes
+            .iter()
+            .position(|node| node.attrs.get("class").map(String::as_str) == Some(class))
+            .expect("fixture element")
+    }
+
+    #[test]
+    fn descendant_step_backtracks_when_a_child_step_needs_a_farther_ancestor() {
+        // `.a > .b .c`: the nearest `.b` is under another `.b`, not under `.a`. The match must use
+        // the outer `.b`, which a nearest-ancestor-only search would miss.
+        let html = parse_html(
+            "<body><div class='a'><div class='b'><div class='b'><div class='c'></div></div></div></div></body>",
+        )
+        .unwrap();
+        let selector = parse_selector(".a > .b .c").unwrap();
+        assert!(selector.matches(&html, node_with_class(&html, "c")));
+    }
+
+    #[test]
+    fn child_chain_that_nothing_satisfies_does_not_match() {
+        let html = parse_html(
+            "<body><div class='x'><div class='b'><div class='c'></div></div></div></body>",
+        )
+        .unwrap();
+        let selector = parse_selector(".a > .b .c").unwrap();
+        assert!(!selector.matches(&html, node_with_class(&html, "c")));
+    }
+
+    #[test]
+    fn two_different_pseudo_states_in_one_compound_are_rejected() {
+        assert!(parse_selector("button:hover:active").is_err());
+        assert!(parse_selector("button:focus:focus-visible").is_ok());
+    }
+}

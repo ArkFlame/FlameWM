@@ -82,6 +82,7 @@ fn all_activated_move_origins_can_snap_and_restore_layout_geometry() {
                 SnapTarget::LeftHalf,
                 Rect::new(0, 0, 1000, 700),
                 floating,
+                (0, 0),
             );
         }
         let managed = model.get(1).unwrap().clone();
@@ -175,7 +176,7 @@ fn floating_move_snap_preserves_the_final_free_move_as_restore() {
     let work = Rect::new(0, 0, 1000, 700);
     let mut model = WindowModel::new(1);
     model.add(1, start, 0);
-    commit_move_snap(&mut model, 1, SnapTarget::Maximize, work, candidate);
+    commit_move_snap(&mut model, 1, SnapTarget::Maximize, work, candidate, (0, 0));
 
     let maximized = model.get(1).unwrap();
     assert_eq!(maximized.mode, Mode::Maximized);
@@ -278,7 +279,7 @@ fn activated_fullscreen_move_snaps_using_saved_floating_geometry() {
     assert_eq!(target, SnapTarget::BottomLeftQuarter);
     assert_eq!((candidate.w, candidate.h), (floating.w, floating.h));
 
-    model.snap_to(1, target, work, candidate);
+    model.snap_to(1, target, work, candidate, (0, 0));
     let snapped = model.get(1).unwrap();
     assert_eq!(snapped.mode, Mode::Snapped(target));
     assert_eq!(snapped.restore, candidate);

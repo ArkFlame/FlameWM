@@ -48,6 +48,13 @@ impl SurfaceController {
                         unsafe { event.xconfigure.height }.max(0) as u32,
                     ));
                 }
+                // A republished device scale changes every logical-to-device conversion: re-read the
+                // cache now, and report the root (device px, as a configure would) so relayouts run.
+                if unsafe { crate::device_scale::is_scale_event(self.display, &event) } {
+                    self.refresh_device_scale();
+                    self.root_geometry_changed =
+                        Some(crate::app::display_extent(self.display, self.screen));
+                }
                 let child = unsafe { event.xmap.window };
                 self.root_changed |=
                     is_foreign_root_child_change(kind, self.windows.contains_key(&child));

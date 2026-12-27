@@ -38,6 +38,9 @@ pub fn button_focus_ring(focus: Option<usize>) -> [bool; BUTTON_IDS.len()] {
 
 /// Longest typed value. A PIN is at most 16 characters; a passkey is at most six digits.
 pub const MAX_TYPED_CHARS: usize = 16;
+/// Bytes that hold `MAX_TYPED_CHARS` characters at their widest. The typed buffer is sized to this
+/// once, so typing never reallocates: a reallocation would leave the old digits in freed memory.
+const TYPED_BYTES: usize = MAX_TYPED_CHARS * 4;
 
 /// What the card shows: the oldest decision request, else the display notice.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,13 +73,25 @@ pub struct BluetoothDialog {
     state: PairingState,
 }
 
+impl Drop for BluetoothDialog {
+    fn drop(&mut self) {
+        self.wipe_typed();
+    }
+}
+
 impl BluetoothDialog {
+    /// Empties the typed value and overwrites its bytes. `String::clear` would leave the PIN in the
+    /// buffer until something else reused it.
+    fn wipe_typed(&mut self) {
+        flamewm_api::system::wipe_secret_string(&mut self.typed);
+    }
+
     /// Keeps the typed text with its prompt: any other prompt id, or a notice (`None`), clears it
     /// and returns focus to the field.
     pub fn follow(&mut self, id: Option<u64>) {
         if id != self.active {
             self.active = id;
-            self.typed.clear();
+            self.wipe_typed();
             self.error = None;
             self.focus = None;
         }
@@ -84,7 +99,7 @@ impl BluetoothDialog {
 
     pub fn set_state(&mut self, state: PairingState) {
         if self.state != state {
-            self.typed.clear();
+            self.wipe_typed();
             self.error = None;
             self.focus = None;
             self.state = state;
@@ -94,6 +109,12 @@ impl BluetoothDialog {
     #[must_use]
     pub fn state(&self) -> &PairingState {
         &self.state
+    }
+
+    /// Id of the prompt the card shows. `None` for a notice, a cancel, or no card.
+    #[must_use]
+    pub fn shown_prompt(&self) -> Option<u64> {
+        self.active
     }
 
     #[must_use]
@@ -117,6 +138,13 @@ impl BluetoothDialog {
 
     /// Appends printable text, up to `MAX_TYPED_CHARS`.
     pub fn input(&mut self, text: &str) {
+        if self.typed.capacity() < TYPED_BYTES {
+            // Moved once into a buffer that holds every allowed character; the old one is wiped.
+            let mut reserved = String::with_capacity(TYPED_BYTES);
+            reserved.push_str(&self.typed);
+            self.wipe_typed();
+            self.typed = reserved;
+        }
         for ch in text.chars().filter(|ch| !ch.is_control()) {
             if self.typed.chars().count() >= MAX_TYPED_CHARS {
                 break;
@@ -126,7 +154,15 @@ impl BluetoothDialog {
     }
 
     pub fn backspace(&mut self) {
-        self.typed.pop();
+        if self.typed.pop().is_none() {
+            return;
+        }
+        // `pop` leaves the removed digit in the spare capacity: copy the rest into a fresh buffer,
+        // then wipe the old one, spare bytes included.
+        let mut kept = String::with_capacity(TYPED_BYTES);
+        kept.push_str(&self.typed);
+        self.wipe_typed();
+        self.typed = kept;
     }
 
     /// The decision for an accept press. An invalid typed value keeps the prompt open and sets the

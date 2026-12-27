@@ -200,9 +200,18 @@ impl<C: Connection> Wm<'_, C> {
         self.publish_client_list()
     }
 
-    pub(super) fn publish_client_list(&mut self) -> Result<(), ReplyError> {
+    /// The root window's child list: the server's bottom-to-top stacking order. Each call is one
+    /// counted round trip, so the workspace counters show how often a turn asks for it.
+    pub(super) fn query_root_tree(
+        &self,
+    ) -> Result<x11rb::protocol::xproto::QueryTreeReply, ReplyError> {
         workspace_counters().query_tree.increment();
         let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+        Ok(tree)
+    }
+
+    pub(super) fn publish_client_list(&mut self) -> Result<(), ReplyError> {
+        let tree = self.query_root_tree()?;
         self.publish_client_list_from_tree(Some(&tree))
     }
 
@@ -215,8 +224,7 @@ impl<C: Connection> Wm<'_, C> {
         // The root tree is the server's authoritative bottom-to-top order.  HashMap iteration
         // cannot represent stacking and made _NET_CLIENT_LIST_STACKING observably false.
         let owned = if tree.is_none() {
-            workspace_counters().query_tree.increment();
-            Some(self.conn.query_tree(self.screen().root)?.reply()?)
+            Some(self.query_root_tree()?)
         } else {
             None
         };

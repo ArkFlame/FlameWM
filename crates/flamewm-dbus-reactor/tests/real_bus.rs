@@ -7,7 +7,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
+use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dbus::strings::ErrorName;
@@ -38,10 +40,62 @@ struct Daemon {
     address: String,
 }
 
+/// The default-context policy of `/usr/share/dbus-1/system.conf`, copied for a private daemon. The
+/// session default allows method calls to every destination, this connection included, so only this
+/// policy shows a method-call wake being refused. Signals stay allowed under it.
+fn system_policy_config(tmpdir: &str) -> String {
+    format!(
+        r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>system</type>
+  <auth>EXTERNAL</auth>
+  <listen>unix:tmpdir={tmpdir}</listen>
+  <policy context="default">
+    <allow user="*"/>
+    <deny own="*"/>
+    <deny send_type="method_call"/>
+    <allow send_type="signal"/>
+    <allow send_requested_reply="true" send_type="method_return"/>
+    <allow send_requested_reply="true" send_type="error"/>
+    <allow receive_type="method_call"/>
+    <allow receive_type="method_return"/>
+    <allow receive_type="error"/>
+    <allow receive_type="signal"/>
+    <allow send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus"/>
+    <allow send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus.Introspectable"/>
+    <allow send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus.Properties"/>
+    <allow send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus.Containers1"/>
+  </policy>
+</busconfig>
+"#
+    )
+}
+
 impl Daemon {
     fn start() -> Self {
+        Self::spawn(&["--session"])
+    }
+
+    /// A private daemon under [`system_policy_config`]. The config file lives in the test target
+    /// directory, which cargo owns and cleans.
+    fn start_system_policy() -> Self {
+        static CONFIGS: AtomicUsize = AtomicUsize::new(0);
+        let tmpdir = env!("CARGO_TARGET_TMPDIR");
+        let config = Path::new(tmpdir).join(format!(
+            "system-policy-{}-{}.conf",
+            std::process::id(),
+            CONFIGS.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&config, system_policy_config(tmpdir)).expect("write system-policy config");
+        let flag = format!("--config-file={}", config.display());
+        Self::spawn(&[flag.as_str()])
+    }
+
+    fn spawn(selection: &[&str]) -> Self {
         let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
+            .args(selection)
+            .args(["--nofork", "--print-address"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -425,6 +479,34 @@ fn bounded_dispatch_drains_a_queue_in_slices() {
         turns >= QUEUED.div_ceil(MAX_DISPATCH_PER_TURN),
         "{QUEUED} messages in {turns} turns is not sliced by the bound"
     );
+}
+
+/// The post-call wake must reach our own pump as a signal and be consumed there. Before the wake was
+/// a signal, the bus denied it on a default-policy bus and the denial came back as an `AccessDenied`
+/// error the handler saw. The bus handles one connection's messages in order, so the first wake is
+/// queued ahead of the second call's reply: any denial is already in the queue when the second call
+/// returns.
+#[test]
+fn post_call_wake_is_consumed_without_reaching_the_handler() {
+    let daemon = Daemon::start_system_policy();
+    let pump = BusPump::connect_address(&daemon.address).expect("connects");
+    // `watch()` makes the pump fd-driven, which is what arms the post-call wake.
+    let _ = pump.watch();
+    let get_id =
+        || Message::new_method_call(DBUS_NAME, DBUS_PATH, DBUS_NAME, "GetId").expect("valid call");
+    pump.call(get_id(), Duration::from_secs(5))
+        .expect("first call");
+    pump.call(get_id(), Duration::from_secs(5))
+        .expect("second call");
+    let mut errors = 0;
+    pump.on_ready(|message| {
+        if message.msg_type() == MessageType::Error {
+            errors += 1;
+        }
+        MessageDisposition::Handled
+    })
+    .expect("dispatch queued messages");
+    assert_eq!(errors, 0, "the reactor's own wake produced a bus error");
 }
 
 #[test]

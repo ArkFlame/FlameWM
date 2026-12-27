@@ -346,18 +346,26 @@ impl MprisProvider {
         self.changed_pending = true;
     }
 
-    /// Time until the next reconnect attempt or pending match-call expiry. `None` while connected
-    /// with no pending acknowledgment, or when `start()` was never requested. The WM arms this as
-    /// a reactor wake and calls [`Self::reconcile`] when it fires.
+    /// Time until the next reconnect attempt, pending match-call expiry, or player-slot expiry
+    /// (a Properties request unanswered for [`PENDING_PLAYER_TIMEOUT`]). `None` when none is armed:
+    /// connected with nothing pending, or `start()` was never requested. The WM arms this as a
+    /// reactor wake and calls [`Self::reconcile`] when it fires, which sweeps the expired slots.
     #[must_use]
     pub fn next_retry_in(&self, now: Instant) -> Option<Duration> {
-        if let Some(deadline) = self.pump.as_ref().and_then(BusPump::next_match_deadline) {
-            return Some(deadline.saturating_duration_since(now));
-        }
-        if self.pump.is_some() {
-            return None;
-        }
-        self.retry_at.map(|at| at.saturating_duration_since(now))
+        let Some(pump) = self.pump.as_ref() else {
+            return self.retry_at.map(|at| at.saturating_duration_since(now));
+        };
+        let slot_expiry = self
+            .pending_players
+            .values()
+            .filter_map(|pending| pending.since)
+            .min()
+            .map(|since| since + PENDING_PLAYER_TIMEOUT);
+        pump.next_match_deadline()
+            .into_iter()
+            .chain(slot_expiry)
+            .min()
+            .map(|at| at.saturating_duration_since(now))
     }
 
     #[must_use]

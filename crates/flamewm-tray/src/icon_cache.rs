@@ -13,6 +13,9 @@ use crate::item::IconPixmap;
 pub const ICON_CACHE_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 
 const ENTRY_OVERHEAD_BYTES: usize = 64;
+/// Hard cap on retained icons, whatever their size. Map and recency-index nodes cost memory the
+/// byte budget does not count, so a flood of tiny icons must not grow the cache by count alone.
+const MAX_ENTRIES: usize = 1024;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -23,7 +26,7 @@ pub struct IconCacheKey {
     pub width: u32,
     /// Pixel height of the pixmap.
     pub height: u32,
-    /// FNV-1a fingerprint of the unchanged ARGB bytes.
+    /// FNV-1a-style fingerprint (8-byte words, then tail bytes) of the unchanged ARGB bytes.
     pub fingerprint: u64,
 }
 
@@ -31,8 +34,17 @@ impl IconCacheKey {
     /// Computes the key without taking ownership of the buffer.
     #[must_use]
     pub fn for_pixmap(pixmap: &IconPixmap) -> Self {
+        // FNV-1a over 8-byte words, then the byte tail: one multiply per word instead of per byte,
+        // since every GetAll that re-sends an icon hashes all of its bytes. Each step is a bijection
+        // of the running state for a fixed input, so buffers differing in one word or tail byte
+        // always get different fingerprints.
+        let (words, tail) = pixmap.argb.as_chunks::<8>();
         let mut fingerprint = FNV_OFFSET;
-        for byte in &pixmap.argb {
+        for word in words {
+            fingerprint ^= u64::from_le_bytes(*word);
+            fingerprint = fingerprint.wrapping_mul(FNV_PRIME);
+        }
+        for byte in tail {
             fingerprint ^= u64::from(*byte);
             fingerprint = fingerprint.wrapping_mul(FNV_PRIME);
         }
@@ -48,8 +60,9 @@ fn entry_cost(pixmap: &IconPixmap) -> usize {
     pixmap.argb.len().saturating_add(ENTRY_OVERHEAD_BYTES)
 }
 
-/// Byte-bounded LRU of decoded icons. An entry larger than the whole budget is not
-/// retained; the caller still receives its key so it can render the pixmap it owns.
+/// Byte- and count-bounded LRU of decoded icons. An entry larger than the whole budget is not
+/// retained; the caller still receives its key so it can render the pixmap it owns. Keys in the
+/// caller's `pinned` set are never evicted: an admission that cannot fit beside them is refused.
 #[derive(Debug)]
 pub struct IconCache {
     entries: HashMap<IconCacheKey, Slot>,
@@ -135,21 +148,30 @@ impl IconCache {
         self.entries.get(key).map(|slot| &slot.pixmap)
     }
 
-    /// Retains `pixmap` under its content key, evicting least-recently-used entries until it fits.
-    /// Returns `None` when the entry is empty or larger than the whole budget; callers keep and
-    /// render their own copy in that case, so admission never changes visible pixels.
-    pub fn insert(&mut self, pixmap: IconPixmap) -> Option<IconCacheKey> {
+    /// Retains `pixmap` under its content key, evicting least-recently-used entries outside
+    /// `pinned` until it fits. Returns `None` when the entry is empty, larger than the whole
+    /// budget, or cannot fit beside the pinned entries; callers keep and render their own copy in
+    /// that case, so admission never changes visible pixels.
+    pub fn insert(
+        &mut self,
+        pixmap: IconPixmap,
+        pinned: &BTreeSet<IconCacheKey>,
+    ) -> Option<IconCacheKey> {
         if pixmap.argb.is_empty() {
             return None;
         }
         let key = IconCacheKey::for_pixmap(&pixmap);
-        self.store(key, pixmap)
+        self.store(key, pixmap, pinned)
     }
 
     /// Same retention rule as [`IconCache::insert`], but borrows the pixmap. A key that is
     /// already retained only refreshes its recency, so the watcher's repeated property replies
     /// cost one fingerprint and no buffer copy. The buffer is cloned only on a miss.
-    pub fn admit(&mut self, pixmap: &IconPixmap) -> Option<IconCacheKey> {
+    pub fn admit(
+        &mut self,
+        pixmap: &IconPixmap,
+        pinned: &BTreeSet<IconCacheKey>,
+    ) -> Option<IconCacheKey> {
         if pixmap.argb.is_empty() {
             return None;
         }
@@ -158,14 +180,18 @@ impl IconCache {
             self.bump(&key);
             return Some(key);
         }
-        self.store(key, pixmap.clone())
+        self.store(key, pixmap.clone(), pinned)
     }
 
     /// Takes ownership of `pixmap`, retaining it on a miss without a second buffer copy, and
     /// always returns its content key. A hit only refreshes recency and drops the moved buffer.
     /// Unlike [`IconCache::admit`], the key is returned even when the entry is not retained, so a
     /// caller that already decoded the bytes can still record the key in its item snapshot.
-    pub fn admit_owned(&mut self, pixmap: IconPixmap) -> IconCacheKey {
+    pub fn admit_owned(
+        &mut self,
+        pixmap: IconPixmap,
+        pinned: &BTreeSet<IconCacheKey>,
+    ) -> IconCacheKey {
         let key = IconCacheKey::for_pixmap(&pixmap);
         if pixmap.argb.is_empty() {
             return key;
@@ -173,32 +199,60 @@ impl IconCache {
         if self.entries.contains_key(&key) {
             self.bump(&key);
         } else {
-            let _ = self.store(key, pixmap);
+            let _ = self.store(key, pixmap, pinned);
         }
         key
     }
 
-    fn store(&mut self, key: IconCacheKey, pixmap: IconPixmap) -> Option<IconCacheKey> {
+    fn store(
+        &mut self,
+        key: IconCacheKey,
+        pixmap: IconPixmap,
+        pinned: &BTreeSet<IconCacheKey>,
+    ) -> Option<IconCacheKey> {
         let cost = entry_cost(&pixmap);
         if cost > self.budget {
             return None;
         }
-        if let Some(old) = self.remove_slot(&key) {
-            self.bytes = self.bytes.saturating_sub(entry_cost(&old));
+        // Pinned entries cannot be reclaimed, so refuse before evicting anything when they leave
+        // no room. Past this check, evicting every unpinned entry always makes the new one fit.
+        let (pinned_bytes, pinned_count) = self.pinned_usage(pinned, &key);
+        if pinned_bytes.saturating_add(cost) > self.budget || pinned_count >= MAX_ENTRIES {
+            return None;
         }
-        while self.bytes.saturating_add(cost) > self.budget {
-            let Some((_, victim)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some(slot) = self.entries.remove(&victim) {
-                self.bytes = self.bytes.saturating_sub(entry_cost(&slot.pixmap));
-            }
+        let _ = self.take(&key);
+        while self.bytes.saturating_add(cost) > self.budget || self.entries.len() >= MAX_ENTRIES {
+            let victim = self.least_recent_unpinned(pinned)?;
+            let _ = self.take(&victim);
         }
         let stamp = self.next_stamp();
         self.order.insert(stamp, key);
         self.entries.insert(key, Slot { pixmap, stamp });
         self.bytes = self.bytes.saturating_add(cost);
         Some(key)
+    }
+
+    /// Bytes and entry count held by the retained keys of `pinned`, not counting `except`.
+    fn pinned_usage(
+        &self,
+        pinned: &BTreeSet<IconCacheKey>,
+        except: &IconCacheKey,
+    ) -> (usize, usize) {
+        pinned
+            .iter()
+            .filter(|key| *key != except)
+            .filter_map(|key| self.entries.get(key))
+            .fold((0, 0), |(bytes, count), slot| {
+                (bytes.saturating_add(entry_cost(&slot.pixmap)), count + 1)
+            })
+    }
+
+    /// The least-recently-used retained key that is not pinned, if any.
+    fn least_recent_unpinned(&self, pinned: &BTreeSet<IconCacheKey>) -> Option<IconCacheKey> {
+        self.order
+            .values()
+            .find(|key| !pinned.contains(*key))
+            .copied()
     }
 
     /// Removes a retained icon and returns its bytes to the caller.
@@ -285,13 +339,48 @@ mod tests {
     }
 
     #[test]
+    fn key_separates_single_byte_changes_in_words_and_tail() {
+        // 3x3 ARGB is 36 bytes: four full 8-byte words followed by a 4-byte tail.
+        let base = IconPixmap {
+            width: 3,
+            height: 3,
+            argb: (0..36).collect(),
+        };
+        let key = IconCacheKey::for_pixmap(&base);
+        for index in 0..36 {
+            let mut changed = base.clone();
+            changed.argb[index] ^= 0x5a;
+            assert_ne!(IconCacheKey::for_pixmap(&changed), key, "byte {index}");
+        }
+    }
+
+    fn unpinned() -> BTreeSet<IconCacheKey> {
+        BTreeSet::new()
+    }
+
+    /// A 1x1 icon whose ARGB bytes are unique per `index`, so each one is a distinct entry.
+    fn indexed_pixmap(index: u32) -> IconPixmap {
+        IconPixmap {
+            width: 1,
+            height: 1,
+            argb: index.to_le_bytes().to_vec(),
+        }
+    }
+
+    #[test]
     fn byte_budget_evicts_least_recently_used() {
         // A 1x1 icon costs 4 ARGB bytes + 64 overhead = 68 bytes.
         let mut cache = IconCache::with_budget(68 * 2);
-        let first = cache.insert(pixmap(1, 1, 1)).expect("first retained");
-        let second = cache.insert(pixmap(1, 1, 2)).expect("second retained");
+        let first = cache
+            .insert(pixmap(1, 1, 1), &unpinned())
+            .expect("first retained");
+        let second = cache
+            .insert(pixmap(1, 1, 2), &unpinned())
+            .expect("second retained");
         assert!(cache.get(&first).is_some());
-        let third = cache.insert(pixmap(1, 1, 3)).expect("third retained");
+        let third = cache
+            .insert(pixmap(1, 1, 3), &unpinned())
+            .expect("third retained");
         assert_eq!(cache.len(), 2);
         assert!(cache.contains_key(&first));
         assert!(!cache.contains_key(&second));
@@ -303,14 +392,18 @@ mod tests {
     fn admit_hit_refreshes_recency_without_a_second_copy() {
         let mut cache = IconCache::with_budget(68 * 2);
         let first = pixmap(1, 1, 1);
-        let key = cache.admit(&first).expect("first retained");
-        assert_eq!(cache.admit(&first), Some(key));
+        let key = cache.admit(&first, &unpinned()).expect("first retained");
+        assert_eq!(cache.admit(&first, &unpinned()), Some(key));
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.memory_estimate_bytes(), 68);
         // The hit above made `first` newest, so the next admission evicts the older icon.
-        let second = cache.admit(&pixmap(1, 1, 2)).expect("second retained");
-        assert_eq!(cache.admit(&first), Some(key));
-        let _third = cache.admit(&pixmap(1, 1, 3)).expect("third retained");
+        let second = cache
+            .admit(&pixmap(1, 1, 2), &unpinned())
+            .expect("second retained");
+        assert_eq!(cache.admit(&first, &unpinned()), Some(key));
+        let _third = cache
+            .admit(&pixmap(1, 1, 3), &unpinned())
+            .expect("third retained");
         assert!(cache.contains_key(&key));
         assert!(!cache.contains_key(&second));
         assert_eq!(cache.len(), 2);
@@ -320,30 +413,30 @@ mod tests {
     fn admit_oversize_and_empty_pixmaps_are_rejected() {
         let mut cache = IconCache::with_budget(68);
         let key = cache
-            .admit(&pixmap(1, 1, 1))
+            .admit(&pixmap(1, 1, 1), &unpinned())
             .expect("fits the budget exactly");
-        assert_eq!(cache.admit(&pixmap(1, 1, 1)), Some(key));
+        assert_eq!(cache.admit(&pixmap(1, 1, 1), &unpinned()), Some(key));
         let empty = IconPixmap {
             width: 0,
             height: 0,
             argb: Vec::new(),
         };
-        assert_eq!(cache.admit(&empty), None);
-        assert_eq!(cache.admit(&pixmap(2, 2, 1)), None);
+        assert_eq!(cache.admit(&empty, &unpinned()), None);
+        assert_eq!(cache.admit(&pixmap(2, 2, 1), &unpinned()), None);
         assert_eq!(cache.len(), 1);
     }
 
     #[test]
     fn take_after_recency_updates_keeps_order_consistent() {
         let mut cache = IconCache::with_budget(68 * 3);
-        let a = cache.insert(pixmap(1, 1, 1)).expect("a");
-        let b = cache.insert(pixmap(1, 1, 2)).expect("b");
-        let c = cache.insert(pixmap(1, 1, 3)).expect("c");
+        let a = cache.insert(pixmap(1, 1, 1), &unpinned()).expect("a");
+        let b = cache.insert(pixmap(1, 1, 2), &unpinned()).expect("b");
+        let c = cache.insert(pixmap(1, 1, 3), &unpinned()).expect("c");
         assert!(cache.get(&a).is_some());
         assert!(cache.take(&b).is_some());
         // Only `c` (oldest now) and `a` remain; a fresh insert must evict `c`, not a stale key.
-        let d = cache.insert(pixmap(1, 1, 4)).expect("d");
-        let e = cache.insert(pixmap(1, 1, 5)).expect("e");
+        let d = cache.insert(pixmap(1, 1, 4), &unpinned()).expect("d");
+        let e = cache.insert(pixmap(1, 1, 5), &unpinned()).expect("e");
         assert!(!cache.contains_key(&c));
         assert!(cache.contains_key(&a));
         assert!(cache.contains_key(&d) && cache.contains_key(&e));
@@ -354,7 +447,7 @@ mod tests {
     #[test]
     fn oversize_pixmap_is_not_retained() {
         let mut cache = IconCache::with_budget(4);
-        assert_eq!(cache.insert(pixmap(1, 1, 9)), None);
+        assert_eq!(cache.insert(pixmap(1, 1, 9), &unpinned()), None);
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.memory_estimate_bytes(), 0);
     }
@@ -362,8 +455,12 @@ mod tests {
     #[test]
     fn reinserting_same_content_does_not_double_count() {
         let mut cache = IconCache::new();
-        let key = cache.insert(pixmap(1, 1, 5)).expect("retained");
-        let again = cache.insert(pixmap(1, 1, 5)).expect("retained");
+        let key = cache
+            .insert(pixmap(1, 1, 5), &unpinned())
+            .expect("retained");
+        let again = cache
+            .insert(pixmap(1, 1, 5), &unpinned())
+            .expect("retained");
         assert_eq!(key, again);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.memory_estimate_bytes(), 68);
@@ -372,14 +469,73 @@ mod tests {
     #[test]
     fn take_and_clear_release_bytes() {
         let mut cache = IconCache::new();
-        let key = cache.insert(pixmap(1, 1, 4)).expect("retained");
+        let key = cache
+            .insert(pixmap(1, 1, 4), &unpinned())
+            .expect("retained");
         assert_eq!(cache.memory_estimate_bytes(), 68);
         let taken = cache.take(&key).expect("present");
         assert_eq!(taken.argb, vec![4, 4, 4, 4]);
         assert_eq!(cache.memory_estimate_bytes(), 0);
-        let _ = cache.insert(pixmap(1, 1, 4));
+        let _ = cache.insert(pixmap(1, 1, 4), &unpinned());
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.memory_estimate_bytes(), 0);
+    }
+
+    #[test]
+    fn pinned_entry_is_not_evicted_even_when_least_recent() {
+        let mut cache = IconCache::with_budget(68 * 2);
+        let a = cache.insert(pixmap(1, 1, 1), &unpinned()).expect("a");
+        let b = cache.insert(pixmap(1, 1, 2), &unpinned()).expect("b");
+        // `a` is the least recent, but a live snapshot still shows it, so `b` goes instead.
+        let pinned = BTreeSet::from([a]);
+        let c = cache.insert(pixmap(1, 1, 3), &pinned).expect("c");
+        assert!(cache.contains_key(&a));
+        assert!(!cache.contains_key(&b));
+        assert!(cache.contains_key(&c));
+        assert!(cache.memory_estimate_bytes() <= cache.budget_bytes());
+    }
+
+    #[test]
+    fn admission_is_refused_when_pinned_entries_fill_the_budget() {
+        let mut cache = IconCache::with_budget(68 * 2);
+        let a = cache.insert(pixmap(1, 1, 1), &unpinned()).expect("a");
+        let b = cache.insert(pixmap(1, 1, 2), &unpinned()).expect("b");
+        let pinned = BTreeSet::from([a, b]);
+        assert_eq!(cache.insert(pixmap(1, 1, 3), &pinned), None);
+        assert!(cache.contains_key(&a) && cache.contains_key(&b));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.memory_estimate_bytes(), 68 * 2);
+    }
+
+    #[test]
+    fn keys_admitted_earlier_in_one_batch_stay_pinned() {
+        let mut cache = IconCache::with_budget(68 * 2);
+        let mut pinned = BTreeSet::new();
+        let mut keys = Vec::new();
+        for fill in 1..=3 {
+            let key = cache.admit_owned(pixmap(1, 1, fill), &pinned);
+            pinned.insert(key);
+            keys.push(key);
+        }
+        // The third icon cannot fit beside the two pinned ones: it is refused, not evicting them.
+        assert!(cache.contains_key(&keys[0]) && cache.contains_key(&keys[1]));
+        assert!(!cache.contains_key(&keys[2]));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn entry_count_is_hard_capped_for_tiny_icons() {
+        // Tiny icons cost little budget, so the count cap is what bounds how many are retained.
+        let mut cache = IconCache::new();
+        let total = u32::try_from(MAX_ENTRIES + 16).expect("small");
+        for index in 0..total {
+            let _ = cache.admit_owned(indexed_pixmap(index), &unpinned());
+        }
+        assert_eq!(cache.len(), MAX_ENTRIES);
+        assert_eq!(cache.memory_estimate_bytes(), MAX_ENTRIES * 68);
+        // The first 16 admitted were the least recent, so they are the ones evicted.
+        assert!(!cache.contains_key(&IconCacheKey::for_pixmap(&indexed_pixmap(0))));
+        assert!(cache.contains_key(&IconCacheKey::for_pixmap(&indexed_pixmap(total - 1))));
     }
 }

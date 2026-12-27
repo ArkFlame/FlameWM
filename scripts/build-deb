@@ -24,6 +24,12 @@ invocation needs no flags.
              The package's glibc gate then fails, so a native build from a
              newer distribution can never be released.
   -h, --help print this help.
+
+Environment:
+  FLAMEWM_DEB_PROFILE=fast  opt-in development lane: [profile.fast] (no LTO, 16
+             codegen units, incremental) into .target/dev-fast, and a ~dev package
+             in .target/dev-dist. Never a release: its version carries ~dev and it
+             never touches .target/dist. Default (unset or release) is unchanged.
 EOF
 }
 
@@ -44,6 +50,22 @@ if [[ "$TARGET_DIR" != /* ]]; then
     TARGET_DIR="$ROOT/$TARGET_DIR"
 fi
 export CARGO_TARGET_DIR="$TARGET_DIR"
+
+# Build lane. release (default) is the shipped profile. fast is the opt-in dev lane: its own target
+# subdirectory, so its artifacts never share a cache root with release. The container inner run
+# already receives the subdirectory through CARGO_TARGET_DIR, hence the IN_CONTAINER guard.
+DEB_PROFILE="${FLAMEWM_DEB_PROFILE:-release}"
+case "$DEB_PROFILE" in
+    release) CARGO_PROFILE_ARGS=(--release) ;;
+    fast)
+        CARGO_PROFILE_ARGS=(--profile fast)
+        if [[ "${FLAMEWM_DEB_IN_CONTAINER:-}" != 1 ]]; then
+            TARGET_DIR="$TARGET_DIR/dev-fast"
+            export CARGO_TARGET_DIR="$TARGET_DIR"
+        fi
+        ;;
+    *) fail "unknown FLAMEWM_DEB_PROFILE: $DEB_PROFILE (expected release or fast)" ;;
+esac
 
 # Runtime baseline: this one file owns the target release, codename, image and
 # glibc version. Nothing else in the tree states them.
@@ -87,16 +109,26 @@ if (( native == 0 )) && [[ "${FLAMEWM_DEB_IN_CONTAINER:-}" != 1 ]]; then
         "$engine" build "${engine_network[@]}" --build-arg "DEBIAN_IMAGE=$BASELINE_IMAGE" \
             -f "$ROOT/packaging/debian/builder.Dockerfile" -t "$image_tag" "$ROOT/packaging/debian" \
             || fail "cannot build the $image_tag image"
+        # The image's rustc (1.89) and the host's differ, so their Cargo fingerprints would evict each
+        # other: the container lane gets its own target subdirectory. Its crates.io registry is kept on
+        # the host, because `docker run --rm` otherwise re-downloads and re-indexes every crate per run.
+        baseline_target="$TARGET_DIR/baseline-$BASELINE_CODENAME"
+        registry_dir="${CARGO_HOME:-$HOME/.cargo}/registry"
+        mkdir -p "$baseline_target" "$registry_dir" \
+            || fail "cannot create $baseline_target or $registry_dir (fix the path or its permissions; no fallback is used)"
         exec "$engine" run --rm "${engine_network[@]}" -u "$(id -u):$(id -g)" \
             -e HOME=/tmp \
-            -e "CARGO_TARGET_DIR=$TARGET_DIR" \
-            -e FLAMEWM_DEB_IN_CONTAINER=1 \
-            -v "$ROOT:$ROOT" -v "$TARGET_DIR:$TARGET_DIR" -w "$ROOT" \
+            -e "CARGO_TARGET_DIR=$baseline_target" \
+            -e FLAMEWM_DEB_IN_CONTAINER=1 -e "FLAMEWM_DEB_PROFILE=$DEB_PROFILE" \
+            -v "$ROOT:$ROOT" -v "$baseline_target:$baseline_target" \
+            -v "$registry_dir:/opt/cargo/registry" -w "$ROOT" \
             "$image_tag" ./scripts/build-deb "$@"
     fi
 fi
 
 VERSION="$(./scripts/version)"
+# An empty version would make the cleanup paths below collapse onto other artifacts.
+[[ -n "$VERSION" ]] || fail 'scripts/version printed no version'
 # Architecture: dpkg names the Debian arch; uname names the tarball. Supported pairs:
 # amd64/x86_64 and arm64/aarch64. Anything else fails before any artifact is produced.
 HOST_MACHINE="$(uname -m)"
@@ -106,10 +138,12 @@ case "$HOST_MACHINE" in
     *) fail "unsupported host machine: $HOST_MACHINE (supported: x86_64 -> amd64, aarch64 -> arm64)" ;;
 esac
 ARCH="$(dpkg --print-architecture 2>/dev/null || printf '%s' "$MACHINE_ARCH")"
-DIST="$ROOT/.target/dist"
-DEB="$DIST/flamewm_${VERSION}_${ARCH}.deb"
-LINUX_TAR="$DIST/flamewm-$VERSION-linux-$HOST_MACHINE.tar.gz"
-DEB_LANE_ARTIFACTS=("$DEB" "$DIST/flamewm-$VERSION-source.tar.gz" "$LINUX_TAR" "$DIST/flamewm-$VERSION" "$DIST/SHA256SUMS")
+# Fast lane names match scripts/package (FLAMEWM_PACKAGE_PROFILE=fast): ~dev version, dev-dist directory.
+PKG_VERSION="$VERSION"; DIST="$ROOT/.target/dist"
+if [[ "$DEB_PROFILE" == fast ]]; then PKG_VERSION="$VERSION~dev"; DIST="$ROOT/.target/dev-dist"; fi
+DEB="$DIST/flamewm_${PKG_VERSION}_${ARCH}.deb"
+LINUX_TAR="$DIST/flamewm-$PKG_VERSION-linux-$HOST_MACHINE.tar.gz"
+DEB_LANE_ARTIFACTS=("$DEB" "$DIST/flamewm-$PKG_VERSION-source.tar.gz" "$LINUX_TAR" "$DIST/flamewm-$PKG_VERSION" "$DIST/SHA256SUMS")
 
 # Cleanup runs on every exit that does not reach the FLAMEWM-DEB-READY line. It is an EXIT
 # trap because fail() exits without raising ERR, so the payload gates would otherwise
@@ -179,14 +213,18 @@ printf 'FLAMEWM-DEB: validating desktop/core API and Cargo cache identity (versi
 # The gate compares source content digests (not mtimes) and cleans only when
 # inputs changed or the marker for this resolved target dir is absent. Archive
 # imports with 1970 mtimes but new bytes still invalidate. Scoped clean only.
-python3 -I tools/ensure_desktop_conversion_cargo.py --profile release --include-ui
+python3 -I tools/ensure_desktop_conversion_cargo.py --profile "$DEB_PROFILE" --include-ui
 printf 'FLAMEWM-DEB: building the current FlameWM source (version %s)\n' "$VERSION"
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo build --release --workspace --locked --features flamewm-wm-wayland/drm
+# flamewm-x11-canary is a dev/acceptance harness: it is not in packaging/install-manifest.txt and is never
+# copied by scripts/package or install.sh. Its only dependency is x11rb, and its xtest/shape features are
+# also requested by shipped crates (flamewm-render-x11, flamewm-wm-x11), so excluding it leaves the shipped
+# feature set unchanged. scripts/xephyr still builds it on demand.
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo build "${CARGO_PROFILE_ARGS[@]}" --workspace --exclude flamewm-x11-canary --locked --features flamewm-wm-wayland/drm
 # Fail-closed capability gate: a Wayland login entry is only packaged when the
 # binary it points at was compiled with the drm feature. --capabilities is a
 # metadata query that exits 0 and never opens DRM/logind; an unknown flag is a
 # failure, never a reason to fall back to a weaker liveness probe.
-wayland_bin="$TARGET_DIR/release/flamewm-wayland"
+wayland_bin="$TARGET_DIR/$DEB_PROFILE/flamewm-wayland"
 [[ -x "$wayland_bin" ]] || fail "release build produced no executable Wayland compositor: $wayland_bin"
 wayland_capabilities="$("$wayland_bin" --capabilities 2>/dev/null || true)"
 grep -Fxq 'drm_compiled=true' <<<"$wayland_capabilities" \
@@ -194,7 +232,7 @@ grep -Fxq 'drm_compiled=true' <<<"$wayland_capabilities" \
 printf 'FLAMEWM-DEB: producing source, Linux, and Debian artifacts\n'
 # scripts/package renders the libc6 dependency from the same baseline file and
 # gates the built payload, so every .deb-producing path inherits this check.
-./scripts/package
+FLAMEWM_PACKAGE_PROFILE="$DEB_PROFILE" FLAMEWM_DEV_OUTPUT_ROOT="$ROOT/.target" ./scripts/package
 
 [[ -s "$DEB" ]] || fail "package did not create $DEB"
 [[ -s "$DIST/SHA256SUMS" ]] || fail 'package did not create SHA256SUMS'
@@ -206,9 +244,14 @@ actual_arch="$(dpkg-deb --field "$DEB" Architecture)"
 )
 # Read the full dpkg-deb listing: grep -q may SIGPIPE its producer under pipefail.
 deb_contents="$(dpkg-deb --contents "$DEB")"
-grep -F './usr/share/xsessions/flamewm.desktop' <<<"$deb_contents" >/dev/null \
+# Whole-path match: a substring hit (e.g. flamewm-terminal vs flamewm-terminal-old) must not pass.
+# Listing fields end with the path, or with "path -> target" for a symlink.
+deb_has_path() {
+    awk -v p="$1" '$NF == p || ($(NF-1) == "->" && $(NF-2) == p) { found = 1 } END { exit !found }' <<<"$deb_contents"
+}
+deb_has_path ./usr/share/xsessions/flamewm.desktop \
     || fail 'X11 SDDM session entry missing from package'
-grep -F './usr/share/wayland-sessions/flamewm-wayland.desktop' <<<"$deb_contents" >/dev/null \
+deb_has_path ./usr/share/wayland-sessions/flamewm-wayland.desktop \
     || fail 'Wayland session entry missing from package'
 # The native Terminal payload must ship in the .deb: a nested Xephyr entry in
 # scripts/xephyr hides this, so assert both the binary and its launcher here.
@@ -216,7 +259,7 @@ for required in './usr/bin/flamewm-terminal' './usr/share/applications/flamewm-t
     './usr/bin/flamewm-doctor' './usr/bin/flamewm-startx' './usr/bin/flamewm-gpu-helper' \
     './usr/libexec/flamewm/flamewm-session-wrapper' './usr/libexec/flamewm/flamewm-wayland-session' './usr/libexec/flamewm/flamewm-session-recovery' './usr/libexec/flamewm/flamewm-session-concurrency.sh' './usr/libexec/flamewm/flamewm-session-systemd.sh' \
     './etc/pam.d/flamewm-lock' './usr/share/flamewm/flamewm-mimeapps.list'; do
-    grep -F "$required" <<<"$deb_contents" >/dev/null \
+    deb_has_path "$required" \
         || fail "native Terminal payload missing from package: $required"
 done
 

@@ -387,8 +387,9 @@ input { cursor:text; }
 .dock-status-item .clock-time, .dock-status-item .clock-date { width:100%; }
 
 .dock-menu { position:absolute; left:0px; top:0px; width:100%; height:100%; box-sizing:border-box; padding:var(--sp-2); display:flex; flex-direction:column; background:transparent; border:1px solid var(--rim); border-radius:var(--radius-md); }
-.dock-menu-item { box-sizing:border-box; width:100%; height:28px; padding:0px 10px; display:flex; align-items:center; background:transparent; border:0px; border-radius:var(--radius-sm); color:var(--text); cursor:default; }
-.dock-menu-item:hover { background:var(--hover-fill); }
+/* Dock menu rows are shared `.menu-row`s (ui/shared/menu.css); only the dock's 28px row and
+   full-width fit are local. */
+.dock-menu .menu-row { min-width:0px; width:100%; height:28px; padding-left:10px; border-radius:var(--radius-sm); }
 .dock-menu-label { font-size:var(--fs-xs); color:var(--text); }
 
 /* Dock window preview popup (dock-preview.html): one card per window with title and icon. */

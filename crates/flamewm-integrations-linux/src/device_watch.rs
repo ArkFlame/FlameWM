@@ -180,7 +180,11 @@ impl DeviceWatch {
 
 impl Drop for DeviceWatch {
     fn drop(&mut self) {
-        stop_and_join(&self.stop_tx, self.thread.take());
+        // Signal the stop pipe, then detach instead of joining: the thread may be inside `notify`, a
+        // remount pass that can block on udisks for up to a minute per device, and joining would stall
+        // the dropping caller for that long. The poll loop sees the stop byte and exits on its own.
+        let _ = rustix::io::write(&self.stop_tx, &[1]);
+        drop(self.thread.take());
     }
 }
 

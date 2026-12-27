@@ -121,6 +121,34 @@ struct ImageResult {
     image: Option<NotificationImage>,
 }
 
+/// Read end of the decode wake pipe. The reactor registration that receives it owns it, so the
+/// descriptor stays open exactly as long as that registration: the reactor never polls a closed or
+/// reused fd. Dropping it closes the fd, which the registration does only when it returns `Remove`.
+pub struct ImageWake(UnixStream);
+
+impl ImageWake {
+    /// The descriptor to register with the reactor.
+    #[must_use]
+    pub fn fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+
+    /// Reads every pending wake byte until `WouldBlock`. Returns false when the pipe is dead
+    /// (EOF or a hard error), so the caller unregisters it instead of spinning on it.
+    pub fn drain(&mut self) -> bool {
+        let mut buf = [0_u8; 64];
+        loop {
+            match self.0.read(&mut buf) {
+                Ok(0) => return false,
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ImageWorker {
     channels: Option<(mpsc::SyncSender<ImageJob>, mpsc::Receiver<ImageResult>)>,
@@ -132,7 +160,7 @@ pub(super) struct ImageWorker {
     submitted: VecDeque<Instant>,
     // Wake pair. The decode thread writes one byte after each finished result is sent, so the
     // reactor reads the fd instead of polling. Created once per worker, not per thread: a respawned
-    // thread writes to a clone of the same writer, so the registered reader stays valid.
+    // thread writes to a clone of the same writer. The reader leaves the worker once, via `take_wake`.
     wake_reader: Option<UnixStream>,
     wake_writer: Option<UnixStream>,
 }
@@ -149,7 +177,8 @@ impl ImageWorker {
     /// Opens the wake pair if it is missing. Both ends are nonblocking; `UnixStream::pair` and
     /// `try_clone` set close-on-exec on Linux. A failed pair leaves the ramped poll as the fallback.
     fn ensure_wake(&mut self) {
-        if self.wake_reader.is_some() {
+        // The writer marks a created pair; the reader may already have been handed out.
+        if self.wake_writer.is_some() {
             return;
         }
         let Ok((reader, writer)) = UnixStream::pair() else {
@@ -162,27 +191,10 @@ impl ImageWorker {
         self.wake_writer = Some(writer);
     }
 
-    /// Raw fd readable once per finished decode. `None` when the pair could not be created.
-    pub(super) fn wake_fd(&self) -> Option<RawFd> {
-        self.wake_reader.as_ref().map(AsRawFd::as_raw_fd)
-    }
-
-    /// Reads every pending wake byte until `WouldBlock`. Returns false when the pipe is dead
-    /// (EOF, a hard error, or no pair), so the caller unregisters the fd instead of spinning on it.
-    pub(super) fn wake_drain(&mut self) -> bool {
-        let Some(reader) = self.wake_reader.as_mut() else {
-            return false;
-        };
-        let mut buf = [0_u8; 64];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => return false,
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return true,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return false,
-            }
-        }
+    /// Hands out the read end once, for the caller to register with the reactor. `None` after the
+    /// first call, or when the pair could not be created.
+    pub(super) fn take_wake(&mut self) -> Option<ImageWake> {
+        self.wake_reader.take().map(ImageWake)
     }
 
     /// True while the newest outstanding job is younger than `IMAGE_JOB_GIVE_UP`. Once it is older,
@@ -350,7 +362,7 @@ mod worker_tests {
         let (_, results) = worker.channels.as_ref().unwrap();
         let result = results.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(result.id, 1);
-        assert_eq!(result.image.unwrap().rgba, [1, 2, 3, 255]);
+        assert_eq!(&result.image.unwrap().rgba[..], &[1u8, 2, 3, 255]);
         assert_eq!(result.ticket.as_ptr(), Arc::as_ptr(&ticket));
         drop((second, other));
     }
@@ -398,7 +410,7 @@ mod worker_tests {
             image: Some(NotificationImage {
                 width: 1,
                 height: 1,
-                rgba: vec![1, 2, 3, 255],
+                rgba: vec![1, 2, 3, 255].into(),
             }),
         };
         finished.send(result(&stale)).ok().unwrap();
@@ -571,7 +583,7 @@ pub fn downscale_to_icon(
     Some(NotificationImage {
         width: out_width,
         height: out_height,
-        rgba,
+        rgba: rgba.into(),
     })
 }
 
@@ -619,10 +631,8 @@ pub(super) fn image_path_hint(reference: &str) -> Option<NotificationImage> {
     if u64::try_from(bytes.len()).ok()? > MAX_IMAGE_PATH_BYTES {
         return None;
     }
-    // A PNG's IHDR carries big-endian width and height at offsets 16 and 20.
-    let header = bytes.get(16..24)?;
-    let width = u32::from_be_bytes(header[..4].try_into().ok()?);
-    let height = u32::from_be_bytes(header[4..].try_into().ok()?);
+    // Edge gate (not the icon area gate). Non-PNG bytes have no header here and fail to decode.
+    let (width, height) = flamewm_image_core::png::header_size(&bytes)?;
     if width == 0 || height == 0 || i64::from(width.max(height)) > i64::from(MAX_IMAGE_EDGE) {
         return None;
     }

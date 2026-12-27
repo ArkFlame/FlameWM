@@ -22,10 +22,14 @@ use std::process::Command;
 use std::time::Duration;
 
 mod app_catalog;
+mod catalog_watch;
 mod desktop_entry;
 mod exec_line;
 mod launch;
 pub use app_catalog::*;
+pub use catalog_watch::{
+    catalog_watch_active, claim_catalog_watch_fd, deactivate_catalog_watch, drain_catalog_watch,
+};
 pub use desktop_entry::*;
 pub use exec_line::*;
 pub use launch::*;

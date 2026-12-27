@@ -169,6 +169,79 @@ fn synthetic_settings_application() -> DesktopApplication {
     }
 }
 
+/// Keyboard step over the rail's listed categories: `step` +1 moves down and -1 moves up, both
+/// wrapping. `current` is the open category; `All` (the closed rail) is not listed, so the first
+/// step down lands on the first category and the first step up on the last. `None` only when the
+/// rail lists nothing.
+#[must_use]
+pub fn rail_step_category(
+    visible: &[StartCategory],
+    current: StartCategory,
+    step: isize,
+) -> Option<StartCategory> {
+    if visible.is_empty() {
+        return None;
+    }
+    let last = visible.len() - 1;
+    let index = match visible.iter().position(|category| *category == current) {
+        Some(index) => {
+            let len = visible.len() as isize;
+            (index as isize + step.signum()).rem_euclid(len) as usize
+        }
+        None if step > 0 => 0,
+        None => last,
+    };
+    visible.get(index).copied()
+}
+
+#[cfg(test)]
+mod rail_step_tests {
+    use super::{StartCategory, rail_step_category};
+
+    const RAIL: [StartCategory; 3] = [
+        StartCategory::Favorites,
+        StartCategory::Games,
+        StartCategory::Power,
+    ];
+
+    #[test]
+    fn closed_rail_enters_at_the_first_or_last_category() {
+        assert_eq!(
+            rail_step_category(&RAIL, StartCategory::All, 1),
+            Some(StartCategory::Favorites)
+        );
+        assert_eq!(
+            rail_step_category(&RAIL, StartCategory::All, -1),
+            Some(StartCategory::Power)
+        );
+    }
+
+    #[test]
+    fn steps_move_one_category_and_wrap_at_both_ends() {
+        assert_eq!(
+            rail_step_category(&RAIL, StartCategory::Games, 1),
+            Some(StartCategory::Power)
+        );
+        assert_eq!(
+            rail_step_category(&RAIL, StartCategory::Power, 1),
+            Some(StartCategory::Favorites)
+        );
+        assert_eq!(
+            rail_step_category(&RAIL, StartCategory::Favorites, -1),
+            Some(StartCategory::Power)
+        );
+    }
+
+    #[test]
+    fn empty_rail_and_single_category_are_handled() {
+        assert_eq!(rail_step_category(&[], StartCategory::All, 1), None);
+        assert_eq!(
+            rail_step_category(&[StartCategory::Games], StartCategory::Games, 1),
+            Some(StartCategory::Games)
+        );
+    }
+}
+
 #[cfg(test)]
 mod category_fallback_tests {
     use super::{category_after_favorites, start_view_on_open, StartCategory};

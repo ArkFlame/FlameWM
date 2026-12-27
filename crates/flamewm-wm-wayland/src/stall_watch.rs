@@ -26,8 +26,12 @@ use crate::watchdog::{self, SyscallState};
 pub const DEFAULT_STALL_MS: u64 = 3_000;
 /// Env var that overrides the threshold; `0` disables the reporter.
 pub const ENV_STALL: &str = "FLAMEWM_STALL_MS";
-/// How often the reporter samples the loop.
+/// How often the reporter samples the loop while it is busy.
 const CHECK_PERIOD: Duration = Duration::from_secs(1);
+/// How often it samples after a sample that found the loop idle or suspended. An idle loop cannot
+/// stall, and each idle sample restarts the clock anyway, so a longer gap only delays the report of
+/// a stall that begins right after the loop goes idle; the report still lands within one gap.
+const IDLE_CHECK_PERIOD: Duration = Duration::from_secs(3);
 /// While a stall lasts, the full report repeats at this interval.
 const REPEAT_MS: u64 = 10_000;
 
@@ -232,6 +236,15 @@ impl Tracker {
     }
 }
 
+/// Gap before the next sample, given the previous verdict (`None` before the first sample).
+/// Pure, so the cadence rule is testable without a thread.
+fn sample_period_after(previous: Option<Verdict>) -> Duration {
+    match previous {
+        Some(Verdict::Idle | Verdict::Suspended) => IDLE_CHECK_PERIOD,
+        _ => CHECK_PERIOD,
+    }
+}
+
 /// Starts the reporter thread. Call on the event loop thread, once the loop is about to run.
 /// Does nothing when the threshold is zero.
 pub fn start() {
@@ -254,8 +267,9 @@ pub fn start() {
 fn run(threshold_ms: u64, main_tid: u64) {
     let epoch = Instant::now();
     let mut tracker = Tracker::default();
+    let mut previous = None;
     loop {
-        std::thread::sleep(CHECK_PERIOD);
+        std::thread::sleep(sample_period_after(previous));
         let now = Instant::now();
         // The health line piggybacks on this thread's wake-up; it prints only when something painted.
         if let Some(line) = health::emit_if_due(now) {
@@ -272,6 +286,7 @@ fn run(threshold_ms: u64, main_tid: u64) {
             idle,
             watchdog::is_suspended(),
         );
+        previous = Some(verdict);
         match verdict {
             Verdict::Stalled {
                 stalled_ms,
@@ -504,6 +519,48 @@ mod tests {
         assert_eq!(
             tracker.observe(61_000, 5, 3_000, false, false),
             Verdict::Waiting
+        );
+    }
+
+    #[test]
+    fn only_idle_or_suspended_samples_use_the_slower_gap() {
+        assert_eq!(sample_period_after(None), CHECK_PERIOD);
+        assert_eq!(
+            sample_period_after(Some(Verdict::Progressing)),
+            CHECK_PERIOD
+        );
+        assert_eq!(sample_period_after(Some(Verdict::Waiting)), CHECK_PERIOD);
+        assert_eq!(
+            sample_period_after(Some(Verdict::Stalled {
+                stalled_ms: 4_000,
+                report: true
+            })),
+            CHECK_PERIOD
+        );
+        assert_eq!(
+            sample_period_after(Some(Verdict::Recovered { stalled_ms: 4_000 })),
+            CHECK_PERIOD
+        );
+        assert_eq!(sample_period_after(Some(Verdict::Idle)), IDLE_CHECK_PERIOD);
+        assert_eq!(
+            sample_period_after(Some(Verdict::Suspended)),
+            IDLE_CHECK_PERIOD
+        );
+    }
+
+    #[test]
+    fn stall_right_after_idle_is_reported_at_the_next_slow_sample() {
+        // Idle sample at t=1s, the reporter sleeps one idle gap (3s), and the loop is busy and stuck
+        // from just after t=1s. The sample at t=4s sees the clock restarted at t=1s and reports.
+        let mut tracker = Tracker::default();
+        tracker.observe(0, 5, 3_000, false, false);
+        assert_eq!(tracker.observe(1_000, 5, 3_000, true, false), Verdict::Idle);
+        assert_eq!(
+            tracker.observe(4_000, 5, 3_000, false, false),
+            Verdict::Stalled {
+                stalled_ms: 3_000,
+                report: true
+            }
         );
     }
 }

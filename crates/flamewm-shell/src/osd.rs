@@ -90,18 +90,9 @@ impl Level {
         (i32::from(self.volume) * TRACK_W / i32::from(self.max)).min(TRACK_W)
     }
 
-    #[must_use]
-    pub fn label(self) -> String {
-        if self.muted {
-            "Muted".to_owned()
-        } else {
-            format!("{}%", self.volume)
-        }
-    }
-
-    /// Same text as [`Level::label`], written into `buf` instead of a fresh `String`: the OSD
-    /// paints on every key repeat, so it formats into stack storage and hands the document a
-    /// borrow, which only copies when the text actually changed. `buf` is four bytes, enough for
+    /// Card text: `"Muted"`, else the percent. Written into `buf` rather than a fresh `String`:
+    /// the OSD paints on every key repeat, so it formats into stack storage and hands the document
+    /// a borrow, which only copies when the text actually changed. `buf` is four bytes, enough for
     /// `"255%"` (the largest `u8` volume plus the percent sign).
     fn label_ref(self, buf: &mut [u8; 4]) -> &str {
         if self.muted {
@@ -554,7 +545,6 @@ impl OsdController {
         id: usize,
         new_name: &str,
         runtime: &mut SurfaceRuntime,
-        _settings: Option<&SettingsSnapshot>,
     ) -> Result<(), UiBackendError> {
         if !self.workspace_card || self.workspace_index != Some(id) {
             return Ok(());
@@ -594,13 +584,15 @@ impl OsdController {
         let Some(settings) = settings else {
             return Ok(());
         };
-        if self.projected_settings.as_ref() == Some(settings) {
-            return Ok(());
-        }
+        // Cheap gates first: most turns have no card on screen, and the settings compare below is
+        // a deep compare that would otherwise run on every idle turn for nothing.
         let Some(surface) = self.surface else {
             return Ok(());
         };
         if self.state.deadline().is_none_or(|at| now >= at) {
+            return Ok(());
+        }
+        if self.projected_settings.as_ref() == Some(settings) {
             return Ok(());
         }
         let card = if self.workspace_card {
@@ -677,6 +669,7 @@ fn create(runtime: &mut SurfaceRuntime) -> Result<SurfaceHandle, UiBackendError>
             initially_visible: false,
             x: 0,
             y: 0,
+            identity: None,
         },
     )
 }
@@ -693,12 +686,7 @@ pub fn workspace_osd_enabled(settings: Option<&SettingsSnapshot>) -> bool {
 /// Card text for the 0-based workspace `index`: "N  Name" when named, else "Workspace N".
 #[must_use]
 pub fn workspace_label(index: usize, names: &[String]) -> String {
-    let name = names
-        .get(index)
-        .map(|name| name.trim())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("");
-    workspace_label_from_name(index, name)
+    workspace_label_from_name(index, names.get(index).map_or("", String::as_str))
 }
 
 fn workspace_label_from_name(index: usize, name: &str) -> String {
@@ -776,6 +764,12 @@ mod tests {
 
     /// Card corner radius declared in `ui/shell/osd.html`; production code reads only the document.
     const OSD_RADIUS: i32 = 18;
+
+    /// The card text for `level`, as the document receives it.
+    fn label(level: Level) -> String {
+        let mut buf = [0u8; 4];
+        level.label_ref(&mut buf).to_owned()
+    }
 
     fn settings_with_workspace_osd(value: Option<bool>) -> SettingsSnapshot {
         let mut values = BTreeMap::new();
@@ -1024,21 +1018,21 @@ mod tests {
     #[test]
     fn volume_above_max_fills_the_track_and_shows_the_real_level() {
         assert_eq!(Level::new(200, false, 150).fill_width(), TRACK_W);
-        assert_eq!(Level::new(200, false, 150).label(), "200%");
+        assert_eq!(label(Level::new(200, false, 150)), "200%");
     }
 
     #[test]
     fn without_raise_maximum_the_card_shows_the_real_level_over_a_full_track() {
         let level = Level::new(120, false, 100);
-        assert_eq!(level.label(), "120%");
+        assert_eq!(label(level), "120%");
         assert_eq!(level.fill_width(), TRACK_W);
         assert_eq!(Level::new(60, false, 100).fill_width(), 77);
-        assert_eq!(Level::new(60, false, 100).label(), "60%");
+        assert_eq!(label(Level::new(60, false, 100)), "60%");
     }
 
     #[test]
     fn raise_maximum_shows_up_to_150_percent() {
-        assert_eq!(Level::new(120, false, 150).label(), "120%");
+        assert_eq!(label(Level::new(120, false, 150)), "120%");
         assert_eq!(Level::new(120, false, 150).fill_width(), 103);
     }
 
@@ -1046,11 +1040,11 @@ mod tests {
     fn brightness_level_scales_against_100_and_is_never_muted() {
         let level = Level::brightness(140);
         assert_eq!(level.kind, OsdKind::Brightness);
-        assert_eq!(level.label(), "100%");
+        assert_eq!(label(level), "100%");
         assert_eq!(level.fill_width(), TRACK_W);
         assert_eq!(Level::brightness(50).fill_width(), 64);
         assert_eq!(Level::brightness(0).fill_width(), 0);
-        assert_eq!(Level::brightness(70).label(), "70%");
+        assert_eq!(label(Level::brightness(70)), "70%");
     }
 
     #[test]
@@ -1068,7 +1062,7 @@ mod tests {
     fn mute_shows_empty_track_and_muted_label() {
         let level = Level::new(80, true, 150);
         assert_eq!(level.fill_width(), 0);
-        assert_eq!(level.label(), "Muted");
+        assert_eq!(label(level), "Muted");
     }
 
     #[test]

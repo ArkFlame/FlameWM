@@ -61,7 +61,7 @@ impl XftBackend {
             return estimate;
         }
         // Same face split as `draw_glyphs`, so a fallback character measures in the face that draws it.
-        let key = fallback::font_key(size, weight);
+        let key = fallback::font_key(size, weight, false);
         // Measures the string that is drawn (see `draw_glyphs`).
         let drawn = flamewm_render_core::visual_text(text);
         let runs = unsafe { self.face_runs(key, font, &drawn) };
@@ -114,9 +114,28 @@ impl XftBackend {
         size: f32,
         weight: u16,
     ) -> Result<*mut XftFont, String> {
+        unsafe { self.font_at(size, weight, false) }
+    }
+
+    /// Face for the A8 text-shadow masks at `size`/`weight`: greyscale coverage, see [`FontKey::gray`].
+    pub(super) unsafe fn font_for_mask(
+        &mut self,
+        size: f32,
+        weight: u16,
+    ) -> Result<*mut XftFont, String> {
+        unsafe { self.font_at(size, weight, true) }
+    }
+
+    unsafe fn font_at(
+        &mut self,
+        size: f32,
+        weight: u16,
+        gray: bool,
+    ) -> Result<*mut XftFont, String> {
         let key = FontKey {
             pixels: size.round().clamp(6.0, 96.0) as u16,
             weight: normalize_weight(weight),
+            gray,
         };
         if let Some(font) = self.fonts.get(&key).copied() {
             return Ok(font);
@@ -142,6 +161,7 @@ impl XftBackend {
         let key = FontKey {
             pixels: size.round().clamp(6.0, 96.0) as u16,
             weight: normalize_weight(weight),
+            gray: false,
         };
         if let Some(font) = self
             .named_fonts
@@ -195,9 +215,16 @@ impl XftBackend {
         }
         families.extend(["Noto Sans", "DejaVu Sans", "sans-serif"]);
 
+        // Draw and measure faces carry no antialias/hinting/rgba override, so the user's fontconfig
+        // (KDE Plasma's font settings included) decides them. Shadow-mask faces force greyscale.
+        let coverage = if key.gray {
+            ":antialias=true:rgba=none"
+        } else {
+            ""
+        };
         for family in families {
             let pattern = format!(
-                "{}:pixelsize={}:weight={weight_name}:antialias=true:hinting=true:hintstyle=hintslight:rgba=none",
+                "{}:pixelsize={}:weight={weight_name}{coverage}",
                 escape_pattern_family(family),
                 key.pixels
             );
@@ -245,6 +272,18 @@ impl XftBackend {
                 "XftColorAllocValue failed for rgba({},{},{},{})",
                 color.r, color.g, color.b, color.a
             ));
+        }
+        // Bound the colour cache: at the cap one entry is freed before the insert. Colours are only used
+        // inside one `draw_glyphs` call, which fetches its colour once, so the evicted one is unreferenced.
+        if self.colors.len() >= MAX_COLOR_ENTRIES
+            && let Some(victim) = self.colors.keys().next().copied()
+            && let Some(mut evicted) = self.colors.remove(&victim)
+        {
+            // SAFETY: the display, visual and colormap remain live; the evicted colour was allocated with
+            // the same triple in this function and is freed exactly once.
+            unsafe {
+                (self.api.color_free)(self.display, self.visual, self.colormap, &mut evicted);
+            }
         }
         self.colors.insert(color, allocated);
         Ok(allocated)

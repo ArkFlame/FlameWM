@@ -39,12 +39,6 @@ pub fn decode_file(path: &Path) -> Result<RgbaImage, String> {
     crate::decode_cache::decode_file_cached(path)
 }
 
-/// Like [`decode_file`], but returns a shared handle: repeated requests for an unchanged
-/// path, byte length and mtime borrow one decoded raster instead of copying or decoding it again.
-pub fn decode_file_shared(path: &Path) -> Result<std::sync::Arc<RgbaImage>, String> {
-    crate::decode_cache::decode_file_shared(path)
-}
-
 /// Decodes `path` and caches the composed output-sized raster for `width` x `height` and `fit`.
 /// A cache hit returns only output-sized pixels; the full-resolution source is neither decoded
 /// nor retained. Pixels are identical to [`compose`] of the natural-size decode.

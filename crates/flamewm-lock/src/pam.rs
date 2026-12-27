@@ -138,6 +138,94 @@ fn current_uid() -> u32 {
     unsafe { geteuid() }
 }
 
+/// Machine service directory, searched first.
+const MACHINE_PAM_DIR: &str = "/etc/pam.d";
+/// Vendor service directory, searched when the machine directory has no file for the service.
+const VENDOR_PAM_DIR: &str = "/usr/lib/pam.d";
+/// Single-file configuration, read only when no machine service directory exists.
+const LEGACY_PAM_CONF: &str = "/etc/pam.conf";
+
+/// True when libpam finds a configuration for [`SERVICE`]. Without one, libpam falls back to the
+/// `other` rules, which are not written for this program, so a lock taken then may never unlock.
+#[must_use]
+pub fn service_configured() -> bool {
+    service_configured_in(
+        Path::new(MACHINE_PAM_DIR),
+        Path::new(VENDOR_PAM_DIR),
+        Path::new(LEGACY_PAM_CONF),
+        SERVICE,
+    )
+}
+
+/// Deepest include chain followed when checking a service file. Deeper nesting counts as broken.
+const MAX_INCLUDE_DEPTH: usize = 8;
+
+/// Same lookup as libpam: the machine file, then the vendor file, and `pam.conf` only when the
+/// machine directory does not exist. A file found there must also provide the `auth` and
+/// `account` groups through its own rules or includes: libpam takes any group the file lacks from
+/// `other`, and a missing include makes the file unusable.
+fn service_configured_in(machine: &Path, vendor: &Path, legacy: &Path, service: &str) -> bool {
+    let dirs = [machine, vendor];
+    if dirs.iter().any(|dir| dir.join(service).is_file()) {
+        return matches!(provided_groups(&dirs, service, 0), Some((true, true)));
+    }
+    !machine.is_dir()
+        && std::fs::read_to_string(legacy).is_ok_and(|text| pam_conf_declares(&text, service))
+}
+
+/// The `(auth, account)` groups a pam.d file provides, following `@include`, `include` and
+/// `substack` lines through the same directories. `None` when a file is missing or unreadable, an
+/// include line has no target, or a chain nests deeper than [`MAX_INCLUDE_DEPTH`].
+fn provided_groups(dirs: &[&Path], name: &str, depth: usize) -> Option<(bool, bool)> {
+    if depth > MAX_INCLUDE_DEPTH {
+        return None;
+    }
+    let path = dirs
+        .iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut groups = (false, false);
+    for line in rule_lines(&text) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        match fields.as_slice() {
+            ["@include", target, ..] => {
+                let (auth, account) = provided_groups(dirs, target, depth + 1)?;
+                groups.0 |= auth;
+                groups.1 |= account;
+            }
+            ["@include"] | [_, "include" | "substack"] => return None,
+            [group, "include" | "substack", target, ..] => {
+                let (auth, account) = provided_groups(dirs, target, depth + 1)?;
+                match *group {
+                    "auth" => groups.0 |= auth,
+                    "account" => groups.1 |= account,
+                    _ => {}
+                }
+            }
+            [group, ..] => match *group {
+                "auth" => groups.0 = true,
+                "account" => groups.1 = true,
+                _ => {}
+            },
+            [] => {}
+        }
+    }
+    Some(groups)
+}
+
+/// Non-blank, non-comment lines of a pam.d or pam.conf text, trimmed.
+fn rule_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// Whether a `pam.conf` text has a rule line whose first field names `service`.
+fn pam_conf_declares(text: &str, service: &str) -> bool {
+    rule_lines(text).any(|line| line.split_whitespace().next() == Some(service))
+}
+
 /// Runs the transaction and maps every outcome to a lock decision.
 pub fn run_flow(session: &mut dyn PamSession) -> Outcome {
     if let Err(code) = session.start() {
@@ -577,6 +665,101 @@ mod tests {
         let fallback = failure_log_path(None, None, 1234);
         assert_eq!(fallback, PathBuf::from("/tmp/flamewm-session-1234.log"));
         assert_ne!(fallback, PathBuf::from("/tmp/flamewm-session.log"));
+    }
+
+    #[test]
+    fn service_lookup_follows_libpam_directories() {
+        let root = std::env::temp_dir().join(format!("flamewm-lock-pam-{}", std::process::id()));
+        let machine = root.join("etc-pam.d");
+        let vendor = root.join("usr-lib-pam.d");
+        let legacy = root.join("pam.conf");
+        let absent = root.join("absent");
+        std::fs::create_dir_all(&machine).expect("create machine dir");
+        std::fs::create_dir_all(&vendor).expect("create vendor dir");
+        std::fs::write(&legacy, format!("{SERVICE} auth required pam_unix.so\n"))
+            .expect("write pam.conf");
+        // No service file anywhere, and the machine directory exists: pam.conf is not consulted.
+        assert!(!service_configured_in(&machine, &vendor, &legacy, SERVICE));
+        // A vendor file alone is enough, as libpam uses it when the machine file is absent, but
+        // its includes must exist too.
+        std::fs::write(
+            vendor.join(SERVICE),
+            "@include common-auth\n@include common-account\n",
+        )
+        .expect("write vendor");
+        assert!(!service_configured_in(&machine, &vendor, &legacy, SERVICE));
+        std::fs::write(vendor.join("common-auth"), "auth required pam_unix.so\n")
+            .expect("write common-auth");
+        std::fs::write(
+            vendor.join("common-account"),
+            "account required pam_unix.so\n",
+        )
+        .expect("write common-account");
+        assert!(service_configured_in(&machine, &vendor, &legacy, SERVICE));
+        // With no machine directory at all, a pam.conf entry for the service is enough.
+        assert!(service_configured_in(&absent, &absent, &legacy, SERVICE));
+        assert!(!service_configured_in(
+            &absent,
+            &absent,
+            &root.join("none"),
+            SERVICE
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn service_file_must_provide_both_groups_through_includes() {
+        let root =
+            std::env::temp_dir().join(format!("flamewm-lock-pam-groups-{}", std::process::id()));
+        let dir = root.join("pam.d");
+        let absent = root.join("absent");
+        std::fs::create_dir_all(&dir).expect("create pam.d");
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).expect("write");
+        let check = |service: &str| service_configured_in(&dir, &absent, &absent, service);
+        write(
+            "direct",
+            "auth required pam_unix.so\naccount required pam_unix.so\n",
+        );
+        assert!(check("direct"));
+        // No account rules here: libpam would take the account group from `other`.
+        write("no-account", "auth required pam_unix.so\n");
+        assert!(!check("no-account"));
+        // Both groups reached through `substack` and `include` lines.
+        write("stack", "auth substack shared\naccount include shared\n");
+        write(
+            "shared",
+            "auth required pam_unix.so\naccount required pam_unix.so\n",
+        );
+        assert!(check("stack"));
+        // A group reached only through an include of the wrong type stays missing.
+        write(
+            "wrong-type",
+            "auth include account-only\naccount required pam_unix.so\n",
+        );
+        write("account-only", "account required pam_unix.so\n");
+        assert!(!check("wrong-type"));
+        // An `@include` whose file is missing makes the whole service unusable.
+        write(
+            "broken",
+            "@include gone\nauth required pam_unix.so\naccount required pam_unix.so\n",
+        );
+        assert!(!check("broken"));
+        // A bare `include` line has no target.
+        write("no-target", "auth include\naccount required pam_unix.so\n");
+        assert!(!check("no-target"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn pam_conf_matches_only_the_service_name_field() {
+        assert!(pam_conf_declares(
+            "# comment\n  flamewm-lock auth required pam_unix.so\n",
+            SERVICE
+        ));
+        assert!(!pam_conf_declares(
+            "other auth required pam_deny.so\n# flamewm-lock auth\n",
+            SERVICE
+        ));
     }
 
     #[test]

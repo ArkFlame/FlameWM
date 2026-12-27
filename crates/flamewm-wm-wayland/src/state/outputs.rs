@@ -48,6 +48,8 @@ impl State {
     /// monitor at (0, 0) keeps the current anchor and its layout coordinates. The user's chosen
     /// primary screen is kept separately and is not changed.
     pub(crate) fn anchor_to_origin(&mut self) {
+        // The compositor's own size follows its layout row even when the anchor does not move.
+        self.sync_anchor_size();
         let Some(index) = self
             .pointer_layout
             .iter()
@@ -55,9 +57,13 @@ impl State {
         else {
             return;
         };
-        let Some(output) = self.output_handles.get(index).cloned() else {
+        // Resolve by the name row, not `output_handles[index]`: the debug and virtual producers keep
+        // the primary in the name row only, so the handle row is one shorter and the index would name
+        // the wrong output. The DRM rows agree, so the result is unchanged there.
+        let Some(name) = self.layout_outputs.get(index) else {
             return;
         };
+        let output = self.output_handle(name);
         if output == self.output {
             return;
         }
@@ -73,6 +79,25 @@ impl State {
         }
         let rect = self.pointer_layout[index];
         self.adopt_anchor(output, (rect.w, rect.h));
+    }
+
+    /// Sets `output_size` to the anchor's row in the layout, the logical size the pointer grid uses.
+    /// A row-less anchor (no mode yet) keeps the size it has.
+    fn sync_anchor_size(&mut self) {
+        let Some(index) = self
+            .layout_outputs
+            .iter()
+            .position(|name| *name == self.primary_name)
+        else {
+            return;
+        };
+        let Some(&rect) = self.pointer_layout.get(index) else {
+            return;
+        };
+        if self.output_size.w != rect.w || self.output_size.h != rect.h {
+            self.output_size = (rect.w, rect.h).into();
+            self.bump_stamp_generation();
+        }
     }
 
     /// Switches the compositor's own output to `output` of logical `size`.
@@ -359,6 +384,9 @@ impl State {
         // from the removed output.
         let removed = self.output_rect_on(&name);
         let work = self.work_area();
+        // A fullscreen window on the removed output is shown over the surviving primary output, not
+        // migrated: a migrated rect keeps the removed output's size and overhangs a smaller primary.
+        let fallback_full = self.output_rect();
         let mut moved: Vec<WindowId> = self
             .toplevels
             .iter()
@@ -409,6 +437,9 @@ impl State {
                 }
             }
             match placed {
+                // Its owner is leaving, so the model suspends it once this pass ends (`retain_work_areas`).
+                // It is re-requested with its own output's full rect when that output returns.
+                Some((Mode::Fullscreen, _)) => self.model.set_rect(*id, fallback_full),
                 Some((Mode::Maximized | Mode::Snapped(_), _)) => self.model.refit_output(*id, work),
                 Some((_, rect)) => self
                     .model
@@ -528,14 +559,21 @@ impl State {
         self.mark_layer_layout_dirty();
     }
 
-    /// Scale of the output a surface sits on, or the primary output's scale when unmapped.
+    /// Scale of the output a surface sits on, or the primary output's scale when unmapped. The primary
+    /// is read live: its `output_scales` row is only rebuilt on the next paint, so a scale set since
+    /// then would hand a new fractional-scale object the old value.
     pub fn surface_scale(&self, surface: &WlSurface) -> f64 {
         let key = smithay::reexports::wayland_server::Resource::id(surface);
-        crate::output_layout::scale_for_output(
-            &self.output_scales,
-            self.surface_outputs.output_of(&key),
-            self.output_scale(),
-        )
+        match self.surface_outputs.output_of(&key) {
+            Some(name) if name != self.primary_name.as_str() => {
+                crate::output_layout::scale_for_output(
+                    &self.output_scales,
+                    Some(name),
+                    self.output_scale(),
+                )
+            }
+            _ => self.output_scale(),
+        }
     }
 
     /// Name of the output under the pointer, or the primary output when the row is unknown.

@@ -811,11 +811,12 @@ impl<C: Connection> Wm<'_, C> {
     /// A watched window repainted (open or closed): marks its preview stale. The last frame keeps
     /// showing until the recapture lands, so the row never drops back to the icon. The damage region
     /// is not subtracted here; the arm right before the next capture clears it, and `NON_EMPTY` then
-    /// reports the following paint. A closed switcher only marks.
+    /// reports the following paint. A closed switcher only marks. The republish is deferred to the
+    /// next pump, so a burst of DAMAGE events costs one geometry batch, not one per event.
     pub(super) fn switcher_damaged(&mut self, window: Window, _damage_id: u32) {
         self.switcher_thumbs.damage(window);
         if self.switcher.is_open() {
-            self.publish_switcher();
+            self.switcher_republish_due = true;
         }
     }
 
@@ -843,6 +844,8 @@ impl<C: Connection> Wm<'_, C> {
     /// Event-loop hook: runs up to `SWITCHER_CAPTURES_PER_TURN` captures while the switcher is
     /// open. Republishes the snapshot when a preview landed. Returns the thumbnails stored.
     pub(crate) fn pump_switcher_thumbs(&mut self) -> usize {
+        // Consumed every turn, open or not, so a damage flag never outlives its session.
+        let republish = std::mem::take(&mut self.switcher_republish_due);
         if !self.switcher.is_open() {
             return 0;
         }
@@ -882,7 +885,8 @@ impl<C: Connection> Wm<'_, C> {
         let stored = self
             .switcher_thumbs
             .pump(&mut source, &mut self.switcher_budget);
-        if stored > 0 {
+        // One republish covers every damaged window and every capture stored this turn.
+        if stored > 0 || republish {
             self.publish_switcher();
         }
         stored
@@ -904,8 +908,8 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Dispatches one key press while the switcher is open. Shared by both key feeds.
     pub(super) fn switcher_key(&mut self, keycode: u8, state: u16) -> Result<(), ReplyError> {
-        let mapping = self.conn.get_keyboard_mapping(keycode, 1)?.reply()?;
-        let keysym = mapping.keysyms.first().copied().unwrap_or(0);
+        // Served from the keysym table the keyboard grab already caches: no round trip per key.
+        let keysym = self.keymap.first_keysym(self.conn, keycode)?;
         match classify_switcher_key(
             keysym,
             state & flamewm_x11_desktop::shortcuts::MOD_SHIFT != 0,

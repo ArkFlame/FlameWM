@@ -59,18 +59,6 @@ pub(super) fn maximized_client(work: Rect, titlebars: bool, margin: i32) -> Rect
     client_from_frame(apply_window_margin(tile, work, margin), titlebars)
 }
 
-/// Client rect for a snapped placement. Preview and commit both call this one conversion path.
-pub(super) fn snapped_client(
-    target: SnapTarget,
-    work: Rect,
-    floating_restore: Rect,
-    titlebars: bool,
-    margin: i32,
-) -> Rect {
-    let tile = snapped_frame(target, work, floating_restore);
-    client_from_frame(apply_window_margin(tile, api_rect(work), margin), titlebars)
-}
-
 /// Un-margined tile frame of a snapped placement; the margin is applied on top of it.
 pub(super) fn snapped_frame(
     target: SnapTarget,
@@ -84,6 +72,70 @@ pub(super) fn snapped_frame(
     )
 }
 
+/// Un-margined tile frame and client rect of a snapped placement, with the tile grown just enough
+/// that the client's declared minimum fits. A tile flush with the work area's right or bottom edge
+/// grows toward the start of the work area so it stays on screen; any other tile grows away from
+/// its origin. `client_min` is `(0, 0)` when the client declares none, which leaves the tile as
+/// `snapped_frame` made it. The tile and the client come from one measurement, so the seam
+/// bookkeeping (`snap_frame`) always matches what the client is configured to.
+pub(super) fn snapped_placement(
+    target: SnapTarget,
+    work: Rect,
+    floating_restore: Rect,
+    titlebars: bool,
+    margin: i32,
+    client_min: (i32, i32),
+) -> (flamewm_api::Rect, Rect) {
+    let area = api_rect(work);
+    let mut tile = snapped_frame(target, work, floating_restore);
+    let mut client = client_from_frame(apply_window_margin(tile, area, margin), titlebars);
+    // A minimum wider or taller than any output would wrap the edge sums below.
+    let (min_w, min_h) = (
+        client_min.0.min(MAX_CLIENT_EXTENT),
+        client_min.1.min(MAX_CLIENT_EXTENT),
+    );
+    // The margin inset changes once a tile leaves an output edge, so each growth is re-measured.
+    for _ in 0..3 {
+        let (grow_w, grow_h) = ((min_w - client.w).max(0), (min_h - client.h).max(0));
+        if grow_w == 0 && grow_h == 0 {
+            break;
+        }
+        if grow_w > 0 {
+            if tile.right() >= area.right() && tile.x > area.x {
+                // Never past the output's left edge when the minimum exceeds the work area.
+                tile.x = (tile.x - grow_w).max(area.x);
+            }
+            tile.width += grow_w;
+        }
+        if grow_h > 0 {
+            if tile.bottom() >= area.bottom() && tile.y > area.y {
+                tile.y = (tile.y - grow_h).max(area.y);
+            }
+            tile.height += grow_h;
+        }
+        client = client_from_frame(apply_window_margin(tile, area, margin), titlebars);
+    }
+    (tile, client)
+}
+
+/// Rebuilds a snapped window's tile and client rect in `work`, from its stored `client_min`. Every
+/// reflow path (work area, titlebar band, margin, client minimum) goes through here, so the seam
+/// bookkeeping (`snap_frame`) and the configured client rect come from one measurement.
+pub(super) fn relayout_snapped(window: &mut Managed, target: SnapTarget, work: Rect, margin: i32) {
+    let (tile, client) = snapped_placement(
+        target,
+        work,
+        window.restore,
+        window.band_drawn(),
+        margin,
+        window.client_min,
+    );
+    window.snap_frame = tile;
+    window.rect = client;
+}
+
+/// Client rect a saved placement lays out to in `work`. A snapped placement honours `client_min`,
+/// the same minimum [`relayout_snapped`] uses, so a restore never lands below it.
 pub(super) fn layout_rect(
     mode: Mode,
     saved_rect: Rect,
@@ -91,10 +143,21 @@ pub(super) fn layout_rect(
     work: Rect,
     titlebars: bool,
     margin: i32,
+    client_min: (i32, i32),
 ) -> Rect {
     match mode {
         Mode::Normal | Mode::Fullscreen => saved_rect,
-        Mode::Snapped(target) => snapped_client(target, work, floating_restore, titlebars, margin),
+        Mode::Snapped(target) => {
+            snapped_placement(
+                target,
+                work,
+                floating_restore,
+                titlebars,
+                margin,
+                client_min,
+            )
+            .1
+        }
         Mode::Maximized => maximized_client(work, titlebars, margin),
     }
 }
@@ -234,6 +297,28 @@ pub struct ResizeEdge {
 /// Largest client-declared minimum honoured on one axis (far beyond any output).
 const MAX_CLIENT_EXTENT: i32 = 1 << 15;
 
+/// A client's resize grid, in client pixels: its `WM_NORMAL_HINTS` base and increment, and the
+/// logical-to-client `scale`. A client draws whole steps of its grid, so a resize that keeps a
+/// remainder leaves an undrawn strip at the edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResizeGrid {
+    pub base: (i32, i32),
+    pub inc: (i32, i32),
+    pub scale: f64,
+}
+
+/// Floors one client-pixel extent onto the grid `base + k * inc`. An increment of 1 or less is no
+/// grid; an extent at or below the base snaps to the base.
+fn floor_to_grid(extent: i32, base: i32, inc: i32) -> i32 {
+    if inc <= 1 {
+        extent
+    } else if extent <= base {
+        base
+    } else {
+        base + (extent - base) / inc * inc
+    }
+}
+
 impl ResizeEdge {
     /// Edges under `(px, py)` inside the grip band of `rect`; right and bottom bands are
     /// [`RESIZE_EDGE_RB`] deep and also reach outside the rect.
@@ -293,6 +378,30 @@ impl ResizeEdge {
             }
             h = MIN_CLIENT_H;
         }
+        Rect::new(x, y, w, h)
+    }
+
+    /// `rect` (from [`Self::resized`]) with each size floored onto the client's resize grid. The
+    /// opposite edge stays put, as in [`Self::limited`]. The grid is in client pixels, so at a
+    /// fractional scale the logical size is the nearest one whose client size is a whole step.
+    pub fn snapped_to_grid(self, start: Rect, rect: Rect, grid: ResizeGrid) -> Rect {
+        let axis = |logical: i32, base: i32, inc: i32| {
+            let client = (f64::from(logical) * grid.scale).round() as i32;
+            let snapped = floor_to_grid(client, base, inc);
+            ((f64::from(snapped) / grid.scale).round() as i32).max(1)
+        };
+        let w = axis(rect.w, grid.base.0, grid.inc.0);
+        let h = axis(rect.h, grid.base.1, grid.inc.1);
+        let x = if self.left {
+            start.x.saturating_add(start.w).saturating_sub(w)
+        } else {
+            rect.x
+        };
+        let y = if self.top {
+            start.y.saturating_add(start.h).saturating_sub(h)
+        } else {
+            rect.y
+        };
         Rect::new(x, y, w, h)
     }
 

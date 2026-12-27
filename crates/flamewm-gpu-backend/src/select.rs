@@ -133,15 +133,26 @@ impl Selection {
     /// One line for the log, in this form:
     /// `FLAMEWM_RENDER_BACKEND requested=auto active=opengl fallback=true device=Foo_Bar reasons=vulkan:not-implemented`
     ///
-    /// `reasons` appears only when at least one backend was rejected. Spaces in the device name
-    /// become underscores so the line stays parseable.
+    /// `reasons` appears only when at least one backend was rejected. Whitespace and control
+    /// characters in the device name become underscores so the line stays one parseable line.
     #[must_use]
     pub fn log_line(&self) -> String {
-        let device = self
-            .capabilities
-            .device
-            .as_ref()
-            .map_or_else(|| "none".to_owned(), |device| device.name.replace(' ', "_"));
+        let device = self.capabilities.device.as_ref().map_or_else(
+            || "none".to_owned(),
+            |device| {
+                device
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if c.is_whitespace() || c.is_control() {
+                            '_'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect::<String>()
+            },
+        );
         let mut line = format!(
             "FLAMEWM_RENDER_BACKEND requested={} active={} fallback={} device={}",
             self.requested.as_str(),

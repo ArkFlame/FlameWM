@@ -1123,9 +1123,11 @@ fn fresh_settings_snapshot_projects_the_red_default_accent() {
 
 #[test]
 fn accent_change_reprojects_every_accent_derived_token() {
-    const TOKEN_ALPHAS: [(&str, u8); 8] = [
+    const TOKEN_ALPHAS: [(&str, u8); 10] = [
         ("--accent", 0xff),
         ("--accent-soft", 0x38),
+        ("--accent-select", 0x66),
+        ("--accent-select-edge", 0x99),
         ("--accent-strong", 0xdd),
         ("--desktop-hover", 0x26),
         ("--desktop-hover-border", 0x4d),
@@ -1596,6 +1598,23 @@ fn icon_theme_name_follows_appearance_for_breeze_family() {
     assert_eq!(icon_theme_name(Some(&dark)), "breeze-dark");
     let third_party = snapshot_with("iconTheme", "Papirus");
     assert_eq!(icon_theme_name(Some(&third_party)), "Papirus");
+}
+
+#[test]
+fn narrow_usage_and_weather_bits_match_the_full_taskbar_items() {
+    let mut hidden = SettingsSnapshot::new(1);
+    hidden
+        .values
+        .insert("taskbarShowWeather".into(), SettingValue::Boolean(false));
+    hidden
+        .values
+        .insert("taskbarShowUsage".into(), SettingValue::Boolean(false));
+    let shown = SettingsSnapshot::new(2);
+    for snapshot in [None, Some(&hidden), Some(&shown)] {
+        let full = taskbar_items(snapshot);
+        assert_eq!(taskbar_usage_item(snapshot), full.usage);
+        assert_eq!(taskbar_weather_item(snapshot), full.weather);
+    }
 }
 
 #[test]

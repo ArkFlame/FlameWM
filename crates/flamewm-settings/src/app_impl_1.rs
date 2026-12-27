@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::default_apps_page::EffectiveHandler;
+use crate::output_hold::OutputHold;
 use crate::settings_jobs::JobFollow;
 use flamewm_api::settings::SettingsChange;
 use flamewm_settings_core::SettingsJob;
@@ -115,6 +116,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
             section_revisions: std::cell::RefCell::new(std::collections::HashMap::new()),
             scale_drag: None,
             brightness_drag: None,
+            brightness_hold: None,
+            scale_hold: None,
             scale_slider_focused: false,
             font_scan: None,
             font_scan_job: None,
@@ -347,14 +350,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 let Some(connector) = self.selected_brightness_connector() else {
                     return Ok(());
                 };
-                let level = self
-                    .client
-                    .output_brightness_percent(&connector)
-                    .unwrap_or(100);
-                self.brightness_drag = Some((connector, level));
+                self.brightness_drag = Some(connector);
             }
             UiActionPhase::Motion | UiActionPhase::Release => {
-                let Some((connector, _)) = self.brightness_drag.clone() else {
+                let Some(connector) = self.brightness_drag.clone() else {
                     return Ok(());
                 };
                 let Some(text) = event.text.as_deref() else {
@@ -374,13 +373,25 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 };
                 if event.phase == UiActionPhase::Release {
                     self.brightness_drag = None;
+                    // Read before the write: a synchronous write moves the cache at once.
+                    let baseline = self.client.output_brightness_percent(&connector);
                     let write = self.submit_job(
-                        SettingsJob::SetOutputBrightness { connector, percent },
+                        SettingsJob::SetOutputBrightness {
+                            connector: connector.clone(),
+                            percent,
+                        },
                         JobFollow::None,
                     );
+                    if write.is_ok() {
+                        self.brightness_hold = Some(OutputHold::new(
+                            connector,
+                            baseline,
+                            percent,
+                            Instant::now(),
+                        ));
+                    }
                     return self.settle_slider_release(write, document);
                 }
-                self.brightness_drag = Some((connector, percent));
                 self.sync_display_brightness(document, Some(percent))?;
             }
             UiActionPhase::Hover => {}
@@ -430,13 +441,22 @@ impl<T: ControlTransport> SettingsApplication<T> {
                             if percent == current_scale {
                                 Ok(())
                             } else {
-                                self.submit_job(
+                                let write = self.submit_job(
                                     SettingsJob::SetShellScale {
                                         output: id.clone(),
                                         percent,
                                     },
                                     JobFollow::None,
-                                )
+                                );
+                                if write.is_ok() {
+                                    self.scale_hold = Some(OutputHold::new(
+                                        id.clone(),
+                                        Some(current_scale),
+                                        percent,
+                                        Instant::now(),
+                                    ));
+                                }
+                                write
                             }
                         }
                         Ok(_) => Err("display topology changed during scale adjustment".to_owned()),
@@ -476,6 +496,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
     ) -> Result<(), String> {
         if !matches!(event.phase, UiActionPhase::Motion | UiActionPhase::Release) {
             return Ok(());
+        }
+        if self.setting_value(slider.key).is_none() {
+            return self.refuse_unread_drag(event.phase, document);
         }
         let Some(text) = event.text.as_deref() else {
             return Ok(());
@@ -524,6 +547,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
         if !matches!(event.phase, UiActionPhase::Motion | UiActionPhase::Release) {
             return Ok(());
         }
+        if self.setting_value("animationSpeed").is_none() {
+            return self.refuse_unread_drag(event.phase, document);
+        }
         let Some(text) = event.text.as_deref() else {
             return Ok(());
         };
@@ -567,6 +593,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
     ) -> Result<(), String> {
         if !matches!(event.phase, UiActionPhase::Motion | UiActionPhase::Release) {
             return Ok(());
+        }
+        if self.setting_value(slider.key).is_none() {
+            return self.refuse_unread_drag(event.phase, document);
         }
         let Some(text) = event.text.as_deref() else {
             return Ok(());
@@ -614,6 +643,21 @@ impl<T: ControlTransport> SettingsApplication<T> {
             Ok(())
         };
         self.settle_slider_release(write, document)
+    }
+
+    /// A slider whose value is unread is inert: a drag makes no preview and no write. A release
+    /// still ends the gesture, so its throttle marker and the page settle.
+    fn refuse_unread_drag(
+        &mut self,
+        phase: UiActionPhase,
+        document: &mut impl UiDocumentAccess,
+    ) -> Result<(), String> {
+        self.drag_preview = None;
+        if phase != UiActionPhase::Release {
+            return Ok(());
+        }
+        self.drag_write = None;
+        self.settle_slider_release(Ok(()), document)
     }
 
     /// A live drag sends at most one authoritative write per interval; the release path is never
@@ -1228,11 +1272,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let jobs_changed = self.poll_theme_jobs();
         let fonts_changed = self.poll_font_scan();
         // A failed read keeps the last-good label; only a successful, different label is projected.
-        let label_changed =
-            file_manager::apply_probe(&mut self.file_manager_label, self.file_manager_probe.poll());
+        let label_changed = file_manager::apply_probe(
+            &mut self.file_manager_label,
+            self.file_manager_probe
+                .poll()
+                .map(|outcome| outcome.unwrap_or_else(|reason| Err(reason.to_owned()))),
+        );
+        // A probe that produced no value still ends the "running" line, with its reason.
         let gpu_changed = match self.render_probe_worker.poll() {
-            Some(note) => {
-                self.render_probe = Some(note);
+            Some(outcome) => {
+                self.render_probe =
+                    Some(outcome.unwrap_or_else(|reason| format!("GPU check: {reason}")));
                 true
             }
             None => false,
@@ -1240,9 +1290,13 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // Drag acknowledgements land here, woken by the same completion source as other jobs.
         let (drag_changed, drag_errors) = self.poll_drag_writes();
         completion_errors.extend(drag_errors);
+        // A released brightness or scale ends its hold on the WM's publish or at the timeout.
+        let holds_changed = self.expire_output_holds();
         // Control-worker replies adopt the state their jobs left, in queue order.
         let (job_changed, job_errors) = self.poll_settings_jobs();
         completion_errors.extend(job_errors);
+        // Startup and Default Applications reads land here, woken by the same completion source.
+        let xdg_changed = self.xdg_cache.get_mut().poll();
         if let Err(error) = self.poll_display_prompt() {
             completion_errors.push(error);
         }
@@ -1254,7 +1308,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 if let Err(error) = self.settle(document) {
                     completion_errors.push(error);
                 }
-            } else if jobs_changed || fonts_changed || drag_changed {
+            } else if jobs_changed || fonts_changed || drag_changed || holds_changed || xdg_changed
+            {
                 match self.sync(document) {
                     Ok(()) => {
                         if drag_changed {
@@ -1553,7 +1608,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     }
                     .to_owned(),
                 );
-                self.settle(document)
+                // The drag changes only the canvas preview, its snap and its hint, and those are read
+                // by `sync_display_canvas` alone. A full settle would re-walk every section per motion.
+                self.error = None;
+                self.sync_error(document);
+                self.sync_display_canvas(document)
             }
             UiActionPhase::Release => {
                 let drag = self.canvas_drag.take();
@@ -1776,10 +1835,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // These two pages project live XDG state only while visible, exactly as in `sync_nodes`.
         match self.client.ui().page {
             SettingsPage::Startup => self.sync_startup(document)?,
-            SettingsPage::Defaults => {
-                self.sync_defaults(document)?;
-                self.sync_defaults_selectors(document)?;
-            }
+            SettingsPage::Defaults => self.sync_defaults_selectors(document)?,
             _ => {}
         }
         Ok(())
@@ -1882,7 +1938,46 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.output_page_slot_in(&self.ordered_output_indices(), slot)
     }
 
+    /// Writes the chosen handler for the selected MIME row of group `slot`. The caller drops the
+    /// XDG projections whatever this returns, because a failed write can still have changed a file.
+    fn confirm_default_mime(&self, slot: usize, choice: usize) -> Result<(), String> {
+        let settings = application_settings()?;
+        let selector = default_apps_page::selector_with(&settings, slot)?;
+        let selected_row = selected_mime(&self.selected_mime, slot, selector.mimes.len());
+        let mime = selector
+            .mimes
+            .get(selected_row)
+            .or_else(|| selector.mimes.first())
+            .ok_or("defaults row has no MIME type")?;
+        let handler = mime
+            .choices
+            .get(choice)
+            .ok_or("unknown defaults handler choice")?;
+        default_apps_page::confirm_mime_with(&settings, slot, mime.mime, &handler.id).map(|_| ())
+    }
+
+    /// Applies the previewed (or primary) handler to every MIME type of group `slot` it declares.
+    /// The caller drops the XDG projections whatever this returns, as for `confirm_default_mime`.
+    fn confirm_default_group(&self, slot: usize) -> Result<(), String> {
+        let settings = application_settings()?;
+        let selector = default_apps_page::selector_with(&settings, slot)?;
+        let preview = self
+            .xdg_cache
+            .borrow()
+            .scope_preview(slot)
+            .map(|scope| scope.handler_id.clone());
+        let handler = match preview {
+            Some(handler) => handler,
+            None => primary_handler_id(&selector)?,
+        };
+        default_apps_page::confirm_group_with(&settings, slot, &handler).map(|_| ())
+    }
+
     pub(crate) fn execute(&mut self, action: SettingsAction) -> Result<(), String> {
+        // An unavailable control (its value is unread) is inert: it must not write over that value.
+        if self.writes_unread_value(&action) {
+            return Ok(());
+        }
         // Percent steps queue latest-wins like a drag, so key repeats must not flush per repeat.
         let queued_step = matches!(
             action,
@@ -2002,24 +2097,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 }
             }
             SettingsAction::DefaultCycle(slot) => {
-                default_apps_page::cycle(slot)?;
+                let result = default_apps_page::cycle(slot);
+                // A failed write may still have changed a file; drop the projections either way.
                 self.xdg_cache.borrow_mut().clear();
+                result?;
             }
             SettingsAction::DefaultMimeConfirm { slot, choice } => {
-                let settings = application_settings()?;
-                let selector = default_apps_page::selector_with(&settings, slot)?;
-                let selected_row = selected_mime(&self.selected_mime, slot, selector.mimes.len());
-                let mime = selector
-                    .mimes
-                    .get(selected_row)
-                    .or_else(|| selector.mimes.first())
-                    .ok_or("defaults row has no MIME type")?;
-                let handler = mime
-                    .choices
-                    .get(choice)
-                    .ok_or("unknown defaults handler choice")?;
-                default_apps_page::confirm_mime_with(&settings, slot, mime.mime, &handler.id)?;
+                let result = self.confirm_default_mime(slot, choice);
                 self.xdg_cache.borrow_mut().clear();
+                result?;
             }
             SettingsAction::DefaultMimeSelect { slot, mime_slot } => {
                 // Validate against the live selector now, so an out-of-range row is never stored
@@ -2044,14 +2130,9 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.xdg_cache.borrow_mut().set_scope_preview(slot, scope);
             }
             SettingsAction::DefaultGroupConfirm(slot) => {
-                let settings = application_settings()?;
-                let selector = default_apps_page::selector_with(&settings, slot)?;
-                let handler = match self.xdg_cache.borrow().scope_preview(slot) {
-                    Some(scope) => scope.handler_id.clone(),
-                    None => primary_handler_id(&selector)?,
-                };
-                default_apps_page::confirm_group_with(&settings, slot, &handler)?;
+                let result = self.confirm_default_group(slot);
                 self.xdg_cache.borrow_mut().clear();
+                result?;
             }
             SettingsAction::NativeKeyEvent => {}
             SettingsAction::ApiKeyFocus => {
@@ -2210,6 +2291,11 @@ impl<T: ControlTransport> SettingsApplication<T> {
                         );
                     }
                 }
+                // A speech switch turns on only once its setup has started: a failed start must
+                // leave the switch off, not stored on while the error says it did not work.
+                if enabled && SPEECH_TOGGLES.contains(&key) {
+                    start_voice_setup()?;
+                }
                 self.submit_job(
                     SettingsJob::SetSetting {
                         key: key.to_owned(),
@@ -2217,9 +2303,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     },
                     JobFollow::None,
                 )?;
-                if enabled && SPEECH_TOGGLES.contains(&key) {
-                    start_voice_setup()?;
-                }
                 // Switch-group off keeps stored member values; the snapshot resolves them to defaults.
             }
             SettingsAction::SelectionOpacity(direction) => {
@@ -2252,13 +2335,21 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 self.step_percent(key, direction, maximum)?;
             }
             SettingsAction::GlassPreset(preset) => {
+                // A preset is an explicit choice of both groups' values. Without their switches
+                // those stored values resolve to defaults and nothing changes on screen, so the
+                // preset turns both switches on in the same transaction.
+                let switches = ["surfaceCustom", "glassCustom"].map(|key| SettingsChange {
+                    key: key.to_owned(),
+                    value: Some(SettingValue::Boolean(true)),
+                });
                 let changes = preset
                     .settings_values()
                     .into_iter()
-                    .map(|(key, value)| flamewm_api::settings::SettingsChange {
+                    .map(|(key, value)| SettingsChange {
                         key: key.to_owned(),
                         value: Some(value),
                     })
+                    .chain(switches)
                     .collect();
                 self.submit_job(SettingsJob::ApplySettings(changes), JobFollow::None)?;
             }

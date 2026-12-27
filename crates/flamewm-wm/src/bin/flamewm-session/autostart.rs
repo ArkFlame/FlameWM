@@ -12,6 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use flamewm_api::paths::XdgDirs;
+use flamewm_session_core::{tokenize_exec, unescape_string_value};
 
 use super::session_env::apply_session_environment;
 
@@ -22,6 +23,9 @@ const FALLBACK_DELAY_KEY: &str = "X-FlameWM-Delay";
 struct Entry {
     exec: Option<String>,
     name: Option<String>,
+    icon: Option<String>,
+    /// Path of the desktop file, for `%k`; set by the caller, which knows where it was read from.
+    location: Option<String>,
     hidden: bool,
     enabled: bool,
     only_show_in: Vec<String>,
@@ -53,8 +57,10 @@ fn parse_entry(text: &str) -> Option<Entry> {
         };
         let value = value.trim();
         match key.trim() {
-            "Exec" => entry.exec = Some(value.to_owned()),
-            "Name" => entry.name = Some(value.to_owned()),
+            // Exec and Name are string values: escapes are decoded before Exec quoting applies.
+            "Exec" => entry.exec = Some(unescape_string_value(value)),
+            "Name" => entry.name = Some(unescape_string_value(value)),
+            "Icon" => entry.icon = Some(unescape_string_value(value)),
             "Hidden" => entry.hidden = value.eq_ignore_ascii_case("true"),
             "X-GNOME-Autostart-enabled" => entry.enabled = !value.eq_ignore_ascii_case("false"),
             "OnlyShowIn" => entry.only_show_in = list_value(value),
@@ -79,57 +85,18 @@ fn list_value(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn shell_words(input: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-    let mut started = false;
-    for ch in input.chars() {
-        if escaped {
-            // Inside double quotes only `"`, `\`, `` ` `` and `$` are escapable. Before any other
-            // character the backslash is literal, so `"echo \d"` keeps `\d` as Exec quoting does.
-            if quote == Some('"') && !matches!(ch, '"' | '\\' | '`' | '$') {
-                word.push('\\');
-            }
-            word.push(ch);
-            escaped = false;
-            started = true;
-        } else if ch == '\\' && quote != Some('\'') {
-            escaped = true;
-            started = true;
-        } else if matches!(ch, '\'' | '"') {
-            if quote == Some(ch) {
-                quote = None;
-            } else if quote.is_none() {
-                quote = Some(ch);
-            } else {
-                word.push(ch);
-            }
-            started = true;
-        } else if ch.is_whitespace() && quote.is_none() {
-            if started {
-                words.push(std::mem::take(&mut word));
-                started = false;
-            }
-        } else {
-            word.push(ch);
-            started = true;
-        }
-    }
-    if escaped || quote.is_some() {
-        return None;
-    }
-    if started {
-        words.push(word);
-    }
-    Some(words)
-}
-
 fn command_words(exec: &str, entry: &Entry) -> Option<Vec<String>> {
-    let words = shell_words(exec)?;
+    let words = tokenize_exec(exec).ok()?;
     let mut out = Vec::new();
     for word in &words {
+        // %i is a whole argument: `--icon` and the Icon value, or nothing without an Icon.
+        if word.as_str() == "%i" {
+            if let Some(icon) = entry.icon.as_deref().filter(|icon| !icon.is_empty()) {
+                out.push("--icon".to_owned());
+                out.push(icon.to_owned());
+            }
+            continue;
+        }
         let mut value = String::new();
         let mut chars = word.chars();
         while let Some(ch) = chars.next() {
@@ -140,8 +107,11 @@ fn command_words(exec: &str, entry: &Entry) -> Option<Vec<String>> {
             match chars.next()? {
                 '%' => value.push('%'),
                 'c' => value.push_str(entry.name.as_deref().unwrap_or("")),
+                'k' => value.push_str(entry.location.as_deref().unwrap_or("")),
+                // %f %u %F %U have no file or URI to take at login. %i inside a larger word has no
+                // two-argument form, so it is dropped with them.
                 // Deprecated codes (%d %D %n %N %v %m) are removed, not rejected, per the Desktop Entry spec.
-                'f' | 'u' | 'F' | 'U' | 'i' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' => {}
+                'f' | 'u' | 'F' | 'U' | 'i' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' => {}
                 _ => return None,
             }
         }
@@ -255,10 +225,11 @@ pub(crate) fn run(home: &Path, environment: &BTreeMap<String, String>) {
                 continue;
             }
         };
-        let Some(entry) = parse_entry(&text) else {
+        let Some(mut entry) = parse_entry(&text) else {
             eprintln!("autostart {id}: missing or invalid Exec");
             continue;
         };
+        entry.location = Some(path.to_string_lossy().into_owned());
         if !eligible(&entry, &desktops) {
             eprintln!("autostart {id}: skipped by entry eligibility");
             continue;
@@ -345,14 +316,31 @@ mod tests {
     #[test]
     fn double_quoted_backslash_is_literal_before_ordinary_characters() {
         assert_eq!(
-            shell_words(r#"sh -c "echo \d""#).unwrap(),
+            tokenize_exec(r#"sh -c "echo \d""#).unwrap(),
             vec!["sh", "-c", r"echo \d"]
         );
         assert_eq!(
-            shell_words(r#""a\"b\\c\$d\`""#).unwrap(),
+            tokenize_exec(r#""a\"b\\c\$d\`""#).unwrap(),
             vec![r#"a"b\c$d`"#]
         );
-        assert_eq!(shell_words(r"a\ b").unwrap(), vec!["a b"]);
+        assert_eq!(tokenize_exec(r"a\ b").unwrap(), vec!["a b"]);
+    }
+
+    #[test]
+    fn exec_string_escapes_are_decoded_before_exec_quoting() {
+        // File text `Exec=sh -c "echo a\\\\b"`: the string value decodes to `"echo a\\b"`,
+        // then double-quote rules leave one backslash.
+        let entry = parse_entry(concat!(
+            "[Desktop Entry]\n",
+            r#"Exec=sh -c "echo a\\\\b""#,
+            "\nName=A\\sB\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            command_words(entry.exec.as_deref().unwrap(), &entry).unwrap(),
+            ["sh", "-c", r"echo a\b"]
+        );
+        assert_eq!(entry.name.as_deref(), Some("A B"));
     }
 
     #[test]
@@ -438,6 +426,44 @@ mod tests {
         );
         let unknown = parse_entry("[Desktop Entry]\nExec=app %z\n").unwrap();
         assert!(command_words(unknown.exec.as_deref().unwrap(), &unknown).is_none());
+    }
+
+    #[test]
+    fn icon_and_location_field_codes_expand_per_the_spec() {
+        // %i is `--icon` plus the decoded Icon value; %k is the desktop file's own path.
+        let mut entry =
+            parse_entry("[Desktop Entry]\nExec=app %i -- %k %%i\nIcon=flame\\sicon\n").unwrap();
+        assert_eq!(
+            command_words(entry.exec.as_deref().unwrap(), &entry).unwrap(),
+            ["app", "--icon", "flame icon", "--", "%i"]
+        );
+        entry.location = Some("/home/u/.config/autostart/app.desktop".to_owned());
+        assert_eq!(
+            command_words(entry.exec.as_deref().unwrap(), &entry).unwrap(),
+            [
+                "app",
+                "--icon",
+                "flame icon",
+                "--",
+                "/home/u/.config/autostart/app.desktop",
+                "%i",
+            ]
+        );
+    }
+
+    #[test]
+    fn icon_code_without_an_icon_and_location_with_spaces() {
+        let no_icon = parse_entry("[Desktop Entry]\nExec=app %i x\n").unwrap();
+        assert_eq!(
+            command_words(no_icon.exec.as_deref().unwrap(), &no_icon).unwrap(),
+            ["app", "x"]
+        );
+        let mut spaced = parse_entry("[Desktop Entry]\nExec=app %k\n").unwrap();
+        spaced.location = Some("/opt/my apps/app.desktop".to_owned());
+        assert_eq!(
+            command_words(spaced.exec.as_deref().unwrap(), &spaced).unwrap(),
+            ["app", "/opt/my apps/app.desktop"]
+        );
     }
 
     #[test]

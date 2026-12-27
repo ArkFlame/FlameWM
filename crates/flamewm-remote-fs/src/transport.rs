@@ -12,7 +12,8 @@ use crate::pool::Connector;
 use std::io::{self, Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -55,6 +56,11 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// already gone is reaped on the first probe, and a slow one costs at most ~20 ms of extra latency.
 const EXIT_POLL_MIN: Duration = Duration::from_millis(1);
 const EXIT_POLL_MAX: Duration = Duration::from_millis(20);
+/// Longest a kill waits to reap its child. SIGKILL ends a process at once, except one stuck in an
+/// uninterruptible kernel wait; past this bound the caller moves on instead of pinning its worker.
+const KILL_REAP_MAX: Duration = Duration::from_secs(1);
+/// Time allowed beyond `ConnectTimeout` for the rest of an ssh handshake (see [`handshake_bound`]).
+const HANDSHAKE_SLACK: Duration = Duration::from_secs(5);
 /// Stderr quiet window on finish. A child that exited on its own has already written its
 /// diagnostics, so only a daemon still holding the pipe needs the short wait; a killed child keeps
 /// the longer window.
@@ -178,8 +184,12 @@ pub struct Proc {
     stdout: Receiver<Vec<u8>>,
     stderr: Receiver<Vec<u8>>,
     stdin: Option<StdinPipe>,
+    /// The stdin buffer the writer handed back with its last ack, reused by the next write.
+    spare: Vec<u8>,
     pool: BufPool,
     backoff: PollBackoff,
+    /// Set by the stdout pump when the pipe fails with a real read error (not EOF).
+    read_failed: Arc<AtomicBool>,
 }
 
 /// Why a stdin write did not complete. The caller decides how to stop the child; `Stalled` means
@@ -196,7 +206,8 @@ pub enum WriteFail {
 /// so the one-slot channel never blocks the sender.
 struct StdinPipe {
     tx: SyncSender<Vec<u8>>,
-    ack: Receiver<bool>,
+    /// Write outcome plus the chunk's buffer, returned for reuse.
+    ack: Receiver<(bool, Vec<u8>)>,
 }
 
 /// Spawns the writer thread. It exits on the first write error or once `close_stdin` drops the
@@ -204,11 +215,11 @@ struct StdinPipe {
 /// writer stuck on a pipe that a daemon still holds stays detached and cannot block the caller.
 fn stdin_pipe(mut w: ChildStdin) -> StdinPipe {
     let (tx, rx) = sync_channel::<Vec<u8>>(1);
-    let (ack_tx, ack) = channel::<bool>();
+    let (ack_tx, ack) = channel::<(bool, Vec<u8>)>();
     thread::spawn(move || {
         for chunk in rx {
             let ok = w.write_all(&chunk).is_ok();
-            if ack_tx.send(ok).is_err() || !ok {
+            if ack_tx.send((ok, chunk)).is_err() || !ok {
                 break;
             }
         }
@@ -216,13 +227,20 @@ fn stdin_pipe(mut w: ChildStdin) -> StdinPipe {
     StdinPipe { tx, ack }
 }
 
-fn pump(mut r: impl Read + Send + 'static, pool: BufPool) -> Receiver<Vec<u8>> {
+/// Forwards `r` in chunks until EOF. A read error is not EOF: it sets `failed` before the channel
+/// closes, so [`Proc::finish`] can report the stream as incomplete instead of a clean exit. A signal
+/// interrupting the read is retried, since it says nothing about the stream.
+fn pump(
+    mut r: impl Read + Send + 'static,
+    pool: BufPool,
+    failed: Arc<AtomicBool>,
+) -> Receiver<Vec<u8>> {
     let (tx, rx) = sync_channel(CHANNEL_CAP);
     thread::spawn(move || {
         let mut buf = take_chunk_buf(&pool);
         loop {
             match r.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => {
                     buf.truncate(n);
                     let out = std::mem::take(&mut buf);
@@ -230,6 +248,11 @@ fn pump(mut r: impl Read + Send + 'static, pool: BufPool) -> Receiver<Vec<u8>> {
                         break;
                     }
                     buf = take_chunk_buf(&pool);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    failed.store(true, Ordering::Release);
+                    break;
                 }
             }
         }
@@ -292,7 +315,8 @@ impl Proc {
             reap_child(&mut child);
             return Err(Error::Io("no stderr pipe".into()));
         };
-        let stdout = pump(stdout, pool.clone());
+        let read_failed = Arc::new(AtomicBool::new(false));
+        let stdout = pump(stdout, pool.clone(), Arc::clone(&read_failed));
         let stderr = pump_stderr(stderr);
         let stdin = stdin.map(stdin_pipe);
         Ok(Self {
@@ -300,8 +324,10 @@ impl Proc {
             stdout,
             stderr,
             stdin,
+            spare: Vec::new(),
             pool,
             backoff: PollBackoff::new(POLL, POLL_MAX),
+            read_failed,
         })
     }
 
@@ -327,7 +353,11 @@ impl Proc {
         idle: Duration,
     ) -> Result<(), WriteFail> {
         let pipe = self.stdin.as_ref().ok_or(WriteFail::Broken)?;
-        if pipe.tx.send(data.to_vec()).is_err() {
+        // Copy into the buffer the writer returned last time: no allocation per chunk.
+        let mut buf = std::mem::take(&mut self.spare);
+        buf.clear();
+        buf.extend_from_slice(data);
+        if pipe.tx.send(buf).is_err() {
             return Err(WriteFail::Broken);
         }
         let started = Instant::now();
@@ -336,8 +366,13 @@ impl Proc {
                 return Err(WriteFail::Cancelled);
             }
             match pipe.ack.recv_timeout(POLL_MAX) {
-                Ok(true) => return Ok(()),
-                Ok(false) | Err(RecvTimeoutError::Disconnected) => return Err(WriteFail::Broken),
+                Ok((true, buf)) => {
+                    self.spare = buf;
+                    return Ok(());
+                }
+                Ok((false, _)) | Err(RecvTimeoutError::Disconnected) => {
+                    return Err(WriteFail::Broken);
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     if started.elapsed() > idle {
                         return Err(WriteFail::Stalled);
@@ -352,10 +387,9 @@ impl Proc {
     }
 
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
         // Dropping `Child` does not reap: every timeout/cancel would otherwise leave a zombie
         // until the whole process exits. Ark reaps after kill (kerfuffle/cliinterface.cpp:675).
-        let _ = self.child.wait();
+        let _ = kill_and_reap(&mut self.child);
     }
 
     /// Wait for exit and collect stderr. Call after stdout reached EOF or after `kill`.
@@ -368,7 +402,7 @@ impl Proc {
     #[must_use]
     pub fn finish_within(mut self, grace: Duration) -> (i32, String) {
         self.close_stdin();
-        let (status, exited) = self.wait_exit(grace);
+        let (mut status, exited) = self.wait_exit(grace);
         let quiet = if exited {
             STDERR_QUIET_EXITED
         } else {
@@ -380,43 +414,70 @@ impl Proc {
         while let Ok(chunk) = self.stderr.recv_timeout(quiet) {
             err.extend_from_slice(&chunk);
         }
-        (status, String::from_utf8_lossy(&err).into_owned())
+        let mut text = String::from_utf8_lossy(&err).into_owned();
+        // The stream broke on our side: the output is incomplete whatever ssh's status says.
+        if self.read_failed.load(Ordering::Acquire) {
+            status = if status == 0 { -1 } else { status };
+            text = format!("local read from ssh failed\n{text}");
+        }
+        (status, text)
     }
 
     /// Reap the child, waiting at most `grace`. A child still running after that is killed and
     /// reaped, so the caller never blocks on a process that ignores its closed stdout. Returns the
     /// exit code and whether the child exited on its own (`false` means it was killed).
-    ///
-    /// `Child` has no timed wait and its kill handle must stay on this thread, so the reap is a
-    /// bounded exponential-backoff probe rather than a helper thread that could not be killed.
     fn wait_exit(&mut self, grace: Duration) -> (i32, bool) {
-        let deadline = Instant::now() + grace;
-        let mut pause = EXIT_POLL_MIN;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => return (status.code().unwrap_or(-1), true),
-                Ok(None) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    thread::sleep(pause.min(deadline - now));
-                    pause = exit_backoff(pause);
-                }
-                Err(_) => break,
-            }
+        if let Some(status) = poll_exit(&mut self.child, grace) {
+            return (status.code().unwrap_or(-1), true);
         }
-        let _ = self.child.kill();
-        let code = self.child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-        (code, false)
+        (kill_and_reap(&mut self.child), false)
     }
+}
+
+/// Polls `child` until it exits or `bound` passes, backing off from [`EXIT_POLL_MIN`] to
+/// [`EXIT_POLL_MAX`]. `Child` has no timed wait, and its kill handle must stay on this thread, so
+/// the bound is this probe loop rather than a helper thread that could not be killed.
+fn poll_exit(child: &mut Child, bound: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + bound;
+    let mut pause = EXIT_POLL_MIN;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                thread::sleep(pause.min(deadline - now));
+                pause = exit_backoff(pause);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Kill `child` and reap it within [`KILL_REAP_MAX`]. Returns its exit code, or -1 when it was
+/// killed by a signal or could not be reaped in time.
+fn kill_and_reap(child: &mut Child) -> i32 {
+    let _ = child.kill();
+    poll_exit(child, KILL_REAP_MAX)
+        .and_then(|s| s.code())
+        .unwrap_or(-1)
 }
 
 /// Kill and reap a child. `Child`'s drop does neither, so every path that owns a spawned child
 /// must call this (or hand it to a `Proc`).
 fn reap_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = kill_and_reap(child);
+}
+
+/// Longest a connection attempt (`ssh true`, `ssh-keyscan`) may run before it is abandoned: the
+/// connect timeout plus slack for the rest of the handshake, capped by the idle bound. Without
+/// this, a peer that accepts TCP and then stalls holds a worker for the whole idle timeout.
+#[must_use]
+pub(crate) fn handshake_bound(connect_timeout_secs: u32, idle: Duration) -> Duration {
+    let connect = Duration::from_secs(u64::from(connect_timeout_secs).max(1));
+    (connect + HANDSHAKE_SLACK).min(idle)
 }
 
 impl Drop for Proc {
@@ -718,9 +779,10 @@ impl Connector for SshConnector {
     fn establish_cancelled(&self, key: &ConnKey, cancel: &Cancel) -> Result<(), Error> {
         self.transport.control_dir_ensure()?;
         // `true` opens the ControlMaster; ControlPersist keeps it after this command exits.
-        // The collector enforces `cancel` (kill within one poll slice) and the idle bound, so a
-        // peer that accepts TCP then stalls cannot pin the worker past either.
-        let c = self.transport.run(key, "true", self.idle, cancel)?;
+        // The collector enforces `cancel` (kill within one poll slice) and the handshake bound, so
+        // a peer that accepts TCP then stalls cannot pin the worker past either.
+        let bound = handshake_bound(self.transport.connect_timeout_secs, self.idle);
+        let c = self.transport.run(key, "true", bound, cancel)?;
         if c.status == 0 {
             Ok(())
         } else {
@@ -1105,5 +1167,75 @@ mod tests {
             collect(p, "h", Duration::from_secs(5), &Cancel::default(), 1000).expect("collect");
         assert_eq!(out.stdout, b"hello stdin");
         assert_eq!(out.status, 0);
+    }
+
+    /// Scripted reader: each step is data, a read error, or (once drained) EOF.
+    struct Scripted(std::collections::VecDeque<io::Result<&'static [u8]>>);
+
+    impl Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                Some(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn pump_retries_interrupted_reads_and_keeps_every_byte() {
+        let r = Scripted(
+            [
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(&b"abc"[..]),
+                Err(io::Error::from(io::ErrorKind::Interrupted)),
+                Ok(&b"def"[..]),
+            ]
+            .into(),
+        );
+        let failed = Arc::new(AtomicBool::new(false));
+        let rx = pump(r, BufPool::default(), Arc::clone(&failed));
+        let got: Vec<u8> = rx.iter().flatten().collect();
+        assert_eq!(got, b"abcdef");
+        assert!(!failed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pump_reports_a_read_error_instead_of_clean_eof() {
+        let r = Scripted(
+            [
+                Ok(&b"partial"[..]),
+                Err(io::Error::other("pipe broke")),
+                Ok(&b"never"[..]),
+            ]
+            .into(),
+        );
+        let failed = Arc::new(AtomicBool::new(false));
+        let rx = pump(r, BufPool::default(), Arc::clone(&failed));
+        let got: Vec<u8> = rx.iter().flatten().collect();
+        assert_eq!(got, b"partial");
+        assert!(failed.load(Ordering::Acquire), "error must be flagged");
+    }
+
+    #[test]
+    fn kill_reaps_a_running_child_promptly() {
+        let mut p = Proc::spawn(local_sh("exec sleep 30"), false).expect("spawn");
+        let started = Instant::now();
+        p.kill();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "kill waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn handshake_bound_follows_connect_timeout_and_is_capped_by_idle() {
+        assert_eq!(handshake_bound(10, Duration::from_secs(60)), Duration::from_secs(15));
+        assert_eq!(handshake_bound(10, Duration::from_secs(4)), Duration::from_secs(4));
+        assert_eq!(handshake_bound(0, Duration::from_secs(60)), Duration::from_secs(6));
     }
 }

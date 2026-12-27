@@ -28,8 +28,11 @@ pub(crate) fn window_snapshot(value: &WireValue) -> Result<WindowSnapshot, Contr
         reference: WindowRef::new(dict_u64(dict, "windowId")?, dict_u64(dict, "generation")?),
         title: dict_string(dict, "title")?.to_owned(),
         app_id: DesktopAppId::new(dict_string(dict, "appId")?),
-        outer_geometry: rect_dict(dict, "outer")?,
-        restore_geometry: rect_dict(dict, "restore")?,
+        outer_geometry: rect_dict(dict, ["outerX", "outerY", "outerWidth", "outerHeight"])?,
+        restore_geometry: rect_dict(
+            dict,
+            ["restoreX", "restoreY", "restoreWidth", "restoreHeight"],
+        )?,
         state,
         sticky: dict_bool(dict, "sticky")?,
         focused: dict_bool(dict, "focused")?,
@@ -71,12 +74,14 @@ pub(crate) fn application_snapshot(value: &WireValue) -> Result<DesktopApplicati
     })
 }
 
-pub(crate) fn rect_dict(dict: &WireDict, prefix: &str) -> Result<Rect, ControlError> {
+/// Reads a rect from its four keys in `x, y, width, height` order. The keys are static, so
+/// decoding every window (two rects each) allocates no key strings.
+pub(crate) fn rect_dict(dict: &WireDict, keys: [&str; 4]) -> Result<Rect, ControlError> {
     Ok(Rect::new(
-        dict_i32(dict, &format!("{prefix}X"))?,
-        dict_i32(dict, &format!("{prefix}Y"))?,
-        dict_i32(dict, &format!("{prefix}Width"))?,
-        dict_i32(dict, &format!("{prefix}Height"))?,
+        dict_i32(dict, keys[0])?,
+        dict_i32(dict, keys[1])?,
+        dict_i32(dict, keys[2])?,
+        dict_i32(dict, keys[3])?,
     ))
 }
 

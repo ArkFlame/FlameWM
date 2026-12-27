@@ -11,14 +11,20 @@ use flamewm_window_core::desktop_edge::{
     Area, DRAG_EDGE_DWELL_MS, DragEdge, EdgeDragPending, MouseWorkspaceCooldowns, arrival_point,
     drag_edge_ready, grid_target, neighbour_edge_in_layout, output_at,
 };
+use flamewm_window_core::pointer_edge::{PointerEdgeAction, PointerEdgeSettings, PointerEdges};
 
 use super::deadline_timer::DeadlineTimer;
+use super::pointer::client_button_held;
 use crate::model::WindowId;
 use crate::state::{Grab, State};
 
 pub(crate) struct DesktopEdgeState {
     pending: Option<EdgeDragPending<WindowId>>,
     cooldowns: MouseWorkspaceCooldowns,
+    /// Push state for pointer-only switching (no window grab), see [`State::pointer_edge_motion`].
+    pointer: PointerEdges,
+    /// `desktopEdge.*`, applied from the settings snapshot.
+    pointer_settings: PointerEdgeSettings,
     /// Origin of the clock the timer deadlines are expressed on.
     epoch: Instant,
     timer: DeadlineTimer,
@@ -29,6 +35,8 @@ impl Default for DesktopEdgeState {
         Self {
             pending: None,
             cooldowns: MouseWorkspaceCooldowns::default(),
+            pointer: PointerEdges::default(),
+            pointer_settings: PointerEdgeSettings::DEFAULT,
             epoch: Instant::now(),
             timer: DeadlineTimer::default(),
         }
@@ -38,6 +46,14 @@ impl Default for DesktopEdgeState {
 impl DesktopEdgeState {
     fn ms(&self, at: Instant) -> u64 {
         u64::try_from(at.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Applies `desktopEdge.*`. A changed setting restarts any push in progress.
+    pub(crate) fn configure_pointer_edge(&mut self, settings: PointerEdgeSettings) {
+        if settings != self.pointer_settings {
+            self.pointer_settings = settings;
+            self.pointer = PointerEdges::default();
+        }
     }
 }
 
@@ -87,6 +103,61 @@ impl State {
         }
         self.desktop_edge_arm();
         arrival
+    }
+
+    /// Pointer-only switching (no window grab): a push onto an outer edge is pushed back, and after
+    /// `desktopEdge.delayMs` of pushing the desktop switches and the pointer lands inside the far edge
+    /// (`KWin` `ScreenEdges`). Returns the point the motion continues from after a push-back or a warp.
+    /// Suppressed while a grab, a held button (a slider or selection drag in a client), a confined or
+    /// locked pointer, or a fullscreen focus holds the pointer.
+    pub(crate) fn pointer_edge_motion(
+        &mut self,
+        location: Point<f64, Logical>,
+    ) -> Option<Point<f64, Logical>> {
+        let settings = self.desktop_edge.pointer_settings;
+        if !settings.enabled
+            || self.grab.is_some()
+            || client_button_held()
+            || self.focused_is_fullscreen()
+        {
+            self.desktop_edge.pointer = PointerEdges::default();
+            return None;
+        }
+        let pointer = (location.x.floor() as i32, location.y.floor() as i32);
+        let now = self.desktop_edge.ms(Instant::now());
+        // A copy keeps the layout borrow below free of the `desktop_edge` field borrow.
+        let mut edges = self.desktop_edge.pointer;
+        let action = edges.check(
+            now,
+            pointer,
+            self.desktop_edge_outputs(),
+            self.model.current_workspace(),
+            self.model.workspace_count(),
+            settings,
+        );
+        self.desktop_edge.pointer = edges;
+        match action {
+            PointerEdgeAction::Idle => None,
+            PointerEdgeAction::PushBack { x, y } => Some(self.warp_pointer_edge(x, y)),
+            PointerEdgeAction::Switch { target, x, y } => {
+                if !self.model.switch_workspace(target) {
+                    return None;
+                }
+                self.refocus_holding_grab();
+                let point = self.warp_pointer_edge(x, y);
+                self.request_paint();
+                self.request_redraw();
+                Some(point)
+            }
+        }
+    }
+
+    fn warp_pointer_edge(&mut self, x: i32, y: i32) -> Point<f64, Logical> {
+        let point = Point::from((f64::from(x), f64::from(y)));
+        self.pointer = point;
+        self.raw_pointer = point;
+        self.pointer_hit = None;
+        point
     }
 
     /// Whether desktop switching owns the outer edge under `pointer`: no snap zone may apply there.

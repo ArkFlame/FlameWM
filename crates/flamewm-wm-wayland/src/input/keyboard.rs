@@ -43,7 +43,13 @@ pub fn apply_keyboard_layout(
     let Some(keyboard) = state.seat.get_keyboard() else {
         return Ok(());
     };
-    keyboard.set_xkb_config(state, xkb_config(layout))
+    let result = keyboard.set_xkb_config(state, xkb_config(layout));
+    // A new keymap can change what a keycode means, so the media-key answers are stale. A refused
+    // keymap leaves the old one live, and its cached answers stay valid.
+    if result.is_ok() {
+        MEDIA_KEY_CACHE.with(|cache| cache.set([None; MEDIA_KEY_CACHE_LEN]));
+    }
+    result
 }
 
 /// The `keyboardLayout` saved in the `FlameWM` settings file, for the seat created at startup.
@@ -272,8 +278,8 @@ const MEDIA_KEY_CACHE_LEN: usize = 256;
 thread_local! {
     /// Per-keycode result of `State::is_media_keycode`, filled on first sight. The XKB walk takes
     /// the keyboard and xkb mutexes on every key event, so the boolean is remembered instead.
-    /// Keymap or group switches are not wired today; if one is added, clear this cache there,
-    /// because a layout change can change a keycode's keysyms.
+    /// Cleared by `apply_keyboard_layout` on every successful keymap change, because a layout change
+    /// can change a keycode's keysyms. Any new keymap or group switch must clear it too.
     static MEDIA_KEY_CACHE: std::cell::Cell<[Option<bool>; MEDIA_KEY_CACHE_LEN]> =
         const { std::cell::Cell::new([None; MEDIA_KEY_CACHE_LEN]) };
 }
@@ -334,6 +340,8 @@ impl State {
             self.forget_swallowed_keys();
             return;
         };
+        // A release is still a key: while locked, it must not reach an input method's grab.
+        crate::handlers::release_keyboard_grab_for_lock(self);
         // No backend timestamp here: use the monotonic clock such events follow.
         let time = monotonic_msec();
         for keycode in keyboard.pressed_keys() {
@@ -578,6 +586,8 @@ impl State {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return false;
         };
+        // While locked, an input method's keyboard grab would take this key before the lock client.
+        crate::handlers::release_keyboard_grab_for_lock(self);
         // The surface can die after its X window was removed; never send a key into a dead one.
         self.rehome_keyboard_focus(None);
         let serial = next_serial();

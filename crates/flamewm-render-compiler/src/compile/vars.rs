@@ -56,7 +56,7 @@ pub(super) fn parse_text_shadow(
 /// Built-in accent tokens, seeded before any sheet `:root` so a sheet can override them by name.
 /// The accent tints are derived once here instead of repeated as literals in every sheet. Live
 /// Settings overwrite `--accent` at runtime; the tints keep their default alpha steps.
-pub(super) fn builtin_color_tokens() -> [(&'static str, Color); 10] {
+pub(super) fn builtin_color_tokens() -> [(&'static str, Color); 12] {
     let accent = flamewm_api::settings::DEFAULT_ACCENT_RGB;
     let tint = |alpha: u8| Color {
         r: (accent >> 16) as u8,
@@ -67,6 +67,9 @@ pub(super) fn builtin_color_tokens() -> [(&'static str, Color); 10] {
     [
         ("--accent", tint(0xff)),
         ("--accent-soft", tint(0x38)),
+        // The one menu selected-row style (Start category hover): wash and outline.
+        ("--accent-select", tint(0x66)),
+        ("--accent-select-edge", tint(0x99)),
         ("--accent-strong", tint(0xdd)),
         ("--preview-outline", tint(0xff)),
         ("--snap-fill", tint(0x33)),

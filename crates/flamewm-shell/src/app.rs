@@ -18,7 +18,7 @@ use flamewm_shell_core::popup::PopupRefusal;
 use flamewm_shell_core::status::{AudioSettings, AudioTab, NetworkQuery};
 use flamewm_ui_x11::{SurfaceRuntime, UiBackendError};
 
-use crate::entry::event_router::quick_popup_group;
+use crate::taskbar::popup_machine::quick_popup_group;
 
 /// Minimum gap between clock-driven heap trims; churn is handed back at most this often.
 const CLOCK_HEAP_TRIM_INTERVAL: Duration = Duration::from_secs(600);
@@ -118,9 +118,11 @@ pub(crate) struct ShellLoop {
     /// Slot count of the armed task drag, resolved once on the first dragging motion.
     /// Every later motion and the release reuse it instead of rebuilding the task states.
     pub(crate) task_drag_slot_count: Option<usize>,
-    /// File drag held over a taskbar entry: the hold timer, the taskbar output it lives on, and
-    /// the instant the armed hold fires (feeds the shared wake).
-    pub(crate) drag_hover: flamewm_shell::taskbar::drag_hover::DragHoverTimer<usize>,
+    /// File drag held over a taskbar entry (a task slot or a pager cell): the hold timer, the
+    /// taskbar output it lives on, and the instant the armed hold fires (feeds the shared wake).
+    pub(crate) drag_hover: flamewm_shell::taskbar::drag_hover::DragHoverTimer<
+        flamewm_shell::taskbar::drag_hover::HoverEntry,
+    >,
     pub(crate) drag_hover_output: Option<flamewm_api::OutputId>,
     /// Taskbar surface the hold was armed on; the hold cancels once that surface goes away.
     pub(crate) drag_hover_surface: Option<flamewm_ui_x11::SurfaceHandle>,
@@ -141,7 +143,8 @@ pub(crate) struct ShellLoop {
     /// Keyboard-highlighted row of the open row menu. `None` until a navigation key moves it, so no
     /// row looks active when the menu opens; a pointer hover is styled by the menu's `:hover` rule.
     pub(crate) overflow_row: Option<usize>,
-    pub(crate) network_secret: String,
+    /// Typed Wi-Fi password; its buffer is wiped on clear, pop and drop.
+    pub(crate) network_secret: flamewm_shell::quick_controls::host::NetworkSecret,
     pub(crate) network_secret_request_id: Option<u64>,
     /// Polkit prompts in arrival order; the card shows the active one.
     pub(crate) polkit_dialog:
@@ -207,7 +210,6 @@ pub(crate) struct ShellLoop {
     /// The release decides minimise/restore from this, so a dock click cannot first focus the app
     /// and then see it as focused (and so a multi-window app minimises the exact pressed window).
     pub(crate) dock_press_focus: Option<(usize, Option<flamewm_api::WindowRef>)>,
-    pub(crate) dock_catalog: Option<Vec<dock::CatalogEntry>>,
     pub(crate) dock_drag: Option<dock::DockDrag>,
     pub(crate) dock_menu: Option<flamewm_ui_x11::SurfaceHandle>,
     pub(crate) dock_menu_slot: Option<usize>,
@@ -251,8 +253,8 @@ pub(crate) struct ShellLoop {
     pub(crate) quick_kind_open: Option<flamewm_shell::quick_controls::QuickControlKind>,
     /// Unmute gate for wheel ticks on a muted default sink (the slider's one-per-second rule).
     pub(crate) wheel_unmute_sent: Option<(String, Instant)>,
-    /// Group closed by the latest outside-press dismissal; consumes its opener.
-    pub(crate) dismiss_latch: Option<crate::entry::event_router::DismissLatch>,
+    /// Sole owner of taskbar popup transition state: the dismiss latch and repeat-press decisions.
+    pub(crate) popup_machine: flamewm_shell::taskbar::popup_machine::PopupMachine,
     /// One-shot: task-slot icons re-requested once the loader exists.
     pub(crate) task_icon_prime_armed: bool,
     /// Game mode: a focused fullscreen window suspends weather, usage and seconds-clock work.
@@ -279,6 +281,7 @@ pub(crate) struct ShellLoop {
     pub(crate) weather_tray_retry: weather::WeatherTrayRetry,
     /// AI usage scheduler: fetches enabled providers on a timer and feeds the card.
     pub(crate) usage: flamewm_shell::usage_host::UsageHost,
+    /// Token of the widget probe only; fetch workers get their own tokens from `usage`.
     usage_cancellation: Option<flamewm_shell::usage_host::UsageCancellation>,
     usage_close_pending: bool,
     /// When the open usage card was last projected; drives the one-minute countdown refresh.
@@ -365,10 +368,10 @@ impl ShellLoop {
             active_start_launch: None,
             quick_audio_open: false,
             quick_kind_open: None,
-            dismiss_latch: None,
+            popup_machine: Default::default(),
             context_menu: None,
             overflow_row: None,
-            network_secret: String::new(),
+            network_secret: flamewm_shell::quick_controls::host::NetworkSecret::default(),
             network_secret_request_id: None,
             polkit_dialog: Default::default(),
             polkit_agent: None,
@@ -399,7 +402,6 @@ impl ShellLoop {
             dock_trash_full: false,
             dock_bounce: None,
             dock_press_focus: None,
-            dock_catalog: None,
             dock_drag: None,
             dock_menu: None,
             dock_menu_slot: None,

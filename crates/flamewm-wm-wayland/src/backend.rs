@@ -35,6 +35,7 @@ pub(crate) const NESTED_OUTPUT_NAME: &str = "winit-1";
 pub(crate) const HEADLESS_OUTPUT_NAME: &str = "headless-1";
 
 /// The DRM connector name, e.g. `eDP-1` or `HDMI-A-1`: the kernel interface name and its id.
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub(crate) fn drm_output_name(interface: &str, interface_id: u32) -> String {
     format!("{interface}-{interface_id}")
 }

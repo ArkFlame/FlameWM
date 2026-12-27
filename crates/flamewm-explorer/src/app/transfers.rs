@@ -755,7 +755,12 @@ impl ExplorerApp {
                     ..
                 },
                 "primary",
-            ) => self.send_transfer(sources, directory, move_it, Conflict::Skip),
+            ) => self.run_pending(Pending::Transfer {
+                sources,
+                directory,
+                move_it,
+                conflict: Conflict::Skip,
+            }),
             (
                 Dialog::Conflicts {
                     sources,
@@ -764,7 +769,12 @@ impl ExplorerApp {
                     ..
                 },
                 "secondary",
-            ) => self.send_transfer(sources, directory, move_it, Conflict::KeepBoth),
+            ) => self.run_pending(Pending::Transfer {
+                sources,
+                directory,
+                move_it,
+                conflict: Conflict::KeepBoth,
+            }),
             (
                 Dialog::Conflicts {
                     sources,
@@ -791,7 +801,13 @@ impl ExplorerApp {
         }
     }
 
+    /// Starts a confirmed operation. Every variant shares the one worker and the `busy` flag, so a
+    /// dialog confirmed while another job runs is refused, not queued: that job's completion would
+    /// clear `busy` while this one still waits behind it.
     pub(crate) fn run_pending(&mut self, pending: Pending) {
+        if self.refuse_if_busy() {
+            return;
+        }
         match pending {
             Pending::Delete(paths) => {
                 if self.tx.send(WorkerJob::Delete { paths }).is_ok() {
@@ -825,9 +841,6 @@ impl ExplorerApp {
                 directory,
                 force_copy,
             } => {
-                if self.refuse_if_busy() {
-                    return;
-                }
                 let text = if force_copy {
                     "Copying dropped items…"
                 } else {
@@ -983,5 +996,34 @@ mod source_facts_tests {
         assert!(facts[1].exists && !facts[1].is_dir);
         assert!(facts[2].exists && facts[2].is_dir);
         assert!(!facts[3].exists);
+    }
+}
+
+#[cfg(test)]
+mod busy_guard_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_confirmed_operation_while_busy_is_refused_and_never_queued() {
+        let (tx, rx) = mpsc::channel();
+        let (scan_tx, _scan_rx) = mpsc::channel();
+        let (chooser_tx, _chooser_rx) = mpsc::channel();
+        let mut app = ExplorerApp::new(PathBuf::from("/tmp"), tx, scan_tx, chooser_tx);
+        app.busy = true;
+        let path = PathBuf::from("/tmp/flamewm-busy-guard");
+        app.run_pending(Pending::Trash(vec![path.clone()]));
+        app.run_pending(Pending::Delete(vec![path.clone()]));
+        app.run_pending(Pending::Transfer {
+            sources: vec![path],
+            directory: PathBuf::from("/tmp"),
+            move_it: true,
+            conflict: Conflict::KeepBoth,
+        });
+        assert!(
+            rx.try_recv().is_err(),
+            "no job may be queued behind the running one"
+        );
+        assert_eq!(app.model.status, "File operation already in progress");
     }
 }

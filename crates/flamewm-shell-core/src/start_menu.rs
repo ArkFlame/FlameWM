@@ -355,36 +355,87 @@ impl StartEntry {
         }
     }
 
+    /// Rank of a whole normalized query as `(worst word rank, summed gaps)`, lower is better, or
+    /// `None` when any word matches no field. Like KDE Kickoff, every query word must match
+    /// somewhere, in any order (`visual code` finds `Visual Studio Code`). A multi-word query also
+    /// ranks by the whole phrase when a field contains it, so `Visual Code` beats `Visual Studio Code`.
     fn score(&self, needle: &str) -> Option<(u8, usize)> {
         if needle.is_empty() {
             return Some((0, 0));
         }
-        let mut best = None;
-        for field in std::iter::once(&self.name)
-            .chain(self.keywords.iter())
-            .chain(std::iter::once(&self.generic_name))
-            .chain(std::iter::once(&self.comment))
-            .chain(std::iter::once(&self.id))
-            .chain(self.categories.iter())
-        {
-            let score = if field.starts_with(needle) {
-                Some((0, 0))
-            } else if field
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|word| word.starts_with(needle))
-            {
-                Some((1, 0))
-            } else if field.contains(needle) {
-                Some((2, 0))
-            } else {
-                fuzzy_score(field, needle).map(|gaps| (3, gaps))
-            };
-            if let Some(score) = score {
-                best = Some(best.map_or(score, |current: (u8, usize)| current.min(score)));
-            }
+        let mut worst = (0u8, 0usize);
+        for word in needle.split_whitespace() {
+            let (rank, gaps) = self.score_word(word)?;
+            worst = (worst.0.max(rank), worst.1 + gaps);
         }
-        best
+        if needle.split_whitespace().nth(1).is_none() {
+            return Some(worst);
+        }
+        Some(
+            self.score_word(needle)
+                .map_or(worst, |phrase| phrase.min(worst)),
+        )
     }
+
+    /// Best rank of one word over every searchable field of this application.
+    fn score_word(&self, needle: &str) -> Option<(u8, usize)> {
+        std::iter::once((self.name.as_str(), FieldTier::Name))
+            .chain(std::iter::once((
+                self.generic_name.as_str(),
+                FieldTier::Describing,
+            )))
+            .chain(
+                self.keywords
+                    .iter()
+                    .map(|keyword| (keyword.as_str(), FieldTier::Describing)),
+            )
+            .chain(std::iter::once((
+                self.comment.as_str(),
+                FieldTier::Incidental,
+            )))
+            .chain(std::iter::once((self.id.as_str(), FieldTier::Incidental)))
+            .chain(
+                self.categories
+                    .iter()
+                    .map(|category| (category.as_str(), FieldTier::Incidental)),
+            )
+            .filter_map(|(field, tier)| field_score(field, needle, tier))
+            .min()
+    }
+}
+
+/// How strongly a field of an application may rank. The name is the primary signal; the generic
+/// name and keywords describe the application; comment, id and categories are prose or identifiers
+/// and only match as a substring, so a reverse-DNS id or a long comment never outranks a name hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldTier {
+    Name,
+    Describing,
+    Incidental,
+}
+
+/// Rank of `needle` in one field as `(kind * 2 + lane, gaps)`, lower is better. Kind is prefix (0),
+/// word start (1), substring (2) or fuzzy subsequence (3). Within a kind the name outranks the other
+/// fields, so a name prefix beats a keyword prefix (and a name word start beats a keyword word start).
+/// Fuzzy matching is limited to the name and the generic name/keywords: a subsequence through a
+/// comment sentence matches almost any short query.
+fn field_score(field: &str, needle: &str, tier: FieldTier) -> Option<(u8, usize)> {
+    let lane = u8::from(tier != FieldTier::Name);
+    let (kind, gaps) = if tier == FieldTier::Incidental {
+        field.contains(needle).then_some((2, 0))?
+    } else if field.starts_with(needle) {
+        (0, 0)
+    } else if field
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.starts_with(needle))
+    {
+        (1, 0)
+    } else if field.contains(needle) {
+        (2, 0)
+    } else {
+        (3, fuzzy_score(field, needle)?)
+    };
+    Some((kind * 2 + lane, gaps))
 }
 
 fn fuzzy_score(field: &str, needle: &str) -> Option<usize> {
@@ -414,14 +465,19 @@ fn sorted_indices(entries: &[StartEntry]) -> Vec<usize> {
     order
 }
 
-/// Context-free per-character lowercase fold used for both entry fields (at
+/// Context-free per-character search fold used for both entry fields (at
 /// set time) and the query needle (at query time). Whole-string
 /// `str::to_lowercase()` is context-sensitive: word-final `Σ` becomes `ς`,
 /// so a needle ending in `Σ` would fold to `…ς` while the same `Σ` medial in
 /// a longer entry folds to `…σ`, breaking prefix/substring matching.
 /// Folding each `char` independently maps `Σ` to `σ` regardless of position;
 /// an input `ς` is folded to `σ` too, so both sigma forms share one canonical
-/// representation on both paths. Length-changing folds (e.g. `İ`) are kept.
+/// representation on both paths. Latin letters with diacritics fold to their
+/// base letter (`café` → `cafe`, `Émile` → `emile`) and combining marks are
+/// dropped, so decomposed input folds the same as precomposed input. Length-changing
+/// lowercase folds (e.g. `İ`) are kept. Being per-character, the fold is
+/// monotone under prefixes: folding a longer needle never rewrites the folded
+/// characters of a shorter one.
 fn fold_lowercase(value: &str) -> String {
     let mut folded = String::with_capacity(value.len());
     fold_into(&mut folded, value);
@@ -430,12 +486,50 @@ fn fold_lowercase(value: &str) -> String {
 
 fn fold_into(buf: &mut String, value: &str) {
     for ch in value.chars() {
+        if ch.is_ascii() {
+            buf.push(ch.to_ascii_lowercase());
+            continue;
+        }
         if ch == 'ς' {
             buf.push('σ');
-        } else {
-            buf.extend(ch.to_lowercase());
+            continue;
+        }
+        for lower in ch.to_lowercase() {
+            if ('\u{300}'..='\u{36f}').contains(&lower) {
+                continue;
+            }
+            buf.push(latin_base_letter(lower).unwrap_or(lower));
         }
     }
+}
+
+/// Base letter of a lowercase Latin letter with a diacritic or stroke (`é` → `e`, `ł` → `l`).
+/// Covers Latin-1 Supplement and Latin Extended-A/B letters used by European languages; ligatures
+/// and letters with no ASCII base (`ß`, `æ`, `þ`) are left as they are.
+fn latin_base_letter(ch: char) -> Option<char> {
+    Some(match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ơ' | 'ǒ' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ư' => 'u',
+        'ǔ' | 'ǚ' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => return None,
+    })
 }
 
 /// Writes the folded form of the trimmed query (see `fold_lowercase`) into a
@@ -532,6 +626,9 @@ pub struct StartModel {
     pub view: StartView,
     /// Input: whether Start opens in All Programs (applied by `set_show_all_by_default`).
     pub show_all_by_default: bool,
+    /// Revision of the application catalog the current application set was synced from; `None`
+    /// until a sync records one. Lets the open path skip a rebuild when no snapshot was published.
+    catalog_revision: Option<u64>,
 }
 
 impl PartialEq for StartModel {
@@ -544,6 +641,7 @@ impl PartialEq for StartModel {
             && self.generation == other.generation
             && self.view == other.view
             && self.show_all_by_default == other.show_all_by_default
+            && self.catalog_revision == other.catalog_revision
     }
 }
 
@@ -563,6 +661,7 @@ impl Clone for StartModel {
             generation: fresh_generation(),
             view: self.view,
             show_all_by_default: self.show_all_by_default,
+            catalog_revision: self.catalog_revision,
         }
     }
 }
@@ -580,6 +679,7 @@ impl StartModel {
             generation: fresh_generation(),
             view: StartView::Categories,
             show_all_by_default: false,
+            catalog_revision: None,
         };
         model.rebuild();
         model
@@ -601,6 +701,18 @@ impl StartModel {
     #[must_use]
     pub fn applications(&self) -> &[DesktopApplication] {
         &self.applications
+    }
+
+    /// Catalog revision the application set was last synced from, `None` before any sync.
+    #[must_use]
+    pub const fn catalog_revision(&self) -> Option<u64> {
+        self.catalog_revision
+    }
+
+    /// Records the catalog revision the application set was built from. Does not bump the
+    /// generation: the set itself is unchanged by recording it.
+    pub fn set_catalog_revision(&mut self, revision: u64) {
+        self.catalog_revision = Some(revision);
     }
 
     /// Replaces the stored query and bumps the generation when it changes, so
@@ -748,11 +860,11 @@ impl StartModel {
         // earlier character (no final-sigma flip). If a fold changes an earlier
         // character when the query grows, `starts_with` fails and the full
         // sorted set is rescanned. When it holds, the cached chars are the
-        // leading chars of `needle`, and every `score` branch is monotone
-        // under taking a needle prefix (field/word `starts_with`,
-        // `contains`, and fuzzy subsequence), so any entry scoring for
-        // `needle` also scored for `cached_needle`. Same generation and
-        // category keep `entries` and `admits` unchanged, hence the cached
+        // leading chars of `needle`, and every word match is monotone under
+        // taking a needle prefix (field/word `starts_with`, `contains`, and
+        // fuzzy subsequence); a longer needle only adds words or extends the
+        // last one, so any entry matching `needle` also matched `cached_needle`. Same
+        // generation and category keep `entries` and `admits` unchanged, hence the cached
         // indices are a superset of the new matches (empty cached needle
         // included: it scores `Some` for every entry).
         let narrowed = cache.as_ref().and_then(
@@ -998,6 +1110,59 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].name, "Alpha");
         assert_eq!(results[1].name, "Zulu");
+    }
+
+    #[test]
+    fn name_outranks_keyword_at_the_same_match_kind() {
+        let mut keyword_app = application("Alpha");
+        keyword_app.keywords = vec!["Edit".to_owned()];
+        let name_app = application("Editor");
+        let mut comment_app = application("Zed");
+        comment_app.comment = "Some app that might edit text".to_owned();
+        let applications = vec![keyword_app, name_app, comment_app];
+        let names: Vec<&str> = search_start_applications(&applications, "edit")
+            .iter()
+            .map(|app| app.name.as_str())
+            .collect();
+        assert_eq!(names, ["Editor", "Alpha", "Zed"]);
+    }
+
+    #[test]
+    fn reverse_dns_id_prefix_does_not_outrank_a_name_word_match() {
+        let mut id_app = application("KWrite");
+        id_app.id = DesktopAppId::new("org.kde.kwrite.desktop");
+        let mut word_app = application("Text Organizer");
+        word_app.id = DesktopAppId::new("org.example.organizer.desktop");
+        let applications = vec![id_app, word_app];
+        let names: Vec<&str> = search_start_applications(&applications, "org")
+            .iter()
+            .map(|app| app.name.as_str())
+            .collect();
+        assert_eq!(names, ["Text Organizer", "KWrite"]);
+    }
+
+    #[test]
+    fn fuzzy_subsequence_matches_names_but_not_comments() {
+        let mut comment_app = application("Zebra");
+        comment_app.comment = "Xylophone for fast organizing zones".to_owned();
+        let applications = vec![comment_app];
+        assert_eq!(search_start_applications(&applications, "xyz"), [] as [&flamewm_api::applications::DesktopApplication; 0]);
+        assert_eq!(search_start_applications(&applications, "zbr").len(), 1);
+    }
+
+    #[test]
+    fn catalog_revision_is_unset_until_synced_and_survives_clone() {
+        let mut model = StartModel::new(vec![application("Editor")]);
+        assert_eq!(model.catalog_revision(), None);
+        let generation = model.generation();
+        model.set_catalog_revision(7);
+        assert_eq!(model.catalog_revision(), Some(7));
+        assert_eq!(
+            model.generation(),
+            generation,
+            "recording a revision keeps caches valid"
+        );
+        assert_eq!(model.clone().catalog_revision(), Some(7));
     }
 
     #[test]
@@ -1334,6 +1499,120 @@ mod tests {
                 buffers.results().len(),
                 model.filter_view(StartCategory::All, query).len()
             );
+        }
+    }
+
+    fn start_names(applications: &[DesktopApplication], query: &str) -> Vec<String> {
+        search_start_applications(applications, query)
+            .iter()
+            .map(|app| app.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn multi_word_query_requires_every_word_in_any_order() {
+        let applications = vec![
+            application("Visual Studio Code"),
+            application("Visual Studio"),
+        ];
+        assert_eq!(
+            start_names(&applications, "visual code"),
+            ["Visual Studio Code"]
+        );
+        assert_eq!(
+            start_names(&applications, "code  VISUAL"),
+            ["Visual Studio Code"]
+        );
+        assert_eq!(start_names(&applications, "visual zzz"), [] as [std::string::String; 0]);
+        assert_eq!(
+            start_names(&applications, "visual"),
+            ["Visual Studio", "Visual Studio Code"]
+        );
+    }
+
+    #[test]
+    fn multi_word_query_may_split_words_across_fields() {
+        let mut kate = application("Kate");
+        kate.generic_name = "Text Editor".to_owned();
+        let mut writer = application("Writer");
+        writer.comment = "Edit documents".to_owned();
+        let applications = vec![kate, writer];
+        assert_eq!(start_names(&applications, "kate text"), ["Kate"]);
+        assert_eq!(start_names(&applications, "writer documents"), ["Writer"]);
+        assert_eq!(start_names(&applications, "kate documents"), [] as [std::string::String; 0]);
+    }
+
+    #[test]
+    fn exact_phrase_outranks_scattered_word_matches() {
+        let applications = vec![
+            application("Visual Studio Code"),
+            application("Visual Code"),
+        ];
+        assert_eq!(
+            start_names(&applications, "visual code"),
+            ["Visual Code", "Visual Studio Code"]
+        );
+    }
+
+    #[test]
+    fn diacritics_fold_in_both_needle_and_names() {
+        let applications = vec![application("Café Latte"), application("Émile")];
+        assert_eq!(start_names(&applications, "cafe"), ["Café Latte"]);
+        assert_eq!(start_names(&applications, "CAFÉ latte"), ["Café Latte"]);
+        assert_eq!(start_names(&applications, "émile"), ["Émile"]);
+        assert_eq!(start_names(&applications, "emile"), ["Émile"]);
+        // Decomposed input (`e` + combining acute) folds like the precomposed letter.
+        assert_eq!(start_names(&applications, "e\u{301}mile"), ["Émile"]);
+    }
+
+    #[test]
+    fn accented_names_sort_by_their_base_letter() {
+        let model = StartModel::new(vec![
+            named("z.desktop", "Zulu", &[]),
+            named("e.desktop", "Émile", &[]),
+            named("c.desktop", "Éclair", &[]),
+            named("a.desktop", "Alpha", &[]),
+        ]);
+        let names: Vec<&str> = model
+            .results_view()
+            .iter()
+            .map(|app| app.name.as_str())
+            .collect();
+        assert_eq!(names, ["Alpha", "Éclair", "Émile", "Zulu"]);
+    }
+
+    #[test]
+    fn multi_word_narrowing_matches_one_shot_search() {
+        let model = StartModel::new(vec![
+            named("code.desktop", "Visual Studio Code", &[]),
+            named("vs.desktop", "Visual Studio", &[]),
+            named("cafe.desktop", "Café Latte", &[]),
+        ]);
+        let mut buffers = StartSearchBuffers::default();
+        for query in [
+            "v",
+            "visual",
+            "visual c",
+            "visual code",
+            "visual co d",
+            "visual zzz",
+            "visual",
+            "cafe",
+            "cafe la",
+            "cafe late",
+        ] {
+            model.filter_view_into(StartCategory::All, query, &mut buffers);
+            let reused: Vec<&str> = buffers
+                .results()
+                .iter()
+                .map(|app| app.name.as_str())
+                .collect();
+            let one_shot: Vec<&str> = model
+                .filter_view(StartCategory::All, query)
+                .iter()
+                .map(|app| app.name.as_str())
+                .collect();
+            assert_eq!(reused, one_shot, "query {query:?}");
         }
     }
 }

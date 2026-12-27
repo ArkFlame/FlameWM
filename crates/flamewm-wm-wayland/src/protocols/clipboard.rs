@@ -1,15 +1,18 @@
-//! Text selections outlive their client, as in `KWin`/`Klipper` and the smithay anvil example.
+//! Selections outlive their client, as in `KWin`/`Klipper` and the smithay anvil example.
 //!
-//! When a client offers a text selection, the compositor reads the text once and re-publishes it as a
-//! compositor-owned selection. The owner can then exit and paste still works. Smithay clears a dead
-//! client's selection silently, so owner exit never reaches `SelectionHandler::new_selection`; only an
-//! explicit clear (a focused client sending a null selection) does, which drops the cached text. A
-//! selection larger than `MAX_TEXT_BYTES` or unreadable within `READ_TIMEOUT` is not kept.
+//! When a client offers a selection, the compositor reads its targets once and re-publishes them as a
+//! compositor-owned selection. Text, file lists (`text/uri-list`, `x-special/gnome-copied-files`, the KDE
+//! cut flag) and `image/png` are kept, with the same caps as the X11 keeper (`flamewm-clipboard`'s
+//! `history.rs`). The owner can then exit and paste still works. Smithay clears a dead client's selection
+//! silently, so owner exit never reaches `SelectionHandler::new_selection`; only an explicit clear (a
+//! focused client sending a null selection) does, which drops the cached targets. A target larger than
+//! its cap, idle for `READ_IDLE_TIMEOUT`, or still arriving after its max lifetime is not kept.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
+use std::ops::Deref;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,32 +29,47 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, Mode, PostAction, RegistrationToken};
 use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::selection::data_device::{
-    request_data_device_client_selection, set_data_device_selection,
+    clear_data_device_selection, request_data_device_client_selection, set_data_device_selection,
 };
 use smithay::wayland::selection::primary_selection::{
-    request_primary_client_selection, set_primary_selection,
+    clear_primary_selection, request_primary_client_selection, set_primary_selection,
 };
 
 use crate::state::State;
 
 /// Text mime types in preference order; the first one a source offers is the one read.
 pub const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
-/// Largest selection kept. Bigger selections are dropped and the selection is not re-published.
+/// Largest text target kept. Bigger text is dropped and the selection is not re-published.
 pub const MAX_TEXT_BYTES: usize = 1 << 20;
-/// A source that has not finished sending within this time is not kept.
-pub const READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Largest file list or PNG image kept, and the largest history item. Same as the X11 keeper.
+pub const MAX_ITEM_BYTES: usize = 16 << 20;
+/// A source that sends nothing for this long is not kept. Every arriving chunk restarts it, so a
+/// slow but steady source is not cut off.
+pub const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Absolute cap on one text target's read, from its request, however steadily the source sends.
+pub const READ_MAX_LIFETIME: Duration = Duration::from_secs(10);
+/// Absolute cap on one binary target's read (file list or image), so a 16 MiB transfer can finish.
+/// Matches the X11 keeper's INCR transfer lifetime.
+pub const BLOB_READ_MAX_LIFETIME: Duration = Duration::from_secs(30);
 /// Bytes one readiness turn may read before it yields the loop. Level-triggered, so the rest of a
 /// large selection is read on the next turn.
 const READ_TURN_BYTES: usize = 256 << 10;
 /// Clipboard history length. Klipper's default (`klipper/historymodel.cpp`, `MaxClipItems`).
 pub const HISTORY_LEN: usize = 20;
-/// Total bytes across history entries. Entries are shared with the current selection, so this cap
-/// bounds retained clipboard RAM without copying anything when an entry is kept or re-selected.
-pub const MAX_HISTORY_BYTES: usize = 8 << 20;
+/// Total bytes across history items, the X11 keeper's cap. Items are shared with the current selection,
+/// so this cap bounds retained clipboard RAM without copying anything when an item is kept or re-selected.
+pub const MAX_HISTORY_BYTES: usize = 32 << 20;
 /// Preview length in characters for one history entry.
 pub const PREVIEW_CHARS: usize = 120;
 /// KDE/KeePassXC convention (`x-kde-passwordManagerHint`): a source offering it holds a secret.
 pub const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+/// Targets kept beside text, named as the X11 keeper's codec names them.
+const URI_LIST: &str = "text/uri-list";
+const GNOME_FILES: &str = "x-special/gnome-copied-files";
+const KDE_CUT: &str = "application/x-kde-cutselection";
+const IMAGE_PNG: &str = "image/png";
+/// First eight bytes of every PNG file.
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// True when a selection's offered mime types mark it as a password-manager secret.
 pub fn is_sensitive(offered: &[String]) -> bool {
@@ -73,68 +91,262 @@ pub fn preview(text: &str) -> String {
     flamewm_api::format::truncate_chars(line, PREVIEW_CHARS - 1)
 }
 
-/// Newest-first history of distinct text entries on CLIPBOARD. Each entry has a stable id.
-/// Pure memory: no I/O, no timers.
+/// Largest kept size of one target: text targets get `MAX_TEXT_BYTES`, the rest `MAX_ITEM_BYTES`.
+fn target_limit(mime: &str) -> usize {
+    if TEXT_MIMES.contains(&mime) {
+        MAX_TEXT_BYTES
+    } else {
+        MAX_ITEM_BYTES
+    }
+}
+
+/// How long one target's read may run from its request: text as before, binary targets longer.
+fn read_max_lifetime(mime: &str) -> Duration {
+    if TEXT_MIMES.contains(&mime) {
+        READ_MAX_LIFETIME
+    } else {
+        BLOB_READ_MAX_LIFETIME
+    }
+}
+
+/// Whether bytes read for `mime` are kept: non-empty, within the target's cap, and a PNG file when the
+/// mime is `image/png`.
+fn usable_target(mime: &str, bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= target_limit(mime)
+        && (mime != IMAGE_PNG || bytes.starts_with(PNG_SIGNATURE))
+}
+
+/// The targets one offer is read for, in read order. Files (with the KDE cut flag and a text target)
+/// beat an image, which beats text. The primary selection keeps text only.
+fn wanted_targets(ty: SelectionTarget, offered: &[String]) -> Vec<&'static str> {
+    let text = pick_text_mime(offered);
+    if ty == SelectionTarget::Primary {
+        return text.into_iter().collect();
+    }
+    let has = |mime: &str| offered.iter().any(|offer| offer == mime);
+    if has(GNOME_FILES) || has(URI_LIST) {
+        let mut wanted: Vec<&'static str> = [GNOME_FILES, URI_LIST, KDE_CUT]
+            .into_iter()
+            .filter(|mime| has(mime))
+            .collect();
+        wanted.extend(text);
+        return wanted;
+    }
+    if has(IMAGE_PNG) {
+        return vec![IMAGE_PNG];
+    }
+    text.into_iter().collect()
+}
+
+/// The targets to read for a client's new selection. Nothing is read while the session is locked, and
+/// a password-manager secret is never read.
+fn targets_to_read(
+    ty: SelectionTarget,
+    offered: &[String],
+    session_locked: bool,
+) -> Vec<&'static str> {
+    if !history_visible(session_locked) || is_sensitive(offered) {
+        return Vec::new();
+    }
+    wanted_targets(ty, offered)
+}
+
+/// Decodes the `%XX` escapes of a URI path. A malformed escape is kept as written.
+fn decode_path(path: &[u8]) -> String {
+    let mut out = Vec::with_capacity(path.len());
+    let mut rest = path;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%'
+            && let [high, low, after @ ..] = tail
+            && let (Some(high), Some(low)) = (hex_digit(*high), hex_digit(*low))
+        {
+            out.push(high * 16 + low);
+            rest = after;
+        } else {
+            out.push(byte);
+            rest = tail;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    char::from(byte).to_digit(16).map(|digit| digit as u8)
+}
+
+/// Most further paths a file-list preview counts. Past it the count reads `+N+`, so the scan on the loop
+/// stays bounded however long the list is.
+const FILE_COUNT_CAP: usize = 1000;
+/// Raw bytes of the first path a preview decodes. Each decoded byte costs at most three raw bytes and a
+/// character at most four bytes, so this many raw bytes always hold `PREVIEW_CHARS` characters or more.
+const PREVIEW_PATH_SCAN: usize = 12 * PREVIEW_CHARS;
+
+/// Preview of a file list: its first path (decoded), then how many more follow. Reads the `file://`
+/// lines of a `text/uri-list` or `x-special/gnome-copied-files` payload. Works on bytes and decodes
+/// only what it shows, so a large list is not validated or copied whole on the loop.
+fn file_preview(list: &[u8]) -> Option<String> {
+    let mut paths = list
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"file://"));
+    let raw = paths.next()?;
+    let first = preview(&decode_path(&raw[..raw.len().min(PREVIEW_PATH_SCAN)]));
+    if first.is_empty() {
+        return None;
+    }
+    Some(match paths.take(FILE_COUNT_CAP).count() {
+        0 => first,
+        more if more < FILE_COUNT_CAP => format!("{first} (+{more})"),
+        _ => format!("{first} (+{FILE_COUNT_CAP}+)"),
+    })
+}
+
+/// The target kept for exactly `mime`, if any.
+fn target<'a>(targets: &'a [Kept], mime: &str) -> Option<&'a Kept> {
+    targets.iter().find(|kept| kept.mime == mime)
+}
+
+/// The entry's preview: its file list, its image size, or its text. None when there is nothing to show,
+/// such as non-UTF-8 text, which history does not list.
+fn preview_of(targets: &[Kept]) -> Option<String> {
+    let list = target(targets, URI_LIST).or_else(|| target(targets, GNOME_FILES));
+    if let Some(files) = list.and_then(|list| file_preview(list.bytes.as_slice())) {
+        return Some(files);
+    }
+    if let Some(png) = target(targets, IMAGE_PNG) {
+        return Some(format!(
+            "Image (PNG, {} KB)",
+            (png.bytes.len() / 1024).max(1)
+        ));
+    }
+    let text = targets.iter().find(|kept| kept.utf8)?;
+    Some(preview(std::str::from_utf8(text.bytes.as_slice()).ok()?))
+}
+
+/// The preview and total size of a selection the history may keep, or None: no targets, a target that
+/// is not usable, a total over `MAX_ITEM_BYTES`, or nothing to preview.
+fn admit(targets: &[Kept]) -> Option<(String, usize)> {
+    if targets.is_empty()
+        || !targets
+            .iter()
+            .all(|kept| usable_target(kept.mime, kept.bytes.as_slice()))
+    {
+        return None;
+    }
+    let len: usize = targets.iter().map(|kept| kept.bytes.len()).sum();
+    if len > MAX_ITEM_BYTES {
+        return None;
+    }
+    Some((preview_of(targets)?, len))
+}
+
+/// The bytes of one kept target, shared by `Arc` between the selection slot, history entries and any paste
+/// writer still sending them. Its own `Drop` overwrites the bytes, and `Drop` runs exactly once, when the
+/// last `Arc` clone goes, whichever holder that is. So a copied secret never stays readable in freed memory,
+/// and no holder has to know whether it is the last one.
+#[derive(PartialEq, Eq)]
+pub struct Payload(Vec<u8>);
+
+impl Deref for Payload {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        wipe_buffer(&mut self.0);
+    }
+}
+
+/// One kept target: the bytes a client reads for `mime`. The selection slot and the history share its
+/// payload, so keeping an item copies no bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Kept {
+    mime: &'static str,
+    bytes: Arc<Payload>,
+    /// UTF-8 text, checked once when kept, so serving a paste never rescans it.
+    utf8: bool,
+}
+
+impl Kept {
+    /// Keeps `bytes` as the target for `mime`. The caller has checked `usable_target`.
+    pub fn new(mime: &'static str, bytes: Vec<u8>) -> Self {
+        let utf8 = TEXT_MIMES.contains(&mime) && std::str::from_utf8(&bytes).is_ok();
+        Self {
+            mime,
+            bytes: Arc::new(Payload(bytes)),
+            utf8,
+        }
+    }
+
+    /// Whether this target answers a read for `mime`. UTF-8 text answers every text mime.
+    fn serves(&self, mime: &str) -> bool {
+        self.mime == mime
+            || (self.utf8 && TEXT_MIMES.contains(&self.mime) && TEXT_MIMES.contains(&mime))
+    }
+}
+
+/// Newest-first history of distinct selections on CLIPBOARD (text, file lists, PNG images). Each entry
+/// has a stable id. Pure memory: no I/O, no timers.
 #[derive(Default)]
-pub struct TextHistory {
+pub struct ClipHistory {
     next_id: u64,
     items: VecDeque<HistoryItem>,
     bytes: usize,
-    /// Advanced by every mutation (`push` that keeps text, `clear`), so a reader can tell whether
+    /// Advanced by every mutation (`push` that keeps an item, `clear`), so a reader can tell whether
     /// the listed summaries changed since it last looked without rebuilding them.
     revision: u64,
 }
 
-/// One kept entry. The preview is computed once at push, so listing never rescans the text.
-/// The bytes are shared with the selection slot, so keeping an entry copies no payload.
+/// One kept entry. The preview is computed once at push, so listing never rescans the targets.
+/// The targets are shared with the selection slot, so keeping an entry copies no payload.
 struct HistoryItem {
     id: u64,
-    bytes: Arc<Vec<u8>>,
+    targets: Vec<Kept>,
     preview: String,
+    /// Total bytes of `targets`, which is what the byte cap counts.
+    len: usize,
 }
 
 impl Drop for HistoryItem {
-    /// Overwrites the kept text and its preview when the entry is evicted, cleared or the history
-    /// goes away, as the X11 keeper's history does, so a copied secret does not stay readable in
-    /// freed memory. The payload is shared with the selection slot: it is wiped here only when
-    /// this entry holds the last reference; a payload the selection slot still holds is only freed
-    /// by its last holder, as before.
+    /// Overwrites the preview when the entry is evicted, cleared or the history goes away, as the X11
+    /// keeper's history does. Each target's `Payload` wipes its bytes once no other holder has them.
     fn drop(&mut self) {
-        wipe_shared(&mut self.bytes);
         let mut preview = std::mem::take(&mut self.preview).into_bytes();
         preview.fill(0);
         let _ = std::hint::black_box(&preview);
     }
 }
 
-impl TextHistory {
-    /// Adds `bytes` at the front, moving an equal entry there with a fresh id. Returns false for
-    /// empty text, non-UTF-8 bytes, or text above `MAX_TEXT_BYTES`. The caller passes the slot's
-    /// shared bytes, so history never duplicates the text.
-    pub fn push(&mut self, bytes: Arc<Vec<u8>>) -> bool {
-        if bytes.is_empty() || bytes.len() > MAX_TEXT_BYTES {
-            return false;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+impl ClipHistory {
+    /// Adds the selection's targets at the front, moving an equal entry there with a fresh id. Returns
+    /// false when `admit` refuses them. The targets share their bytes with the slot, so history never
+    /// duplicates a payload.
+    pub fn push(&mut self, targets: Vec<Kept>) -> bool {
+        let Some((preview, len)) = admit(&targets) else {
             return false;
         };
-        if let Some(pos) = self.items.iter().position(|item| item.bytes == bytes) {
-            self.bytes -= self.items[pos].bytes.len();
-            self.items.remove(pos);
+        if let Some(pos) = self.items.iter().position(|item| item.targets == targets)
+            && let Some(old) = self.items.remove(pos)
+        {
+            self.bytes -= old.len;
         }
         self.next_id += 1;
-        let preview = preview(text);
-        self.bytes += bytes.len();
+        self.bytes += len;
         self.items.push_front(HistoryItem {
             id: self.next_id,
-            bytes,
+            targets,
             preview,
+            len,
         });
         while self.items.len() > HISTORY_LEN || self.bytes > MAX_HISTORY_BYTES {
             let Some(old) = self.items.pop_back() else {
                 break;
             };
-            self.bytes -= old.bytes.len();
+            self.bytes -= old.len;
         }
         self.revision += 1;
         true
@@ -154,17 +366,17 @@ impl TextHistory {
             .map(|item| ClipboardHistoryEntry {
                 id: item.id,
                 preview: item.preview.clone(),
-                len: item.bytes.len(),
+                len: item.len,
             })
             .collect()
     }
 
-    /// Shared bytes of entry `id`; re-selecting it copies a refcount, not the text.
-    pub fn get(&self, id: u64) -> Option<Arc<Vec<u8>>> {
+    /// The targets of entry `id`; re-selecting it copies refcounts, not the bytes.
+    pub fn get(&self, id: u64) -> Option<Vec<Kept>> {
         self.items
             .iter()
             .find(|item| item.id == id)
-            .map(|item| Arc::clone(&item.bytes))
+            .map(|item| item.targets.clone())
     }
 
     pub fn clear(&mut self) {
@@ -188,46 +400,47 @@ pub fn pick_text_mime(offered: &[String]) -> Option<&'static str> {
         .find(|mime| offered.iter().any(|o| o == mime))
 }
 
-/// Overwrites a payload when its last holder lets go, so a copied secret does not stay readable in
-/// freed memory. A payload still shared (a history entry or the selection) is left for its last holder.
-fn wipe_shared(bytes: &mut Arc<Vec<u8>>) {
-    if let Some(bytes) = Arc::get_mut(bytes) {
-        bytes.fill(0);
-        // A plain dead store could be optimized away; observing the buffer keeps the overwrite.
-        let _ = std::hint::black_box(&*bytes);
+/// Overwrites a read buffer that is being dropped unkept, such as a read abandoned past its cap.
+fn wipe_buffer(bytes: &mut Vec<u8>) {
+    bytes.fill(0);
+    // A plain dead store could be optimized away; observing the buffer keeps the overwrite.
+    let _ = std::hint::black_box(&*bytes);
+}
+
+/// Makes room for `extra` more bytes in a read buffer. A reallocation moves the bytes to a new allocation
+/// and would otherwise leave the old one freed but unwiped, so the old buffer is wiped before it is dropped.
+fn reserve_wiping(bytes: &mut Vec<u8>, extra: usize) {
+    let needed = bytes.len() + extra;
+    if needed <= bytes.capacity() {
+        return;
+    }
+    // Doubling, like `Vec`'s own growth, so the capacity stays a power of two up to the caps.
+    let mut grown = Vec::with_capacity(needed.max(bytes.capacity().saturating_mul(2)));
+    grown.extend_from_slice(bytes.as_slice());
+    wipe_buffer(bytes);
+    *bytes = grown;
+}
+
+/// The bytes of one read in progress. Overwritten when dropped, so a read that ends without being kept
+/// (a timer, a replaced or locked selection) leaves no readable copy behind.
+struct ReadBuffer(Vec<u8>);
+
+impl Drop for ReadBuffer {
+    fn drop(&mut self) {
+        wipe_buffer(&mut self.0);
     }
 }
 
-/// Wipes the payload a slot held before it was replaced or cleared.
-fn wipe_kept(previous: Option<Kept>) {
-    if let Some(mut kept) = previous {
-        wipe_shared(&mut kept.bytes);
-    }
-}
-
-/// Bytes kept for one selection target, with the UTF-8 verdict cached at completion so serving a
-/// paste never rescans a large payload on the compositor loop.
-struct Kept {
-    mime: &'static str,
-    bytes: Arc<Vec<u8>>,
-    utf8: bool,
-}
-
-fn kept_bytes(mime: &'static str, bytes: Arc<Vec<u8>>) -> Kept {
-    let utf8 = std::str::from_utf8(&bytes).is_ok();
-    Kept { mime, bytes, utf8 }
-}
-
-/// Text kept for one selection target. Generations invalidate reads that were started for an
-/// earlier selection, so a late read cannot replace a newer one.
+/// Targets kept for one selection slot. Generations invalidate reads that were started for an earlier
+/// selection, so a late read cannot replace a newer one.
 #[derive(Default)]
-pub struct TextSlot {
+pub struct SelectionSlot {
     generation: u64,
-    kept: Option<Kept>,
+    kept: Vec<Kept>,
 }
 
-impl TextSlot {
-    /// A new selection replaces the old text. Returns the generation the read must present.
+impl SelectionSlot {
+    /// A new selection replaces the old targets. Returns the generation the reads must present.
     pub fn begin(&mut self) -> u64 {
         self.clear();
         self.generation
@@ -241,46 +454,23 @@ impl TextSlot {
     /// Explicit clear, or the start of a replacement. Invalidates any read in flight.
     pub fn clear(&mut self) {
         self.generation += 1;
-        wipe_kept(self.kept.take());
+        self.kept.clear();
     }
 
-    /// Keeps the bytes of a finished read. Returns false, and keeps nothing, when the read is stale,
-    /// the source was unreadable (`None`), empty, or larger than `MAX_TEXT_BYTES`.
-    pub fn complete(
-        &mut self,
-        generation: u64,
-        mime: &'static str,
-        bytes: Option<Vec<u8>>,
-    ) -> bool {
+    /// Keeps the targets of a finished read. Returns false, and keeps nothing, when the read is stale or
+    /// no target was read. Targets were checked by `usable_target` when they were read.
+    pub fn complete(&mut self, generation: u64, targets: Vec<Kept>) -> bool {
         if generation != self.generation {
             return false;
         }
-        let kept = bytes
-            .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_TEXT_BYTES)
-            .map(|bytes| kept_bytes(mime, Arc::new(bytes)));
-        let stored = kept.is_some();
-        wipe_kept(std::mem::replace(&mut self.kept, kept));
+        let stored = !targets.is_empty();
+        self.kept = targets;
         stored
     }
 
-    /// Keeps shared bytes already known to be UTF-8 text (a history entry). No copy, no rescan.
-    pub fn complete_utf8(
-        &mut self,
-        generation: u64,
-        mime: &'static str,
-        bytes: Arc<Vec<u8>>,
-    ) -> bool {
-        if generation != self.generation {
-            return false;
-        }
-        let kept = (!bytes.is_empty() && bytes.len() <= MAX_TEXT_BYTES).then_some(Kept {
-            mime,
-            bytes,
-            utf8: true,
-        });
-        let stored = kept.is_some();
-        wipe_kept(std::mem::replace(&mut self.kept, kept));
-        stored
+    /// Shared handles to every kept target, for history. Copies refcounts, not bytes.
+    pub fn targets(&self) -> Vec<Kept> {
+        self.kept.clone()
     }
 
     /// The kept bytes as a slice. Only tests read a borrowed slice; serving uses `bytes`.
@@ -290,48 +480,55 @@ impl TextSlot {
     }
 
     /// Shared handle to the kept bytes for a paste, so serving does not copy the payload on the loop.
-    pub fn bytes(&self, mime: &str) -> Option<Arc<Vec<u8>>> {
+    pub fn bytes(&self, mime: &str) -> Option<Arc<Payload>> {
         self.matching(mime).map(|kept| Arc::clone(&kept.bytes))
     }
 
     fn matching(&self, mime: &str) -> Option<&Kept> {
-        self.kept.as_ref().filter(|kept| {
-            kept.mime == mime
-                || (kept.utf8 && TEXT_MIMES.contains(&kept.mime) && TEXT_MIMES.contains(&mime))
-        })
+        self.kept.iter().find(|kept| kept.serves(mime))
     }
 
-    /// Mime types a re-published selection offers. UTF-8 text advertises every text target, so a
-    /// client that asks for `text/plain`, `UTF8_STRING` or `text/plain;charset=utf-8` finds it.
+    /// Mime types a re-published selection offers: every kept target. UTF-8 text advertises every text
+    /// target, so a client that asks for `text/plain`, `UTF8_STRING` or `text/plain;charset=utf-8` finds it.
     pub fn offers(&self) -> Vec<String> {
-        match self.kept.as_ref() {
-            Some(kept) if kept.utf8 && TEXT_MIMES.contains(&kept.mime) => {
-                TEXT_MIMES.iter().map(|m| (*m).to_owned()).collect()
+        let mut offers: Vec<String> = Vec::new();
+        for kept in &self.kept {
+            if kept.utf8 {
+                for mime in TEXT_MIMES {
+                    push_offer(&mut offers, mime);
+                }
+            } else {
+                push_offer(&mut offers, kept.mime);
             }
-            Some(kept) => vec![kept.mime.to_owned()],
-            None => Vec::new(),
         }
+        offers
     }
 }
 
-/// Clipboard and PRIMARY text slots, held by `CompatState`.
+fn push_offer(offers: &mut Vec<String>, mime: &str) {
+    if !offers.iter().any(|offer| offer == mime) {
+        offers.push(mime.to_owned());
+    }
+}
+
+/// Clipboard and PRIMARY slots, held by `CompatState`.
 #[derive(Default)]
 pub struct TextPersistence {
-    clipboard: TextSlot,
-    primary: TextSlot,
-    /// Clipboard text history (PRIMARY is not recorded).
-    pub history: TextHistory,
+    clipboard: SelectionSlot,
+    primary: SelectionSlot,
+    /// Clipboard history (PRIMARY is not recorded).
+    pub history: ClipHistory,
 }
 
 impl TextPersistence {
-    pub fn slot(&self, ty: SelectionTarget) -> &TextSlot {
+    pub fn slot(&self, ty: SelectionTarget) -> &SelectionSlot {
         match ty {
             SelectionTarget::Clipboard => &self.clipboard,
             SelectionTarget::Primary => &self.primary,
         }
     }
 
-    pub fn slot_mut(&mut self, ty: SelectionTarget) -> &mut TextSlot {
+    pub fn slot_mut(&mut self, ty: SelectionTarget) -> &mut SelectionSlot {
         match ty {
             SelectionTarget::Clipboard => &mut self.clipboard,
             SelectionTarget::Primary => &mut self.primary,
@@ -339,43 +536,85 @@ impl TextPersistence {
     }
 }
 
+/// One selection read in progress: the targets not yet requested, the targets already kept, and the
+/// seat they are requested from. Targets are requested one at a time, each after the previous finished.
+struct TargetRead {
+    ty: SelectionTarget,
+    generation: u64,
+    rest: std::vec::IntoIter<&'static str>,
+    kept: Vec<Kept>,
+    seat: Seat<State>,
+}
+
 impl State {
-    /// A client offered `offered` on `ty`: read its text off the loop and keep it. Any other selection
-    /// drops the previous text immediately.
+    /// A client offered `offered` on `ty`: read its targets off the loop and keep them. Any other
+    /// selection drops the previous targets immediately.
     pub(crate) fn read_client_selection(
         &mut self,
         ty: SelectionTarget,
         offered: &[String],
         seat: Seat<Self>,
     ) {
-        // Password-manager secrets are never kept, in the slot or in the history.
-        let Some(mime) = pick_text_mime(offered).filter(|_| !is_sensitive(offered)) else {
+        let wanted = targets_to_read(ty, offered, self.session_locked);
+        if wanted.is_empty() {
             self.compat.clipboard.slot_mut(ty).clear();
+            if !history_visible(self.session_locked) {
+                // Smithay stores the new owner after this call, so the withdrawal runs once it has settled.
+                self.loop_handle
+                    .insert_idle(move |state| state.withdraw_while_locked(ty));
+            }
             return;
-        };
+        }
         let generation = self.compat.clipboard.slot_mut(ty).begin();
         // Smithay reports the new owner before it stores the selection, so the request waits for idle.
         self.loop_handle.insert_idle(move |state| {
-            state.start_text_read(ty, generation, mime, seat);
+            state.start_target_read(TargetRead {
+                ty,
+                generation,
+                rest: wanted.into_iter(),
+                kept: Vec::new(),
+                seat,
+            });
         });
     }
 
-    fn start_text_read(
-        &mut self,
-        ty: SelectionTarget,
-        generation: u64,
-        mime: &'static str,
-        seat: Seat<Self>,
-    ) {
-        if !self.compat.clipboard.slot(ty).is_current(generation) {
+    /// Withdraws a selection a client set while the session is locked, so no client can paste it or
+    /// read it through a data-control device. A no-op once the session is unlocked again.
+    fn withdraw_while_locked(&mut self, ty: SelectionTarget) {
+        if history_visible(self.session_locked) {
             return;
         }
+        match ty {
+            SelectionTarget::Clipboard => clear_data_device_selection(&self.display, &self.seat),
+            SelectionTarget::Primary => clear_primary_selection(&self.display, &self.seat),
+        }
+    }
+
+    /// Requests the next target of a selection read, or publishes the read once no target is left.
+    fn start_target_read(&mut self, mut read: TargetRead) {
+        if !self
+            .compat
+            .clipboard
+            .slot(read.ty)
+            .is_current(read.generation)
+        {
+            return;
+        }
+        let Some(mime) = read.rest.next() else {
+            self.finish_selection_read(read);
+            return;
+        };
+        let (ty, generation, seat) = (read.ty, read.generation, read.seat.clone());
+        let limit = target_limit(mime);
+        let max_lifetime = read_max_lifetime(mime);
         let Ok((reader, writer)) = std::io::pipe() else {
+            self.finish_target_read(read, mime, None);
             return;
         };
         // Nonblocking: a readiness event with nothing to read must never block the compositor loop.
         let reader = OwnedFd::from(reader);
         if set_nonblocking(&reader).is_err() {
+            self.finish_target_read(read, mime, None);
             return;
         }
         let writer = OwnedFd::from(writer);
@@ -390,30 +629,53 @@ impl State {
             }
         };
         if let Err(error) = requested {
-            flamewm_api::diag_eprintln!("flamewm-wayland: keep {ty:?} text: {error}");
+            flamewm_api::diag_eprintln!("flamewm-wayland: keep {ty:?} {mime}: {error}");
+            self.finish_target_read(read, mime, None);
             return;
         }
 
+        // The pending read is shared by both sources: whichever finishes first takes it and removes the
+        // other. Taking it out of the cell is what makes the finish happen exactly once.
+        let pending = Rc::new(Cell::new(Some(read)));
         // Both sources share their token so whichever finishes first removes the other.
         let timer_token = Rc::new(Cell::new(None::<RegistrationToken>));
         let read_token = Rc::new(Cell::new(None::<RegistrationToken>));
+        // When the source last delivered bytes. The timer checks this when it fires and re-arms
+        // itself, so one timer covers the whole read without being recreated per chunk.
+        let started = Instant::now();
+        let progress = Rc::new(Cell::new(started));
         let handle = self.loop_handle.clone();
-        let timer = handle.insert_source(Timer::from_duration(READ_TIMEOUT), {
+        let timer = handle.insert_source(Timer::from_duration(READ_IDLE_TIMEOUT), {
             let read_token = read_token.clone();
+            let progress = progress.clone();
+            let pending = pending.clone();
             move |_, (), state: &mut State| {
+                let deadline = (progress.get() + READ_IDLE_TIMEOUT).min(started + max_lifetime);
+                let now = Instant::now();
+                if now < deadline {
+                    return TimeoutAction::ToDuration(deadline - now);
+                }
                 if let Some(token) = read_token.take() {
                     state.loop_handle.remove(token);
                 }
-                state.finish_text_read(ty, generation, mime, None);
+                if let Some(read) = pending.take() {
+                    state.finish_target_read(read, mime, None);
+                }
                 TimeoutAction::Drop
             }
         });
-        let Ok(timer) = timer else { return };
+        let Ok(timer) = timer else {
+            if let Some(read) = pending.take() {
+                self.finish_target_read(read, mime, None);
+            }
+            return;
+        };
         timer_token.set(Some(timer));
 
-        let mut bytes = Vec::new();
+        let mut bytes = ReadBuffer(Vec::new());
         // One buffer for the whole transfer: every read of every turn reuses it.
-        let mut chunk = [0_u8; 16 * 1024];
+        // Wiped on drop: it holds the last bytes read and lives in the closure, past the read.
+        let mut chunk = ReadBuffer(vec![0_u8; 16 * 1024]);
         // The fd is nonblocking, so a read with nothing queued returns WouldBlock at once.
         let read = handle.insert_source(
             Generic::new(File::from(reader), Interest::READ, Mode::Level),
@@ -423,20 +685,37 @@ impl State {
                     if let Some(token) = timer_token.take() {
                         state.loop_handle.remove(token);
                     }
+                    drop(pending.take());
                     return Ok(PostAction::Remove);
                 }
                 // `NoIoDrop` only derefs to the file; `&File` implements `Read`, so read through it.
                 let mut source: &File = reader.as_ref();
-                let kept = match read_turn(&mut source, &mut bytes, &mut chunk, READ_TURN_BYTES) {
+                let before = bytes.0.len();
+                let turn = read_turn(
+                    &mut source,
+                    &mut bytes.0,
+                    &mut chunk.0,
+                    READ_TURN_BYTES,
+                    limit,
+                );
+                if bytes.0.len() != before {
+                    progress.set(Instant::now());
+                }
+                let kept = match turn {
                     // Drained for now, or this turn spent its budget: the source fires again.
                     Turn::Blocked | Turn::Yield => return Ok(PostAction::Continue),
-                    Turn::Eof => Some(std::mem::take(&mut bytes)),
-                    Turn::Abandon => None,
+                    Turn::Eof => Some(std::mem::take(&mut bytes.0)),
+                    Turn::Abandon => {
+                        wipe_buffer(&mut bytes.0);
+                        None
+                    }
                 };
                 if let Some(token) = timer_token.take() {
                     state.loop_handle.remove(token);
                 }
-                state.finish_text_read(ty, generation, mime, kept);
+                if let Some(read) = pending.take() {
+                    state.finish_target_read(read, mime, kept);
+                }
                 Ok(PostAction::Remove)
             },
         );
@@ -445,28 +724,46 @@ impl State {
         }
     }
 
-    /// Keeps a finished read and re-publishes its text as a compositor-owned selection.
-    fn finish_text_read(
+    /// Keeps what one target read produced, when it is usable, then requests the next target on the loop.
+    fn finish_target_read(
         &mut self,
-        ty: SelectionTarget,
-        generation: u64,
+        mut read: TargetRead,
         mime: &'static str,
         bytes: Option<Vec<u8>>,
     ) {
+        match bytes {
+            Some(bytes) if usable_target(mime, &bytes) => {
+                read.kept.push(Kept::new(mime, bytes));
+            }
+            // Refused (empty, over its cap, or not a PNG): overwrite it, as every unkept read is.
+            Some(mut bytes) => wipe_buffer(&mut bytes),
+            None => {}
+        }
+        // On the loop, not inline: the finished read's fd and timer are gone before the next request.
+        self.loop_handle
+            .insert_idle(move |state| state.start_target_read(read));
+    }
+
+    /// Keeps a finished read's targets and re-publishes them as a compositor-owned selection.
+    fn finish_selection_read(&mut self, read: TargetRead) {
+        let TargetRead {
+            ty,
+            generation,
+            kept,
+            ..
+        } = read;
         if !self
             .compat
             .clipboard
             .slot_mut(ty)
-            .complete(generation, mime, bytes)
+            .complete(generation, kept)
         {
             return;
         }
-        if ty == SelectionTarget::Clipboard
-            && history_visible(self.session_locked)
-            && let Some(bytes) = self.compat.clipboard.slot(ty).bytes(mime)
-        {
-            // Shared with the slot: keeping history costs a refcount, not another copy of the text.
-            self.compat.clipboard.history.push(bytes);
+        if ty == SelectionTarget::Clipboard && history_visible(self.session_locked) {
+            // Shared with the slot: keeping history costs refcounts, not another copy of the bytes.
+            let targets = self.compat.clipboard.slot(ty).targets();
+            self.compat.clipboard.history.push(targets);
         }
         let seat = self.seat.clone();
         let offers = self.compat.clipboard.slot(ty).offers();
@@ -501,19 +798,19 @@ impl State {
         )
     }
 
-    /// Makes history entry `id` the CLIPBOARD selection, served like a kept owner's text. False when
+    /// Makes history entry `id` the CLIPBOARD selection, served like a kept owner's targets. False when
     /// the id is unknown or the session is locked.
     pub(crate) fn select_clipboard_history(&mut self, id: u64) -> bool {
         if !history_visible(self.session_locked) {
             return false;
         }
-        let Some(bytes) = self.compat.clipboard.history.get(id) else {
+        let Some(targets) = self.compat.clipboard.history.get(id) else {
             return false;
         };
         let slot = self.compat.clipboard.slot_mut(SelectionTarget::Clipboard);
         let generation = slot.begin();
-        slot.complete_utf8(generation, TEXT_MIMES[0], bytes);
-        let offers = history_offers(slot.offers());
+        slot.complete(generation, targets);
+        let offers = slot.offers();
         // Smithay does not forward a compositor-set selection to X11: without this an X client that
         // owned CLIPBOARD keeps serving its old text. Claiming it routes X paste reads to the slot.
         if let Some(xwm) = self.xwm.as_mut()
@@ -532,15 +829,6 @@ impl State {
     pub(crate) fn clear_clipboard_history(&mut self) {
         self.compat.clipboard.history.clear();
     }
-}
-
-/// Offers for a history entry made CLIPBOARD: the slot's mime types, or `text/plain;charset=utf-8`
-/// when the slot has none, so `text/plain` and `UTF8_STRING` clients paste it too.
-fn history_offers(mut offers: Vec<String>) -> Vec<String> {
-    if offers.is_empty() {
-        offers.push(TEXT_MIMES[0].to_owned());
-    }
-    offers
 }
 
 /// Most paste writer threads alive at once. A paste past this is refused and its fd closed, so the
@@ -636,18 +924,19 @@ enum Turn {
     Blocked,
     /// The turn spent `READ_TURN_BYTES`: more may be queued, so yield the loop.
     Yield,
-    /// A read failed, or the selection grew past `MAX_TEXT_BYTES`: it is not kept.
+    /// A read failed, or the target grew past its cap: it is not kept.
     Abandon,
 }
 
 /// Reads from `reader` into `bytes` until the reader is empty (`WouldBlock`), ends (`Ok(0)`),
-/// fails, grows `bytes` past `MAX_TEXT_BYTES`, or this turn has read `turn_cap` bytes.
+/// fails, grows `bytes` past `limit`, or this turn has read `turn_cap` bytes.
 /// Interrupted reads are retried. `chunk` is the reusable read buffer.
 fn read_turn<R: Read>(
     reader: &mut R,
     bytes: &mut Vec<u8>,
     chunk: &mut [u8],
     turn_cap: usize,
+    limit: usize,
 ) -> Turn {
     let mut read_this_turn = 0;
     loop {
@@ -657,10 +946,13 @@ fn read_turn<R: Read>(
         match reader.read(chunk) {
             Ok(0) => return Turn::Eof,
             Ok(n) => {
-                bytes.extend_from_slice(&chunk[..n]);
-                if bytes.len() > MAX_TEXT_BYTES {
+                // Checked before the append: the buffer never grows past `limit`, so its capacity
+                // (a power of two, like every cap) never doubles beyond it.
+                if bytes.len() + n > limit {
                     return Turn::Abandon;
                 }
+                reserve_wiping(bytes, n);
+                bytes.extend_from_slice(&chunk[..n]);
                 read_this_turn += n;
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
@@ -691,9 +983,10 @@ fn poll_timeout(budget: Duration) -> rustix::time::Timespec {
 }
 
 /// Writes kept text into a paste's fd on a worker thread, bounded in time and in live writers.
-/// Takes the slot's shared bytes, so the compositor thread never copies the payload. A paste past
-/// the writer cap is refused with a log line; the fd is dropped, so the reader sees EOF.
-pub fn write_off_loop(bytes: Arc<Vec<u8>>, fd: OwnedFd) {
+/// Takes the slot's shared bytes, so the compositor thread never copies the payload. The writer's clone
+/// may be the last one: its drop then wipes the payload, as `Payload`'s drop does for every holder.
+/// A paste past the writer cap is refused with a log line; the fd is dropped, so the reader sees EOF.
+pub fn write_off_loop(bytes: Arc<Payload>, fd: OwnedFd) {
     let deadline = Instant::now() + PASTE_WRITE_DEADLINE;
     let mut written = 0;
     // Inline fast path: a paste the pipe takes at once never costs a thread. Only the unwritten
@@ -751,15 +1044,102 @@ mod tests {
         assert!(history_visible(false));
     }
 
-    #[test]
-    fn history_offers_keep_the_slot_types_and_fall_back_to_utf8_text() {
-        assert_eq!(history_offers(Vec::new()), mimes(&[TEXT_MIMES[0]]));
-        let kept = mimes(&["text/plain", "UTF8_STRING"]);
-        assert_eq!(history_offers(kept.clone()), kept);
-    }
-
     fn mimes(list: &[&str]) -> Vec<String> {
         list.iter().map(|m| (*m).to_owned()).collect()
+    }
+
+    #[test]
+    fn files_beat_images_beat_text_and_primary_keeps_text_only() {
+        let all = mimes(&[GNOME_FILES, URI_LIST, KDE_CUT, IMAGE_PNG, "text/plain"]);
+        assert_eq!(
+            wanted_targets(SelectionTarget::Clipboard, &all),
+            vec![GNOME_FILES, URI_LIST, KDE_CUT, "text/plain"]
+        );
+        assert_eq!(
+            wanted_targets(
+                SelectionTarget::Clipboard,
+                &mimes(&[IMAGE_PNG, "text/plain"])
+            ),
+            vec![IMAGE_PNG]
+        );
+        assert_eq!(wanted_targets(SelectionTarget::Clipboard, &mimes(&["text/html"])), [] as [&str; 0]);
+        assert_eq!(
+            wanted_targets(SelectionTarget::Primary, &all),
+            vec!["text/plain"]
+        );
+    }
+
+    #[test]
+    fn file_preview_decodes_the_first_path_and_counts_the_rest() {
+        let list = b"# comment\nfile:///home/u/My%20File.txt\nfile:///tmp/b\n";
+        assert_eq!(
+            file_preview(list),
+            Some("/home/u/My File.txt (+1)".to_owned())
+        );
+        assert_eq!(
+            file_preview(b"cut\nfile:///tmp/only\n"),
+            Some("/tmp/only".to_owned())
+        );
+        assert_eq!(file_preview(b"text only"), None);
+        assert_eq!(decode_path(b"a%zzb%4"), "a%zzb%4");
+    }
+
+    #[test]
+    fn file_preview_of_a_huge_first_path_shows_its_head_only() {
+        let mut list = b"file:///".to_vec();
+        list.extend_from_slice(&vec![b'a'; 1 << 20]);
+        list.push(b'\n');
+        let shown = file_preview(&list).expect("a preview");
+        assert_eq!(shown.chars().count(), PREVIEW_CHARS);
+        assert!(shown.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn file_count_is_capped_past_the_scan_limit() {
+        let mut list = b"file:///a\n".to_vec();
+        for _ in 0..FILE_COUNT_CAP + 5 {
+            list.extend_from_slice(b"file:///b\n");
+        }
+        assert_eq!(
+            file_preview(&list),
+            Some(format!("/a (+{FILE_COUNT_CAP}+)"))
+        );
+    }
+
+    #[test]
+    fn a_locked_session_reads_no_client_selection() {
+        let plain = mimes(&["text/plain"]);
+        assert_eq!(targets_to_read(SelectionTarget::Clipboard, &plain, true), [] as [&str; 0]);
+        assert_eq!(targets_to_read(SelectionTarget::Primary, &plain, true), [] as [&str; 0]);
+        assert_eq!(
+            targets_to_read(SelectionTarget::Clipboard, &plain, false),
+            vec!["text/plain"]
+        );
+        assert_eq!(
+            targets_to_read(SelectionTarget::Primary, &plain, false),
+            vec!["text/plain"]
+        );
+    }
+
+    #[test]
+    fn a_secret_is_never_read_even_unlocked() {
+        let secret = mimes(&["text/plain", PASSWORD_HINT]);
+        assert_eq!(targets_to_read(SelectionTarget::Clipboard, &secret, false), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn file_list_and_image_are_kept_as_typed_history_items() {
+        let mut history = ClipHistory::default();
+        let list = Kept::new(URI_LIST, b"file:///a\n".to_vec());
+        assert!(history.push(vec![list]));
+        assert_eq!(history.summaries()[0].preview, "/a");
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend_from_slice(&[0; 16]);
+        assert!(history.push(vec![Kept::new(IMAGE_PNG, png.clone())]));
+        assert_eq!(history.summaries()[0].len, png.len());
+        assert!(history.summaries()[0].preview.starts_with("Image (PNG,"));
+        assert!(!history.push(vec![Kept::new(IMAGE_PNG, b"not png".to_vec())]));
+        assert_eq!(history.summaries().len(), 2);
     }
 
     #[test]
@@ -784,79 +1164,82 @@ mod tests {
         assert_eq!(pick_text_mime(&[]), None);
     }
 
-    #[test]
-    fn selection_at_cap_is_kept_and_one_byte_over_is_dropped() {
-        let mut slot = TextSlot::default();
-        let generation = slot.begin();
-        assert!(slot.complete(generation, "text/plain", Some(vec![b'a'; MAX_TEXT_BYTES])));
-        assert_eq!(
-            slot.text("text/plain").map(<[u8]>::len),
-            Some(MAX_TEXT_BYTES)
-        );
+    fn text_kept(text: &[u8]) -> Kept {
+        Kept::new("text/plain", text.to_vec())
+    }
 
-        let generation = slot.begin();
-        assert!(!slot.complete(
-            generation,
+    #[test]
+    fn target_at_cap_is_usable_and_one_byte_over_is_not() {
+        assert!(usable_target("text/plain", &vec![b'a'; MAX_TEXT_BYTES]));
+        assert!(!usable_target(
             "text/plain",
-            Some(vec![b'a'; MAX_TEXT_BYTES + 1])
+            &vec![b'a'; MAX_TEXT_BYTES + 1]
         ));
+        assert!(usable_target(URI_LIST, &vec![b'a'; MAX_ITEM_BYTES]));
+        assert!(!usable_target(URI_LIST, &vec![b'a'; MAX_ITEM_BYTES + 1]));
+        assert!(!usable_target("text/plain", &[]), "empty text");
         assert!(
-            slot.text("text/plain").is_none(),
-            "an oversize selection must not keep an older text"
+            !usable_target(IMAGE_PNG, b"GIF89a"),
+            "image/png must be a PNG"
         );
     }
 
     #[test]
     fn completed_selection_reuses_the_read_buffer() {
-        let mut slot = TextSlot::default();
+        let mut slot = SelectionSlot::default();
         let generation = slot.begin();
         let bytes = b"kept".to_vec();
         let ptr = bytes.as_ptr();
-        assert!(slot.complete(generation, "text/plain", Some(bytes)));
+        assert!(slot.complete(generation, vec![Kept::new("text/plain", bytes)]));
         assert_eq!(slot.bytes("text/plain").unwrap().as_ptr(), ptr);
     }
 
     #[test]
-    fn unreadable_or_empty_source_keeps_nothing() {
-        let mut slot = TextSlot::default();
+    fn a_read_that_kept_nothing_leaves_the_slot_empty() {
+        let mut slot = SelectionSlot::default();
         let generation = slot.begin();
         assert!(
-            !slot.complete(generation, "text/plain", None),
-            "timeout or io error"
+            !slot.complete(generation, Vec::new()),
+            "every target unreadable"
         );
-        let generation = slot.begin();
-        assert!(
-            !slot.complete(generation, "text/plain", Some(Vec::new())),
-            "empty text"
-        );
+        assert_eq!(slot.offers(), [] as [std::string::String; 0]);
     }
 
     #[test]
     fn owner_exit_keeps_text_while_explicit_clear_drops_it() {
-        let mut slot = TextSlot::default();
+        let mut slot = SelectionSlot::default();
         let generation = slot.begin();
-        assert!(slot.complete(
-            generation,
-            "text/plain;charset=utf-8",
-            Some(b"kept".to_vec())
-        ));
+        assert!(slot.complete(generation, vec![text_kept(b"kept")]));
         // Owner exit delivers no event, so nothing touches the slot: the text stays available.
         assert_eq!(slot.text("text/plain;charset=utf-8"), Some(&b"kept"[..]));
         // An explicit clear from a focused client drops it, and a read started before the clear is stale.
         let in_flight = slot.begin();
         slot.clear();
-        assert!(!slot.complete(in_flight, "text/plain", Some(b"late".to_vec())));
+        assert!(!slot.complete(in_flight, vec![text_kept(b"late")]));
         assert!(slot.text("text/plain").is_none());
         assert!(slot.text("text/plain;charset=utf-8").is_none());
     }
 
     #[test]
+    fn kept_targets_are_served_per_mime_and_offered_together() {
+        let mut slot = SelectionSlot::default();
+        let generation = slot.begin();
+        let uri = Kept::new(URI_LIST, b"file:///a\n".to_vec());
+        let cut = Kept::new(KDE_CUT, b"1".to_vec());
+        assert!(slot.complete(generation, vec![uri, cut]));
+        assert_eq!(slot.text(URI_LIST), Some(&b"file:///a\n"[..]));
+        assert_eq!(slot.text(KDE_CUT), Some(&b"1"[..]));
+        assert!(slot.text(GNOME_FILES).is_none());
+        assert_eq!(slot.offers(), mimes(&[URI_LIST, KDE_CUT]));
+    }
+
+    #[test]
     fn stale_read_cannot_replace_a_newer_selection() {
-        let mut slot = TextSlot::default();
+        let mut slot = SelectionSlot::default();
         let old = slot.begin();
         let new = slot.begin();
-        assert!(!slot.complete(old, "text/plain", Some(b"old".to_vec())));
-        assert!(slot.complete(new, "text/plain", Some(b"new".to_vec())));
+        assert!(!slot.complete(old, vec![text_kept(b"old")]));
+        assert!(slot.complete(new, vec![text_kept(b"new")]));
         assert_eq!(slot.text("text/plain"), Some(&b"new"[..]));
     }
 
@@ -1010,9 +1393,29 @@ mod tests {
         );
         let mut bytes = Vec::new();
         let mut chunk = [0_u8; 8];
-        let turn = read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX);
+        let turn = read_turn(
+            &mut reader,
+            &mut bytes,
+            &mut chunk,
+            usize::MAX,
+            MAX_TEXT_BYTES,
+        );
         assert_eq!(turn, Turn::Blocked);
         assert_eq!(bytes, b"abcdef");
+    }
+
+    #[test]
+    fn reserve_wiping_keeps_the_bytes_and_grows_by_doubling() {
+        let mut bytes = b"kept".to_vec();
+        reserve_wiping(&mut bytes, 1);
+        assert_eq!(bytes, b"kept");
+        assert!(
+            bytes.capacity() >= 8,
+            "a full buffer doubles, not grows by one"
+        );
+        reserve_wiping(&mut bytes, 1000);
+        assert_eq!(bytes, b"kept");
+        assert!(bytes.capacity() >= 1004);
     }
 
     #[test]
@@ -1021,7 +1424,13 @@ mod tests {
         let mut bytes = Vec::new();
         let mut chunk = [0_u8; 8];
         assert_eq!(
-            read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX),
+            read_turn(
+                &mut reader,
+                &mut bytes,
+                &mut chunk,
+                usize::MAX,
+                MAX_TEXT_BYTES
+            ),
             Turn::Eof
         );
         assert_eq!(bytes, b"done");
@@ -1031,7 +1440,7 @@ mod tests {
     fn a_turn_yields_after_its_byte_budget_and_keeps_what_it_read() {
         let mut bytes = Vec::new();
         let mut chunk = [0_u8; 1024];
-        let turn = read_turn(&mut Endless, &mut bytes, &mut chunk, 4096);
+        let turn = read_turn(&mut Endless, &mut bytes, &mut chunk, 4096, MAX_TEXT_BYTES);
         assert_eq!(turn, Turn::Yield);
         assert_eq!(bytes.len(), 4096);
     }
@@ -1049,7 +1458,13 @@ mod tests {
         let mut bytes = Vec::new();
         let mut chunk = [0_u8; 8];
         assert_eq!(
-            read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX),
+            read_turn(
+                &mut reader,
+                &mut bytes,
+                &mut chunk,
+                usize::MAX,
+                MAX_TEXT_BYTES
+            ),
             Turn::Blocked
         );
         assert_eq!(bytes, b"hi");
@@ -1063,8 +1478,30 @@ mod tests {
         let mut bytes = Vec::new();
         let mut chunk = vec![0_u8; 64 << 10];
         assert_eq!(
-            read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX),
+            read_turn(
+                &mut reader,
+                &mut bytes,
+                &mut chunk,
+                usize::MAX,
+                MAX_TEXT_BYTES
+            ),
             Turn::Abandon
+        );
+    }
+
+    #[test]
+    fn a_buffer_at_its_cap_takes_no_more_bytes() {
+        let mut reader = Script(vec![Ok(vec![b'a'; 8]), Ok(vec![b'b'; 8]), Ok(vec![b'c'])].into());
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 8];
+        assert_eq!(
+            read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX, 16),
+            Turn::Abandon
+        );
+        assert_eq!(
+            bytes.len(),
+            16,
+            "exactly the cap is kept, the byte past it is not"
         );
     }
 
@@ -1074,16 +1511,31 @@ mod tests {
         let mut bytes = Vec::new();
         let mut chunk = [0_u8; 8];
         assert_eq!(
-            read_turn(&mut reader, &mut bytes, &mut chunk, usize::MAX),
+            read_turn(
+                &mut reader,
+                &mut bytes,
+                &mut chunk,
+                usize::MAX,
+                MAX_TEXT_BYTES
+            ),
             Turn::Abandon
         );
     }
 
-    fn arc(text: &str) -> Arc<Vec<u8>> {
-        Arc::new(text.as_bytes().to_vec())
+    /// Targets of one UTF-8 text selection.
+    fn text_targets(text: &str) -> Vec<Kept> {
+        vec![Kept::new("text/plain", text.as_bytes().to_vec())]
     }
 
-    fn text_entry(history: &TextHistory) -> Vec<String> {
+    /// A PNG-typed selection of `MAX_ITEM_BYTES`, tagged by the byte after its signature.
+    fn png_item(tag: u8) -> Vec<Kept> {
+        let mut bytes = vec![0_u8; MAX_ITEM_BYTES];
+        bytes[..PNG_SIGNATURE.len()].copy_from_slice(PNG_SIGNATURE);
+        bytes[PNG_SIGNATURE.len()] = tag;
+        vec![Kept::new(IMAGE_PNG, bytes)]
+    }
+
+    fn text_entry(history: &ClipHistory) -> Vec<String> {
         history
             .summaries()
             .into_iter()
@@ -1093,12 +1545,12 @@ mod tests {
 
     #[test]
     fn history_is_newest_first_and_dedupe_moves_to_front() {
-        let mut history = TextHistory::default();
-        assert!(history.push(arc("one")));
-        assert!(history.push(arc("two")));
-        assert!(history.push(arc("three")));
+        let mut history = ClipHistory::default();
+        assert!(history.push(text_targets("one")));
+        assert!(history.push(text_targets("two")));
+        assert!(history.push(text_targets("three")));
         assert_eq!(text_entry(&history), ["three", "two", "one"]);
-        assert!(history.push(arc("one")));
+        assert!(history.push(text_targets("one")));
         assert_eq!(text_entry(&history), ["one", "three", "two"]);
         let ids: Vec<u64> = history.summaries().iter().map(|entry| entry.id).collect();
         assert_eq!(ids.len(), 3);
@@ -1110,9 +1562,9 @@ mod tests {
 
     #[test]
     fn history_keeps_twenty_entries_and_evicts_oldest() {
-        let mut history = TextHistory::default();
+        let mut history = ClipHistory::default();
         for tag in 0..=HISTORY_LEN {
-            assert!(history.push(arc(&format!("item {tag}"))));
+            assert!(history.push(text_targets(&format!("item {tag}"))));
         }
         assert_eq!(history.summaries().len(), HISTORY_LEN);
         assert_eq!(
@@ -1124,10 +1576,13 @@ mod tests {
 
     #[test]
     fn history_rejects_empty_and_oversize_and_clears() {
-        let mut history = TextHistory::default();
-        assert!(!history.push(arc("")));
-        assert!(!history.push(Arc::new(vec![b'x'; MAX_TEXT_BYTES + 1])));
-        assert!(history.push(Arc::new(vec![b'x'; MAX_TEXT_BYTES])));
+        let mut history = ClipHistory::default();
+        assert!(!history.push(text_targets("")));
+        assert!(!history.push(vec![Kept::new(
+            "text/plain",
+            vec![b'x'; MAX_TEXT_BYTES + 1],
+        )]));
+        assert!(history.push(vec![Kept::new("text/plain", vec![b'x'; MAX_TEXT_BYTES])]));
         assert_eq!(history.summaries().len(), 1);
         history.clear();
         assert_eq!(history.summaries().len(), 0);
@@ -1135,28 +1590,25 @@ mod tests {
 
     #[test]
     fn history_byte_cap_evicts_oldest_entries() {
-        let mut history = TextHistory::default();
-        let per_item = MAX_TEXT_BYTES;
-        let keep = MAX_HISTORY_BYTES / per_item;
-        for tag in 0..=keep {
-            let mut bytes = vec![b'a' + (tag % 26) as u8; per_item];
-            bytes[0] = b'0' + (tag % 10) as u8;
-            assert!(history.push(Arc::new(bytes)));
+        let mut history = ClipHistory::default();
+        // Two items of `MAX_ITEM_BYTES` fill the byte cap; a third evicts the oldest.
+        let keep = MAX_HISTORY_BYTES / MAX_ITEM_BYTES;
+        for tag in 0..=keep as u8 {
+            assert!(history.push(png_item(tag)));
         }
         assert_eq!(history.summaries().len(), keep);
+        assert!(history.bytes <= MAX_HISTORY_BYTES);
     }
 
     #[test]
     fn history_select_by_id_and_unknown_id() {
-        let mut history = TextHistory::default();
-        history.push(arc("first"));
-        history.push(arc("second"));
+        let mut history = ClipHistory::default();
+        history.push(text_targets("first"));
+        history.push(text_targets("second"));
         let first_id = history.summaries().last().unwrap().id;
-        assert_eq!(
-            history.get(first_id).as_deref().map(Vec::as_slice),
-            Some(&b"first"[..])
-        );
-        assert_eq!(history.get(u64::MAX), None);
+        let targets = history.get(first_id).unwrap();
+        assert_eq!(targets[0].bytes.as_slice(), &b"first"[..]);
+        assert_eq!(history.get(u64::MAX).map(|targets| targets.len()), None);
     }
 
     #[test]
@@ -1180,9 +1632,9 @@ mod tests {
     fn utf8_text_is_served_and_offered_for_every_text_target() {
         // Browser-style owner offers only text/plain; the re-published selection must still satisfy
         // a terminal that asks for text/plain;charset=utf-8 (repro: scripts in .agents/runtime/paste).
-        let mut slot = TextSlot::default();
+        let mut slot = SelectionSlot::default();
         let generation = slot.begin();
-        slot.complete(generation, "text/plain", Some(b"x".to_vec()));
+        slot.complete(generation, vec![text_kept(b"x")]);
         assert_eq!(slot.text("text/plain"), Some(&b"x"[..]));
         assert_eq!(slot.text("UTF8_STRING"), Some(&b"x"[..]));
         assert_eq!(slot.text("text/plain;charset=utf-8"), Some(&b"x"[..]));
@@ -1192,9 +1644,9 @@ mod tests {
 
     #[test]
     fn non_utf8_text_is_served_and_offered_only_as_its_own_mime() {
-        let mut slot = TextSlot::default();
+        let mut slot = SelectionSlot::default();
         let generation = slot.begin();
-        slot.complete(generation, "text/plain", Some(vec![0xff, b'a']));
+        slot.complete(generation, vec![Kept::new("text/plain", vec![0xff, b'a'])]);
         assert_eq!(slot.offers(), vec!["text/plain".to_owned()]);
         assert_eq!(slot.text("text/plain"), Some(&[0xff, b'a'][..]));
         assert!(slot.text("UTF8_STRING").is_none());
@@ -1202,11 +1654,11 @@ mod tests {
 
     #[test]
     fn replacing_kept_text_keeps_only_the_new_payload() {
-        let mut slot = TextSlot::default();
+        let mut slot = SelectionSlot::default();
         let generation = slot.begin();
-        assert!(slot.complete(generation, "text/plain", Some(b"secret".to_vec())));
+        assert!(slot.complete(generation, vec![text_kept(b"secret")]));
         let generation = slot.begin();
-        assert!(slot.complete(generation, "text/plain", Some(b"next".to_vec())));
+        assert!(slot.complete(generation, vec![text_kept(b"next")]));
         assert_eq!(slot.text("text/plain"), Some(&b"next"[..]));
     }
 }

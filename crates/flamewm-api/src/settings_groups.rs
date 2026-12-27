@@ -5,6 +5,8 @@
 //! lookup; a unit test keeps the two in sync. Switch off: every member resolves to its default
 //! while its stored value is kept. Switch on: the stored value applies.
 
+use std::borrow::Cow;
+
 use crate::settings::{DEFAULT_ACCENT, SettingValue, SettingsSnapshot};
 
 /// Default of one member key, in the same wire shape `to_api_snapshot` emits for it.
@@ -231,16 +233,33 @@ pub fn dock_surface_custom(snapshot: &SettingsSnapshot) -> bool {
 /// with a `dock.*` override takes the override; otherwise the snapshot is returned unchanged.
 #[must_use]
 pub fn dock_effective_snapshot(snapshot: &SettingsSnapshot) -> SettingsSnapshot {
-    let mut effective = snapshot.clone();
+    dock_effective_snapshot_cow(snapshot).into_owned()
+}
+
+/// [`dock_effective_snapshot`] without the copy in the common case: borrowed when no `dock.*`
+/// override is stored or `dock.surfaceCustom` is off, owned (one clone) only when an override
+/// actually changes a value. Readers that run per paint use this; the owned form stays for callers
+/// that need to mutate the result.
+#[must_use]
+pub fn dock_effective_snapshot_cow(snapshot: &SettingsSnapshot) -> Cow<'_, SettingsSnapshot> {
     if !dock_surface_custom(snapshot) {
-        return effective;
+        return Cow::Borrowed(snapshot);
     }
+    // A stored override is the only thing that can change a value; without one the global values
+    // already are the effective values.
+    let any_override_stored = DOCK_SURFACE_OVERRIDES
+        .iter()
+        .any(|(_, dock_key)| snapshot.values.contains_key(*dock_key));
+    if !any_override_stored {
+        return Cow::Borrowed(snapshot);
+    }
+    let mut effective = snapshot.clone();
     for (global, _) in DOCK_SURFACE_OVERRIDES {
         if let Some(value) = dock_surface_value(snapshot, global) {
             effective.values.insert((*global).to_owned(), value);
         }
     }
-    effective
+    Cow::Owned(effective)
 }
 
 /// Sorted index of group id to switch key, derived from [`SWITCH_GROUPS`]. Binary search compares

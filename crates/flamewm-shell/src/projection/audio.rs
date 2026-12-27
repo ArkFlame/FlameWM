@@ -1510,6 +1510,7 @@ mod audio_render_tests {
                     initially_visible: true,
                     x: 0,
                     y: 0,
+                    identity: None,
                 },
             )
             .unwrap();

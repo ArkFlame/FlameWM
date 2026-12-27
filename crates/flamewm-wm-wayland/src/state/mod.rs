@@ -525,9 +525,19 @@ impl Grab {
         let anchor_num = (pointer.0.round() as i32)
             .saturating_sub(frame.x)
             .clamp(0, frame.w.max(0));
-        let anchor_y = (pointer.1.round() as i32)
+        // Offset of the pointer inside the frame. A drawn titlebar holds it to the band, so the grab
+        // stays on the titlebar. Without one the frame is the client: the offset keeps the pointer's
+        // height fraction, as `anchor_num` keeps its width fraction, so the restored window stays
+        // under the pointer at any height.
+        let offset_y = (pointer.1.round() as i32)
             .saturating_sub(frame.y)
-            .clamp(0, crate::model::TITLEBAR_HEIGHT);
+            .clamp(0, frame.h.max(0));
+        let anchor_y = if managed.band_drawn() {
+            offset_y.min(crate::model::TITLEBAR_HEIGHT)
+        } else {
+            let fraction = f64::from(offset_y) / f64::from(frame.h.max(1));
+            (fraction * f64::from(managed.restore.h.max(0))).round() as i32
+        };
         Self::Move {
             id,
             pointer,
@@ -971,6 +981,7 @@ impl State {
         let tearing_global = Some(crate::handlers::init_tearing_global(&display));
         crate::handlers::init_security_context(&display);
         crate::handlers::init_pointer_protocols(&display);
+        crate::handlers::init_text_input_protocols(&display);
         crate::presentation_scale::init(&display);
         let foreign_toplevels =
             ForeignToplevelListState::new_with_filter::<State>(&display, |client| {
@@ -993,11 +1004,12 @@ impl State {
         // xkbcommon can refuse a keymap (missing xkeyboard-config data, a layout it cannot compile).
         // Without a keyboard the compositor cannot start, so the saved layout degrades to the default
         // one and only a failure of the default itself is fatal.
-        if let Err(error) = seat.add_keyboard(crate::input::saved_xkb_config(), 200, 25) {
+        // Repeat delay 600 ms and rate 25/s: KDE Plasma's default, so held keys feel as they do there.
+        if let Err(error) = seat.add_keyboard(crate::input::saved_xkb_config(), 600, 25) {
             flamewm_api::diag_eprintln!(
                 "flamewm-wayland: keymap for the saved layout failed ({error}); using the default layout"
             );
-            seat.add_keyboard(crate::input::default_xkb_config(), 200, 25)?;
+            seat.add_keyboard(crate::input::default_xkb_config(), 600, 25)?;
         }
         seat.add_pointer();
 
@@ -1013,6 +1025,8 @@ impl State {
         model.configure(titlebars, window_margin);
         let primary_name = output.name();
 
+        // `mut` is only needed by the drm-only `arm_idle_timer` call below.
+        #[cfg_attr(not(feature = "drm"), allow(unused_mut))]
         let mut state = Self {
             session_lock,
             locked_outputs,
@@ -1404,7 +1418,16 @@ impl State {
         true
     }
 
-    /// An interactive resize rectangle held inside the client's declared size limits.
+    /// A resize that starts on a maximized window returns it to the placement it had before maximize
+    /// first, so the grab measures from that rect rather than leaving the window maximized.
+    pub(crate) fn detach_maximized_for_resize(&mut self, id: WindowId) {
+        if self.model.detach_maximized(id) {
+            self.apply_geometry(id);
+        }
+    }
+
+    /// An interactive resize rectangle snapped to an X11 client's resize grid, then held inside the
+    /// client's declared size limits. Both move/resize paths (pointer and button release) use it.
     pub(crate) fn limit_resize(
         &self,
         id: WindowId,
@@ -1412,6 +1435,10 @@ impl State {
         start: Rect,
         rect: Rect,
     ) -> Rect {
+        let rect = match self.client_resize_grid(id) {
+            Some(grid) => edge.snapped_to_grid(start, rect, grid),
+            None => rect,
+        };
         let (min, max) = self.client_size_limits(id);
         edge.limited(start, rect, min, max)
     }
@@ -1983,10 +2010,12 @@ impl State {
             return;
         };
         let buffer = self.window_buffer_size(id);
-        if !self.holds.request(id, target, buffer, Instant::now()) {
+        // A repeat of the held target keeps its armed timer and deadline: no second timer.
+        let repeat = self.holds.is_sent(id, target);
+        if !self.holds.request(id, target, buffer, Instant::now()) || repeat {
             return;
         }
-        // Each request gets its own bound. A timer that cannot be installed means no hold.
+        // Each new target gets its own bound. A timer that cannot be installed means no hold.
         let timer = smithay::reexports::calloop::timer::Timer::from_duration(
             crate::geometry_hold::HOLD_TIMEOUT,
         );
@@ -2134,7 +2163,13 @@ impl State {
             // geometry untouched and must not send it again.
             if current != target {
                 self.hold_geometry(id);
-                let _ = window.configure(target);
+                // Record the send, as `configure_x11` does: a later repeat of this rect must not be
+                // judged against a stale cached rect.
+                if window.configure(target).is_ok()
+                    && let Some(props) = self.props.as_ref()
+                {
+                    props.note_configure(window.window_id(), target);
+                }
             }
             // X11 has no configure ack; its final state is applied on this call.
             self.model.settle_fullscreen(id);

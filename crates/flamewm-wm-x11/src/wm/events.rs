@@ -1,3 +1,4 @@
+use super::event_errors::{event_error_fate, survive_or_propagate};
 use super::raw_keys::is_escape_chord;
 use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::window_state::{DecorationHintChange, NET_MOVERESIZE_CANCEL};
@@ -32,26 +33,24 @@ thread_local! {
 static WORKSPACE_METADATA_RECONCILE_LOG: std::sync::Once = std::sync::Once::new();
 
 impl<C: Connection> Wm<'_, C> {
-    /// Dispatches one event. A request that raced a client's destruction (`BadWindow` and friends)
-    /// is expected on a window manager and must never end the session: the window is gone, and its
-    /// `DestroyNotify` performs the cleanup.
+    /// Dispatches one event. An X protocol error from one request (a destroyed window, or a value
+    /// the server rejected) is logged, rate limited, and survived: the fault is this event's, and
+    /// the session goes on. Only a lost connection or exhausted ids propagate and end the WM.
     pub(super) fn handle_event(&mut self, event: Event) -> Result<(), ReplyOrIdError> {
-        let result = match self.handle_event_inner(event) {
-            Err(error) if is_destroyed_window_race(&error) => {
-                log_once(
-                    &DESTROYED_WINDOW_RACE_LOG,
-                    &format!("ignored a request that raced a destroyed window: {error}"),
-                );
-                Ok(())
-            }
-            other => other,
-        };
+        let result = survive_or_propagate(
+            "event dispatch",
+            self.handle_event_inner(event),
+            event_error_fate,
+        );
         // Opt-in fullscreen unredirect (`FLAMEWM_UNREDIRECT_FULLSCREEN`); a no-op when the gate is off.
         self.reconcile_frame_redirects();
         result
     }
 
     pub(super) fn handle_event_inner(&mut self, event: Event) -> Result<(), ReplyOrIdError> {
+        if let Some(time) = event_server_time(&event) {
+            self.focus_guard.note_server_time(time);
+        }
         match event {
             Event::MapRequest(event) => self.handle_map_request(event)?,
             Event::ConfigureRequest(event) => self.handle_configure_request(event)?,
@@ -1560,6 +1559,18 @@ impl<C: Connection> Wm<'_, C> {
             }
         }
         Ok(())
+    }
+}
+
+/// Server timestamp carried by an input or property event; `None` for events without one.
+fn event_server_time(event: &Event) -> Option<u32> {
+    match event {
+        Event::KeyPress(event) | Event::KeyRelease(event) => Some(event.time),
+        Event::ButtonPress(event) | Event::ButtonRelease(event) => Some(event.time),
+        Event::MotionNotify(event) => Some(event.time),
+        Event::EnterNotify(event) | Event::LeaveNotify(event) => Some(event.time),
+        Event::PropertyNotify(event) => Some(event.time),
+        _ => None,
     }
 }
 

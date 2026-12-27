@@ -10,12 +10,16 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+
+use rustix::process::{Pid, Signal};
 
 use crate::sha256::Sha256;
 use crate::speech::{ModelFile, ModelManifest, ModelStore, UNPINNED};
 use crate::{AssistantError, CancelToken};
+use flamewm_api::child_wait;
 
 /// Written into a model directory after every file verified. Lists `size<TAB>path` per file.
 const COMPLETE_MARKER: &str = ".complete";
@@ -83,7 +87,7 @@ impl Fetcher for CurlFetcher {
             })?;
         let stderr = child.stderr.take().map(drain_stderr);
         let status = supervise(&mut child, dest, expected, progress, cancel)?;
-        let message = stderr.and_then(|pipe| pipe.join().ok()).unwrap_or_default();
+        let message = collect_stderr(stderr);
         let done = file_len(dest);
         progress(done, expected);
         if status.success() {
@@ -113,6 +117,8 @@ fn supervise(
     // download costs a few wakes per second instead of ten. Cancel is still
     // noticed within one cap.
     let mut pause = Duration::from_millis(100);
+    // The pidfd wakes the loop when curl exits; the pause still bounds progress and cancel checks.
+    let pidfd = child_wait::pidfd(child);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
@@ -132,25 +138,38 @@ fn supervise(
             progress(len, expected);
             pause = Duration::from_millis(100);
         }
-        thread::sleep(pause);
+        child_wait::park(pidfd.as_ref(), pause);
         pause = (pause * 2).min(Duration::from_millis(400));
     }
 }
 
-/// Drains curl's stderr on a thread so a chatty curl cannot block on a full pipe. Only the first
-/// `STDERR_KEEP_BYTES` are kept for the error message.
-fn drain_stderr(pipe: std::process::ChildStderr) -> thread::JoinHandle<String> {
+/// Drains a child's stderr on a thread so a chatty child cannot block on a full pipe. Only the first
+/// `STDERR_KEEP_BYTES` are kept for the error message; the text is sent once the pipe reaches EOF.
+fn drain_stderr(pipe: std::process::ChildStderr) -> mpsc::Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut kept = Vec::new();
         let mut limited = pipe.take(STDERR_KEEP_BYTES);
         let _ = limited.read_to_end(&mut kept);
         let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
-        String::from_utf8_lossy(&kept).into_owned()
-    })
+        let _ = sender.send(String::from_utf8_lossy(&kept).into_owned());
+    });
+    receiver
 }
 
-/// Stderr bytes kept from a failed curl run.
+/// Collects [`drain_stderr`] output for at most `STDERR_GRACE` after the child exited. A grandchild
+/// that inherited the pipe keeps it open, so waiting for EOF without a deadline could block forever;
+/// past the grace the message is empty and the reader thread is left to finish on its own.
+fn collect_stderr(stderr: Option<mpsc::Receiver<String>>) -> String {
+    stderr
+        .and_then(|receiver| receiver.recv_timeout(STDERR_GRACE).ok())
+        .unwrap_or_default()
+}
+
+/// Stderr bytes kept from a failed child run.
 const STDERR_KEEP_BYTES: u64 = 4096;
+/// Time allowed after a child exits for its stderr to reach EOF.
+const STDERR_GRACE: Duration = Duration::from_secs(1);
 
 /// Hard ceiling on one transfer. Generous for multi-GB models, but a stalled server cannot hang the worker past it.
 const CURL_MAX_TIME_SECS: &str = "21600";
@@ -262,8 +281,11 @@ impl<F: Fetcher> DiskModelStore<F> {
                 return Err(error);
             }
         }
-        if let Err(error) = verify_file(&part, model, file) {
-            let _ = fs::remove_file(&part);
+        if let Err(error) = verify_file(&part, model, file, &self.cancel) {
+            // A cancelled check keeps the complete-looking partial, so the next attempt verifies it again.
+            if !matches!(error, AssistantError::Cancelled) {
+                let _ = fs::remove_file(&part);
+            }
             return Err(error);
         }
         File::open(&part)?.sync_all()?;
@@ -343,11 +365,16 @@ fn is_safe_relative(path: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn sha256_of(path: &Path) -> Result<String, AssistantError> {
+/// Hashes `path` in 64 KiB chunks. Checks `cancel` before each read, so a multi-GB model can be
+/// abandoned within one chunk.
+fn sha256_of(path: &Path, cancel: &CancelToken) -> Result<String, AssistantError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        if cancel.is_cancelled() {
+            return Err(AssistantError::Cancelled);
+        }
         let read = file.read(&mut buf)?;
         if read == 0 {
             break;
@@ -358,7 +385,12 @@ fn sha256_of(path: &Path) -> Result<String, AssistantError> {
 }
 
 /// Checks size (when pinned) and SHA-256 of one file against its pinned values.
-pub fn verify_file(path: &Path, model: &str, file: &ModelFile) -> Result<(), AssistantError> {
+pub fn verify_file(
+    path: &Path,
+    model: &str,
+    file: &ModelFile,
+    cancel: &CancelToken,
+) -> Result<(), AssistantError> {
     let len = fs::metadata(path)?.len();
     if file.size_bytes > 0 && len != file.size_bytes {
         return Err(AssistantError::ChecksumMismatch(format!(
@@ -366,7 +398,7 @@ pub fn verify_file(path: &Path, model: &str, file: &ModelFile) -> Result<(), Ass
             file.path, file.size_bytes
         )));
     }
-    if sha256_of(path)? != file.sha256.to_ascii_lowercase() {
+    if sha256_of(path, cancel)? != file.sha256.to_ascii_lowercase() {
         return Err(AssistantError::ChecksumMismatch(format!(
             "model {model} file {} SHA-256 does not match",
             file.path
@@ -376,9 +408,13 @@ pub fn verify_file(path: &Path, model: &str, file: &ModelFile) -> Result<(), Ass
 }
 
 /// Single-file form of [`verify_file`]: the manifest must list exactly one file.
-pub fn verify(path: &Path, manifest: &ModelManifest) -> Result<(), AssistantError> {
+pub fn verify(
+    path: &Path,
+    manifest: &ModelManifest,
+    cancel: &CancelToken,
+) -> Result<(), AssistantError> {
     match manifest.files.as_slice() {
-        [file] => verify_file(path, &manifest.name, file),
+        [file] => verify_file(path, &manifest.name, file, cancel),
         _ => Err(AssistantError::Config(format!(
             "model {} has {} files; verify checks a single-file manifest",
             manifest.name,
@@ -403,12 +439,16 @@ impl<F: Fetcher> ModelStore for DiskModelStore<F> {
         for file in &manifest.files {
             let final_path = model_dir.join(&file.path);
             if final_path.is_file() {
-                if verify_file(&final_path, &manifest.name, file).is_ok() {
-                    done += file.size_bytes;
-                    progress(done, total);
-                    continue;
+                match verify_file(&final_path, &manifest.name, file, &self.cancel) {
+                    Ok(()) => {
+                        done += file.size_bytes;
+                        progress(done, total);
+                        continue;
+                    }
+                    // A cancelled check keeps the file; only one that fails verification is removed.
+                    Err(AssistantError::Cancelled) => return Err(AssistantError::Cancelled),
+                    Err(_) => fs::remove_file(&final_path)?,
                 }
-                fs::remove_file(&final_path)?;
             }
             if let Some(parent) = final_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -430,6 +470,10 @@ impl<F: Fetcher> ModelStore for DiskModelStore<F> {
             let Ok(size) = size.parse::<u64>() else {
                 return false;
             };
+            // A marker line that escapes the model directory never counts as installed.
+            if !is_safe_relative(path) {
+                return false;
+            }
             fs::metadata(model_dir.join(path))
                 .is_ok_and(|meta| meta.is_file() && meta.len() == size)
         });
@@ -462,8 +506,9 @@ pub fn extract_zstd_tar_with(
 ) -> Result<(), AssistantError> {
     // Refuse before the destination exists: links, specials and `..` names must never be written.
     check_tar_listing(program, archive)?;
+    refuse_linked_dest(dest)?;
     fs::create_dir_all(dest)?;
-    let output = Command::new(program)
+    let mut child = Command::new(program)
         .args(["--zstd", "--no-same-owner", "-xf"])
         .arg(archive)
         .arg("-C")
@@ -471,15 +516,27 @@ pub fn extract_zstd_tar_with(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|error| tar_spawn_error(program, &error))?;
-    if output.status.success() {
+    // Stderr is drained on a thread with a cap, so a tar that writes a flood of warnings cannot grow
+    // this process without bound.
+    let stderr = child.stderr.take().map(drain_stderr);
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            // A failed wait leaves tar running; kill and reap it so it cannot outlive this call.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AssistantError::Io(format!("wait for {program}: {error}")));
+        }
+    };
+    let message = collect_stderr(stderr);
+    if status.success() {
         return Ok(());
     }
     Err(AssistantError::Io(format!(
-        "{program} --zstd failed ({}): {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
+        "{program} --zstd failed ({status}): {}",
+        message.trim()
     )))
 }
 
@@ -495,9 +552,45 @@ fn tar_spawn_error(program: &str, error: &std::io::Error) -> AssistantError {
 /// Entry, size and output caps for a listed archive. Mirrors `flamewm-conversion-core`
 /// (a Cargo dependency between the two crates is not allowed), so keep the two in step.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Exit probe interval when no pidfd can wake the listing wait.
+const LISTING_PROBE: Duration = Duration::from_millis(10);
 const LISTING_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LISTED_ENTRIES: usize = 100_000;
 const MAX_LISTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Refuses a destination that already holds a symlink, at any depth. Tar follows an existing link when
+/// it writes a member's path, so a link left in the tree by an earlier run or another process would
+/// send the extracted bytes outside `dest`. A missing destination passes.
+fn refuse_linked_dest(dest: &Path) -> Result<(), AssistantError> {
+    let root = match fs::symlink_metadata(dest) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let linked = || {
+        AssistantError::Io(format!(
+            "archive refused: destination {} holds a symlink",
+            dest.display()
+        ))
+    };
+    if root.file_type().is_symlink() {
+        return Err(linked());
+    }
+    let mut pending = vec![dest.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                return Err(linked());
+            }
+            if kind.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Lists the archive by names, then by verbose kinds, and refuses it through
 /// [`validate_tar_listing`]. Nothing is extracted until both listings pass.
@@ -535,6 +628,7 @@ fn tar_listing(program: &str, flag: &str, archive: &Path) -> Result<String, Assi
         Ok(buffer)
     });
     let started = std::time::Instant::now();
+    let pidfd = child_wait::pidfd(&child);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -542,7 +636,15 @@ fn tar_listing(program: &str, flag: &str, archive: &Path) -> Result<String, Assi
                 kill_process_group(&mut child);
                 return Err(AssistantError::Io(format!("{program} listing timed out")));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                // With a pidfd, sleep until the exit or the deadline; without one, keep the 10 ms probe.
+                let pause = if pidfd.is_some() {
+                    LISTING_TIMEOUT.saturating_sub(started.elapsed())
+                } else {
+                    LISTING_PROBE
+                };
+                child_wait::park(pidfd.as_ref(), pause);
+            }
             Err(error) => {
                 kill_process_group(&mut child);
                 return Err(AssistantError::Io(format!("wait for {program}: {error}")));
@@ -566,13 +668,10 @@ fn tar_listing(program: &str, flag: &str, archive: &Path) -> Result<String, Assi
     Ok(String::from_utf8_lossy(&buffer).into_owned())
 }
 
+/// SIGKILL to the child's process group (the child leads it: spawned with `process_group(0)`),
+/// then to the child itself, and reap it. Errors are ignored: the child may already be gone.
 fn kill_process_group(child: &mut std::process::Child) {
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{}", child.id())])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = rustix::process::kill_process_group(Pid::from_child(child), Signal::KILL);
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -646,6 +745,22 @@ mod tests {
         args.iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn stderr_collection_gives_up_when_a_grandchild_holds_the_pipe() {
+        // The background `sleep` inherits stderr and outlives the shell, so EOF never arrives.
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 10 & echo err >&2"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sh spawns");
+        let stderr = child.stderr.take().map(drain_stderr);
+        child.wait().expect("sh exits");
+        let started = std::time::Instant::now();
+        assert_eq!(collect_stderr(stderr), "");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -1203,6 +1318,17 @@ mod tests {
             fs::read(out.join("inner/model.fermion")).expect("read"),
             body(4_000)
         );
+    }
+
+    #[test]
+    fn destination_holding_a_symlink_is_refused() {
+        let dir = test_dir("extract-linked-dest");
+        let out = dir.join("out");
+        fs::create_dir_all(out.join("inner")).expect("out");
+        assert!(refuse_linked_dest(&out).is_ok());
+        std::os::unix::fs::symlink(&dir, out.join("inner/escape")).expect("link");
+        assert!(refuse_linked_dest(&out).is_err());
+        assert!(refuse_linked_dest(&dir.join("missing")).is_ok());
     }
 
     #[test]

@@ -1088,7 +1088,18 @@ pub fn settle_import(renderer: &mut GlowRenderer, dmabuf: &Dmabuf, notifier: Imp
             let _ = notifier.successful::<State>();
         }
         Err(error) => {
-            flamewm_api::diag_eprintln!("flamewm-wayland: dmabuf import rejected: {error}");
+            // Runs once per client buffer commit: a client resubmitting one bad buffer prints
+            // once per distinct message, not once per commit.
+            static IMPORT_REJECTED: std::sync::Mutex<flamewm_api::repeat_log::RepeatLog> =
+                std::sync::Mutex::new(flamewm_api::repeat_log::RepeatLog::new());
+            let text = error.to_string();
+            let fresh = IMPORT_REJECTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .should_emit(&text);
+            if fresh {
+                flamewm_api::diag_eprintln!("flamewm-wayland: dmabuf import rejected: {text}");
+            }
             notifier.failed();
         }
     }

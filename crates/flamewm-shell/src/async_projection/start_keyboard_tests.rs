@@ -161,7 +161,18 @@ impl<'a> Flyout<'a> {
                 return;
             }
         }
-        self.selection.step(delta, count);
+        // Both ends wrap, as the real flyout does (this model has no session rows).
+        match self.selection.highlighted() {
+            Some(cursor) if delta > 0 && cursor + 1 >= count => {
+                self.selection.jump(0, count);
+            }
+            Some(0) if delta < 0 => {
+                self.selection.jump(count.saturating_sub(1), count);
+            }
+            _ => {
+                self.selection.step(delta, count);
+            }
+        }
         if self
             .selection
             .highlighted()

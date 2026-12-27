@@ -49,24 +49,56 @@ pub(crate) fn query_workspaces() -> WorkspaceSnapshot {
     query_workspaces_on(&startup_control_client())
 }
 
-pub(crate) fn query_workspaces_on(client: &Result<ControlClient, String>) -> WorkspaceSnapshot {
-    let fallback = WorkspaceSnapshot {
-        revision: 0,
-        count: 1,
-        active_index: 0,
-        last_index: None,
-        occupancy: Vec::new(),
-        names: Vec::new(),
-    };
-    match client {
-        Ok(client) => {
-            match client.call_with_timeout(&ControlRequest::GetWorkspaces, STARTUP_QUERY_TIMEOUT) {
-                Ok(ControlResponse::Workspaces(snapshot)) => snapshot,
-                _ => fallback,
-            }
+/// One startup read over the shared control connection. Only the response `decode` accepts yields
+/// a value; a failed connect, a failed call or any other response logs once and yields
+/// `fallback()`. The bounded timeout keeps a slow bus from stalling the first frame.
+fn startup_read<T>(
+    client: &Result<ControlClient, String>,
+    what: &str,
+    request: &ControlRequest,
+    decode: impl FnOnce(ControlResponse) -> Result<T, ControlResponse>,
+    fallback: impl FnOnce() -> T,
+) -> T {
+    let client = match client {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("desktop: startup {what} subscription degraded: {error}; using defaults");
+            return fallback();
         }
-        Err(_) => fallback,
+    };
+    match client.call_with_timeout(request, STARTUP_QUERY_TIMEOUT) {
+        Ok(response) => decode(response).unwrap_or_else(|other| {
+            eprintln!("desktop: startup {what} returned {other:?}; using defaults");
+            fallback()
+        }),
+        Err(error) => {
+            eprintln!(
+                "desktop: startup {what} failed: {}; using defaults",
+                error.message
+            );
+            fallback()
+        }
     }
+}
+
+pub(crate) fn query_workspaces_on(client: &Result<ControlClient, String>) -> WorkspaceSnapshot {
+    startup_read(
+        client,
+        "workspaces",
+        &ControlRequest::GetWorkspaces,
+        |response| match response {
+            ControlResponse::Workspaces(snapshot) => Ok(snapshot),
+            other => Err(other),
+        },
+        || WorkspaceSnapshot {
+            revision: 0,
+            count: 1,
+            active_index: 0,
+            last_index: None,
+            occupancy: Vec::new(),
+            names: Vec::new(),
+        },
+    )
 }
 
 /// Startup read of the shell's cached forecast. Live changes arrive as `WeatherFeedChanged`;
@@ -74,51 +106,29 @@ pub(crate) fn query_workspaces_on(client: &Result<ControlClient, String>) -> Wor
 pub(crate) fn query_weather_feed_on(
     client: &Result<ControlClient, String>,
 ) -> flamewm_api::weather::WeatherFeedSnapshot {
-    match client {
-        Ok(client) => {
-            match client.call_with_timeout(&ControlRequest::GetWeatherFeed, STARTUP_QUERY_TIMEOUT) {
-                Ok(ControlResponse::WeatherFeed(snapshot)) => snapshot,
-                Ok(response) => {
-                    eprintln!("desktop: startup GetWeatherFeed returned {response:?}; no forecast");
-                    flamewm_api::weather::WeatherFeedSnapshot::default()
-                }
-                Err(error) => {
-                    eprintln!("desktop: startup GetWeatherFeed failed: {}", error.message);
-                    flamewm_api::weather::WeatherFeedSnapshot::default()
-                }
-            }
-        }
-        Err(error) => {
-            eprintln!("desktop: weather feed subscription degraded: {error}");
-            flamewm_api::weather::WeatherFeedSnapshot::default()
-        }
-    }
+    startup_read(
+        client,
+        "weather feed",
+        &ControlRequest::GetWeatherFeed,
+        |response| match response {
+            ControlResponse::WeatherFeed(snapshot) => Ok(snapshot),
+            other => Err(other),
+        },
+        flamewm_api::weather::WeatherFeedSnapshot::default,
+    )
 }
 
 pub(crate) fn query_settings_on(client: &Result<ControlClient, String>) -> SettingsSnapshot {
-    let fallback = SettingsSnapshot::new(0);
-    match client {
-        Ok(client) => {
-            match client.call_with_timeout(&ControlRequest::GetSettings, STARTUP_QUERY_TIMEOUT) {
-                Ok(ControlResponse::Settings(snapshot)) => snapshot,
-                Ok(response) => {
-                    eprintln!("desktop: startup GetSettings returned {response:?}; using defaults");
-                    fallback
-                }
-                Err(error) => {
-                    eprintln!(
-                        "desktop: startup GetSettings failed: {}; using defaults",
-                        error.message
-                    );
-                    fallback
-                }
-            }
-        }
-        Err(error) => {
-            eprintln!("desktop: startup settings subscription degraded: {error}; using defaults");
-            fallback
-        }
-    }
+    startup_read(
+        client,
+        "settings",
+        &ControlRequest::GetSettings,
+        |response| match response {
+            ControlResponse::Settings(snapshot) => Ok(snapshot),
+            other => Err(other),
+        },
+        || SettingsSnapshot::new(0),
+    )
 }
 
 pub(crate) fn monitor_rects(geometries: &[(OutputId, Rect)]) -> Vec<Rect> {
@@ -244,6 +254,7 @@ pub(crate) fn refresh_all(
     refresh_icon_theme(document, state)?;
     refresh_workspace_projection(document, state)?;
     refresh_if_changed(document, state)?;
+    refresh_launcher_results(document, state)?;
     apply_pending_icon_results(document, state)?;
     // A live drag ghost that painted the fallback icon upgrades as soon as its drained raster
     // lands; without a slot sync the miss would otherwise keep the fallback until release.
@@ -530,19 +541,20 @@ pub(crate) fn refresh_workspace_projection(
 
 /// Launcher metadata cache keyed by path, refreshed after every rescan.
 /// The Icon= value wins; per-kind defaults apply otherwise. Parsing stays in
-/// the applications owner; this cache only records the outcome. An entry whose
-/// file stamp is unchanged is reused, and an entry the directory watch never
-/// named skips the stat entirely, so a rescan triggered by any other file in the
-/// desktop directory does not re-read, re-parse, or even stat every launcher.
+/// the applications owner; this cache only records the outcome.
 ///
-/// Returns `true` when a launcher's projected fields (label, icon, validity) differ from the cached
-/// ones, or a launcher left the cache. A stamp-only change that parses to the same fields is not a
-/// projection change, so the caller can skip the document sync for it.
+/// This pass does no file IO. It plans a read on the launcher worker (`launcher_jobs`) for each
+/// launcher the directory watch named, plus any new or unreadable one. An entry that is neither is
+/// kept as it is. An entry with a read in flight keeps its last label, icon and validity until the
+/// read lands, so nothing flickers. A stuck mount therefore stalls only the labels, never the turn.
+///
+/// Returns `true` when a launcher left the cache. Projected fields of a read in flight change only
+/// when that read lands (`refresh_launcher_results`), which runs its own sync.
 pub(crate) fn refresh_launchers(state: &mut DesktopState) -> bool {
     let changed = state.changed.take();
     let mut previous = std::mem::take(&mut state.launchers);
     let mut next = BTreeMap::new();
-    let mut projected_changed = false;
+    let mut listed = BTreeSet::new();
     for item in state.model.items() {
         if item.kind != DesktopItemKind::DesktopLauncher {
             continue;
@@ -553,74 +565,91 @@ pub(crate) fn refresh_launchers(state: &mut DesktopState) -> bool {
                 .is_some_and(|name| names.contains(name))
         });
         let held = previous.remove(&item.path);
-        let meta = match held {
-            Some(held) if !touched && held.stamp.modified.is_some() => held,
-            Some(held) => {
-                let stamp = launcher_stamp(&item.path);
-                if stamp == held.stamp && stamp.modified.is_some() {
-                    held
-                } else {
-                    let parsed = parse_launcher(&item.path, stamp);
-                    projected_changed |= parsed.icon != held.icon
-                        || parsed.name != held.name
-                        || parsed.valid != held.valid;
-                    parsed
-                }
-            }
-            None => {
-                projected_changed = true;
-                parse_launcher(&item.path, launcher_stamp(&item.path))
-            }
-        };
-        next.insert(item.path.clone(), meta);
+        let pending = state.launcher_pending.contains_key(&item.path);
+        let reusable = held
+            .as_ref()
+            .is_some_and(|held| held.stamp.modified.is_some());
+        if launcher_read_due(touched, pending, reusable) {
+            state.launcher_generation = state.launcher_generation.wrapping_add(1);
+            let generation = state.launcher_generation;
+            state.launcher_pending.insert(item.path.clone(), generation);
+            state
+                .launcher_jobs
+                .request(item.path.clone(), generation, held.clone());
+        }
+        if let Some(held) = held {
+            next.insert(item.path.clone(), held);
+        }
+        listed.insert(item.path.clone());
     }
-    projected_changed |= !previous.is_empty();
+    state
+        .launcher_pending
+        .retain(|path, _| listed.contains(path));
+    let left_cache = !previous.is_empty();
     state.launchers = next;
-    projected_changed
+    left_cache
 }
 
-/// File identity for launcher cache reuse. An unreadable file yields `modified: None`, which is
-/// never reused, so a transient stat failure is retried on the next refresh.
-fn launcher_stamp(path: &Path) -> LauncherStamp {
-    match fs::metadata(path) {
-        Ok(metadata) => LauncherStamp {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        },
-        Err(_) => LauncherStamp {
-            len: 0,
-            modified: None,
-        },
+/// Applies the reads the launcher worker finished, then runs a double-click that was waiting for
+/// its first read. Runs on the flush turn, so the worker's wake only has to wake the loop.
+pub(crate) fn refresh_launcher_results(
+    document: &mut impl UiDocumentAccess,
+    state: &mut DesktopState,
+) -> Result<(), String> {
+    let results = state.launcher_jobs.take_results();
+    if !results.is_empty() {
+        let listed: BTreeSet<&Path> = state
+            .model
+            .items()
+            .filter(|item| item.kind == DesktopItemKind::DesktopLauncher)
+            .map(|item| item.path.as_path())
+            .collect();
+        let projected_changed = apply_launcher_results(
+            &mut state.launchers,
+            &mut state.launcher_pending,
+            results,
+            |path| listed.contains(path),
+        );
+        state.listing_projection_stale |= projected_changed;
     }
+    run_deferred_open(state);
+    if state.listing_projection_stale {
+        sync_document(document, state)?;
+        state.listing_projection_stale = false;
+    }
+    Ok(())
 }
 
-/// Reads the launcher file once (bounded by `safe_config`'s 256 KiB cap) and parses that text for both
-/// the entry and its localized display name. An unreadable or oversized file is an invalid launcher with
-/// no name, the same outcome the two separate reads gave.
-fn parse_launcher(path: &Path, stamp: LauncherStamp) -> LauncherMeta {
-    let Ok(text) = flamewm_api::safe_config::read_text(path) else {
-        return LauncherMeta {
-            icon: String::new(),
-            name: String::new(),
-            valid: false,
-            stamp,
-        };
+/// Runs the double-click that waited for a launcher's first read, once that read has landed. The
+/// open goes through the same checks as a direct double-click, so an invalid entry is reported as
+/// before. A launcher that left the desktop meanwhile drops the open silently. A hold older than
+/// `DEFERRED_OPEN_MAX_WAIT` is dropped with a report, so a stuck mount that recovers later never
+/// opens an old click.
+fn run_deferred_open(state: &mut DesktopState) {
+    let Some((path, since)) = state.deferred_open.take() else {
+        return;
     };
-    let display = flamewm_applications::desktop_entry_display_name(&text);
-    // A placed launcher is an explicit shortcut, so menu-only visibility keys must not hide it.
-    match DesktopEntry::from_placed_text(path, &text) {
-        Ok(Some(entry)) => LauncherMeta {
-            icon: entry.icon().to_owned(),
-            name: display.unwrap_or_else(|| entry.name().to_owned()),
-            valid: true,
-            stamp,
-        },
-        Ok(None) | Err(_) => LauncherMeta {
-            icon: String::new(),
-            name: display.unwrap_or_default(),
-            valid: false,
-            stamp,
-        },
+    let listed = state
+        .model
+        .items()
+        .any(|item| item.kind == DesktopItemKind::DesktopLauncher && item.path == path);
+    if !listed {
+        return;
+    }
+    if deferred_open_expired(since, Instant::now()) {
+        report_action_failure(
+            "open item",
+            format!("launcher was still being read: {}", path.display()),
+        );
+        return;
+    }
+    if state.launcher_pending.contains_key(&path) {
+        state.deferred_open = Some((path, since));
+        return;
+    }
+    if let Err(error) = open_item_inner(state, DesktopItemKind::DesktopLauncher, &path) {
+        report_action_failure("open item", error);
+        spawn_failure_counter().increment();
     }
 }
 

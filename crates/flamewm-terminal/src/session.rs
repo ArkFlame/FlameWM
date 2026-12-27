@@ -15,7 +15,7 @@ use rustix::io::Errno;
 
 use crate::parser::Parser;
 use crate::pty::{Launch, LineModes, PtyProcess, PtySize};
-use crate::screen::Screen;
+use crate::screen::{Screen, ScrollbackBudget};
 
 /// What the reader threads report to the UI loop.
 #[derive(Debug, PartialEq, Eq)]
@@ -180,6 +180,7 @@ impl Session {
         launch: &Launch,
         size: PtySize,
         scrollback: usize,
+        budget: &Arc<ScrollbackBudget>,
         events: Sender<SessionEvent>,
         wake: UnixStream,
     ) -> Result<Self, String> {
@@ -209,7 +210,7 @@ impl Session {
             id,
             pty,
             parser: Parser::new(),
-            screen: Screen::new(size.cols as usize, size.rows as usize, scrollback),
+            screen: Screen::with_budget(size.cols as usize, size.rows as usize, scrollback, budget),
             modes,
             recycle,
             queued,
@@ -568,7 +569,9 @@ mod tests {
             pixel_height: 0,
         };
         let started = Instant::now();
-        let session = Session::start(1, &launch, size, 0, events_tx, writer).expect("start flood");
+        let budget = ScrollbackBudget::new(crate::screen::TOTAL_BYTE_BUDGET);
+        let session =
+            Session::start(1, &launch, size, 0, &budget, events_tx, writer).expect("start flood");
         let (mut bytes, mut chunks) = (0_usize, 0_usize);
         while let SessionEvent::Output { bytes: chunk, .. } = events_rx
             .recv_timeout(Duration::from_secs(30))
@@ -622,7 +625,9 @@ mod tests {
             pixel_width: 0,
             pixel_height: 0,
         };
-        let session = Session::start(1, &launch, size, 0, events_tx, writer).expect("start flood");
+        let budget = ScrollbackBudget::new(crate::screen::TOTAL_BYTE_BUDGET);
+        let session =
+            Session::start(1, &launch, size, 0, &budget, events_tx, writer).expect("start flood");
         // The reader fills toward the cap (BATCH_BYTES batches), then pauses.
         std::thread::sleep(Duration::from_secs(2));
         let before = session.queued.load(Ordering::Relaxed);

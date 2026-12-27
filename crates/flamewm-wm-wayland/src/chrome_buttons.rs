@@ -277,24 +277,35 @@ fn glyph_pixels(role: WindowControlRole, edge: u32, rgb: u32) -> Option<std::syn
     // Ink colours arrive from settings, so the key space is not fixed: evict before it grows without bound.
     const CACHE_LIMIT: usize = 128;
     let key = (role as u8, edge, rgb);
+    let hit = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .ok()?
+        .get(&key)
+        .cloned();
+    if let Some(pixels) = hit {
+        return pixels;
+    }
+    // Rasterised outside the lock: the prewarm worker fills this cache while the frame path reads it.
+    let pixels = rasterise_glyph(role, edge, rgb);
     let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
-    // Only a miss can grow the cache: clearing on a hit at the limit would evict the very
-    // entry being asked for and re-rasterise it on every frame.
-    if !cache.contains_key(&key) && cache.len() >= CACHE_LIMIT {
+    // Only a miss reaches here, so clearing at the limit never evicts an entry a frame is asking for.
+    if cache.len() >= CACHE_LIMIT {
         cache.clear();
     }
-    cache
-        .entry(key)
-        .or_insert_with(|| {
-            let rel = role.icon_role().source().path;
-            let bytes = std::fs::read(packaged_root_cached().join(rel)).ok()?;
-            let mut scheme = flamewm_image_core::SvgColorScheme::flame_default();
-            scheme.text = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255];
-            flamewm_image_core::svg::render_with_color_scheme(&bytes, edge, edge, &scheme)
-                .ok()
-                .map(|image| Arc::from(image.pixels))
-        })
-        .clone()
+    cache.insert(key, pixels.clone());
+    pixels
+}
+
+/// Rasterises one control glyph from its packaged SVG. `None` when the file or the SVG is unusable.
+fn rasterise_glyph(role: WindowControlRole, edge: u32, rgb: u32) -> Option<std::sync::Arc<[u8]>> {
+    let rel = role.icon_role().source().path;
+    let bytes = std::fs::read(packaged_root_cached().join(rel)).ok()?;
+    let mut scheme = flamewm_image_core::SvgColorScheme::flame_default();
+    scheme.text = [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255];
+    flamewm_image_core::svg::render_with_color_scheme(&bytes, edge, edge, &scheme)
+        .ok()
+        .map(|image| std::sync::Arc::from(image.pixels))
 }
 
 #[cfg(test)]

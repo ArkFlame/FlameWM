@@ -10,6 +10,7 @@ mod memory_stats;
 mod present_interval;
 mod process;
 mod report;
+mod slots;
 mod span;
 mod stats;
 

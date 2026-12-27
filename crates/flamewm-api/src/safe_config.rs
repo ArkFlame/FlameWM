@@ -1,7 +1,10 @@
 //! Bounded reads and quarantine for small `FlameWM` config files.
 //!
-//! An unreadable, oversized, non-UTF-8 or unparsable file is renamed aside to
+//! An oversized, non-UTF-8 or unparsable file is renamed aside to
 //! `<stem>.corrupt-<epoch>[.<n>].<ext>` and the caller runs on defaults with one stderr notice.
+//! An I/O error (EMFILE, EIO, EACCES) proves nothing about the bytes: the file stays in place, the
+//! caller runs on defaults, and a save is refused rather than overwriting it. EACCES is not treated
+//! as temporary; the refusal holds for as long as the file cannot be read.
 //! Bad bytes are never overwritten: a save quarantines an invalid file before it writes.
 //! Only the newest [`KEEP_QUARANTINED`] copies per file are kept.
 
@@ -11,7 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::user_dirs::current_uid;
 
@@ -48,13 +51,20 @@ pub const O_NOFOLLOW: i32 = if !cfg!(target_os = "linux") {
     0
 };
 
+/// Minimum age of an orphaned `<file>.<pid>.<seq>.tmp` before the startup sweep may remove it.
+pub const ORPHAN_TEMP_MIN_AGE: Duration = Duration::from_secs(10 * 60);
+
 /// Why a config file could not be used as text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadFailure {
     NotFound,
+    /// The entry is not a regular file, so the file itself is at fault.
     Unreadable,
     NotUtf8,
     TooLarge,
+    /// An I/O error that says nothing about the bytes (EMFILE, EIO, EACCES, ...). The file is left
+    /// in place: callers run on defaults, never quarantine it, and refuse to overwrite it.
+    Io,
 }
 
 /// Human reason text for a read failure, used in the notice line.
@@ -65,6 +75,7 @@ pub fn failure_reason(failure: ReadFailure) -> &'static str {
         ReadFailure::Unreadable => "unreadable",
         ReadFailure::NotUtf8 => "not UTF-8",
         ReadFailure::TooLarge => "too large",
+        ReadFailure::Io => "could not be read (I/O error)",
     }
 }
 
@@ -103,7 +114,10 @@ pub fn decode_read(bytes: io::Result<Vec<u8>>) -> Result<String, ReadFailure> {
         Ok(bytes) if bytes.len() as u64 > MAX_CONFIG_BYTES => Err(ReadFailure::TooLarge),
         Ok(bytes) => String::from_utf8(bytes).map_err(|_| ReadFailure::NotUtf8),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Err(ReadFailure::NotFound),
-        Err(_) => Err(ReadFailure::Unreadable),
+        // `open_regular_file` reports a non-regular entry as InvalidData: the file itself is wrong.
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Err(ReadFailure::Unreadable),
+        // Any other I/O error (EMFILE, EIO, EACCES, EINTR, ...) is no evidence of bad bytes.
+        Err(_) => Err(ReadFailure::Io),
     }
 }
 
@@ -254,10 +268,20 @@ pub fn quarantine_and_warn(path: &Path, cause: &str, blast_radius: &str) -> Stri
     )
 }
 
+/// Notice for a file that failed with an I/O error. Nothing is moved or rewritten.
+#[must_use]
+pub fn io_failure_warn(path: &Path, blast_radius: &str) -> String {
+    format!(
+        "flamewm: {} could not be read (I/O error); not quarantined, using defaults; saving is refused while it cannot be read; blast radius: {blast_radius}",
+        path.display()
+    )
+}
+
 /// Load a config file, degrading to `T::default()` on every failure.
 ///
-/// A missing file is silent. Any other read failure, or a `parse` error, quarantines the file
-/// and prints one notice naming `blast_radius`.
+/// A missing file is silent. An I/O failure prints one notice and leaves the file in place. Any
+/// other read failure, or a `parse` error, quarantines the file and prints one notice naming
+/// `blast_radius`.
 pub fn load_or_default<T: Default, E>(
     path: &Path,
     parse: impl FnOnce(&str) -> Result<T, E>,
@@ -273,6 +297,10 @@ pub fn load_or_default<T: Default, E>(
             }
         }
         Err(ReadFailure::NotFound) => T::default(),
+        Err(ReadFailure::Io) => {
+            eprintln!("{}", io_failure_warn(path, blast_radius));
+            T::default()
+        }
         Err(failure) => {
             eprintln!(
                 "{}",
@@ -283,13 +311,17 @@ pub fn load_or_default<T: Default, E>(
     }
 }
 
-/// Call before writing a config file. A missing or valid file passes. An unreadable or invalid
-/// file is quarantined first, so the save never overwrites the bad bytes. If quarantine fails the
-/// error is returned and the caller must not write.
+/// Call before writing a config file. A missing or valid file passes. An invalid file is
+/// quarantined first, so the save never overwrites the bad bytes. A file that cannot be read because
+/// of an I/O error is neither quarantined nor overwritten: its bytes are unknown, so the save is
+/// refused. If quarantine fails the error is returned and the caller must not write.
 pub fn quarantine_before_save(path: &Path, is_valid: impl FnOnce(&str) -> bool) -> io::Result<()> {
     match read_text(path) {
         Err(ReadFailure::NotFound) => Ok(()),
         Ok(text) if is_valid(&text) => Ok(()),
+        Err(ReadFailure::Io) => Err(io::Error::other(
+            "config could not be read (I/O error); refusing to overwrite it",
+        )),
         _ => quarantine(path, now_epoch_secs()).map(|_| ()),
     }
 }
@@ -335,13 +367,21 @@ fn write_atomic(path: &Path, text: &str, private: bool) -> io::Result<()> {
             "atomic write path must name a file",
         ));
     };
+    // One bounded read serves both checks below. Bytes that cannot be read because of an I/O error
+    // are unknown, so they are never replaced.
+    let existing = read_text(&target);
+    if matches!(existing, Err(ReadFailure::Io)) {
+        return Err(io::Error::other(
+            "refusing to overwrite a config file that could not be read (I/O error)",
+        ));
+    }
     // A group- or world-accessible file is rewritten even when the text is unchanged: every file
     // this writes is created 0600, and config files can hold secrets (API keys).
     let owner_only = fs::metadata(&target).is_ok_and(|meta| {
         // No group or world bits: the low six mode bits are all clear.
         meta.mode().trailing_zeros() >= 6
     });
-    if owner_only && matches!(read_text(&target), Ok(current) if current == text) {
+    if owner_only && matches!(&existing, Ok(current) if current == text) {
         return Ok(());
     }
     let parent = target
@@ -433,9 +473,117 @@ fn write_destination(path: &Path) -> io::Result<(PathBuf, Option<u32>)> {
     Ok((target, Some(meta.mode() & 0o777)))
 }
 
+/// Owner pid of a `<target>.<pid>.<seq>.tmp` temp, or `None` for any other name. Pure.
+fn temp_owner(name: &std::ffi::OsStr, target: &std::ffi::OsStr) -> Option<u32> {
+    let rest = name
+        .as_bytes()
+        .strip_prefix(target.as_bytes())?
+        .strip_prefix(b".")?
+        .strip_suffix(b".tmp")?;
+    let rest = std::str::from_utf8(rest).ok()?;
+    let (pid, sequence) = rest.split_once('.')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(pid) || !digits(sequence) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+/// True while `pid` names a live process. Linux `/proc` is the liveness probe; without `/proc`
+/// nothing can be proven dead, so the answer is `true`.
+fn pid_alive(pid: u32) -> bool {
+    if !Path::new("/proc/self").exists() {
+        return true;
+    }
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+/// Remove orphaned `<file>.<pid>.<seq>.tmp` siblings of `path` left by an interrupted write.
+///
+/// A temp is removed only when its pid is dead (not `self_pid`, not `0`, no `/proc` entry), it is a
+/// regular file, and it is at least [`ORPHAN_TEMP_MIN_AGE`] old as of `now`. Other names are never
+/// touched. Returns how many files were removed. Best effort: every error is skipped.
+#[must_use]
+pub fn sweep_orphaned_temps(path: &Path, self_pid: u32, now: SystemTime) -> usize {
+    let Some(file_name) = path.file_name() else {
+        return 0;
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Ok(entries) = fs::read_dir(parent) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = temp_owner(&name, file_name) else {
+            continue;
+        };
+        if pid == self_pid || pid == 0 || pid_alive(pid) {
+            continue;
+        }
+        // `DirEntry::metadata` does not follow symlinks, so a planted link is never removed here.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= ORPHAN_TEMP_MIN_AGE);
+        if meta.is_file() && old_enough && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_owner_accepts_only_the_exact_temp_shape() {
+        let target = std::ffi::OsStr::new("settings.toml");
+        let owner = |name: &str| temp_owner(std::ffi::OsStr::new(name), target);
+        assert_eq!(owner("settings.toml.42.7.tmp"), Some(42));
+        assert_eq!(owner("settings.toml.x.7.tmp"), None);
+        assert_eq!(owner("settings.toml.+42.7.tmp"), None);
+        assert_eq!(owner("settings.toml.42.tmp"), None);
+        assert_eq!(owner("settings.toml.42.7.bak"), None);
+        assert_eq!(owner("settings.toml.corrupt-1.tmp"), None);
+        assert_eq!(owner("other.42.7.tmp"), None);
+    }
+
+    #[test]
+    fn sweep_removes_only_old_temps_of_dead_pids() {
+        let dir = temp_dir("sweep");
+        let path = dir.join("settings.toml");
+        let dead = u32::MAX - 1;
+        let dead_temp = dir.join(format!("settings.toml.{dead}.3.tmp"));
+        let live_temp = dir.join(format!("settings.toml.{}.4.tmp", std::process::id()));
+        let other = dir.join(format!("other.toml.{dead}.5.tmp"));
+        for file in [&dead_temp, &live_temp, &other] {
+            fs::write(file, b"partial").expect("write fixture");
+        }
+
+        // Too young: nothing is removed yet.
+        assert_eq!(
+            sweep_orphaned_temps(&path, std::process::id(), SystemTime::now()),
+            0
+        );
+        assert!(dead_temp.exists());
+
+        // Old enough: only this file's temp of a dead pid goes.
+        let later = SystemTime::now() + ORPHAN_TEMP_MIN_AGE + Duration::from_secs(1);
+        assert_eq!(sweep_orphaned_temps(&path, std::process::id(), later), 1);
+        assert!(!dead_temp.exists());
+        assert!(live_temp.exists(), "a live pid's temp is never removed");
+        assert!(other.exists(), "another file's temp is never removed");
+        fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn quarantine_and_writes_leave_directories_and_symlinks_untouched() {

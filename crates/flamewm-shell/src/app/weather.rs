@@ -99,7 +99,7 @@ impl ShellLoop {
     /// snapshot arrived, or a bounded tray retry came due.
     pub(super) fn tick_weather(&mut self, runtime: &mut SurfaceRuntime, now: Instant) {
         let shown =
-            crate::entry::settings_projection::taskbar_items(self.settings_cache.as_ref()).weather;
+            crate::entry::settings_projection::taskbar_weather_item(self.settings_cache.as_ref());
         // A settings change that moves the weather location is already authoritative in
         // `self.weather.settings` before this tick. Drop the supervisor's replay cache so a
         // host restarted in the gap cannot resurrect the pre-pick feed; the push below

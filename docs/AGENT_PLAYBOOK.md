@@ -12,7 +12,7 @@ Status: 2026-11-08, written against origin/main `cd19f519`; section 7 holds this
 | Architecture map, quality scorecard, GPU design | `478cc386`, `b5bc518c` | `docs/ARCHITECTURE_MAP.md`, `QUALITY_SCORECARD.md`, `GPU_BACKEND_SPEC.md`. |
 | GPU phase 1 and P1b | `759f8b77`, `c7102230` | `renderBackend` key; legacy `renderAcceleration=gpu` migrates at load. |
 | Accent accessor, notification history bounds | `91dfa4db`, `e98e63e5` | One accent source; history keeps no images, text capped 256 KiB. |
-| Clipboard history (bounded) | `27076067` | 20 items, 256 KiB. |
+| Clipboard history (bounded) | `27076067` | 20 items, 32 MiB total, 16 MiB per item (text reads still cap at 1 MiB). Holds text, file lists and PNG images. |
 | Titlebar double-click, drag modifier | `332c98af`, `e3cccdb3` | Env vars only; settings UI not wired. |
 | `notifications.rs` split | `1cbec643` | 1568 to 680 lines. |
 | CI action pins, `scripts/lint`, `scripts/gate` | `e6740ec2`, `ab576fa6`, `83ea76ad` | |

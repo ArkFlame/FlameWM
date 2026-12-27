@@ -9,6 +9,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use flamewm_api::safe_config::quarantine_before_save;
 
@@ -40,28 +41,6 @@ pub(crate) fn temp_name(path: &Path, pid: u32, sequence: u64) -> Option<PathBuf>
     let mut name = file_name.to_os_string();
     name.push(format!(".{pid}.{sequence}.tmp"));
     Some(parent.join(name))
-}
-
-/// True when `name` is a temp file left by a writer with this pid. Pure: no filesystem access.
-pub(crate) fn is_own_temp(name: &std::ffi::OsStr, pid: u32) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    // Exact `<file>.<pid>.<sequence>.tmp` shape written by `temp_name`. Parsing it (instead of a
-    // substring test) never matches an unrelated file that merely has `.tmp` and the pid inside.
-    let Some(stem) = name.strip_suffix(".tmp") else {
-        return false;
-    };
-    let Some((stem, sequence)) = stem.rsplit_once('.') else {
-        return false;
-    };
-    if sequence.is_empty() || !sequence.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    let Some((file, owner)) = stem.rsplit_once('.') else {
-        return false;
-    };
-    !file.is_empty() && owner.parse::<u32>() == Ok(pid)
 }
 
 /// Build the single-line notice for a failed write. Pure: no printing, no IO.
@@ -130,26 +109,15 @@ pub(crate) fn persist_settings(path: &Path, snapshot: &ProductSettings) -> Persi
     }
 }
 
-/// Best-effort removal of temp files this process left behind after an interrupted write.
+/// Startup sweep of orphaned temp files for the settings file. Removes `settings.<pid>.<seq>.tmp`
+/// only when that pid is dead and the file is at least ten minutes old; see
+/// [`flamewm_api::safe_config::sweep_orphaned_temps`].
 ///
-/// Called only at startup, before the settings writer thread starts, so it cannot race our own
-/// in-flight temp. Other processes keep their own pid and are never touched.
-#[allow(dead_code)] // clippy: startup caller not wired yet; see the note above
-pub(crate) fn cleanup_own_temps(path: &Path, pid: u32) {
-    let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(parent) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if is_own_temp(&entry.file_name(), pid) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
+/// Called only at startup, before the settings writer thread starts. `self_pid` is never touched.
+#[cfg_attr(test, allow(dead_code))] // the only caller (host.rs) is compiled out under `cfg(test)`
+pub(crate) fn cleanup_own_temps(path: &Path, self_pid: u32) {
+    // Best effort: the removed count is not needed at startup.
+    let _removed = flamewm_api::safe_config::sweep_orphaned_temps(path, self_pid, SystemTime::now());
 }
 
 #[cfg(test)]
@@ -179,22 +147,6 @@ mod tests {
     fn temp_name_rejects_path_without_file_name() {
         assert_eq!(temp_name(Path::new(""), 1, 0), None);
         assert_eq!(temp_name(Path::new("/"), 1, 0), None);
-    }
-
-    #[test]
-    fn own_temp_matches_only_this_pid() {
-        assert!(is_own_temp(
-            std::ffi::OsStr::new("settings.4242.7.tmp"),
-            4242
-        ));
-        assert!(!is_own_temp(
-            std::ffi::OsStr::new("settings.4243.7.tmp"),
-            4242
-        ));
-        assert!(!is_own_temp(
-            std::ffi::OsStr::new("settings.corrupt-1"),
-            4242
-        ));
     }
 
     #[test]

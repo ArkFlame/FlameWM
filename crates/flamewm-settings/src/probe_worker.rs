@@ -14,6 +14,11 @@ use crate::file_chooser::publish_background_completion;
 
 type Probe<T> = Arc<dyn Fn() -> T + Send + Sync>;
 
+/// Reason reported when a queued rerun cannot start its worker thread.
+const SPAWN_FAILED: &str = "could not start a worker thread";
+/// Reason reported when the worker thread ends (panics) without sending a result.
+const ENDED_WITHOUT_RESULT: &str = "the probe ended without a result";
+
 pub(crate) struct ProbeWorker<T: Send + 'static> {
     name: &'static str,
     probe: Probe<T>,
@@ -60,27 +65,31 @@ impl<T: Send + 'static> ProbeWorker<T> {
     }
 
     /// Returns the finished result of the newest generation once, or `None` while running.
-    pub(crate) fn poll(&mut self) -> Option<T> {
-        let receiver = self.in_flight.as_ref()?;
-        match receiver.try_recv() {
-            Ok((generation, value)) => {
-                self.finish_current();
-                (generation == self.generation).then_some(value)
-            }
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                // The worker died without a result (it panicked). Forget it so the next request
-                // starts a new one; the caller keeps its last-good value.
-                self.finish_current();
-                None
-            }
-        }
-    }
-
-    fn finish_current(&mut self) {
+    /// `Some(Err(reason))` means the probe produced no value and nothing is running for it: the
+    /// worker died, or a queued rerun could not start. The caller leaves its loading state and
+    /// keeps its last-good value.
+    pub(crate) fn poll(&mut self) -> Option<Result<T, &'static str>> {
+        let landed = self.in_flight.as_ref()?.try_recv();
+        let outcome = match landed {
+            Ok((generation, value)) => (generation == self.generation).then_some(Ok(value)),
+            Err(TryRecvError::Empty) => return None,
+            // The worker died without a result (it panicked).
+            Err(TryRecvError::Disconnected) => Some(Err(ENDED_WITHOUT_RESULT)),
+        };
         self.in_flight = None;
         if std::mem::take(&mut self.rerun) {
-            let _ = self.spawn();
+            // The queued request covers the newest generation, so `outcome` is superseded.
+            return self.start_rerun();
+        }
+        outcome
+    }
+
+    /// Starts the queued rerun. A failed spawn is reported instead of leaving the caller waiting.
+    fn start_rerun(&mut self) -> Option<Result<T, &'static str>> {
+        if self.spawn() {
+            None
+        } else {
+            Some(Err(SPAWN_FAILED))
         }
     }
 
@@ -107,7 +116,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    fn wait_for<T: Send + 'static>(worker: &mut ProbeWorker<T>) -> Option<T> {
+    fn wait_for<T: Send + 'static>(worker: &mut ProbeWorker<T>) -> Option<Result<T, &'static str>> {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Some(value) = worker.poll() {
@@ -125,7 +134,7 @@ mod tests {
     fn delivers_the_result_of_the_latest_request() {
         let mut worker = ProbeWorker::new("probe-test", || 7_u32);
         assert!(worker.request());
-        assert_eq!(wait_for(&mut worker), Some(7));
+        assert_eq!(wait_for(&mut worker), Some(Ok(7)));
         assert!(!worker.is_busy());
     }
 
@@ -150,7 +159,7 @@ mod tests {
         assert!(worker.request());
         let _ = release.send(());
         // The first (stale) result is dropped; exactly one rerun then delivers.
-        assert_eq!(wait_for(&mut worker), Some(2));
+        assert_eq!(wait_for(&mut worker), Some(Ok(2)));
         assert_eq!(*calls.lock().unwrap(), 2);
         assert!(!worker.is_busy());
     }
@@ -170,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn a_panicking_probe_is_forgotten_and_the_next_request_runs() {
+    fn a_panicking_probe_reports_a_failure_and_the_next_request_runs() {
         let fail = Arc::new(Mutex::new(true));
         let flag = Arc::clone(&fail);
         let mut worker = ProbeWorker::new("probe-test", move || {
@@ -181,9 +190,13 @@ mod tests {
             5_u32
         });
         assert!(worker.request());
-        assert_eq!(wait_for(&mut worker), None);
+        assert_eq!(
+            wait_for(&mut worker),
+            Some(Err(ENDED_WITHOUT_RESULT)),
+            "a dead probe must not leave the caller waiting"
+        );
         assert!(!worker.is_busy());
         assert!(worker.request());
-        assert_eq!(wait_for(&mut worker), Some(5));
+        assert_eq!(wait_for(&mut worker), Some(Ok(5)));
     }
 }

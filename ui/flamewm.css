@@ -80,7 +80,7 @@ button { padding:0; border-width:0px; border-color:transparent; background:trans
 .start-menu { position:absolute; left:4px; bottom:47px; width:292px; min-height:349px; display:flex; flex-direction:column; background:#1c2740; border:1px solid var(--rim); border-radius:var(--radius-lg); }
 .start-categories { padding:var(--space-sm) 5px 5px 5px; flex-grow:1; display:flex; flex-direction:column; }
 .start-category { width:280px; height:37px; padding:0px 9px; display:flex; align-items:center; gap:var(--space-lg); background:transparent; border-radius:var(--radius-lg); cursor:pointer; }
-.start-category:hover { background:var(--accent-soft); }.start-category div { flex-grow:1; }
+.start-category:hover { background:var(--accent-select); }.start-category div { flex-grow:1; }
 .start-category .chevron { width:12px; height:12px; }
 .start-search { height:45px; padding:var(--space-sm) 7px; display:flex; align-items:center; gap:var(--space-md); background:#1c1c1c; border:1px solid var(--rim); }
 .start-search img { width:15px; height:15px; margin-left:var(--space-xs); }
@@ -88,11 +88,9 @@ button { padding:0; border-width:0px; border-color:transparent; background:trans
 .start-submenu { position:absolute; left:300px; bottom:47px; width:258px; min-height:100px; padding:5px; display:flex; flex-direction:column; background:#1c2740; border:1px solid var(--rim); border-radius:var(--radius-lg); }
 .start-group { width:100%; display:flex; flex-direction:column; }
 .start-app { width:248px; height:36px; padding:0px 9px; display:flex; align-items:center; gap:var(--space-lg); border-radius:var(--radius-lg); }
-.start-app:hover { background:var(--accent-soft); }.context-menu { position:absolute; left:835px; top:70px; width:205px; padding:5px; display:flex; flex-direction:column; background:#1c2740; border:1px solid var(--rim); border-radius:var(--radius-lg); }
-.menu-row { width:195px; height:31px; display:flex; align-items:center; gap:9px; padding-left:var(--space-md); border-radius:var(--radius-lg); }
-.menu-row:hover { background:var(--accent-soft); }
-.menu-row img { width:16px; height:16px; }
-.menu-separator { width:185px; height:1px; margin:5px; background:#ffffff1f; }
+.start-app:hover { background:var(--accent-select); }
+/* Prototype placement only: the panel, rows and separators come from ui/shared/menu.css. */
+.context-menu { left:835px; top:70px; width:205px; }
 .taskbar { position:absolute; left:0px; right:0px; bottom:0px; height:44px; display:flex; align-items:center; padding:0px 2px; background:var(--panel); }
 .taskbar-line { position:absolute; left:0px; top:0px; width:100%; height:1px; background:#212121; }
 .task-button { width:42px; height:44px; position:relative; display:flex; align-items:center; justify-content:center; background:transparent; }

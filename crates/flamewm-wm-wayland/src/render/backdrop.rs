@@ -1288,6 +1288,16 @@ fn pending_for(name: &str) -> bool {
     PENDING_CAPTURE.with_borrow(|slots| slots.iter().any(|slot| slot.meta().name == name))
 }
 
+/// Whether a capture drew the scene `stamp` describes now: the same surfaces at the same rects and
+/// commits, in the same order. A moved, committed, added or removed surface makes the capture stale.
+fn stamp_describes(recorded: &[StampEntry], stamp: &[DesktopStampEntry]) -> bool {
+    recorded.len() == stamp.len()
+        && recorded
+            .iter()
+            .zip(stamp)
+            .all(|(&(rect, commit), entry)| rect == entry.rect && commit == entry.commit)
+}
+
 /// Drops the capture in flight for the output `name`. A queued readback's mapping is released by its own
 /// `Drop`, and a blur still running finds its reply channel closed and discards its result.
 fn cancel_pending_capture(name: &str) {
@@ -1353,6 +1363,9 @@ fn finish_pending_capture(state: &mut State) {
             }
         }
     });
+    // Only a consumed slot changes what is on screen. A ping that found this output's blur still running
+    // (the dock's result woke the loop) needs no frame from here; its own result pings again.
+    let settled = !landed.is_empty() || lost;
     for (meta, pixels) in landed {
         if capture_permitted(state, &meta.output) {
             install_capture(state, meta, pixels);
@@ -1361,7 +1374,9 @@ fn finish_pending_capture(state: &mut State) {
     if lost {
         defer_failed_desktop_capture("blur worker disconnected");
     }
-    state.request_redraw();
+    if settled {
+        state.request_redraw();
+    }
 }
 
 /// Arms the fence-poll timer while a readback is queued. It wakes the render loop once the fence has
@@ -1500,9 +1515,14 @@ pub(super) fn start_blur(
     Ok(BlurOutcome::Queued(result))
 }
 
+/// Largest scratch the capture blur keeps between captures. Larger buffers are dropped after each blur,
+/// so one oversized capture does not stay resident. Estimate, not measured: the stored capture's float
+/// work buffers at 1080p are about 2 MiB each.
+const BLUR_SCRATCH_RETAIN_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
 thread_local! {
-    /// Float work buffers reused by every capture blur on the render thread, so a burst of captures
-    /// (a window drag) does not reallocate them each time.
+    /// Float work buffers reused by every capture blur on each thread that blurs (the blur worker, or the
+    /// render thread when no worker exists), so a burst of captures does not reallocate them each time.
     static BLUR_SCRATCH: std::cell::RefCell<BlurScratch> = std::cell::RefCell::new(BlurScratch::new());
 }
 
@@ -1534,7 +1554,7 @@ pub(super) fn blur_reduced(
     };
     BLUR_SCRATCH
         .with_borrow_mut(|scratch| {
-            frosted_backdrop_with(
+            let blurred = frosted_backdrop_with(
                 scratch,
                 &source,
                 ImageRect {
@@ -1545,7 +1565,10 @@ pub(super) fn blur_reduced(
                 },
                 radius,
                 None,
-            )
+            );
+            // After the output is complete, so a one-off large capture does not stay resident.
+            scratch.release_if_over_budget(BLUR_SCRATCH_RETAIN_BUDGET_BYTES);
+            blurred
         })
         .pixels
 }
@@ -2149,9 +2172,21 @@ fn refresh_capture(
         cancel_pending_capture(name);
         return Ok(());
     }
-    // A capture is already in flight for this output. The stale desktop stays on screen until it lands.
+    // A capture is already in flight for this output. The stale desktop stays on screen until it lands,
+    // unless the scene has moved on since that capture drew: its result would install out of date and
+    // cost one more full cycle, so it is superseded now by a capture of this frame's scene.
     if pending_for(name) {
-        return Ok(());
+        let current = DESKTOP_STAMP.with_borrow(|stamp| {
+            PENDING_CAPTURE.with_borrow(|slots| {
+                slots.iter().all(|slot| {
+                    slot.meta().name != name || stamp_describes(&slot.meta().commits, stamp)
+                })
+            })
+        });
+        if current {
+            return Ok(());
+        }
+        cancel_pending_capture(name);
     }
     if let Err(error) = start_capture(renderer, state, target, dims, blur_percent, &mut clock) {
         defer_failed_desktop_capture(error);
@@ -2351,6 +2386,40 @@ mod capture_selection_tests {
         )
         .expect("an identical stamp keeps the capture");
         assert_eq!(outcome.ignored, [] as [Rectangle<i32, Physical>; 0]);
+    }
+
+    #[test]
+    fn an_in_flight_capture_of_an_older_scene_is_superseded_on_move() {
+        let entry = |x: i32, commit: usize| DesktopStampEntry {
+            rect: (x, 40, 200, 150),
+            commit: committed(commit),
+            z: 3,
+            // Only rect, commit and z decide the stamp; the rest is inert here.
+            location: smithay::utils::Point::<f64, Physical>::from((0.0, 0.0)),
+            buffer_size: smithay::utils::Size::<i32, smithay::utils::Buffer>::from((200, 150)),
+            buffer_scale: 1,
+            buffer_transform: smithay::utils::Transform::Normal,
+            view: None,
+            damage: smithay::backend::renderer::utils::DamageSnapshot::empty(),
+        };
+        // Captured at (100, 40); the scene then moved to (160, 40) while the capture was in flight.
+        let recorded = vec![((100, 40, 200, 150), committed(3))];
+        assert!(
+            stamp_describes(&recorded, &[entry(100, 3)]),
+            "an unchanged scene keeps the in-flight capture"
+        );
+        assert!(
+            !stamp_describes(&recorded, &[entry(160, 3)]),
+            "a moved window supersedes the in-flight capture"
+        );
+        assert!(
+            !stamp_describes(&recorded, &[entry(100, 4)]),
+            "a committed window supersedes the in-flight capture"
+        );
+        assert!(
+            !stamp_describes(&recorded, &[entry(100, 3), entry(0, 1)]),
+            "an added window supersedes the in-flight capture"
+        );
     }
 }
 

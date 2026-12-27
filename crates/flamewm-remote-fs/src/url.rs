@@ -166,6 +166,22 @@ impl Url {
         child
     }
 
+    /// [`Self::join`] for a name that came from outside this URL (a typed name or a listing row).
+    /// Only a single ordinary path component is accepted, so the child cannot leave this directory
+    /// through `/`, `.` or `..`, and control bytes (including newline, which the line-based
+    /// listing cannot carry) are refused.
+    pub fn try_join(&self, name: &str) -> Result<Self, Error> {
+        let ordinary = !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.chars().any(char::is_control);
+        if !ordinary {
+            return Err(invalid("file name must be a single path component"));
+        }
+        Ok(self.join(name))
+    }
+
     /// Parent directory, or `None` at root or home (no upward navigation past home is modelled).
     #[must_use]
     pub fn parent(&self) -> Option<Self> {
@@ -322,5 +338,16 @@ mod tests {
         assert_eq!(home.remote_path(), "~/a");
         assert_eq!(home.parent().unwrap().remote_path(), "~");
         assert_eq!(Url::parse("fish://h").unwrap().file_name(), "~");
+    }
+
+    #[test]
+    fn try_join_accepts_one_component_and_refuses_escapes() {
+        let base = Url::parse("sftp://h/srv/app").unwrap();
+        assert_eq!(base.try_join("a b.txt").unwrap().path, "/srv/app/a b.txt");
+        for bad in ["", ".", "..", "a/b", "../etc", "x\ny", "tab\there", "nul\0"] {
+            assert!(base.try_join(bad).is_err(), "{bad:?} must be refused");
+        }
+        let home = Url::parse("fish://h").unwrap();
+        assert_eq!(home.try_join("notes").unwrap().remote_path(), "~/notes");
     }
 }

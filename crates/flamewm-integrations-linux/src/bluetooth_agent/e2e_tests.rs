@@ -16,6 +16,7 @@ use super::{
     ACKNOWLEDGED_METHODS, AGENT_IFACE, AGENT_MANAGER_IFACE, AGENT_MANAGER_PATH, AGENT_PATH,
     BluetoothAgent, CANCELED_TEXT, Decision, REJECTED_TEXT,
 };
+use crate::agent_registration::OnRegisterFailure;
 use crate::bluetooth::BLUEZ_SERVICE;
 use crate::polkit_agent::e2e_tests::start_daemon;
 
@@ -188,7 +189,13 @@ fn agent_registers_and_answers_every_agent1_method_on_a_private_bus() {
         .expect("mock org.bluez ready");
 
     let pump = BusPump::connect_address(&daemon.address).expect("agent bus");
-    let mut agent = BluetoothAgent::register_on(pump).expect("register and default");
+    let mut agent = BluetoothAgent::begin(pump, OnRegisterFailure::Redial).expect("begin register");
+    let registered_by = Instant::now() + TIMEOUT;
+    while !agent.is_registered() {
+        assert!(Instant::now() < registered_by, "registration not confirmed");
+        agent.on_ready().expect("agent pump");
+        thread::sleep(Duration::from_millis(5));
+    }
     let sender = agent.unique_name().expect("agent unique name").to_owned();
     assert_eq!(
         next_seen(&seen_rx),

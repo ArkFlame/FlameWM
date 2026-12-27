@@ -41,20 +41,30 @@ impl StartupX11Observer {
     pub fn connect() -> Result<Self, String> {
         let (conn, screen) = x11rb::connect(None).map_err(|e| e.to_string())?;
         let root = conn.setup().roots[screen].root;
-        let atom = |name: &[u8]| -> Result<Atom, String> {
-            conn.intern_atom(false, name)
-                .map_err(|e| e.to_string())?
-                .reply()
-                .map(|reply| reply.atom)
-                .map_err(|e| e.to_string())
-        };
-        let begin = atom(b"_NET_STARTUP_INFO_BEGIN")?;
-        let cont = atom(b"_NET_STARTUP_INFO")?;
-        let startup_id = atom(b"_NET_STARTUP_ID")?;
-        let client_leader = atom(b"WM_CLIENT_LEADER")?;
-        let utf8 = atom(b"UTF8_STRING")?;
-        let client_list = atom(b"_NET_CLIENT_LIST")?;
-        let active_window = atom(b"_NET_ACTIVE_WINDOW")?;
+        // All seven requests go out before the first reply is read: one round trip, not seven.
+        let names: [&[u8]; 7] = [
+            b"_NET_STARTUP_INFO_BEGIN",
+            b"_NET_STARTUP_INFO",
+            b"_NET_STARTUP_ID",
+            b"WM_CLIENT_LEADER",
+            b"UTF8_STRING",
+            b"_NET_CLIENT_LIST",
+            b"_NET_ACTIVE_WINDOW",
+        ];
+        let cookies = names.map(|name| conn.intern_atom(false, name).map_err(|e| e.to_string()));
+        let mut atoms: [Atom; 7] = [0; 7];
+        for (slot, cookie) in atoms.iter_mut().zip(cookies) {
+            *slot = cookie?.reply().map_err(|e| e.to_string())?.atom;
+        }
+        let [
+            begin,
+            cont,
+            startup_id,
+            client_leader,
+            utf8,
+            client_list,
+            active_window,
+        ] = atoms;
         let known_clients = read_windows(&conn, root, client_list).into_iter().collect();
         conn.change_window_attributes(
             root,

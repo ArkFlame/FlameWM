@@ -54,6 +54,8 @@ fn test_app() -> App {
     let mut app = App {
         tabs: Vec::new(),
         window_title: String::new(),
+        window_title_focus: None,
+        window_title_due: true,
         frame_rows: Vec::new(),
         scroll: crate::scroll::ScrollGlide::default(),
         scroll_timer: None,
@@ -67,6 +69,7 @@ fn test_app() -> App {
         cell_w: 8.0,
         cell_h: 16.0,
         config: TerminalConfig::default(),
+        scrollback_budget: crate::screen::ScrollbackBudget::new(crate::screen::TOTAL_BYTE_BUDGET),
         config_path: PathBuf::from("/nonexistent/flamewm-terminal/terminal.toml"),
         store: ThemeStore::new("/nonexistent/flamewm-terminal/themes"),
         themes: builtin_themes(),
@@ -106,6 +109,7 @@ fn test_app() -> App {
         last_window_layout: None,
         window_timer_at: None,
         sync_timer_at: None,
+        wake_timer: Default::default(),
     };
     app.refresh_metrics();
     app.set_window(640, 384);
@@ -1386,4 +1390,26 @@ fn child_erasing_scrollback_resets_a_scrolled_view_offset() {
     app.session_event(SessionEvent::Output { id, bytes: refill });
     app.frame();
     assert_eq!(app.pane(id).expect("pane").view_offset, 0);
+}
+
+#[test]
+fn a_program_entering_the_alternate_screen_clears_the_primary_selection() {
+    let mut app = test_app();
+    app.open_tab(cat()).expect("tab");
+    let id = app.tabs[0].focused;
+    let rows = app.frame().len();
+    let filler: Vec<u8> = (0..rows + 5)
+        .flat_map(|index| format!("row {index}\r\n").into_bytes())
+        .collect();
+    app.session_event(SessionEvent::Output { id, bytes: filler });
+    app.frame();
+    // A selection on primary lines: its absolute indices name scrollback, which the alternate screen does not have.
+    let span = crate::view::Span::normalised((0, 0), (1, 3));
+    app.pane_mut(id).expect("pane").selection = Some(span);
+    app.session_event(SessionEvent::Output {
+        id,
+        bytes: b"\x1b[?1049h".to_vec(),
+    });
+    app.frame();
+    assert_eq!(app.pane(id).expect("pane").selection, None);
 }

@@ -40,11 +40,12 @@ fn atom<C: Connection>(conn: &C, name: &[u8]) -> Result<Atom, String> {
 /// independent of subsequent screenshot file deletion or replacement. Blocks until
 /// another client takes CLIPBOARD.
 pub fn serve(path: &Path, temporary: bool) -> Result<(), String> {
-    let bytes = std::fs::read(path).map_err(err)?;
+    // The temporary copy is removed even when the read fails: no later step would remove it.
+    let read = std::fs::read(path);
     if temporary {
         let _ = std::fs::remove_file(path);
     }
-    flamewm_clipboard::serve_png_owned(None, bytes)
+    flamewm_clipboard::serve_png_owned(None, read.map_err(err)?)
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -174,7 +174,11 @@ impl X11App {
 
     unsafe fn font_for_size(&self, size: f32) -> Option<Font> {
         let target = size.round().clamp(1.0, 255.0) as i32;
-        self.fonts
+        // SAFETY: `self.display` is this app's live connection; the fonts are freed in `Drop`.
+        let fonts = self
+            .fonts
+            .get_or_init(|| unsafe { load_core_fonts(self.display) });
+        fonts
             .iter()
             .min_by_key(|(bucket, _)| (i32::from(**bucket) - target).abs())
             .map(|(_, font)| {
@@ -719,7 +723,18 @@ impl X11App {
                             // The Full fallback below repaints this frame; latching one more Full keeps
                             // the next frame off the incremental chain as well.
                             self.region_force_full = true;
-                            eprintln!("FLAMEWM_RENDER_REGION fallback reason={error}");
+                            // The latch alternates Regions and Full frames, so a persistent refusal
+                            // reaches this line every other frame: print each distinct reason only once.
+                            static REGION_FALLBACK: std::sync::Mutex<
+                                flamewm_api::repeat_log::RepeatLog,
+                            > = std::sync::Mutex::new(flamewm_api::repeat_log::RepeatLog::new());
+                            let fresh = REGION_FALLBACK
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .should_emit(&error);
+                            if fresh {
+                                eprintln!("FLAMEWM_RENDER_REGION fallback reason={error}");
+                            }
                         }
                     }
                     // The region rects were only borrowed by the paint: keep their buffer for the next frame.

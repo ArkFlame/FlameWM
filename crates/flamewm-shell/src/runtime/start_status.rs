@@ -55,21 +55,13 @@ impl ShellSurfaces {
         runtime: &mut SurfaceRuntime,
         output: &flamewm_api::OutputId,
     ) -> Result<(), String> {
+        // Scale first: it re-reads the native device scale, and the placement below must be
+        // derived from that fresh value, not the one cached at shell start.
+        let surfaces = [self.start, self.start_flyout];
+        self.apply_output_scale_refreshing(runtime, output, "start", &surfaces)?;
         let panel = self
             .for_output(output)
-            .ok_or_else(|| format!("start output {output} is unavailable"))?;
-        runtime
-            .apply_output_scale(
-                self.start,
-                panel_ui_scale(panel.placement.output.shell_scale_percent),
-            )
-            .map_err(ui_error)?;
-        runtime
-            .apply_output_scale(
-                self.start_flyout,
-                panel_ui_scale(panel.placement.output.shell_scale_percent),
-            )
-            .map_err(ui_error)?;
+            .ok_or_else(|| self.output_unavailable("start", output))?;
         // Reopen must paint every pixel: the closed frame may still sit in the retained backbuffer
         // (no size change on unmap), and the document is clean, so `show` would map the stale frame.
         runtime.mark_full(self.start).map_err(ui_error)?;
@@ -107,21 +99,11 @@ impl ShellSurfaces {
         runtime: &mut SurfaceRuntime,
         output: &flamewm_api::OutputId,
     ) -> Result<(), String> {
+        let surfaces = [self.start, self.start_flyout];
+        self.apply_output_scale_refreshing(runtime, output, "start", &surfaces)?;
         let panel = self
             .for_output(output)
-            .ok_or_else(|| format!("start output {output} is unavailable"))?;
-        runtime
-            .apply_output_scale(
-                self.start,
-                panel_ui_scale(panel.placement.output.shell_scale_percent),
-            )
-            .map_err(ui_error)?;
-        runtime
-            .apply_output_scale(
-                self.start_flyout,
-                panel_ui_scale(panel.placement.output.shell_scale_percent),
-            )
-            .map_err(ui_error)?;
+            .ok_or_else(|| self.output_unavailable("start", output))?;
         let rect = start_surface::refit(
             runtime,
             panel.panel,
@@ -185,15 +167,20 @@ impl ShellSurfaces {
         self.transient == Some(Transient::Usage)
     }
 
-    pub fn resize_usage(&self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
+    pub fn resize_usage(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
         if !self.is_usage_open() {
             return Ok(());
         }
-        let panel = self
+        let output = self
             .transient_output
-            .as_ref()
-            .and_then(|output| self.for_output(output))
+            .clone()
             .ok_or_else(|| "usage popup output is unavailable".to_owned())?;
+        // Scale first: a device-scale change re-derives the placement read below.
+        let surfaces = [self.usage];
+        self.apply_output_scale_refreshing(runtime, &output, "usage popup", &surfaces)?;
+        let panel = self
+            .for_output(&output)
+            .ok_or_else(|| self.output_unavailable("usage popup", &output))?;
         let edge = panel.placement.panel.edge;
         popup_controller::prepare_popup(
             runtime,
@@ -239,24 +226,22 @@ impl ShellSurfaces {
             "usage" => (self.usage, Transient::Usage, PopupRole::Usage),
             _ => return Err(format!("unsupported shell popup {name}")),
         };
-        let (panel_handle, scale_percent, work_area, edge) = self
-            .for_output(output)
-            .map(|panel| {
-                (
-                    panel.panel,
-                    panel.placement.output.shell_scale_percent,
-                    panel.placement.work_area,
-                    panel.placement.panel.edge,
-                )
-            })
-            .ok_or_else(|| format!("popup output {output} is unavailable"))?;
+        if self.for_output(output).is_none() {
+            return Err(self.output_unavailable("popup", output));
+        }
         self.close_transients(runtime)?;
         runtime
             .set_slide(popup, self.popup_slide)
             .map_err(ui_error)?;
-        runtime
-            .apply_output_scale(popup, panel_ui_scale(scale_percent))
-            .map_err(ui_error)?;
+        self.apply_output_scale_refreshing(runtime, output, "popup", &[popup])?;
+        let panel = self
+            .for_output(output)
+            .ok_or_else(|| self.output_unavailable("popup", output))?;
+        let (panel_handle, work_area, edge) = (
+            panel.panel,
+            panel.placement.work_area,
+            panel.placement.panel.edge,
+        );
         status_surface::open_role(runtime, panel_handle, popup, role, work_area, edge)?;
         self.transient = Some(transient);
         self.transient_output = Some(output.clone());
@@ -288,12 +273,8 @@ impl ShellSurfaces {
         runtime
             .set_slide(surface, self.popup_slide)
             .map_err(ui_error)?;
-        runtime
-            .apply_output_scale(
-                surface,
-                panel_ui_scale(self.selected().placement.output.shell_scale_percent),
-            )
-            .map_err(ui_error)?;
+        let output = self.selected().placement.output.id.clone();
+        self.apply_output_scale_refreshing(runtime, &output, "popup", &[surface])?;
         status_surface::open(
             runtime,
             self.selected().panel,
@@ -318,7 +299,7 @@ impl ShellSurfaces {
             .as_ref()
             .ok_or_else(|| "context menu has no source output".to_owned())?;
         if self.for_output(output).is_none() {
-            return Err(format!("context menu output {output} is unavailable"));
+            return Err(self.output_unavailable("context menu", output));
         }
         self.select_panel_output(output);
         // The StartApp context menu is layered over the still-open Start menu.
@@ -335,18 +316,18 @@ impl ShellSurfaces {
             snapshot.workspaces.as_ref(),
             &state.kind,
         );
+        let surfaces = [self.task_menu];
+        self.apply_output_scale_refreshing(runtime, output, "context menu", &surfaces)?;
         let panel = self
             .for_output(output)
-            .ok_or_else(|| format!("context menu output {output} is unavailable"))?;
+            .ok_or_else(|| self.output_unavailable("context menu", output))?;
+        // A device-scale refresh leaves the scale percent unchanged, so the size stays valid.
         let percent = panel.placement.output.shell_scale_percent;
         let logical = context_menu_size(rows);
         let size = flamewm_api::Size::new(
             flamewm_platform::panel::logical_to_physical(logical.width.max(0) as u16, percent),
             flamewm_platform::panel::logical_to_physical(logical.height.max(0) as u16, percent),
         );
-        runtime
-            .apply_output_scale(self.task_menu, panel_ui_scale(percent))
-            .map_err(ui_error)?;
         // A12-1: clamp inside the panel-aware work area so a menu opened near
         // the panel stops above the panel strip instead of under it.
         let rect = context_menu_rect_for_placement(&panel.placement, state.anchor, size);

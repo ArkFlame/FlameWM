@@ -26,9 +26,10 @@ use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connec
 
 use crate::pidfd;
 
-/// Longest [`ChildPipe::wait`] blocks its caller. The shell calls it on the event-loop thread, so it
-/// never waits longer than this. A child still running at the limit is not killed: `wait` returns
-/// `TimedOut` and the pipe keeps the child, so a later `wait` or the drop can still collect it.
+/// Longest [`ChildPipe::wait`] blocks its caller. Event-loop code must not call `wait`; it uses
+/// [`ChildPipe::try_reap`], which never sleeps (the polkit shell path does). A child still running
+/// at the limit is not killed: `wait` returns `TimedOut` and the pipe keeps the child, so a later
+/// `wait` or the drop can still collect it.
 const REAP_LIMIT: Duration = Duration::from_millis(250);
 /// How long a dropped, still-running child may keep running before the detached reaper kills it.
 const REAPER_GRACE: Duration = Duration::from_secs(5);
@@ -406,10 +407,12 @@ impl ChildPipe {
     /// # Errors
     /// Returns the read error.
     pub fn read_some(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match &mut self.transport {
+        // A signal can interrupt a read even on a nonblocking descriptor. Retry in place: reporting
+        // `Interrupted` would make callers treat a live peer as closed and drop it.
+        retry_on_interrupt(|| match &mut self.transport {
             Transport::Process { stdout, .. } => stdout.read(buf),
             Transport::Socket { stream, .. } => stream.read(buf),
-        }
+        })
     }
 
     /// Kills the child if it is still running, or shuts the socket down both ways.
@@ -474,8 +477,10 @@ impl ChildPipe {
         rustix::process::kill_process(raw, rustix::process::Signal::KILL).map_err(io::Error::from)
     }
 
-    /// Closes stdin and waits for the child to exit, for at most [`REAP_LIMIT`]. Repeated calls do
-    /// not wait twice; they return `NotFound` after the first successful reap. A socket transport
+    /// Closes stdin and waits for the child to exit, for at most [`REAP_LIMIT`]. It blocks the
+    /// calling thread, so use it off the event loop only; on the loop, use
+    /// [`try_reap`](Self::try_reap). Repeated calls do not wait twice; they return `NotFound` after
+    /// the first successful reap. A socket transport
     /// returns at once with a synthetic success status (see [`connect_unix`](Self::connect_unix)).
     ///
     /// # Errors
@@ -600,6 +605,17 @@ fn count_wait() {
 
 /// How long a socket write may wait for room once part of a line is on the wire.
 const SOCKET_WRITE_PATIENCE: Duration = Duration::from_millis(50);
+
+/// Runs `attempt` again for as long as it fails with `Interrupted`. Every other outcome, success or
+/// error, is returned unchanged.
+fn retry_on_interrupt<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match attempt() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
+}
 
 /// Writes all of `bytes` to a nonblocking writer.
 ///
@@ -769,6 +785,30 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn interrupted_attempts_are_retried_and_other_outcomes_pass_through() {
+        let mut script: Vec<io::Result<usize>> = vec![
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Ok(3),
+        ];
+        let mut calls = 0;
+        let got = retry_on_interrupt(|| {
+            calls += 1;
+            script.remove(0)
+        });
+        assert_eq!(got.unwrap(), 3);
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let got: io::Result<usize> = retry_on_interrupt(|| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        });
+        assert_eq!(got.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(calls, 1, "a would-block read is not retried");
+    }
 
     use super::*;
     use crate::{FdAction, Reactor};

@@ -91,8 +91,6 @@ enum WorkerMsg {
     VisiblePids(Vec<u32>),
 }
 
-/// Sample cadence while the window is focused, and while it is visible but unfocused. CPU and
-/// network rates are deltas over the real elapsed time, so a longer gap only coarsens the graphs.
 /// Hard bound on deferred action results. A live UI that never drains the
 /// bounded result channel would otherwise let this queue grow without limit;
 /// status strings are short and the newest result matters most, so overflow
@@ -264,6 +262,8 @@ fn write_wake_byte(mut writer: &UnixStream) -> bool {
 
 const SAMPLER_UNAVAILABLE: &str = "Process sampling unavailable; no samples collected";
 const SAMPLER_STOPPED: &str = "Process sampling stopped; showing the last sample";
+/// Sample cadence while the window is focused, and while it is visible but unfocused. CPU and
+/// network rates are deltas over the real elapsed time, so a longer gap only coarsens the graphs.
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const UNFOCUSED_INTERVAL: Duration = Duration::from_secs(3);
 /// Minimum spacing between settings re-poll attempts after the live watcher
@@ -286,10 +286,6 @@ const SETTINGS_REPOLL_INTERVAL: Duration = Duration::from_secs(5);
 const SETTINGS_BUDGET: Duration = Duration::from_millis(500);
 
 fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::WindowBackdrop {
-    let text = |key: &str| match snapshot.values.get(key) {
-        Some(SettingValue::Text(value)) => value.clone(),
-        _ => String::new(),
-    };
     let blur = match snapshot.values.get("surfaceBlurPercent") {
         Some(SettingValue::Percent(value)) => (*value).min(100),
         _ => 80,
@@ -298,26 +294,18 @@ fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::Win
         Some(SettingValue::Percent(value)) => (*value).min(100),
         _ => flamewm_api::settings_groups::DEFAULT_SURFACE_OPACITY,
     };
-    let fit = text("wallpaperFit");
     let (opacity_percent, blur_percent) =
         flamewm_ui_core::glass::window_backdrop_material(snapshot, opacity, blur);
     flamewm_ui_x11::backdrop::WindowBackdrop {
-        wallpaper: text("wallpaper"),
-        fit: if fit.is_empty() { "fill".into() } else { fit },
-        packaged_root: flamewm_api::paths::workspace_packaged_root(),
+        wallpaper: flamewm_ui_x11::backdrop::desktop_source(
+            snapshot,
+            &flamewm_api::paths::workspace_packaged_root(),
+        ),
         opacity_percent,
         blur_percent,
     }
 }
 
-/// Retained ingredients for (re)spawning the sampler worker, kept for the
-/// window's life so a transient thread-exhaustion at startup can recover on a
-/// later wake drain, and so a sampler that panics mid-run can be respawned the
-/// same way instead of leaving a stale table forever. Retaining the snapshot
-/// sender means that channel never disconnects while the window lives, so
-/// sampler death is detected via `JoinHandle::is_finished` in the wake drain
-/// (the worker's `WakeOnDrop` write guarantees that drain runs), not via
-/// `TryRecvError::Disconnected`.
 /// Exclusive phase of the window's single sampler generation.
 ///
 /// These three states are the only mutually exclusive ones: a live
@@ -408,6 +396,14 @@ impl SamplerLifecycle {
     }
 }
 
+/// Retained ingredients for (re)spawning the sampler worker, kept for the
+/// window's life so a transient thread-exhaustion at startup can recover on a
+/// later wake drain, and so a sampler that panics mid-run can be respawned the
+/// same way instead of leaving a stale table forever. Retaining the snapshot
+/// sender means that channel never disconnects while the window lives, so
+/// sampler death is detected via `JoinHandle::is_finished` in the wake drain
+/// (the worker's `WakeOnDrop` write guarantees that drain runs), not via
+/// `TryRecvError::Disconnected`.
 struct SamplerSpawn {
     sender: mpsc::SyncSender<model::Snapshot>,
     /// Shared with the worker so a full snapshot channel can drop its stale
@@ -789,6 +785,10 @@ pub fn run() -> Result<(), String> {
                         },
                         &|pid| visible_pids.as_ref().is_none_or(|set| set.contains(&pid)),
                     );
+                    // Read before the snapshot moves into the channel: a near-exhausted machine backs
+                    // off the cadence below, so the sampler stops competing with the swapping system.
+                    let pressured =
+                        model::under_memory_pressure(snapshot.mem_total, snapshot.mem_used);
                     // The hide can also land *during* the walk, after the flag check above. A sample
                     // completed once the window is obscured must not write the wake socket: that is
                     // the one residual reactor tick a hidden window could still cause. Drop it; the
@@ -831,11 +831,12 @@ pub fn run() -> Result<(), String> {
                     }
                     // Sleep on the worker channel until the next sample is due: no 100 ms polling timer.
                     // A queued process operation wakes the worker at once; the sample cadence stays 1 s.
-                    let interval = if worker_unfocused.load(Ordering::Relaxed) {
+                    let base = if worker_unfocused.load(Ordering::Relaxed) {
                         UNFOCUSED_INTERVAL
                     } else {
                         SAMPLE_INTERVAL
                     };
+                    let interval = model::stretched_interval(base, pressured);
                     let deadline = std::time::Instant::now() + interval;
                     loop {
                         if !active.load(Ordering::Relaxed) {

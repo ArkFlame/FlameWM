@@ -171,6 +171,98 @@ fn select_and_progress_work_for_xz_and_bz2() {
     }
 }
 
+/// `create` must refuse an existing output (regular file, other format, or dangling symlink) before
+/// writing anything, and leave it byte-for-byte as it was.
+#[test]
+fn create_refuses_existing_output_and_keeps_it() {
+    let dir = Scratch::new("create-refuse-existing");
+    let src = dir.path().join("input.txt");
+    std::fs::write(&src, b"payload").unwrap();
+    let names = ["exists.zip", "exists.tar.gz", "exists.7z"];
+    for name in names {
+        std::fs::write(dir.path().join(name), b"precious").unwrap();
+    }
+    std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("dangling.zip"))
+        .unwrap();
+
+    for name in names.iter().copied().chain(["dangling.zip"]) {
+        let out = dir.path().join(name);
+        let err = create(
+            &out,
+            std::slice::from_ref(&src),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Io(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{name}: got {err}"
+        );
+    }
+    for name in names {
+        assert_eq!(
+            std::fs::read(dir.path().join(name)).unwrap(),
+            b"precious",
+            "{name}"
+        );
+    }
+    assert!(
+        std::fs::symlink_metadata(dir.path().join("dangling.zip"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // Only the input, the kept outputs and the dangling link: no `.partial` or spool was left.
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1 + names.len() + 1
+    );
+}
+
+/// `sync_and_rename` replaces only when asked: create's no-replace publish keeps an existing target,
+/// while edit's rewrite (`replace = true`) overwrites it.
+#[test]
+fn publish_replaces_only_when_asked() {
+    let dir = Scratch::new("publish-replace-flag");
+    let target = dir.path().join("target.bin");
+    let partial = dir.path().join(".target.bin.partial");
+    std::fs::write(&target, b"old").unwrap();
+    std::fs::write(&partial, b"new").unwrap();
+
+    let cancel = CancelToken::new();
+    let err = crate::writer::sync_and_rename(&partial, &target, false, &cancel)
+        .expect_err("no-replace publish must refuse an existing target");
+    assert!(matches!(
+        &err,
+        ArchiveError::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    assert_eq!(std::fs::read(&partial).unwrap(), b"new");
+
+    crate::writer::sync_and_rename(&partial, &target, true, &cancel).expect("replacing publish");
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    assert!(!partial.exists());
+}
+
+/// A cancel seen at the publish gate (the sync runs before it, so a cancel during the sync lands
+/// here) renames nothing: the target keeps its old bytes and the partial is left for the caller.
+#[test]
+fn publish_refuses_after_cancel_and_keeps_target() {
+    let dir = Scratch::new("publish-cancelled");
+    let target = dir.path().join("target.bin");
+    let partial = dir.path().join(".target.bin.partial");
+    std::fs::write(&target, b"old").unwrap();
+    std::fs::write(&partial, b"new").unwrap();
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let err = crate::writer::sync_and_rename(&partial, &target, true, &cancel)
+        .expect_err("a cancelled publish must not rename");
+    assert!(matches!(err, ArchiveError::Cancelled));
+    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+    assert_eq!(std::fs::read(&partial).unwrap(), b"new");
+}
+
 #[test]
 fn cancel_mid_create_removes_partial_output() {
     for name in ["c.tar.xz", "c.tar.bz2", "c.tar.zst"] {
@@ -253,6 +345,69 @@ fn remove_and_add_rewrite_archive() {
     assert_eq!(std::fs::read(out.join("extra.txt")).unwrap(), b"new");
     assert_eq!(std::fs::read(out.join("tree/sub/b.txt")).unwrap(), b"bravo");
     assert!(!out.join("tree/a.txt").exists());
+}
+
+/// Editing through a symlink rewrites the archive it points at and leaves the link a link. A dangling
+/// link fails before any write.
+#[cfg(unix)]
+#[test]
+fn edit_through_symlink_rewrites_target_and_keeps_link() {
+    let dir = Scratch::new("edit-symlink");
+    make_tree(dir.path());
+    let target = dir.path().join("real.zip");
+    create(
+        &target,
+        &[dir.path().join("tree")],
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let link = dir.path().join("link.zip");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    remove(
+        &link,
+        &[PathBuf::from("tree/a.txt")],
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link must survive the edit"
+    );
+    let names: Vec<_> = list(&target).unwrap().into_iter().map(|e| e.path).collect();
+    assert!(!names.contains(&PathBuf::from("tree/a.txt")));
+    assert!(names.contains(&PathBuf::from("tree/sub/b.txt")));
+    let leftover = std::fs::read_dir(dir.path()).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".partial")
+    });
+    assert!(!leftover, "no partial may be left beside the target");
+
+    let dangling = dir.path().join("dangling.zip");
+    std::os::unix::fs::symlink(dir.path().join("missing.zip"), &dangling).unwrap();
+    assert!(
+        remove(
+            &dangling,
+            &[PathBuf::from("tree/a.txt")],
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .is_err()
+    );
+    assert!(
+        std::fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }
 
 /// Add/remove rewrite streams every kept entry through a fresh encoder, so the new compressed tars

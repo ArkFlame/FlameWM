@@ -541,11 +541,10 @@ fn write_buffer(buffer: &WlBuffer, width: u32, height: u32, xrgb: &[u8]) -> Resu
 /// transformed image in top-down order, and clients apply the transform the output advertises
 /// (`Flipped180` included). Reversing rows here made clients apply that flip a second time, so
 /// captures came back mirrored vertically.
-pub fn serve(mut pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8]) {
+pub fn serve(pending: Vec<PendingCopy>, width: u32, height: u32, rgba: &[u8]) {
     // Dead frames take no pixels, so a readback whose copies all died skips the frame-sized
-    // conversion entirely. `retain` filters in place: no second Vec is allocated per readback.
-    pending.retain(|copy: &PendingCopy| copy.frame.is_alive());
-    let live = pending;
+    // conversion entirely.
+    let live = live_copies(pending);
     if live.is_empty() {
         return;
     }

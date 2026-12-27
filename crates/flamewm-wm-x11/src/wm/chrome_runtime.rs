@@ -3,6 +3,7 @@
 //! round-trips, catalog, and decode work; paint consumes cached rasters only
 //! via the `with_icon`/`render` path. No icon I/O during paint.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::chrome::IconImage;
@@ -52,7 +53,7 @@ struct PaintArgs<'a> {
     origin: (i32, i32),
     root: (u32, u32),
     paint_ring: bool,
-    client_edges: Option<&'a crate::frame::chrome::ClientEdges>,
+    client_edges: Option<&'a Rc<crate::frame::chrome::ClientEdges>>,
 }
 
 /// Cached identity inputs owned outside paint (manage/property paths). `Arc<str>` makes the
@@ -158,7 +159,7 @@ struct PaintedChrome {
     state: ChromeState,
     fill: FillKey,
     paint_ring: bool,
-    edges: Option<crate::frame::chrome::ClientEdges>,
+    edges: Option<Rc<crate::frame::chrome::ClientEdges>>,
 }
 
 /// Every input the titlebar base fill reads. Equal keys give identical bytes, so a hover, focus
@@ -174,7 +175,6 @@ struct FillKey {
     blur_percent: u8,
     radius: u16,
     stamp: (u32, u64),
-    saturation: u32,
 }
 
 /// Per-client chrome cache: last identity/state plus the planned scene.
@@ -255,7 +255,7 @@ impl ChromeRuntime {
         origin: (i32, i32),
         root: (u32, u32),
         paint_ring: bool,
-        client_edges: Option<&crate::frame::chrome::ClientEdges>,
+        client_edges: Option<&Rc<crate::frame::chrome::ClientEdges>>,
     ) -> Result<(), ReplyError> {
         self.paint_cached_inner(
             renderer,
@@ -281,7 +281,7 @@ impl ChromeRuntime {
         origin: (i32, i32),
         root: (u32, u32),
         paint_ring: bool,
-        client_edges: Option<&crate::frame::chrome::ClientEdges>,
+        client_edges: Option<&Rc<crate::frame::chrome::ClientEdges>>,
     ) -> Result<(), ReplyError> {
         self.paint_cached_inner(
             renderer,
@@ -312,7 +312,7 @@ impl ChromeRuntime {
         let Some(scene) = self.scene.as_ref() else {
             return Ok(());
         };
-        // Stamp and saturation are read before the fill is built: a backdrop change in between
+        // The stamp is read before the fill is built: a backdrop change in between
         // leaves a fill tagged with an older key, which the next paint rebuilds.
         let key = FillKey {
             origin,
@@ -324,7 +324,6 @@ impl ChromeRuntime {
             blur_percent: scene.tokens.titlebar_blur_percent,
             radius: scene.radius,
             stamp: titlebar_backdrop::backdrop_stamp(),
-            saturation: crate::live_settings::saturation_percent(),
         };
         if self.fill.as_ref().is_none_or(|(cached, _)| *cached != key) {
             let pixels =
@@ -473,9 +472,12 @@ impl ChromeRuntime {
                 // The ring strips over an affected cell were overwritten by
                 // the cell clear; repaint exactly the intersecting strips.
                 if paint_ring {
-                    for strip in
-                        crate::frame::chrome::outline_blits(scene, origin, root, client_edges)
-                    {
+                    for strip in crate::frame::chrome::outline_blits(
+                        scene,
+                        origin,
+                        root,
+                        client_edges.map(|edges| &**edges),
+                    ) {
                         for (_, cell_x, cell_w) in &cells[..count] {
                             let Some((x, y, w, h, pixels)) = clip_outline_to_cell(
                                 &strip,
@@ -528,7 +530,7 @@ impl ChromeRuntime {
             origin,
             root,
             paint_ring,
-            client_edges,
+            client_edges.map(|edges| &**edges),
             fill,
             !defer_flush,
         )

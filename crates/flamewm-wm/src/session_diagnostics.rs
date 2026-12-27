@@ -10,12 +10,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flamewm_session_core::SessionPaths;
 use flamewm_session_core::diagnostics::{
     DirState, Finding, LOG_ROTATE_BYTES, Severity, X_EXTENSIONS, component_finding, config_dir_for,
     dir_finding, display_finding, extension_finding, fallback_log_path, log_line,
-    open_log_no_follow, rotated_log_path, runtime_dir_finding, session_log_path,
+    open_log_no_follow, runtime_dir_finding, session_log_path, truncate_if_full,
 };
 use flamewm_wm_x11::dependencies::{INVENTORY, Impact, install_hint, log_missing_once};
 use flamewm_wm_x11::startup_safety::{retry_until_ready, run_with_deadline};
@@ -86,10 +87,11 @@ fn open_log(path: &Path) -> std::io::Result<File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::metadata(path).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES) {
-        let _ = fs::rename(path, rotated_log_path(path));
-    }
-    open_log_no_follow(path)
+    let file = open_log_no_follow(path)?;
+    // Capped in place, as the running session caps it. A rename would strand the inode that a live
+    // session (or a `--check` run beside it) still appends to, and would overwrite the `.1` generation.
+    let _ = truncate_if_full(path, &file, LOG_ROTATE_BYTES);
+    Ok(file)
 }
 
 /// Writes one line to the session log and to stderr (which the display manager captures).
@@ -99,6 +101,24 @@ pub fn log(component: &str, message: &str) {
     if let Some(session_log) = SESSION_LOG.get() {
         let mut file: &File = &session_log.file;
         let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Caps the live session log while the session runs. Children append to it through duplicated
+/// descriptors, so it is capped in place rather than renamed. The supervisor calls this on every
+/// pass. A failure is logged once, so a persistent error cannot itself grow the log.
+pub fn cap_session_log() {
+    static FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
+    let Some(session_log) = SESSION_LOG.get() else {
+        return;
+    };
+    if let Err(error) = truncate_if_full(&session_log.path, &session_log.file, LOG_ROTATE_BYTES)
+        && !FAILURE_LOGGED.swap(true, Ordering::Relaxed)
+    {
+        log(
+            "session log",
+            &format!("cap failed; the log keeps growing: {error}"),
+        );
     }
 }
 

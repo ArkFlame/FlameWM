@@ -14,12 +14,27 @@ pub(super) struct FocusGuard {
     last_input: Option<Instant>,
     /// X server time of the last button or key event, on the same clock as `_NET_WM_USER_TIME`.
     last_input_x_time: Option<u32>,
+    /// Newest X server time seen on any timed event. ICCCM asks for a real timestamp in
+    /// `WM_TAKE_FOCUS` and `WM_DELETE_WINDOW`, not `CurrentTime` (`KWin` sends its `x11Time()`).
+    last_server_time: Option<u32>,
 }
 
 impl FocusGuard {
     pub(super) fn note_user_activity(&mut self, now: Instant, x_time: u32) {
         self.last_input = Some(now);
         self.last_input_x_time = Some(x_time);
+    }
+
+    /// Records the server time of an event. `0` is `CurrentTime`, which no event carries, so it
+    /// is ignored.
+    pub(super) fn note_server_time(&mut self, time: u32) {
+        if time != 0 {
+            self.last_server_time = Some(time);
+        }
+    }
+
+    pub(super) fn last_server_time(&self) -> Option<u32> {
+        self.last_server_time
     }
 
     pub(super) fn recent_input(&self, now: Instant) -> bool {
@@ -134,6 +149,17 @@ mod tests {
         guard.note_user_activity(t0, 1000);
         assert!(guard.recent_input(t0 + RECENT_INPUT / 2));
         assert!(!guard.recent_input(t0 + RECENT_INPUT));
+    }
+
+    #[test]
+    fn last_server_time_is_the_newest_nonzero_event_time() {
+        let mut guard = FocusGuard::default();
+        assert_eq!(guard.last_server_time(), None);
+        guard.note_server_time(500);
+        guard.note_server_time(0);
+        assert_eq!(guard.last_server_time(), Some(500));
+        guard.note_server_time(900);
+        assert_eq!(guard.last_server_time(), Some(900));
     }
 
     #[test]

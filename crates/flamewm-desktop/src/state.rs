@@ -36,6 +36,7 @@ pub(crate) const STICKY_ROW_IDS: [&str; 6] = [
     "sticky-row-delete",
 ];
 
+#[derive(Clone)]
 pub(crate) struct LauncherMeta {
     pub(crate) icon: String,
     pub(crate) name: String,
@@ -166,6 +167,16 @@ pub(crate) struct DesktopState {
     /// Latest item-drag pointer; applied once per flush so motion never rebuilds the ghost.
     pub(crate) drag_pending: Option<(f32, f32)>,
     pub(crate) launchers: BTreeMap<PathBuf, LauncherMeta>,
+    /// Off-turn launcher reads (stamp and parse); completion arrives on the reactor wake fd.
+    pub(crate) launcher_jobs: LauncherJobs,
+    /// Generation of the read still awaited for each launcher path. A finished read lands only when
+    /// its generation matches here; a path with no entry has no read in flight.
+    pub(crate) launcher_pending: BTreeMap<PathBuf, u64>,
+    /// Source of `launcher_pending` generations; each new read takes the next value.
+    pub(crate) launcher_generation: u64,
+    /// A double-click on a launcher whose first read is still in flight, with the time it was made.
+    /// It runs when that read lands, unless the wait passes `DEFERRED_OPEN_MAX_WAIT`.
+    pub(crate) deferred_open: Option<(PathBuf, Instant)>,
     pub(crate) menu: Option<MenuState>,
     /// Rects of the menus and confirm currently shown (logical px); empty when none is open.
     pub(crate) menu_rects: Vec<Rect>,

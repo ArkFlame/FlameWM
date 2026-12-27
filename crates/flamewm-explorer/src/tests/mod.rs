@@ -29,10 +29,11 @@
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test] fn row_slot_index_matches_paint_mapping() {
-        // Slot 1 is the first window row; slot 0 is the glide buffer above it.
-        assert_eq!(row_slot_index(0, 1), 0);
-        assert_eq!(row_slot_index(0, 0), -1);
-        assert_eq!(row_slot_index(5, 3), 7);
+        // The first OVERSCAN_ROWS slots are the band above the window: slot 3 is the first window row at origin 0.
+        let lead = flamewm_explorer::scroll::OVERSCAN_ROWS;
+        assert_eq!(row_slot_index(0, lead), 0);
+        assert_eq!(row_slot_index(0, 0), -(lead as isize));
+        assert_eq!(row_slot_index(5, lead + 2), 7);
     }
     #[test] fn devices_group_lists_media_drives_and_no_trash_rows() {
         // Real mount-table shape (user name replaced): root, EFI, an exfat stick and an ext4 SSD under

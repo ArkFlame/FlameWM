@@ -9,7 +9,7 @@ use flamewm_shell_core::TaskVisualState;
 
 use super::panel::PanelGeometryKey;
 use super::*;
-use crate::projection::{TrayState, TASK_LINE_IDLE};
+use crate::projection::{app_name_index, task_label_from_index, TrayState, TASK_LINE_IDLE};
 
 /// Icon lookup name for one task slot. Wayland app IDs and `XWayland` classes
 /// may differ from desktop IDs in case or the `.desktop` suffix.
@@ -424,6 +424,8 @@ impl TaskContent {
             }
         }
         if !changed.tasks.is_empty() {
+            // One borrowed app-name index for the pass, as the synchronous panel pass does.
+            let app_names = app_name_index(snapshot);
             for state in flamewm_shell_core::task_visual_states_on_output_and_workspace(
                 &changed,
                 &snapshot.windows,
@@ -432,7 +434,7 @@ impl TaskContent {
                 workspace,
             ) {
                 let row = TaskRow {
-                    label: crate::projection::task_label(snapshot, &state).to_owned(),
+                    label: task_label_from_index(&app_names, &state).to_owned(),
                     icon: task_icon_name(resolved, &state, &snapshot.applications),
                     running: state.running,
                     focused: state.focused,

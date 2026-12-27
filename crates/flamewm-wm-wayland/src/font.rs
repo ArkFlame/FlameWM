@@ -1,13 +1,18 @@
 //! Proportional titlebar font. IBM Plex Sans is preferred (matching the X11 Xft chrome), with
 //! common installed sans fonts as fallbacks. The font file is located and parsed once, glyph
-//! coverage bitmaps are cached per (char, pixel size), and nothing here touches X11 or spawns
-//! a process, so the frame loop never loads or rasterizes a font it has already seen.
+//! coverage bitmaps are cached per (char, pixel size), and nothing here touches X11.
+//!
+//! The search (`fc-match`, directory walks, the file read and parse) runs on a worker thread, so
+//! the frame loop never waits on the disk. Until the worker commits, [`with_glyphs`] returns `None`
+//! and the titlebar paints its built-in glyphs; [`take_ready`] tells the loop when to repaint.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fontdue::{Font, FontSettings};
+use smithay::reexports::calloop::ping::Ping;
 
 const CANDIDATES: [&str; 5] = [
     "IBMPlexSans-Regular.ttf",
@@ -33,14 +38,34 @@ struct TitleFont {
     cache: HashMap<(char, u32), std::sync::Arc<Glyph>>,
 }
 
-/// Lazily loaded title font: not yet searched, searched and absent, or loaded.
+/// Lazily loaded title font: not yet searched, being searched on a worker, searched and absent, or loaded.
 enum FontSlot {
     Unloaded,
+    Loading,
     Missing,
     Loaded(TitleFont),
 }
 
 static FONT: Mutex<FontSlot> = Mutex::new(FontSlot::Unloaded);
+
+/// Bumped under `FONT` by every family change, so a worker still searching the old family drops its
+/// answer instead of committing it.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Set when a worker commits its answer. The loop reads it with [`take_ready`] and repaints.
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// Wakes the loop when a worker commits, so an idle compositor repaints the titlebars at once.
+/// Installed by [`set_wake`] before [`warm`]; empty in tests.
+static WAKE: Mutex<Option<Ping>> = Mutex::new(None);
+
+/// Installs the ping the search worker raises after it commits. The loop side reads the answer with
+/// [`take_ready`] when its ping source fires.
+pub fn set_wake(ping: Ping) {
+    if let Ok(mut wake) = WAKE.lock() {
+        *wake = Some(ping);
+    }
+}
 
 /// The family the user chose (`fontFamily`), `None` for the built-in candidate order.
 static PREFERRED: Mutex<Option<String>> = Mutex::new(None);
@@ -74,20 +99,56 @@ pub fn set_family(family: Option<&str>) -> bool {
     }
     drop(current);
     if let Ok(mut slot) = FONT.lock() {
+        GENERATION.fetch_add(1, Ordering::AcqRel);
         *slot = FontSlot::Unloaded;
     }
     true
 }
 
-/// Loads the titlebar font now, so the first titlebar frame does not pay for the lookup. Safe to call
-/// repeatedly: an already-resolved font (loaded or missing) is left alone.
+/// Starts the titlebar font search now, on a worker, so the first titlebar frame does not pay for it.
+/// Safe to call repeatedly: a font that is loading, loaded or missing is left alone.
 pub fn warm() {
     let Ok(mut guard) = FONT.lock() else {
         return;
     };
     if matches!(*guard, FontSlot::Unloaded) {
-        *guard = slot_from_load(load());
+        start_load(&mut guard);
     }
+}
+
+/// Moves the slot to `Loading` and runs the search on a worker. The caller holds `FONT`, so the
+/// generation recorded here is the family this search answers for.
+fn start_load(slot: &mut FontSlot) {
+    let generation = GENERATION.load(Ordering::Acquire);
+    *slot = FontSlot::Loading;
+    let spawned = std::thread::Builder::new()
+        .name("titlebar-font".to_owned())
+        .spawn(move || {
+            flamewm_integrations_linux::background::lower_current_thread();
+            let loaded = load();
+            let Ok(mut current) = FONT.lock() else {
+                return;
+            };
+            // A family change while searching already reset the slot: its own search answers now.
+            if GENERATION.load(Ordering::Acquire) == generation {
+                *current = slot_from_load(loaded);
+                READY.store(true, Ordering::Release);
+                if let Ok(wake) = WAKE.lock()
+                    && let Some(ping) = wake.as_ref()
+                {
+                    ping.ping();
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        *slot = FontSlot::Missing;
+        flamewm_api::diag_eprintln!("flamewm-wayland: titlebar font search not started: {error}");
+    }
+}
+
+/// Whether a font search committed since the last call. The loop repaints the titlebars on `true`.
+pub fn take_ready() -> bool {
+    READY.swap(false, Ordering::AcqRel)
 }
 
 fn slot_from_load(loaded: Result<TitleFont, String>) -> FontSlot {
@@ -204,7 +265,7 @@ pub fn with_glyphs<R>(
 ) -> Option<R> {
     let mut guard = FONT.lock().ok()?;
     if matches!(*guard, FontSlot::Unloaded) {
-        *guard = slot_from_load(load());
+        start_load(&mut guard);
     }
     let FontSlot::Loaded(font) = &mut *guard else {
         return None;

@@ -44,8 +44,54 @@ fn cached_count_follows_query_and_listing_changes() {
         None,
     )]);
     assert_eq!(tab.filtered_count(), 2, "an append invalidates the cache");
+    assert!(tab.entry_for_path(Path::new("x/alphamo")).is_some());
     tab.clear_entries();
+    assert!(
+        tab.path_index.get_mut().is_none() && tab.filter_cache.get_mut().is_none(),
+        "clearing a listing drops both indexes"
+    );
     assert_eq!(tab.filtered_count(), 0);
+}
+
+#[test]
+fn releasing_a_hidden_tab_drops_its_path_and_filter_indexes() {
+    let mut tab = tab_with(&["Alpha.txt", "beta.rs"]);
+    tab.search = "alpha".into();
+    assert_eq!(tab.filtered_count(), 1);
+    assert!(tab.entry_for_path(Path::new("beta.rs")).is_some());
+    assert!(
+        tab.path_index.get_mut().is_some(),
+        "the lookup built the path index"
+    );
+    assert!(
+        tab.filter_cache.get_mut().is_some(),
+        "the count built the filter index"
+    );
+    tab.release_entries();
+    assert!(
+        tab.path_index.get_mut().is_none(),
+        "a hidden tab keeps no copy of its paths"
+    );
+    assert!(
+        tab.filter_cache.get_mut().is_none(),
+        "a hidden tab keeps no match rows"
+    );
+    assert_eq!(tab.search, "alpha", "the query survives the release");
+    assert_eq!(tab.filtered_count(), 0);
+    assert!(tab.entry_for_path(Path::new("beta.rs")).is_none());
+    tab.set_entries(vec![Entry::new(
+        PathBuf::from("beta.rs"),
+        "beta.rs".into(),
+        false,
+        false,
+        0,
+        None,
+    )]);
+    assert!(
+        tab.entry_for_path(Path::new("beta.rs")).is_some(),
+        "the next lookup rebuilds the index"
+    );
+    assert_eq!(tab.filtered_count(), 0, "beta.rs does not match alpha");
 }
 
 fn names(rows: &[&Entry]) -> Vec<String> {

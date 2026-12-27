@@ -10,8 +10,8 @@ use crate::popup_role::PopupRole;
 use crate::quick_controls::QuickControlKind;
 use flamewm_api::{PanelEdge, Rect, Size};
 use flamewm_shell_core::popup::{
-    bounded_start_placement, fitted_start_placement, measured_popup_rect, PopupRefusal,
-    StartPlacement,
+    PopupRefusal, StartPlacement, bounded_start_placement, fitted_start_placement,
+    measured_popup_rect,
 };
 use flamewm_ui_core::popover::{PopoverAlign, PopoverEdge};
 use flamewm_ui_x11::{SurfaceHandle, SurfaceRuntime};
@@ -155,7 +155,10 @@ pub fn report_start_placement(placement: StartPlacement) {
     if placement.content_was_capped {
         flamewm_api::diag_eprintln!(
             "flamewm-shell: start popup capped to {}x{} at ({}, {}); work area limited the real intrinsic",
-            placement.rect.width, placement.rect.height, placement.rect.x, placement.rect.y
+            placement.rect.width,
+            placement.rect.height,
+            placement.rect.x,
+            placement.rect.y
         );
     }
 }
@@ -169,15 +172,24 @@ pub fn resolve_source_rect(
 ) -> Result<Rect, PopupError> {
     runtime
         .node_device_rect_by_id(panel, source_id)
+        // Reject a zero-area node before conversion: the `max(1.0)` below would turn it into a
+        // 1px anchor instead of refusing it.
+        .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
         .map(|rect| {
+            // Floor the near edge and ceil the far edge so the integer anchor covers the source.
+            // `as i32` alone truncates toward zero: a negative origin (output left of the primary)
+            // or a fractional one (fractional output scale) lands up to a pixel inside the node.
+            let left = rect.x.floor();
+            let top = rect.y.floor();
+            let right = (rect.x + rect.width).ceil();
+            let bottom = (rect.y + rect.height).ceil();
             Rect::new(
-                rect.x as i32,
-                rect.y as i32,
-                rect.width.max(1.0) as i32,
-                rect.height.max(1.0) as i32,
+                left as i32,
+                top as i32,
+                (right - left).max(1.0) as i32,
+                (bottom - top).max(1.0) as i32,
             )
         })
-        .filter(|rect| rect.width > 0 && rect.height > 0)
         .ok_or(PopupError::NoSourceAnchor)
 }
 

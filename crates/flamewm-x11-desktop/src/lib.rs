@@ -117,20 +117,6 @@ pub fn apply_workspace_plan_to_root(
     }
     let [client_list, desktop, count, names_atom, current, utf8] = atoms;
 
-    let windows: Vec<Window> = conn
-        .get_property(
-            false,
-            root,
-            client_list,
-            AtomEnum::WINDOW,
-            0,
-            LIST_PROPERTY_WORDS,
-        )
-        .map_err(FlameError::io)?
-        .reply()
-        .map_err(FlameError::io)?
-        .value32()
-        .map_or_else(Vec::new, Iterator::collect);
     let mut names = Vec::new();
     for name in &plan.new_names {
         names.extend_from_slice(name.as_bytes());
@@ -138,6 +124,8 @@ pub fn apply_workspace_plan_to_root(
     }
 
     let writes = || -> FlameResult<()> {
+        // Read the client list under the grab, so the scan and the rewrites see one server state.
+        let windows = read_window_list(conn, root, client_list)?;
         // Pipeline every window's desktop read while the server is grabbed: one
         // round trip for the whole scan instead of one per managed window.
         let cookies = windows
@@ -189,6 +177,40 @@ pub fn apply_workspace_plan_to_root(
     conn.ungrab_server().map_err(FlameError::io)?;
     result?;
     conn.flush().map_err(FlameError::io)
+}
+
+/// Upper bound on a client list read back, in 32-bit words. A hostile server cannot keep the paging loop going.
+const LIST_PROPERTY_MAX_WORDS: u32 = 1 << 16;
+
+/// Reads every window of a root `WINDOW` list. It pages past the first [`LIST_PROPERTY_WORDS`]
+/// so a long `_NET_CLIENT_LIST` is not cut short, which would leave those windows unrewritten.
+fn read_window_list(conn: &RustConnection, root: Window, list: Atom) -> FlameResult<Vec<Window>> {
+    let mut windows = Vec::new();
+    let mut offset = 0u32;
+    while offset < LIST_PROPERTY_MAX_WORDS {
+        let reply = conn
+            .get_property(
+                false,
+                root,
+                list,
+                AtomEnum::WINDOW,
+                offset,
+                LIST_PROPERTY_WORDS,
+            )
+            .map_err(FlameError::io)?
+            .reply()
+            .map_err(FlameError::io)?;
+        let page: Vec<Window> = reply.value32().map_or_else(Vec::new, Iterator::collect);
+        if page.is_empty() {
+            break;
+        }
+        offset += u32::try_from(page.len()).unwrap_or(LIST_PROPERTY_WORDS);
+        windows.extend(page);
+        if reply.bytes_after == 0 {
+            break;
+        }
+    }
+    Ok(windows)
 }
 
 /// Pure core of the `_NET_WM_DESKTOP` rewrite: the new desktop for each window

@@ -42,8 +42,6 @@ pub(super) fn interaction_target_is_current(
         && panels_revision == current_panels_revision
 }
 
-/// Flat `taskbarStyle` / `taskbarFloating*` keys as the platform reads them (defaults match
-/// `ProductSettings::default()`).
 /// `taskbar.enabled`; a missing key keeps the spec default (enabled).
 pub(super) fn taskbar_enabled(settings: &SettingsSnapshot) -> bool {
     !matches!(
@@ -52,6 +50,8 @@ pub(super) fn taskbar_enabled(settings: &SettingsSnapshot) -> bool {
     )
 }
 
+/// Flat `taskbarStyle` / `taskbarFloating*` keys as the platform reads them (defaults match
+/// `ProductSettings::default()`).
 pub(super) fn taskbar_frame(settings: &SettingsSnapshot) -> TaskbarFrame {
     let floating = matches!(
         settings.values.get("taskbarStyle"),

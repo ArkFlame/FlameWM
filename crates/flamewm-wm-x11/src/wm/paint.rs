@@ -1,5 +1,6 @@
 use super::*;
 use flamewm_skin::recipes::decoration::ChromeTokens;
+use std::rc::Rc;
 use x11rb::protocol::xproto::ImageFormat;
 
 /// INTERNAL dev-only tune file variable. The tune state owner (`crate::outline_tune`) parses the
@@ -412,7 +413,7 @@ impl<C: Connection> Wm<'_, C> {
         &mut self,
         client: Window,
         interactive: bool,
-    ) -> Option<crate::frame::chrome::ClientEdges> {
+    ) -> Option<Rc<crate::frame::chrome::ClientEdges>> {
         let state = self.clients.get(&client)?;
         // An unredirected frame is drawn straight to the screen; its pixels are not readable here.
         if state.unredirected {
@@ -439,7 +440,7 @@ impl<C: Connection> Wm<'_, C> {
         if let Some((cached, edges)) = self.client_edges.get(&client)
             && crate::frame::chrome::client_edges_reusable(Some(*cached), key, interactive)
         {
-            return Some(edges.clone());
+            return Some(Rc::clone(edges));
         }
         // One pixel inside the ring band, i.e. the client's outermost painted column/row.
         // All three samples are sent before any reply is awaited: one round trip, not three.
@@ -471,13 +472,13 @@ impl<C: Connection> Wm<'_, C> {
         let left_sample = column(0)?;
         let right_sample = column(u16::try_from(width.saturating_sub(1)).ok()?)?;
         let bottom_sample = row(u16::try_from(height.saturating_sub(1)).ok()?)?;
-        let edges = crate::frame::chrome::ClientEdges {
+        let edges = Rc::new(crate::frame::chrome::ClientEdges {
             left: bgrx_to_rgb(&left_sample.reply().ok()?.data),
             right: bgrx_to_rgb(&right_sample.reply().ok()?.data),
             bottom: bgrx_to_rgb(&bottom_sample.reply().ok()?.data),
-        };
+        });
         if interactive {
-            self.client_edges.insert(client, (key, edges.clone()));
+            self.client_edges.insert(client, (key, Rc::clone(&edges)));
         }
         Some(edges)
     }

@@ -20,11 +20,12 @@ fn painted_lock(width: u32, height: u32) -> Frame {
 
     let template = document::template().expect("compiled lock template decodes");
     let mut runtime = template.into_runtime_document();
-    let background = document::background_image(&settings, width, height);
+    let background =
+        document::SharedBackground::from(document::background_image(&settings, width, height));
     {
         // The same document edits the X11 presenter applies.
         let mut access = UiDocumentView::from_runtime(&mut runtime, None);
-        document::apply_document(&mut access, &settings, width, height, background)
+        document::apply_document(&mut access, &settings, width, height, &background)
             .expect("lock document applies");
         document::apply_view(&mut access, &view).expect("lock view applies");
     }

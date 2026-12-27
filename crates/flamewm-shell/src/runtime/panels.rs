@@ -1,5 +1,35 @@
 use super::*;
 
+/// First retry of a failed panel sync comes 0.5 s after the failure; each further failure on the
+/// same inputs doubles that, capped at 5 s. The cap never disarms: a panel that is still missing
+/// keeps retrying every 5 s rather than waiting for the next snapshot change.
+const PANEL_SYNC_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(500);
+const PANEL_SYNC_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[must_use]
+fn panel_sync_retry_delay(failures: u8) -> std::time::Duration {
+    (PANEL_SYNC_RETRY_BASE * (1u32 << failures.min(4))).min(PANEL_SYNC_RETRY_CAP)
+}
+
+impl SyncMemo {
+    fn new(snapshot: &ShellSnapshot, failures: u8, retry_at: Option<std::time::Instant>) -> Self {
+        Self {
+            outputs: snapshot.displays.outputs.clone(),
+            panels: snapshot.panels.panels.clone(),
+            device_scale_thousandths: native_device_scale_thousandths(),
+            failures,
+            retry_at,
+        }
+    }
+
+    /// Whether `snapshot` carries the same output, panel and native scale facts as this memo.
+    fn matches(&self, snapshot: &ShellSnapshot) -> bool {
+        self.device_scale_thousandths == native_device_scale_thousandths()
+            && self.panels == snapshot.panels.panels
+            && self.outputs == snapshot.displays.outputs
+    }
+}
+
 impl ShellSurfaces {
     /// Builds the gradient taskbar image on every panel from its own edge. Solid is a no-op here:
     /// settings projection hides the image. The image is a bounded 32-step alpha ramp.
@@ -156,6 +186,17 @@ impl ShellSurfaces {
         self.panels
             .iter()
             .find(|record| &record.placement.output.id == output)
+    }
+
+    /// Error for a lookup of `output` that has no panel record. Logs the retained records' output
+    /// ids and connected flags, the state that decides whether the lookup can succeed.
+    pub(super) fn output_unavailable(&self, label: &str, output: &flamewm_api::OutputId) -> String {
+        let message = format!(
+            "{label} output {output} is unavailable (records: {})",
+            connected_flags(self.panels.iter().map(|record| &record.placement.output)),
+        );
+        flamewm_api::diag_eprintln!("flamewm-shell: {message}");
+        message
     }
 
     /// Set the output that owns the next popup transaction.
@@ -328,6 +369,54 @@ impl ShellSurfaces {
         self.for_output(output).map(|panel| &panel.placement)
     }
 
+    /// Records that `snapshot` was refused by `sync_panel_context`, so drift checks stay quiet
+    /// until its outputs, panels or native device scale change.
+    pub fn remember_refused_sync(&mut self, snapshot: &ShellSnapshot) {
+        self.sync_memo = Some(SyncMemo::new(snapshot, 0, None));
+    }
+
+    /// Records that `sync_panel_context` failed on `snapshot` and arms its retry. Consecutive
+    /// failures on unchanged inputs back off through `panel_sync_retry_delay`; changed inputs
+    /// start the count over, so a new output or panel gets its sync at once.
+    pub fn remember_failed_sync(&mut self, snapshot: &ShellSnapshot, now: std::time::Instant) {
+        let failures = self
+            .sync_memo
+            .as_ref()
+            .filter(|memo| memo.matches(snapshot))
+            .map_or(0, |memo| memo.failures);
+        let retry_at = now + panel_sync_retry_delay(failures);
+        self.sync_memo = Some(SyncMemo::new(
+            snapshot,
+            failures.saturating_add(1),
+            Some(retry_at),
+        ));
+    }
+
+    /// Whether a sync on `snapshot` is held back: a refusal while its inputs are unchanged, or a
+    /// failure until its retry deadline.
+    #[must_use]
+    pub fn sync_held(&self, snapshot: &ShellSnapshot, now: std::time::Instant) -> bool {
+        self.sync_memo
+            .as_ref()
+            .is_some_and(|memo| memo.matches(snapshot) && memo.retry_at.is_none_or(|at| now < at))
+    }
+
+    /// Drops the memo after a successful sync, so a later failure starts its backoff at the first delay.
+    pub fn forget_sync_memo(&mut self) {
+        self.sync_memo = None;
+    }
+
+    /// Armed failed-sync retry deadline for the reactor wake. A deadline already past is not
+    /// returned: the tick that finds it due either retries or finds the panels placed, and a
+    /// stale wake here would spin the loop.
+    #[must_use]
+    pub fn panel_sync_retry_at(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.sync_memo
+            .as_ref()
+            .and_then(|memo| memo.retry_at)
+            .filter(|at| *at > now)
+    }
+
     /// Recompute the panel placement records from a fresh snapshot. Updates
     /// every retained output's record in place, creates a native panel
     /// surface for a newly connected panel output, and destroys records
@@ -341,6 +430,22 @@ impl ShellSurfaces {
         snapshot: &ShellSnapshot,
     ) -> Result<bool, String> {
         self.native_verified.set(None);
+        // Same connectivity rule as `panel_context_for_panel`. When no panel resolves, return
+        // before the X round trip below: a refused sync must not cost a property read per tick.
+        let any_resolves = snapshot.panels.panels.iter().any(|panel| {
+            snapshot
+                .displays
+                .outputs
+                .iter()
+                .any(|output| output.connected && output.id == panel.output)
+        });
+        if !any_resolves {
+            return Ok(false);
+        }
+        // This runs only on the resync path, so one property round trip is fine here. The
+        // contexts below read the device-scale cache; refresh it first so they derive from the
+        // current scale, not the one cached when the previous sync ran.
+        runtime.refresh_device_scale();
         // Each output's panel has its own authoritative edge and geometry.
         // Filtering against the previous primary edge silently discarded
         // panels after an output swap (or a mixed-edge arrangement).
@@ -348,7 +453,22 @@ impl ShellSurfaces {
             .panels
             .panels
             .iter()
-            .filter_map(|panel| panel_context_for_panel(snapshot, panel))
+            .filter_map(|panel| {
+                let context = panel_context_for_panel(snapshot, panel);
+                if context.is_none() {
+                    // Dropping a disconnected output's panel is by design; log it so it is never silent.
+                    crate::log_limit::emit(
+                        "panel context dropped",
+                        format_args!(
+                            "flamewm-shell: panel on output {} has no connected output record; \
+                             dropped from placement (outputs: {})",
+                            panel.output,
+                            connected_flags(snapshot.displays.outputs.iter()),
+                        ),
+                    );
+                }
+                context
+            })
             .collect();
         let Some(first) = contexts.first() else {
             return Ok(false);
@@ -537,9 +657,14 @@ impl ShellSurfaces {
         {
             return true;
         }
-        self.panels
-            .iter()
-            .any(|record| !panel_context_is_current(&record.placement, snapshot))
+        // A scale-only change (the compositor publishes `_FLAMEWM_DEVICE_SCALE` without a
+        // snapshot change) must still resync. The scalar compare comes first; it reads the
+        // cache only, so it costs no X round trip.
+        let scale = native_device_scale_thousandths();
+        self.panels.iter().any(|record| {
+            record.placement.device_scale_thousandths != scale
+                || !panel_context_is_current(&record.placement, snapshot)
+        })
     }
 
     /// F10: edge/geometry consistency gate for every panel record.
@@ -580,7 +705,7 @@ impl ShellSurfaces {
     /// change left the retained bar laid out at the old scale. Setting a
     /// changed scale bumps the document revision, forcing a layout recompute
     /// on the next redraw.
-    pub fn sync_panel_ui_scale(&self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
+    pub fn sync_panel_ui_scale(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
         for record in &self.panels {
             runtime
                 .apply_output_scale(
@@ -590,6 +715,53 @@ impl ShellSurfaces {
                 .map(|_| ())
                 .map_err(|error| format!("panel ui scale: {error:?}"))?;
         }
+        // The loop above re-read the native device scale, so rebuild any placement that
+        // was derived from the old one before the move and frame passes read it.
+        self.refresh_placements_for_device_scale();
+        Ok(())
+    }
+
+    /// Rebuilds every placement derived from a native device scale other than the one the
+    /// cache holds now. Placements keep their snapshot inputs, so only derived fields change.
+    pub(super) fn refresh_placements_for_device_scale(&mut self) {
+        let scale = native_device_scale_thousandths();
+        for record in &mut self.panels {
+            if record.placement.device_scale_thousandths == scale {
+                continue;
+            }
+            let placement = &record.placement;
+            let rebuilt = PanelPlacementContext::new(
+                placement.output.clone(),
+                placement.panel.clone(),
+                placement.display_generation,
+                placement.panels_revision,
+            );
+            record.placement = rebuilt;
+        }
+    }
+
+    /// Applies `output`'s panel UI scale to `surfaces`, then rebuilds stale placements.
+    /// `apply_output_scale` is the call that re-reads the native device scale, so a caller
+    /// must read `placement` (work area, Start layout) only after this returns.
+    pub(super) fn apply_output_scale_refreshing(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        output: &flamewm_api::OutputId,
+        label: &str,
+        surfaces: &[SurfaceHandle],
+    ) -> Result<(), String> {
+        let scale_percent = self
+            .for_output(output)
+            .ok_or_else(|| self.output_unavailable(label, output))?
+            .placement
+            .output
+            .shell_scale_percent;
+        for &surface in surfaces {
+            runtime
+                .apply_output_scale(surface, panel_ui_scale(scale_percent))
+                .map_err(ui_error)?;
+        }
+        self.refresh_placements_for_device_scale();
         Ok(())
     }
 
@@ -739,4 +911,15 @@ pub(super) fn root_pointer_from_panel(
         origin.x.saturating_add((x * scale).round() as i32),
         origin.y.saturating_add((y * scale).round() as i32),
     )
+}
+
+/// `id(connected=…)` pairs for diagnostics, so an output miss shows which outputs were known and
+/// whether each was connected.
+fn connected_flags<'a>(
+    outputs: impl Iterator<Item = &'a flamewm_api::display::OutputSnapshot>,
+) -> String {
+    outputs
+        .map(|output| format!("{}(connected={})", output.id, output.connected))
+        .collect::<Vec<_>>()
+        .join(", ")
 }

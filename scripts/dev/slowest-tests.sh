@@ -12,7 +12,9 @@ crate="$1"
 count="${2:-15}"
 cd "$ROOT"
 report="$(mktemp)"
-"${FLAME_NICE[@]}" cargo test -p "$crate" --no-run --message-format=json 2>/dev/null \
+trap 'rm -f "$report" "$report.bins"' EXIT
+# cargo's stderr stays visible: a compile error must show, not look like "no test binaries".
+"${FLAME_NICE[@]}" cargo test -p "$crate" --no-run --message-format=json \
   | python3 -I -c '
 import json, sys
 for line in sys.stdin:
@@ -23,7 +25,6 @@ for line in sys.stdin:
     if msg.get("reason") == "compiler-artifact" and msg.get("profile", {}).get("test") and msg.get("executable"):
         print(msg["executable"])
 ' > "$report.bins"
-trap 'rm -f "$report" "$report.bins"' EXIT
 [ -s "$report.bins" ] || { echo "no test binaries for $crate" >&2; exit 1; }
 while read -r bin; do
   RUSTC_BOOTSTRAP=1 "${FLAME_NICE[@]}" "$bin" -Zunstable-options --report-time --format json \

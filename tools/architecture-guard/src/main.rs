@@ -197,9 +197,11 @@ fn push_exception(
     version: (u32, u32, u32),
     exceptions: &mut Vec<Exception>,
 ) {
-    let (Some(path), Some(capability), Some(canonical_target)) =
-        (&pending.path, &pending.capability, &pending.canonical_target)
-    else {
+    let (Some(path), Some(capability), Some(canonical_target)) = (
+        &pending.path,
+        &pending.capability,
+        &pending.canonical_target,
+    ) else {
         return;
     };
     let deadline = pending
@@ -353,10 +355,21 @@ fn dependency_names(manifest: &str) -> Vec<String> {
                     names[index] = unquote(value);
                 }
             }
-            DependencyMode::Table => names.push(inline_package(value).unwrap_or(key)),
+            DependencyMode::Table => names.push(table_entry_name(&key, value)),
         }
     }
     names
+}
+
+/// The dependency a line of a dependency table configures, with its `package` rename applied.
+/// A dotted key (`x11rb.workspace = true`, `foo.package = "x11rb"`) names the dependency before the
+/// first dot, as TOML parsers read it.
+fn table_entry_name(key: &str, value: &str) -> String {
+    match key.split_once('.') {
+        Some((_, "package")) => unquote(value),
+        Some((name, _)) => name.trim().to_owned(),
+        None => inline_package(value).unwrap_or_else(|| key.to_owned()),
+    }
 }
 
 /// Accepts only the dependency tables a TOML parser would read as dependencies.
@@ -367,11 +380,7 @@ fn classify_header(segments: &[String]) -> Header {
     };
     let scoped = count == 1 || segments[0].eq_ignore_ascii_case("target");
     if is_dependency_section(last) {
-        return if scoped {
-            Header::Table
-        } else {
-            Header::Other
-        };
+        return if scoped { Header::Table } else { Header::Other };
     }
     let parent_is_section = count >= 2 && is_dependency_section(&segments[count - 2]);
     let parent_is_scoped = count == 2 || (count > 2 && segments[0].eq_ignore_ascii_case("target"));

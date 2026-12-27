@@ -1,5 +1,7 @@
 use std::ptr;
 
+use crate::state::Key;
+
 /// Fixed byte capacity of every [`PasswordBuffer`]. Input that would exceed it is refused, so the
 /// backing storage is never reallocated and no stale copy of the secret is left in freed memory.
 const CAPACITY: usize = 1024;
@@ -104,6 +106,28 @@ pub(crate) fn wipe(text: &mut String) {
     std::hint::black_box(&bytes);
 }
 
+/// Overwrites a batch of decoded keys, spare capacity included, then empties it. `Key::Char` is
+/// typed password text, and a Vec keeps earlier pushes past `len` until its allocation is freed.
+pub(crate) fn wipe_keys(keys: &mut Vec<Key>) {
+    keys.clear();
+    keys.resize(keys.capacity(), Key::Escape);
+    // `black_box` keeps the stores alive: the buffer is freed right after, and would look dead.
+    std::hint::black_box(&*keys);
+    keys.clear();
+}
+
+/// Appends a decoded key. When the push has to grow the allocation, the old block is wiped before
+/// it is freed, so the keys it held do not survive in freed memory.
+pub(crate) fn push_key(keys: &mut Vec<Key>, key: Key) {
+    if keys.len() == keys.capacity() {
+        let mut grown = Vec::with_capacity((keys.capacity() * 2).max(8));
+        grown.append(keys);
+        wipe_keys(keys);
+        *keys = grown;
+    }
+    keys.push(key);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +213,29 @@ mod tests {
         assert_eq!(backing_ptr(&wide), wide_pointer);
         assert_eq!(backing(&wide).len(), CAPACITY);
         assert!(wide.as_str().chars().all(|c| c == '\u{e9}'));
+    }
+
+    #[test]
+    fn push_key_keeps_order_across_growth() {
+        let mut keys = Vec::new();
+        for character in "hunter2".chars() {
+            push_key(&mut keys, Key::Char(character));
+        }
+        let typed: String = keys
+            .iter()
+            .filter_map(|key| match key {
+                Key::Char(c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed, "hunter2");
+    }
+
+    #[test]
+    fn wipe_keys_empties_the_batch() {
+        let mut keys = vec![Key::Enter];
+        push_key(&mut keys, Key::Char('x'));
+        wipe_keys(&mut keys);
+        assert!(keys.is_empty());
     }
 }

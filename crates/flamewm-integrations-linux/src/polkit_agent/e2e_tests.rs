@@ -13,6 +13,7 @@ use dbus::arg::messageitem::MessageItem;
 use flamewm_reactor::ChildPipe;
 
 use super::*;
+use crate::agent_registration::OnRegisterFailure;
 use crate::polkit_helper::{HelperConversation, HelperStep, drive, spawn_helper};
 
 const COOKIE: &str = "e2e-cookie";
@@ -188,7 +189,14 @@ fn prompt_round_trips_through_private_bus_and_fake_helper() {
         .expect("mock Authority ready");
 
     let pump = BusPump::connect_address(&daemon.address).expect("agent bus");
-    let mut agent = PolkitAgent::register_on(pump, "c1", "C").expect("register");
+    let mut agent =
+        PolkitAgent::begin_on(pump, "c1", "C", OnRegisterFailure::Stay).expect("register");
+    let registered_by = Instant::now() + TIMEOUT;
+    while !agent.is_registered() {
+        assert!(Instant::now() < registered_by, "registration not confirmed");
+        agent.on_ready().expect("agent pump");
+        thread::sleep(Duration::from_millis(5));
+    }
     let request = wait_for_prompt(&mut agent);
     assert_eq!(request.cookie, COOKIE);
     assert_eq!(

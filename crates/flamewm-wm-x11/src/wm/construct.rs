@@ -431,6 +431,7 @@ impl<'a, C: Connection> Wm<'a, C> {
             switcher_render: Default::default(),
             switcher_previews: switcher::PreviewLedger::default(),
             switcher_damage: HashMap::new(),
+            switcher_republish_due: false,
             switcher_budget: switcher_thumb_provider::CaptureBudget::new(
                 switcher::SWITCHER_CAPTURES_PER_TURN,
             ),

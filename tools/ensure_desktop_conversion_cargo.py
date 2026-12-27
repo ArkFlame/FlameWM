@@ -126,6 +126,8 @@ def invalidate_if_changed(
     clean = [cargo, "clean", "-p", package]
     if profile == "release":
         clean.append("--release")
+    elif profile == "fast":
+        clean += ["--profile", "fast"]
     print(
         f"FLAMEWM-CONVERT-CARGO: invalidate {profile} artifacts for {package} "
         "(old archive timestamps may hide changed source from Cargo)", flush=True,
@@ -153,7 +155,7 @@ def invalidate_if_changed(
 def run(root: Path, *, profile: str = "release", force: bool = False,
         include_ui: bool = False, cargo: str = "cargo", executor=subprocess.run) -> bool:
     root = root.resolve(strict=True)
-    if profile not in ("dev", "release"):
+    if profile not in ("dev", "release", "fast"):
         raise BuildGateError(f"unknown Cargo profile: {profile}")
     errors = contract_errors(root)
     if errors:
@@ -193,7 +195,7 @@ def run(root: Path, *, profile: str = "release", force: bool = False,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
-    parser.add_argument("--profile", choices=("dev", "release"), default="release")
+    parser.add_argument("--profile", choices=("dev", "release", "fast"), default="release")
     parser.add_argument("--force", action="store_true", help="force one additional targeted clean")
     parser.add_argument("--include-ui", action="store_true",
                         help="also invalidate flamewm-desktop when compiled RWR inputs change")

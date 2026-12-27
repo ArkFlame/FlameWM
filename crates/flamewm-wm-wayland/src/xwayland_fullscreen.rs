@@ -14,7 +14,7 @@
 //! Menus, tooltips, combo boxes, drag icons and notifications are `None` whatever their size: the
 //! window type is the contract for them, so a menu that happens to be output-sized stays a menu.
 
-/// Result of [`classify`].
+/// Result of the fullscreen classifier ([`transition`] with no previous intent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Intent {
     None,
@@ -64,8 +64,9 @@ pub struct Evidence {
 ///
 /// `output_size` is `None` when no output is known; then only explicit state can make a window
 /// fullscreen.
+/// Test-only: production code always carries the previous intent through [`transition`].
+#[cfg(test)]
 #[must_use]
-#[allow(dead_code)] // Classifier kept alongside transition(); no caller in this build.
 pub fn classify(evidence: Evidence, output_size: Option<(i32, i32)>) -> Intent {
     transition(Intent::None, evidence, output_size)
 }
@@ -170,8 +171,9 @@ pub fn remembered_size(edge: Edge, stored: Option<(i32, i32)>, current: (i32, i3
 }
 
 /// Step for an observed window (state property plus geometry), through [`transition`].
+/// Test-only: the production path builds its [`Step`] from [`explicit_request`] or `transition`.
+#[cfg(test)]
 #[must_use]
-#[allow(dead_code)] // Observation step kept for the X11 fullscreen tracker; no caller yet.
 pub fn observed_step(
     previous: Intent,
     evidence: Evidence,
@@ -188,8 +190,9 @@ pub fn observed_step(
 /// Top-left origin that centres a windowed client inside the output. Used when a game switches to
 /// a smaller mode and expects letterboxing rather than pinning to the top-left corner. A client
 /// larger than the output is pinned to the origin.
+/// Test-only: no production placement uses a centred origin yet.
+#[cfg(test)]
 #[must_use]
-#[allow(dead_code)] // Placement helper kept for the override-redirect path; no caller yet.
 pub fn centered_origin(window: (i32, i32), output: (i32, i32)) -> (i32, i32) {
     (
         (output.0 - window.0).max(0) / 2,

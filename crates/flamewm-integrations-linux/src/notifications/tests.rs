@@ -83,7 +83,7 @@ fn exact_repeat_keeps_the_decoded_icon_of_the_live_toast() {
     inbox.notifications.get_mut(&id).unwrap().view.image = Some(NotificationImage {
         width: 1,
         height: 1,
-        rgba: vec![9, 9, 9, 255],
+        rgba: vec![9, 9, 9, 255].into(),
     });
     // The repeat carries no image hint, so nothing new is queued; the decoded icon must survive.
     inbox.notify("app", "same", 1);
@@ -93,7 +93,7 @@ fn exact_repeat_keeps_the_decoded_icon_of_the_live_toast() {
             .view
             .image
             .as_ref()
-            .map(|image| image.rgba.clone()),
+            .map(|image| image.rgba.to_vec()),
         Some(vec![9, 9, 9, 255]),
         "the coalesced toast keeps its decoded icon"
     );
@@ -165,9 +165,24 @@ fn image_data_is_downscaled_once_to_icon_edge() {
 
     // Small RGBA images are kept at native size and keep their alpha.
     let small = downscale_to_icon(1, 1, 4, 4, &[9, 8, 7, 6]).expect("valid image");
-    assert_eq!(small.rgba, [9, 8, 7, 6]);
+    assert_eq!(&small.rgba[..], &[9u8, 8, 7, 6]);
     assert!(downscale_to_icon(0, 1, 4, 4, &[]).is_none());
     assert!(downscale_to_icon(1, 1, 2, 2, &[0, 0]).is_none());
+}
+
+#[test]
+fn hint_scan_ignores_entries_past_its_window() {
+    // A peer padding the hint dict cannot push the scan past MAX_HINT_ENTRIES; a hint after the
+    // window is never read.
+    let mut items: Vec<(String, MessageItem)> = (0..MAX_HINT_ENTRIES)
+        .map(|index| (format!("x-filler-{index}"), MessageItem::Bool(false)))
+        .collect();
+    items.push(("urgency".to_owned(), MessageItem::Byte(2)));
+    let dict = hints(items);
+    assert_eq!(
+        parse_hints(dict.iter_init().recurse(ArgType::Array).unwrap()).urgency,
+        NotificationUrgency::Normal
+    );
 }
 
 #[test]
@@ -667,6 +682,7 @@ struct Inbox {
     updates: VecDeque<NotificationUiUpdate>,
     next_id: u32,
     history: NotificationHistory,
+    history_links: BTreeMap<u32, HistoryLink>,
     images: ImageWorker,
 }
 
@@ -677,6 +693,7 @@ impl Inbox {
             updates: VecDeque::new(),
             next_id: 1,
             history,
+            history_links: BTreeMap::new(),
             images: ImageWorker::default(),
         }
     }
@@ -693,6 +710,7 @@ impl Inbox {
             &mut self.updates,
             &mut self.next_id,
             &mut self.history,
+            &mut self.history_links,
             &mut self.images,
             &mut Vec::new(),
             &mut false,
@@ -771,6 +789,152 @@ fn muted_loop_repeats_fold_into_one_history_entry() {
     assert_eq!(inbox.notifications.len(), 0);
 }
 
+/// A `Notify` from connection `sender` for the source `app_key`, replacing `replaces_id`.
+fn replace_call(sender: &str, app_key: &str, replaces_id: u32, summary: &str) -> Message {
+    let mut call = notify_call_with(
+        app_key,
+        summary,
+        replaces_id,
+        [
+            ("urgency", MessageItem::Byte(1)),
+            ("desktop-entry", MessageItem::Str(app_key.to_owned())),
+        ],
+    );
+    call.set_sender(Some(
+        dbus::strings::BusName::new(sender).expect("valid sender name"),
+    ));
+    call
+}
+
+#[test]
+fn muted_replacement_updates_its_history_entry_without_a_popup() {
+    let mut history = NotificationHistory::new(10);
+    history.set_app_muted("spam", true);
+    let mut inbox = Inbox::new(history);
+
+    let first = notify_id(inbox.call(&replace_call(":1.10", "spam", 0, "download 10%"))).unwrap();
+    assert_eq!(inbox.history.len(), 1);
+    let again =
+        notify_id(inbox.call(&replace_call(":1.10", "spam", first, "download 90%"))).unwrap();
+
+    assert_eq!(again, first, "a muted replacement keeps its id");
+    assert_eq!(
+        inbox.history.len(),
+        1,
+        "the entry is updated, not duplicated"
+    );
+    assert_eq!(
+        inbox.history.entries().next().unwrap().view.summary,
+        "download 90%"
+    );
+    assert!(inbox.notifications.is_empty());
+    assert!(
+        inbox.updates.is_empty(),
+        "a muted source raises no popup or sound update"
+    );
+}
+
+#[test]
+fn muting_then_replacing_a_live_toast_hides_it_and_updates_history() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let id = notify_id(inbox.call(&replace_call(":1.10", "chat", 0, "one"))).unwrap();
+    assert_eq!(inbox.notifications.len(), 1);
+    inbox.history.set_app_muted("chat", true);
+
+    let again = notify_id(inbox.call(&replace_call(":1.10", "chat", id, "two"))).unwrap();
+
+    assert_eq!(again, id);
+    assert!(
+        inbox.notifications.is_empty(),
+        "the muted replacement hides the toast"
+    );
+    assert_eq!(inbox.history.len(), 1);
+    assert_eq!(inbox.history.entries().next().unwrap().view.summary, "two");
+    assert!(matches!(
+        inbox.updates.back(),
+        Some(NotificationUiUpdate::Close { id: closed, .. }) if *closed == id
+    ));
+}
+
+#[test]
+fn replacing_a_live_toast_updates_its_entry_instead_of_adding_one() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let id = notify_id(inbox.call(&replace_call(":1.10", "mail", 0, "1 unread"))).unwrap();
+
+    let again = notify_id(inbox.call(&replace_call(":1.10", "mail", id, "2 unread"))).unwrap();
+
+    assert_eq!(again, id);
+    assert_eq!(inbox.history.len(), 1);
+    assert_eq!(
+        inbox.history.entries().next().unwrap().view.summary,
+        "2 unread"
+    );
+    assert_eq!(inbox.notifications[&id].view.summary, "2 unread");
+}
+
+#[test]
+fn replacement_adds_an_entry_when_its_original_has_been_evicted() {
+    let mut history = NotificationHistory::new(1);
+    history.set_app_muted("spam", true);
+    let mut inbox = Inbox::new(history);
+    let first = notify_id(inbox.call(&replace_call(":1.10", "spam", 0, "one"))).unwrap();
+    // A different source fills the only slot, evicting the muted entry.
+    inbox.call(&replace_call(":1.11", "other", 0, "filler"));
+    assert_eq!(inbox.history.len(), 1);
+
+    let again = notify_id(inbox.call(&replace_call(":1.10", "spam", first, "two"))).unwrap();
+
+    assert_eq!(again, first);
+    assert_eq!(inbox.history.len(), 1, "still bounded at capacity");
+    assert_eq!(inbox.history.entries().next().unwrap().view.summary, "two");
+}
+
+#[test]
+fn muted_replacement_from_another_connection_is_a_new_entry() {
+    let mut history = NotificationHistory::new(10);
+    history.set_app_muted("spam", true);
+    let mut inbox = Inbox::new(history);
+    let first = notify_id(inbox.call(&replace_call(":1.10", "spam", 0, "one"))).unwrap();
+
+    let other = notify_id(inbox.call(&replace_call(":1.11", "spam", first, "two"))).unwrap();
+
+    assert_ne!(
+        other, first,
+        "only the connection that owns the id may replace it"
+    );
+    assert_eq!(inbox.history.len(), 2);
+}
+
+#[test]
+fn muted_replacement_loop_keeps_one_entry_and_one_link() {
+    let mut history = NotificationHistory::new(10);
+    history.set_app_muted("spam", true);
+    let mut inbox = Inbox::new(history);
+    let mut id = notify_id(inbox.call(&replace_call(":1.10", "spam", 0, "0"))).unwrap();
+    for step in 1..500 {
+        let summary = step.to_string();
+        id = notify_id(inbox.call(&replace_call(":1.10", "spam", id, &summary))).unwrap();
+    }
+
+    assert_eq!(inbox.history.len(), 1);
+    assert_eq!(inbox.history.entries().next().unwrap().view.summary, "499");
+    assert_eq!(inbox.history_links.len(), 1);
+    assert!(inbox.updates.is_empty());
+}
+
+#[test]
+fn history_links_stay_capped_at_the_history_capacity() {
+    let mut history = NotificationHistory::new(10);
+    history.set_app_muted("spam", true);
+    let mut inbox = Inbox::new(history);
+    for index in 0..(HISTORY_CAPACITY + 50) {
+        inbox.call(&replace_call(":1.10", "spam", 0, &index.to_string()));
+    }
+
+    assert_eq!(inbox.history_links.len(), HISTORY_CAPACITY);
+    assert_eq!(inbox.history.len(), 10);
+}
+
 #[test]
 fn normal_notification_toasts_and_is_recorded_once() {
     let mut inbox = Inbox::new(NotificationHistory::new(10));
@@ -824,6 +988,7 @@ fn transient_skips_history_and_markup_is_stripped_on_notify() {
             &mut inbox.updates,
             &mut inbox.next_id,
             &mut inbox.history,
+            &mut inbox.history_links,
             &mut inbox.images,
             &mut Vec::new(),
             &mut false,
@@ -1021,6 +1186,7 @@ fn vanished_client_toasts_are_closed_and_reported() {
         &mut inbox.updates,
         &mut inbox.next_id,
         &mut inbox.history,
+        &mut inbox.history_links,
         &mut inbox.images,
         &mut signals,
         &mut false,
@@ -1081,6 +1247,7 @@ fn another_connection_closes_a_notification_by_id() {
         &mut inbox.updates,
         &mut inbox.next_id,
         &mut inbox.history,
+        &mut inbox.history_links,
         &mut inbox.images,
         &mut signals,
         &mut false,

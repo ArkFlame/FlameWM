@@ -5,7 +5,7 @@
 //! fallback.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::network_manager::{item_string, item_strings, item_u32, unwrap_variant};
@@ -30,7 +30,6 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 pub const PORTAL_ABSENT_MESSAGE: &str =
     "File chooser unavailable: install xdg-desktop-portal to choose wallpapers and theme files.";
 
-static NEXT_HANDLE_TOKEN: AtomicU64 = AtomicU64::new(1);
 static PORTAL_ABSENT_RECORDED: AtomicBool = AtomicBool::new(false);
 const PORTAL_ABSENT_EVENT: flamewm_debug::DebugEventId =
     flamewm_debug::DebugEventId("portal.absent");
@@ -193,10 +192,7 @@ impl PortalFileChooser {
         A: Fn(&str) -> FlameResult<PathBuf>,
     {
         validate_parent_window(parent_window)?;
-        let handle_token = format!(
-            "{token_prefix}_{}",
-            NEXT_HANDLE_TOKEN.fetch_add(1, Ordering::Relaxed)
-        );
+        let handle_token = random_handle_token(token_prefix)?;
         let expected_request_path = self.expected_request_path(&handle_token)?;
         let options = options(&handle_token)?;
         self.add_response_match(&expected_request_path)?;
@@ -244,11 +240,17 @@ impl PortalFileChooser {
             Err(error) => return Err(error),
         };
         let request_path = one_object_path(&reply.get_items(), "portal OpenFile handle")?;
+        // The reply comes from the portal's current unique name; a Response must come from the same.
+        let portal_owner = reply
+            .sender()
+            .as_deref()
+            .map(str::to_owned)
+            .ok_or_else(|| FlameError::invalid("portal OpenFile reply has no sender"))?;
         if request_path == expected_request_path {
-            return self.wait_for_response(&request_path, accept);
+            return self.wait_for_response(&request_path, &portal_owner, accept);
         }
         self.add_response_match(&request_path)?;
-        let outcome = self.wait_for_response(&request_path, accept);
+        let outcome = self.wait_for_response(&request_path, &portal_owner, accept);
         self.remove_response_match(&request_path);
         outcome
     }
@@ -355,7 +357,12 @@ impl PortalFileChooser {
             .send_with_reply(remove_match.append1(rule.to_owned()), self.timeout);
     }
 
-    fn wait_for_response<A>(&self, request_path: &str, accept: &A) -> FlameResult<Option<PathBuf>>
+    fn wait_for_response<A>(
+        &self,
+        request_path: &str,
+        portal_owner: &str,
+        accept: &A,
+    ) -> FlameResult<Option<PathBuf>>
     where
         A: Fn(&str) -> FlameResult<PathBuf>,
     {
@@ -363,7 +370,7 @@ impl PortalFileChooser {
         loop {
             let mut result = None;
             let visited = self.pump.on_ready(|message| {
-                if is_response_signal(message, request_path) {
+                if is_response_signal(message, request_path, portal_owner) {
                     result = Some(parse_response(message.get_items(), accept));
                     MessageDisposition::Handled
                 } else {
@@ -494,19 +501,42 @@ fn validate_parent_window(parent_window: &str) -> FlameResult<()> {
     Ok(())
 }
 
-/// Match rule shared by `AddMatch` and `RemoveMatch`, so the two always name the same rule.
+/// Match rule shared by `AddMatch` and `RemoveMatch`, so the two always name the same rule. The
+/// well-known sender narrows it to the portal; the bus resolves it to the current owner.
 fn response_match_rule(request_path: &str) -> String {
     format!(
-        "type='signal',path='{request_path}',interface='{REQUEST_INTERFACE}',member='{RESPONSE}'"
+        "type='signal',sender='{PORTAL_SERVICE}',path='{request_path}',interface='{REQUEST_INTERFACE}',member='{RESPONSE}'"
     )
+}
+
+/// A per-request handle token: the prefix, then 64 random bits from the OS random source, so the
+/// request path cannot be predicted from earlier calls. Fails closed when no source can be read.
+fn random_handle_token(prefix: &str) -> FlameResult<String> {
+    use std::fmt::Write as _;
+    use std::io::Read;
+    let mut bytes = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|error| {
+            FlameError::unavailable(format!("no OS random source for a portal request: {error}"))
+        })?;
+    let mut token = format!("{prefix}_");
+    for byte in bytes {
+        let _ = write!(token, "{byte:02x}");
+    }
+    Ok(token)
 }
 
 fn bus_closed_error() -> FlameError {
     FlameError::unavailable("session D-Bus closed while waiting for the portal FileChooser")
 }
 
-fn is_response_signal(message: &Message, request_path: &str) -> bool {
+/// True for the `Response` signal of `request_path` sent by the portal's current unique name.
+/// Signals carry the sender's unique name, not the well-known name, so `portal_owner` is the
+/// unique name the `OpenFile` reply came from.
+fn is_response_signal(message: &Message, request_path: &str, portal_owner: &str) -> bool {
     message.msg_type() == dbus::MessageType::Signal
+        && message.sender().as_deref() == Some(portal_owner)
         && message.path().is_some_and(|value| value == request_path)
         && message
             .interface()
@@ -644,10 +674,22 @@ mod tests {
         assert_eq!(
             rule,
             format!(
-                "type='signal',path='{path}',interface='org.freedesktop.portal.Request',member='Response'"
+                "type='signal',sender='org.freedesktop.portal.Desktop',path='{path}',interface='org.freedesktop.portal.Request',member='Response'"
             )
         );
         assert_eq!(response_match_rule(path), rule);
+    }
+
+    #[test]
+    fn handle_tokens_are_random_and_valid_path_elements() {
+        let first = random_handle_token("flamewm_wallpaper").expect("OS random source");
+        let second = random_handle_token("flamewm_wallpaper").expect("OS random source");
+        assert_ne!(first, second);
+        let suffix = first
+            .strip_prefix("flamewm_wallpaper_")
+            .expect("prefix kept");
+        assert_eq!(suffix.len(), 16);
+        assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 
     #[test]
@@ -878,17 +920,33 @@ mod tests {
 
     #[test]
     fn response_signal_matches_borrowed_path_interface_and_member() {
-        let signal = Message::new_signal("/request/1", REQUEST_INTERFACE, RESPONSE)
-            .expect("valid portal response signal");
-        assert!(is_response_signal(&signal, "/request/1"));
-        assert!(!is_response_signal(&signal, "/request/2"));
+        let from = |sender: &str, path: &str, interface: &str, member: &str| {
+            let mut signal = Message::new_signal(path, interface, member).expect("valid signal");
+            signal.set_sender(Some(
+                dbus::strings::BusName::new(sender).expect("valid bus name"),
+            ));
+            signal
+        };
+        let portal = ":1.7";
+        let signal = from(portal, "/request/1", REQUEST_INTERFACE, RESPONSE);
+        assert!(is_response_signal(&signal, "/request/1", portal));
+        assert!(!is_response_signal(&signal, "/request/2", portal));
 
-        let wrong_interface =
-            Message::new_signal("/request/1", "org.example.Other", RESPONSE).expect("valid signal");
-        assert!(!is_response_signal(&wrong_interface, "/request/1"));
+        let wrong_interface = from(portal, "/request/1", "org.example.Other", RESPONSE);
+        assert!(!is_response_signal(&wrong_interface, "/request/1", portal));
 
-        let wrong_member =
-            Message::new_signal("/request/1", REQUEST_INTERFACE, "Other").expect("valid signal");
-        assert!(!is_response_signal(&wrong_member, "/request/1"));
+        let wrong_member = from(portal, "/request/1", REQUEST_INTERFACE, "Other");
+        assert!(!is_response_signal(&wrong_member, "/request/1", portal));
+    }
+
+    #[test]
+    fn response_signal_from_another_peer_is_ignored() {
+        let mut signal =
+            Message::new_signal("/request/1", REQUEST_INTERFACE, RESPONSE).expect("valid signal");
+        signal.set_sender(Some(
+            dbus::strings::BusName::new(":1.9").expect("valid bus name"),
+        ));
+        assert!(!is_response_signal(&signal, "/request/1", ":1.7"));
+        assert!(is_response_signal(&signal, "/request/1", ":1.9"));
     }
 }

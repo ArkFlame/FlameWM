@@ -418,6 +418,18 @@ mod tests {
     }
 
     #[test]
+    fn embedded_png_header_over_the_edge_limit_is_refused_before_decode() {
+        // The directory says 1x1 but the embedded IHDR claims 5000x5000: the header gate must
+        // refuse it before tiny-skia sizes a buffer from it. The payload carries no pixel data.
+        let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png.extend_from_slice(&5_000u32.to_be_bytes());
+        png.extend_from_slice(&5_000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let error = decode(&ico(&png, 1, 1, 32)).expect_err("oversized embedded PNG");
+        assert!(error.contains("out of range"), "{error}");
+    }
+
+    #[test]
     fn largest_entry_wins_and_a_broken_entry_falls_through() {
         // Entry 0 is a valid 1x1 PNG; entry 1 claims 4x4 but its payload is not a bitmap.
         const PNG_1X1: [u8; 70] = [

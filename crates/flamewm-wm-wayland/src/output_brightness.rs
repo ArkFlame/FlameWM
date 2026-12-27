@@ -3,17 +3,46 @@
 //! The output under the pointer takes the brightness keys. A monitor whose DDC/CI bus is known is
 //! written through `ddcutil` on a worker thread, so the compositor never waits on it. Any other output
 //! gets a software gain on its CRTC gamma table, which the paint path composes with the night-light
-//! curve. Levels persist per connector. Nothing here polls: the file is written on a changed key press
-//! and each bus is resolved once.
+//! curve. Levels persist per connector. Nothing here polls: the file is written on a changed key press,
+//! and a bus is resolved on a paint that needs it. A missing bus is probed again on a bounded schedule
+//! (see `bus_probe_due`) and only then given up until the output is replugged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use flamewm_api::output_brightness::{clamp_percent, is_panel_connector, step_percent};
+use flamewm_api::{ErrorCode, FlameError};
 use flamewm_integrations_linux::ddc_brightness::{DDC_PROGRAM, DdcWriter, ddc_bus, run_ddcutil};
-use flamewm_integrations_linux::output_brightness_store::{OutputBrightnessStore, default_path};
+use flamewm_integrations_linux::output_brightness_store::{
+    OutputBrightnessStore, default_path, write_atomic,
+};
 
 use crate::state::State;
+
+/// Probes of a connector's DDC bus, the first included, before it keeps the software gain until
+/// [`OutputBrightness::forget`].
+const BUS_MAX_ATTEMPTS: u8 = 5;
+/// Wait after the first failed probe. Each further failure waits this much longer, so the whole
+/// schedule spans 2 + 4 + 6 + 8 = 20 seconds.
+const BUS_RETRY_SPACING: Duration = Duration::from_secs(2);
+
+/// Whether a connector whose probe failed `attempts` times, the last at `last_try`, is probed again
+/// at `now`. Pure: the caller supplies both instants.
+fn bus_probe_due(attempts: u8, last_try: Instant, now: Instant) -> bool {
+    attempts < BUS_MAX_ATTEMPTS
+        && now.saturating_duration_since(last_try) >= BUS_RETRY_SPACING * u32::from(attempts)
+}
+
+/// DDC state of one connector, recorded on its first probe.
+enum Bus {
+    Found(u32),
+    /// The probe found no DDC link `attempts` times, the last at `last_try`.
+    Missing {
+        attempts: u8,
+        last_try: Instant,
+    },
+}
 
 /// Per-connector brightness of the external outputs.
 pub struct OutputBrightness {
@@ -22,8 +51,8 @@ pub struct OutputBrightness {
     /// Worker that runs `ddcutil`. `None` when the program is not installed: every output then uses
     /// the software gain.
     ddc: Option<DdcWriter>,
-    /// DDC bus per connector, resolved on first use. `None` records that the output has no DDC link.
-    buses: BTreeMap<String, Option<u32>>,
+    /// DDC state per connector. Absent until the first probe.
+    buses: BTreeMap<String, Bus>,
     /// Advances on every stored level change. The control mirror rebuilds its level list on it.
     revision: u64,
     /// Outputs whose CRTC gamma table carried their gain on the last paint. Those outputs need no
@@ -53,24 +82,42 @@ impl OutputBrightness {
     }
 
     /// DDC bus of `connector`, or `None` for the panel, for an output without a DDC link, and when
-    /// no DDC writer runs. The first resolution also restores a stored level below 100 on that monitor.
+    /// no DDC writer runs. A found bus restores a stored level below 100 on that monitor. A missing
+    /// bus is probed again only once [`bus_probe_due`] allows it, so a paint reads sysfs on that
+    /// bounded schedule and never otherwise.
     fn bus(&mut self, connector: &str) -> Option<u32> {
         if is_panel_connector(connector) {
             return None;
         }
-        self.ddc.as_ref()?;
-        if let Some(bus) = self.buses.get(connector) {
-            return *bus;
-        }
-        let bus = ddc_bus(connector);
-        self.buses.insert(connector.to_owned(), bus);
-        if let (Some(bus), Some(ddc)) = (bus, self.ddc.as_ref()) {
-            let level = self.store.level(connector);
-            if level < 100 {
-                ddc.submit(bus, level);
+        let ddc = self.ddc.as_ref()?;
+        let attempts = match self.buses.get(connector) {
+            Some(Bus::Found(bus)) => return Some(*bus),
+            Some(Bus::Missing { attempts, last_try }) => {
+                if !bus_probe_due(*attempts, *last_try, Instant::now()) {
+                    return None;
+                }
+                *attempts
             }
+            None => 0,
+        };
+        let now = Instant::now();
+        let Some(bus) = ddc_bus(connector) else {
+            self.buses.insert(
+                connector.to_owned(),
+                Bus::Missing {
+                    attempts: attempts + 1,
+                    last_try: now,
+                },
+            );
+            return None;
+        };
+        self.buses.insert(connector.to_owned(), Bus::Found(bus));
+        self.revision += 1;
+        let level = self.store.level(connector);
+        if level < 100 {
+            ddc.submit(bus, level);
         }
-        bus
+        Some(bus)
     }
 
     /// Software gain the paint path applies to `connector`: the level, unless DDC carries it.
@@ -108,6 +155,14 @@ impl OutputBrightness {
         self.store.level(connector)
     }
 
+    /// Drops the cached DDC bus of `connector` when its output is removed. The kernel can number the
+    /// replugged DDC adapter differently, so a stale bus would send the level to another monitor, or
+    /// leave the output with neither a DDC link nor a software gain. The next paint resolves it again.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    pub fn forget(&mut self, connector: &str) {
+        self.buses.remove(connector);
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -132,7 +187,8 @@ impl OutputBrightness {
     /// carrying the gain needs no overlay: those all answer 0.
     #[must_use]
     pub fn veil_dim_percent(&self, connector: &str) -> u8 {
-        if is_panel_connector(connector) || self.buses.get(connector).is_some_and(Option::is_some) {
+        let found = matches!(self.buses.get(connector), Some(Bus::Found(_)));
+        if is_panel_connector(connector) || found {
             return 0;
         }
         if self.lut_carried.contains(connector) {
@@ -150,16 +206,26 @@ impl OutputBrightness {
             .any(|(connector, _)| self.veil_dim_percent(connector) > 0)
     }
 
+    /// Queues the level file on the shared disk-IO worker: a key press never waits on the disk. The
+    /// snapshot is the whole store, so a burst of presses costs one write.
     fn persist(&self) {
         let Some(path) = &self.path else {
             return;
         };
-        if let Err(error) = self.store.save(path) {
-            flamewm_api::diag_eprintln!(
-                "flamewm-wayland: output brightness was not saved to {}: {error}",
-                path.display()
-            );
-        }
+        let text = self.store.serialize();
+        let job_path = path.clone();
+        flamewm_api::disk_io::submit(
+            path.clone(),
+            "output brightness",
+            Box::new(move || {
+                write_atomic(&job_path, &text).map_err(|error| {
+                    FlameError::new(
+                        ErrorCode::IoFailure,
+                        format!("write {}: {error}", job_path.display()),
+                    )
+                })
+            }),
+        );
     }
 }
 
@@ -239,7 +305,7 @@ mod veil_tests {
     fn panel_and_ddc_outputs_never_take_the_overlay() {
         let mut brightness = with_level("eDP-1", 60);
         brightness.store.set("DP-2", 30);
-        brightness.buses.insert("DP-2".to_owned(), Some(7));
+        brightness.buses.insert("DP-2".to_owned(), Bus::Found(7));
         assert_eq!(brightness.veil_dim_percent("eDP-1"), 0);
         assert_eq!(brightness.veil_dim_percent("DP-2"), 0);
         assert!(!brightness.any_veil_dim());
@@ -263,5 +329,36 @@ mod veil_tests {
         brightness.record_lut("HDMI-A-1", false);
         assert_eq!(brightness.veil_dim_percent("HDMI-A-1"), 60);
         assert_eq!(brightness.revision(), after + 1);
+    }
+
+    #[test]
+    fn missing_bus_is_probed_on_a_growing_spacing_then_given_up() {
+        let t0 = Instant::now();
+        assert!(!bus_probe_due(1, t0, t0 + Duration::from_millis(1999)));
+        assert!(bus_probe_due(1, t0, t0 + Duration::from_secs(2)));
+        assert!(!bus_probe_due(2, t0, t0 + Duration::from_secs(3)));
+        assert!(bus_probe_due(2, t0, t0 + Duration::from_secs(4)));
+        assert!(bus_probe_due(4, t0, t0 + Duration::from_secs(8)));
+        assert!(!bus_probe_due(
+            BUS_MAX_ATTEMPTS,
+            t0,
+            t0 + Duration::from_secs(3600)
+        ));
+    }
+
+    #[test]
+    fn given_up_bus_keeps_the_veil_until_forgotten() {
+        let mut brightness = with_level("DP-3", 50);
+        let last_try = Instant::now();
+        brightness.buses.insert(
+            "DP-3".to_owned(),
+            Bus::Missing {
+                attempts: BUS_MAX_ATTEMPTS,
+                last_try,
+            },
+        );
+        assert_eq!(brightness.veil_dim_percent("DP-3"), 50);
+        brightness.forget("DP-3");
+        assert!(!brightness.buses.contains_key("DP-3"));
     }
 }

@@ -590,6 +590,18 @@ pub enum SystemAction {
     BatteryMenuClosed,
 }
 
+/// Overwrites a transient Wi-Fi password with zeros across its live bytes and spare capacity, then
+/// empties it. Copies made on the way to `NetworkManager` are wiped by the holder that owns them.
+pub fn wipe_secret_string(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    let capacity = bytes.capacity();
+    bytes.fill(0);
+    // Zeroes the spare capacity too; `resize` never reallocates here because len <= capacity.
+    bytes.resize(capacity, 0);
+    std::hint::black_box(&bytes);
+    bytes.clear();
+}
+
 /// Profile UUID of a `NetworkManager` connection, canonical `8-4-4-4-12` hex. Build with [`Self::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VpnConnectionUuid(String);

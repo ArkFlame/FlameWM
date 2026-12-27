@@ -2,8 +2,8 @@
 //! the animation runs. No clock read, no allocation: callers pass `Instant`s in.
 use std::time::{Duration, Instant};
 
-/// Length of one glide. Every wheel step restarts it from the displayed offset, so a burst settles this long after
-/// the last step.
+/// Length of one glide. Every wheel step restarts it from the displayed offset toward the accumulated target, so a
+/// burst settles this long after the last step.
 pub const DURATION: Duration = Duration::from_millis(70);
 /// Interval between glide frames. The ticker sleeps only while a frame is requested, so an idle terminal has none.
 pub const FRAME: Duration = Duration::from_millis(16);

@@ -33,6 +33,8 @@ pub const STATUS_FILE: &str = "status";
 const GET_PIP_URL: &str = "https://bootstrap.pypa.io/get-pip.py";
 const GET_PIP_SHA256: &str = "356e0d0de21cdc348c3394084d90939b85e4246c4d14c76aee6ca4f46646ea98";
 const GET_PIP_FILE: &str = "get-pip.py";
+/// Largest accepted `get-pip.py` download, in bytes. A generous ceiling; the pinned hash decides the rest.
+const GET_PIP_MAX_BYTES: &str = "8388608";
 const PYTHON_HINT: &str = "Install Python 3.10 or newer: sudo apt install python3 (Debian or Ubuntu), then turn speech on again.";
 
 /// How the private venv is created. `Stdlib` needs `ensurepip`; `Bootstrap` needs no root and no
@@ -264,6 +266,9 @@ fn fetch_get_pip(
         "=https",
         "--proto-redir",
         "=https",
+        // A larger reply is refused by curl before the script is read into memory.
+        "--max-filesize",
+        GET_PIP_MAX_BYTES,
         "-o",
         target.as_str(),
         GET_PIP_URL,

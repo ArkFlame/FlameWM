@@ -18,6 +18,7 @@ pub mod hot_corner;
 pub mod keyboard_move_resize;
 pub mod keyboard_tile;
 pub mod monitor;
+pub mod pointer_edge;
 pub mod resize_chrome;
 pub mod rules;
 pub mod strut;
@@ -168,43 +169,51 @@ pub fn snap_geometry(target: SnapTarget, work_area: Rect, current: Size) -> Rect
 
 #[must_use]
 pub fn apply_window_margin(tile: Rect, work_area: Rect, margin: i32) -> Rect {
-    let margin = margin.max(0);
-    if margin == 0 {
-        return tile;
+    inset_tile(tile, work_area, margin).unwrap_or(tile)
+}
+
+/// Insets `tile` by `gap`: a shared edge between two tiles keeps `gap` pixels in total (ceil on
+/// the leading side, floor on the trailing side), and an edge on the work-area border is inset by
+/// the full `gap`. `None` when the inset leaves no area. Shared by [`apply_window_margin`] and the
+/// tiling layouts so the two cannot drift apart.
+pub(crate) fn inset_tile(tile: Rect, work_area: Rect, gap: i32) -> Option<Rect> {
+    let gap = gap.max(0);
+    if gap == 0 {
+        return Some(tile);
     }
-    let leading_inner = margin - margin / 2;
-    let trailing_inner = margin / 2;
+    let leading_inner = gap - gap / 2;
+    let trailing_inner = gap / 2;
     let left = if tile.x <= work_area.x {
-        margin
+        gap
     } else {
         leading_inner
     };
     let top = if tile.y <= work_area.y {
-        margin
+        gap
     } else {
         leading_inner
     };
     let right = if tile.right() >= work_area.right() {
-        margin
+        gap
     } else {
         trailing_inner
     };
     let bottom = if tile.bottom() >= work_area.bottom() {
-        margin
+        gap
     } else {
         trailing_inner
     };
-    let width = tile.width.saturating_sub(left + right);
-    let height = tile.height.saturating_sub(top + bottom);
+    let width = tile.width.saturating_sub(left.saturating_add(right));
+    let height = tile.height.saturating_sub(top.saturating_add(bottom));
     if width < 1 || height < 1 {
-        return tile;
+        return None;
     }
-    Rect::new(
+    Some(Rect::new(
         tile.x.saturating_add(left),
         tile.y.saturating_add(top),
         width,
         height,
-    )
+    ))
 }
 
 #[cfg(test)]

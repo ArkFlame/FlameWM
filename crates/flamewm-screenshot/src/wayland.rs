@@ -167,20 +167,28 @@ struct Frame {
     y_invert: bool,
     ready: bool,
     failed: bool,
+    /// The cached `wl_buffer` this frame's copy writes into, until its `ready` or `failed`.
+    buffer: Option<ObjectId>,
 }
 
-/// Dispatch target for the connection: owns the frame under capture, the identity of the frame
-/// that may mutate it, and whether the connection is still usable. All three are cleared between
-/// captures so events queued for an earlier frame cannot leak into a later one.
+/// Releases the buffer of a copy that has ended: `ready` or `failed` is the only reliable end of
+/// use, because screencopy never promises a `wl_buffer.release`.
+fn release_buffer(busy: &mut Vec<ObjectId>, buffer: Option<ObjectId>) {
+    if let Some(buffer) = buffer {
+        busy.retain(|held| *held != buffer);
+    }
+}
+
+/// Dispatch target for the connection: the copies in flight, the buffers they write into, and
+/// whether the connection is still usable. A frame's events are applied only while it is listed,
+/// so events queued for a finished capture cannot leak into a later one.
 #[derive(Default)]
 struct Client {
-    frame: Frame,
-    active_frame: Option<ObjectId>,
+    /// In-flight copies, keyed by the id of the frame object whose events they receive.
+    frames: Vec<(ObjectId, Frame)>,
     available: bool,
-    /// The cached `wl_buffer` the compositor was asked to fill and has not finished with. Set before
-    /// `copy`, cleared on that frame's `ready` or `failed`: screencopy never promises a
-    /// `wl_buffer.release`, so the frame event is the only reliable end of use.
-    busy_buffer: Option<ObjectId>,
+    /// Cached `wl_buffer`s a copy has been issued into and has not finished with.
+    busy_buffers: Vec<ObjectId>,
     /// Refresh of the first output's `current` mode, in millihertz, as its `wl_output.mode` with the
     /// current flag reported it. `None` until such an event arrives.
     output_refresh_millihz: Option<i32>,
@@ -209,9 +217,18 @@ struct ShmSlot {
 /// Destroys the cached `wl_buffer` (if any) and forgets its busy state. The file closes on drop.
 fn retire(slot: &mut Option<ShmSlot>, client: &mut Client) {
     if let Some(old) = slot.take() {
+        let id = old.buffer.id();
+        client.busy_buffers.retain(|busy| *busy != id);
         old.buffer.destroy();
     }
-    client.busy_buffer = None;
+}
+
+/// One output whose copy reached `ready`: its index, the geometry its shm frame was written with,
+/// and the row order the compositor reported.
+struct Landed {
+    index: usize,
+    size: (u32, u32, usize),
+    y_invert: bool,
 }
 
 impl Client {
@@ -223,28 +240,37 @@ impl Client {
         }
     }
 
-    /// Prepares state for `id`; returns `false` when the session was invalidated.
+    /// Registers `id` as an in-flight copy; returns `false` when the session was invalidated.
     fn begin_capture(&mut self, id: ObjectId) -> bool {
         if !self.available {
             return false;
         }
-        self.frame = Frame::default();
-        self.active_frame = Some(id);
+        self.frames.push((id, Frame::default()));
         true
     }
 
-    fn finish_capture(&mut self) {
-        self.frame = Frame::default();
-        self.active_frame = None;
+    /// Forgets a finished copy, so its late events are ignored.
+    fn finish_capture(&mut self, id: &ObjectId) {
+        self.frames.retain(|(known, _)| known != id);
+    }
+
+    fn frame(&self, id: &ObjectId) -> Option<&Frame> {
+        self.frames
+            .iter()
+            .find(|(known, _)| known == id)
+            .map(|(_, frame)| frame)
+    }
+
+    fn frame_mut(&mut self, id: &ObjectId) -> Option<&mut Frame> {
+        self.frames
+            .iter_mut()
+            .find(|(known, _)| known == id)
+            .map(|(_, frame)| frame)
     }
 
     fn invalidate(&mut self) {
         self.available = false;
-        self.finish_capture();
-    }
-
-    fn accepts(&self, id: &ObjectId) -> bool {
-        self.active_frame.as_ref() == Some(id)
+        self.frames.clear();
     }
 }
 
@@ -267,13 +293,16 @@ pub struct Screencopy {
     shm: WlShm,
     /// Recycled RGBA buffer for region captures, handed back through [`Screencopy::recycle`].
     spare: Vec<u8>,
-    /// Shm file and buffer reused by every capture whose geometry matches.
-    slot: Option<ShmSlot>,
+    /// Scratch bands for region reads of narrow regions; see [`REGION_BAND_BYTES`].
+    band: Vec<u8>,
+    /// Per output, the shm file and buffer reused by every capture whose geometry matches. Indexed
+    /// like `outputs`, so several outputs can be in flight at once without sharing a buffer.
+    slots: Vec<Option<ShmSlot>>,
 }
 
 impl Drop for Screencopy {
     fn drop(&mut self) {
-        retire(&mut self.slot, &mut self.client);
+        self.retire_all();
     }
 }
 
@@ -405,6 +434,7 @@ impl Screencopy {
                 return Ok(None);
             }
         };
+        let slots = outputs.iter().map(|_| None).collect();
         Ok(Some(Self {
             draw_cursor: true,
             _conn: conn,
@@ -416,12 +446,13 @@ impl Screencopy {
             outputs,
             shm,
             spare: Vec::new(),
-            slot: None,
+            band: Vec::new(),
+            slots,
         }))
     }
 
-    /// Every bound output in registry order, with its logical rectangle and scale. An output whose
-    /// mode has not arrived has an empty rectangle, which the callers skip.
+    /// Every bound output in registry order, with its logical rectangle and physical mode. An output
+    /// whose mode has not arrived has an empty rectangle, which the callers skip.
     #[must_use]
     pub fn layout(&self) -> Vec<Output> {
         self.client
@@ -439,7 +470,7 @@ impl Screencopy {
                         w,
                         h,
                     },
-                    scale: state.scale,
+                    px: state.mode,
                 }
             })
             .collect()
@@ -454,42 +485,287 @@ impl Screencopy {
             .filter(|millihz| *millihz > 0)
     }
 
-    /// Every bound output in one capture each, joined into a canvas with [`outputs::compose`]. A
-    /// single output is returned as its own frame. `Ok(None)` when no output has a mode yet.
+    /// Every bound output in one capture each, issued together and joined into a canvas as each one
+    /// is read back. A single output is returned as its own frame. `Ok(None)` when no output has a
+    /// mode yet.
     fn capture_all(&mut self) -> Result<Option<Captured>, ScreencopyError> {
         let layout = self.layout();
         let Some(canvas) = outputs::canvas(&layout) else {
             return Ok(None);
         };
-        let mut parts = Vec::with_capacity(layout.len());
-        for (index, output) in layout.iter().enumerate() {
-            if output.is_empty() {
-                continue;
-            }
-            let Some(image) = self.capture_output_until(index, &AtomicBool::new(false))? else {
-                return Ok(None);
+        let indices: Vec<usize> = layout
+            .iter()
+            .enumerate()
+            .filter(|(_, output)| !output.is_empty())
+            .map(|(index, _)| index)
+            .collect();
+        let mut joiner = if indices.len() > 1 {
+            Some(outputs::Joiner::new(canvas).ok_or_else(oversized_frame)?)
+        } else {
+            None
+        };
+        let Some(copied) = self.copy_outputs(&indices, &AtomicBool::new(false))? else {
+            return Ok(None);
+        };
+        let mut single = None;
+        for part in copied {
+            let image = match self.read_landed(&part) {
+                Ok(image) => image,
+                Err(error) => return Err(self.invalidate_with(error)),
             };
+            // The shm frame is no longer needed once its pixels are in memory.
+            retire(&mut self.slots[part.index], &mut self.client);
             let grid = Grid {
-                rect: output.rect,
+                rect: layout[part.index].rect,
                 px: (image.width, image.height),
             };
-            parts.push((grid, image));
+            match joiner.as_mut() {
+                Some(joiner) => {
+                    joiner.push(grid, &image);
+                    self.recycle(image);
+                }
+                None => single = Some(Captured { grid, image }),
+            }
         }
-        if let [_] = parts.as_slice() {
-            let (grid, image) = parts.remove(0);
-            return Ok(Some(Captured { grid, image }));
+        if let Some(captured) = single {
+            return Ok(Some(captured));
         }
-        let image = outputs::compose(canvas, &parts).ok_or_else(oversized_frame)?;
-        Ok(Some(Captured {
+        Ok(joiner.map(|joiner| Captured {
             grid: canvas,
-            image,
+            image: joiner.finish(),
         }))
     }
 
-    /// Wait for compositor approval of a copy of output `index`, without reading the frame back.
-    fn probe(&mut self, index: usize) -> Result<(u32, u32), ScreencopyError> {
-        self.capture_with(&AtomicBool::new(false), index, |_, (w, h, _), _| Ok((w, h)))?
-            .ok_or_else(|| ScreencopyError::Failed("recording probe cancelled".into()))
+    /// Requests a copy of every output in `indices` before waiting for any of them, so the
+    /// compositor fills them in parallel. `Ok(None)` when `stop` ends the wait; `Err` clears the
+    /// session. Each copy is left in its output's cached shm buffer, ready to be read.
+    fn copy_outputs(
+        &mut self,
+        indices: &[usize],
+        stop: &AtomicBool,
+    ) -> Result<Option<Vec<Landed>>, ScreencopyError> {
+        if !self.client.available {
+            return Err(invalidated());
+        }
+        let mut frames = Vec::with_capacity(indices.len());
+        let outcome = self.run_copies(indices, stop, &mut frames);
+        for frame in frames {
+            let id = frame.id();
+            frame.destroy();
+            self.client.finish_capture(&id);
+        }
+        match outcome {
+            Ok(landed) => Ok(landed),
+            Err(error) => Err(self.invalidate_with(error)),
+        }
+    }
+
+    fn run_copies(
+        &mut self,
+        indices: &[usize],
+        stop: &AtomicBool,
+        frames: &mut Vec<ZwlrScreencopyFrameV1>,
+    ) -> Result<Option<Vec<Landed>>, ScreencopyError> {
+        for &index in indices {
+            let Some(output) = self.outputs.get(index) else {
+                return Err(ScreencopyError::Failed("no such output".into()));
+            };
+            let frame =
+                self.manager
+                    .capture_output(i32::from(self.draw_cursor), output, &self.qh, ());
+            let id = frame.id();
+            frames.push(frame);
+            if !self.client.begin_capture(id) {
+                return Err(invalidated());
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // A copy must target a buffer of the format its frame announced, so every format is awaited
+        // before the first copy is issued.
+        for frame in frames.iter() {
+            if !self.await_format(frame, stop, deadline)? {
+                return Ok(None);
+            }
+        }
+        let mut landed = Vec::with_capacity(indices.len());
+        for (&index, frame) in indices.iter().zip(frames.iter()) {
+            let size = self.issue_copy(index, frame)?;
+            landed.push(Landed {
+                index,
+                size,
+                y_invert: false,
+            });
+        }
+        for frame in frames.iter() {
+            if !self.await_ready(&frame.id(), stop, deadline)? {
+                return Ok(None);
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        for (part, frame) in landed.iter_mut().zip(frames.iter()) {
+            part.y_invert = self
+                .client
+                .frame(&frame.id())
+                .is_some_and(|state| state.y_invert);
+        }
+        Ok(Some(landed))
+    }
+
+    /// Dispatches until the compositor has announced a usable buffer format for `frame`. `Ok(false)`
+    /// when `stop` ends the wait first.
+    fn await_format(
+        &mut self,
+        frame: &ZwlrScreencopyFrameV1,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<bool, ScreencopyError> {
+        let id = frame.id();
+        loop {
+            let Some(state) = self.client.frame(&id) else {
+                return Err(ScreencopyError::Failed("screencopy frame lost".into()));
+            };
+            if state.failed {
+                return Err(ScreencopyError::Refused(
+                    "compositor refused the capture".into(),
+                ));
+            }
+            // Every announced format was unusable. Report once instead of spinning forever. On v3+
+            // wait for buffer_done so a multi-format offer cannot fail on its first, unusable entry;
+            // v1/v2 send exactly one buffer event and never send buffer_done.
+            if state.format.is_none()
+                && (state.buffer_done || (frame.version() < 3 && state.buffer_seen))
+            {
+                return Err(ScreencopyError::Failed(
+                    "unsupported compositor buffer format".into(),
+                ));
+            }
+            if state.format.is_some() && (state.buffer_done || frame.version() < 3) {
+                return Ok(true);
+            }
+            if !dispatch_until(&mut self.queue, &mut self.client, stop, deadline)? {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Points the copy of `frame` at output `index`'s cached shm buffer, created or replaced for the
+    /// announced format. Returns the frame's size and byte length.
+    fn issue_copy(
+        &mut self,
+        index: usize,
+        frame: &ZwlrScreencopyFrameV1,
+    ) -> Result<(u32, u32, usize), ScreencopyError> {
+        let id = frame.id();
+        let Some((width, height, stride, format)) = self.client.frame(&id).and_then(|s| s.format)
+        else {
+            return Err(ScreencopyError::Failed("no buffer announced".into()));
+        };
+        let len = frame_len(width, height, stride)?;
+        let key = SlotKey {
+            width,
+            height,
+            stride,
+            format,
+            len,
+        };
+        // The compositor rewrites every byte of the frame on each copy, so a matching slot needs no
+        // clearing. It is reused only when the compositor has released its buffer; otherwise it is
+        // replaced, which costs the old allocation but never shows stale pixels.
+        let reusable = self.slots[index].as_ref().is_some_and(|cached| {
+            cached.key == key && !self.client.busy_buffers.contains(&cached.buffer.id())
+        });
+        if !reusable {
+            retire(&mut self.slots[index], &mut self.client);
+            let file = temp_file(len as u64).map_err(ScreencopyError::Failed)?;
+            let pool: WlShmPool = self.shm.create_pool(file.as_fd(), len as i32, &self.qh, ());
+            let buffer: WlBuffer = pool.create_buffer(
+                0,
+                width as i32,
+                height as i32,
+                stride as i32,
+                format,
+                &self.qh,
+                (),
+            );
+            pool.destroy();
+            self.slots[index] = Some(ShmSlot { key, file, buffer });
+        }
+        let Some(cached) = self.slots[index].as_ref() else {
+            return Err(ScreencopyError::Failed("shm slot missing".into()));
+        };
+        let buffer_id = cached.buffer.id();
+        self.client.busy_buffers.push(buffer_id.clone());
+        if let Some(state) = self.client.frame_mut(&id) {
+            state.buffer = Some(buffer_id);
+        }
+        frame.copy(&cached.buffer);
+        Ok((width, height, len))
+    }
+
+    /// Dispatches until the copy of `id` is ready. `Ok(false)` when `stop` ends the wait first.
+    fn await_ready(
+        &mut self,
+        id: &ObjectId,
+        stop: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<bool, ScreencopyError> {
+        loop {
+            match self.client.frame(id) {
+                Some(state) if state.failed => {
+                    return Err(ScreencopyError::Refused(
+                        "compositor failed the copy".into(),
+                    ));
+                }
+                Some(state) if state.ready => return Ok(true),
+                Some(_) => {}
+                None => return Err(ScreencopyError::Failed("screencopy frame lost".into())),
+            }
+            if !dispatch_until(&mut self.queue, &mut self.client, stop, deadline)? {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Reads one copied output out of its shm slot as RGBA, reusing the spare allocation.
+    fn read_landed(&mut self, part: &Landed) -> Result<Image, ScreencopyError> {
+        let Some(slot) = self.slots[part.index].as_ref() else {
+            return Err(ScreencopyError::Failed("shm slot missing".into()));
+        };
+        let (width, height, len) = part.size;
+        let mut raw = std::mem::take(&mut self.spare);
+        raw.resize(len, 0);
+        slot.file
+            .read_exact_at(&mut raw, 0)
+            .map_err(|e| ScreencopyError::Failed(format!("read capture: {e}")))?;
+        if !xrgb_to_rgba_in_place(&mut raw, width, height, part.y_invert) {
+            return Err(ScreencopyError::Failed("capture size mismatch".into()));
+        }
+        Ok(Image {
+            width,
+            height,
+            rgba: raw,
+            captured_at: Instant::now(),
+        })
+    }
+
+    /// Destroys every cached shm buffer and frees the region band scratch. Called when the session is
+    /// dropped or invalidated, and before an overlay opens on the same connection.
+    fn retire_all(&mut self) {
+        for slot in &mut self.slots {
+            retire(slot, &mut self.client);
+        }
+        self.band = Vec::new();
+    }
+
+    /// Clears the session after a broken capture: the error is returned, and later calls report the
+    /// session as invalidated instead of reusing state the compositor may still be writing into.
+    fn invalidate_with(&mut self, error: ScreencopyError) -> ScreencopyError {
+        self.client.invalidate();
+        self.retire_all();
+        eprintln!("flamewm-screenshot: screencopy failed ({error}); clearing session");
+        error
     }
 
     /// Captures output `index` as one frame, cancellable through `stop`.
@@ -549,6 +825,7 @@ impl Screencopy {
         // the session usable, so keep it in a cell and restore the unconsumed
         // buffer afterwards instead of dropping it with the closure.
         let spare = std::cell::RefCell::new(std::mem::take(&mut self.spare));
+        let band = std::cell::RefCell::new(std::mem::take(&mut self.band));
         let result = self.capture_with(stop, index, |file, (width, height, _), y_invert| {
             if (width, height) != expected {
                 return Ok(Err(
@@ -560,7 +837,8 @@ impl Screencopy {
                     "recording region is outside the screencopy output".into()
                 ));
             }
-            read_region_with(
+            let mut scratch = std::mem::take(&mut *band.borrow_mut());
+            let read = read_region_with(
                 |dst, offset| {
                     file.read_exact_at(dst, offset)
                         .map_err(|e| ScreencopyError::Failed(format!("read capture: {e}")))
@@ -569,10 +847,13 @@ impl Screencopy {
                 rect,
                 std::mem::take(&mut *spare.borrow_mut()),
                 y_invert,
-            )
-            .map(Ok)
+                &mut scratch,
+            );
+            *band.borrow_mut() = scratch;
+            read.map(Ok)
         });
         keep_larger(&mut self.spare, spare.into_inner());
+        self.band = band.into_inner();
         result
     }
 
@@ -615,42 +896,26 @@ impl Screencopy {
         keep_larger(&mut self.spare, image.rgba);
     }
 
+    /// One copy of output `index`, read back through `readback` once the compositor has it.
     fn capture_with<T>(
         &mut self,
         stop: &AtomicBool,
         index: usize,
         readback: impl FnOnce(&File, (u32, u32, usize), bool) -> Result<T, ScreencopyError>,
     ) -> Result<Option<T>, ScreencopyError> {
-        if !self.client.available {
-            return Err(ScreencopyError::Failed(
-                "screencopy session was invalidated by an earlier error".into(),
-            ));
-        }
-        let Some(output) = self.outputs.get(index) else {
-            return Err(ScreencopyError::Failed("no such output".into()));
+        let Some(part) = self
+            .copy_outputs(&[index], stop)?
+            .and_then(|mut copied| copied.pop())
+        else {
+            return Ok(None);
         };
-        let frame = self
-            .manager
-            .capture_output(i32::from(self.draw_cursor), output, &self.qh, ());
-        if !self.client.begin_capture(frame.id()) {
-            return Err(ScreencopyError::Failed(
-                "screencopy session was invalidated by an earlier error".into(),
-            ));
-        }
-        let image = self.receive(&frame, stop, readback);
-        frame.destroy();
-        match image {
-            Ok(image) => {
-                self.client.finish_capture();
-                Ok(image)
-            }
-            Err(error) => {
-                self.client.invalidate();
-                retire(&mut self.slot, &mut self.client);
-                eprintln!("flamewm-screenshot: screencopy failed ({error}); clearing session");
-                Err(error)
-            }
-        }
+        let Some(slot) = self.slots[index].as_ref() else {
+            return Err(ScreencopyError::Failed("shm slot missing".into()));
+        };
+        let result = readback(&slot.file, part.size, part.y_invert);
+        result
+            .map(Some)
+            .map_err(|error| self.invalidate_with(error))
     }
 
     /// False after an error cleared the connection's protocol state.
@@ -685,6 +950,10 @@ fn no_output() -> ScreencopyError {
     ScreencopyError::Failed("no output holds the capture target".into())
 }
 
+fn invalidated() -> ScreencopyError {
+    ScreencopyError::Failed("screencopy session was invalidated by an earlier error".into())
+}
+
 fn oversized_frame() -> ScreencopyError {
     ScreencopyError::Failed("desktop capture exceeds the raw-frame size limit".into())
 }
@@ -702,6 +971,26 @@ pub fn capture_desktop(cursor: bool) -> Result<Option<Captured>, ScreencopyError
         }
         None => Ok(None),
     }
+}
+
+/// [`capture_desktop`], then `then` on the same connection while the session is still open. An overlay
+/// run there needs no connection of its own. `Ok(None)` means the Wayland path is not available, and
+/// `then` does not run.
+pub fn capture_desktop_then<R>(
+    cursor: bool,
+    then: impl FnOnce(&Connection, &Captured) -> R,
+) -> Result<Option<(Captured, R)>, ScreencopyError> {
+    let Some(mut session) = Screencopy::connect().map_err(ScreencopyError::Failed)? else {
+        return Ok(None);
+    };
+    session.draw_cursor = cursor;
+    let Some(desktop) = session.capture_all()? else {
+        return Ok(None);
+    };
+    // The overlay needs only the connection: release the shared-memory buffers before it opens.
+    session.retire_all();
+    let result = then(&session._conn, &desktop);
+    Ok(Some((desktop, result)))
 }
 
 /// [`capture_desktop`] as a plain frame, for callers that only need the pixels.
@@ -748,20 +1037,33 @@ pub fn probe_region(region: Rect) -> Result<Option<Probe>, ScreencopyError> {
         return Ok(None);
     };
     let layout = session.layout();
-    let mut touched = Vec::new();
-    for (index, output) in layout.iter().enumerate() {
-        if output.is_empty() || output.rect.intersect(region).is_none() {
-            continue;
-        }
-        let size = session.probe(index)?;
-        touched.push((
-            index,
-            Grid {
-                rect: output.rect,
-                px: size,
-            },
-        ));
+    let indices: Vec<usize> = layout
+        .iter()
+        .enumerate()
+        .filter(|(_, output)| !output.is_empty() && output.rect.intersect(region).is_some())
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() {
+        return Err(no_output());
     }
+    // Every touched output is approved before any is awaited. The copies stay in their shm buffers,
+    // which the recording's first frames then reuse.
+    let copied = session
+        .copy_outputs(&indices, &AtomicBool::new(false))?
+        .ok_or_else(|| ScreencopyError::Failed("recording probe cancelled".into()))?;
+    let touched: Vec<(usize, Grid)> = copied
+        .iter()
+        .map(|part| {
+            let (width, height, _) = part.size;
+            (
+                part.index,
+                Grid {
+                    rect: layout[part.index].rect,
+                    px: (width, height),
+                },
+            )
+        })
+        .collect();
     let grid = match touched.as_slice() {
         [] => return Err(no_output()),
         [(_, only)] => *only,
@@ -825,106 +1127,6 @@ where
     }
 }
 
-impl Screencopy {
-    /// Drives one capture: announces the buffer, copies into a shm file, waits for `ready`.
-    fn receive<T>(
-        &mut self,
-        frame: &ZwlrScreencopyFrameV1,
-        stop: &AtomicBool,
-        readback: impl FnOnce(&File, (u32, u32, usize), bool) -> Result<T, ScreencopyError>,
-    ) -> Result<Option<T>, ScreencopyError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if !dispatch_until(&mut self.queue, &mut self.client, stop, deadline)? {
-                return Ok(None);
-            }
-            if self.client.frame.failed {
-                return Err(ScreencopyError::Refused(
-                    "compositor refused the capture".into(),
-                ));
-            }
-            // Every announced format was unusable. Report once instead of spinning forever. On v3+
-            // wait for buffer_done so a multi-format offer cannot fail on its first, unusable entry;
-            // v1/v2 send exactly one buffer event and never send buffer_done.
-            if self.client.frame.format.is_none()
-                && (self.client.frame.buffer_done
-                    || (frame.version() < 3 && self.client.frame.buffer_seen))
-            {
-                return Err(ScreencopyError::Failed(
-                    "unsupported compositor buffer format".into(),
-                ));
-            }
-            let announced = self.client.frame.format.is_some()
-                && (self.client.frame.buffer_done || frame.version() < 3);
-            if announced {
-                break;
-            }
-        }
-        let (width, height, stride, format) = self
-            .client
-            .frame
-            .format
-            .ok_or_else(|| ScreencopyError::Failed("no buffer announced".into()))?;
-        let len = frame_len(width, height, stride)?;
-        let key = SlotKey {
-            width,
-            height,
-            stride,
-            format,
-            len,
-        };
-        // The compositor rewrites every byte of the frame on each copy, so a matching slot needs no
-        // clearing. It is reused only when the compositor has released its buffer; otherwise it is
-        // replaced, which costs the old allocation but never shows stale pixels.
-        let reusable = self.slot.as_ref().is_some_and(|cached| {
-            cached.key == key && self.client.busy_buffer != Some(cached.buffer.id())
-        });
-        if !reusable {
-            retire(&mut self.slot, &mut self.client);
-            let file = temp_file(len as u64).map_err(ScreencopyError::Failed)?;
-            let pool: WlShmPool = self.shm.create_pool(file.as_fd(), len as i32, &self.qh, ());
-            let buffer: WlBuffer = pool.create_buffer(
-                0,
-                width as i32,
-                height as i32,
-                stride as i32,
-                format,
-                &self.qh,
-                (),
-            );
-            pool.destroy();
-            self.slot = Some(ShmSlot { key, file, buffer });
-        }
-        let cached = self
-            .slot
-            .as_ref()
-            .ok_or_else(|| ScreencopyError::Failed("shm slot missing".into()))?;
-        self.client.busy_buffer = Some(cached.buffer.id());
-        frame.copy(&cached.buffer);
-        (|| {
-            while !self.client.frame.ready && !self.client.frame.failed {
-                if !dispatch_until(&mut self.queue, &mut self.client, stop, deadline)? {
-                    return Ok(None);
-                }
-            }
-            if self.client.frame.failed {
-                return Err(ScreencopyError::Refused(
-                    "compositor failed the copy".into(),
-                ));
-            }
-            if stop.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            readback(
-                &cached.file,
-                (width, height, len),
-                self.client.frame.y_invert,
-            )
-            .map(Some)
-        })()
-    }
-}
-
 fn frame_len(width: u32, height: u32, stride: u32) -> Result<usize, ScreencopyError> {
     if width == 0 || height == 0 || width.checked_mul(4) != Some(stride) {
         return Err(ScreencopyError::Failed(
@@ -948,14 +1150,22 @@ fn region_row_offset(stride: usize, height: u32, x: u32, y: u32, row: u32, y_inv
     source * stride as u64 + u64::from(x) * BPP as u64
 }
 
+/// Largest byte range read in one call for a region narrower than its frame. Rows of such a region
+/// are not adjacent in the frame, so one read covers a band of rows including the bytes between
+/// them; the band buffer is kept in the session and dropped by [`Screencopy::retire_all`].
+const REGION_BAND_BYTES: usize = 1 << 20;
+
 /// Reads the `rect` rows of an `Xrgb8888` frame through `read_at` (offset, destination) and converts
 /// them to RGBA in `buf`. The result equals `crop` of the whole-frame conversion, byte for byte.
+/// `band` is scratch space for narrow regions, reused across calls and never larger than
+/// [`REGION_BAND_BYTES`] unless one frame row is.
 fn read_region_with(
     mut read_at: impl FnMut(&mut [u8], u64) -> Result<(), ScreencopyError>,
     (width, height): (u32, u32),
     rect: Rect,
     mut buf: Vec<u8>,
     y_invert: bool,
+    band: &mut Vec<u8>,
 ) -> Result<Image, ScreencopyError> {
     let stride = width as usize * BPP;
     let row_bytes = rect.w as usize * BPP;
@@ -983,11 +1193,29 @@ fn read_region_with(
             }
         }
     } else {
-        for row in 0..rect.h {
-            let offset =
-                region_row_offset(stride, height, rect.x as u32, rect.y as u32, row, y_invert);
-            let at = row as usize * row_bytes;
-            read_at(&mut buf[at..at + row_bytes], offset)?;
+        // Consecutive rows sit `stride` bytes apart in the frame (in either row order), so a band of
+        // `rows` rows is one range of `(rows - 1) * stride + row_bytes` bytes. Its gaps are read and
+        // discarded, which costs less than one syscall per row.
+        let rows_per_band = ((REGION_BAND_BYTES.saturating_sub(row_bytes) / stride) + 1)
+            .min(rect.h as usize)
+            .max(1) as u32;
+        let offset_of = |row: u32| {
+            region_row_offset(stride, height, rect.x as u32, rect.y as u32, row, y_invert)
+        };
+        let mut first = 0;
+        while first < rect.h {
+            let rows = rows_per_band.min(rect.h - first);
+            let last = first + rows - 1;
+            let start = offset_of(first).min(offset_of(last));
+            let span = (rows as usize - 1) * stride + row_bytes;
+            band.resize(span, 0);
+            read_at(band.as_mut_slice(), start)?;
+            for row in first..=last {
+                let within = (offset_of(row) - start) as usize;
+                let at = row as usize * row_bytes;
+                buf[at..at + row_bytes].copy_from_slice(&band[within..within + row_bytes]);
+            }
+            first += rows;
         }
     }
     for pixel in buf.as_chunks_mut::<BPP>().0.iter_mut() {
@@ -1098,12 +1326,19 @@ fn dispatch_until(
 }
 
 /// A temporary file for the shm pool, unlinked at once: it lives while the descriptors do.
+/// Prefers `/dev/shm` (RAM-backed, as the X11 capture segment does): a `/tmp` on disk would
+/// write every full-frame copy out to storage.
 pub(crate) fn temp_file(size: u64) -> Result<std::fs::File, String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("flamewm-shm-{}-{nanos}", std::process::id()));
+    let dir = if Path::new("/dev/shm").is_dir() {
+        PathBuf::from("/dev/shm")
+    } else {
+        std::env::temp_dir()
+    };
+    let path = dir.join(format!("flamewm-shm-{}-{nanos}", std::process::id()));
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1263,9 +1498,10 @@ impl Dispatch<WlBuffer, ()> for Client {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Only the release of the buffer we last copied into frees it for reuse.
-        if matches!(event, wl_buffer::Event::Release) && state.busy_buffer == Some(proxy.id()) {
-            state.busy_buffer = None;
+        // A release frees that buffer for reuse. It is only a hint: `ready` and `failed` end use too.
+        if matches!(event, wl_buffer::Event::Release) {
+            let id = proxy.id();
+            state.busy_buffers.retain(|busy| *busy != id);
         }
     }
 }
@@ -1280,11 +1516,16 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         use zwlr_screencopy_frame_v1::Event;
-        // Late events from a previous capture must not mutate the current frame.
-        if !state.accepts(&proxy.id()) {
+        // Events for a copy that is no longer registered (a finished or earlier capture) are ignored.
+        let id = proxy.id();
+        let Client {
+            frames,
+            busy_buffers,
+            ..
+        } = state;
+        let Some((_, frame)) = frames.iter_mut().find(|(known, _)| *known == id) else {
             return;
-        }
-        let frame = &mut state.frame;
+        };
         match event {
             Event::Buffer {
                 format,
@@ -1303,11 +1544,11 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for Client {
             } => frame.y_invert = flags.contains(zwlr_screencopy_frame_v1::Flags::YInvert),
             Event::Ready { .. } => {
                 frame.ready = true;
-                state.busy_buffer = None;
+                release_buffer(busy_buffers, frame.buffer.take());
             }
             Event::Failed => {
                 frame.failed = true;
-                state.busy_buffer = None;
+                release_buffer(busy_buffers, frame.buffer.take());
             }
             _ => {}
         }
@@ -1436,6 +1677,7 @@ mod tests {
             },
         ];
         let mut spare = vec![0xee; 200];
+        let mut band = Vec::new();
         for y_invert in [false, true] {
             let full = Image {
                 width,
@@ -1455,6 +1697,7 @@ mod tests {
                     rect,
                     std::mem::take(&mut spare),
                     y_invert,
+                    &mut band,
                 )
                 .unwrap();
                 assert_eq!((read.width, read.height), (expected.width, expected.height));
@@ -1465,30 +1708,25 @@ mod tests {
     }
 
     #[test]
-    fn region_reads_batch_only_contiguous_rows() {
+    fn region_reads_group_rows_into_one_band() {
         let frame: Vec<u8> = (0..80).collect();
         for y_invert in [false, true] {
-            for (rect, expected_reads) in [
-                (
-                    Rect {
-                        x: 0,
-                        y: 1,
-                        w: 5,
-                        h: 2,
-                    },
-                    1,
-                ),
-                (
-                    Rect {
-                        x: 1,
-                        y: 1,
-                        w: 3,
-                        h: 2,
-                    },
-                    2,
-                ),
+            for rect in [
+                Rect {
+                    x: 0,
+                    y: 1,
+                    w: 5,
+                    h: 2,
+                },
+                Rect {
+                    x: 1,
+                    y: 1,
+                    w: 3,
+                    h: 2,
+                },
             ] {
                 let mut reads = 0;
+                let mut band = Vec::new();
                 let image = read_region_with(
                     |dst, offset| {
                         reads += 1;
@@ -1500,6 +1738,7 @@ mod tests {
                     rect,
                     Vec::new(),
                     y_invert,
+                    &mut band,
                 )
                 .unwrap();
                 let expected = Image {
@@ -1510,9 +1749,54 @@ mod tests {
                 }
                 .crop(rect)
                 .unwrap();
-                assert_eq!(reads, expected_reads);
+                assert_eq!(reads, 1);
                 assert_eq!(image.rgba, expected.rgba);
             }
+        }
+    }
+
+    #[test]
+    fn region_reads_split_rows_into_bands_under_the_cap() {
+        // Rows of 279,996 bytes, 280,000 apart: a band fits three rows under the 1 MiB cap.
+        let (width, height) = (70_000u32, 8u32);
+        let stride = width as usize * BPP;
+        let frame: Vec<u8> = (0..stride * height as usize)
+            .map(|i| (i * 31 % 253) as u8)
+            .collect();
+        let rect = Rect {
+            x: 1,
+            y: 0,
+            w: 69_999,
+            h: height,
+        };
+        for y_invert in [false, true] {
+            let mut reads = 0;
+            let mut band = Vec::new();
+            let image = read_region_with(
+                |dst, offset| {
+                    reads += 1;
+                    let start = offset as usize;
+                    dst.copy_from_slice(&frame[start..start + dst.len()]);
+                    Ok(())
+                },
+                (width, height),
+                rect,
+                Vec::new(),
+                y_invert,
+                &mut band,
+            )
+            .unwrap();
+            let expected = Image {
+                width,
+                height,
+                rgba: xrgb_to_rgba(&frame, width, height, y_invert).unwrap(),
+                captured_at: Instant::now(),
+            }
+            .crop(rect)
+            .unwrap();
+            assert_eq!(image.rgba, expected.rgba, "invert={y_invert}");
+            assert_eq!(reads, 3);
+            assert!(band.len() <= REGION_BAND_BYTES);
         }
     }
 
@@ -1600,40 +1884,38 @@ mod tests {
     }
 
     #[test]
-    fn reuse_clears_stale_frame_state_before_the_next_capture() {
+    fn a_finished_copy_is_forgotten_and_the_next_one_starts_clean() {
         let mut client = Client::connected();
         let id = ObjectId::null();
         assert!(client.begin_capture(id.clone()));
-        assert!(client.accepts(&id));
-        client.frame = Frame {
-            format: Some((4, 4, 16, Format::Xrgb8888)),
-            buffer_seen: true,
-            buffer_done: true,
-            y_invert: true,
-            ready: true,
-            failed: false,
-        };
-        client.finish_capture();
-        assert!(!client.accepts(&id));
-        assert!(client.begin_capture(id));
-        assert_eq!(client.frame.format, None);
-        assert!(!client.frame.buffer_seen);
-        assert!(!client.frame.buffer_done);
-        assert!(!client.frame.y_invert);
-        assert!(!client.frame.ready);
-        assert!(!client.frame.failed);
+        let state = client.frame_mut(&id).expect("registered copy");
+        state.format = Some((4, 4, 16, Format::Xrgb8888));
+        state.buffer_seen = true;
+        state.buffer_done = true;
+        state.y_invert = true;
+        state.ready = true;
+        client.finish_capture(&id);
+        assert!(client.frame(&id).is_none());
+        assert!(client.begin_capture(id.clone()));
+        let fresh = client.frame(&id).expect("registered copy");
+        assert_eq!(fresh.format, None);
+        assert!(!fresh.buffer_seen);
+        assert!(!fresh.buffer_done);
+        assert!(!fresh.y_invert);
+        assert!(!fresh.ready);
+        assert!(!fresh.failed);
+        assert!(fresh.buffer.is_none());
     }
 
     #[test]
-    fn invalidation_blocks_later_captures_and_clears_frame_state() {
+    fn invalidation_blocks_later_captures_and_forgets_copies_in_flight() {
         let mut client = Client::connected();
         let id = ObjectId::null();
         assert!(client.begin_capture(id.clone()));
-        client.frame.ready = true;
+        client.frame_mut(&id).expect("registered copy").ready = true;
         client.invalidate();
         assert!(!client.available);
-        assert!(!client.accepts(&id));
-        assert!(!client.frame.ready);
+        assert!(client.frame(&id).is_none());
         assert!(!client.begin_capture(id));
     }
 

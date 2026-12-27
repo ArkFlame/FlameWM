@@ -24,12 +24,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
         &self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
-        let current = self
-            .text_setting("renderBackend")
-            .unwrap_or_else(|_| "cpu".to_owned());
+        // An unreadable setting must not borrow CPU's description: the option row stays unhighlighted
+        // (see `sync_option_setting`), so the note says the same thing.
+        let status = match self.text_setting("renderBackend") {
+            Ok(current) => status_text(&current),
+            Err(_) => "Unavailable".to_owned(),
+        };
+        // The status always describes the stored backend. A GPU check line, if any, is appended,
+        // so an old check never replaces the description of a backend chosen since.
         let note = match &self.render_probe {
-            Some(probe) => probe.clone(),
-            None => status_text(&current),
+            Some(probe) => format!("{status} {probe}"),
+            None => status,
         };
         optional_text(document, "render-backend-note", note);
         self.sync_option_setting(document, "renderBackend", RENDER_BACKEND_OPTIONS)
@@ -45,7 +50,7 @@ const MAX_PROBE_BYTES: usize = 64 * 1024;
 pub(crate) fn run_probe_child() -> String {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let sibling = std::env::current_exe()
         .ok()
@@ -82,25 +87,20 @@ pub(crate) fn run_probe_child() -> String {
             String::from_utf8(bytes).unwrap_or_default()
         })
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
     // Exponential backoff from 5 ms to 50 ms: a fast probe exits quickly, a slow one is polled cheaply.
-    let mut pause = Duration::from_millis(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(reader) = reader.take() {
-                    let _ = reader.join();
-                }
-                return "GPU check: timed out after 10 s".to_owned();
-            }
+    let exited = flamewm_api::child_wait::wait_until(
+        &mut child,
+        Duration::from_secs(10),
+        Duration::from_millis(5),
+        Duration::from_millis(50),
+    );
+    if !matches!(exited, Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(reader) = reader.take() {
+            let _ = reader.join();
         }
+        return "GPU check: timed out after 10 s".to_owned();
     }
     let out = reader.map_or_else(String::new, |reader| reader.join().unwrap_or_default());
     format!("GPU check: {}", out.trim())

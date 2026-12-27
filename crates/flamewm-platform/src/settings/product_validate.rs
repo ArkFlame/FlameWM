@@ -49,6 +49,7 @@ impl ProductSettings {
                 }
             }};
         }
+        clamp!(desktop_edge_delay_ms, self.desktop_edge_delay_ms.min(1000));
         clamp!(window_outline_opacity, self.window_outline_opacity.min(100));
         clamp!(window_outline_width, self.window_outline_width.clamp(1, 4));
         clamp!(
@@ -355,6 +356,9 @@ impl ProductSettings {
         if !(4..=64).contains(&self.edge_snap_threshold_px) {
             return invalid("edgeSnap.thresholdPx must be 4..64");
         }
+        if self.desktop_edge_delay_ms > 1000 {
+            return invalid("desktopEdge.delayMs must be 0..1000");
+        }
         if self.window_margin > 32 {
             return invalid("windowMargin must be 0..32");
         }
@@ -520,12 +524,19 @@ impl ProductSettings {
             }
         }
         for key in self.unknown_keys.keys() {
-            if is_stable_key(key) {
+            if is_stable_key(key) && !is_unknown_hotkey_key(key) {
                 return invalid("unknown key duplicates stable key");
             }
         }
         Ok(())
     }
+}
+
+/// A `hotkey.<action>` key whose action this build does not know. Parsing keeps it as an unknown
+/// key so a save writes it back; a known action in `unknown_keys` is still a duplicate.
+fn is_unknown_hotkey_key(key: &str) -> bool {
+    key.strip_prefix("hotkey.")
+        .is_some_and(|action| !KNOWN_HOTKEYS.contains(&action))
 }
 
 #[cfg(test)]

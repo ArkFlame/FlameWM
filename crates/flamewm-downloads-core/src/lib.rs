@@ -6,6 +6,9 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustix::fs::{Mode, OFlags};
 
 /// Exact text of the one-time notice shown after the first real move.
 pub const NOTICE_TEXT: &str = "FlameWM organizes your downloads automatically into category folders. You can disable this in the settings.";
@@ -193,7 +196,9 @@ pub fn downloads_dir(home: &Path, user_dirs: Option<&str>) -> PathBuf {
         // `$HOME/../x` would leave home; only plain descendants are accepted, else fall back.
         let home_suffix = value
             .strip_prefix("$HOME")
-            .or_else(|| value.strip_prefix("${HOME}"));
+            .or_else(|| value.strip_prefix("${HOME}"))
+            // `$HOMEDIR` is not `$HOME` followed by `DIR`: only an empty tail or a `/` may follow.
+            .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'));
         if let Some(suffix) = home_suffix {
             let suffix = suffix.trim_start_matches('/');
             let relative = Path::new(suffix).components().all(|part| {
@@ -252,11 +257,18 @@ const MAX_NOTICE_BYTES: u64 = 4 * 1024;
 #[must_use]
 pub fn load_notice(path: &Path) -> NoticeLatch {
     let read = || -> io::Result<String> {
-        // A planted FIFO or device would block `open` forever on the UI thread; only regular files.
-        if !fs::metadata(path)?.is_file() {
+        // A planted FIFO or device would block a plain `open` forever on the UI thread. O_NONBLOCK
+        // makes that open return at once, and the regular-file test runs on the descriptor it opened,
+        // so no check-then-open window exists.
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let file = File::from(fd);
+        if !file.metadata()?.is_file() {
             return Err(io::Error::other("notice latch is not a regular file"));
         }
-        let file = File::open(path)?;
         if file.metadata()?.len() > MAX_NOTICE_BYTES {
             return Err(io::Error::other("notice latch too large"));
         }
@@ -305,6 +317,7 @@ pub fn persist_notice(path: &Path, latch: NoticeLatch) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 enum RenameFailure {
     Exists,
     /// The rename or link cannot succeed, so the bytes must be copied (cross-device, or a
@@ -364,11 +377,21 @@ fn move_by_link(from: &Path, to: &Path, mode: CopyMode) -> Result<(), RenameFail
             )));
         }
     }
-    fs::remove_file(from).map_err(|error| {
-        // `to` is a second name for the same inode, so removing it leaves the source data intact.
-        let _ = fs::remove_file(to);
-        RenameFailure::Failed(error)
-    })
+    unlink_source(from, to)
+}
+
+/// Unlinks the source once its new name `to` exists. A source that another actor already removed
+/// leaves `to` as the only copy, so it is kept. Any other failure removes `to` again, which leaves
+/// the source data intact: `to` is a second name for the same inode (or a finished copy).
+fn unlink_source(from: &Path, to: &Path) -> Result<(), RenameFailure> {
+    match fs::remove_file(from) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            let _ = fs::remove_file(to);
+            Err(RenameFailure::Failed(error))
+        }
+    }
 }
 
 /// No-replace move without hard links: `to` is created exclusively (an existing name is never
@@ -402,10 +425,7 @@ fn move_by_exclusive_copy(from: &Path, to: &Path) -> Result<(), RenameFailure> {
         let _ = fs::remove_file(to);
         return Err(RenameFailure::Failed(error));
     }
-    fs::remove_file(from).map_err(|error| {
-        let _ = fs::remove_file(to);
-        RenameFailure::Failed(error)
-    })
+    unlink_source(from, to)
 }
 
 /// `fs::copy` replacement that never follows a planted entry at `to`: any existing name is removed
@@ -436,20 +456,21 @@ fn copy_exclusive(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Cross-device fallback: copy to a hidden partial beside the target, fsync, publish with
 /// no-replace, then remove the source. The source survives any failure before its removal.
-fn copy_then_commit(
-    source: &Path,
-    folder: &Path,
-    target_name: &str,
-    target: &Path,
-) -> Result<(), RenameFailure> {
-    let partial = folder.join(format!(".{target_name}.flamewm-partial"));
+fn copy_then_commit(source: &Path, folder: &Path, target: &Path) -> Result<(), RenameFailure> {
+    static PARTIAL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    // A fixed-length hidden name: a 255-byte download name plus a suffix would exceed NAME_MAX.
+    let sequence = PARTIAL_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let partial = folder.join(format!(
+        ".flamewm-{}-{sequence}.partial",
+        std::process::id()
+    ));
     let copied = copy_exclusive(source, &partial).and_then(|()| File::open(&partial)?.sync_all());
     if let Err(error) = copied {
         let _ = fs::remove_file(&partial);
         return Err(RenameFailure::Failed(error));
     }
     match rename_no_replace(&partial, target, CopyMode::Allowed) {
-        Ok(()) => fs::remove_file(source).map_err(RenameFailure::Failed),
+        Ok(()) => unlink_source(source, target),
         Err(failure) => {
             let _ = fs::remove_file(&partial);
             Err(failure)
@@ -487,6 +508,31 @@ pub fn move_into_category(dir: &Path, name: &str, category: Category) -> io::Res
     }
 }
 
+/// Makes sure `folder` is a real directory (not a symlink or file), creating it when missing.
+/// Another mover may create it between the stat and the `mkdir`, so `AlreadyExists` re-checks.
+fn ensure_category_folder(folder: &Path) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(folder) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::create_dir(folder) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            fs::symlink_metadata(folder)?
+        }
+        Err(error) => return Err(error),
+    };
+    if metadata.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "category path exists and is not a directory",
+        ))
+    }
+}
+
 fn place_in_category(
     dir: &Path,
     name: &str,
@@ -503,17 +549,7 @@ fn place_in_category(
     }
     let source = dir.join(name);
     let folder = dir.join(category.folder_name());
-    match fs::symlink_metadata(&folder) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "category path exists and is not a directory",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(&folder)?,
-        Err(error) => return Err(error),
-    }
+    ensure_category_folder(&folder)?;
     // Try the plain name first, then numbered siblings. The rename itself reports a clash, so a
     // burst of same-named downloads costs one syscall per candidate instead of a `stat` per
     // candidate plus a re-scan from ` (1)` after every collision.
@@ -526,7 +562,7 @@ fn place_in_category(
         let target = folder.join(&target_name);
         let outcome = match rename_no_replace(&source, &target, mode) {
             Err(RenameFailure::NeedsCopy) if mode == CopyMode::Allowed => {
-                copy_then_commit(&source, &folder, &target_name, &target)
+                copy_then_commit(&source, &folder, &target)
             }
             other => other,
         };
@@ -704,6 +740,65 @@ mod tests {
             downloads_dir(home, Some("XDG_DOWNLOAD_DIR=\"$HOME/../../etc\"\n")),
             PathBuf::from("/home/u/Downloads")
         );
+        // `$HOMEDIR` is a different variable, not `$HOME` plus `DIR`.
+        assert_eq!(
+            downloads_dir(home, Some("XDG_DOWNLOAD_DIR=\"$HOMEDIR/x\"\n")),
+            PathBuf::from("/home/u/Downloads")
+        );
+        assert_eq!(
+            downloads_dir(home, Some("XDG_DOWNLOAD_DIR=\"${HOME}/Get\"\n")),
+            PathBuf::from("/home/u/Get")
+        );
+    }
+
+    #[test]
+    fn load_notice_refuses_a_fifo_without_blocking() {
+        let root = unique_test_root("downloads-notice-fifo");
+        fs::create_dir_all(&root).unwrap();
+        let latch = root.join("notice");
+        // A FIFO with no writer would block a plain open forever; the read must return at once.
+        rustix::fs::mkfifoat(rustix::fs::CWD, &latch, Mode::RUSR | Mode::WUSR).unwrap();
+        assert!(!load_notice(&latch).shown());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn category_folder_must_be_a_real_directory() {
+        let root = unique_test_root("downloads-category-folder");
+        fs::create_dir_all(&root).unwrap();
+        let file_folder = root.join("Documents");
+        fs::write(&file_folder, b"not a folder").unwrap();
+        assert!(ensure_category_folder(&file_folder).is_err());
+
+        let real = root.join("Text");
+        std::os::unix::fs::symlink(&root, &real).unwrap();
+        assert!(ensure_category_folder(&real).is_err());
+
+        let created = root.join("Archives");
+        ensure_category_folder(&created).unwrap();
+        ensure_category_folder(&created).unwrap();
+        assert!(created.is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copy_fallback_handles_a_name_at_name_max() {
+        let root = unique_test_root("downloads-copy-long");
+        let folder = root.join("Archives");
+        fs::create_dir_all(&folder).unwrap();
+        let name = format!("{}.zip", "z".repeat(MAX_FILE_NAME_BYTES - 4));
+        let source = root.join(&name);
+        let target = folder.join(&name);
+        fs::write(&source, b"payload").unwrap();
+
+        copy_then_commit(&source, &folder, &target).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+        assert!(!source.exists());
+        // No partial copy is left beside the finished file.
+        let leftovers = fs::read_dir(&folder).unwrap().count();
+        assert_eq!(leftovers, 1);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -41,10 +41,6 @@ pub(crate) fn paint_active_tab(
     }
 }
 
-/// Alpha of the accent outline shared by the Start keyboard focus ring and the selected
-/// Start category border.
-pub(crate) const ACCENT_OUTLINE_ALPHA: u8 = 0x99;
-
 /// Idle task underline tint: the stylesheet's `--c-87919b` running-line token
 /// (`flamewm_skin::shell_tones`), shared by the sync panel and async task-slot projections.
 pub(crate) const TASK_LINE_IDLE: UiColor = UiColor {
@@ -99,7 +95,7 @@ pub use network::{
     project_vpn_rows, vpn_toggle_action, BluetoothPage,
 };
 pub(crate) use panel::pager_active_fill;
-pub(crate) use panel::set_start_header_ink;
+pub(crate) use panel::{app_name_index, task_label_from_index};
 pub(crate) use panel::{apply_tray_state, tray_state, TrayState};
 pub use panel::{
     brightness_step_action, for_each_panel_record, power_profile_cycle_action, project,
@@ -124,9 +120,10 @@ pub use polkit::project_polkit;
 pub use start::{
     next_selectable_slot, project_start, project_start_error, start_application_for_slot,
     start_application_name_for_slot, start_category_visible, start_program_row_at,
-    start_program_row_count, start_program_rows, start_row_fill, start_row_ring, start_scroll_max,
-    start_scroll_step, start_selectable_window, start_visible_categories, start_visible_results,
-    view_after_back, ProgramRow, START_SEARCH_RESULTS_NODE, START_STATUS_NODE, START_WHEEL_ROWS,
+    selected_row_edge, selected_row_wash, start_program_row_count, start_program_rows,
+    start_row_fill, start_row_ring, start_scroll_max, start_scroll_step, start_selectable_window,
+    start_visible_categories, start_visible_results, view_after_back, ProgramRow,
+    START_SEARCH_RESULTS_NODE, START_STATUS_NODE, START_WHEEL_ROWS,
 };
 pub use usage::{project_usage, row_values};
 pub use weather::{project_weather_popup, project_weather_tray};

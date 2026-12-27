@@ -169,19 +169,27 @@ pub(super) fn short_command_output(program: &str, args: &[&std::ffi::OsStr]) -> 
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // Taken while the child is unreaped. The pidfd wakes the probe the moment the child exits; the
+    // widening pause only bounds each wait when the kernel gives no pidfd.
+    let pidfd = flamewm_api::child_wait::pidfd(&child);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
-    // Short command, short deadline: probe on a widening interval instead of a
-    // fixed 2 ms tick that spends the whole window waking.
     let mut pause = std::time::Duration::from_millis(1);
     loop {
-        match child.try_wait().ok()? {
-            Some(status) if status.success() => break,
-            Some(_) => return None,
-            None if std::time::Instant::now() < deadline => {
-                std::thread::sleep(pause);
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                flamewm_api::child_wait::park(pidfd.as_ref(), pause.min(deadline - now));
                 pause = (pause * 2).min(std::time::Duration::from_millis(8));
             }
-            None => {
+            // A failed poll must not leave the probe running and unreaped; same cleanup as the deadline.
+            Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -195,14 +203,37 @@ pub(super) fn short_command_output(program: &str, args: &[&std::ffi::OsStr]) -> 
         .filter(|text| !text.is_empty())
 }
 
+/// A default changed by another process must be seen without restarting the session.
+const DEFAULT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Rows kept in [`DEFAULTS`]. Keys include `x-scheme-handler/<scheme>` taken from opened URIs,
+/// so the map cannot be left to grow with every distinct scheme a session opens.
+const DEFAULTS_LIMIT: usize = 128;
+type DefaultHandlers =
+    std::collections::BTreeMap<String, (Option<String>, std::time::Instant)>;
+/// MIME type to its default desktop id, and when `xdg-mime` was asked. Bounded by
+/// [`remember_default`].
+static DEFAULTS: std::sync::Mutex<Option<DefaultHandlers>> = std::sync::Mutex::new(None);
+
+/// Records the default for `mime` queried at `now`. Expired rows are dropped first; a map still at
+/// [`DEFAULTS_LIMIT`] is then cleared, the same policy as [`MIME_BY_EXTENSION`].
+fn remember_default(
+    defaults: &mut DefaultHandlers,
+    mime: String,
+    id: Option<String>,
+    now: std::time::Instant,
+) {
+    if defaults.len() >= DEFAULTS_LIMIT {
+        defaults.retain(|_, (_, at)| now.saturating_duration_since(*at) < DEFAULT_TTL);
+        if defaults.len() >= DEFAULTS_LIMIT {
+            defaults.clear();
+        }
+    }
+    defaults.insert(mime, (id, now));
+}
+
 pub(super) fn startup_identity_for_target(
     target: &std::ffi::OsStr,
 ) -> Option<(String, String, String)> {
-    use std::sync::{Mutex, OnceLock};
-    /// A default changed by another process must be seen without restarting the session.
-    const DEFAULT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-    type Defaults = Mutex<std::collections::BTreeMap<String, (Option<String>, std::time::Instant)>>;
-    static DEFAULTS: OnceLock<Defaults> = OnceLock::new();
     let target_text = target.to_str();
     let mime = if let Some((scheme, _)) = target_text.and_then(|value| value.split_once("://")) {
         if scheme.is_empty()
@@ -247,14 +278,15 @@ pub(super) fn startup_identity_for_target(
             mime
         }
     };
-    let defaults = DEFAULTS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
     let now = std::time::Instant::now();
     let cached = {
-        let guard = defaults.lock().ok()?;
-        match guard.get(&mime) {
-            Some((id, at)) if now.saturating_duration_since(*at) < DEFAULT_TTL => Some(id.clone()),
+        let guard = DEFAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().and_then(|map| match map.get(&mime) {
+            Some((id, at)) if now.saturating_duration_since(*at) < DEFAULT_TTL => {
+                Some(id.clone())
+            }
             _ => None,
-        }
+        })
     };
     let desktop_id = if let Some(id) = cached {
         id
@@ -268,7 +300,8 @@ pub(super) fn startup_identity_for_target(
                 std::ffi::OsStr::new(&mime),
             ],
         );
-        defaults.lock().ok()?.insert(mime, (id.clone(), now));
+        let mut guard = DEFAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        remember_default(guard.get_or_insert_with(Default::default), mime, id.clone(), now);
         id
     }?;
     let id = DesktopAppId::new(desktop_id);
@@ -304,4 +337,42 @@ pub(super) fn startup_identity_for_target(
         },
         entry.application.startup_wm_class.clone(),
     ))
+}
+
+#[cfg(test)]
+mod default_handler_cache_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn default_handler_cache_prunes_expired_rows_and_stays_capped() {
+        let start = Instant::now();
+        let mut defaults = DefaultHandlers::new();
+        for index in 0..DEFAULTS_LIMIT {
+            remember_default(
+                &mut defaults,
+                format!("x-scheme-handler/s{index}"),
+                Some("a.desktop".to_owned()),
+                start,
+            );
+        }
+        assert_eq!(defaults.len(), DEFAULTS_LIMIT);
+
+        // Every row is past its TTL, so the next insert at the cap prunes all of them.
+        let later = start + DEFAULT_TTL + Duration::from_secs(1);
+        remember_default(&mut defaults, "x-scheme-handler/new".to_owned(), None, later);
+        assert_eq!(defaults.len(), 1);
+
+        // Rows that are all still fresh cannot be pruned, so the cap clears the map instead.
+        for index in 0..(DEFAULTS_LIMIT * 2) {
+            remember_default(
+                &mut defaults,
+                format!("x-scheme-handler/f{index}"),
+                None,
+                later,
+            );
+            assert!(defaults.len() <= DEFAULTS_LIMIT);
+        }
+        assert!(defaults.contains_key(&format!("x-scheme-handler/f{}", DEFAULTS_LIMIT * 2 - 1)));
+    }
 }

@@ -732,8 +732,7 @@ impl<C: Connection> Wm<'_, C> {
             move_counters().record_coalesced(1);
         }
         // Zero-X-configure fast path: controller already returned Noop.
-        self.store_controller(client, &next);
-        let result = self.execute_effects(client, &commit);
+        let result = self.store_then_execute(client, &next, &commit);
         if result.is_ok() && maximized_changed {
             self.sync_input_child_mapping(client)?;
         }

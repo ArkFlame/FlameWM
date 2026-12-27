@@ -575,7 +575,7 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// One edge area per monitor, the root rect alone before any monitor is known.
-    fn desktop_edge_outputs(&self) -> impl Iterator<Item = Area> + Clone + '_ {
+    pub(super) fn desktop_edge_outputs(&self) -> impl Iterator<Item = Area> + Clone + '_ {
         let fallback = self
             .output_work_areas
             .is_empty()

@@ -45,7 +45,7 @@ use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState}
 use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 
-use crate::model::{Rect, ResizeEdge as Edge, WindowId};
+use crate::model::{Rect, ResizeEdge as Edge, ResizeGrid, WindowId};
 use crate::state::{Grab, State};
 
 /// Opt-in X11 request counter. Same cached `OnceLock<CounterPoint>` shape used
@@ -116,6 +116,9 @@ static CONFIGURE_WINDOW: X11Counter = X11Counter::new("xwayland.x11.configure_wi
 static RESTACKS: X11Counter = X11Counter::new("xwayland.x11.restack");
 static EVENT_MASK_SELECTIONS: X11Counter = X11Counter::new("xwayland.x11.event_mask_selection");
 static READ32_MANY_GROUPS: X11Counter = X11Counter::new("xwayland.x11.read32_many_group");
+
+/// Bytes of `RESOURCE_MANAGER` read back before merging `Xft.dpi`, in 4-byte units (64 KiB).
+const RESOURCE_MANAGER_READ_UNITS: u32 = 16 * 1024;
 
 /// Window role as far as `FlameWM` cares about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,6 +437,9 @@ impl Props {
             return;
         }
         self.gtk_extents.borrow_mut().remove(&window);
+        // A dirty flag left for an XID that is no longer watched would re-decide whatever window
+        // reuses that XID on the next property callback.
+        self.state_dirty.remove(&window);
         EVENT_MASK_SELECTIONS.hit();
         // Fire and forget: this runs on the compositor thread while the window is being torn
         // down, and a blocking `check()` here waits on XWayland, which can itself be waiting on
@@ -476,7 +482,7 @@ impl Props {
 
     /// Records a configure that was actually sent. The cached rect covers both Smithay's applied
     /// and pending state without depending on API the pinned 0.7 surface does not expose.
-    fn note_configure(&self, window: X11Window, geometry: Rectangle<i32, Logical>) {
+    pub(crate) fn note_configure(&self, window: X11Window, geometry: Rectangle<i32, Logical>) {
         self.configures.borrow_mut().insert(window, geometry);
     }
 
@@ -640,22 +646,45 @@ impl Props {
         // daemon publishes the same value as XSETTINGS `Xft/DPI` for GTK (`flamewm-wm`). FlameWM's own
         // text is opened by pixel size, so it does not apply the DPI a second time (issue #501). At 1.0
         // a property FlameWM wrote is cleared; a user's own `xrdb` setting is left alone otherwise.
-        let dpi = ((factor - 1.0).abs() > f64::EPSILON)
-            .then(|| format!("Xft.dpi:\t{}\n", (96.0 * factor).round() as u32));
-        if let Some(line) = dpi {
+        let dpi = ((factor - 1.0).abs() > f64::EPSILON).then(|| (96.0 * factor).round() as u32);
+        if dpi.is_some() || self.dpi_written.get() {
+            self.publish_xft_dpi(root, dpi)?;
+        }
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// Sets (`Some`) or removes (`None`) the `Xft.dpi` line of `RESOURCE_MANAGER` by merging into the
+    /// property: every other line, such as the user's `xrdb` entries, is written back unchanged.
+    fn publish_xft_dpi(&self, root: X11Window, dpi: Option<u32>) -> Result<(), Box<dyn Error>> {
+        let current = self
+            .property_reply(
+                root,
+                u32::from(AtomEnum::RESOURCE_MANAGER),
+                AtomEnum::STRING,
+                RESOURCE_MANAGER_READ_UNITS,
+            )
+            .ok_or("cannot read RESOURCE_MANAGER")?;
+        // Writing back a truncated read would drop the lines past the limit.
+        if current.bytes_after != 0 {
+            return Err(
+                "RESOURCE_MANAGER exceeds the merge read limit; Xft.dpi not written".into(),
+            );
+        }
+        let merged = merge_xft_dpi(&current.value, dpi);
+        if merged.is_empty() {
+            self.conn
+                .delete_property(root, u32::from(AtomEnum::RESOURCE_MANAGER))?;
+        } else {
             self.conn.change_property8(
                 PropMode::REPLACE,
                 root,
                 AtomEnum::RESOURCE_MANAGER,
                 AtomEnum::STRING,
-                line.as_bytes(),
+                &merged,
             )?;
-            self.dpi_written.set(true);
-        } else if self.dpi_written.replace(false) {
-            self.conn
-                .delete_property(root, u32::from(AtomEnum::RESOURCE_MANAGER))?;
         }
-        self.conn.flush()?;
+        self.dpi_written.set(dpi.is_some());
         Ok(())
     }
 
@@ -1007,6 +1036,38 @@ fn request_extent(asked: Option<u32>, current: i32) -> i32 {
         .and_then(|value| i32::try_from(value).ok())
         .filter(|value| (1..=i32::from(u16::MAX)).contains(value))
         .unwrap_or(current)
+}
+
+/// The X pixel geometry of a managed X11 window: its model rect at `x_scale`. A fullscreen client
+/// keeps the size it asked for (`asked`, else its current size); the model rect only places it.
+fn managed_x11_geometry(
+    window: &X11Surface,
+    managed: &crate::model::Managed,
+    asked: (Option<u32>, Option<u32>),
+    x_scale: Scale,
+) -> Rectangle<i32, Logical> {
+    let model_rect = Rectangle::<i32, Logical>::new(
+        Point::from((managed.rect.x, managed.rect.y)),
+        Size::from((managed.rect.w, managed.rect.h)),
+    );
+    let target = logical_to_x11(model_rect, x_scale);
+    // A fullscreen client keeps the mode it asked for (a game at 800x600, already in X
+    // pixels): the output rect still places it, and `window_stretch` fills the output.
+    let size = if managed.mode == crate::model::Mode::Fullscreen {
+        let current = window.geometry();
+        let fullscreen = (
+            request_extent(asked.0, current.size.w),
+            request_extent(asked.1, current.size.h),
+        );
+        if fullscreen.0 > 0 && fullscreen.1 > 0 {
+            fullscreen
+        } else {
+            (target.size.w, target.size.h)
+        }
+    } else {
+        (target.size.w, target.size.h)
+    };
+    Rectangle::<i32, Logical>::new(target.loc, Size::from(size))
 }
 
 /// Whether a configure request repeats the rect the WM last sent for this XID. `geometry()` is the
@@ -1392,6 +1453,71 @@ impl State {
         }
     }
 
+    /// The resize grid an X11 client declared (`WM_NORMAL_HINTS` base and increments) in the logical
+    /// units the model uses. `None` for every other window, and for one that set no increment.
+    pub(crate) fn client_resize_grid(&self, id: WindowId) -> Option<ResizeGrid> {
+        let ((base_x, base_y), inc) = self.x11_window(id)?.resize_grid()?;
+        Some(ResizeGrid {
+            base: (base_x, base_y),
+            inc,
+            scale: self.xwayland_scale().get(),
+        })
+    }
+
+    /// Grants a floating managed X11 client's own size request, as `KWin` does: the model takes the
+    /// size asked for (on its grid, within its limits) and the window is configured to it. Refusing
+    /// it re-sends the old size, so a client that sizes itself (qmmp's grip calls `resize()`) bounces
+    /// on every motion. Position stays with the model. Returns `false` when the request does not
+    /// apply, and then the caller answers with the model geometry, as before.
+    fn grant_x11_size_request(
+        &mut self,
+        id: WindowId,
+        asked: (Option<u32>, Option<u32>),
+        scale: Scale,
+    ) -> bool {
+        let Some(managed) = self.model.get(id).cloned() else {
+            return false;
+        };
+        let grabbed = matches!(
+            self.grab,
+            Some(Grab::Move { id: held, .. } | Grab::Resize { id: held, .. }) if held == id
+        );
+        if managed.mode != crate::model::Mode::Normal || grabbed || asked == (None, None) {
+            return false;
+        }
+        let model_rect = Rectangle::<i32, Logical>::new(
+            Point::from((managed.rect.x, managed.rect.y)),
+            Size::from((managed.rect.w, managed.rect.h)),
+        );
+        let native = logical_to_x11(model_rect, scale).size;
+        let to_logical = |px: i32| (f64::from(px) / scale.get()).round() as i32;
+        let asked_rect = Rect::new(
+            managed.rect.x,
+            managed.rect.y,
+            to_logical(request_extent(asked.0, native.w)),
+            to_logical(request_extent(asked.1, native.h)),
+        );
+        // Bottom-right anchors the origin: the grant moves the far edges only.
+        let granted = self.limit_resize(
+            id,
+            Edge {
+                left: false,
+                right: true,
+                top: false,
+                bottom: true,
+            },
+            managed.rect,
+            asked_rect,
+        );
+        if granted.w == managed.rect.w && granted.h == managed.rect.h {
+            return false;
+        }
+        self.model.set_rect(id, granted);
+        self.apply_geometry(id);
+        self.request_paint();
+        true
+    }
+
     pub fn x11_window(&self, id: WindowId) -> Option<&X11Surface> {
         // `x11` is kept sorted by id: entries are appended with the monotonic `alloc_id` and
         // removals preserve order, so a binary search beats the linear scan used per commit.
@@ -1425,6 +1551,12 @@ impl State {
     /// window that keeps the 1:1 path). Render, pointer, scene and capture all read this one value.
     pub fn window_fit(&self, id: WindowId) -> Option<crate::presentation::FullscreenFit> {
         let managed = self.model.get(id)?;
+        // Only a fullscreen window can be fitted: `fullscreen_fit_scaled` answers `None` for every
+        // other mode. Ordinary windows return here, before the drawn-size, output-scale and memo
+        // lookups that every drag motion would otherwise pay for.
+        if managed.mode != crate::model::Mode::Fullscreen {
+            return None;
+        }
         let drawn = self.drawn_surface_size_of(id);
         let r = managed.rect;
         let key = FitKey {
@@ -1702,12 +1834,48 @@ impl State {
                 for output in self.output_handles.iter().filter(|o| **o != self.output) {
                     output.change_current_state(None, None, None, None);
                 }
+                // A managed window's model rect is logical, so its X pixel rect moves with the scale.
+                // Re-send it now: a client that never asks again would keep its old-scale size.
+                // KWin does the same on a scale change (x11window.cpp:3062).
+                self.reconfigure_managed_x11(scale);
             }
         }
         if let Some(props) = self.props.as_ref()
             && let Err(error) = props.publish_device_scale(scale)
         {
             flamewm_api::diag_eprintln!("flamewm-wayland: cannot publish device scale: {error}");
+        }
+    }
+
+    /// Re-sends the geometry of every managed X11 window at `x_scale`, as `configure_request` would.
+    fn reconfigure_managed_x11(&self, x_scale: Scale) {
+        for (id, window) in &self.x11 {
+            let Some(managed) = self.model.get(*id) else {
+                continue;
+            };
+            let geometry = managed_x11_geometry(window, managed, (None, None), x_scale);
+            self.configure_x11(window, geometry);
+        }
+    }
+
+    /// Sends `geometry` to a managed X11 window unless it repeats the rect `FlameWM` last sent.
+    fn configure_x11(&self, window: &X11Surface, geometry: Rectangle<i32, Logical>) {
+        // A client repeating a request for the geometry it already has would only reissue
+        // `ConfigureWindow`. FlameWM caches the rect it sent; `geometry()` is the zero-origin
+        // buffer bbox minus frame extents and cannot detect a moved window.
+        let xid = window.window_id();
+        let applied = self
+            .props
+            .as_ref()
+            .and_then(|props| props.applied_configure(xid));
+        if configure_is_noop(applied, geometry) {
+            return;
+        }
+        if window.configure(geometry).is_ok() {
+            CONFIGURE_WINDOW.hit();
+            if let Some(props) = self.props.as_ref() {
+                props.note_configure(xid, geometry);
+            }
         }
     }
 
@@ -1827,12 +1995,6 @@ impl State {
         }
     }
 
-    /// Output rect (global logical) that holds `probe`, the primary output when none does.
-    /// Needs `State::output_rect_for_rect` (hunk in docs/fusion/hunks/g02-xwayland.md).
-    fn output_rect_for_xwindow(&self, probe: Rect) -> Rect {
-        self.output_rect_for_rect(probe)
-    }
-
     /// Fullscreen intent for an X11 window whose client geometry is `probe` (G02/G03). Explicit
     /// `_NET_WM_STATE_FULLSCREEN` always counts; an exact output cover counts only without a
     /// transient parent and, for override-redirect windows, only at the output origin.
@@ -1845,7 +2007,7 @@ impl State {
         transient: bool,
         override_redirect: bool,
     ) -> fullscreen::Intent {
-        let output = self.output_rect_for_xwindow(probe);
+        let output = self.output_rect_for_rect(probe);
         let evidence = fullscreen::Evidence {
             explicit_state: explicit,
             menu_like,
@@ -1890,7 +2052,7 @@ impl State {
         }
         let placed = intent
             .is_fullscreen()
-            .then(|| self.output_rect_for_xwindow(probe));
+            .then(|| self.output_rect_for_rect(probe));
         (placed, edge)
     }
 
@@ -1974,13 +2136,6 @@ impl State {
         }
     }
 
-    /// Re-evaluates an override-redirect window's placement after it moved or resized. Only the
-    /// windows that could change state are re-read: placed ones, and ones whose size now equals an
-    /// output size. Every other menu or tooltip costs no property round trip.
-    fn refresh_or_placement(&mut self, window: &X11Surface) {
-        self.reevaluate_or_placement(window, false);
-    }
-
     /// Shared body for configure-driven and state-property-driven re-evaluation. `state_event` skips
     /// the geometry gates and the same-rect cache, because the state changed regardless of geometry.
     fn reevaluate_or_placement(&mut self, window: &X11Surface, state_event: bool) {
@@ -1994,7 +2149,7 @@ impl State {
         };
         let probe = x11_logical_probe(window, self.xwayland_scale());
         let placed = self.unmanaged[index].placed;
-        let output = self.output_rect_for_xwindow(probe);
+        let output = self.output_rect_for_rect(probe);
         if !state_event {
             let size_is_output = (output.w, output.h) == (probe.w, probe.h);
             if placed.is_none() && !size_is_output {
@@ -2098,6 +2253,8 @@ impl State {
         self.titles.insert(id, title);
         let wid = window.window_id();
         self.x11.push((id, window));
+        // Hints set before the map are never a `NormalHints` change, so the model learns them here.
+        self.sync_client_min_for(id);
         if let Some(props) = self.props.as_ref() {
             props.managed_ids.borrow_mut().insert(wid, id);
         }
@@ -2342,10 +2499,6 @@ impl State {
         }
     }
 
-    /// Keep `XWayland`'s stack in the same relative order as the compositor scene: desktop, managed
-    /// windows bottom-to-top, then override-redirect docks/menus bottom-to-top. Smithay synchronizes
-    /// its internal stack in `raise_window`; failures are reported with the affected XID so input
-    /// routing cannot silently drift from the scene order.
     /// The X11 bottom-to-top order the compositor scene implies, as a lazy iterator. Hidden managed
     /// windows, then unmanaged below, then visible managed (bottom to top), then unmanaged above.
     fn stacking_order(&self) -> impl Iterator<Item = X11Window> + '_ {
@@ -2375,6 +2528,10 @@ impl State {
         )
     }
 
+    /// Keep `XWayland`'s stack in the same relative order as the compositor scene: desktop, managed
+    /// windows bottom-to-top, then override-redirect docks/menus bottom-to-top. Smithay synchronizes
+    /// its internal stack in `raise_window`; failures are reported with the affected XID so input
+    /// routing cannot silently drift from the scene order.
     pub(crate) fn sync_xwayland_stacking(&mut self) {
         // `set_focus` restacks on every focus change. If the X11 focus latch still names a window
         // that is no longer canonically focused, focus moved to a Wayland window or cleared; the
@@ -2474,13 +2631,8 @@ impl State {
         }
         // A popup grab rooted on this window can never be dismissed by a key once the window is gone:
         // end the chain now, as `toplevel_destroyed` does for a native root.
-        if let Some(root) = window.wl_surface()
-            && self
-                .popup_grab
-                .as_ref()
-                .is_some_and(|grab| grab.root == root)
-        {
-            self.dismiss_popup_grab();
+        if let Some(root) = window.wl_surface() {
+            self.dismiss_popup_grab_rooted_at(&root);
         }
         let unmanaged_index = self
             .unmanaged
@@ -2576,6 +2728,63 @@ fn x11_stacking_order(
 fn order_matches(last: &[X11Window], order: impl IntoIterator<Item = X11Window>) -> bool {
     let mut order = order.into_iter();
     last.iter().all(|xid| order.next() == Some(*xid)) && order.next().is_none()
+}
+
+/// `RESOURCE_MANAGER` with its `Xft.dpi` line set (`Some`) or removed (`None`). Every other line is
+/// copied byte for byte, so the user's `xrdb` entries survive. Empty when nothing is left.
+fn merge_xft_dpi(existing: &[u8], dpi: Option<u32>) -> Vec<u8> {
+    let mut merged = Vec::with_capacity(existing.len() + 16);
+    for line in existing.split_inclusive(|&byte| byte == b'\n') {
+        if !is_xft_dpi_line(line) {
+            merged.extend_from_slice(line);
+        }
+    }
+    if !merged.is_empty() && !merged.ends_with(b"\n") {
+        merged.push(b'\n');
+    }
+    if let Some(dpi) = dpi {
+        merged.extend_from_slice(format!("Xft.dpi:\t{dpi}\n").as_bytes());
+    }
+    merged
+}
+
+/// Whether a `RESOURCE_MANAGER` line names the `Xft.dpi` resource (the text before its colon).
+fn is_xft_dpi_line(line: &[u8]) -> bool {
+    line.split(|&byte| byte == b':')
+        .next()
+        .is_some_and(|key| key.trim_ascii() == b"Xft.dpi")
+}
+
+#[cfg(test)]
+mod resource_manager_tests {
+    use super::merge_xft_dpi;
+
+    #[test]
+    fn setting_dpi_keeps_other_lines_and_replaces_only_xft_dpi() {
+        let existing = b"Xcursor.size:\t24\nXft.dpi:\t96\nXft.antialias: true\nXterm*faceSize: 12";
+        assert_eq!(
+            merge_xft_dpi(existing, Some(144)),
+            b"Xcursor.size:\t24\nXft.antialias: true\nXterm*faceSize: 12\nXft.dpi:\t144\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn removing_dpi_keeps_other_lines() {
+        assert_eq!(
+            merge_xft_dpi(b"Xcursor.size:\t24\nXft.dpi:\t144\n", None),
+            b"Xcursor.size:\t24\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn removing_the_only_line_leaves_nothing_to_write() {
+        assert_eq!(merge_xft_dpi(b"Xft.dpi:\t144\n", None), [] as [u8; 0]);
+    }
+
+    #[test]
+    fn absent_property_gets_only_the_dpi_line() {
+        assert_eq!(merge_xft_dpi(b"", Some(192)), b"Xft.dpi:\t192\n".to_vec());
+    }
 }
 
 impl XWaylandShellHandler for State {
@@ -2754,8 +2963,16 @@ impl XwmHandler for State {
     }
 
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
-        if matches!(property, WmWindowProperty::MotifHints) {
-            self.sync_x11_decoration(&window);
+        match property {
+            WmWindowProperty::MotifHints => self.sync_x11_decoration(&window),
+            // A changed WM_NORMAL_HINTS can move the minimum. The model must hear it, or a snapped tile
+            // could shrink below what the client can draw. Unmanaged windows have no model entry.
+            WmWindowProperty::NormalHints => {
+                if let Some(id) = self.x11_id(&window) {
+                    self.sync_client_min_for(id);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2780,30 +2997,14 @@ impl XwmHandler for State {
         // Managed windows keep the model geometry, sent as X pixels (`logical * x_scale`).
         // Unmanaged windows get what they asked for, already native.
         let x_scale = self.xwayland_scale();
+        if let Some(id) = self.x11_id(&window)
+            && self.grant_x11_size_request(id, (w, h), x_scale)
+        {
+            return;
+        }
         let geometry = if let Some(managed) = self.x11_id(&window).and_then(|id| self.model.get(id))
         {
-            let model_rect = Rectangle::<i32, Logical>::new(
-                Point::from((managed.rect.x, managed.rect.y)),
-                Size::from((managed.rect.w, managed.rect.h)),
-            );
-            let target = logical_to_x11(model_rect, x_scale);
-            // A fullscreen client keeps the mode it asked for (a game at 800x600, already in X
-            // pixels): the output rect still places it, and `window_stretch` fills the output.
-            let size = if managed.mode == crate::model::Mode::Fullscreen {
-                let current = window.geometry();
-                let asked = (
-                    request_extent(w, current.size.w),
-                    request_extent(h, current.size.h),
-                );
-                if asked.0 > 0 && asked.1 > 0 {
-                    asked
-                } else {
-                    (target.size.w, target.size.h)
-                }
-            } else {
-                (target.size.w, target.size.h)
-            };
-            Rectangle::<i32, Logical>::new(target.loc, Size::from(size))
+            managed_x11_geometry(&window, managed, (w, h), x_scale)
         } else {
             let current = window.geometry();
             Rectangle::<i32, Logical>::new(
@@ -2814,23 +3015,7 @@ impl XwmHandler for State {
                 )),
             )
         };
-        // A client repeating a request for the geometry it already has would only reissue
-        // `ConfigureWindow`. FlameWM caches the rect it sent; `geometry()` is the zero-origin
-        // buffer bbox minus frame extents and cannot detect a moved window.
-        let xid = window.window_id();
-        let applied = self
-            .props
-            .as_ref()
-            .and_then(|props| props.applied_configure(xid));
-        if configure_is_noop(applied, geometry) {
-            return;
-        }
-        if window.configure(geometry).is_ok() {
-            CONFIGURE_WINDOW.hit();
-            if let Some(props) = self.props.as_ref() {
-                props.note_configure(xid, geometry);
-            }
-        }
+        self.configure_x11(&window, geometry);
     }
 
     fn configure_notify(
@@ -2852,8 +3037,10 @@ impl XwmHandler for State {
             self.bump_stamp_generation();
         }
         self.refresh_dock_strut(&window);
-        // An override-redirect game that changes its mode re-decides its fullscreen placement.
-        self.refresh_or_placement(&window);
+        // An override-redirect game that changes its mode re-decides its fullscreen placement. Only the
+        // windows that could change state are re-read: placed ones, and ones whose size now equals an
+        // output size. Every other menu or tooltip costs no property round trip.
+        self.reevaluate_or_placement(&window, false);
         // A managed window's size can change `window_stretch`. Bump the pointer focus revision so a
         // resting pointer re-keys its stationary refresh (superset of "size changed": no old size kept).
         if self.x11_id(&window).is_some() {
@@ -3163,7 +3350,7 @@ mod stacking_tests {
         let mut model = WindowModel::new(1);
         model.configure(false, 0);
         model.add(1, floating, 0);
-        model.snap_to(1, SnapTarget::BottomRightQuarter, output, floating);
+        model.snap_to(1, SnapTarget::BottomRightQuarter, output, floating, (0, 0));
         assert_eq!(
             model.get(1).unwrap().rect.y + model.get(1).unwrap().rect.h,
             641
@@ -3208,7 +3395,7 @@ mod stacking_tests {
         let mut model = WindowModel::new(1);
         model.configure(false, 0);
         model.add(1, start, 0);
-        model.snap_to(1, SnapTarget::BottomRightQuarter, output, start);
+        model.snap_to(1, SnapTarget::BottomRightQuarter, output, start, (0, 0));
 
         assert_eq!(
             refit_model_placements(&mut model, output, layer_work, |_| true),

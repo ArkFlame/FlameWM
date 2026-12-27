@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use flamewm_api::settings::SettingValue;
 use flamewm_api::system::SystemSnapshot;
-use flamewm_shell_core::{StatusPopovers, StatusViews};
+use flamewm_shell_core::StatusViews;
 
 /// Page count for a slot grid: at least one page, otherwise rounded up.
 /// Shared by the audio and network popovers, which page the same way.
@@ -77,24 +77,6 @@ pub fn indicator_visible(values: &BTreeMap<String, SettingValue>, indicator: &st
     match indicator_setting_key(indicator) {
         Some(key) => !matches!(values.get(key), Some(SettingValue::Boolean(false))),
         None => true,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatusView {
-    pub views: StatusViews,
-    pub popovers: StatusPopovers,
-}
-
-#[must_use]
-pub fn project(snapshot: &SystemSnapshot) -> StatusView {
-    StatusView {
-        views: views(snapshot),
-        popovers: StatusPopovers {
-            audio: audio::popover(snapshot),
-            media: media::popover(snapshot),
-            network: network::popover(snapshot),
-        },
     }
 }
 

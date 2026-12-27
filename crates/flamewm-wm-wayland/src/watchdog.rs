@@ -2,14 +2,25 @@
 //!
 //! The event loop stores a monotonic millisecond heartbeat once per dispatch iteration (a single
 //! relaxed atomic store). A dedicated thread checks it every quarter of the limit (1..=10 s).
-//! When the heartbeat is older than the limit while the session is not intentionally suspended,
-//! the thread writes the frozen main thread's state to stderr and aborts the process: that
-//! releases DRM master and the logind session, so the session supervisor or display manager can
-//! take the seat back.
+//! When the heartbeat is older than the limit while the session is not intentionally suspended, the
+//! loop is declared *not responding*: one stderr line, and the health file the session wrapper reads
+//! to draw a "`FlameWM` has not responded" countdown. A loop that catches up is never touched. Only a
+//! loop still stalled after [`RESTART_WAIT_MS`] is aborted, which releases DRM master and the logind
+//! session so the session wrapper can restart the compositor (or end the session after its retries).
+//!
+//! A slow compositor is not a frozen one: every iteration that completes, however late, clears the
+//! declaration and is logged as recovered.
+//!
+//! A loop whose main thread sits in uninterruptible sleep (state `D`: a page fault waiting on swap,
+//! a DRM buffer allocation, disk I/O) is waiting on the kernel, which returns the thread on its own.
+//! Killing it would not help, so the watchdog holds without declaring until the stale time reaches
+//! [`UNINTERRUPTIBLE_MAX_MS`]; past that bound the normal declaration and abort apply.
 //!
 //! `FLAMEWM_WATCHDOG_MS` overrides the limit in milliseconds; `0` disables the watchdog.
+//! `FLAMEWM_SESSION_HEALTH_FILE` names the health file (unset: no file, stderr only).
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -18,8 +29,19 @@ use smithay::reexports::calloop::{
     self, EventIterator, EventSource, Poll, PostAction, Readiness, Token, TokenFactory,
 };
 
-/// Stale heartbeat limit used when `FLAMEWM_WATCHDOG_MS` is unset or unparsable.
-pub const DEFAULT_LIMIT_MS: u64 = 8_000;
+/// Stale heartbeat limit used when `FLAMEWM_WATCHDOG_MS` is unset or unparsable. Past it the loop is
+/// declared not responding (a warning, not a kill); see [`RESTART_WAIT_MS`] for the kill.
+pub const DEFAULT_LIMIT_MS: u64 = 15_000;
+/// How long a declared stall gets to recover before the process aborts. The session wrapper counts
+/// this down on the VT, so the user sees the wait and a loop that catches up is never killed.
+pub const RESTART_WAIT_MS: u64 = 30_000;
+/// Longest stale time the watchdog holds for a main thread in uninterruptible sleep (state `D`).
+/// Generous on purpose: a swapping machine can keep a page fault pending for tens of seconds.
+pub const UNINTERRUPTIBLE_MAX_MS: u64 = 120_000;
+/// Env var naming the health file the session wrapper reads while the loop is not responding.
+pub const ENV_HEALTH_FILE: &str = "FLAMEWM_SESSION_HEALTH_FILE";
+/// Set once by [`start`]; the health file is written and removed only when this is set.
+static HEALTH_FILE: OnceLock<PathBuf> = OnceLock::new();
 /// Fallback beat cadence: the event loop timer that refreshes the heartbeat while idle, used only
 /// when the parked path is unavailable (no readable syscall probe). It is not the watchdog
 /// thread's period; see [`check_period_for`].
@@ -80,20 +102,19 @@ pub enum Verdict {
     Fresh,
     /// The last beat is in the future relative to now. Not a freeze; the check is skipped.
     ClockRegressed,
-    /// The last beat is older than the limit and the loop is not parked: a freeze.
+    /// The last beat is older than the limit and the loop is not parked: not responding.
     Stale { stale_ms: u64 },
     /// The last beat is older than the limit, the loop is parked, and the main thread is in a
-    /// poll-family wait: an idle loop, not a freeze.
+    /// poll-family wait: an idle loop, not a stall.
     Parked { stale_ms: u64 },
     /// The last beat is older than the limit, the loop is parked, and the main thread is not in
-    /// a poll-family wait (or its syscall state is unreadable). Aborts only after
+    /// a poll-family wait (or its syscall state is unreadable). Declared not responding only after
     /// [`PARKED_STRIKES_TO_ABORT`] consecutive samples.
     ParkedStale { stale_ms: u64 },
 }
 
-/// Consecutive [`Verdict::ParkedStale`] samples before the process aborts. With check period `P`
-/// and limit `L`, the first strike lands in `(L, L + P]` and the abort in `(L + P, L + 2P]`: one
-/// period of extra tolerance over the plain [`Verdict::Stale`] abort, which lands in `(L, L + P]`.
+/// Consecutive [`Verdict::ParkedStale`] samples before the loop is declared not responding. With check
+/// period `P` and limit `L`, the first strike lands in `(L, L + P]` and the declaration in `(L + P, L + 2P]`.
 pub const PARKED_STRIKES_TO_ABORT: u8 = 2;
 
 /// Pure staleness decision.
@@ -155,6 +176,13 @@ pub fn is_poll_wait(state: &SyscallState) -> bool {
                 )
             )
     )
+}
+
+/// True when a stale main thread should be held instead of declared: its kernel state is `D`
+/// (uninterruptible sleep) and the loop has been stale for less than [`UNINTERRUPTIBLE_MAX_MS`].
+/// `state` is the letter from `/proc/<tid>/stat`.
+pub fn uninterruptible_hold(state: char, stale_ms: u64) -> bool {
+    state == 'D' && stale_ms < UNINTERRUPTIBLE_MAX_MS
 }
 
 /// Counts consecutive [`Verdict::ParkedStale`] samples; any other verdict resets the count.
@@ -245,6 +273,12 @@ fn main_thread_wait() -> SyscallState {
     syscall_state_of(MAIN_TID.load(Ordering::Relaxed))
 }
 
+/// Reads the kernel state letter of thread `tid` from `/proc/self/task/<tid>/stat`; `?` when unreadable.
+pub(crate) fn thread_state_of(tid: u64) -> char {
+    std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
+        .map_or('?', |stat| parse_stat_state(&stat))
+}
+
 /// Thread check period for a stale `limit_ms`: a quarter of the limit, clamped to 1..=10 s. A
 /// freeze is seen within `limit + period`, so a quarter caps the overshoot at 25 percent.
 pub fn check_period_for(limit_ms: u64) -> Duration {
@@ -266,6 +300,9 @@ pub fn start() {
     if limit == 0 {
         return;
     }
+    if let Some(path) = std::env::var_os(ENV_HEALTH_FILE).filter(|path| !path.is_empty()) {
+        let _ = HEALTH_FILE.set(PathBuf::from(path));
+    }
     MAIN_TID.store(current_tid(), Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name("flamewm-watchdog".to_owned())
@@ -281,6 +318,10 @@ pub fn start() {
 fn run_checks(limit: u64) {
     let period = check_period_for(limit);
     let mut strikes = 0;
+    // Elapsed ms at which the loop was declared not responding; `None` while it is responsive.
+    let mut stalled_since: Option<u64> = None;
+    // True while a stale loop is held because its main thread is in uninterruptible sleep.
+    let mut holding = false;
     loop {
         std::thread::sleep(period);
         let verdict = evaluate(
@@ -292,19 +333,99 @@ fn run_checks(limit: u64) {
             main_thread_wait,
         );
         strikes = next_strikes(strikes, verdict);
-        match verdict {
-            Verdict::Stale { stale_ms } => abort_frozen(stale_ms, limit),
+        let stale = match verdict {
+            Verdict::Stale { stale_ms } => Some(stale_ms),
             Verdict::ParkedStale { stale_ms } if strikes >= PARKED_STRIKES_TO_ABORT => {
-                abort_frozen(stale_ms, limit)
+                Some(stale_ms)
             }
-            Verdict::Fresh
-            | Verdict::Parked { .. }
-            | Verdict::ParkedStale { .. }
-            | Verdict::Disabled
-            | Verdict::NoBeatYet
-            | Verdict::Suspended
-            | Verdict::ClockRegressed => {}
+            _ => None,
+        };
+        // A kernel wait is not a freeze: no declaration, no countdown, no abort, up to the bound.
+        let held = stale.filter(|&stale_ms| {
+            uninterruptible_hold(thread_state_of(MAIN_TID.load(Ordering::Relaxed)), stale_ms)
+        });
+        if let Some(stale_ms) = held {
+            if !holding {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "FLAMEWM-WATCHDOG hold thread=main state=D stale_ms={stale_ms} limit_ms={limit} bound_ms={UNINTERRUPTIBLE_MAX_MS} action=wait-kernel"
+                );
+            }
+            holding = true;
+            if stalled_since.take().is_some() {
+                clear_health_file();
+            }
+            continue;
         }
+        holding = false;
+        if let Some(stale_ms) = stale {
+            let since = if let Some(since) = stalled_since { since } else {
+                let now = elapsed_ms();
+                declare_not_responding(stale_ms, limit);
+                stalled_since = Some(now);
+                now
+            };
+            if restart_due(elapsed_ms().saturating_sub(since)) {
+                abort_frozen(stale_ms, limit);
+            }
+        } else if stalled_since.is_some() && !matches!(verdict, Verdict::ParkedStale { .. }) {
+            // Any verdict that is not a stall, once the loop is responsive again, ends the declaration.
+            // A single unclassified parked sample keeps it: that is not evidence either way.
+            stalled_since = None;
+            recover_responsive();
+        }
+    }
+}
+
+/// True once a declared stall has lasted the whole restart wait: the process is then aborted.
+pub fn restart_due(stalled_for_ms: u64) -> bool {
+    stalled_for_ms >= RESTART_WAIT_MS
+}
+
+/// Milliseconds since boot from `/proc/uptime`. The health file stores its deadline on this clock, so the
+/// session wrapper (a separate process) can count down without sharing this process's start time.
+pub fn uptime_ms() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/uptime").ok()?;
+    let seconds: f64 = text.split_whitespace().next()?.parse().ok()?;
+    Some((seconds * 1000.0) as u64)
+}
+
+/// Health file body for a declared stall: the absolute restart deadline on the uptime clock.
+pub fn health_line(deadline_uptime_ms: u64, limit_ms: u64) -> String {
+    format!(
+        "not_responding deadline_uptime_ms={deadline_uptime_ms} wait_ms={RESTART_WAIT_MS} limit_ms={limit_ms}\n"
+    )
+}
+
+/// Announces a stalled main loop without touching the process: one stderr line and the health file. The
+/// abort comes only after [`RESTART_WAIT_MS`] more. Silent when no health file is configured.
+fn declare_not_responding(stale_ms: u64, limit_ms: u64) {
+    let _ = writeln!(
+        std::io::stderr(),
+        "FLAMEWM-WATCHDOG not_responding thread=main stale_ms={stale_ms} limit_ms={limit_ms} restart_in_ms={RESTART_WAIT_MS} action=wait"
+    );
+    let Some(path) = HEALTH_FILE.get() else {
+        return;
+    };
+    if let Some(now_uptime) = uptime_ms() {
+        let deadline = now_uptime.saturating_add(RESTART_WAIT_MS);
+        let _ = std::fs::write(path, health_line(deadline, limit_ms));
+    }
+}
+
+/// The loop made progress after a declaration: log it and remove the health file, so the wrapper drops the
+/// countdown.
+fn recover_responsive() {
+    let _ = writeln!(
+        std::io::stderr(),
+        "FLAMEWM-WATCHDOG recovered thread=main action=none"
+    );
+    clear_health_file();
+}
+
+fn clear_health_file() {
+    if let Some(path) = HEALTH_FILE.get() {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -508,8 +629,7 @@ pub(crate) fn snapshot_thread(tid: u64) -> ThreadSnapshot {
     ThreadSnapshot {
         tid,
         comm: read_trimmed(&format!("{base}/comm")).unwrap_or_else(|| "unreadable".to_owned()),
-        state: std::fs::read_to_string(format!("{base}/stat"))
-            .map_or('?', |stat| parse_stat_state(&stat)),
+        state: thread_state_of(tid),
         wchan: read_trimmed(&format!("{base}/wchan")).unwrap_or_else(|| "unreadable".to_owned()),
         syscall: std::fs::read_to_string(format!("{base}/syscall"))
             .map_or(SyscallState::Unreadable, |text| parse_syscall(&text)),
@@ -538,8 +658,10 @@ pub(crate) fn list_tids(main_tid: u64) -> (usize, Vec<u64>) {
 }
 
 /// Writes the state of every thread, then aborts so DRM master and the logind session are
-/// released by the kernel and the supervisor takes over. The abort keeps a core dump.
+/// released by the kernel and the supervisor takes over. The abort keeps a core dump. Only reached
+/// after the loop stayed stalled for the whole [`RESTART_WAIT_MS`].
 fn abort_frozen(stale_ms: u64, limit_ms: u64) -> ! {
+    clear_health_file();
     let main_tid = MAIN_TID.load(Ordering::Relaxed);
     let mut err = std::io::stderr();
     let _ = writeln!(
@@ -818,7 +940,25 @@ mod tests {
     fn stat_state_survives_parentheses_in_comm() {
         assert_eq!(parse_stat_state("2682 (flamewm (main)) S 1 2682"), 'S');
         assert_eq!(parse_stat_state("12 (worker) R 1 12"), 'R');
+        assert_eq!(parse_stat_state("13 (flamewm (x)) D 1 13"), 'D');
         assert_eq!(parse_stat_state("garbage"), '?');
+    }
+
+    #[test]
+    fn uninterruptible_sleep_is_held_only_within_the_bound() {
+        // Stale for 60 s in D (swap-in or allocation wait): held, not declared.
+        assert!(uninterruptible_hold('D', 60_000));
+        // The bound itself and beyond: the normal declaration and abort apply.
+        assert!(!uninterruptible_hold('D', UNINTERRUPTIBLE_MAX_MS));
+        assert!(!uninterruptible_hold('D', UNINTERRUPTIBLE_MAX_MS + 1));
+        assert!(uninterruptible_hold('D', UNINTERRUPTIBLE_MAX_MS - 1));
+    }
+
+    #[test]
+    fn other_states_are_never_held() {
+        for state in ['R', 'S', 'T', 'Z', '?'] {
+            assert!(!uninterruptible_hold(state, 1), "state {state}");
+        }
     }
 
     #[test]
@@ -902,6 +1042,21 @@ mod tests {
         let worker = format_thread_line(&snapshot, 1);
         assert!(worker.contains("role=worker"), "{worker}");
         assert_eq!(format_syscall(&SyscallState::Unreadable), "unreadable");
+    }
+
+    #[test]
+    fn restart_waits_the_full_window_after_a_declaration() {
+        assert!(!restart_due(0));
+        assert!(!restart_due(RESTART_WAIT_MS - 1));
+        assert!(restart_due(RESTART_WAIT_MS));
+    }
+
+    #[test]
+    fn health_line_carries_the_absolute_deadline_and_the_wait() {
+        assert_eq!(
+            health_line(123_456, 15_000),
+            "not_responding deadline_uptime_ms=123456 wait_ms=30000 limit_ms=15000\n"
+        );
     }
 
     #[test]

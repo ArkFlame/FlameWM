@@ -603,6 +603,7 @@ impl State {
         // pointer in its client rect before any other rule judges the point. Nothing captured is a
         // single thread-local check.
         let location = self.capture_clamped(location);
+        let unconstrained = constrained.is_none();
         let confined = constrained
             .filter(|(_, motion)| *motion == MotionConstraint::Confined)
             .map(|(surface, _)| surface);
@@ -624,6 +625,13 @@ impl State {
         // A window held at an outer edge may cross to the neighbouring desktop. The arrival point
         // replaces the sampled one, so this motion does not move the window twice.
         let location = self.desktop_edge_sample().unwrap_or(location);
+        // A bare pointer pushing onto an outer edge switches desktop after its delay (KWin's screen
+        // edges). A confined pointer never does: the constraint owns where it may go.
+        let location = if unconstrained {
+            self.pointer_edge_motion(location).unwrap_or(location)
+        } else {
+            location
+        };
         // Set when a live resize grab changed the rect, the one grab outcome that still needs the
         // generic scene repaint below; a move grab requests its own paint only when something moved.
         let mut resize_scene = false;
@@ -677,9 +685,9 @@ impl State {
                         |window| (window.band_drawn(), Some(window.rect)),
                     );
                     let floating = clamp_move_candidate(
-                        move_candidate(
+                        move_candidate_framed(
                             start, start_mode, restore, pointer, location, anchor_num, anchor_den,
-                            anchor_y, activated,
+                            anchor_y, activated, titlebars,
                         ),
                         self.move_bounds(),
                         titlebars,
@@ -691,8 +699,10 @@ impl State {
                     let zone = if self.snap_preview_enabled {
                         let (target, work) = snap_target_and_work(self, location, activated);
                         (target != SnapTarget::None).then(|| {
+                            // The declared minimum is read only for a real zone: most motions have none.
+                            let client_min = self.client_size_limits(id).0;
                             self.model
-                                .snap_client_geometry(id, target, work)
+                                .snap_client_geometry(id, target, work, client_min)
                                 .map_or(floating_frame, |client| {
                                     frame_for_client(client, titlebars)
                                 })
@@ -727,18 +737,11 @@ impl State {
                             self.pending_configure = Some(id);
                         }
                     }
-                    let ring_was_visible = self.snap_preview.is_visible();
                     let ring_changed = match feedback.ring {
                         Some(ring) => self.snap_preview.show(ring),
                         None => self.snap_preview.hide(),
                     };
-                    let ring_toggled = ring_was_visible != self.snap_preview.is_visible();
-                    if needs_scene_rebuild(
-                        self.snap_preview.fast(),
-                        ring_changed,
-                        ring_toggled,
-                        rect_changed,
-                    ) {
+                    if needs_scene_rebuild(self.snap_preview.fast(), ring_changed, rect_changed) {
                         self.request_paint();
                         painted = true;
                     } else if ring_changed {

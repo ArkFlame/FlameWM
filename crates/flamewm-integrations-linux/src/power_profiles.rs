@@ -330,6 +330,12 @@ impl PowerProfilesProvider {
         }
         if self.subscribe() {
             self.refresh();
+        } else {
+            // A bus that refuses the match rules delivers no signals: drop it and retry on the
+            // backoff, as `try_connect` does, instead of watching a dead connection forever.
+            self.pump = None;
+            self.write = WriteState::Idle;
+            self.schedule_retry(Instant::now());
         }
     }
 
@@ -393,8 +399,9 @@ impl PowerProfilesProvider {
         match BusPump::connect(BusKind::System) {
             Ok(pump) => {
                 self.pump = Some(pump);
-                self.failures = 0;
                 if self.subscribe() {
+                    // Reset only once the rules are accepted, so a refusing bus keeps backing off.
+                    self.failures = 0;
                     self.refresh();
                 } else {
                     self.pump = None;
@@ -548,20 +555,7 @@ impl PowerProfilesProvider {
         if self.pump.is_none() {
             return Ok(0);
         }
-        // A GetAll reply that never arrives must not wedge later refreshes:
-        // abandon the stale attempt and let flush_refresh re-read below.
-        if let RequestState::Pending { since, .. } = self.request
-            && since.elapsed() >= GET_ALL_TIMEOUT
-        {
-            self.request = RequestState::Ready;
-        }
-        // A Set reply that never arrives must not block the queued write forever.
-        if let WriteState::Pending { since, .. } = self.write
-            && since.elapsed() >= SET_TIMEOUT
-        {
-            let queued = self.write.settle();
-            self.send_queued(queued);
-        }
+        self.expire_timeouts(Instant::now());
         let Some(pump) = self.pump.as_ref() else {
             return Ok(0);
         };
@@ -578,6 +572,10 @@ impl PowerProfilesProvider {
                 // A dead bus stays readable forever and an Err would end the WM turn: drop the pump
                 // (the watch falls back to the dormant fd), publish unavailable and retry with backoff.
                 self.pump = None;
+                // Neither a read nor a write reply can arrive on the dead connection; release both
+                // slots so the next bus's refresh is sent at once instead of waiting out a timeout.
+                self.request = RequestState::Idle;
+                self.write = WriteState::Idle;
                 self.mark_unavailable();
                 self.schedule_retry(Instant::now());
                 eprintln!("flamewm: PowerProfiles bus read failed, retrying later: {error}");
@@ -665,6 +663,59 @@ impl PowerProfilesProvider {
         }
         self.flush_refresh();
         Ok(count)
+    }
+
+    /// Abandons a read or a write whose reply never came within its timeout, so a lost reply
+    /// cannot wedge later refreshes or block a queued write. Runs from `on_ready` and `tick`.
+    fn expire_timeouts(&mut self, now: Instant) {
+        // A GetAll reply that never arrives must not wedge later refreshes:
+        // abandon the stale attempt and let flush_refresh re-read.
+        if let RequestState::Pending { since, .. } = self.request
+            && now.saturating_duration_since(since) >= GET_ALL_TIMEOUT
+        {
+            self.request = RequestState::Ready;
+        }
+        // A Set reply that never arrives must not block the queued write forever.
+        if let WriteState::Pending { since, .. } = self.write
+            && now.saturating_duration_since(since) >= SET_TIMEOUT
+        {
+            // The service never confirmed the write: say so and re-read the real profile
+            // rather than leaving the published state to guess.
+            eprintln!("flamewm: PowerProfiles set request timed out; re-reading the profile");
+            let queued = self.write.settle();
+            self.refresh();
+            self.send_queued(queued);
+        }
+    }
+
+    /// Time-driven work, run on every reactor turn and on every deadline wake: abandons lost
+    /// replies, reconnects when the backoff is due, and sends any read that became due. Returns
+    /// `true` when a new connection was established, so the caller re-registers its watch.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.expire_timeouts(now);
+        let connected = self.retry_if_due(now);
+        self.flush_refresh();
+        connected
+    }
+
+    /// The soonest of a reconnect, a read timeout and a write timeout, as a wait. `None` when none
+    /// is armed. The session wait sleeps exactly this long, so nothing wakes on a fixed tick.
+    #[must_use]
+    pub fn next_deadline_in(&self, now: Instant) -> Option<Duration> {
+        let read = match self.request {
+            RequestState::Pending { since, .. } => Some(since + GET_ALL_TIMEOUT),
+            RequestState::Idle | RequestState::Ready => None,
+        };
+        let write = match self.write {
+            WriteState::Pending { since, .. } => Some(since + SET_TIMEOUT),
+            WriteState::Idle => None,
+        };
+        let reconnect = self.retry_at.filter(|_| self.pump.is_none());
+        [read, write, reconnect]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|at| at.saturating_duration_since(now))
     }
 
     fn apply_get_all(&mut self, items: &[MessageItem]) {
@@ -974,5 +1025,46 @@ mod tests {
         if !connected {
             assert!(provider.next_retry_in(due).is_some(), "still armed");
         }
+    }
+
+    #[test]
+    fn lost_get_all_reply_expires_at_its_deadline_without_a_reactor_turn() {
+        let mut provider = absent_provider();
+        let sent = Instant::now();
+        provider.request = RequestState::Pending {
+            serial: 1,
+            generation: 0,
+            since: sent,
+            refresh_after: false,
+        };
+        assert_eq!(provider.next_deadline_in(sent), Some(GET_ALL_TIMEOUT));
+        provider.tick(sent + GET_ALL_TIMEOUT);
+        assert_eq!(provider.request, RequestState::Ready);
+    }
+
+    #[test]
+    fn lost_set_reply_releases_the_write_slot_at_its_deadline() {
+        let mut provider = absent_provider();
+        let sent = Instant::now();
+        provider.write = WriteState::Pending {
+            serial: 2,
+            generation: 0,
+            since: sent,
+            queued: None,
+        };
+        assert_eq!(provider.next_deadline_in(sent), Some(SET_TIMEOUT));
+        provider.tick(sent + SET_TIMEOUT);
+        assert_eq!(provider.write, WriteState::Idle);
+    }
+
+    #[test]
+    fn armed_reconnect_is_the_deadline_only_while_the_bus_is_absent() {
+        let mut provider = absent_provider();
+        provider.start();
+        let now = Instant::now();
+        assert_eq!(provider.next_deadline_in(now), provider.next_retry_in(now));
+        assert!(provider.next_deadline_in(now).is_some());
+        provider.stop();
+        assert_eq!(provider.next_deadline_in(now), None);
     }
 }

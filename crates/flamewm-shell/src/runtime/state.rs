@@ -1,5 +1,42 @@
 use super::*;
 
+/// True when `next` equals `held` in every field except `title`. The exhaustive destructuring
+/// makes a new `WindowSnapshot` field a compile error here until it is classified.
+fn windows_differ_only_in_title(held: &[WindowSnapshot], next: &[WindowSnapshot]) -> bool {
+    held.len() == next.len()
+        && held.iter().zip(next).all(|(old, new)| {
+            let WindowSnapshot {
+                reference,
+                title: _,
+                app_id,
+                outer_geometry,
+                restore_geometry,
+                state,
+                sticky,
+                focused,
+                workspace,
+                output,
+                state_generation,
+                unresponsive,
+                skip_taskbar,
+                attention,
+            } = old;
+            *reference == new.reference
+                && *app_id == new.app_id
+                && *outer_geometry == new.outer_geometry
+                && *restore_geometry == new.restore_geometry
+                && *state == new.state
+                && *sticky == new.sticky
+                && *focused == new.focused
+                && *workspace == new.workspace
+                && *output == new.output
+                && *state_generation == new.state_generation
+                && *unresponsive == new.unresponsive
+                && *skip_taskbar == new.skip_taskbar
+                && *attention == new.attention
+        })
+}
+
 impl ShellRuntime {
     #[must_use]
     pub fn new(snapshot: ShellSnapshot) -> Self {
@@ -44,7 +81,10 @@ impl ShellRuntime {
         // domain with an unreconciled dirty flag is never cleared here.
         let old = &self.snapshot;
         let session_changed = snapshot.session != old.session;
-        self.dirty.windows |= session_changed || snapshot.windows != old.windows;
+        // Same title-only rule as `mark_signal`: a retitle is stored, not projected.
+        let windows_changed = snapshot.windows != old.windows
+            && !windows_differ_only_in_title(&old.windows, &snapshot.windows);
+        self.dirty.windows |= session_changed || windows_changed;
         self.dirty.workspaces |= session_changed || snapshot.workspaces != old.workspaces;
         self.dirty.panels |=
             session_changed || snapshot.panels != old.panels || snapshot.displays != old.displays;
@@ -63,8 +103,12 @@ impl ShellRuntime {
             ControlSignal::WindowsSnapshotChanged { windows, .. } => {
                 let _s = crate::runtime::shell_span("shell.signal_to_visual.windows").start();
                 if *windows != self.snapshot.windows {
+                    // Terminals and browsers retitle windows many times a second. Titles are read
+                    // from the stored snapshot only when a dock preview opens, so a title-only edit
+                    // is stored but dirties nothing: no panel, dock, icon or settings pass runs.
+                    let title_only = windows_differ_only_in_title(&self.snapshot.windows, windows);
                     Rc::make_mut(&mut self.snapshot).windows.clone_from(windows);
-                    self.dirty.windows = true;
+                    self.dirty.windows |= !title_only;
                 }
             }
             ControlSignal::WorkspacesSnapshotChanged { snapshot } => {

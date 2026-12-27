@@ -1,16 +1,15 @@
 use super::equalizer;
 use super::*;
 
-/// Minimum spacing between repeated Bluetooth discovery starts for one outstanding
-/// request. The requested flag alone used to suppress every repeat, which also hid a
-/// genuinely stale request; retrying at most once per window keeps the bounded mutation
-/// queue protected without permanent suppression.
-const BLUETOOTH_START_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+/// Minimum spacing between repeated Bluetooth discovery requests (start or stop) for one
+/// outstanding request. The requested flag alone used to suppress every repeat, which also
+/// hid a genuinely stale request; retrying at most once per window keeps the bounded
+/// mutation queue protected without permanent suppression.
+const BLUETOOTH_REQUEST_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
-fn bluetooth_start_recently_enqueued(snapshot: &QuickControlSnapshot) -> bool {
-    snapshot
-        .bluetooth_start_enqueued_at
-        .is_some_and(|at| at.elapsed() < BLUETOOTH_START_RETRY_WINDOW)
+/// True while a request stamped at `at` is still inside the retry window.
+fn recently_enqueued(at: Option<std::time::Instant>) -> bool {
+    at.is_some_and(|at| at.elapsed() < BLUETOOTH_REQUEST_RETRY_WINDOW)
 }
 
 fn record_bluetooth_start_enqueued(snapshot: &mut QuickControlSnapshot) {
@@ -62,9 +61,11 @@ fn toggle_audio_raise(
 /// showing (skipped while the snapshot already reports discovering), stop when the
 /// episode ends. While a start is outstanding (`bluetooth_discovery_requested` and
 /// the snapshot still inactive), repeats are fenced to one per
-/// [`BLUETOOTH_START_RETRY_WINDOW`] so the bounded queue is protected but a stale
-/// request still retries. The backend dedups a repeated start or stop as a second
-/// line of defence; the requested flag is cleared when a snapshot confirms discovery.
+/// [`BLUETOOTH_REQUEST_RETRY_WINDOW`] so the bounded queue is protected but a stale
+/// request still retries. A stop that was queued but not yet confirmed by the snapshot
+/// is fenced the same way, so repeated closes do not resend it. The backend dedups a
+/// repeated start or stop as a second line of defence; the requested flag is cleared
+/// when a snapshot confirms discovery.
 fn set_bluetooth_discovery(
     snapshot: &mut QuickControlSnapshot,
     dispatcher: Option<&std::sync::Arc<flamewm_control_dbus::MutationDispatcher>>,
@@ -80,12 +81,21 @@ fn set_bluetooth_discovery(
             clear_bluetooth_start_fence(snapshot);
             return;
         }
-        if snapshot.bluetooth_discovery_requested && bluetooth_start_recently_enqueued(snapshot) {
+        if snapshot.bluetooth_discovery_requested
+            && recently_enqueued(snapshot.bluetooth_start_enqueued_at)
+        {
             return;
         }
     } else {
         // Nothing to stop: not discovering per snapshot and no start in flight.
         if !snapshot.system.bluetooth.discovering && !snapshot.bluetooth_discovery_requested {
+            return;
+        }
+        // A stop is already queued and the snapshot has not caught up yet. A failed stop
+        // leaves the requested flag set, so it is never fenced and always retries.
+        if !snapshot.bluetooth_discovery_requested
+            && recently_enqueued(snapshot.bluetooth_stop_enqueued_at)
+        {
             return;
         }
     }
@@ -99,6 +109,8 @@ fn set_bluetooth_discovery(
     let queued = crate::control_actions::enqueue_action(dispatcher, request).is_some();
     if discovering {
         snapshot.bluetooth_discovery_requested = queued;
+        // A start supersedes any stop still in flight, so that stop must not fence this one.
+        snapshot.bluetooth_stop_enqueued_at = None;
         if queued {
             record_bluetooth_start_enqueued(snapshot);
         } else {
@@ -107,6 +119,7 @@ fn set_bluetooth_discovery(
     } else {
         // Stop not queued -> still requested, so the next stop event retries.
         snapshot.bluetooth_discovery_requested = !queued;
+        snapshot.bluetooth_stop_enqueued_at = queued.then(std::time::Instant::now);
         clear_bluetooth_start_fence(snapshot);
     }
 }
@@ -597,10 +610,6 @@ pub fn route_helper_event(
             "network.secret.submit" => {
                 *reprojection = true;
                 return submit_network_secret(snapshot, dispatcher);
-            }
-            "network.secret.visibility" => {
-                snapshot.network_secret_visible = !snapshot.network_secret_visible;
-                *reprojection = true;
             }
             value if value.starts_with("network.filter.") => {
                 value["network.filter.".len()..].clone_into(&mut snapshot.network_query.filter);

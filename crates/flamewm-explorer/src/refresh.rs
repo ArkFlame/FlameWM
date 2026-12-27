@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::Entry;
 use flamewm_desktop_core::watcher::{WatchEvent, WatchEventKind, reduce};
@@ -202,10 +202,36 @@ pub fn next_rotation(total: usize, rotation: usize) -> usize {
     if next >= total { 0 } else { next }
 }
 
+/// The facts a cache keeps for one row: exactly what a live refresh copies back (size, time, lock)
+/// and what decides whether they still apply (kind). The name is the map key, so the row's path is
+/// not stored.
+#[derive(Debug, Clone, Copy)]
+pub struct CachedFacts {
+    size: u64,
+    modified: Option<SystemTime>,
+    locked: bool,
+    directory: bool,
+    symlink: bool,
+    facts_pending: bool,
+}
+
+impl From<&Entry> for CachedFacts {
+    fn from(row: &Entry) -> Self {
+        Self {
+            size: row.size,
+            modified: row.modified,
+            locked: row.locked,
+            directory: row.directory,
+            symlink: row.symlink,
+            facts_pending: row.facts_pending,
+        }
+    }
+}
+
 /// A cached row may supply facts only when the fresh readdir row has the same kind. Symlinks always
 /// re-stat: a link's target folder-ness can change while the link itself does not.
 #[must_use]
-pub fn reusable(fresh: &Entry, known: &Entry) -> bool {
+pub fn reusable(fresh: &Entry, known: &CachedFacts) -> bool {
     !fresh.symlink && !known.symlink && !known.facts_pending && fresh.directory == known.directory
 }
 
@@ -303,7 +329,8 @@ pub fn union_changed(
 #[derive(Debug, Default)]
 pub struct FactCache {
     path: PathBuf,
-    rows: HashMap<PathBuf, Entry>,
+    /// Keyed by the child's file name: every row is a direct child of `path`, so the name identifies it.
+    rows: HashMap<OsString, CachedFacts>,
     rotation: usize,
 }
 
@@ -330,14 +357,13 @@ impl FactCache {
         let mut carried = 0;
         for (index, row) in listing.iter_mut().enumerate() {
             // Match the exact OS name: `row.name` is lossy, so a non-UTF-8 change would miss.
-            let changed_name = row
-                .path
-                .file_name()
-                .is_some_and(|name| named.contains(name));
-            if window.contains(&index) || changed_name {
+            let Some(name) = row.path.file_name() else {
+                continue;
+            };
+            if window.contains(&index) || named.contains(name) {
                 continue;
             }
-            let Some(known) = self.rows.get(&row.path) else {
+            let Some(known) = self.rows.get(name) else {
                 continue;
             };
             if !reusable(row, known) {
@@ -365,7 +391,7 @@ impl FactCache {
         }
         let mut carried = 0;
         for row in listing.iter_mut().filter(|row| row.facts_pending) {
-            let Some(known) = self.rows.get(&row.path) else {
+            let Some(known) = row.path.file_name().and_then(|name| self.rows.get(name)) else {
                 continue;
             };
             // Same kind and a filled known row only: reuse the carry rule so a cached file's facts
@@ -381,21 +407,24 @@ impl FactCache {
         carried
     }
 
-    /// Caches a fully filled `listing` of `dir`, taking ownership so each row moves into the cache
-    /// (only its path is copied as the key). The rotation of `previous` advances when it is the
-    /// same folder; any other folder starts again at the top.
+    /// Caches a fully filled `listing` of `dir`. Only the facts are kept, keyed by each row's file name,
+    /// so the caller keeps its rows and can publish them without a copy. The rotation of `previous`
+    /// advances when it is the same folder; any other folder starts again at the top.
     #[must_use]
-    pub fn after_listing(previous: Option<&Self>, dir: &Path, listing: Vec<Entry>) -> Self {
+    pub fn after_listing(previous: Option<&Self>, dir: &Path, listing: &[Entry]) -> Self {
         let rotation = match previous {
             Some(known) if known.path == dir => next_rotation(listing.len(), known.rotation),
             _ => 0,
         };
+        let mut rows: HashMap<OsString, CachedFacts> = HashMap::with_capacity(listing.len());
+        for row in listing {
+            if let Some(name) = row.path.file_name() {
+                rows.insert(name.to_os_string(), CachedFacts::from(row));
+            }
+        }
         Self {
             path: dir.to_path_buf(),
-            rows: listing
-                .into_iter()
-                .map(|row| (row.path.clone(), row))
-                .collect(),
+            rows,
             rotation,
         }
     }
@@ -869,20 +898,21 @@ mod fact_cache_tests {
 
     #[test]
     fn reuse_needs_the_same_kind_and_a_filled_known_row() {
-        assert!(reusable(&pending("a", false), &filled("a", 1)));
+        let known = CachedFacts::from(&filled("a", 1));
+        assert!(reusable(&pending("a", false), &known));
         // The name is now a folder: the cached file facts do not apply.
-        assert!(!reusable(&pending("a", true), &filled("a", 1)));
+        assert!(!reusable(&pending("a", true), &known));
         let mut link = filled("l", 1);
         link.symlink = true;
-        assert!(!reusable(&pending("l", false), &link));
+        assert!(!reusable(&pending("l", false), &CachedFacts::from(&link)));
         let mut fresh_link = pending("l", false);
         fresh_link.symlink = true;
-        assert!(!reusable(&fresh_link, &filled("l", 1)));
+        assert!(!reusable(&fresh_link, &known));
     }
 
     #[test]
     fn small_listings_and_other_folders_carry_nothing() {
-        let cache = FactCache::after_listing(None, Path::new("/d"), folder(3));
+        let cache = FactCache::after_listing(None, Path::new("/d"), &folder(3));
         let mut fresh = readdir(3);
         assert_eq!(cache.carry_into(Path::new("/d"), &mut fresh, None), 0);
         assert!(fresh.iter().all(|row| row.facts_pending));
@@ -893,7 +923,7 @@ mod fact_cache_tests {
     #[test]
     fn large_refresh_carries_everything_outside_the_window() {
         let dir = Path::new("/d");
-        let cache = FactCache::after_listing(None, dir, folder(600));
+        let cache = FactCache::after_listing(None, dir, &folder(600));
         let mut fresh = readdir(600);
         assert_eq!(cache.carry_into(dir, &mut fresh, None), 400);
         assert!(fresh[0].facts_pending);
@@ -905,7 +935,7 @@ mod fact_cache_tests {
     #[test]
     fn a_changed_size_is_picked_up_when_its_row_enters_the_window() {
         let dir = Path::new("/d");
-        let mut cache = FactCache::after_listing(None, dir, folder(600));
+        let mut cache = FactCache::after_listing(None, dir, &folder(600));
         for refresh in 0..3 {
             let mut fresh = readdir(600);
             cache.carry_into(dir, &mut fresh, None);
@@ -920,14 +950,14 @@ mod fact_cache_tests {
             } else {
                 assert_eq!(seen, 42);
             }
-            cache = FactCache::after_listing(Some(&cache), dir, fresh);
+            cache = FactCache::after_listing(Some(&cache), dir, &fresh);
         }
     }
 
     #[test]
     fn a_renamed_or_deleted_name_is_never_carried() {
         let dir = Path::new("/d");
-        let cache = FactCache::after_listing(None, dir, folder(600));
+        let cache = FactCache::after_listing(None, dir, &folder(600));
         // f5 was renamed to g5 and f6 deleted. The renamed row is new (pending) and sits inside the
         // window; the 599 rows left minus the 200-row window are carried by name.
         let mut fresh = readdir(600);
@@ -956,7 +986,7 @@ mod fact_cache_tests {
     #[test]
     fn named_refresh_restats_the_named_rows_and_the_window() {
         let dir = Path::new("/d");
-        let cache = FactCache::after_listing(None, dir, folder(600));
+        let cache = FactCache::after_listing(None, dir, &folder(600));
         let mut fresh = readdir(600);
         let changed = [OsString::from("f5"), OsString::from("f300")];
         // Names known: the window (rows 0..200, rotation 0) stays pending and so do the named rows

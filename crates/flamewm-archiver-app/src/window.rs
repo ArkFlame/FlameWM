@@ -1,14 +1,16 @@
 //! The archive window: browse one archive, extract all or the selection, or create an archive from
 //! paths. Each operation runs on one worker thread that reports through the library's `Reporter`
 //! sink. The window only places the numbers it receives. Closing the window cancels the running
-//! job. A cancelled create removes its `.partial` output. A cancelled zip or tar extraction keeps
-//! the files it had already finished; a cancelled 7z extraction rolls its moved items back. The
-//! status line says which.
+//! job and any listing still reading, and joins both before it exits. A cancelled create removes its `.partial` output, and a create whose target already exists
+//! writes nothing and asks for another file name in the status line. A cancelled zip or tar
+//! extraction keeps the files it had already finished; a cancelled 7z extraction rolls its moved
+//! items back. The status line says which.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -345,10 +347,19 @@ struct PasswordPrompt {
     wrong: bool,
 }
 
+/// A create whose target already exists. `typed` is the file name being edited; `dir` and `inputs`
+/// are the request as the user made it, so Enter retries that same request under the new name.
+struct NamePrompt {
+    typed: String,
+    dir: PathBuf,
+    inputs: Vec<PathBuf>,
+}
+
 /// Messages from the worker thread to the window.
 enum Reply {
     /// Result of the listing started by `App::open`.
     Listed {
+        generation: u64,
         archive: PathBuf,
         result: Result<Vec<Entry>, String>,
     },
@@ -357,6 +368,7 @@ enum Reply {
     /// listing) and `total` is the count loaded so far, a lower bound that grows until
     /// `ListingDone` reports the archive's exact entry count.
     ListedBatch {
+        generation: u64,
         archive: PathBuf,
         offset: usize,
         entries: Vec<Entry>,
@@ -365,11 +377,13 @@ enum Reply {
     /// End-of-archive sentinel for the streaming pass: `total` is the exact entry
     /// count, known only now that the single pass has walked the whole archive.
     ListingDone {
+        generation: u64,
         archive: PathBuf,
         total: usize,
     },
     /// A load-more batch failed; the loaded prefix stays usable.
     LoadFailed {
+        generation: u64,
         archive: PathBuf,
         error: String,
     },
@@ -383,6 +397,132 @@ enum Reply {
         result: flamewm_archiver::Result<Summary>,
         stopped: bool,
     },
+}
+
+impl Reply {
+    /// The listing pass that sent this reply, for the four listing variants; `None` otherwise.
+    fn listing_generation(&self) -> Option<u64> {
+        match self {
+            Reply::Listed { generation, .. }
+            | Reply::ListedBatch { generation, .. }
+            | Reply::ListingDone { generation, .. }
+            | Reply::LoadFailed { generation, .. } => Some(*generation),
+            Reply::Settings(_) | Reply::Progress(_) | Reply::Done { .. } => None,
+        }
+    }
+}
+
+/// Spaces wake bytes at least `interval` apart, as job progress is spaced. The first call is due.
+struct WakeThrottle {
+    interval: Duration,
+    last: Option<Instant>,
+}
+
+impl WakeThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: None,
+        }
+    }
+
+    /// Whether a wake may be written at `now`; records the wake when it may.
+    fn due(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|at| now.duration_since(at) < self.interval)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+
+    /// Time from `now` until the next wake may be written; zero when one is due.
+    fn remaining(&self, now: Instant) -> Duration {
+        self.last.map_or(Duration::ZERO, |at| {
+            self.interval.saturating_sub(now.duration_since(at))
+        })
+    }
+}
+
+/// Worker side of one listing pass. Each batch goes over the channel at once, so none is lost or
+/// reordered; only the wake byte is coalesced. The closing reply always wakes the window, so the
+/// last batch is applied even when its own wake was held back.
+struct ListingSink {
+    tx: Sender<Reply>,
+    wake: UnixStream,
+    throttle: WakeThrottle,
+    generation: u64,
+    archive: PathBuf,
+    /// Set while a trailing wake is sleeping, so at most one helper thread is in flight.
+    trailing: Arc<AtomicBool>,
+}
+
+impl ListingSink {
+    /// Queues one batch. Returns false once the window has gone, which stops the walk.
+    fn batch(&mut self, offset: usize, entries: Vec<Entry>) -> bool {
+        let total = offset + entries.len();
+        let sent = self
+            .tx
+            .send(Reply::ListedBatch {
+                generation: self.generation,
+                archive: self.archive.clone(),
+                offset,
+                entries,
+                total,
+            })
+            .is_ok();
+        if sent {
+            let now = Instant::now();
+            if self.throttle.due(now) {
+                let _ = self.wake.write(&[1]);
+            } else {
+                self.arm_trailing_wake(now);
+            }
+        }
+        sent
+    }
+
+    /// A held-back wake must not wait for the walk's next batch, which a stalled walk may never send.
+    /// A helper thread writes it once the interval has passed. The batch is already queued, so that
+    /// write drains it. The flag clears before the write: a batch sent after it arms again or wakes.
+    /// The helper's write does not reset the throttle, so a batch arriving right after it may wake
+    /// once more, a harmless extra drain. Failures only lose the trailing wake, never a batch.
+    fn arm_trailing_wake(&mut self, now: Instant) {
+        if self.trailing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let wait = self.throttle.remaining(now);
+        let flag = Arc::clone(&self.trailing);
+        let Ok(mut wake) = self.wake.try_clone() else {
+            self.trailing.store(false, Ordering::Release);
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("flamewm-archiver-wake".into())
+            .spawn(move || {
+                std::thread::sleep(wait);
+                flag.store(false, Ordering::Release);
+                let _ = wake.write(&[1]);
+            });
+        if spawned.is_err() {
+            self.trailing.store(false, Ordering::Release);
+        }
+    }
+
+    /// Queues the closing reply and always wakes the window for it.
+    fn finish(&mut self, reply: Reply) {
+        if self.tx.send(reply).is_ok() {
+            let _ = self.wake.write(&[1]);
+        }
+    }
+}
+
+/// The listing pass whose replies the window applies: its cancel flag and its worker thread.
+struct ListingJob {
+    cancel: CancelToken,
+    worker: JoinHandle<()>,
 }
 
 struct Running {
@@ -404,6 +544,10 @@ struct App {
     /// Selection of the last extraction, so a password retry repeats the same request.
     last_selection: Vec<PathBuf>,
     password: Option<PasswordPrompt>,
+    /// The create job's output and inputs, kept while it runs so a taken name can reopen the request.
+    create_request: Option<(PathBuf, Vec<PathBuf>)>,
+    /// Open while a create waits for another file name after its target already existed.
+    name_prompt: Option<NamePrompt>,
     layout: Layout,
     settings: SettingsSnapshot,
     /// Set when `settings` changes; the next paint projects the appearance tokens once.
@@ -413,6 +557,12 @@ struct App {
     wake: UnixStream,
     /// Held by the running job so at most one wake byte is outstanding.
     wake_pending: Arc<AtomicBool>,
+    /// The listing pass in flight, if any. Opening another archive or resuming a listing cancels it.
+    listing: Option<ListingJob>,
+    /// Generation of the current listing pass; replies from any other generation are stale.
+    listing_gen: u64,
+    /// Superseded listing passes being joined off the UI thread; `shutdown` joins the rest.
+    reapers: Vec<JoinHandle<()>>,
 }
 
 /// Opens the window and runs until it is closed or Escape is pressed.
@@ -438,6 +588,8 @@ pub fn run(start: Start) -> Result<(), String> {
         job: None,
         last_selection: Vec::new(),
         password: None,
+        create_request: None,
+        name_prompt: None,
         layout: layout_for(WIDTH as f32, HEIGHT as f32),
         settings: SettingsSnapshot::new(0),
         theme_dirty: true,
@@ -445,6 +597,9 @@ pub fn run(start: Start) -> Result<(), String> {
         rx,
         wake: writer,
         wake_pending: Arc::new(AtomicBool::new(false)),
+        listing: None,
+        listing_gen: 0,
+        reapers: Vec::new(),
     };
     // The settings round trip runs off the UI thread; its reply wakes the window like a job does.
     let settings_tx = app.tx.clone();
@@ -526,68 +681,167 @@ impl App {
     fn open(&mut self, path: &Path) -> Result<(), String> {
         self.archive = Some(path.to_path_buf());
         set_listing_failed(path, false);
+        // Rows of the previous archive must not stand in for this one before its first batch lands.
+        self.entries.clear();
+        self.selected.clear();
+        self.page = 0;
         self.set_status("Reading archive", false);
+        self.spawn_listing(path.to_path_buf(), 0, true)
+    }
+
+    /// Starts one streaming pass over `archive` on a worker thread. The pass walks past the `skip`
+    /// entries already loaded (0 for a fresh listing) and sends batches at their absolute offsets,
+    /// then one closing reply. `cap` is the flag `stream_entry_batches_from` takes. A pass still
+    /// running is superseded: it is cancelled, and its replies are dropped by generation.
+    fn spawn_listing(&mut self, archive: PathBuf, skip: usize, cap: bool) -> Result<(), String> {
         let wake = self.wake.try_clone().map_err(|error| error.to_string())?;
-        let tx = self.tx.clone();
-        let archive = path.to_path_buf();
-        std::thread::Builder::new()
+        let generation = self.listing_gen + 1;
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let state_archive = archive.clone();
+        let mut sink = ListingSink {
+            tx: self.tx.clone(),
+            wake,
+            throttle: WakeThrottle::new(PROGRESS_INTERVAL),
+            generation,
+            archive: archive.clone(),
+            trailing: Arc::new(AtomicBool::new(false)),
+        };
+        let worker = std::thread::Builder::new()
             .name("flamewm-archiver-list".into())
             .spawn(move || {
                 flamewm_integrations_linux::background::lower_current_thread();
-                let mut wake = wake;
-                // One streaming pass for the whole listing: batches of LISTING_BATCH
-                // go out over the reply channel as the walk reaches them, then a
-                // ListingDone sentinel carries the exact total. A compressed tar is
-                // decoded through once instead of once per load-more batch.
+                // Batches of LISTING_BATCH go out as the walk reaches them, and the closing reply
+                // carries the exact total. A compressed tar is decoded through once, not once per
+                // batch. A cancelled pass has no one left to tell, so it sends nothing more.
                 let mut sent_any = false;
-                let result = crate::stream_entry_batches(
+                let result = crate::stream_entry_batches_from(
                     &archive,
+                    &worker_cancel,
+                    skip,
                     crate::LISTING_BATCH,
+                    cap,
                     |offset, entries| {
-                        let total = offset + entries.len();
                         sent_any = true;
-                        let sent = tx
-                            .send(Reply::ListedBatch {
-                                archive: archive.clone(),
-                                offset,
-                                entries,
-                                total,
-                            })
-                            .is_ok();
-                        if sent {
-                            let _ = wake.write(&[1]);
-                        }
-                        sent
+                        sink.batch(offset, entries)
                     },
                 );
+                if worker_cancel.is_cancelled() {
+                    return;
+                }
                 let reply = match result {
-                    Ok(total) => Reply::ListingDone { archive, total },
-                    Err(error) if !sent_any => Reply::Listed {
-                        archive: archive.clone(),
+                    Ok(total) => Reply::ListingDone {
+                        generation,
+                        archive,
+                        total,
+                    },
+                    // A resume always has a loaded prefix, so its failure is a load-more failure.
+                    Err(error) if skip == 0 && !sent_any => Reply::Listed {
+                        generation,
+                        archive,
                         result: Err(error.to_string()),
                     },
                     Err(error) => Reply::LoadFailed {
-                        archive: archive.clone(),
+                        generation,
+                        archive,
                         error: error.to_string(),
                     },
                 };
-                if tx.send(reply).is_ok() {
-                    let _ = wake.write(&[1]);
-                }
+                sink.finish(reply);
             })
-            .map(drop)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if let Some(previous) = self.listing.replace(ListingJob { cancel, worker }) {
+            // The superseded walk stops at its next read or 7z poll, but that can still take a
+            // moment on a large archive, so the join runs on a reaper thread rather than the UI
+            // thread. The reaper still reaps that pass's `7z l` child; `shutdown` joins it.
+            previous.cancel.cancel();
+            self.reapers.retain(|reaper| !reaper.is_finished());
+            let reaper = std::thread::Builder::new()
+                .name("flamewm-archiver-reap".into())
+                .spawn(move || {
+                    let _ = previous.worker.join();
+                });
+            // If spawning fails the walk is already cancelled and is simply detached.
+            if let Ok(handle) = reaper {
+                self.reapers.push(handle);
+            }
+        }
+        self.listing_gen = generation;
+        set_listing_state(&state_archive, skip, true);
+        Ok(())
     }
 
     fn start_create(&mut self, out: PathBuf, inputs: Vec<PathBuf>) -> Result<(), String> {
         self.create = true;
         self.set_status(format!("Creating {}", out.display()), false);
         let what = format!("Created {}", out.display());
+        let idle = self.job.is_none();
+        let request = (out.clone(), inputs.clone());
         self.start_job(
             what,
             CANCELLED_CREATE,
             Box::new(move |cancel, sink| flamewm_archiver::create(&out, &inputs, cancel, sink)),
-        )
+        )?;
+        if idle && self.job.is_some() {
+            self.create_request = Some(request);
+        }
+        Ok(())
+    }
+
+    /// Reopens a create whose target name is taken. The file name becomes editable in the status
+    /// line; the directory and inputs stay as the user asked. Nothing was written, so Escape stops.
+    fn open_name_prompt(&mut self, out: PathBuf, inputs: Vec<PathBuf>) {
+        let Some(name) = out.file_name().and_then(|name| name.to_str()) else {
+            self.set_status(
+                format!("Not created: {} already exists", out.display()),
+                true,
+            );
+            return;
+        };
+        let dir = match out.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        self.name_prompt = Some(NamePrompt {
+            typed: name.to_owned(),
+            dir,
+            inputs,
+        });
+        self.refresh_name_prompt();
+    }
+
+    /// Writes the name prompt into the status line, in error ink, with the keys that act on it.
+    fn refresh_name_prompt(&mut self) {
+        let Some(prompt) = &self.name_prompt else {
+            return;
+        };
+        let line = format!(
+            "Name taken, type another: {}  Enter creates, Escape cancels",
+            prompt.typed
+        );
+        self.set_status(line, true);
+    }
+
+    /// Edits the name prompt from one key. Returns the output path parts to retry with when Enter
+    /// submits a plain file name; every other key only edits the line.
+    fn name_prompt_key(
+        &mut self,
+        key: &str,
+        text: Option<&str>,
+        ctrl: bool,
+    ) -> Option<(PathBuf, Vec<PathBuf>, String)> {
+        let prompt = self.name_prompt.as_mut()?;
+        if !edit_typed(&mut prompt.typed, key, text, ctrl) {
+            self.refresh_name_prompt();
+            return None;
+        }
+        let plain = is_plain_file_name(&prompt.typed);
+        if !plain {
+            self.set_status("Use a plain file name: no /, and not . or ..", true);
+            return None;
+        }
+        let prompt = self.name_prompt.take()?;
+        Some((prompt.dir, prompt.inputs, prompt.typed))
     }
 
     /// Starts `work` on a worker thread. Refused while another job runs.
@@ -719,27 +973,11 @@ impl App {
         ctrl: bool,
     ) -> Option<(Vec<PathBuf>, String)> {
         let prompt = self.password.as_mut()?;
-        match key {
-            "return" | "enter" | "kp_enter" => {
-                if prompt.typed.is_empty() {
-                    return None;
-                }
-                let typed = std::mem::take(&mut prompt.typed);
-                let prompt = self.password.take()?;
-                return Some((prompt.selection, typed));
-            }
-            "backspace" => {
-                prompt.typed.pop();
-            }
-            _ => {
-                if let Some(text) =
-                    text.filter(|t| !t.is_empty() && !ctrl && !t.chars().any(char::is_control))
-                {
-                    prompt.typed.push_str(text);
-                }
-            }
+        if !edit_typed(&mut prompt.typed, key, text, ctrl) {
+            return None;
         }
-        None
+        let prompt = self.password.take()?;
+        Some((prompt.selection, prompt.typed))
     }
 
     fn action(
@@ -790,6 +1028,11 @@ impl App {
                 self.password = None;
                 self.set_status("Password cancelled", false);
             }
+            // Escape stops the name prompt the same way; the create never wrote anything.
+            "escape" | "esc" if self.name_prompt.is_some() => {
+                self.name_prompt = None;
+                self.set_status("Create cancelled, nothing was written", false);
+            }
             "escape" | "esc" => {
                 self.shutdown();
                 std::process::exit(0);
@@ -800,6 +1043,14 @@ impl App {
                     self.prompt_key(key.key.as_str(), key.text.as_deref(), ctrl)
                 {
                     self.start_extract(selection, Some(password))?;
+                }
+            }
+            _ if self.name_prompt.is_some() => {
+                let ctrl = key.modifiers.iter().any(|m| m == "ctrl");
+                if let Some((dir, inputs, name)) =
+                    self.name_prompt_key(key.key.as_str(), key.text.as_deref(), ctrl)
+                {
+                    self.start_create(dir.join(name), inputs)?;
                 }
             }
             "up" | "pageup" => self.turn(false),
@@ -854,9 +1105,9 @@ impl App {
     /// prefix (`offset > 0`) retained, a demand that reaches the end of that
     /// prefix — paging onto its last page or pressing End, whose need is the
     /// known total — resumes the listing from `entries.len()` on a worker that
-    /// pages `crate::entry_batch` forward, sending `ListedBatch` replies at the
-    /// running offset (the usual stale-offset drop applies them) and the
-    /// `ListingDone` sentinel at the end. A failed resume re-arms `failed`, so
+    /// walks the archive once, skipping the loaded prefix (`crate::stream_entry_batches_from`),
+    /// sending `ListedBatch` replies at their absolute offsets (the usual stale-offset drop
+    /// applies them) and the `ListingDone` sentinel at the end. A failed resume re-arms `failed`, so
     /// the next demand retries; nothing retries on its own, so a repeatedly
     /// failing archive never spins the worker.
     fn ensure_loaded(&mut self, need: usize) {
@@ -873,72 +1124,9 @@ impl App {
         if loading || !listing_failed_for(Some(&archive)) {
             return;
         }
-        let wake = match self.wake.try_clone() {
-            Ok(wake) => wake,
-            Err(error) => {
-                self.set_status(format!("Cannot load more: {error}"), true);
-                return;
-            }
-        };
-        let tx = self.tx.clone();
-        let resume_archive = archive.clone();
-        set_listing_state(&archive, loaded, true);
-        let spawned = std::thread::Builder::new()
-            .name("flamewm-archiver-resume".into())
-            .spawn(move || {
-                flamewm_integrations_linux::background::lower_current_thread();
-                let archive = resume_archive;
-                let mut wake = wake;
-                let mut offset = loaded;
-                loop {
-                    match crate::entry_batch(&archive, offset, crate::LISTING_BATCH, false) {
-                        Ok((entries, _)) => {
-                            let len = entries.len();
-                            if len > 0 {
-                                let sent = tx
-                                    .send(Reply::ListedBatch {
-                                        archive: archive.clone(),
-                                        offset,
-                                        entries,
-                                        total: offset + len,
-                                    })
-                                    .is_ok();
-                                if sent {
-                                    let _ = wake.write(&[1]);
-                                } else {
-                                    return;
-                                }
-                            }
-                            offset += len;
-                            if len < crate::LISTING_BATCH {
-                                if tx
-                                    .send(Reply::ListingDone {
-                                        archive,
-                                        total: offset,
-                                    })
-                                    .is_ok()
-                                {
-                                    let _ = wake.write(&[1]);
-                                }
-                                return;
-                            }
-                        }
-                        Err(error) => {
-                            if tx
-                                .send(Reply::LoadFailed {
-                                    archive,
-                                    error: error.to_string(),
-                                })
-                                .is_ok()
-                            {
-                                let _ = wake.write(&[1]);
-                            }
-                            return;
-                        }
-                    }
-                }
-            });
-        if let Err(error) = spawned {
+        // One walk from the loaded prefix, as `spawn_listing` runs it: the batches carry absolute
+        // offsets, so they apply like the first pass's, and a walk per batch would be quadratic.
+        if let Err(error) = self.spawn_listing(archive.clone(), loaded, false) {
             set_listing_state(&archive, loaded, false);
             set_listing_failed(&archive, true);
             self.set_status(format!("Cannot load more: {error}"), true);
@@ -970,8 +1158,18 @@ impl App {
     /// Folds one worker reply into the state. Painting is the caller's job, so a wake that
     /// drains thousands of progress messages still paints once.
     fn reply(&mut self, reply: Reply) {
+        // A pass superseded by a newer one (another archive, or a resume) may still send replies:
+        // they describe a listing the window no longer shows, so they are dropped whole.
+        if reply
+            .listing_generation()
+            .is_some_and(|generation| generation != self.listing_gen)
+        {
+            return;
+        }
         match reply {
-            Reply::Listed { archive, result } => {
+            Reply::Listed {
+                archive, result, ..
+            } => {
                 // A listing for an archive that is no longer the window's target is stale.
                 if self.archive.as_deref() != Some(archive.as_path()) {
                     return;
@@ -997,6 +1195,7 @@ impl App {
                 offset,
                 entries: batch,
                 total,
+                ..
             } => {
                 if self.archive.as_deref() != Some(archive.as_path()) {
                     return;
@@ -1014,7 +1213,7 @@ impl App {
                 // A batch whose offset no longer matches the prefix is stale; dropping
                 // it keeps indices aligned with the streamed prefix.
             }
-            Reply::ListingDone { archive, total } => {
+            Reply::ListingDone { archive, total, .. } => {
                 if self.archive.as_deref() != Some(archive.as_path()) {
                     return;
                 }
@@ -1029,7 +1228,7 @@ impl App {
                     self.set_status(format!("{total} entries"), false);
                 }
             }
-            Reply::LoadFailed { archive, error } => {
+            Reply::LoadFailed { archive, error, .. } => {
                 if self.archive.as_deref() != Some(archive.as_path()) {
                     return;
                 }
@@ -1055,6 +1254,17 @@ impl App {
             } => {
                 self.join_job();
                 self.progress = None;
+                // A create whose target already exists wrote nothing: ask for another name instead.
+                // AlreadyExists also comes from a collision on an internal partial path, so only a
+                // target that is really there (a dangling link counts) reopens the prompt.
+                if let Some((out, inputs)) = self.create_request.take()
+                    && let Err(ArchiveError::Io(error)) = &result
+                    && error.kind() == std::io::ErrorKind::AlreadyExists
+                    && out.symlink_metadata().is_ok()
+                {
+                    self.open_name_prompt(out, inputs);
+                    return;
+                }
                 if let Err(ArchiveError::PasswordRequired | ArchiveError::WrongPassword) = &result {
                     let wrong = matches!(result, Err(ArchiveError::WrongPassword));
                     self.password = Some(PasswordPrompt {
@@ -1114,6 +1324,15 @@ impl App {
         if let Some(job) = self.job.take() {
             job.cancel.cancel();
             let _ = job.worker.join();
+        }
+        // A listing still walking stops at its next entry, read or 7z poll. Joining it reaps its
+        // `7z l` child before the process exits.
+        if let Some(listing) = self.listing.take() {
+            listing.cancel.cancel();
+            let _ = listing.worker.join();
+        }
+        for reaper in self.reapers.drain(..) {
+            let _ = reaper.join();
         }
     }
 
@@ -1226,6 +1445,31 @@ impl App {
     }
 }
 
+/// Edits a typed line from one key: Backspace deletes, plain text is appended, and other keys and
+/// control chords are ignored. Returns true when Enter submits a non-empty line.
+fn edit_typed(typed: &mut String, key: &str, text: Option<&str>, ctrl: bool) -> bool {
+    match key {
+        "return" | "enter" | "kp_enter" => return !typed.is_empty(),
+        "backspace" => {
+            typed.pop();
+        }
+        _ => {
+            if let Some(text) =
+                text.filter(|t| !t.is_empty() && !ctrl && !t.chars().any(char::is_control))
+            {
+                typed.push_str(text);
+            }
+        }
+    }
+    false
+}
+
+/// True for one file name: non-empty, no separator, and not `.` or `..`, so joining it onto the
+/// directory cannot reach anywhere else.
+fn is_plain_file_name(name: &str) -> bool {
+    Path::new(name).file_name().is_some_and(|file| file == name)
+}
+
 /// Fraction in `0..=1` and whole percent of the running job. Bytes drive the bar when known,
 /// otherwise entries.
 fn progress_fraction(progress: Option<Progress>) -> (f32, u32) {
@@ -1275,11 +1519,21 @@ fn free_destination(archive: &Path) -> PathBuf {
     let parent = archive.parent().unwrap_or(Path::new("."));
     let mut candidate = parent.join(stem);
     let mut number = 2;
-    while candidate.exists() {
+    while name_taken(&candidate) {
         candidate = parent.join(format!("{stem}-{number}"));
         number += 1;
     }
     candidate
+}
+
+/// True unless the path is known to be absent. `exists()` maps every stat error (permission
+/// denied, a dangling symlink) to "absent", which would hand extraction a name that is in use and
+/// let it write over files there. Only a clean `NotFound` leaves the name free.
+fn name_taken(path: &Path) -> bool {
+    !matches!(
+        fs::symlink_metadata(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    )
 }
 
 #[cfg(test)]
@@ -1295,6 +1549,20 @@ mod tests {
             assert_eq!(ids.2, format!("row-{row}-meta"));
         }
         assert!(std::ptr::eq(row_ids(0), row_ids(0)));
+    }
+
+    #[test]
+    fn free_destination_skips_every_name_in_use_including_dangling_links() {
+        let dir = std::env::temp_dir().join(format!("flamewm-free-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("photos"), b"taken").expect("file");
+        std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("photos-2")).expect("link");
+        assert_eq!(
+            free_destination(&dir.join("photos.tar.gz")),
+            dir.join("photos-3")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1451,6 +1719,8 @@ mod tests {
             job: None,
             last_selection: Vec::new(),
             password: None,
+            create_request: None,
+            name_prompt: None,
             layout: layout_for(WIDTH as f32, HEIGHT as f32),
             settings: SettingsSnapshot::new(0),
             theme_dirty: false,
@@ -1458,6 +1728,9 @@ mod tests {
             rx: mpsc::channel().1,
             wake,
             wake_pending: Arc::new(AtomicBool::new(false)),
+            listing: None,
+            listing_gen: 0,
+            reapers: Vec::new(),
         };
         (app, rx)
     }
@@ -1468,6 +1741,7 @@ mod tests {
         let (mut app, _rx) = idle_app();
         app.archive = Some(PathBuf::from("/x/a.zip"));
         app.reply(Reply::Listed {
+            generation: 0,
             archive: PathBuf::from("/x/a.zip"),
             result: Err("bad".into()),
         });
@@ -1478,6 +1752,7 @@ mod tests {
             "a new status without an error clears the flag"
         );
         app.reply(Reply::Listed {
+            generation: 0,
             archive: PathBuf::from("/x/a.zip"),
             result: Ok(vec![]),
         });
@@ -1524,11 +1799,13 @@ mod tests {
         let (mut app, _rx) = idle_app();
         app.archive = Some(PathBuf::from("/x/a.zip"));
         app.reply(Reply::Listed {
+            generation: 0,
             archive: PathBuf::from("/x/a.zip"),
             result: Ok(vec![]),
         });
         assert_eq!(app.status, "Empty archive");
         app.reply(Reply::Listed {
+            generation: 0,
             archive: PathBuf::from("/x/a.zip"),
             result: Err("bad".into()),
         });
@@ -1541,6 +1818,7 @@ mod tests {
         app.archive = Some(PathBuf::from("/x/b.zip"));
         app.status = String::from("Reading archive");
         app.reply(Reply::Listed {
+            generation: 0,
             archive: PathBuf::from("/x/a.zip"),
             result: Err("stale".into()),
         });
@@ -1734,6 +2012,118 @@ mod tests {
         assert!(app.password.is_some());
     }
 
+    /// A create whose target exists reopens the name prompt with the same directory and inputs,
+    /// prefilled with the taken name, and says so in the error line.
+    #[test]
+    fn taken_create_name_reopens_the_prompt_with_the_request() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-archiver-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("photos.zip");
+        std::fs::write(&out, b"existing").unwrap();
+        let (mut app, _rx) = idle_app();
+        app.create_request = Some((out, vec![PathBuf::from("src")]));
+        app.reply(Reply::Done {
+            what: String::from("Created"),
+            cancelled: CANCELLED_CREATE,
+            result: Err(ArchiveError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exists",
+            ))),
+            stopped: false,
+        });
+        let prompt = app.name_prompt.as_ref().expect("prompt reopened");
+        assert_eq!(prompt.typed, "photos.zip");
+        assert_eq!(prompt.dir, dir);
+        assert_eq!(prompt.inputs, vec![PathBuf::from("src")]);
+        assert!(app.status_error);
+        assert!(app.status.starts_with("Name taken"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `AlreadyExists` from an internal partial path, with no output present, is a plain failure:
+    /// the prompt must not claim the chosen name is taken.
+    #[test]
+    fn already_exists_without_an_output_is_a_plain_failure() {
+        let (mut app, _rx) = idle_app();
+        app.create_request = Some((
+            PathBuf::from("/nonexistent-dir-xyz/photos.zip"),
+            vec![PathBuf::from("src")],
+        ));
+        app.reply(Reply::Done {
+            what: String::from("Created"),
+            cancelled: CANCELLED_CREATE,
+            result: Err(ArchiveError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "partial collision",
+            ))),
+            stopped: false,
+        });
+        assert!(app.name_prompt.is_none());
+        assert!(app.status_error);
+        assert!(app.status.starts_with("Failed:"), "{}", app.status);
+    }
+
+    /// A held-back wake is delivered by a trailing write even when no further batch arrives.
+    #[test]
+    fn held_back_listing_wake_is_delivered_without_a_later_batch() {
+        let (tx, _rx) = mpsc::channel();
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut sink = ListingSink {
+            tx,
+            wake: writer,
+            throttle: WakeThrottle::new(PROGRESS_INTERVAL),
+            generation: 1,
+            archive: PathBuf::from("/x/a.zip"),
+            trailing: Arc::new(AtomicBool::new(false)),
+        };
+        let mut byte = [0_u8; 1];
+        assert!(sink.batch(0, Vec::new()));
+        reader.read_exact(&mut byte).unwrap();
+        assert!(sink.batch(0, Vec::new()));
+        let started = Instant::now();
+        reader.read_exact(&mut byte).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// Typing edits the name, Enter returns the new name for the same directory, and a path
+    /// instead of a plain name is refused without closing the prompt.
+    #[test]
+    fn name_prompt_edits_then_submits_a_plain_name() {
+        let (mut app, _rx) = idle_app();
+        app.name_prompt = Some(NamePrompt {
+            typed: String::from("a.zip"),
+            dir: PathBuf::from("out"),
+            inputs: vec![PathBuf::from("src")],
+        });
+        assert!(app.name_prompt_key("backspace", None, false).is_none());
+        assert!(app.name_prompt_key("x", Some("x"), false).is_none());
+        assert_eq!(app.name_prompt.as_ref().unwrap().typed, "a.zix");
+        app.name_prompt.as_mut().unwrap().typed = String::from("sub/b.zip");
+        assert!(app.name_prompt_key("return", None, false).is_none());
+        assert!(app.name_prompt.is_some(), "a path must not submit");
+        app.name_prompt.as_mut().unwrap().typed = String::from("b.zip");
+        let (dir, inputs, name) = app
+            .name_prompt_key("return", None, false)
+            .expect("plain name submits");
+        assert_eq!(dir, PathBuf::from("out"));
+        assert_eq!(inputs, vec![PathBuf::from("src")]);
+        assert_eq!(name, "b.zip");
+        assert!(app.name_prompt.is_none());
+    }
+
+    #[test]
+    fn plain_file_names_only() {
+        assert!(is_plain_file_name("photos.zip"));
+        for bad in ["", ".", "..", "sub/photos.zip", "/abs.zip"] {
+            assert!(!is_plain_file_name(bad), "{bad:?}");
+        }
+    }
+
     /// An unchanged repaint must not reformat a label: the same buffer and bytes come back.
     #[test]
     fn paint_labels_reuse_their_buffers() {
@@ -1802,5 +2192,77 @@ mod tests {
             text.password(false, 3),
             "Password: ***  Enter extracts, Backspace edits"
         );
+    }
+
+    /// The first wake is due at once; later ones wait out the interval, measured from the last one
+    /// written, so a burst of batches costs one wake per interval.
+    #[test]
+    fn wake_throttle_spaces_wakes_at_the_interval() {
+        let mut throttle = WakeThrottle::new(PROGRESS_INTERVAL);
+        let start = Instant::now();
+        assert!(throttle.due(start), "the first wake is due");
+        assert!(!throttle.due(start + Duration::from_millis(10)));
+        assert!(!throttle.due(start + Duration::from_millis(33)));
+        assert!(throttle.due(start + PROGRESS_INTERVAL));
+        assert!(!throttle.due(start + PROGRESS_INTERVAL + Duration::from_millis(1)));
+    }
+
+    /// Replies stamped with an older listing generation describe a pass the window no longer shows.
+    #[test]
+    fn replies_from_a_superseded_listing_are_dropped() {
+        let (mut app, _rx) = idle_app();
+        let archive = PathBuf::from("/x/a.zip");
+        app.archive = Some(archive.clone());
+        app.listing_gen = 2;
+        app.set_status("Reading archive", false);
+        app.reply(Reply::ListedBatch {
+            generation: 1,
+            archive: archive.clone(),
+            offset: 0,
+            entries: entries(3),
+            total: 3,
+        });
+        app.reply(Reply::ListingDone {
+            generation: 1,
+            archive: archive.clone(),
+            total: 3,
+        });
+        assert_eq!(app.entries, [] as [flamewm_archiver::Entry; 0]);
+        assert_eq!(app.status, "Reading archive");
+        app.reply(Reply::ListingDone {
+            generation: 2,
+            archive,
+            total: 0,
+        });
+        assert_eq!(app.status, "Empty archive");
+    }
+
+    /// Opening again supersedes the running pass: its cancel flag is set, and shutdown joins the new
+    /// one so no worker outlives the window.
+    #[test]
+    fn opening_again_cancels_the_running_listing() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-archiver-reopen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let input = dir.join("note.txt");
+        std::fs::write(&input, b"hello").expect("input");
+        let archive = dir.join("reopen.zip");
+        flamewm_archiver::create(
+            &archive,
+            std::slice::from_ref(&input),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .expect("create zip");
+
+        let (mut app, _unused) = idle_app();
+        app.open(&archive).expect("first open");
+        let first = app.listing.as_ref().expect("first pass").cancel.clone();
+        app.open(&archive).expect("second open");
+        assert!(first.is_cancelled());
+        assert_eq!(app.listing_gen, 2);
+        app.shutdown();
+        assert!(app.listing.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

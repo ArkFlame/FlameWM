@@ -24,6 +24,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Most bytes kept from one captured stream; the rest is read and dropped.
 const MAX_CAPTURE: usize = 1 << 20;
 
+/// Time allowed, after the child exits, to collect output from both pipes combined.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
 /// `Command::output` with a deadline. The child is killed at `limit` and the call returns a
 /// `TimedOut` error. Output is drained on reader threads and collected for at most one extra
 /// second after the child exits, because a daemonizing child (gnome-keyring-daemon) can keep the
@@ -57,11 +60,13 @@ pub fn output_bounded(command: &mut Command, limit: Duration) -> io::Result<Outp
             return Err(error);
         }
     };
-    let grace = Duration::from_secs(1);
+    // One deadline shared by both streams: they are collected in series, so separate grace periods
+    // would let a daemonizing child that holds both pipes cost twice the grace.
+    let deadline = Instant::now() + OUTPUT_GRACE;
     Ok(Output {
         status,
-        stdout: collect(&stdout, grace),
-        stderr: collect(&stderr, grace),
+        stdout: collect(&stdout, deadline),
+        stderr: collect(&stderr, deadline),
     })
 }
 
@@ -98,14 +103,20 @@ fn drain(stream: Option<Box<dyn Read + Send>>) -> mpsc::Receiver<Vec<u8>> {
     receiver
 }
 
-/// Collects the chunks a [`drain`] thread sends until EOF or `grace` elapses, whichever is first.
-fn collect(receiver: &mpsc::Receiver<Vec<u8>>, grace: Duration) -> Vec<u8> {
-    let deadline = Instant::now() + grace;
+/// Collects the chunks a [`drain`] thread sends until EOF or `deadline` passes, whichever is first.
+/// Chunks already queued when the deadline has passed are still taken, without waiting, so a stream
+/// that finished early does not lose its output to a deadline spent on the other stream.
+fn collect(receiver: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Vec<u8> {
     let mut bytes = Vec::new();
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        match receiver.recv_timeout(left) {
-            Ok(chunk) => bytes.extend_from_slice(&chunk),
-            Err(_) => break,
+    loop {
+        // Both arms yield `Option` because `recv_timeout` and `try_recv` use different error types.
+        let next = match deadline.checked_duration_since(Instant::now()) {
+            Some(left) => receiver.recv_timeout(left).ok(),
+            None => receiver.try_recv().ok(),
+        };
+        match next {
+            Some(chunk) => bytes.extend_from_slice(&chunk),
+            None => break,
         }
     }
     bytes
@@ -226,5 +237,43 @@ mod tests {
             .expect("poll")
             .expect("true exits in time");
         assert!(status.success());
+    }
+
+    #[test]
+    fn output_bounded_caps_capture_and_still_lets_a_chatty_child_exit() {
+        // Four times the cap: only MAX_CAPTURE is kept, and the rest is drained so `head` finishes.
+        let output = output_bounded(
+            Command::new("head").args(["-c", "4194304", "/dev/zero"]),
+            Duration::from_secs(10),
+        )
+        .expect("head exits once its output is drained");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), MAX_CAPTURE);
+    }
+
+    #[test]
+    fn output_bounded_gives_the_child_no_stdin() {
+        // With an inherited stdin `cat` would block until the deadline instead of exiting empty.
+        let output = output_bounded(&mut Command::new("cat"), Duration::from_secs(5))
+            .expect("cat sees end of input");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn output_bounded_shares_one_grace_between_both_pipes() {
+        // The background `sleep` inherits both pipes and outlives the shell, like a daemonizing
+        // child. Collecting the streams with separate graces would take about two seconds.
+        let started = Instant::now();
+        let output = output_bounded(
+            Command::new("sh").args(["-c", "sleep 3 & echo out; echo err >&2"]),
+            Duration::from_secs(10),
+        )
+        .expect("sh exits once its output is collected");
+        let elapsed = started.elapsed();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "out\n");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "err\n");
+        assert!(elapsed < Duration::from_millis(1900), "took {elapsed:?}");
     }
 }

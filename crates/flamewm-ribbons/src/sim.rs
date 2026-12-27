@@ -247,6 +247,9 @@ pub struct Ribbons {
     steps: u64,
     acc: f64,
     last_t: f64,
+    /// Bumped whenever the streams or the simulation time change. Equal values mean the rendered
+    /// picture is identical, so a renderer can reuse the frame it drew last.
+    generation: u64,
 }
 
 impl Ribbons {
@@ -263,6 +266,11 @@ impl Ribbons {
     /// `factor` does not change RNG draw order, so the same seed gives the same paths, scaled.
     #[must_use]
     pub fn new_with_speed_factor(config: Config, now: f64, factor: f64) -> Self {
+        Self::build(config, now, factor, 1.0, false)
+    }
+
+    /// Shared constructor for both presets: one palette, one `reseed`, so streams are built once.
+    fn build(config: Config, now: f64, factor: f64, bend_factor: f64, fluid: bool) -> Self {
         let factor = if factor.is_finite() {
             factor.clamp(0.0, 4.0)
         } else {
@@ -290,15 +298,19 @@ impl Ribbons {
         let scale = (f64::from(width) / 1280.0)
             .min(f64::from(height) / 720.0)
             .clamp(0.60, 2.50);
-        let colours = palette(config.num, config.seed);
+        let colours = if fluid {
+            fluid_palette(config.num, config.seed)
+        } else {
+            palette(config.num, config.seed)
+        };
         let mut this = Self {
             config,
             width,
             height,
             scale,
             speed_factor: factor,
-            bend_factor: 1.0,
-            fluid: false,
+            bend_factor,
+            fluid,
             mask,
             masked,
             colours,
@@ -307,6 +319,7 @@ impl Ribbons {
             steps: 0,
             acc: 0.0,
             last_t: now,
+            generation: 0,
         };
         this.reseed(now);
         this
@@ -317,12 +330,7 @@ impl Ribbons {
     /// The extra bend applies only to steering, not to edge containment.
     #[must_use]
     pub fn new_fluid_style(config: Config, now: f64) -> Self {
-        let mut this = Self::new_with_speed_factor(config, now, 0.92);
-        this.bend_factor = 1.70;
-        this.fluid = true;
-        this.colours = fluid_palette(this.config.num, this.config.seed);
-        this.reseed(now);
-        this
+        Self::build(config, now, 0.92, 1.70, true)
     }
 
     /// Rebuilds all streams from the seed at time `now`, with empty catch-up state.
@@ -332,6 +340,7 @@ impl Ribbons {
         self.steps = 0;
         self.acc = 0.0;
         self.last_t = now;
+        self.generation += 1;
         self.streams = (0..self.config.num)
             .map(|i| {
                 let mix = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -381,6 +390,7 @@ impl Ribbons {
     fn step_once(&mut self) {
         let t_start = self.origin_t + self.steps as f64 * DT;
         self.steps += 1;
+        self.generation += 1;
         let dims = (f64::from(self.width), f64::from(self.height));
         for s in &mut self.streams {
             s.step(t_start, dims);
@@ -398,6 +408,12 @@ impl Ribbons {
     #[must_use]
     pub fn time(&self) -> f64 {
         self.origin_t + self.steps as f64 * DT
+    }
+
+    /// Changes whenever the rendered state changes; see the `generation` field.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     #[must_use]

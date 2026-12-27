@@ -102,12 +102,36 @@ pub(crate) fn cursor_origin(
     (x, y).into()
 }
 
+/// Physical top-left of a named cursor image whose hotspot sits at `pointer`. The image is decoded at
+/// device size and drawn 1:1, so `hotspot` is already in device pixels and is not scaled again.
+fn named_origin(
+    pointer: Point<f64, Logical>,
+    hotspot: Point<i32, Physical>,
+    scale: f64,
+) -> Point<f64, Physical> {
+    let x = (pointer.x * scale - f64::from(hotspot.x)).round();
+    let y = (pointer.y * scale - f64::from(hotspot.y)).round();
+    (x, y).into()
+}
+
 /// Nominal size when `XCURSOR_SIZE` is unset or invalid; the session default.
 const DEFAULT_SIZE: u32 = 24;
 
 /// Sizes the decoder accepts. A huge value makes `decode_frame` keep a 4096x4096 image (67 MB) for
 /// each of 36 shapes.
 const SIZE_RANGE: std::ops::RangeInclusive<u32> = 8..=256;
+
+/// Device pixel size of a nominal cursor size at an output scale: `round(nominal * scale)`, kept in
+/// [`SIZE_RANGE`]. A non-finite or non-positive scale counts as unscaled. At 1.25 a 24 nominal is 30.
+pub(crate) fn device_cursor_size(nominal: u32, scale: f64) -> u32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    // `as` saturates on a NaN or huge value, and the clamp keeps the result decodable.
+    ((f64::from(nominal) * scale).round() as u32).clamp(*SIZE_RANGE.start(), *SIZE_RANGE.end())
+}
 
 /// Last-resort arrow when the theme has no usable default cursor: `B` outline, `W` fill, `.` clear.
 const FALLBACK_ARROW: [&str; 19] = [
@@ -257,7 +281,8 @@ const PREWARM_SHAPES: &[CursorIcon] = &[
 /// One decoded cursor image, uploaded once and reused for every frame.
 struct Named {
     buffer: MemoryRenderBuffer,
-    hotspot: Point<i32, Logical>,
+    /// In device pixels: the image is drawn 1:1 at its decoded size.
+    hotspot: Point<i32, Physical>,
     size: (i32, i32),
 }
 
@@ -267,9 +292,13 @@ pub struct Cursors {
     requested_theme: Option<String>,
     generation: u64,
     themes: Vec<xcursor::CursorTheme>,
+    /// Nominal (1x) size; the device size of each output is derived from it per paint.
     size: u32,
-    /// `None` records a name the theme does not have, so it is not searched for again.
-    named: HashMap<CursorIcon, Option<Named>>,
+    /// Decoded shapes keyed by device pixel size. `None` records a name the theme does not have, so
+    /// it is not searched for again.
+    named: HashMap<(CursorIcon, u32), Option<Named>>,
+    /// Device sizes whose standard shapes are already in `named`.
+    warmed: Vec<u32>,
     fallback: Named,
     /// The path chosen for the primary output, and the element kind it implies.
     path: CursorPath,
@@ -298,6 +327,7 @@ impl Cursors {
             themes,
             size,
             named: HashMap::new(),
+            warmed: Vec::new(),
             fallback: fallback_arrow(),
             path: CursorPath::Hardware,
             kind: scanout_kind(CursorPath::Hardware),
@@ -331,6 +361,7 @@ impl Cursors {
         name.clone_into(&mut self.theme_name);
         self.generation = self.generation.wrapping_add(1);
         self.named.clear();
+        self.warmed.clear();
         self.prewarm();
         true
     }
@@ -350,8 +381,8 @@ impl Cursors {
         self.set_theme(&resolved)
     }
 
-    /// Re-sizes the compositor's named cursors. Decoded frames are kept per size, so the cache is
-    /// dropped and the standard shapes decode again at `size`; an unchanged size costs nothing.
+    /// Sets the nominal named-cursor size. Decoded shapes are cached per device size, so nothing is
+    /// dropped: a shake that enlarges and restores the cursor finds both sizes still decoded.
     pub fn set_size(&mut self, size: u32) {
         let size = size.clamp(*SIZE_RANGE.start(), *SIZE_RANGE.end());
         if size == self.size {
@@ -359,33 +390,36 @@ impl Cursors {
         }
         self.size = size;
         self.generation = self.generation.wrapping_add(1);
-        self.named.clear();
-        self.prewarm();
     }
 
-    /// Decodes every standard shape into the cache now, so the frame path only ever reads the cache.
-    /// Work is bounded by `PREWARM_SHAPES` (a few dozen small theme files, once per theme). A shape
-    /// the theme lacks is recorded as a miss, exactly as a lazy lookup would, and is not retried.
-    /// Shapes already cached are skipped, so calling it again is cheap.
+    /// Decodes every standard shape at the nominal size into the cache now, the common case the frame
+    /// path should never miss. Work is bounded by `PREWARM_SHAPES` (a few dozen small theme files, once
+    /// per theme and size).
     pub fn prewarm(&mut self) {
+        self.warm(self.size);
+    }
+
+    /// Decodes every standard shape at device size `px` once. A shape the theme lacks is recorded as a
+    /// miss, exactly as a lazy lookup would, and is not retried. A size already warm costs one scan of
+    /// `warmed`.
+    fn warm(&mut self, px: u32) {
+        if self.warmed.contains(&px) {
+            return;
+        }
+        self.warmed.push(px);
         let mut missing = 0usize;
         // Split borrows so one entry lookup both tests and fills the cache.
-        let Self {
-            named,
-            themes,
-            size,
-            ..
-        } = self;
+        let Self { named, themes, .. } = self;
         for &icon in PREWARM_SHAPES {
-            if let std::collections::hash_map::Entry::Vacant(slot) = named.entry(icon) {
-                let loaded = themes.iter().find_map(|theme| load(theme, icon, *size));
+            if let std::collections::hash_map::Entry::Vacant(slot) = named.entry((icon, px)) {
+                let loaded = themes.iter().find_map(|theme| load(theme, icon, px));
                 missing += usize::from(loaded.is_none());
                 slot.insert(loaded);
             }
         }
         if missing > 0 {
             flamewm_api::diag_eprintln!(
-                "flamewm-wayland: {missing} of {} standard cursor shapes missing from the theme; they fall back to the default arrow",
+                "flamewm-wayland: {missing} of {} standard cursor shapes missing from the theme at {px}px; they fall back to the default arrow",
                 PREWARM_SHAPES.len()
             );
         }
@@ -459,13 +493,16 @@ impl Cursors {
         };
         let kind = self.kind;
         let theme_size = self.size;
-        let named = self.named(icon);
-        let origin: Point<f64, Physical> = cursor_origin(pointer, named.hotspot, scale).to_f64();
+        // The image is decoded at this output's device size, so a 1.25 output gets 30px for a 24 nominal.
+        let device = device_cursor_size(self.size, scale);
+        self.warm(device);
+        let named = self.named(icon, device);
+        let origin = named_origin(pointer, named.hotspot, scale);
         if debug_cursor_enabled() {
             static NAMED: DebugSlot = DebugSlot::new();
             let image = named.size;
             NAMED.emit(format!(
-                "image kind=named:{} size_px=({},{}) hotspot_logical=({},{}) theme_size={theme_size}",
+                "image kind=named:{} size_px=({},{}) hotspot_px=({},{}) theme_size={theme_size} device_size={device}",
                 icon.name(),
                 image.0,
                 image.1,
@@ -486,12 +523,13 @@ impl Cursors {
         .unwrap_or_default()
     }
 
-    /// The decoded cursor for `icon`, then the theme's default arrow, then the built-in arrow.
-    fn named(&mut self, icon: CursorIcon) -> &Named {
+    /// The decoded cursor for `icon` at device size `px`, then the theme's default arrow, then the
+    /// built-in arrow.
+    fn named(&mut self, icon: CursorIcon, px: u32) -> &Named {
         let mut found = None;
         for wanted in [icon, CursorIcon::Default] {
             // A recorded miss (None) is not loaded again.
-            match self.named.get(&wanted) {
+            match self.named.get(&(wanted, px)) {
                 Some(Some(_)) => {
                     found = Some(wanted);
                     break;
@@ -499,10 +537,7 @@ impl Cursors {
                 Some(None) => continue,
                 None => {}
             }
-            let loaded = self
-                .themes
-                .iter()
-                .find_map(|theme| load(theme, wanted, self.size));
+            let loaded = self.themes.iter().find_map(|theme| load(theme, wanted, px));
             if loaded.is_none() {
                 flamewm_api::diag_eprintln!(
                     "flamewm-wayland: cursor '{}' not in the cursor themes; using a fallback",
@@ -510,7 +545,7 @@ impl Cursors {
                 );
             }
             let hit = loaded.is_some();
-            self.named.insert(wanted, loaded);
+            self.named.insert((wanted, px), loaded);
             if !hit {
                 // Report the degraded outcome once, when the load actually missed; a cached
                 // miss used to repeat this stderr format and write on every frame and output.
@@ -524,7 +559,7 @@ impl Cursors {
             break;
         }
         found
-            .and_then(|key| self.named.get(&key).and_then(Option::as_ref))
+            .and_then(|key| self.named.get(&(key, px)).and_then(Option::as_ref))
             .unwrap_or(&self.fallback)
     }
 }
@@ -562,7 +597,8 @@ fn load(theme: &xcursor::CursorTheme, icon: CursorIcon, size: u32) -> Option<Nam
 struct Frame {
     width: i32,
     height: i32,
-    hotspot: Point<i32, Logical>,
+    /// In the frame's own pixels, which are device pixels: the frame is drawn at its decoded size.
+    hotspot: Point<i32, Physical>,
     pixels: Vec<u8>,
 }
 
@@ -816,6 +852,7 @@ mod tests {
             themes: vec![xcursor::CursorTheme::load("flamewm-no-such-theme")],
             size: DEFAULT_SIZE,
             named: HashMap::new(),
+            warmed: Vec::new(),
             fallback: fallback_arrow(),
             path: CursorPath::Hardware,
             kind: scanout_kind(CursorPath::Hardware),
@@ -877,16 +914,40 @@ mod tests {
             themes: vec![xcursor::CursorTheme::load("flamewm-no-such-theme")],
             size: DEFAULT_SIZE,
             named: HashMap::new(),
+            warmed: Vec::new(),
             fallback: fallback_arrow(),
             path: CursorPath::Hardware,
             kind: scanout_kind(CursorPath::Hardware),
             path_decided: false,
         };
-        let _ = cursors.named(CursorIcon::Pointer);
+        let _ = cursors.named(CursorIcon::Pointer, DEFAULT_SIZE);
         assert!(
-            cursors.named.contains_key(&CursorIcon::Pointer),
+            cursors
+                .named
+                .contains_key(&(CursorIcon::Pointer, DEFAULT_SIZE)),
             "the lookup is remembered"
         );
+    }
+
+    #[test]
+    fn device_size_is_the_nominal_size_times_the_output_scale() {
+        assert_eq!(device_cursor_size(24, 1.0), 24);
+        assert_eq!(device_cursor_size(24, 1.25), 30);
+        assert_eq!(device_cursor_size(24, 1.5), 36);
+        assert_eq!(device_cursor_size(24, 2.0), 48);
+        // A bad scale is unscaled, never zero or a panic.
+        assert_eq!(device_cursor_size(24, 0.0), 24);
+        assert_eq!(device_cursor_size(24, f64::NAN), 24);
+        assert_eq!(device_cursor_size(24, -1.0), 24);
+        // Kept in the decodable range.
+        assert_eq!(device_cursor_size(24, 100.0), *SIZE_RANGE.end());
+    }
+
+    #[test]
+    fn named_hotspot_is_device_pixels_and_is_not_scaled_again() {
+        // Hotspot (2, 3) in the device image; pointer (10, 20) logical at 2x: (20 - 2, 40 - 3).
+        let origin = named_origin(Point::from((10.0, 20.0)), Point::from((2, 3)), 2.0);
+        assert_eq!(origin, Point::from((18.0, 37.0)));
     }
 
     #[test]

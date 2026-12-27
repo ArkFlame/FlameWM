@@ -1,14 +1,13 @@
-//! Blocking usage fetch through the system `curl` binary (the same pattern as the weather
-//! and assistant downloaders, so no HTTP crate is added). Hosts call it on a worker thread.
+//! Blocking usage fetch through the system `curl` binary, via the shared `flamewm_api::curl_get`
+//! helper (no HTTP crate is added). Hosts call it on a worker thread.
 //!
 //! Secrets never reach argv or logs: headers are written to curl's stdin via `--config -`.
 
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use flamewm_api::curl_get;
 
 use crate::{
-    ProviderSnapshot, ProviderState, UsageProvider, parse_claude_usage, parse_codex_usage,
-    parse_commandcode_usage,
+    ProviderSnapshot, ProviderState, UsageParseError, UsageProvider, UsageWindow,
+    parse_claude_usage, parse_codex_usage, parse_commandcode_usage,
 };
 
 /// Production endpoints. Tests pass a loopback base URL instead.
@@ -35,34 +34,40 @@ pub fn fetch_snapshot(
 ) -> ProviderSnapshot {
     let state = match (provider, token) {
         (UsageProvider::Codex, Some(token)) => {
-            let mut headers = vec![("Authorization", format!("Bearer {token}"))];
+            let bearer = format!("Bearer {token}");
+            let mut headers = vec![("Authorization", bearer.as_str())];
             if let Some(account) = account_id {
-                headers.push(("ChatGPT-Account-Id", account.to_owned()));
+                headers.push(("ChatGPT-Account-Id", account));
             }
-            request(&format!("{base}/wham/usage"), &headers)
-                .and_then(|body| {
-                    parse_codex_usage(&body).map_err(|_| "unexpected Codex usage response")
-                })
-                .map_or_else(ProviderState::Failed, ProviderState::Ready)
+            fetch_windows(
+                &format!("{base}/wham/usage"),
+                &headers,
+                parse_codex_usage,
+                "unexpected Codex usage response",
+            )
         }
         (UsageProvider::Claude, Some(token)) => {
+            let bearer = format!("Bearer {token}");
             let headers = [
-                ("Authorization", format!("Bearer {token}")),
-                ("anthropic-beta", "oauth-2025-04-20".to_owned()),
+                ("Authorization", bearer.as_str()),
+                ("anthropic-beta", "oauth-2025-04-20"),
             ];
-            request(&format!("{base}/api/oauth/usage"), &headers)
-                .and_then(|body| {
-                    parse_claude_usage(&body).map_err(|_| "unexpected Claude usage response")
-                })
-                .map_or_else(ProviderState::Failed, ProviderState::Ready)
+            fetch_windows(
+                &format!("{base}/api/oauth/usage"),
+                &headers,
+                parse_claude_usage,
+                "unexpected Claude usage response",
+            )
         }
         (UsageProvider::CommandCode, Some(token)) => {
-            let headers = [("Authorization", format!("Bearer {token}"))];
-            request(&format!("{base}/alpha/billing/credits"), &headers)
-                .and_then(|body| {
-                    parse_commandcode_usage(&body).map_err(|_| "unexpected Command Code response")
-                })
-                .map_or_else(ProviderState::Failed, ProviderState::Ready)
+            let bearer = format!("Bearer {token}");
+            let headers = [("Authorization", bearer.as_str())];
+            fetch_windows(
+                &format!("{base}/alpha/billing/credits"),
+                &headers,
+                parse_commandcode_usage,
+                "unexpected Command Code response",
+            )
         }
         _ => ProviderState::NotConfigured,
     };
@@ -73,65 +78,29 @@ pub fn fetch_snapshot(
     }
 }
 
-/// GET `url` with `headers` through curl. The protocol follows the URL scheme; production
-/// endpoints are `https`, and `http` is only reachable through an explicit test base.
-fn request(url: &str, headers: &[(&str, String)]) -> Result<String, &'static str> {
-    let proto = if url.starts_with("http://") {
-        "http"
-    } else {
-        "https"
-    };
-    let mut config = format!("url = \"{url}\"\n");
-    for (name, value) in headers {
-        if value.contains(['"', '\n', '\r', '\\']) {
-            return Err("credential contains unsupported characters");
-        }
-        config.push_str(&format!("header = \"{name}: {value}\"\n"));
-    }
-    let mut child = Command::new("curl")
-        .args([
-            "--silent",
-            "--fail",
-            "--max-time",
-            &TIMEOUT_SECS.to_string(),
-            "--max-filesize",
-            &MAX_BODY_BYTES.to_string(),
-        ])
-        .args(["--proto", proto, "--proto-redir", proto, "--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "curl is not available")?;
-    if let Some(mut stdin) = child.stdin.take()
-        && stdin.write_all(config.as_bytes()).is_err()
-    {
-        // A curl that exited before reading its config (EPIPE) must still be reaped.
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("request could not be sent");
-    }
-    let mut buffer = Vec::new();
-    let read = match child.stdout.take() {
-        Some(out) => out
-            .take(u64::from(MAX_BODY_BYTES) + 1)
-            .read_to_end(&mut buffer)
-            .is_ok(),
-        None => false,
-    };
-    if !read || buffer.len() > MAX_BODY_BYTES as usize {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(if read {
-            "response body was too large"
-        } else {
-            "request failed"
-        });
-    }
-    if !child.wait().map_err(|_| "request failed")?.success() {
-        return Err("request failed or timed out");
-    }
-    String::from_utf8(buffer).map_err(|_| "response was not UTF-8")
+/// GET one usage endpoint and parse it. Any failure becomes a fixed error text, never the body.
+fn fetch_windows(
+    url: &str,
+    headers: &[(&str, &str)],
+    parse: fn(&str) -> Result<Vec<UsageWindow>, UsageParseError>,
+    unexpected: &'static str,
+) -> ProviderState {
+    request(url, headers)
+        .and_then(|body| parse(&body).map_err(|_| unexpected))
+        .map_or_else(ProviderState::Failed, ProviderState::Ready)
+}
+
+/// GET `url` with `headers` through the shared curl helper. The protocol follows the URL scheme;
+/// production endpoints are `https`, and `http` is only reachable through an explicit test base.
+fn request(url: &str, headers: &[(&str, &str)]) -> Result<String, &'static str> {
+    curl_get::get(&curl_get::Request {
+        url,
+        headers,
+        max_time_secs: TIMEOUT_SECS,
+        connect_timeout_secs: None,
+        max_bytes: u64::from(MAX_BODY_BYTES),
+    })
+    .map_err(curl_get::GetError::message)
 }
 
 #[cfg(test)]
@@ -253,7 +222,7 @@ mod tests {
 
     #[test]
     fn header_values_with_quotes_are_refused() {
-        let headers = [("Authorization", "Bearer a\"b".to_owned())];
+        let headers = [("Authorization", "Bearer a\"b")];
         assert_eq!(
             request("http://127.0.0.1:9/x", &headers),
             Err("credential contains unsupported characters")

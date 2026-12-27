@@ -42,6 +42,14 @@ impl PreviewWake {
     }
 }
 
+/// `WM_CLASS` of the settings preview window, distinct from the real lock windows.
+fn preview_window_identity() -> X11WindowIdentity {
+    X11WindowIdentity {
+        instance: "flamewm-lock-preview".to_owned(),
+        class: "flamewm-lock-preview".to_owned(),
+    }
+}
+
 /// Shared preview loop. `ribbons` selects the animated background and nothing else.
 pub(super) fn preview_loop(
     settings: &LockSettings,
@@ -63,7 +71,10 @@ pub(super) fn preview_loop(
         "FlameWM lock preview"
     };
     let surface = runtime
-        .create_surface(template, overlay_config(root_width, root_height, title))
+        .create_surface(
+            template,
+            overlay_config(root_width, root_height, title, preview_window_identity()),
+        )
         .map_err(|error| format!("create preview surface: {error:?}"))?;
     // The document lays out in css pixels at the saved UI scale and rasterises at ui x device (issue #501).
     let ui = super::surface::lock_ui_scale();
@@ -80,7 +91,7 @@ pub(super) fn preview_loop(
     // preview is shown. The real background follows immediately after, as
     // `sync_live_settings` does for the lock. Ribbons has no cheap first frame, so
     // it keeps rendering its opening frame eagerly.
-    let first_background = match frames.as_mut() {
+    let first_background = document::SharedBackground::from(match frames.as_mut() {
         Some(frames) => frames.frame(started),
         None => RuntimeImage {
             source: "lock-background-first-frame".to_string(),
@@ -88,7 +99,7 @@ pub(super) fn preview_loop(
             height,
             pixels: crate::background::flat(width, height, settings.background_color),
         },
-    };
+    });
     let mut next_frame = started + interval;
     // Ribbons shows the background alone: its lock projection is never built.
     let lock_ui = preview_lock_ui(ribbons, || {
@@ -106,7 +117,7 @@ pub(super) fn preview_loop(
     });
     runtime
         .with_document(surface, |document_view| {
-            document::apply_document(document_view, settings, width, height, first_background)?;
+            document::apply_document(document_view, settings, width, height, &first_background)?;
             match &lock_ui {
                 Some((view, power)) => {
                     document::apply_view(document_view, view)?;

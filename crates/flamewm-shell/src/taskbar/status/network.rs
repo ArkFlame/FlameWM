@@ -261,33 +261,6 @@ pub fn project_visible_rows(
         .collect()
 }
 
-/// Deprecated duplicate of the core gated network view: no production
-/// callers (grep: no `network::project(` outside this file; the in-file
-/// availability-matrix test is the only remaining caller).
-///
-/// Parity verified field-by-field against
-/// `StatusViews::from_snapshot_gated` in `flamewm-shell-core/src/status.rs`:
-/// `visible` (`availability != Unavailable`), `enabled` (`== Available`),
-/// the kind/wifi-strength icon, the visibility-gated `label`,
-/// `strength_percent.min(100)`, and `wifi_enabled`/`networking_enabled`
-/// all match exactly. `StatusViews::from_snapshot` delegates to the gated
-/// constructor, so `apply` re-setting `visible`/`enabled` is idempotent,
-/// with no intentional divergence. Unlike `project_visible_rows`,
-/// `popover_view`, and `connected_row`, this carries no shell-only fields
-/// (paged rows, per-AP `interface`, pending-secret state).
-/// Use `StatusViews::from_snapshot_gated(snapshot).network` instead.
-#[must_use]
-#[deprecated(
-    since = "0.2.48",
-    note = "use StatusViews::from_snapshot_gated(snapshot).network"
-)]
-pub fn project(snapshot: &SystemSnapshot) -> NetworkView {
-    apply(
-        flamewm_shell_core::StatusViews::from_snapshot(snapshot).network,
-        snapshot,
-    )
-}
-
 /// Applies the network availability matrix to a base view already derived from
 /// the same snapshot. Availability matrix: Unknown visible but disabled,
 /// Available visible and enabled, Unavailable hidden. Intent/popover stay

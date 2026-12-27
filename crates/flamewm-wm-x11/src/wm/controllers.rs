@@ -148,4 +148,25 @@ impl<C: Connection> Wm<'_, C> {
             entry.last_title_click = controller.last_title_click;
         }
     }
+
+    /// Stores the reducer's `next` state, then runs its `commit` effects. The store has to come first:
+    /// effects read the stored session, and an idle cancel writes it. If an effect fails, X may hold a
+    /// partial result the reducer did not plan, so an interaction in progress is ended to idle with its
+    /// pointer grab released; no drag or resize continues from geometry the server may not have. The
+    /// error still reaches the caller.
+    pub(super) fn store_then_execute(
+        &mut self,
+        client: Window,
+        next: &ControllerState,
+        commit: &interaction::PointerCommit,
+    ) -> Result<(), ReplyError> {
+        let interacting =
+            !next.session.is_idle() || !matches!(self.session_of(client), InteractionSession::Idle);
+        self.store_controller(client, next);
+        let result = self.execute_effects(client, commit);
+        if result.is_err() && interacting {
+            self.abort_session_to_idle(client);
+        }
+        result
+    }
 }

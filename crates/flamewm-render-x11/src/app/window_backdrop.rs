@@ -225,7 +225,6 @@ pub(crate) fn moved_strips(
 }
 
 /// Copies one `(x, y, width, height)` sub-rect of `width`-wide words.
-#[cfg(test)]
 pub(crate) fn crop_words(src: &[u32], src_width: u32, rect: (u32, u32, u32, u32)) -> Vec<u32> {
     let (x, y, w, h) = rect;
     let mut out = Vec::with_capacity(w as usize * h as usize);
@@ -257,6 +256,69 @@ pub(crate) fn snapshot_unchanged(
     root: (i32, i32),
 ) -> bool {
     old.root == root && (old.width, old.height) == size && old.words == words
+}
+
+/// Bounding box `(x, y, width, height)` of the words that differ between two `size` snapshots, or
+/// `None` when they are equal. Malformed input reports the whole window, so it is never skipped.
+#[must_use]
+pub(crate) fn changed_rect(
+    old: &[u32],
+    new: &[u32],
+    size: (u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    let stride = size.0 as usize;
+    if stride == 0 {
+        return None;
+    }
+    if old.len() != new.len() || new.len() != stride * size.1 as usize {
+        return Some((0, 0, size.0, size.1));
+    }
+    // (min x, min y, max x, max y) over the rows that differ.
+    let mut bounds: Option<(usize, usize, usize, usize)> = None;
+    let rows = old
+        .chunks_exact(stride)
+        .zip(new.chunks_exact(stride))
+        .enumerate();
+    for (row, (before, after)) in rows {
+        let Some(first) = before.iter().zip(after).position(|(p, q)| p != q) else {
+            continue;
+        };
+        let last = before
+            .iter()
+            .zip(after)
+            .rposition(|(p, q)| p != q)
+            .unwrap_or(first);
+        bounds = Some(match bounds {
+            Some((x0, y0, x1, _)) => (x0.min(first), y0, x1.max(last), row),
+            None => (first, row, last, row),
+        });
+    }
+    bounds.map(|(x0, y0, x1, y1)| {
+        (
+            x0 as u32,
+            y0 as u32,
+            (x1 - x0 + 1) as u32,
+            (y1 - y0 + 1) as u32,
+        )
+    })
+}
+
+/// Source origin, destination origin and extent of the pixels a `delta` move keeps: the pixel at
+/// `dst` takes the old pixel at `dst + delta`, as [`shift_words_in_place`] does. `None` when the
+/// move keeps nothing.
+pub(crate) fn overlap_copy(
+    size: (u32, u32),
+    delta: (i64, i64),
+) -> Option<((u32, u32), (u32, u32), (u32, u32))> {
+    let (w, h) = (i64::from(size.0), i64::from(size.1));
+    let (dx, dy) = delta;
+    if dx.abs() >= w || dy.abs() >= h {
+        return None;
+    }
+    let src = (dx.max(0) as u32, dy.max(0) as u32);
+    let dst = ((-dx).max(0) as u32, (-dy).max(0) as u32);
+    let extent = ((w - dx.abs()) as u32, (h - dy.abs()) as u32);
+    Some((src, dst, extent))
 }
 
 /// Loop wake-up for a recapture deferred behind queued events: due at once (the loop drains the
@@ -431,6 +493,7 @@ impl X11App {
             return Ok(());
         }
         let _capture_span = flamewm_profiler::start("render.backdrop.capture");
+        let root_span = flamewm_profiler::start("render.backdrop.root_origin");
         let root = unsafe { self.root_size() };
         let root_window = unsafe { XRootWindow(self.display, self.screen) };
         let pending = unsafe { XEventsQueued(self.display, crate::xlib::QUEUED_AFTER_READING) } > 0;
@@ -454,6 +517,7 @@ impl X11App {
                 (x, y)
             }
         };
+        drop(root_span);
         let (width, height) = (self.width, self.height);
         let live = unsafe { self.compose_live_backdrop((rx, ry, width, height)) };
         let (words, canvas_epoch) = match live {
@@ -466,7 +530,9 @@ impl X11App {
                     .as_mut()
                     .ok_or("window backdrop: no spec")?;
                 // SAFETY: the window's display is live.
+                let outputs_span = flamewm_profiler::start("render.backdrop.outputs");
                 let outputs = unsafe { crate::backdrop::published_wallpaper_outputs(self.display) };
+                drop(outputs_span);
                 if state
                     .canvas
                     .as_ref()
@@ -545,10 +611,41 @@ impl X11App {
             .as_ref()
             .filter(|old| (old.width, old.height) == (width, height))
             .map(|old| old.pixmap);
-        let upload = match reuse {
-            Some(pixmap) => unsafe { self.upload_argb_into_pixmap(pixmap, &words, width, height) }
-                .map(|()| None),
-            None => unsafe { self.upload_argb_pixmap(&words, width, height) }.map(Some),
+        // The retained pixmap always holds `captured.words` (only this file's capture and move paths
+        // write it), so a live composition re-uploads just the bounding box of the pixels that
+        // changed. A canvas crop keeps the full upload: its canvas epoch already bounds what changed.
+        let previous = self
+            .window_backdrop
+            .as_ref()
+            .and_then(|state| state.captured.as_ref())
+            .filter(|old| (old.width, old.height) == (width, height));
+        let changed = match (canvas_epoch, previous) {
+            (None, Some(old)) => changed_rect(&old.words, &words, (width, height)),
+            _ => Some((0, 0, width, height)),
+        };
+        let upload = match (reuse, changed) {
+            (Some(_), None) => Ok(None),
+            (Some(pixmap), Some((x, y, w, h))) => {
+                let block =
+                    (w < width || h < height).then(|| crop_words(&words, width, (x, y, w, h)));
+                let pixels = block.as_deref().unwrap_or(&words[..]);
+                match self.backdrop_argb_visual() {
+                    // SAFETY: `pixmap` is the retained snapshot of this size and the region lies inside it.
+                    Ok(visual) => unsafe {
+                        self.upload_argb32_words_at(
+                            pixmap,
+                            visual,
+                            pixels,
+                            w,
+                            h,
+                            (x as i32, y as i32),
+                        )
+                    }
+                    .map(|()| None),
+                    Err(error) => Err(error),
+                }
+            }
+            (None, _) => unsafe { self.upload_argb_pixmap(&words, width, height) }.map(Some),
         };
         drop(upload_span);
         if let Some(state) = self.window_backdrop.as_mut() {
@@ -609,6 +706,40 @@ impl X11App {
             .map(|backdrop| backdrop.pixmap)
             .ok_or("window backdrop: no snapshot pixmap")?;
         let visual = self.backdrop_argb_visual()?;
+        // The pixmap still holds the snapshot at the old root. Move the overlap on the server, so the
+        // strips below are the only pixels that cross to it and the pixmap matches the shifted words.
+        let old_root = self
+            .window_backdrop
+            .as_ref()
+            .and_then(|state| state.captured.as_ref())
+            .map(|old| old.root);
+        if let Some(old_root) = old_root {
+            let delta = (
+                i64::from(root.0) - i64::from(old_root.0),
+                i64::from(root.1) - i64::from(old_root.1),
+            );
+            if let Some((src, dst, extent)) = overlap_copy((width, height), delta) {
+                // SAFETY: the pixmap and the GC live on this display; both rects lie inside the pixmap.
+                unsafe {
+                    let gc = XCreateGC(self.display, pixmap, 0, std::ptr::null_mut());
+                    if !gc.is_null() {
+                        XCopyArea(
+                            self.display,
+                            pixmap,
+                            pixmap,
+                            gc,
+                            src.0 as std::os::raw::c_int,
+                            src.1 as std::os::raw::c_int,
+                            extent.0,
+                            extent.1,
+                            dst.0 as std::os::raw::c_int,
+                            dst.1 as std::os::raw::c_int,
+                        );
+                        XFreeGC(self.display, gc);
+                    }
+                }
+            }
+        }
         for ((x, y, w, h), pixels) in strips {
             unsafe {
                 self.upload_argb32_words_at(
@@ -650,7 +781,11 @@ impl X11App {
         let blur_percent = state.spec.blur_percent;
         let live = state
             .live
-            .get_or_insert_with(|| unsafe { LiveScene::new(display, screen) })
+            .get_or_insert_with(|| {
+                // Runs once per window: the extension, atom and root-claim round trips.
+                let _setup_span = flamewm_profiler::start("render.backdrop.live_setup");
+                unsafe { LiveScene::new(display, screen) }
+            })
             .as_mut()?;
         let _span = flamewm_profiler::start("render.backdrop.live");
         unsafe { live.compose(display, screen, window, rect, blur_percent) }
@@ -889,6 +1024,30 @@ mod tests {
     }
 
     #[test]
+    fn changed_rect_bounds_only_the_differing_pixels() {
+        assert_eq!(changed_rect(&[1, 2, 3, 4], &[1, 2, 3, 4], (2, 2)), None);
+        // Row 0 differs at column 1 and row 1 at column 2: the box is columns 1..=2, rows 0..=1.
+        assert_eq!(
+            changed_rect(&[0; 6], &[0, 9, 0, 0, 0, 8], (3, 2)),
+            Some((1, 0, 2, 2))
+        );
+        assert_eq!(changed_rect(&[0; 4], &[1; 4], (2, 2)), Some((0, 0, 2, 2)));
+    }
+
+    #[test]
+    fn overlap_copy_keeps_exactly_the_pixels_a_shift_keeps() {
+        assert_eq!(
+            overlap_copy((10, 8), (2, 3)),
+            Some(((2, 3), (0, 0), (8, 5)))
+        );
+        assert_eq!(
+            overlap_copy((10, 8), (-2, -3)),
+            Some(((0, 0), (2, 3), (8, 5)))
+        );
+        assert_eq!(overlap_copy((10, 8), (10, 0)), None);
+    }
+
+    #[test]
     fn mirror_capacity_covers_the_window_it_was_chosen_for() {
         for size in [(1, 1), (80, 40), (900, 700), (3840, 2160)] {
             let capacity = mirror_capacity(size);
@@ -954,9 +1113,7 @@ mod request_tests {
 
     fn spec(opacity_percent: u8, blur_percent: u8) -> WindowBackdrop {
         WindowBackdrop {
-            wallpaper: "/w.png".into(),
-            fit: "fill".into(),
-            packaged_root: std::path::PathBuf::from("/share"),
+            wallpaper: crate::backdrop::DesktopSource::Solid([0x23, 0x26, 0x29]),
             opacity_percent,
             blur_percent,
         }

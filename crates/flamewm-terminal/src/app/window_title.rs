@@ -49,8 +49,18 @@ fn short_dir(dir: &Path, home: Option<&Path>) -> String {
 
 impl App {
     /// The title to show when it changed since the last call, else `None`, so the caller writes the
-    /// window property only on a real change. Reads the focused pane's foreground job from `/proc`.
+    /// window property only on a real change. Reads the focused pane's foreground job from `/proc`, and only when
+    /// the focus moved or a key press or focused-pane output made the title's sources possibly change.
     pub(crate) fn take_window_title(&mut self) -> Option<String> {
+        let focus = self
+            .tabs
+            .get(self.active)
+            .map(|tab| (self.active, tab.focused));
+        if !self.window_title_due && focus == self.window_title_focus {
+            return None;
+        }
+        self.window_title_due = false;
+        self.window_title_focus = focus;
         let title = self.current_window_title();
         if title == self.window_title {
             return None;

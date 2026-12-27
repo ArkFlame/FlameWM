@@ -22,10 +22,11 @@ pub(crate) struct HostState {
     pub(crate) audio_icons: crate::projection::AudioIcons,
     pub(crate) latest_sequence: u64,
     pub(crate) active_sequence: Option<u64>,
-    /// Local date the open calendar was last armed for. `None` while the popup is closed or
-    /// after a fired midnight wake, so the next tick re-arms for the following day.
+    /// Local date the pending calendar midnight wake was armed for. `None` when no wake is
+    /// pending. A close keeps the wake (the reactor cannot cancel it), so this survives until
+    /// the wake fires and clears it.
     pub(crate) calendar_day: Option<(i32, u8, u8)>,
-    /// Generation of the armed calendar midnight timer. A closed or re-armed popup bumps it, so
-    /// a stale one-shot callback is a no-op instead of reprojecting a different popup.
+    /// Generation of the armed calendar midnight timer. A failed registration bumps it, so a
+    /// stale one-shot callback is a no-op instead of acting on a different wake.
     pub(crate) calendar_midnight: u64,
 }

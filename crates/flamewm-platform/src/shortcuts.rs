@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use flamewm_api::chord::chord_tokens;
 use flamewm_api::shortcuts::{
     ACTION_CLIPBOARD_HISTORY, ACTION_DOCK_AUTO_HIDE_TOGGLE, ACTION_FOCUS_DOWN, ACTION_FOCUS_LEFT,
     ACTION_FOCUS_RIGHT, ACTION_FOCUS_UP, ACTION_FULLSCREEN_ESCAPE, ACTION_KEYBOARD_MOVE,
@@ -643,15 +644,11 @@ impl ShortcutRegistry {
 pub fn normalize(raw: &str) -> String {
     // Build the joined form directly; the previous Vec + join allocated twice per call.
     let mut normalized = String::with_capacity(raw.len());
-    for part in raw
-        .split('+')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
+    for token in chord_tokens(raw) {
         if !normalized.is_empty() {
             normalized.push('+');
         }
-        normalized.push_str(part);
+        normalized.push_str(token);
     }
     normalized
 }
@@ -659,14 +656,8 @@ pub fn normalize(raw: &str) -> String {
 /// Case-insensitive comparison of a raw binding with an already-normalized one, without
 /// materializing `normalize(raw)`.
 fn normalized_eq(raw: &str, normalized: &str) -> bool {
-    let mut left = raw
-        .split('+')
-        .map(str::trim)
-        .filter(|part| !part.is_empty());
-    let mut right = normalized
-        .split('+')
-        .map(str::trim)
-        .filter(|part| !part.is_empty());
+    let mut left = chord_tokens(raw);
+    let mut right = chord_tokens(normalized);
     loop {
         match (left.next(), right.next()) {
             (None, None) => return true,
@@ -745,13 +736,15 @@ fn token_is(token: &str, names: &[&str]) -> bool {
 /// not typing keys and are handled by [`is_modifier_only`].
 #[must_use]
 pub fn is_bare_typing_key(normalized: &str) -> bool {
-    let Some((prefix, key)) = normalized.rsplit_once('+') else {
-        return is_typing_key(normalized.trim());
-    };
-    is_typing_key(key.trim())
-        && !prefix
-            .split('+')
-            .any(|token| token_is(token.trim(), &COMMAND_MODIFIERS))
+    let mut tokens = chord_tokens(normalized).peekable();
+    let mut command = false;
+    while let Some(token) = tokens.next() {
+        if tokens.peek().is_none() {
+            return is_typing_key(token) && !command;
+        }
+        command |= token_is(token, &COMMAND_MODIFIERS);
+    }
+    false
 }
 
 pub fn validate_binding(normalized: &str) -> FlameResult<()> {
@@ -761,7 +754,8 @@ pub fn validate_binding(normalized: &str) -> FlameResult<()> {
             "shortcut binding is invalid",
         ));
     }
-    if normalized.split('+').any(str::is_empty) {
+    // A stored chord is canonical: anything `normalize` would change has an empty token.
+    if normalize(normalized) != normalized {
         return Err(FlameError::new(
             ErrorCode::InvalidArgument,
             "shortcut contains an empty token",
@@ -772,9 +766,8 @@ pub fn validate_binding(normalized: &str) -> FlameResult<()> {
 
 #[must_use]
 pub fn is_modifier_only(normalized: &str) -> bool {
-    normalized
-        .split('+')
-        .all(|token| token_is(token, &MODIFIER_NAMES))
+    chord_tokens(normalized).next().is_some()
+        && chord_tokens(normalized).all(|token| token_is(token, &MODIFIER_NAMES))
 }
 
 #[cfg(test)]
@@ -1190,6 +1183,49 @@ mod tests {
         assert_eq!(
             effective.binding(ACTION_TILE_LEFT),
             Some(&KeyBinding::assigned("Super+Left"))
+        );
+    }
+
+    #[test]
+    fn plus_key_survives_normalization() {
+        assert_eq!(normalize("Ctrl++"), "Ctrl++");
+        assert_eq!(normalize("Ctrl + +"), "Ctrl++");
+        assert_eq!(normalize("Super+Shift++"), "Super+Shift++");
+        assert_eq!(normalize("+"), "+");
+        assert_eq!(normalize("Ctrl++Alt"), "Ctrl++Alt");
+        // Separator-only edges still drop, as before.
+        assert_eq!(normalize("Ctrl+"), "Ctrl");
+        assert_eq!(normalize("Ctrl+Shift+d"), "Ctrl+Shift+d");
+        assert_eq!(normalize("  Ctrl + Shift  "), "Ctrl+Shift");
+        // Normalizing is idempotent, so a stored chord re-validates.
+        for raw in ["Ctrl++", "+", "Super+Shift++"] {
+            assert_eq!(normalize(&normalize(raw)), normalize(raw));
+            assert!(validate_binding(&normalize(raw)).is_ok(), "{raw}");
+        }
+        assert!(validate_binding("Ctrl+").is_err());
+        assert!(normalized_eq("Ctrl++", "ctrl++"));
+        assert!(!normalized_eq("Ctrl++", "Ctrl"));
+    }
+
+    #[test]
+    fn plus_key_chord_is_a_command_chord_and_bare_plus_is_a_typing_key() {
+        assert!(is_bare_typing_key(&normalize("+")));
+        assert!(!is_bare_typing_key(&normalize("Ctrl++")));
+        assert!(!is_bare_typing_key(&normalize("Super++")));
+        let mut registry = ShortcutRegistry::default();
+        registry
+            .set(ACTION_SHOW_DESKTOP, "Ctrl++")
+            .expect("Ctrl++ is a valid chord");
+        assert_eq!(
+            registry.binding(ACTION_SHOW_DESKTOP),
+            Some(&KeyBinding::assigned("Ctrl++"))
+        );
+        assert_eq!(
+            registry
+                .set(ACTION_SHOW_DESKTOP, "+")
+                .expect_err("a bare + must be rejected")
+                .code,
+            ErrorCode::InvalidArgument
         );
     }
 

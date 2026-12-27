@@ -123,6 +123,9 @@ impl SharedBuffers {
 /// retaining coverage without limit.
 const COVERAGE_POOL_CAP: usize = 16;
 const REUSABLE_COVERAGE_CAP: usize = 1024 * 1024;
+/// Total capacity the idle pool may keep per thread. The count cap alone let sixteen buffers of up
+/// to [`REUSABLE_COVERAGE_CAP`] stay resident after one large paint.
+const COVERAGE_POOL_BYTE_CAP: usize = 1024 * 1024;
 
 thread_local! {
     static COVERAGE_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
@@ -134,14 +137,15 @@ fn take_coverage() -> Vec<u8> {
 }
 
 /// Returns a finished mask's coverage to the pool so the next [`text_mask`] refills it instead of
-/// allocating. Buffers beyond [`COVERAGE_POOL_CAP`] are dropped.
+/// allocating. Buffers beyond [`COVERAGE_POOL_CAP`], or past [`COVERAGE_POOL_BYTE_CAP`] in total, are dropped.
 pub fn reclaim_coverage(coverage: Vec<u8>) {
     if coverage.capacity() > REUSABLE_COVERAGE_CAP {
         return;
     }
     COVERAGE_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
-        if pool.len() < COVERAGE_POOL_CAP {
+        let held: usize = pool.iter().map(Vec::capacity).sum();
+        if pool.len() < COVERAGE_POOL_CAP && held + coverage.capacity() <= COVERAGE_POOL_BYTE_CAP {
             pool.push(coverage);
         }
     });
@@ -183,6 +187,10 @@ const SHAPED_SETS: u64 = SHAPED_SLOTS / SHAPED_WAYS;
 const SHAPED_TEXT_CAP: usize = 512;
 const SHAPED_MASK_CAP: usize = 16 * 1024;
 const FALLBACK_FACE_CAP: usize = 32;
+/// Most font-file bytes the open fallback faces may hold together. fontdue keeps every glyph outline
+/// of a parsed face, so a few CJK or colour-emoji files reached hundreds of megabytes under the
+/// count cap alone. Counted in file bytes because the parsed size is not known before parsing.
+const FALLBACK_FACE_BYTE_CAP: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct RunKey {
@@ -325,6 +333,8 @@ struct FontCache {
     font: Font,
     /// Installed faces opened for characters `font` lacks, in the order they were first needed.
     faces: Vec<Font>,
+    /// Font-file bytes of the faces in `faces`, bounded by [`FALLBACK_FACE_BYTE_CAP`].
+    face_bytes: usize,
     /// Which `faces` entry a file opened as, so one face serves every character it covers.
     face_files: HashMap<std::path::PathBuf, usize>,
     /// Face indices for characters `font` lacks, including misses, scoped to a text style.
@@ -448,6 +458,7 @@ impl FontCache {
         Self {
             font,
             faces: Vec::new(),
+            face_bytes: 0,
             face_files: HashMap::new(),
             fallbacks: FastMap::default(),
             glyphs: FastMap::default(),
@@ -515,12 +526,16 @@ impl FontCache {
         if let Some(index) = self.face_files.get(file) {
             return Some(*index);
         }
-        let font = load_font_file(file)?;
-        if self.faces.len() >= FALLBACK_FACE_CAP {
+        let (font, bytes) = load_font_file(file)?;
+        if self.faces.len() >= FALLBACK_FACE_CAP
+            || self.face_bytes.saturating_add(bytes) > FALLBACK_FACE_BYTE_CAP
+        {
             self.fallbacks.clear();
             self.face_files.clear();
             self.faces.clear();
+            self.face_bytes = 0;
         }
+        self.face_bytes += bytes;
         self.faces.push(font);
         self.face_files
             .insert(file.to_path_buf(), self.faces.len() - 1);
@@ -612,51 +627,61 @@ fn fc_match_output(flags: &[&str], format: &str, pattern: &str) -> Option<String
 
 /// Runs `command` and returns its stdout when it exits successfully within `timeout`; `None` otherwise.
 ///
-/// The reader thread owns the child: it drains stdout to EOF, reaps the child, and only then sends
-/// `(stdout, status)`. The caller's `recv_timeout` therefore bounds the whole run, including the wait
-/// that follows EOF (a child may close stdout and still hang). The caller holds the font lock, so an
-/// unbounded wait here would freeze every text draw. On timeout the child is killed by pid through
-/// `kill(1)`: std has no signal API and the handle lives on the reader thread, so no libc binding is
-/// needed.
+/// A reader thread drains stdout to EOF and sends it. The caller keeps the child and waits for its exit
+/// against the same deadline, so the bound also covers a child that closes stdout and then hangs. The
+/// caller holds the font lock, so the wait never outlasts `timeout`. On timeout the caller kills its own
+/// unreaped handle: std knows whether the child was reaped, so no pid is signalled and none can be reused.
 fn run_bounded(
     command: &mut std::process::Command,
     timeout: std::time::Duration,
 ) -> Option<String> {
     use std::io::Read;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + timeout;
     let mut child = command.spawn().ok()?;
-    let pid = child.id();
+    // Taken while the child is unreaped; the pidfd wakes the wait the moment the child exits.
+    let pidfd = flamewm_api::child_wait::pidfd(&child);
+    let stdout = child.stdout.take();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut text = String::new();
-        let read = child
-            .stdout
-            .take()
-            .is_some_and(|mut stdout| stdout.read_to_string(&mut text).is_ok());
-        let status = child.wait();
-        let _ = sender.send((read.then_some(text), status.ok()));
+        let read = stdout.is_some_and(|mut stdout| stdout.read_to_string(&mut text).is_ok());
+        let _ = sender.send(read.then_some(text));
     });
-    match receiver.recv_timeout(timeout) {
-        Ok((Some(text), Some(status))) => status.success().then_some(text),
-        Ok(_) => None,
-        Err(_) => {
-            // Timed out, or the reader died before reporting: stop the child. Its pid can be reused only
-            // if the reader reaped the child in the instant before this kill.
-            kill_pid(pid);
-            None
+    let text = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Some(text)) => text,
+        Ok(None) | Err(_) => {
+            stop(child);
+            return None;
         }
+    };
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success().then_some(text),
+            Ok(None) => {}
+            Err(_) => {
+                stop(child);
+                return None;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            stop(child);
+            return None;
+        }
+        flamewm_api::child_wait::park(pidfd.as_ref(), pause.min(remaining));
+        pause = (pause * 2).min(Duration::from_millis(8));
     }
 }
 
-/// Sends SIGKILL to `pid` through `kill(1)`; failures are ignored because the child may have exited.
-fn kill_pid(pid: u32) {
-    use std::process::{Command, Stdio};
-    let _ = Command::new("kill")
-        .arg("-KILL")
-        .arg(pid.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// Kills a child this caller still owns and reaps it on a detached thread, so a child that ignores
+/// SIGKILL cannot stall the caller while it holds the font lock.
+fn stop(mut child: std::process::Child) {
+    let _ = child.kill();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// File of an installed family via `fc-match` with a 3 s bound; `None` when fontconfig is missing, times out or
@@ -837,9 +862,14 @@ fn log_family_fallback_once(family: &str) {
     eprintln!("{}", family_fallback_notice(family));
 }
 
-fn load_font_file(file: &std::path::Path) -> Option<Font> {
+/// Reads and parses one font file. Returns the face with the file's byte count, which the fallback
+/// face budget charges.
+fn load_font_file(file: &std::path::Path) -> Option<(Font, usize)> {
     let bytes = std::fs::read(file).ok()?;
-    Font::from_bytes(bytes, FontSettings::default()).ok()
+    let len = bytes.len();
+    Font::from_bytes(bytes, FontSettings::default())
+        .ok()
+        .map(|font| (font, len))
 }
 
 /// Caps the cache so a hostile stream of distinct sizes cannot grow memory without bound.
@@ -897,11 +927,11 @@ fn collect(dir: &std::path::Path, depth: u8, found: &mut Vec<(usize, std::path::
 }
 
 fn find_font() -> Option<Font> {
-    static FALLBACK: std::sync::OnceLock<Result<Font, String>> = std::sync::OnceLock::new();
     static NO_FONT_LOG: std::sync::Once = std::sync::Once::new();
     let preferred = PREFERRED_FAMILY.lock().ok().and_then(|guard| guard.clone());
     if let Some(family) = preferred.as_deref() {
-        if let Some(font) = preferred_font_file(family).and_then(|file| load_font_file(&file)) {
+        let loaded = preferred_font_file(family).and_then(|file| load_font_file(&file));
+        if let Some((font, _)) = loaded {
             return Some(font);
         }
         log_family_fallback_once(family);
@@ -934,28 +964,26 @@ fn find_font() -> Option<Font> {
     }
 
     // Last resort: a permissively licensed font shipped with the binary. The bytes are referenced
-    // only on this failure path, so a machine with system fonts never faults them into RAM; keeping
-    // the include_bytes! here avoids an eagerly used static as well. The parse is cached behind the
-    // OnceLock so a font-less machine pays for it once. One report per process names the actual
-    // outcome: fallback in use, or text skipped when the bundled font is unreadable too.
-    let fallback = FALLBACK.get_or_init(|| {
-        Font::from_bytes(
-            &include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf")[..],
-            FontSettings::default(),
-        )
-        .map_err(|error| ToString::to_string(&error))
-    });
-    match fallback {
+    // only on this failure path, so a machine with system fonts never faults them into RAM. The
+    // parse goes straight to the caller: a cached copy here would stay resident beside the one the
+    // font cache holds. A font-less machine re-parses it only after `unload`, which is rare. One
+    // report per process names the actual outcome: fallback in use, or text skipped when the
+    // bundled font is unreadable too.
+    match Font::from_bytes(
+        &include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf")[..],
+        FontSettings::default(),
+    ) {
         Ok(font) => {
             NO_FONT_LOG.call_once(|| {
                 eprintln!(
                     "flamewm: no system font found; using bundled DejaVuSansMono fallback; blast_radius=works:non-text-ui|degraded:text"
                 );
             });
-            Some(font.clone())
+            Some(font)
         }
-        Err(cause) => {
-            NO_FONT_LOG.call_once(|| eprintln!("{}", bundled_font_failure_notice(cause)));
+        Err(error) => {
+            let cause = ToString::to_string(&error);
+            NO_FONT_LOG.call_once(|| eprintln!("{}", bundled_font_failure_notice(&cause)));
             None
         }
     }

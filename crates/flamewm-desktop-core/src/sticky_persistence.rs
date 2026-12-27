@@ -33,15 +33,25 @@ pub fn load(path: &Path) -> FlameResult<StickyNoteStore> {
 }
 
 pub fn persist(path: &Path, store: &StickyNoteStore) -> FlameResult<()> {
+    write_serialized(path, &serialized_for_save(store)?)
+}
+
+/// Serializes `store` for a save. The loader refuses a file over `MAX_CONFIG_BYTES` and quarantines
+/// it, which would start the next login with no notes, so an oversized store is refused here and
+/// the last good file is kept.
+pub fn serialized_for_save(store: &StickyNoteStore) -> FlameResult<String> {
     let text = serialize(store);
-    // The loader refuses a file over `MAX_CONFIG_BYTES` and quarantines it, which would start the
-    // next login with no notes. Keep the last good file instead and report the failure.
     if text.len() as u64 > flamewm_api::safe_config::MAX_CONFIG_BYTES {
         return Err(FlameError::invalid(
             "sticky notes are too large to save; the previous file was kept",
         ));
     }
-    super::atomic_file::write_text(path, "sticky state", &text)
+    Ok(text)
+}
+
+/// Atomically replaces the sticky state file with `text` from [`serialized_for_save`].
+pub fn write_serialized(path: &Path, text: &str) -> FlameResult<()> {
+    super::atomic_file::write_text(path, "sticky state", text)
 }
 
 #[must_use]

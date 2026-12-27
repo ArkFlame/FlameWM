@@ -14,6 +14,7 @@
 use std::io;
 use std::time::Duration;
 
+use flamewm_api::child_wait;
 use flamewm_dbus_reactor::{BusKind, BusPump, Message};
 use rustix::fs::{Mode, OFlags};
 use rustix::process::{Resource, Rlimit, getrlimit, setpriority_process, setrlimit};
@@ -366,38 +367,19 @@ pub fn spawn_user_program_reaped(command: &mut std::process::Command) -> io::Res
     let child = spawn_user_program(command)?;
     let pid = child.id();
     sweep_pending_reaps();
-    // The child sits behind an `Arc<Mutex<_>>` so a failed spawn hands it back instead of
-    // dropping it unreaped; the program itself did launch either way.
-    let child = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
-    let thread_child = std::sync::Arc::clone(&child);
-    let spawned = std::thread::Builder::new()
-        .name(format!("flamewm-reap-{pid}"))
-        .spawn(move || {
-            let taken = thread_child
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(mut child) = taken {
-                let _ = child.wait();
-            }
-        });
-    if spawned.is_err() {
+    // A failed thread start hands the child back instead of dropping it unreaped; the program
+    // itself did launch either way.
+    if let Err(mut child) = child_wait::reap_on_thread(child, format!("flamewm-reap-{pid}")) {
         // No thread could be started: sample briefly so a just-exited program is usually
         // reaped, then park the handle for the next successful launch to sweep.
-        let taken = child
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(mut child) = taken {
-            let deadline = std::time::Instant::now() + REAP_FALLBACK_GRACE;
-            while std::time::Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(None) => std::thread::sleep(REAP_FALLBACK_POLL),
-                    _ => return Ok(pid),
-                }
+        let deadline = std::time::Instant::now() + REAP_FALLBACK_GRACE;
+        while std::time::Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(None) => std::thread::sleep(REAP_FALLBACK_POLL),
+                _ => return Ok(pid),
             }
-            park_pending_reap(child);
         }
+        park_pending_reap(child);
     }
     Ok(pid)
 }

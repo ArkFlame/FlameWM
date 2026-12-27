@@ -24,8 +24,15 @@ cargo build --release --workspace --features flamewm-wm-wayland/drm
 mkdir -p .target/flamewm
 cargo run --quiet --release -p flamewm-render-compiler --bin flamewm-render-compile -- \
   -o .target/flamewm/flamewm-shell.rwr ui/index.html
-cargo run --quiet --release -p flamewm-render-compiler --bin flamewm-render-inspect -- \
-  .target/flamewm/flamewm-shell.rwr | grep -E '^(format=RWRB/2|assets=|nodes=|variables=)' >/dev/null
+# The inspector always prints these four lines; each one must be present, not just any one of them.
+inspect_out="$(cargo run --quiet --release -p flamewm-render-compiler --bin flamewm-render-inspect -- \
+  .target/flamewm/flamewm-shell.rwr)"
+for pattern in '^format=RWRB/2$' '^assets=[0-9]+$' '^nodes=[0-9]+$' '^variables=[0-9]+$'; do
+  if ! grep -Eq "$pattern" <<<"$inspect_out"; then
+    echo "ERROR: render inspect output has no line matching $pattern" >&2
+    exit 1
+  fi
+done
 # Ignored runtime evidence is not part of the package. The one intentional font
 # is the licensed last-resort fallback (assets/fonts/DejaVuSansMono.ttf, embedded
 # by flamewm-render-core glyphs.rs with LICENSE-DejaVu.txt beside it).

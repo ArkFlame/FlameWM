@@ -353,11 +353,13 @@ fn current_output_refresh_hz() -> u32 {
 fn handle(message: &Message, screencast: &RefCell<screencast::Backend>) -> MessageDisposition {
     // A `Start` reads the output's mode now, so the session paces against the current refresh and
     // a mode change applies to the next session. An unknown refresh stores 0 and paces at 60.
+    // The read can block this loop for REFRESH_PROBE_TIMEOUT, so a `Start` that cannot open a stream
+    // (no caller, wrong path, locked, or no consent source) skips it. See `Backend::start_may_open`.
     let is_start = message
         .interface()
         .is_some_and(|i| &*i == screencast::INTERFACE)
         && message.member().is_some_and(|m| &*m == "Start");
-    if is_start {
+    if is_start && screencast.borrow().start_may_open(message) {
         let refresh_hz = current_output_refresh_hz();
         screencast.borrow_mut().set_output_refresh_hz(refresh_hz);
     }

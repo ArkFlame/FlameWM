@@ -6,6 +6,7 @@ pub mod focus;
 pub mod surface_style;
 mod template;
 
+pub use flamewm_render_core::text_layout::{MeasureSource, measure_identity};
 pub use flamewm_render_core::{
     CompiledDocument, CompiledNode, InteractionState, NodeKind, Overflow, Style,
 };

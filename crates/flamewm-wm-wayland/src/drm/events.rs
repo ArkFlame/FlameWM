@@ -351,6 +351,8 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 // and buttons never arrive. Release them to clients now so nothing stays latched on return.
                 state.release_all_pressed_keys();
                 state.release_all_pressed_buttons();
+                // A latched sticky modifier from before the switch must not steer the first shortcut after it.
+                state.sticky.clear();
                 // A compositor move or resize waits for a release that never comes, so it would follow the
                 // pointer after the switch back. Cancel it as Escape does (the window returns to its start).
                 let _ = state.cancel_pointer_grab();
@@ -440,10 +442,10 @@ fn drop_capture_for_pause(state: &mut State) {
 const KEPT_FD_RETRY_DELAYS_MS: [u64; 5] = [50, 250, 500, 1000, 2000];
 
 /// Kept-fd resume attempts per activation, the first one included: one plus one per delay above.
-const KEPT_FD_RESUME_ATTEMPTS: u32 = 6;
+pub(super) const KEPT_FD_RESUME_ATTEMPTS: u32 = 6;
 
 /// Delay between kept-fd attempts once the bounded schedule is spent: the longest step of the schedule.
-const KEPT_FD_IDLE_RETRY_MS: u64 = 2000;
+pub(super) const KEPT_FD_IDLE_RETRY_MS: u64 = 2000;
 
 /// Delay before the next kept-fd resume attempt after `failed` failed ones. `None` once
 /// [`KEPT_FD_RESUME_ATTEMPTS`] attempts have failed. Pure, so the bound is tested without a seat.
@@ -456,9 +458,22 @@ pub(super) fn kept_fd_retry_delay(failed: u32) -> Option<Duration> {
         .map(|ms| Duration::from_millis(*ms))
 }
 
+/// Delay and failure count for the retry after `failed` failed attempts. Past the bounded schedule the
+/// chain keeps the idle delay instead of ending, so a paused display with an active session is not left
+/// frozen. The count keeps growing rather than clamping, so the exhaustion check in the callers
+/// (`failed == KEPT_FD_RESUME_ATTEMPTS`) fires once per chain, not on every idle retry. A new activation
+/// starts a chain at 1 again. Shared by the kept-fd and rebuild retry chains.
+pub(super) fn next_retry_step(failed: u32) -> (Duration, u32) {
+    match kept_fd_retry_delay(failed) {
+        Some(delay) => (delay, failed),
+        None => (Duration::from_millis(KEPT_FD_IDLE_RETRY_MS), failed),
+    }
+}
+
 /// Re-arms the notifier on the held fd and schedules the next kept-fd attempt after `failed` failed ones.
-/// Nothing is scheduled once the budget is spent: the device stays paused and a loud line says so.
-/// A chain that is already pending is superseded: its timer is removed, so at most one chain runs.
+/// Once the bounded schedule is spent the attempts continue at the idle delay, and the exhaustion
+/// ERROR and Fail stage line are emitted once for the chain. A chain that is already pending is
+/// superseded: its timer is removed, so at most one chain runs.
 fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
     let handle = {
         let mut d = drm.borrow_mut();
@@ -475,21 +490,14 @@ fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
     // Past the bounded schedule the chain does not end: a paused display with an active session would
     // stay frozen until the next VT switch. It keeps the longest delay and stops by itself once the
     // device resumes (`on_kept_fd_retry` returns) or the session goes inactive (the next activation re-arms).
-    let (delay, failed) = if let Some(delay) = kept_fd_retry_delay(failed) {
-        (delay, failed)
-    } else {
-        if failed == KEPT_FD_RESUME_ATTEMPTS {
-            flamewm_api::diag_eprintln!(
-                "flamewm-wayland: ERROR session resume failed {failed} times on the kept fd; \
-                 retrying every {KEPT_FD_IDLE_RETRY_MS}ms while the session is active"
-            );
-            stage_line(Stage::Drm, StageStatus::Fail, "kept_fd_resume_exhausted");
-        }
-        (
-            Duration::from_millis(KEPT_FD_IDLE_RETRY_MS),
-            KEPT_FD_RESUME_ATTEMPTS - 1,
-        )
-    };
+    if failed == KEPT_FD_RESUME_ATTEMPTS {
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: ERROR session resume failed {failed} times on the kept fd; \
+             retrying every {KEPT_FD_IDLE_RETRY_MS}ms while the session is active"
+        );
+        stage_line(Stage::Drm, StageStatus::Fail, "kept_fd_resume_exhausted");
+    }
+    let (delay, failed) = next_retry_step(failed);
     let again = Rc::clone(drm);
     match handle.insert_source(Timer::from_duration(delay), move |_, (), state| {
         on_kept_fd_retry(state, &again, failed);
@@ -504,9 +512,13 @@ fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
             );
         }
         Err(error) => {
+            // No timer, so no chain and no spin: the next logind ActivateSession (VT switch back) runs the
+            // kept-fd resume again, and a Resume with a new descriptor runs the rebuild.
             flamewm_api::diag_eprintln!(
-                "flamewm-wayland: session resume retry could not be armed: {error}"
+                "flamewm-wayland: session resume retry could not be armed: {error}; \
+                 the next session activation retries"
             );
+            stage_line(Stage::Drm, StageStatus::Fail, "kept_fd_retry_unarmed");
         }
     }
 }

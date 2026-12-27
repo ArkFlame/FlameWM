@@ -49,6 +49,23 @@ fn first_open_samples_now_and_arms_one_second() {
 }
 
 #[test]
+fn shell_menu_without_integration_owner_never_arms() {
+    let t0 = Instant::now();
+    assert!(!power_cpu_wanted(true, None));
+    assert_eq!(
+        advance_power_cpu_sampling(power_cpu_wanted(true, None), None, t0),
+        (false, None)
+    );
+}
+
+#[test]
+fn owner_closed_menu_never_arms_even_when_shell_is_open() {
+    assert!(!power_cpu_wanted(true, Some(false)));
+    assert!(!power_cpu_wanted(false, Some(true)));
+    assert!(power_cpu_wanted(true, Some(true)));
+}
+
+#[test]
 fn open_menu_waits_until_due_then_rearms() {
     let t0 = Instant::now();
     let due = t0 + POWER_CPU_SAMPLE_INTERVAL;

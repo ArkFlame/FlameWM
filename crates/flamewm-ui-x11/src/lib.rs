@@ -21,6 +21,7 @@ pub use keyboard_focus::{FocusProbe, tab_to_action_for_test};
 pub use event_source::{
     pump_events, run_surface_runtime_until, run_surface_runtime_with_reactor_access,
 };
+pub use flamewm_render_x11::SharedDisplay;
 pub use flamewm_render_x11::install_default_layout_measure;
 pub use flamewm_render_x11::set_live_backdrop_paused;
 pub use flamewm_render_x11::{
@@ -45,7 +46,6 @@ pub use surface_runtime::{
 
 use std::cell::RefCell;
 use std::os::fd::RawFd;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use flamewm_ui_document::KeyboardCapture;
@@ -73,113 +73,16 @@ pub use flamewm_render_core::glyphs::char_index_at as text_char_index_at;
 
 pub use flamewm_ui::{UiAction, UiEvent};
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct UiActionEvent {
-    pub action: String,
-    pub phase: UiActionPhase,
-    pub inside: bool,
-    pub button: u32,
-    pub modifiers: u32,
-    pub x: f32,
-    pub y: f32,
-    pub text: Option<String>,
-}
+// Neutral event and window types live in `flamewm-ui-backend`; re-exported so app code is unchanged.
+pub use flamewm_ui_backend::{
+    DropPayload, UiActionEvent, UiActionPhase, UiControllerEvent, UiDragAction, UiDragEvent,
+    UiKeyEvent, UiKeyPhase, UiWakeDrain, UiWindowRole,
+};
+// The trait and its neutral inputs, so backend-generic callers can name them through this crate.
+pub use flamewm_ui_backend::{UiBackend, WakeSource, WindowConfig, WindowIdentity, WindowSession};
 
-impl UiActionEvent {
-    #[must_use]
-    pub const fn ctrl_down(&self) -> bool {
-        self.modifiers & (1 << 2) != 0
-    }
-
-    #[must_use]
-    pub const fn shift_down(&self) -> bool {
-        self.modifiers & (1 << 0) != 0
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiKeyPhase {
-    Press,
-    Release,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UiKeyEvent {
-    pub phase: UiKeyPhase,
-    pub modifiers: Vec<String>,
-    pub key: String,
-    pub text: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiActionPhase {
-    Press,
-    Hover,
-    Motion,
-    Release,
-}
-
-/// Files dragged over, or dropped on, an XDND-enabled window. Positions are window-relative
-/// logical px. `Enter`/`Over` carry no paths: the data is only converted on drop.
-#[derive(Clone, Debug, PartialEq)]
-pub enum UiDragEvent {
-    Enter {
-        x: f32,
-        y: f32,
-    },
-    Over {
-        x: f32,
-        y: f32,
-    },
-    Leave,
-    Drop {
-        x: f32,
-        y: f32,
-        /// Local paths for `DropPayload::Uris`; empty for the other payloads.
-        paths: Vec<PathBuf>,
-        action: UiDragAction,
-        payload: DropPayload,
-    },
-}
-
-/// What a drop carries. `Uris` data is in `Drop::paths`. The Ark payload asks the owner to
-/// extract the source's selection into the window's current folder over `DBus`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DropPayload {
-    Uris,
-    ArkExtract { service: String, path: String },
-}
-
-/// The action the drag source requested for a drop. A move is only a request: the owner decides
-/// whether to perform it (the desktop asks for confirmation first).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiDragAction {
-    Copy,
-    Move,
-    Link,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum UiControllerEvent {
-    Action(UiActionEvent),
-    Key(UiKeyEvent),
-    /// XDND drop-target traffic (only for windows opted in with `with_file_drop_target`).
-    Drag(UiDragEvent),
-    /// The window's client size settled (logical px). Emitted once per settled size.
-    Resized {
-        width: u32,
-        height: u32,
-    },
-    /// The window became fully obscured (`true`) or was uncovered (`false`). Every role.
-    Visibility {
-        obscured: bool,
-    },
-    /// The window lost keyboard focus (real focus loss only, not grabs or child-window focus).
-    FocusLost,
-    /// The window gained keyboard focus (real focus gain only, not grabs or child-window focus).
-    /// The exact counterpart of [`Self::FocusLost`].
-    FocusGained,
-}
+mod backend;
+pub use backend::X11Backend;
 
 const TYPED_KEY_ACTION: &str = "__flamewm.ui.key";
 const KEY_PAYLOAD_SEPARATOR: char = '\u{1f}';
@@ -352,15 +255,6 @@ pub struct UiWindowConfig {
     pub identity: Option<X11WindowIdentity>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiWindowRole {
-    Normal,
-    Desktop,
-    Dock,
-    /// Override-redirect popup: no WM frame or titlebar, not managed by the WM.
-    PopupMenu,
-}
-
 fn x11_config(config: UiWindowConfig, role: UiWindowRole) -> flamewm_render_x11::X11Config {
     flamewm_render_x11::X11Config {
         width: config.width,
@@ -488,10 +382,15 @@ where
                 &mut UiDocumentView::from_runtime(document, self.file_drag.clone()),
             );
         }
-        let captured = self
-            .keyboard_capture
-            .as_ref()
-            .is_some_and(|capture| capture());
+        // `captured` only changes how a key press routes: every other event passes through
+        // `route_events` unchanged either way, so the capture closure runs for key presses alone.
+        let key_press =
+            matches!(&event, UiControllerEvent::Key(key) if key.phase == UiKeyPhase::Press);
+        let captured = key_press
+            && self
+                .keyboard_capture
+                .as_ref()
+                .is_some_and(|capture| capture());
         let viewport = self
             .viewport
             .unwrap_or_else(|| surface_runtime::document_viewport(document));
@@ -512,6 +411,41 @@ where
 /// `on_press` (logical px, observed only, never consumed).
 #[allow(clippy::too_many_arguments)]
 pub fn run_with_controller_events_role_with_presses_and_reactor_geometry<F, P, R>(
+    document: UiDocument,
+    config: UiWindowConfig,
+    role: UiWindowRole,
+    reactor: &mut Reactor,
+    geometry: WindowGeometrySlot,
+    press_watch: RawPressWatch,
+    on_press: P,
+    on_event: F,
+    on_reactor: R,
+) -> Result<(), String>
+where
+    F: for<'a> FnMut(&UiControllerEvent, &mut UiDocumentView<'a>) -> Result<(), String>,
+    P: for<'a> FnMut(&RawPress, &mut UiDocumentView<'a>) -> Result<(), String>,
+    R: for<'a> FnMut(&mut UiDocumentView<'a>) -> Result<(), String>,
+{
+    let display = SharedDisplay::open()?;
+    run_on_display_with_presses_and_reactor_geometry(
+        display,
+        document,
+        config,
+        role,
+        reactor,
+        geometry,
+        press_watch,
+        on_press,
+        on_event,
+        on_reactor,
+    )
+}
+
+/// [`run_with_controller_events_role_with_presses_and_reactor_geometry`] on a connection the caller
+/// already opened (see [`SharedDisplay`]); the window is created on that connection.
+#[allow(clippy::too_many_arguments)]
+pub fn run_on_display_with_presses_and_reactor_geometry<F, P, R>(
+    display: SharedDisplay,
     document: UiDocument,
     config: UiWindowConfig,
     role: UiWindowRole,
@@ -547,7 +481,8 @@ where
     let press_route = Rc::clone(&route);
     let reactor_route = Rc::clone(&route);
     let batch_route = Rc::clone(&route);
-    flamewm_render_x11::run_with_controller_events_with_reactor_geometry_batched(
+    flamewm_render_x11::run_on_shared_display_with_reactor_geometry_batched(
+        display,
         runtime,
         x11,
         reactor,
@@ -710,15 +645,6 @@ mod motion_batch_tests {
     }
 }
 
-/// Whether a caller-owned readable descriptor stays registered after one drain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiWakeDrain {
-    /// Keep watching the descriptor.
-    Keep,
-    /// Stop watching. The caller has already queued the failure for `on_wake`.
-    Retire,
-}
-
 fn wake_action(drain: UiWakeDrain) -> FdAction {
     match drain {
         UiWakeDrain::Keep => FdAction::Continue,
@@ -767,6 +693,76 @@ pub fn run_with_controller_events_role_two_readable_and_presses<F, W, D, P>(
     config: UiWindowConfig,
     role: UiWindowRole,
     readable_fd: RawFd,
+    drain: D,
+    second_readable: Option<(RawFd, Box<dyn FnMut() -> UiWakeDrain>)>,
+    press_watch: RawPressWatch,
+    on_press: P,
+    on_event: F,
+    on_wake: W,
+) -> Result<(), String>
+where
+    F: for<'a> FnMut(&UiControllerEvent, &mut UiDocumentView<'a>) -> Result<(), String>,
+    P: for<'a> FnMut(&RawPress, &mut UiDocumentView<'a>) -> Result<(), String>,
+    W: for<'a> FnMut(&mut UiDocumentView<'a>) -> Result<(), String>,
+    D: FnMut() -> UiWakeDrain + 'static,
+{
+    let display = SharedDisplay::open()?;
+    two_readable_on_display(
+        display,
+        document,
+        config,
+        role,
+        readable_fd,
+        drain,
+        second_readable,
+        press_watch,
+        on_press,
+        on_event,
+        on_wake,
+    )
+}
+
+/// The same loop as [`run_with_controller_events_role_and_two_readable_fds`], on a connection the
+/// caller already opened (see [`SharedDisplay`]). The window is created on that connection.
+#[allow(clippy::too_many_arguments)]
+pub fn run_on_display_role_and_readable_fd<F, W, D>(
+    display: SharedDisplay,
+    document: UiDocument,
+    config: UiWindowConfig,
+    role: UiWindowRole,
+    readable_fd: RawFd,
+    drain: D,
+    on_event: F,
+    on_wake: W,
+) -> Result<(), String>
+where
+    F: for<'a> FnMut(&UiControllerEvent, &mut UiDocumentView<'a>) -> Result<(), String>,
+    W: for<'a> FnMut(&mut UiDocumentView<'a>) -> Result<(), String>,
+    D: FnMut() -> UiWakeDrain + 'static,
+{
+    two_readable_on_display(
+        display,
+        document,
+        config,
+        role,
+        readable_fd,
+        drain,
+        None,
+        RawPressWatch::default(),
+        |_, _| Ok(()),
+        on_event,
+        on_wake,
+    )
+}
+
+/// Registers the readable sources on a new reactor, then runs the window loop on `display`.
+#[allow(clippy::too_many_arguments)]
+fn two_readable_on_display<F, W, D, P>(
+    display: SharedDisplay,
+    document: UiDocument,
+    config: UiWindowConfig,
+    role: UiWindowRole,
+    readable_fd: RawFd,
     mut drain: D,
     second_readable: Option<(RawFd, Box<dyn FnMut() -> UiWakeDrain>)>,
     press_watch: RawPressWatch,
@@ -799,7 +795,8 @@ where
                 .map_err(|error| error.to_string())
         })
         .transpose()?;
-    run_with_controller_events_role_with_presses_and_reactor_geometry(
+    run_on_display_with_presses_and_reactor_geometry(
+        display,
         document,
         config,
         role,

@@ -85,10 +85,19 @@ impl ExplorerApp {
         self.activity = None;
         if let Some(from) = remote::url_of(&path) {
             match from.parent() {
-                Some(parent) => {
-                    let to = parent.join(&name);
-                    self.send_remote(RemoteOp::Rename { from, to }, "Renaming…");
-                }
+                Some(parent) => match parent.try_join(&name) {
+                    Ok(to) => {
+                        self.send_remote(RemoteOp::Rename { from, to }, "Renaming…");
+                    }
+                    // Refused like a bad local name: the field and its target stay, so Enter retries.
+                    Err(_) => {
+                        let text = format!(
+                            "{name:?} is not a valid remote name: use one name, without / or control characters"
+                        );
+                        self.activity = Some(text.clone());
+                        self.model.status = text;
+                    }
+                },
                 None => self.model.status = "Cannot rename this folder".into(),
             }
         } else {

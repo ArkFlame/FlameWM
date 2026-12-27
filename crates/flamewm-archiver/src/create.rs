@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{ArchiveError, Result};
 use crate::format::Format;
 use crate::progress::{CancelToken, Progress, Reporter, Summary};
-use crate::writer::{PartialGuard, Writer, sync_and_rename, unique_partial_path};
+use crate::writer::{PartialGuard, Writer, refuse_existing, sync_and_rename, unique_partial_path};
 
 /// One item to store: where it lives on disk and the name it gets inside the archive.
 #[derive(Clone, Debug)]
@@ -23,7 +23,8 @@ pub struct Source {
 
 /// Creates `out` from `inputs`. The format comes from the `out` file name.
 ///
-/// Writes to a sibling `.partial` file and renames it into place only on success.
+/// Refuses an existing `out` with `AlreadyExists`, leaving it untouched. Writes to a sibling
+/// `.partial` file and publishes it at `out` (no-replace) only on success.
 pub fn create(
     out: &Path,
     inputs: &[PathBuf],
@@ -71,6 +72,7 @@ where
     F: FnMut() -> PathBuf,
 {
     let format = Format::detect(out)?;
+    refuse_existing(out)?;
     if format == Format::SevenZ && password.is_none() {
         return crate::sevenz::create(out, inputs, cancel, sink);
     }
@@ -137,7 +139,7 @@ where
             // (`flamewm-downloads-core::persist_notice`,
             // `flamewm-api::safe_config`): file sync is fatal, dir sync
             // is best-effort.
-            sync_and_rename(&partial, out)?;
+            sync_and_rename(&partial, out, false, cancel)?;
             partial_guard.armed = false;
             Ok(summary)
         }

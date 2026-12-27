@@ -41,7 +41,7 @@ usage() {
 usage: install.sh [--prefix DIR] [--ref TAG|BRANCH] [--dry-run] [--uninstall] [--yes] [--allow-unverified] [-h]
 
   --prefix DIR        install root (default /usr/local as root, otherwise ~/.local)
-  --ref REF           release tag or branch (default: latest release tag, else main)
+  --ref REF           release tag or branch (default: latest release tag; fails if it cannot be read)
   --dry-run           print every action and change nothing
   --uninstall         remove what this installer recorded under --prefix: files, the /etc config it created,
                       links, empty directories it created, and the caches it refreshed (never user data)
@@ -178,6 +178,15 @@ stage_checkout() {
             *) mkdir -p "$(dirname "$dest")"; cp "$from" "$dest" ;;
         esac
     done <"$TMP/src/packaging/install-manifest.txt"
+    # The same post-steps as scripts/package: theme packs install under usr/share/icons, not a second copy
+    # inside assets, and the bundled cursor theme carries its FlameWM-owned name.
+    rm -rf "$STAGE/usr/share/flamewm/assets/themes" "$STAGE/usr/share/flamewm/assets/theme-sources"
+    sed -i 's/^Name=Breeze Dark/Name=FlameWM-Breeze-Dark/' "$STAGE/usr/share/icons/FlameWM-Breeze-Dark/index.theme"
+    # The Debian PAM stack includes common-auth, which Arch and Fedora do not ship: every unlock would fail there.
+    # Their stack is system-auth (packaging/pam.d/flamewm-lock documents the swap).
+    if [ "$PM" != apt ]; then
+        cp "$TMP/src/packaging/arch/flamewm-lock.pam" "$STAGE/etc/pam.d/flamewm-lock"
+    fi
 }
 
 # mkdir -p for an install destination while recording only the directories this run creates.
@@ -270,12 +279,16 @@ activate() {
             printf '%s\tx-session-manager\t%s\n' "$_session_link" "$_session_wrapper" >>"$TMP/alternatives"
             say "registered $_session_link (x-session-manager)"
         else
-            # The alternative is system-wide and needs root; say what to run instead of failing silently.
-            if command -v update-alternatives >/dev/null 2>&1; then
-                say "x-session-manager not registered; run: sudo update-alternatives --install \"$_session_link\" x-session-manager \"$_session_wrapper\" 10"
-            else
-                say "x-session-manager not registered: update-alternatives is not installed"
-            fi
+            # The alternative is system-wide and needs root. Only a system prefix can be registered, so only suggest one for it.
+            case $PREFIX in
+                /usr|/usr/local)
+                    if command -v update-alternatives >/dev/null 2>&1; then
+                        say "x-session-manager not registered; run: sudo update-alternatives --install \"$_session_link\" x-session-manager \"$_session_wrapper\" 10"
+                    else
+                        say "x-session-manager not registered: update-alternatives is not installed"
+                    fi ;;
+                *) say "x-session-manager not registered: $PREFIX is not a system prefix, so no system-wide alternative is made" ;;
+            esac
         fi
     fi
 }
@@ -414,6 +427,10 @@ uninstall() {
             [ "$(stat -c %u "$_m")" = 0 ] || die "refusing to uninstall as root: $_m is not owned by root"
         done
     fi
+    # /etc entries can only be removed as root. Refuse before removing anything, so their record is kept.
+    if [ "$(id -u)" != 0 ] && [ -s "$SYSTEM_MANIFEST" ]; then
+        die "$SYSTEM_MANIFEST lists files under /etc; run the uninstall as root: sudo sh install.sh --uninstall --prefix $PREFIX"
+    fi
     # Check every manifest before removing anything.
     check_manifest "$MANIFEST" "$PREFIX"
     check_manifest "$SYSTEM_MANIFEST" /etc
@@ -495,11 +512,13 @@ main() {
         fi
     fi
     case $PREFIX in /*) ;; *) die "--prefix must be an absolute path" ;; esac
+    # Drop trailing slashes: "/usr/" must count as /usr for the dpkg guard below and for every path comparison.
+    PREFIX=$(printf '%s\n' "$PREFIX" | sed 's|/*$||')
+    [ -n "$PREFIX" ] || die "--prefix / is not supported; choose a directory such as /usr/local"
     MANIFEST=$PREFIX/share/flamewm/installed-files.txt
     SYSTEM_MANIFEST=$PREFIX/share/flamewm/installed-system.txt
     DIRS_MANIFEST=$PREFIX/share/flamewm/installed-dirs.txt
     ALT_MANIFEST=$PREFIX/share/flamewm/installed-alternatives.txt
-    [ "$PREFIX" != / ] || die "--prefix / is not supported; choose a directory such as /usr/local"
     # A .deb owns /usr: writing there would overwrite its files, so refuse and point at the package.
     if [ "$PREFIX" = /usr ] && command -v dpkg >/dev/null 2>&1 && dpkg -s flamewm >/dev/null 2>&1; then
         die "flamewm is installed from a package under /usr; use apt to manage it, or choose --prefix /usr/local"
@@ -542,10 +561,13 @@ main() {
     fi
 
     if [ -z "$REF" ]; then
-        REF=$(curl -fsSL "$API/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1) || REF=
-        if [ -z "$REF" ]; then REF=main; fi
+        _latest_json=$(curl -fsSL "$API/releases/latest" 2>/dev/null) || _latest_json=
+        REF=$(printf '%s\n' "$_latest_json" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+        if [ -z "$REF" ]; then
+            die "could not read the latest release tag from $API (network problem, or no release yet). Pass --ref <tag> for a release, or --ref main to build the main branch."
+        fi
     fi
-    case $REF in *[!A-Za-z0-9._/-]*|'') die "invalid ref: $REF" ;; esac
+    case $REF in -*|*[!A-Za-z0-9._/-]*|'') die "invalid ref: $REF" ;; esac
     DEB=flamewm_${REF#v}_amd64.deb
 
     if [ "$DRY_RUN" = 1 ]; then

@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use flamewm_api::display::{DisplayMode, OutputSnapshot};
 use flamewm_api::panels::{PanelSnapshot, PanelsSnapshot};
+use flamewm_api::system::{OutputBrightnessLevel, OutputBrightnessSnapshot, SystemSnapshot};
 use flamewm_api::{Rect, Size};
 
 use super::*;
@@ -92,6 +93,49 @@ fn display_refresh_selects_primary_output() {
         client.ui().selected_output.as_ref().map(|id| id.0.as_str()),
         Some("HDMI-1")
     );
+}
+
+fn system_with_brightness(connector: &str, percent: u8) -> SystemSnapshot {
+    SystemSnapshot {
+        output_brightness: OutputBrightnessSnapshot {
+            pointer_connector: None,
+            levels: vec![OutputBrightnessLevel {
+                connector: connector.to_owned(),
+                percent,
+            }],
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn output_brightness_write_carries_the_published_level_to_the_ui_state() {
+    // The first read is stale: the WM publishes the written level after its bus pass.
+    let mut worker = fake_client([
+        Ok(ControlResponse::Unit),
+        Ok(ControlResponse::System(system_with_brightness("DP-1", 40))),
+        Ok(ControlResponse::System(system_with_brightness("DP-1", 70))),
+    ]);
+    run_settings_job(
+        &mut worker,
+        SettingsJob::SetOutputBrightness {
+            connector: "DP-1".to_owned(),
+            percent: 70,
+        },
+    )
+    .expect("brightness write succeeds");
+    assert!(matches!(
+        worker.transport.requests.as_slice(),
+        [
+            ControlRequest::SystemAction { .. },
+            ControlRequest::GetSystem,
+            ControlRequest::GetSystem,
+        ]
+    ));
+
+    let mut ui = SettingsClient::new(FakeTransport::default());
+    ui.adopt_state(worker.state());
+    assert_eq!(ui.output_brightness_percent("DP-1"), Some(70));
 }
 
 #[test]

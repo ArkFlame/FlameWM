@@ -30,6 +30,9 @@ const INDEX_FILE: &str = "history.idx";
 const STATE_FILE: &str = "state.json";
 const INDEX_RECORD: usize = 28;
 const DEFAULT_CACHE: usize = 120;
+/// Message text the cache may hold, whatever its entry count. A reply can run to megabytes, so the
+/// entry cap alone would let a few large messages hold a lot of memory.
+const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -122,6 +125,8 @@ pub struct ChatStore {
     log_len: u64,
     cache: BTreeMap<u64, Message>,
     cache_cap: usize,
+    /// Sum of the cached messages' text bytes.
+    cache_bytes: usize,
     /// Window centre for eviction: the newest append or the first message of the last page.
     anchor: u64,
     session: SessionState,
@@ -180,6 +185,7 @@ impl ChatStore {
             entries,
             cache: BTreeMap::new(),
             cache_cap: cache_cap.max(1),
+            cache_bytes: 0,
             anchor: 0,
             session: read_session(dir),
         })
@@ -293,6 +299,7 @@ impl ChatStore {
         self.set_session(SessionState::default())?;
         self.entries.clear();
         self.cache.clear();
+        self.cache_bytes = 0;
         self.log_len = 0;
         self.anchor = 0;
         Ok(())
@@ -318,20 +325,25 @@ impl ChatStore {
         Ok(message)
     }
 
-    /// Inserts a message and evicts the entry farthest from the anchor once over capacity.
+    /// Inserts a message, then evicts the entry farthest from the anchor while the cache is over its
+    /// entry cap or its text budget. A message still on disk reloads on its next read.
     fn cache_insert(&mut self, message: Message) {
-        self.cache.insert(message.seq, message);
-        while self.cache.len() > self.cache_cap {
+        self.cache_bytes += message.text.len();
+        if let Some(old) = self.cache.insert(message.seq, message) {
+            self.cache_bytes -= old.text.len();
+        }
+        while self.cache.len() > self.cache_cap || self.cache_bytes > DEFAULT_CACHE_BYTES {
             let anchor = self.anchor;
-            let victim = self
+            let Some(victim) = self
                 .cache
                 .keys()
                 .copied()
-                .max_by_key(|k| k.abs_diff(anchor));
-            if let Some(victim) = victim {
-                self.cache.remove(&victim);
-            } else {
+                .max_by_key(|k| k.abs_diff(anchor))
+            else {
                 break;
+            };
+            if let Some(old) = self.cache.remove(&victim) {
+                self.cache_bytes -= old.text.len();
             }
         }
     }
@@ -592,6 +604,26 @@ mod tests {
         assert_eq!(texts(&first), vec!["n0", "n1", "n2", "n3"]);
         assert!(store.cached() <= 3);
         assert_eq!(texts(&store.load_page(None, 2).unwrap()), vec!["n8", "n9"]);
+    }
+
+    #[test]
+    fn cache_stays_within_its_text_budget_and_reloads_evicted_messages() {
+        let dir = test_dir("store-cache-bytes");
+        let mut store = ChatStore::open(&dir).unwrap();
+        let big = "y".repeat(DEFAULT_CACHE_BYTES / 2 + 1);
+        for _ in 0..4 {
+            store
+                .append(Role::Assistant, &big, None, None, MsgState::Complete)
+                .unwrap();
+        }
+        assert!(store.cache_bytes <= DEFAULT_CACHE_BYTES);
+        assert!(store.cached() <= 1);
+        let all = store.load_page(None, 4).unwrap();
+        assert_eq!(all.len(), 4);
+        assert!(all.iter().all(|message| message.text == big));
+        assert!(store.cache_bytes <= DEFAULT_CACHE_BYTES);
+        store.clear().unwrap();
+        assert_eq!(store.cache_bytes, 0);
     }
 
     #[test]

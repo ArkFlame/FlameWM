@@ -8,6 +8,8 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use flamewm_desktop_core::paste::Pasted;
+
 /// The drop action the source application requested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropAction {
@@ -112,7 +114,7 @@ pub fn run_drop(
     directory: &Path,
     sources: &[PathBuf],
     move_it: bool,
-) -> Vec<Result<PathBuf, String>> {
+) -> Vec<Result<Pasted, String>> {
     flamewm_desktop_core::paste::paste_into(directory, sources, move_it)
 }
 
@@ -143,7 +145,7 @@ mod tests {
         std::fs::write(dest.join("same.txt"), b"old").expect("write");
         std::fs::write(src.join("same.txt"), b"new").expect("write");
         let outcome = run_drop(&dest, &[src.join("same.txt")], true);
-        let placed = outcome[0].as_ref().expect("moved");
+        let placed = &outcome[0].as_ref().expect("moved").destination;
         assert_ne!(placed, &dest.join("same.txt"));
         assert_eq!(std::fs::read(dest.join("same.txt")).expect("old"), b"old");
         assert_eq!(std::fs::read(placed).expect("new"), b"new");

@@ -6,7 +6,7 @@ fn resizing_a_snapped_window_leaves_layout_without_snapping_on_release() {
     let resized = Rect::new(118, 158, 644, 390);
     let mut model = WindowModel::new(1);
     model.add(1, floating, 0);
-    model.snap_to(1, SnapTarget::LeftHalf, WORK, floating);
+    model.snap_to(1, SnapTarget::LeftHalf, WORK, floating, (0, 0));
     model.set_rect(1, resized);
     assert_eq!(model.get(1).unwrap().mode, Mode::Normal);
     assert_eq!(model.get(1).unwrap().rect, resized);
@@ -23,7 +23,7 @@ fn moving_out_of_snapped_or_maximized_restores_floating_size() {
         if from_maximized {
             model.maximize_to(1, WORK, floating);
         } else {
-            model.snap_to(1, SnapTarget::BottomRightQuarter, WORK, floating);
+            model.snap_to(1, SnapTarget::BottomRightQuarter, WORK, floating, (0, 0));
         }
         model.commit_move(1, moved);
         let window = model.get(1).unwrap();
@@ -53,7 +53,7 @@ fn activated_fullscreen_move_commits_free_and_snapped_placements() {
     assert_eq!(model.get(1).unwrap().rect, moved);
 
     model.set_fullscreen(1, WORK, true);
-    model.snap_to(1, SnapTarget::LeftHalf, WORK, moved);
+    model.snap_to(1, SnapTarget::LeftHalf, WORK, moved, (0, 0));
     let window = model.get(1).unwrap();
     assert_eq!(window.mode, Mode::Snapped(SnapTarget::LeftHalf));
     assert_eq!(window.frame(), Rect::new(0, 0, 500, 700));
@@ -73,7 +73,7 @@ fn snapped_maximized_fullscreen_and_refit_keep_the_floating_restore() {
     let mut model = WindowModel::new(1);
     model.configure(true, 2);
     model.add(1, floating, 0);
-    model.snap_to(1, SnapTarget::LeftHalf, WORK, floating);
+    model.snap_to(1, SnapTarget::LeftHalf, WORK, floating, (0, 0));
     let snapped = model.get(1).unwrap().frame();
     model.toggle_maximize(1, WORK);
     assert_eq!(model.get(1).unwrap().mode, Mode::Maximized);

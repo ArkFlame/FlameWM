@@ -21,6 +21,13 @@ pub(super) enum CanvasPixels {
         small_w: u32,
         small_h: u32,
     },
+    /// One opaque word standing for every pixel of a solid colour; no root-sized buffer is kept.
+    Solid(u32),
+}
+
+/// The opaque ARGB32 word (0xFFRRGGBB) of `rgb`.
+pub(crate) fn opaque_word(rgb: [u8; 3]) -> u32 {
+    0xff00_0000 | u32::from(rgb[0]) << 16 | u32::from(rgb[1]) << 8 | u32::from(rgb[2])
 }
 
 /// Reusable buffers for [`BlurredCanvas::crop_into_with`]: the horizontal taps and the two blended
@@ -67,6 +74,16 @@ impl BlurredCanvas {
         }
     }
 
+    /// An opaque canvas of one colour: the pixels [`Self::new`] gives for that colour unblurred, but
+    /// held as a single word, so no `width` x `height` buffer exists.
+    pub(crate) fn solid(width: u32, height: u32, rgb: [u8; 3]) -> Self {
+        Self {
+            width,
+            height,
+            pixels: CanvasPixels::Solid(opaque_word(rgb)),
+        }
+    }
+
     /// A canvas from a small image stored earlier (see [`Self::scaled_bytes`]); `None` when the
     /// bytes do not describe a `width` x `height` canvas.
     pub(crate) fn from_scaled(width: u32, height: u32, small: Vec<u8>) -> Option<Self> {
@@ -90,7 +107,7 @@ impl BlurredCanvas {
     pub(crate) fn scaled_bytes(&self) -> Option<&[u8]> {
         match &self.pixels {
             CanvasPixels::Scaled { small, .. } => Some(small),
-            CanvasPixels::Full(_) => None,
+            CanvasPixels::Full(_) | CanvasPixels::Solid(_) => None,
         }
     }
 
@@ -132,6 +149,7 @@ impl BlurredCanvas {
         };
         out.reserve(size.0 as usize * size.1 as usize);
         match &self.pixels {
+            CanvasPixels::Solid(word) => out.resize(size.0 as usize * size.1 as usize, *word),
             CanvasPixels::Full(words) => {
                 for y in 0..size.1 {
                     let row = &words[clamp(origin.1, y, self.height) * self.width as usize..]
@@ -281,9 +299,14 @@ pub fn desktop_canvas(
         outputs
     };
     let cache = canvas_cache_path(wallpaper, fit, outputs, root, blur_percent);
-    if let Some(canvas) = cache.as_deref().and_then(|file| load_canvas(file, root)) {
+    let load_span = flamewm_profiler::start("render.backdrop.cache_load");
+    let loaded = cache.as_deref().and_then(|file| load_canvas(file, root));
+    drop(load_span);
+    if let Some(canvas) = loaded {
         return Ok(canvas);
     }
+    // Cache miss: decode, compose, blur and store. Spans the whole rebuild, first map included.
+    let _build_span = flamewm_profiler::start("render.backdrop.canvas_build");
     let natural = flamewm_image_core::wallpaper::decode_file(wallpaper)?;
     let composed = flamewm_image_core::wallpaper::compose_outputs_region(
         &natural,
@@ -342,14 +365,14 @@ pub(super) fn canvas_cache_path(
 /// cache. `ctime` moves on every write and cannot be set from user space, so a same-size rewrite
 /// whose mtime was restored (`cp -p`, `touch -r`) still changes the key.
 #[cfg(unix)]
-fn source_identity(metadata: &std::fs::Metadata) -> (u64, u64, i128) {
+pub(super) fn source_identity(metadata: &std::fs::Metadata) -> (u64, u64, i128) {
     use std::os::unix::fs::MetadataExt;
     let ctime = i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
     (metadata.dev(), metadata.ino(), ctime)
 }
 
 #[cfg(not(unix))]
-fn source_identity(_metadata: &std::fs::Metadata) -> (u64, u64, i128) {
+pub(super) fn source_identity(_metadata: &std::fs::Metadata) -> (u64, u64, i128) {
     (0, 0, 0)
 }
 
@@ -443,6 +466,33 @@ mod crop_into_tests {
                 );
             }
         }
+    }
+
+    /// A solid canvas crops to the words of the blurred full canvas of its colour at every origin
+    /// and size, keeps no pixel buffer, and a smaller crop reuses the larger one's allocation.
+    #[test]
+    fn solid_canvas_crops_match_the_blurred_full_canvas() {
+        let (w, h) = (4u32, 3u32);
+        let rgb = [9u8, 8, 7];
+        let solid = BlurredCanvas::solid(w, h, rgb);
+        let full = BlurredCanvas::new(w, h, [rgb[0], rgb[1], rgb[2], 0xff].repeat(12), 100, 0);
+        assert_eq!(solid.size(), (w, h));
+        assert!(solid.scaled_bytes().is_none());
+        let mut buffer = Vec::new();
+        for origin in [(0, 0), (-7, 5), (12, -3), (-100, 200), (2, 1)] {
+            for size in [(0, 0), (1, 1), (9, 4), (w, h), (17, 23)] {
+                solid.crop_into(origin, size, &mut buffer);
+                assert_eq!(
+                    buffer,
+                    full.crop(origin, size),
+                    "origin {origin:?} size {size:?}"
+                );
+            }
+        }
+        solid.crop_into((0, 0), (17, 23), &mut buffer);
+        let ptr = buffer.as_ptr();
+        solid.crop_into((1, 0), (9, 4), &mut buffer);
+        assert_eq!(buffer.as_ptr(), ptr);
     }
 
     /// `crop_into` must equal `crop` for every origin (including off-canvas) and reuse a buffer

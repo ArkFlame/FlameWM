@@ -3,11 +3,15 @@
 //! The system-bus connection is fail-soft: when `UPower` or the system bus is absent the provider
 //! publishes `ServiceAvailability::Unavailable`. The integration can still use its sysfs cache.
 
+use std::time::{Duration, Instant};
+
 use dbus::arg::messageitem::MessageItem;
 use dbus::{Message, MessageType};
 use flamewm_api::system::{PowerSnapshot, PowerState, ServiceAvailability};
 use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
+
+use crate::mpris::retry_delay;
 
 pub const UPOWER_SERVICE: &str = "org.freedesktop.UPower";
 pub const UPOWER_DISPLAY_DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
@@ -21,9 +25,9 @@ const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";
 const GET: &str = "Get";
-/// A `GetAll` reply that takes longer than this is treated as lost: the pending
-/// serial is dropped so the next refresh burst can re-read instead of wedging.
-const GET_ALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// A reply that takes longer than this is treated as lost: its pending serial is dropped so the
+/// next read can go out instead of wedging. Applies to `GetAll` and to the lid `Get`.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const PROC_STAT: &str = "/proc/stat";
 
 /// Maps `UPower` `State`: 1/5 charging, 2/6 discharging, 3 empty, 4 fully charged.
@@ -143,15 +147,35 @@ impl CpuSampler {
     }
 }
 
-/// Reads the aggregate CPU counters from `/proc/stat`.
+/// Stack buffer for the first `/proc/stat` line. The aggregate `cpu` line is under 200 bytes even
+/// with every counter a current kernel reports, so a line that does not end inside this buffer is
+/// rejected rather than parsed from a truncated counter.
+const PROC_STAT_LINE_CAP: usize = 512;
+
+/// Reads the aggregate CPU counters from `/proc/stat`. Runs once per battery-menu sample, so it
+/// reads the first line into a stack buffer instead of a heap `BufReader`.
 #[must_use]
 pub fn read_cpu_ticks() -> Option<CpuTicks> {
-    use std::io::BufRead;
+    use std::io::{ErrorKind, Read};
 
-    let file = std::fs::File::open(PROC_STAT).ok()?;
-    let mut line = String::new();
-    std::io::BufReader::new(file).read_line(&mut line).ok()?;
-    parse_cpu_ticks(&line)
+    let mut file = std::fs::File::open(PROC_STAT).ok()?;
+    let mut buf = [0_u8; PROC_STAT_LINE_CAP];
+    let mut filled = 0;
+    let line_end = loop {
+        if let Some(end) = buf[..filled].iter().position(|&byte| byte == b'\n') {
+            break end;
+        }
+        if filled == buf.len() {
+            return None;
+        }
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break filled,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    };
+    parse_cpu_ticks(std::str::from_utf8(&buf[..line_end]).ok()?)
 }
 
 enum Event {
@@ -244,9 +268,13 @@ pub struct PowerProvider {
     generation: u64,
     /// Last `LidIsClosed` read or signalled from the daemon object; `None` until one arrives.
     lid_closed: Option<bool>,
-    /// Serial of the outstanding `Get("LidIsClosed")`, so its reply is not taken for the battery
-    /// `GetAll` reply.
-    lid_serial: Option<u32>,
+    /// Serial and send time of the outstanding `Get("LidIsClosed")`, so its reply is not taken for
+    /// the battery `GetAll` reply, and so a lost reply can be abandoned.
+    lid_request: Option<(u32, Instant)>,
+    /// Failed system-bus connects since the last success; drives the backoff.
+    failures: u32,
+    /// Next reconnect attempt, armed only while `started` and the bus is absent.
+    retry_at: Option<Instant>,
 }
 
 impl PowerProvider {
@@ -263,6 +291,7 @@ impl PowerProvider {
             },
             ..PowerSnapshot::default()
         };
+        let failures = u32::from(pump.is_none());
         Ok(Self {
             pump,
             dormant,
@@ -274,7 +303,9 @@ impl PowerProvider {
             revision: 0,
             generation: 0,
             lid_closed: None,
-            lid_serial: None,
+            lid_request: None,
+            failures,
+            retry_at: None,
         })
     }
 
@@ -296,12 +327,24 @@ impl PowerProvider {
     }
 
     /// Subscribes to `DisplayDevice` property changes and requests one full property read.
-    /// Send failures degrade to `Unavailable` instead of failing the desktop.
+    /// Send failures degrade to `Unavailable` instead of failing the desktop; an absent bus arms a
+    /// reconnect on the backoff rather than giving up for the rest of the session.
     pub fn start(&mut self) {
         if self.started {
             return;
         }
         self.started = true;
+        if self.pump.is_none() {
+            // `connect()` already counted the failed attempt; the first retry waits one floor.
+            self.retry_at = Some(Instant::now() + retry_delay(self.failures.max(1)));
+            return;
+        }
+        self.attach(Instant::now());
+    }
+
+    /// Installs the match rules on the live connection, then requests the battery and lid state.
+    /// A refused rule or a dead send drops the connection and arms the backoff.
+    fn attach(&mut self, now: Instant) {
         let Some(pump) = self.pump.as_ref() else {
             return;
         };
@@ -340,12 +383,20 @@ impl PowerProvider {
             "AddMatch",
         )
         .is_ok_and(|message| pump.send(message.append1(lid_rule)).is_ok());
-        if subscribed {
-            self.request.request_refresh();
+        if !subscribed {
+            // A connection that refuses the match rule delivers no signals: drop it so the watch
+            // falls back to the silent dormant fd instead of waking the reactor on a dead subscription.
+            self.lose_bus(now);
+            return;
         }
-        if !subscribed || self.flush_refresh().is_err() {
-            self.mark_unavailable();
+        self.request.request_refresh();
+        if self.flush_refresh().is_err() {
+            self.lose_bus(now);
+            return;
         }
+        // Only a connection that took the rules and the read resets the backoff; a bus that
+        // accepts and then refuses would otherwise re-arm at the floor on every attempt.
+        self.failures = 0;
         // Seed the lid state: `emits-change` only reports later transitions, so a session that
         // starts with the lid already shut would otherwise never learn it.
         if lid_subscribed {
@@ -357,8 +408,103 @@ impl PowerProvider {
         self.started = false;
         self.request = RequestState::Idle;
         self.lid_closed = None;
-        self.lid_serial = None;
+        self.lid_request = None;
+        self.retry_at = None;
+        self.failures = 0;
         self.clear_cpu();
+    }
+
+    /// Drops a dead connection: the watch falls back to the silent dormant fd, the battery reading
+    /// is withdrawn (the last lid reading is kept), and a reconnect is armed while started.
+    fn lose_bus(&mut self, now: Instant) {
+        self.pump = None;
+        self.request = RequestState::Idle;
+        self.lid_request = None;
+        self.mark_unavailable();
+        self.schedule_retry(now);
+    }
+
+    /// Called when the session watcher sees the bus hang up. Same degrade and backoff as a failed
+    /// read, so the hung-up fd is never polled again.
+    pub fn drop_bus(&mut self) {
+        if self.pump.is_some() {
+            self.lose_bus(Instant::now());
+        }
+    }
+
+    /// Arms the next reconnect after a failed connect or a failed attach. Only while started.
+    fn schedule_retry(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = self.started.then(|| now + retry_delay(self.failures));
+    }
+
+    /// One reconnect attempt. A connection that cannot attach is dropped and retried later.
+    fn try_connect(&mut self, now: Instant) {
+        self.retry_at = None;
+        let Ok(pump) = BusPump::connect(BusKind::System) else {
+            self.schedule_retry(now);
+            return;
+        };
+        self.pump = Some(pump);
+        self.attach(now);
+    }
+
+    /// Reconnects when the armed retry is due and the bus is still absent. Returns `true` only when
+    /// this call established a connection, so the caller re-registers the reactor watch on the new fd.
+    pub fn retry_if_due(&mut self, now: Instant) -> bool {
+        let due = self.pump.is_none() && self.retry_at.is_some_and(|at| now >= at);
+        if !due {
+            return false;
+        }
+        self.try_connect(now);
+        self.pump.is_some()
+    }
+
+    /// Time-driven work, run on every reactor turn and on every deadline wake: abandons a lost
+    /// reply, reconnects when the backoff is due, and sends any read that became due. Returns
+    /// `true` when a new connection was established, so the caller re-registers its watch.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.expire_stale(now);
+        let connected = self.retry_if_due(now);
+        if self.flush_refresh().is_err() {
+            self.lose_bus(now);
+        }
+        connected
+    }
+
+    /// Abandons a request whose reply never came within `REPLY_TIMEOUT`. A battery read is queued
+    /// again; a lid read is dropped, so the lid state then changes only by a signal.
+    fn expire_stale(&mut self, now: Instant) {
+        if let RequestState::Pending { since, .. } = self.request
+            && now.saturating_duration_since(since) >= REPLY_TIMEOUT
+        {
+            self.request = RequestState::Ready;
+        }
+        if let Some((_, since)) = self.lid_request
+            && now.saturating_duration_since(since) >= REPLY_TIMEOUT
+        {
+            self.lid_request = None;
+        }
+    }
+
+    /// The instant the next reconnect or reply timeout is due; `None` when nothing is armed.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let read = match self.request {
+            RequestState::Pending { since, .. } => Some(since + REPLY_TIMEOUT),
+            RequestState::Idle | RequestState::Ready => None,
+        };
+        let lid = self.lid_request.map(|(_, since)| since + REPLY_TIMEOUT);
+        let reconnect = self.retry_at.filter(|_| self.pump.is_none());
+        [read, lid, reconnect].into_iter().flatten().min()
+    }
+
+    /// Time until [`Self::next_deadline`]. The session wait sleeps exactly this long, so nothing
+    /// wakes on a fixed tick.
+    #[must_use]
+    pub fn next_deadline_in(&self, now: Instant) -> Option<Duration> {
+        self.next_deadline()
+            .map(|at| at.saturating_duration_since(now))
     }
 
     #[must_use]
@@ -394,7 +540,7 @@ impl PowerProvider {
             .append1(UPOWER_INTERFACE.to_owned())
             .append1(LID_IS_CLOSED.to_owned());
         if let Ok(serial) = pump.send(message) {
-            self.lid_serial = Some(serial);
+            self.lid_request = Some((serial, Instant::now()));
         }
     }
 
@@ -431,16 +577,15 @@ impl PowerProvider {
 
     /// Drains one bounded reactor turn and applies `UPower` replies and property changes.
     pub fn on_ready(&mut self) -> FlameResult<usize> {
+        if self.pump.is_none() {
+            return Ok(0);
+        }
+        // Lost replies are also expired by `tick` on their deadline; this covers a turn that
+        // arrives first. The flush at the end of the turn re-reads.
+        self.expire_stale(Instant::now());
         let Some(pump) = self.pump.as_ref() else {
             return Ok(0);
         };
-        // A GetAll reply that never arrives must not wedge later refreshes:
-        // abandon the stale attempt and let flush_refresh re-read below.
-        if let RequestState::Pending { since, .. } = self.request
-            && since.elapsed() >= GET_ALL_TIMEOUT
-        {
-            self.request = RequestState::Ready;
-        }
         let mut events = Vec::new();
         let count = match pump.on_ready(|message| {
             if let Some(event) = parse_message(message) {
@@ -453,10 +598,8 @@ impl PowerProvider {
             Err(error) => {
                 // A dead bus (restart, EOF) stays readable forever: drop the pump so the watch
                 // swaps to the silent dormant fd, and stop reporting the last battery reading.
-                self.pump = None;
-                self.request = RequestState::Idle;
-                self.mark_unavailable();
-                eprintln!("flamewm: UPower bus read failed, power data unavailable: {error}");
+                self.lose_bus(Instant::now());
+                eprintln!("flamewm: UPower bus read failed, retrying later: {error}");
                 return Ok(0);
             }
         };
@@ -468,8 +611,11 @@ impl PowerProvider {
                     items,
                 } => {
                     // The lid read shares the connection but not the battery lifecycle.
-                    if self.lid_serial == Some(serial) {
-                        self.lid_serial = None;
+                    if self
+                        .lid_request
+                        .is_some_and(|(pending, _)| pending == serial)
+                    {
+                        self.lid_request = None;
                         if !is_error {
                             self.apply_lid(items.first());
                         }
@@ -507,6 +653,7 @@ impl PowerProvider {
                     if name == UPOWER_SERVICE {
                         if new_owner.is_empty() {
                             self.request = RequestState::Idle;
+                            self.lid_request = None;
                             self.mark_unavailable();
                         } else {
                             self.generation = self.generation.wrapping_add(1);
@@ -521,7 +668,12 @@ impl PowerProvider {
                 Event::OwnerChanged { .. } => {}
             }
         }
-        self.flush_refresh()?;
+        // A failed send means the connection is gone: take the same drop-and-degrade path as a
+        // failed read instead of returning `Err`, which would end the WM turn.
+        if let Err(error) = self.flush_refresh() {
+            self.lose_bus(Instant::now());
+            eprintln!("flamewm: UPower refresh send failed, retrying later: {error}");
+        }
         Ok(count)
     }
 
@@ -585,6 +737,13 @@ impl PowerProvider {
         if !open {
             self.clear_cpu();
         }
+    }
+
+    /// Whether this provider is sampling CPU for the battery menu. The reactor deadline is armed
+    /// only while this holds, so the shell's own menu flag cannot arm a sampler that never runs.
+    #[must_use]
+    pub fn battery_menu_open(&self) -> bool {
+        self.menu_open
     }
 
     fn clear_cpu(&mut self) {
@@ -936,8 +1095,8 @@ mod tests {
             MessageItem::new_array(vec![MessageItem::Str(LID_IS_CLOSED.to_owned())])
                 .expect("invalidations"),
         ]);
-        // The fixture has no bus pump, so the re-read leaves both the serial and the state unset.
-        assert_eq!(provider.lid_serial, None);
+        // The fixture has no bus pump, so the re-read leaves both the request and the state unset.
+        assert_eq!(provider.lid_request, None);
         assert_eq!(provider.lid_closed(), None);
     }
 
@@ -975,7 +1134,9 @@ mod tests {
             revision: 0,
             generation: 0,
             lid_closed: None,
-            lid_serial: None,
+            lid_request: None,
+            failures: 0,
+            retry_at: None,
         }
     }
 
@@ -1134,5 +1295,103 @@ mod tests {
 
         provider.apply_properties(Some(&props(vec![("State", MessageItem::UInt32(4))])));
         assert_eq!(provider.snapshot().power_rate_mw, None);
+    }
+
+    #[test]
+    fn lost_bus_withdraws_the_battery_and_arms_the_first_reconnect() {
+        let mut provider = test_provider();
+        provider.started = true;
+        provider.apply_properties(Some(&props(vec![(
+            "State",
+            MessageItem::UInt32(DISCHARGING),
+        )])));
+        assert_eq!(
+            provider.snapshot().available,
+            ServiceAvailability::Available
+        );
+        let now = Instant::now();
+        provider.lose_bus(now);
+        assert_eq!(
+            provider.snapshot().available,
+            ServiceAvailability::Unavailable
+        );
+        assert_eq!(provider.request, RequestState::Idle);
+        assert_eq!(provider.next_deadline_in(now), Some(retry_delay(1)));
+    }
+
+    #[test]
+    fn failed_reconnects_back_off_up_to_the_cap() {
+        let mut provider = test_provider();
+        provider.started = true;
+        // One fixed instant for arming and measuring: the wait is exactly the schedule.
+        let now = Instant::now();
+        for failures in 1..=12_u32 {
+            provider.schedule_retry(now);
+            assert_eq!(
+                provider.next_deadline_in(now),
+                Some(retry_delay(failures)),
+                "failure {failures}"
+            );
+        }
+        assert_eq!(provider.next_deadline_in(now), Some(retry_delay(u32::MAX)));
+    }
+
+    #[test]
+    fn start_without_a_bus_arms_the_first_retry_and_stop_clears_it() {
+        let mut provider = test_provider();
+        assert_eq!(provider.next_deadline(), None, "not started");
+        provider.start();
+        let wait = provider
+            .next_deadline_in(Instant::now())
+            .expect("armed while the bus is absent");
+        assert!(
+            wait <= retry_delay(1),
+            "first retry within one floor: {wait:?}"
+        );
+        assert!(wait > Duration::ZERO);
+        provider.stop();
+        assert_eq!(provider.next_deadline(), None);
+        assert_eq!(provider.failures, 0);
+    }
+
+    #[test]
+    fn dropping_an_already_absent_bus_does_not_count_a_failure() {
+        let mut provider = test_provider();
+        provider.started = true;
+        provider.drop_bus();
+        assert_eq!(provider.failures, 0);
+        assert_eq!(provider.next_deadline(), None);
+    }
+
+    #[test]
+    fn lost_get_all_reply_expires_at_its_deadline_without_a_reactor_turn() {
+        let mut provider = test_provider();
+        let sent = Instant::now();
+        provider.request = RequestState::Pending {
+            serial: 1,
+            generation: 0,
+            since: sent,
+            refresh_after: false,
+        };
+        assert_eq!(provider.next_deadline(), Some(sent + REPLY_TIMEOUT));
+        // Not yet due: the pending read stays in flight.
+        provider.tick((sent + REPLY_TIMEOUT).checked_sub(Duration::from_millis(1)).unwrap());
+        assert!(matches!(provider.request, RequestState::Pending { .. }));
+        // The deadline wake alone abandons it, so the next read is no longer wedged.
+        provider.tick(sent + REPLY_TIMEOUT);
+        assert_eq!(provider.request, RequestState::Ready);
+        assert_eq!(provider.next_deadline(), None);
+    }
+
+    #[test]
+    fn lost_lid_reply_is_released_at_its_deadline() {
+        let mut provider = test_provider();
+        let sent = Instant::now();
+        provider.lid_request = Some((7, sent));
+        assert_eq!(provider.next_deadline(), Some(sent + REPLY_TIMEOUT));
+        provider.tick((sent + REPLY_TIMEOUT).checked_sub(Duration::from_millis(1)).unwrap());
+        assert_eq!(provider.lid_request, Some((7, sent)), "not yet due");
+        provider.tick(sent + REPLY_TIMEOUT);
+        assert_eq!(provider.lid_request, None);
     }
 }

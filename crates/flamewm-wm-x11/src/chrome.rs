@@ -1003,39 +1003,23 @@ pub fn chrome_tokens_from_settings(snapshot: &SettingsSnapshot) -> ChromeTokens 
     }
 }
 
-/// Wallpaper source named by the settings (`wallpaperMode`, `wallpaper`, `wallpaperColor`,
-/// `wallpaperFit`), the same keys the desktop wallpaper owner reads.
+/// Wallpaper source the titlebar blends over: the desktop layer, resolved by the same
+/// `desktop_source` rule the desktop wallpaper owner applies.
 fn wallpaper_source_from_settings(
     snapshot: &SettingsSnapshot,
 ) -> crate::frame::titlebar_backdrop::WallpaperSource {
     use crate::frame::titlebar_backdrop::WallpaperSource;
-    let text = |key: &str| match snapshot.values.get(key) {
-        Some(SettingValue::Text(value)) => value.as_str(),
-        _ => "",
-    };
-    match text("wallpaperMode") {
-        "solid" => {
-            let rgb = parse_settings_color(text("wallpaperColor")).unwrap_or(Rgb(0x23_2629));
-            WallpaperSource::Solid([(rgb.0 >> 16) as u8, (rgb.0 >> 8) as u8, rgb.0 as u8])
-        }
-        mode => WallpaperSource::Image {
-            // Anything but `custom` is the bundled default (empty path).
-            path: if mode == "custom" {
-                text("wallpaper").to_owned()
-            } else {
-                String::new()
-            },
-            fit: flamewm_image_core::wallpaper::parse(text("wallpaperFit")),
+    use flamewm_render_core::backdrop::{DesktopSource, desktop_source};
+    match desktop_source(snapshot, &crate::frame::titlebar_backdrop::packaged_root()) {
+        DesktopSource::Solid(rgb) => WallpaperSource::Solid(rgb),
+        DesktopSource::Image { path, fit } => WallpaperSource::Image {
+            // Settings are UTF-8 text, so the path converts back unchanged.
+            path: path.to_string_lossy().into_owned(),
+            fit,
             // The output layout is published by the WM once its outputs are known.
             outputs: Vec::new(),
         },
     }
-}
-
-/// `#rrggbb` to skin color; empty or malformed input is `None`.
-fn parse_settings_color(value: &str) -> Option<Rgb> {
-    let (r, g, b) = flamewm_platform::chrome::parse_hex_rgb(value)?;
-    Some(Rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)))
 }
 
 #[cfg(test)]

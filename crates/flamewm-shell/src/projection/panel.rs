@@ -173,16 +173,6 @@ pub(crate) const TASK_ATTENTION: UiColor = UiColor {
     a: 0xff,
 };
 
-/// Start section-letter ink (ARGB), fed by the settings projection: the accent in Dark and a
-/// contrast-safe darkened accent in Light. Keeps letters off the accent-only path that fails on light chrome.
-static START_HEADER_ARGB: std::sync::atomic::AtomicU32 =
-    std::sync::atomic::AtomicU32::new(0xFFD3_2F2F);
-
-/// Records the Start section-letter ink from the next Start projection on.
-pub(crate) fn set_start_header_ink(color: UiColor) {
-    START_HEADER_ARGB.store(pack_argb(color), std::sync::atomic::Ordering::Relaxed);
-}
-
 pub(crate) fn task_accent() -> UiColor {
     unpack_argb(TASK_ACCENT_ARGB.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -1249,13 +1239,10 @@ pub(crate) fn panel_usage_fits(view: &PanelView<'_>) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct TrayState {
     /// Button sizes follow the bar height through the taskbar scale; the key carries it.
-    #[allow(dead_code)]
     scale_bits: u32,
     /// Output device scale (`1.0` on the legacy sync path); carried in the
     /// retained key so a scale change re-rasters the Wi-Fi glyph at the new
-    /// device edge. `#[allow(dead_code)]` mirrors `scale_bits`: it is written
-    /// only through `apply_tray_state`.
-    #[allow(dead_code)]
+    /// device edge. Read by `apply_status_tray` when it draws the Wi-Fi glyph.
     device_scale_bits: u32,
     /// `None` when the usage cell is not projected at all.
     usage: Option<bool>,

@@ -37,9 +37,11 @@ impl SurfaceController {
         // SAFETY: the controller owns the live display. The atom is optional when FlameWM
         // is not running, and the 32-bit ClientMessage carries only root-space bounds.
         unsafe {
-            let name = std::ffi::CString::new(crate::backdrop::UNDERLAY_REFRESH_MESSAGE)
-                .expect("static atom has no NUL");
-            let atom = XInternAtom(self.display, name.as_ptr(), 1);
+            let atom = crate::app::intern_cached(
+                self.display,
+                crate::backdrop::UNDERLAY_REFRESH_MESSAGE,
+                true,
+            );
             if atom != 0 {
                 let root = XRootWindow(self.display, self.screen);
                 let mut event: XEvent = std::mem::zeroed();
@@ -334,13 +336,15 @@ impl SurfaceController {
     }
 
     /// Subscribes to root child map/unmap/configure/destroy (SubstructureNotify is shared, so the
-    /// window manager's redirect is unaffected). Idempotent.
+    /// window manager's redirect is unaffected). Idempotent. The watch is a claim on the root mask,
+    /// so live-backdrop scenes add to it and release only their own bits.
     pub fn watch_root_changes(&self) {
         // SAFETY: the display is live; the root window is the screen's root.
         unsafe {
-            XSelectInput(
+            crate::app::live_backdrop::set_root_claim(
                 self.display,
                 XRootWindow(self.display, self.screen),
+                crate::app::live_backdrop::ROOT_WATCH_CLAIM,
                 ROOT_SUBSTRUCTURE_NOTIFY_MASK
                     | ROOT_STRUCTURE_NOTIFY_MASK
                     | ROOT_PROPERTY_CHANGE_MASK,

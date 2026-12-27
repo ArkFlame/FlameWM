@@ -20,6 +20,14 @@ const SCALE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// newest supersedes the older ones; the cap keeps a stalled drain from growing the queue.
 const AUDIO_QUEUE_CAP: usize = 32;
 
+/// Output-scale parse shared with its worker. `done` keeps the newest finished parse with the
+/// settings stamp it read, so repeated checks of an unchanged file reuse it instead of re-parsing.
+#[derive(Default)]
+pub(super) struct ScaleParse {
+    busy: Option<std::time::SystemTime>,
+    done: Option<(std::time::SystemTime, Option<BTreeMap<String, u16>>)>,
+}
+
 /// Runs `pass` until it reports no traffic, or until `max_passes` or `budget` is spent. Returns
 /// `(busy, capped)`; `capped` means work may remain and the caller must rely on its wake source.
 fn drain_bus_passes(
@@ -171,9 +179,10 @@ impl Service {
                 output_brightness_for_actions.borrow_mut().push(action);
                 Ok(())
             }
+            // Queued like the media keys: a blocking logind call here stalled the loop for its timeout.
             SystemAction::SetBrightness(action) => backlight_for_actions
                 .borrow_mut()
-                .set_percent(action.percent, action.generation),
+                .set_percent_queued(action.percent, action.generation),
             SystemAction::SetVolume(action) => audio_for_actions.as_ref().map_or_else(
                 || {
                     Err(FlameError::new(
@@ -277,6 +286,7 @@ impl Service {
             backlight,
             output_brightness_writes,
             network,
+            network_wake: std::cell::Cell::new(None),
             bluetooth,
             bluetooth_published_revision: std::cell::Cell::new(None),
             power_sysfs: RefCell::new(flamewm_integrations_linux::SysfsPower::new(
@@ -287,7 +297,15 @@ impl Service {
             switcher: RefCell::new(None),
             scale_stamp: std::cell::Cell::new(None),
             workspace_count_cache: std::cell::Cell::new(None),
+            workspace_count_path: flamewm_platform::services::workspaces::count_store_path(
+                &settings_path(),
+            ),
+            workspace_count_checked_at: std::cell::Cell::new(None),
+            workspace_count_wake: std::cell::Cell::new(None),
+            network_published_key: std::cell::Cell::new(None),
+            power_published_revision: std::cell::Cell::new(None),
             scale_checked_at: std::cell::Cell::new(None),
+            scale_parse: std::sync::Arc::default(),
             thumbs: RefCell::new(ThumbCache::default()),
             started: Instant::now(),
             publish_pending: std::cell::Cell::new(false),
@@ -331,10 +349,19 @@ impl Service {
             .and_then(|meta| meta.modified())
             .ok();
         let last = self.scale_stamp.get();
-        // Parsed once per change: the secondaries and the primary are saved in the same file.
-        let scales = (stamp != last)
-            .then(|| valid_shell_scales_at(&path))
-            .flatten();
+        // Parsed once per change, on a worker: the secondaries and the primary share one file.
+        let scales = if stamp == last {
+            None
+        } else if let Some(stamp) = stamp {
+            match self.parsed_scales(stamp, &path) {
+                Some(scales) => scales,
+                // Still parsing: the next bounded check applies the result, and the stamp stays unset.
+                None => return,
+            }
+        } else {
+            // No stamp means no readable file; that read fails at once, so it stays inline.
+            valid_shell_scales_at(&path)
+        };
         if let Some(scales) = &scales {
             Self::apply_secondary_scales(state, scales);
         }
@@ -358,36 +385,81 @@ impl Service {
         self.scale_stamp.set(stamp);
     }
 
+    /// The settings file parsed for `stamp`. Returns the finished parse when it matches `stamp`;
+    /// otherwise starts one on a worker and returns `None`, so the loop never reads and parses it.
+    fn parsed_scales(
+        &self,
+        stamp: std::time::SystemTime,
+        path: &std::path::Path,
+    ) -> Option<Option<BTreeMap<String, u16>>> {
+        let mut slot = self
+            .scale_parse
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((done, scales)) = &slot.done
+            && *done == stamp
+        {
+            return Some(scales.clone());
+        }
+        if slot.busy == Some(stamp) {
+            return None;
+        }
+        slot.busy = Some(stamp);
+        drop(slot);
+        let shared = std::sync::Arc::clone(&self.scale_parse);
+        let owned = path.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("flamewm-scale-parse".to_owned())
+            .spawn(move || {
+                let scales = valid_shell_scales_at(&owned);
+                let mut slot = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                slot.busy = None;
+                slot.done = Some((stamp, scales));
+            });
+        if spawned.is_ok() {
+            return None;
+        }
+        // No thread could start: parse inline so the saved scale still applies.
+        self.scale_parse
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .busy = None;
+        Some(valid_shell_scales_at(path))
+    }
+
     /// Applies saved scales to secondary outputs using their connector names. The primary is
     /// handled by `sync_output_scale`. A changed scale reflows the DRM layout on the next
     /// paint (`drm::outputs::layout_scales_stale`).
     fn apply_secondary_scales(state: &mut State, scales: &BTreeMap<String, u16>) {
+        // Decide first: the scale snapshot is a deep copy of the layout, and most settings saves
+        // leave every secondary where it is. The copy is taken only when a change is about to land.
+        let pending: Vec<(smithay::output::Output, u16)> = state
+            .output_handles
+            .iter()
+            .filter_map(|handle| {
+                secondary_scale_change(handle, &state.primary_name, scales)
+                    .map(|percent| (handle.clone(), percent))
+            })
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
         let before = crate::presentation_scale::scale_snapshot(state);
-        let mut changed = false;
-        for handle in &state.output_handles {
-            if handle.name() == state.primary_name {
-                continue;
-            }
-            let key = crate::output_layout::connector_output_key(&handle.name());
-            let percent = scale_or_default(scales, &key).clamp(100, 200);
-            let applied = (handle.current_scale().fractional_scale() * 100.0).round() as u16;
-            if percent != applied {
-                handle.change_current_state(
-                    None,
-                    None,
-                    Some(crate::presentation_scale::output_scale(percent)),
-                    None,
-                );
-                changed = true;
-            }
+        for (handle, percent) in &pending {
+            handle.change_current_state(
+                None,
+                None,
+                Some(crate::presentation_scale::output_scale(*percent)),
+                None,
+            );
         }
-        if changed {
-            state.bump_stamp_generation();
-            // The XWayland client scale is the largest output scale, so a secondary's change can move it.
-            state.sync_xwayland_client_scale();
-            crate::presentation_scale::notify_scale_change(state, &before);
-            state.request_redraw();
-        }
+        state.bump_stamp_generation();
+        // The XWayland client scale is the largest output scale, so a secondary's change can move it.
+        state.sync_xwayland_client_scale();
+        crate::presentation_scale::notify_scale_change(state, &before);
+        state.request_redraw();
     }
 
     pub(super) fn now_ms(&self) -> u64 {
@@ -491,11 +563,17 @@ impl Service {
         // Settings transactions land in the host above, so the model's copies are refreshed here:
         // this is the Wayland equivalent of the X11 settings sync point. It costs one map lookup on
         // an unchanged snapshot.
-        self.sync_chrome_settings(state);
+        let chrome_changed = self.sync_chrome_settings(state);
         // Helper snapshots normally arrive through their own wake source; draining here too means a
         // missed or unavailable wake source only delays audio by one bus turn.
         self.drain_audio();
-        self.sync(state);
+        // The closing sync reconciles mirror writes made this turn: the bus ports reserve the count and
+        // revision in the mirror, and the chrome sync moves the count and geometry. `busy` covers every
+        // other writer in this turn (bus dispatch, queued commands, brightness, clipboard, marquee).
+        // An idle turn wrote nothing, and the opening sync already matched the mirror to the state.
+        if busy || chrome_changed {
+            self.sync(state);
+        }
         self.publish_changes();
         self.publish_system();
         busy
@@ -638,6 +716,9 @@ impl Service {
             // hears of it until unrelated bus traffic arrives. Unchanged state returns early.
             self.publish_system();
         }
+        // Any dispatch can queue a NetworkManager request (bus command, keybinding, reply), and a lost
+        // reply sends no event, so the expiry timer is re-armed after every dispatch. Cheap when unchanged.
+        self.arm_network_wake(state);
         self.sync_resource_status();
         self.focus_new_popup(state);
         if std::mem::take(&mut state.shell_dismiss_pending)
@@ -671,11 +752,13 @@ impl Service {
 
     /// Arms write-readiness on the bus only while libdbus holds bytes it could not send, so an idle
     /// bus costs no wakeups. Called after every dispatch; a fired source removes itself and the next
-    /// call re-arms it if the outbound queue is still not empty.
+    /// call re-arms it if the outbound queue is still not empty. A closed bus never arms: the dbus
+    /// crate drops the watch on disconnect but keeps the last WRITE bit it cached, and that bit
+    /// alone would re-arm a closed (or reused) descriptor on every dispatch.
     pub(super) fn sync_write_watch(&self, state: &State) {
         // One watch read per call: it locks the bus pump, and the arming branch used it twice.
         let watch = self.server.watch();
-        let wants = watch.events.contains(FdEvents::WRITABLE);
+        let wants = watch.events.contains(FdEvents::WRITABLE) && self.server.is_connected();
         match (wants, self.write_watch.get()) {
             (true, None) => {
                 let fd = watch.fd;
@@ -715,6 +798,22 @@ enum MarqueeRepaint {
     None,
     Cursor,
     Scoped(Vec<(i32, i32, i32, i32)>),
+}
+
+/// The percent a secondary output should run at when its saved scale differs from the one it has
+/// now. The primary is handled by `sync_output_scale`, so it never reports a change here.
+fn secondary_scale_change(
+    handle: &smithay::output::Output,
+    primary: &str,
+    scales: &BTreeMap<String, u16>,
+) -> Option<u16> {
+    if handle.name() == primary {
+        return None;
+    }
+    let key = crate::output_layout::connector_output_key(&handle.name());
+    let percent = scale_or_default(scales, &key).clamp(100, 200);
+    let applied = (handle.current_scale().fractional_scale() * 100.0).round() as u16;
+    (percent != applied).then_some(percent)
 }
 
 fn marquee_repaint(damage: crate::marquee::MarqueeDamage) -> MarqueeRepaint {

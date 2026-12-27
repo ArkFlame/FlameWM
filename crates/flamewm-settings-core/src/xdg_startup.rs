@@ -100,6 +100,8 @@ impl ApplicationSettings {
             return Err(invalid("command is empty"));
         };
         // An unbalanced quote or trailing backslash would only fail later, at login; refuse it now.
+        // The stored value doubles every backslash, so the launcher's string decode gives back
+        // exactly `command`: checking `command` checks the text that will run.
         if flamewm_applications::tokenize_exec(command).is_err() {
             return Err(invalid(
                 "command has an unbalanced quote or trailing backslash",
@@ -121,9 +123,12 @@ impl ApplicationSettings {
             return Err(invalid("command has no program name"));
         }
         let id = format!("{slug}.desktop");
-        // The user may quote words themselves (`sh -c "echo hi"`), so the text is kept as typed;
-        // only a literal `%` is doubled, because the launcher reads a lone one as a field code.
-        let exec = command.replace('%', "%%");
+        // The user may quote words themselves (`sh -c "echo hi"`), so the text is kept as typed.
+        // Two escapes keep it exact through the launcher's decode: a backslash is doubled (the
+        // decode would otherwise turn `\n` into a newline or `\\` into `\`), and a literal `%` is
+        // doubled, because the launcher reads a lone one as a field code.
+        let exec = command.replace('\\', r"\\").replace('%', "%%");
+        let name = name.replace('\\', r"\\");
         let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n");
         self.add_startup(&id, &text)?;
         Ok(id)
@@ -404,6 +409,36 @@ mod tests {
             flamewm_applications::tokenize_exec(exec).unwrap(),
             vec!["sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn command_backslashes_are_stored_escaped_so_the_launcher_reads_what_was_typed() {
+        let (root, settings) = roots("command-backslash");
+        // Typed `\\` is one literal backslash to the shell. Stored as `\\\\`, the launcher's
+        // string decode yields `\\`, which tokenizes to the same single backslash.
+        let id = settings
+            .add_command_startup(r#"sh -c "echo a\\b""#)
+            .unwrap();
+        let text = fs::read_to_string(settings.config_dirs[0].join("autostart").join(&id)).unwrap();
+        let exec = value(&text, "Desktop Entry", "Exec").unwrap();
+        assert_eq!(exec, r#"sh -c "echo a\\\\b""#);
+        assert_eq!(
+            flamewm_applications::tokenize_exec(r#"sh -c "echo a\\b""#).unwrap(),
+            vec!["sh".to_owned(), "-c".to_owned(), r"echo a\b".to_owned()]
+        );
+
+        // A typed `\n` must stay two characters, not become a newline that splits the command.
+        let id = settings.add_command_startup(r"printf a\nb").unwrap();
+        let text = fs::read_to_string(settings.config_dirs[0].join("autostart").join(&id)).unwrap();
+        assert_eq!(
+            value(&text, "Desktop Entry", "Exec").unwrap(),
+            r"printf a\\nb"
+        );
+
+        // A trailing `\\` is a complete escape, so it is valid; a lone trailing `\` is not.
+        assert!(settings.add_command_startup(r"cat a\\").is_ok());
+        assert!(settings.add_command_startup(r"cat b\").is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

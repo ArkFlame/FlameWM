@@ -1,9 +1,10 @@
 //! `wl_seat` keyboard input for the Wayland lock presenter.
 //!
 //! The lock has to accept a password to be unlockable, and on Wayland that means taking keyboard
-//! events from the seat. This binds `wl_seat`, compiles the keymap the compositor sends, and hands
-//! decoded keys to a callback. Pointer input is deliberately absent: a lock screen has nothing to
-//! click before it is unlocked.
+//! events from the seat. `wayland.rs` binds `wl_seat` and acquires the keyboard; this module
+//! compiles the keymap the compositor sends and hands decoded keys to a callback. Pointer events are
+//! not decoded here: the lock only uses them to wake the screensaver, and a lock screen has nothing
+//! to click before it is unlocked.
 
 use wayland_client::WEnum;
 use wayland_client::protocol::wl_keyboard::{
@@ -66,6 +67,23 @@ impl SeatInput {
         self.mapper.as_ref().is_some_and(KeyMapper::caps_lock)
     }
 
+    /// Forgets the keyboard the seat withdrew, with the keymap and modifiers it was decoded with,
+    /// and hands the object back so the caller can release it.
+    pub fn drop_keyboard(&mut self) -> Option<WlKeyboard> {
+        self.set_mods(0, 0, 0);
+        self.mapper = None;
+        self.keymap_failed = false;
+        self.keyboard.take()
+    }
+
+    /// Forgets depressed and latched modifiers when keyboard focus leaves. Their releases go only to
+    /// the focused client, so they would stay held. Locked state (Caps Lock) belongs to the keyboard,
+    /// not to focus, and is kept.
+    pub fn release_transient_modifiers(&mut self) {
+        let (_, _, locked) = self.mods;
+        self.set_mods(0, 0, locked);
+    }
+
     /// Feeds a `wl_keyboard` event to `on_key` for every key the lock understands.
     pub fn handle(&mut self, event: KeyboardEvent, mut on_key: impl FnMut(Key)) {
         match event {
@@ -82,6 +100,7 @@ impl SeatInput {
                 mods_locked,
                 ..
             } => self.set_mods(mods_depressed, mods_latched, mods_locked),
+            KeyboardEvent::Leave { .. } => self.release_transient_modifiers(),
             KeyboardEvent::Key { key, state, .. } => {
                 let WEnum::Value(state) = state else {
                     return;
@@ -98,10 +117,31 @@ impl SeatInput {
 /// Offset from an evdev keycode, as `wl_keyboard` reports it, to an xkb keycode.
 const EVDEV_TO_XKB: u32 = 8;
 
-/// Whether `capabilities` include a keyboard.
+/// Whether the seat's capability set includes a keyboard, alongside any other capability.
 #[must_use]
-pub fn advertises_keyboard(capabilities: &[Capability]) -> bool {
-    capabilities.contains(&Capability::Keyboard)
+pub fn advertises_keyboard(capabilities: Capability) -> bool {
+    capabilities.contains(Capability::Keyboard)
+}
+
+/// What a `wl_seat` capability event asks for, for one capability the lock may hold an object for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CapabilityChange {
+    /// Newly advertised: get the object now.
+    Acquire,
+    /// Withdrawn (for example a replugged device): release the stale object.
+    Release,
+    /// Nothing changed.
+    Keep,
+}
+
+/// Compares what the seat advertises with whether the lock holds the object for it.
+#[must_use]
+pub fn capability_change(advertised: bool, held: bool) -> CapabilityChange {
+    match (advertised, held) {
+        (true, false) => CapabilityChange::Acquire,
+        (false, true) => CapabilityChange::Release,
+        _ => CapabilityChange::Keep,
+    }
 }
 
 /// Reads the keymap string out of the descriptor the compositor sent.
@@ -261,7 +301,60 @@ mod tests {
 
     #[test]
     fn keyboard_capability_is_detected() {
-        assert!(advertises_keyboard(&[Capability::Keyboard]));
-        assert!(!advertises_keyboard(&[Capability::Pointer]));
+        assert!(advertises_keyboard(Capability::Keyboard));
+        assert!(!advertises_keyboard(Capability::Pointer));
+        assert!(
+            advertises_keyboard(Capability::Keyboard | Capability::Pointer),
+            "a keyboard advertised together with a pointer is still a keyboard"
+        );
+    }
+
+    #[test]
+    fn a_capability_object_is_acquired_or_released_only_on_a_change() {
+        assert_eq!(capability_change(true, false), CapabilityChange::Acquire);
+        assert_eq!(capability_change(false, true), CapabilityChange::Release);
+        assert_eq!(capability_change(true, true), CapabilityChange::Keep);
+        assert_eq!(capability_change(false, false), CapabilityChange::Keep);
+    }
+
+    #[test]
+    fn dropping_the_keyboard_forgets_its_keymap_and_modifiers() {
+        let mut input = SeatInput::default();
+        input.set_keymap(KEYMAP);
+        input.set_mods(1, 0, 2);
+        assert!(input.caps_lock());
+        assert!(
+            input.drop_keyboard().is_none(),
+            "no keyboard object was held in this test"
+        );
+        assert!(
+            !input.caps_lock(),
+            "the withdrawn keyboard's Caps Lock is gone"
+        );
+        assert_eq!(input.mods, (0, 0, 0));
+        assert_eq!(
+            input.key(38 - EVDEV_TO_XKB, KeyState::Pressed),
+            None,
+            "a withdrawn keymap decodes nothing until a new one arrives"
+        );
+        input.set_keymap("not a keymap");
+        input.drop_keyboard();
+        assert!(
+            !input.keymap_failed,
+            "a dropped keyboard clears its keymap error"
+        );
+    }
+
+    #[test]
+    fn leaving_focus_releases_held_modifiers_but_keeps_caps_lock() {
+        let mut input = SeatInput::default();
+        input.set_keymap(KEYMAP);
+        input.set_mods(1, 4, 2);
+        input.release_transient_modifiers();
+        assert_eq!(input.mods, (0, 0, 2), "depressed and latched are released");
+        assert!(
+            input.caps_lock(),
+            "Caps Lock is keyboard state and survives focus loss"
+        );
     }
 }

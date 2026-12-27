@@ -462,20 +462,22 @@ impl X11App {
                         // SAFETY: display and GC are valid X11 resources owned by this app.
                         unsafe { XSetFont(self.display, self.gc, font) };
                     }
-                    let string = if text.is_ascii() {
-                        CString::new(text.as_bytes())
+                    // XDrawString takes an explicit length, so ASCII text is sent straight from
+                    // the command's own bytes: no NUL terminator and no per-draw copy.
+                    let bytes: std::borrow::Cow<'_, [u8]> = if text.is_ascii() {
+                        std::borrow::Cow::Borrowed(text.as_bytes())
                     } else {
-                        // One buffer: mapping straight to bytes avoids the
-                        // intermediate String that CString::new would copy again.
-                        CString::new(
+                        std::borrow::Cow::Owned(
                             text.chars()
                                 .map(|ch| if ch.is_ascii() { ch as u8 } else { b'?' })
-                                .collect::<Vec<u8>>(),
+                                .collect(),
                         )
+                    };
+                    if bytes.contains(&0) {
+                        return Err("text contains NUL".to_string());
                     }
-                    .map_err(|_| "text contains NUL".to_string())?;
-                    let len = string.as_bytes().len().min(i32::MAX as usize) as i32;
-                    // SAFETY: display, backbuffer, and GC are valid; string remains alive for the call.
+                    let len = bytes.len().min(i32::MAX as usize) as i32;
+                    // SAFETY: display, backbuffer, and GC are valid; `bytes` outlives the call.
                     unsafe {
                         XDrawString(
                             self.display,
@@ -483,7 +485,7 @@ impl X11App {
                             self.gc,
                             x.round() as i32,
                             y.round() as i32,
-                            string.as_ptr(),
+                            bytes.as_ptr().cast(),
                             len,
                         )
                     };

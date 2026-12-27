@@ -263,8 +263,9 @@ pub(crate) fn run_transfer(
     });
     report
 }
-/// Rows on screen as listing indices (start, end), written by the UI on every projection. The metadata
-/// fill reads it before each batch, so the rows the user is looking at get their facts first.
+/// Rows on screen plus their overscan band, as listing indices (start, end), written by the UI on every
+/// projection. The metadata fill reads it before each batch, so the rows the user is looking at, and the
+/// rows about to scroll in, get their facts first.
 static FACT_WINDOW_START: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FACT_WINDOW_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -408,8 +409,8 @@ pub(crate) fn scan_worker(
                     if !fill_entry_facts_in_place(&mut all, || 0..usize::MAX, &mut newer_job) {
                         continue;
                     }
-                    // `all` is sent away below, so the cache takes its own copy of the rows.
-                    cache = Some(FactCache::after_listing(cache.as_ref(), &path, all.clone()));
+                    // The cache keeps only the facts; `all` then moves into the result with no row copy.
+                    cache = Some(FactCache::after_listing(cache.as_ref(), &path, &all));
                     if !send_wake(
                         &mut wake,
                         &result,
@@ -468,7 +469,7 @@ pub(crate) fn scan_worker(
                     );
                     // A finished fill is a complete, current listing: the next refresh can build on it.
                     if filled {
-                        cache = Some(FactCache::after_listing(cache.as_ref(), &path, all));
+                        cache = Some(FactCache::after_listing(cache.as_ref(), &path, &all));
                     }
                     if dead {
                         return;
@@ -542,31 +543,60 @@ pub(crate) fn history_step(
     let mut journal = jobs::journal()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let group = if undoing { journal.take_last() } else { journal.take_redo() };
+    let group = if undoing {
+        journal.take_last()
+    } else {
+        journal.take_redo()
+    };
     let Some(group) = group else {
-        return Err(if undoing { "Nothing to undo" } else { "Nothing to redo" }.to_owned());
+        return Err(if undoing {
+            "Nothing to undo"
+        } else {
+            "Nothing to redo"
+        }
+        .to_owned());
     };
     let total = group.len();
     let label = jobs::describe_group(&group);
-    let jobs::Applied { done, rest, error, warnings } = jobs::apply_group(&group, undoing, trash);
+    let jobs::Applied {
+        done,
+        rest,
+        error,
+        warnings,
+    } = jobs::apply_group(&group, undoing, trash);
     let count = done.len();
     // A moved item that went through can still leave its parked original behind; say where it is.
-    let note = if warnings.is_empty() { String::new() } else { format!(". {}", warnings.join("; ")) };
+    let note = if warnings.is_empty() {
+        String::new()
+    } else {
+        format!(". {}", warnings.join("; "))
+    };
     // Entries that went through move to the other stack; the ones not reached stay where they were.
     if undoing {
-        if !done.is_empty() { journal.push_redo(done); }
-        if !rest.is_empty() { journal.push_undo(rest); }
+        if !done.is_empty() {
+            journal.push_redo(done);
+        }
+        if !rest.is_empty() {
+            journal.push_undo(rest);
+        }
     } else {
-        if !done.is_empty() { journal.push_undo(done); }
-        if !rest.is_empty() { journal.push_redo(rest); }
+        if !done.is_empty() {
+            journal.push_undo(done);
+        }
+        if !rest.is_empty() {
+            journal.push_redo(rest);
+        }
     }
     let verb = if undoing { "Undid" } else { "Redid" };
     match error {
         None => Ok(format!("{verb}: {label}{note}")),
-        Some(error) if count == 0 => {
-            Err(format!("{} failed: {error}{note}", if undoing { "Undo" } else { "Redo" }))
-        }
-        Some(error) => Err(format!("{verb} {count} of {total} items; stopped: {error}{note}")),
+        Some(error) if count == 0 => Err(format!(
+            "{} failed: {error}{note}",
+            if undoing { "Undo" } else { "Redo" }
+        )),
+        Some(error) => Err(format!(
+            "{verb} {count} of {total} items; stopped: {error}{note}"
+        )),
     }
 }
 pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut wake: UnixStream) {

@@ -193,7 +193,7 @@ impl XftBackend {
         // SAFETY: `display` stays live for the backend lifetime; the color cache
         // above holds only valid Xft allocations returned on this display.
         let font = unsafe { self.font_for(size, weight) }?;
-        let key = fallback::font_key(size, weight);
+        let key = fallback::font_key(size, weight, false);
         unsafe { self.draw_glyphs(font, key, x, baseline_y, color, text) }
     }
 
@@ -217,7 +217,7 @@ impl XftBackend {
             return Ok(());
         }
         let font = unsafe { self.font_for_family(family, size, weight) }?;
-        let key = fallback::font_key(size, weight);
+        let key = fallback::font_key(size, weight, false);
         unsafe { self.draw_glyphs(font, key, x, baseline_y, color, text) }
     }
 

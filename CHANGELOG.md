@@ -1,5 +1,20 @@
 ## Unreleased
 
+## 0.2.79
+
+- Fixed: the lock screen checks its login setup before it locks, so a session is never locked without a working way to unlock it.
+- Fixed: dragging a window over a taskbar workspace button switches to that workspace.
+- Fixed: taskbar popups flicker less, and they open on the monitor you clicked.
+- Fixed: the Start menu has one selected-row style and full keyboard navigation.
+- Added: "New workspace" in the taskbar background menu.
+- Fixed: translucency and backdrop blur now appear on a second monitor.
+- Added: moving the pointer to the desktop edge switches workspace.
+- Fixed: a black strip no longer shows under the resize handles of some X11 apps.
+- Fixed: the `+` key works in keyboard shortcuts.
+- Changed: slow disk and bus work runs off the compositor loop, so the desktop stalls less.
+- Changed: the terminal and several background helpers use less idle CPU and memory.
+- Changed: the Explorer list scrolls more smoothly, and the app catalog refreshes without blocking the UI.
+
 ## 0.2.78
 
 - Fixed: with sharp XWayland scaling (the default) above 100%, the taskbar and other popup surfaces were scaled twice and drawn too large.

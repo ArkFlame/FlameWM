@@ -327,6 +327,10 @@ pub fn main() -> Result<(), String> {
             item_drag: None,
             drag_pending: None,
             launchers: BTreeMap::new(),
+            launcher_jobs: LauncherJobs::new()?,
+            launcher_pending: BTreeMap::new(),
+            launcher_generation: 0,
+            deferred_open: None,
             menu: None,
             menu_rects: Vec::new(),
             menu_popup: Some(menu_popup::MenuPopup::new()?),
@@ -494,6 +498,7 @@ pub fn main() -> Result<(), String> {
     register_icon_and_wallpaper_wakes(&mut reactor, &state_cell, &icons_pending);
     register_menu_popup_wake(&mut reactor, &state_cell);
     register_trash_wake(&mut reactor, &state_cell);
+    register_launcher_wake(&mut reactor, &state_cell);
     register_drop_dialog_wakes(&mut reactor, &state_cell);
     // Deferred marquee rect (MarqueeWire coalescing): the flush turn arms this slot with
     // `MarqueeLink::next_flush_at`, so the loop wakes exactly when the deferred rect is due.
@@ -809,6 +814,8 @@ pub fn main() -> Result<(), String> {
     // Layout saves are deferred to the background flusher, and statics are never dropped, so the
     // final layout is committed here. This runs even when the loop returned an error.
     sticky::flush_now(&mut state_cell.borrow_mut());
+    // Queued sticky and widget saves land before exit. Bounded, so a hung disk cannot block it.
+    flamewm_api::disk_io::wait_idle(std::time::Duration::from_secs(2));
     if let Err(error) = LayoutStore::flush_pending() {
         eprintln!("desktop: layout flush at exit failed: {error:?}");
     }
@@ -877,21 +884,21 @@ fn register_media_widget(
     match flamewm_integrations_linux::MprisProvider::connect() {
         Ok(mut provider) => match provider.start() {
             Ok(()) => {
-                let watch = provider.watch();
-                let interest = if watch
-                    .events
-                    .contains(flamewm_api::ports::FdEvents::WRITABLE)
-                {
-                    calloop::Interest::BOTH
-                } else {
-                    calloop::Interest::READ
-                };
                 let media_cell = std::rc::Rc::clone(state_cell);
-                let registration =
-                    reactor.register_raw_fd_with_action(watch.fd, interest, move |_, _| {
+                let live_cell = std::rc::Rc::clone(state_cell);
+                // The provider lives in the desktop state, which the live closure reads on each
+                // turn. A busy state keeps the current registration for that turn.
+                let registration = reactor.register_bus_fd(
+                    provider.watch().into(),
+                    move || {
+                        let state = live_cell.try_borrow().ok()?;
+                        state.widgets.mpris.as_ref().map(|p| p.watch().into())
+                    },
+                    move |_, _| {
                         widgets::refresh_media(&mut media_cell.borrow_mut());
                         FdAction::Continue
-                    });
+                    },
+                );
                 warn_degraded("media widget", registration);
                 let mut state = state_cell.borrow_mut();
                 state.widgets.mpris = Some(provider);
@@ -918,31 +925,22 @@ fn register_workspace_signals(
     match ControlSignalClient::connect(BusKind::Session) {
         Ok(client) => {
             let client: &'static ControlSignalClient = Box::leak(Box::new(client));
-            let watch = client.watch();
-            let watch_fd = watch.fd;
-            let watch_readable = watch
-                .events
-                .contains(flamewm_api::ports::FdEvents::READABLE);
-            let watch_writable = watch
-                .events
-                .contains(flamewm_api::ports::FdEvents::WRITABLE);
-            let interest = match (watch_readable, watch_writable) {
-                (true, true) => calloop::Interest::BOTH,
-                (false, true) => calloop::Interest::WRITE,
-                _ => calloop::Interest::READ,
-            };
             let workspace_cell = std::rc::Rc::clone(state_cell);
             let panels_signal_flag = std::rc::Rc::clone(panels_dirty);
             let panel_gate_cell = std::rc::Rc::clone(panel_gate);
             let facts_cell = std::rc::Rc::clone(game_facts);
-            let registration = reactor.register_raw_fd_with_action(watch_fd, interest, {
-                move |_, _| {
-                    let state_cell = &workspace_cell;
-                    let panels_flag = &panels_signal_flag;
-                    let gate = &panel_gate_cell;
-                    let facts = &facts_cell;
-                    let ready = client.on_ready(|signal| {
-                        match signal {
+            // Interest follows the live connection: write interest only while output is queued.
+            let registration = reactor.register_bus_fd(
+                client.watch().into(),
+                move || Some(client.watch().into()),
+                {
+                    move |_, _| {
+                        let state_cell = &workspace_cell;
+                        let panels_flag = &panels_signal_flag;
+                        let gate = &panel_gate_cell;
+                        let facts = &facts_cell;
+                        let ready = client.on_ready(|signal| {
+                            match signal {
                             flamewm_control_wire::ControlSignal::SettingsSnapshotChanged {
                                 snapshot,
                             } => {
@@ -1048,31 +1046,32 @@ fn register_workspace_signals(
                             }
                             _ => {}
                         }
-                        // The next UI turn projects sync_sticky and sync_menu only;
-                        // workspace signals never enter filesystem refresh.
-                    });
-                    if let Some(line) = settings_sync_failure_line(&ready) {
-                        log_limit::emit("desktop.settings_sync", format_args!("{line}"));
-                    }
-                    let dead = ready.is_err() || !client.is_connected();
-                    if dead {
-                        // The signal source is gone, so the WM verdict can no longer be refreshed:
-                        // drop it and fall back to the window scan, or a latched `Some(true)`
-                        // keeps every widget suspended for the rest of the session.
-                        let mut facts_now = facts.get();
-                        if facts_now.scheduler.take().is_some() {
-                            facts.set(facts_now);
-                            let mut state = state_cell.borrow_mut();
-                            let suspends = game_mode_suspends(&state.settings, facts_now);
-                            widgets::set_game_mode_flag(&mut state, suspends);
+                            // The next UI turn projects sync_sticky and sync_menu only;
+                            // workspace signals never enter filesystem refresh.
+                        });
+                        if let Some(line) = settings_sync_failure_line(&ready) {
+                            log_limit::emit("desktop.settings_sync", format_args!("{line}"));
                         }
-                        // A dead connection stays readable, so keeping this registration would
-                        // wake the desktop reactor on every turn. Stop watching it.
-                        return FdAction::Remove;
+                        let dead = ready.is_err() || !client.is_connected();
+                        if dead {
+                            // The signal source is gone, so the WM verdict can no longer be refreshed:
+                            // drop it and fall back to the window scan, or a latched `Some(true)`
+                            // keeps every widget suspended for the rest of the session.
+                            let mut facts_now = facts.get();
+                            if facts_now.scheduler.take().is_some() {
+                                facts.set(facts_now);
+                                let mut state = state_cell.borrow_mut();
+                                let suspends = game_mode_suspends(&state.settings, facts_now);
+                                widgets::set_game_mode_flag(&mut state, suspends);
+                            }
+                            // A dead connection stays readable, so keeping this registration would
+                            // wake the desktop reactor on every turn. Stop watching it.
+                            return FdAction::Remove;
+                        }
+                        FdAction::Continue
                     }
-                    FdAction::Continue
-                }
-            });
+                },
+            );
             warn_degraded("workspaces signal", registration);
             // ControlSignalClient is Box::leaked above; it lives for the process
             // lifetime and owns the pump fd.
@@ -1220,6 +1219,22 @@ fn register_trash_wake(
             FdAction::Continue
         });
     warn_degraded("trash completion", registration);
+}
+
+/// Launcher reads: a completion only drains the wake bytes. The flush turn takes and applies the
+/// finished reads (`refresh_launcher_results`), so the loop never reads the file system here.
+fn register_launcher_wake(
+    reactor: &mut Reactor,
+    state_cell: &std::rc::Rc<std::cell::RefCell<DesktopState>>,
+) {
+    let fd = state_cell.borrow().launcher_jobs.wake_fd();
+    let launcher_cell = std::rc::Rc::clone(state_cell);
+    let registration =
+        reactor.register_raw_fd_with_action(fd, calloop::Interest::READ, move |_, _| {
+            launcher_cell.borrow().launcher_jobs.wake_drain();
+            FdAction::Continue
+        });
+    warn_degraded("launcher completion", registration);
 }
 
 /// Drop dialog: its popup connection (button presses and keyboard text), the worker completion
@@ -1452,7 +1467,9 @@ use menu_actions::*;
 mod rename;
 use rename::*;
 mod files;
+mod launcher_jobs;
 use files::*;
+use launcher_jobs::*;
 mod menus;
 use menus::*;
 mod menu_popup;

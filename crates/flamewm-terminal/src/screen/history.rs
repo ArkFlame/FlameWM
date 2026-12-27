@@ -38,6 +38,12 @@ fn packed_cost(text_len: usize, runs: usize) -> usize {
     text_len + runs * size_of::<StyleRun>()
 }
 
+/// Fixed RAM every retained line holds beyond its buffers: its slot in the scrollback ring (`History`) and roughly one
+/// allocator header for its heap buffer. Short lines are mostly this overhead, so the ledger counts it; without it a
+/// long scrollback of short lines holds far more memory than the budget reports. It is charged on top of the form's
+/// cost and does not enter `pack_in`'s choice of form, which compares the buffers alone.
+const LINE_OVERHEAD: usize = size_of::<History>() + 16;
+
 /// Upper bound on each kind of retained buffer. Past it an evicted buffer is freed, so an idle pool holds at most
 /// this many of each kind.
 const FREE_LIMIT: usize = 64;
@@ -198,14 +204,15 @@ impl History {
         }
     }
 
-    /// Bytes this retained line holds in scrollback RAM: the allocated capacity of each buffer, by stored form. Shares
-    /// `packed_cost` with `pack`, and the byte budget evicts what this counts.
+    /// Bytes this retained line holds in scrollback RAM: the allocated capacity of each buffer, by stored form, plus
+    /// `LINE_OVERHEAD`. Shares `packed_cost` with `pack`, and the byte budget evicts what this counts.
     pub(super) fn charged_bytes(&self) -> usize {
-        match self {
-            Self::Plain(line) => line.capacity() * size_of::<Cell>(),
-            Self::Uniform { text, .. } => packed_cost(text.capacity(), 1),
-            Self::Packed { text, runs } => packed_cost(text.capacity(), runs.capacity()),
-        }
+        LINE_OVERHEAD
+            + match self {
+                Self::Plain(line) => line.capacity() * size_of::<Cell>(),
+                Self::Uniform { text, .. } => packed_cost(text.capacity(), 1),
+                Self::Packed { text, runs } => packed_cost(text.capacity(), runs.capacity()),
+            }
     }
 
     /// Writes the line's cells into `out`, which is cleared first. A scan over the scrollback reuses one buffer
@@ -295,10 +302,13 @@ mod tests {
     #[test]
     fn charged_bytes_uses_the_same_cost_model_as_pack() {
         // The account must charge exactly the cost `pack` compared against the plain-cell size.
-        let charged = |history: &History| match history {
-            History::Plain(line) => line.capacity() * size_of::<Cell>(),
-            History::Uniform { text, .. } => packed_cost(text.capacity(), 1),
-            History::Packed { text, runs } => packed_cost(text.capacity(), runs.capacity()),
+        let charged = |history: &History| {
+            LINE_OVERHEAD
+                + match history {
+                    History::Plain(line) => line.capacity() * size_of::<Cell>(),
+                    History::Uniform { text, .. } => packed_cost(text.capacity(), 1),
+                    History::Packed { text, runs } => packed_cost(text.capacity(), runs.capacity()),
+                }
         };
 
         let uniform_line: Line = "abcdefgh"
@@ -395,7 +405,10 @@ mod tests {
                     text.capacity() > text.len(),
                     "the pooled buffer was reused, spare capacity and all"
                 );
-                assert_eq!(reused.charged_bytes(), packed_cost(text.capacity(), 1));
+                assert_eq!(
+                    reused.charged_bytes(),
+                    LINE_OVERHEAD + packed_cost(text.capacity(), 1)
+                );
             }
             other => panic!("expected uniform, got {other:?}"),
         }

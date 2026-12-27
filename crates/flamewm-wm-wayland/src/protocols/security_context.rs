@@ -3,7 +3,7 @@
 //!
 //! A client that arrived through a security context is sandboxed. It must not see privileged
 //! globals (screencopy, layer shell, session lock, data control, virtual input, foreign toplevel,
-//! output power, dmabuf export). The reference is sway's `filter_global` in
+//! output power, output management, dmabuf export). The reference is sway's `filter_global` in
 //! `.vendor/sway/sway/server.c` (privileged list and the `security_context == NULL` rule) and
 //! cosmic-comp's `client_has_no_security_context` in `.vendor/cosmic-epoch/cosmic-comp/src/state.rs`.
 //!
@@ -23,6 +23,7 @@ pub const PRIVILEGED_INTERFACES: &[&str] = &[
     "zwlr_export_dmabuf_manager_v1",
     "zwlr_gamma_control_manager_v1",
     "zwlr_output_power_manager_v1",
+    "zwlr_output_manager_v1",
     "ext_session_lock_manager_v1",
     "zwp_keyboard_shortcuts_inhibit_manager_v1",
     "zwp_virtual_keyboard_manager_v1",

@@ -83,7 +83,7 @@ mod presets {
         #[must_use]
         pub fn settings_values(self) -> [(&'static str, SettingValue); 9] {
             [
-                // Liquid Glass is opt-in: the preset must lift the flat default, or it would stay opaque.
+                // Liquid Glass writes `reduceTransparency` off, lifting any earlier flat choice.
                 ("reduceTransparency", SettingValue::Boolean(false)),
                 (
                     "surfaceColor",
@@ -175,7 +175,7 @@ mod presets {
             assert_eq!(
                 DARK.settings_values()[0].1,
                 SettingValue::Boolean(false),
-                "a preset turns the flat default off"
+                "a preset turns reduceTransparency off"
             );
         }
     }
@@ -364,8 +364,8 @@ fn ink_for_uncached(key: InkKey) -> Option<Palette> {
 }
 
 /// Window backdrop `(opacity_percent, blur_percent)` for an app whose surfaces follow
-/// `surfaceOpacity` / `surfaceBlurPercent`. Flat (`reduceTransparency`, the default) is opaque with no
-/// blur, so the wallpaper capture is never requested for it.
+/// `surfaceOpacity` / `surfaceBlurPercent`. Flat (`reduceTransparency` on) is opaque with no blur, so
+/// the wallpaper capture is never requested for it. The default is translucent (`reduceTransparency` off).
 #[must_use]
 pub fn window_backdrop_material(
     snapshot: &SettingsSnapshot,

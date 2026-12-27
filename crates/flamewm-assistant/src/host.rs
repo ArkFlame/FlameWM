@@ -30,6 +30,8 @@ pub(crate) enum Msg {
     VoiceProgress(u8, String),
     /// The voice setup finished, with the TTS model directory or the reason it failed.
     VoiceSetup(Result<PathBuf, AssistantError>),
+    /// Samples of a stopped capture. Stopping waits on the capture process, so it runs off the window thread.
+    Captured(Vec<i16>),
     /// A transcript, or the reason none was produced.
     Heard(Result<String, AssistantError>),
     /// Speech finished, was stopped, or failed.
@@ -84,10 +86,6 @@ pub(crate) fn state_dir() -> Option<PathBuf> {
 pub(crate) fn window_backdrop(
     snapshot: &SettingsSnapshot,
 ) -> flamewm_ui_x11::backdrop::WindowBackdrop {
-    let text = |key: &str| match snapshot.values.get(key) {
-        Some(SettingValue::Text(value)) => value.clone(),
-        _ => String::new(),
-    };
     let blur = match snapshot.values.get("surfaceBlurPercent") {
         Some(SettingValue::Percent(value)) => (*value).min(100),
         _ => 80,
@@ -96,11 +94,11 @@ pub(crate) fn window_backdrop(
         Some(SettingValue::Percent(value)) => (*value).min(100),
         _ => 50,
     };
-    let fit = text("wallpaperFit");
     flamewm_ui_x11::backdrop::WindowBackdrop {
-        wallpaper: text("wallpaper"),
-        fit: if fit.is_empty() { "fill".into() } else { fit },
-        packaged_root: flamewm_api::paths::workspace_packaged_root(),
+        wallpaper: flamewm_ui_x11::backdrop::desktop_source(
+            snapshot,
+            &flamewm_api::paths::workspace_packaged_root(),
+        ),
         opacity_percent: opacity,
         blur_percent: blur,
     }
@@ -166,7 +164,7 @@ pub(crate) fn turn_job(
             "Connection problem, retrying in {:.1}s...",
             delay.as_secs_f64()
         )));
-        thread::sleep(delay);
+        cancellable_sleep(delay, cancel);
         if cancel.is_cancelled() {
             result = Err(AssistantError::Cancelled);
             break;
@@ -174,6 +172,16 @@ pub(crate) fn turn_job(
         result = attempt();
     }
     bus.send(Msg::TurnDone(result, label));
+}
+
+/// Sleeps for `delay`, or returns as soon as `cancel` is set, so Stop does not wait out a retry.
+fn cancellable_sleep(delay: Duration, cancel: &CancelToken) {
+    let (tx, rx) = mpsc::channel::<()>();
+    // Cancelled before registration calls the wake at once, so the receive returns at once too.
+    let _wake = cancel.on_cancel(move || {
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(delay);
 }
 
 /// Drains the wake pipe. It carries only "something changed" bytes, so the data is discarded.

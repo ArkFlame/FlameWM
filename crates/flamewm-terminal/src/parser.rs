@@ -664,6 +664,62 @@ mod tests {
         assert_eq!(out.printed, "漢");
     }
 
+    /// Behaves like the screen: `print_ascii` receives each stretch whole instead of one character at a time.
+    #[derive(Default)]
+    struct RunRecorder {
+        inner: Recorder,
+        runs: usize,
+    }
+
+    impl Perform for RunRecorder {
+        fn print(&mut self, c: char) {
+            self.inner.print(c);
+        }
+        fn print_ascii(&mut self, bytes: &[u8]) {
+            self.runs += 1;
+            self.inner
+                .printed
+                .extend(bytes.iter().map(|&byte| char::from(byte)));
+        }
+        fn execute(&mut self, byte: u8) {
+            self.inner.execute(byte);
+        }
+        fn csi(
+            &mut self,
+            prefix: Option<u8>,
+            params: &[Vec<u16>],
+            intermediates: &[u8],
+            action: u8,
+        ) {
+            self.inner.csi(prefix, params, intermediates, action);
+        }
+        fn esc(&mut self, intermediates: &[u8], final_byte: u8) {
+            self.inner.esc(intermediates, final_byte);
+        }
+        fn osc(&mut self, segments: &[Vec<u8>]) {
+            self.inner.osc(segments);
+        }
+    }
+
+    /// The run path must dispatch exactly what the byte path does. Every split point is tried, so runs are cut inside
+    /// escape sequences, inside a UTF-8 lead and at a control, and each run still reaches `print_ascii` whole.
+    #[test]
+    fn ascii_runs_match_per_character_dispatch_at_every_read_split() {
+        let input: &[u8] =
+            b"hello world\r\n\x1b[31mred\x1b[0m tail\x07 \xe6\xbc\xa2 done\x1b]0;t\x07!";
+        let reference = parse(input);
+        let mut runs_seen = 0;
+        for split in 0..=input.len() {
+            let mut parser = Parser::new();
+            let mut recorder = RunRecorder::default();
+            parser.advance(&input[..split], &mut recorder);
+            parser.advance(&input[split..], &mut recorder);
+            assert_eq!(recorder.inner, reference, "split at {split}");
+            runs_seen += recorder.runs;
+        }
+        assert!(runs_seen > 0, "the run path was taken");
+    }
+
     #[test]
     fn invalid_leads_and_overlongs_keep_replacement_behaviour() {
         // Overlong C0/C1 leads and F5..F7 leads never take the fast path; each still yields U+FFFD per the byte path.

@@ -6,7 +6,7 @@ use mime::{CHOICE_ROWS, ChooserAction, OpenWithChooser};
 use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,12 +51,12 @@ use flamewm_remote_fs::{
     RemoteFs, TransferEvent, Url as RemoteUrl,
 };
 use flamewm_ui_x11::{
-    UiActionEvent, UiActionPhase, UiControllerEvent, UiDocumentAccess, UiDragEvent, UiKeyEvent,
-    UiKeyPhase, UiWakeDrain, UiWindowConfig, UiWindowRole, decode_document,
-    run_with_controller_events_role_and_two_readable_fds,
+    SharedDisplay, UiActionEvent, UiActionPhase, UiControllerEvent, UiDocumentAccess, UiDragEvent,
+    UiKeyEvent, UiKeyPhase, UiWakeDrain, UiWindowConfig, UiWindowRole, decode_document,
+    run_on_display_role_and_readable_fd,
 };
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use theme::ExplorerTheme;
 
 const UI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-explorer.rwr"));
@@ -1065,6 +1065,65 @@ fn initial_settings() -> Option<SettingsSnapshot> {
         _ => None,
     }
 }
+
+/// Session-bus settings worker. It subscribes to settings changes, reads the startup snapshot, then
+/// forwards every live change through `live` and the wake socket until the bus connection goes away.
+/// Subscribing first means a change made during the startup read waits on the bus socket, not lost.
+fn settings_worker(
+    startup: mpsc::SyncSender<SettingsSnapshot>,
+    live: Arc<Mutex<Option<SettingsSnapshot>>>,
+    wake: UnixStream,
+) {
+    let signals = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS)).ok();
+    if let Some(snapshot) = initial_settings()
+        && startup.try_send(snapshot).is_ok()
+    {
+        let _ = (&wake).write_all(&[1]);
+    }
+    let Some(signals) = signals else {
+        return;
+    };
+    let fd = signals.watch().fd;
+    // A dead connection can stay readable, so the connection state ends the loop as well as the wait.
+    while signals.is_connected() && wait_readable(fd) {
+        let mut changed = None;
+        if signals
+            .on_ready(|signal| {
+                if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
+                    changed = Some(snapshot);
+                }
+            })
+            .is_err()
+        {
+            return;
+        }
+        if let Some(snapshot) = changed {
+            if let Ok(mut slot) = live.lock() {
+                *slot = Some(snapshot);
+            }
+            let _ = (&wake).write_all(&[1]);
+        }
+    }
+}
+
+/// Blocks until `fd` is readable or hung up. False when the wait fails for good. The caller keeps the
+/// bus connection that owns `fd` alive for the whole wait.
+fn wait_readable(fd: RawFd) -> bool {
+    // `BorrowedRawFd` is the project's safe `AsFd` wrapper, so this crate needs no `unsafe`.
+    let source = flamewm_reactor::BorrowedRawFd(fd);
+    let mut fds = [rustix::event::PollFd::new(
+        &source,
+        rustix::event::PollFlags::IN,
+    )];
+    loop {
+        match rustix::event::poll(&mut fds, None) {
+            Ok(_) => return true,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Packaged asset root for the default wallpaper: the installed share directory, else the source tree (same rule as the desktop).
 /// Sets the window title to `folder` when it differs from the folder `shown` holds; the title is built only on a change.
 fn sync_window_title(
@@ -1113,6 +1172,8 @@ fn run() -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_secs(10));
             flamewm_ui_x11::release_free_heap();
         });
+    // Pre-first-frame steps are timed one by one (`explorer.startup.*`) so the open cost can be attributed.
+    let span = flamewm_profiler::start("explorer.startup.args");
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     if args
         .iter()
@@ -1136,14 +1197,27 @@ fn run() -> Result<(), String> {
     };
     let directory = if properties_target.is_some() {
         path.parent().unwrap_or(Path::new("/")).to_path_buf()
-    } else if path.is_dir() {
+    } else if flamewm_explorer::probe::is_dir(&path) {
         path
-    } else if path.is_file() {
+    } else if flamewm_explorer::probe::is_file(&path) {
         path.parent().unwrap_or(Path::new("/")).to_path_buf()
     } else {
         return Err(format!("not a directory: {}", path.display()));
     };
-    let directory = fs::canonicalize(&directory).map_err(|e| e.to_string())?;
+    // The UI thread waits here before the window opens, so a hung mount must not hold it:
+    // bounded like the probes above.
+    let canonical = {
+        let target = directory.clone();
+        flamewm_explorer::probe::run_bounded(flamewm_explorer::probe::PROBE_TIMEOUT, move || {
+            fs::canonicalize(target)
+        })
+    };
+    let directory = match canonical {
+        Some(resolved) => resolved.map_err(|e| e.to_string())?,
+        None => return Err(format!("not responding: {}", directory.display())),
+    };
+    drop(span);
+    let span = flamewm_profiler::start("explorer.startup.workers");
     let (tx, jobs) = mpsc::channel();
     let (scan_tx, scans) = mpsc::channel();
     let (result_tx, results) = mpsc::channel();
@@ -1206,26 +1280,30 @@ fn run() -> Result<(), String> {
         .name("flamewm-explorer-io".into())
         .spawn(move || worker(jobs, result_tx, writer))
         .map_err(|e| e.to_string())?;
-    // The session-bus settings round trip (up to its full timeout when the control service is
-    // slow) runs on a worker and is applied from the wake socket, so it never adds to
-    // first-paint time; the first frame uses the default theme and no backdrop.
+    // The session-bus work (connect, subscribe, the startup round trip and live signals) runs on the
+    // settings worker, never on the UI thread, and reaches the UI through the wake socket. It
+    // subscribes before it reads the startup snapshot, so a change made in between is queued on the
+    // bus socket instead of lost. The first frame uses the default theme and no backdrop.
+    let live_settings = Arc::new(Mutex::new(None::<SettingsSnapshot>));
     let (settings_tx, settings_rx) = mpsc::sync_channel::<SettingsSnapshot>(1);
+    let settings_live = Arc::clone(&live_settings);
     std::thread::Builder::new()
         .name("flamewm-explorer-settings".into())
-        .spawn(move || {
-            let Some(snapshot) = initial_settings() else {
-                return;
-            };
-            if settings_tx.try_send(snapshot).is_ok() {
-                let _ = (&settings_wake).write_all(&[1]);
-            }
-        })
+        .spawn(move || settings_worker(settings_tx, settings_live, settings_wake))
         .map_err(|e| e.to_string())?;
+    drop(span);
+    let span = flamewm_profiler::start("explorer.startup.window_geometry");
+    // One X connection serves both the root query and the window open.
+    let display = SharedDisplay::open()?;
     let (window_w, window_h, window_y) =
-        window_frame(flamewm_ui_x11::root_geometry().unwrap_or((u32::MAX, u32::MAX)));
+        window_frame(display.root_geometry().unwrap_or((u32::MAX, u32::MAX)));
+    drop(span);
+    let span = flamewm_profiler::start("explorer.startup.app_new");
     let app = Rc::new(RefCell::new(ExplorerApp::new(
         directory, tx, scan_tx, chooser_tx,
     )));
+    drop(span);
+    let span = flamewm_profiler::start("explorer.startup.places_and_scan");
     {
         let mut app = app.borrow_mut();
         app.window = (window_w as f32, window_h as f32);
@@ -1238,7 +1316,11 @@ fn run() -> Result<(), String> {
     }
     // The listing starts before the template decodes, so rows stream in while the window is built.
     app.borrow_mut().scan();
+    drop(span);
+    let span = flamewm_profiler::start("explorer.startup.template");
     let mut doc = decode_document(UI)?.with_file_drop_target();
+    drop(span);
+    let span = flamewm_profiler::start("explorer.startup.prefs");
     let saved = prefs::load(&prefs::config_dir());
     {
         let mut app = app.borrow_mut();
@@ -1251,50 +1333,37 @@ fn run() -> Result<(), String> {
         }
         .clamped();
     }
+    drop(span);
+    let span = flamewm_profiler::start("explorer.startup.properties");
     if let Some(target) = properties_target {
         app.borrow_mut().open_properties(target);
     }
+    drop(span);
+    let span = flamewm_profiler::start("explorer.startup.first_project");
     app.borrow().project(&mut doc)?;
-    // Present-but-unmounted devices arrive from lsblk on a worker, and the udev watch follows;
-    // both start after the first paint so device enumeration never delays the window.
+    drop(span);
+    // Present-but-unmounted devices arrive from lsblk on a worker, and the udev watch is a background
+    // thread: neither blocks the window. Both are started here, before the event loop opens.
+    let span = flamewm_profiler::start("explorer.startup.devices");
     app.borrow().refresh_devices();
     app.borrow_mut().watch_devices();
+    drop(span);
+    let span = flamewm_profiler::start("explorer.startup.event_fds");
     let event_app = Rc::clone(&app);
     let wake_app = Rc::clone(&app);
     let fd = reader.as_raw_fd();
-    let snapshots = Rc::new(RefCell::new(None::<SettingsSnapshot>));
-    let wake_snapshots = Rc::clone(&snapshots);
+    let wake_live = Arc::clone(&live_settings);
     // Set once a live snapshot is applied; a late startup answer is then dropped.
     let live_seen = Rc::new(std::cell::Cell::new(false));
     let wake_live_seen = Rc::clone(&live_seen);
-    let notifications = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
-        .ok()
-        .map(|signals| {
-            let fd = signals.watch().fd;
-            let queue = Rc::clone(&snapshots);
-            (
-                fd,
-                Box::new(move || {
-                    if signals
-                        .on_ready(|signal| {
-                            if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
-                                *queue.borrow_mut() = Some(snapshot);
-                            }
-                        })
-                        .is_ok()
-                    {
-                        UiWakeDrain::Keep
-                    } else {
-                        UiWakeDrain::Retire
-                    }
-                }) as Box<dyn FnMut() -> UiWakeDrain>,
-            )
-        });
     // Folder last shown in the window title, shared by the event and wake paths; the title is rebuilt only on a change.
     let event_shown_folder = Rc::new(RefCell::new(PathBuf::new()));
     let wake_shown_folder = Rc::clone(&event_shown_folder);
     let tick_clear = Arc::clone(&search_tick_pending);
-    let outcome = run_with_controller_events_role_and_two_readable_fds(
+    // Ends here: the event loop (window open, first paint) runs inside the call below and is not a startup step.
+    drop(span);
+    let outcome = run_on_display_role_and_readable_fd(
+        display,
         doc,
         UiWindowConfig {
             width: window_w,
@@ -1323,7 +1392,6 @@ fn run() -> Result<(), String> {
                 }
             }
         },
-        notifications,
         move |event, document| {
             let mut app = event_app.borrow_mut();
             let _event_span = flamewm_profiler::start(match event {
@@ -1357,7 +1425,10 @@ fn run() -> Result<(), String> {
                         };
                         // Sidebar and breadcrumb boxes come from the layout engine; read them once per pointer event of a row drag.
                         if app.row_drag.is_some()
-                            && matches!(action.phase, UiActionPhase::Motion | UiActionPhase::Release)
+                            && matches!(
+                                action.phase,
+                                UiActionPhase::Motion | UiActionPhase::Release
+                            )
                         {
                             app.refresh_drop_zones(&*document);
                         }
@@ -1496,25 +1567,29 @@ fn run() -> Result<(), String> {
         move |document| {
             let mut app = wake_app.borrow_mut();
             let result = (|| -> Result<(), String> {
-                let root = flamewm_api::paths::workspace_packaged_root();
                 // The startup answer arrives after the first frame; a live signal reuses this path.
+                // The packaged root (an `current_exe` readlink and a stat) is needed only when a snapshot applies,
+                // so it is resolved inside those branches rather than on every X wake.
                 let mut snapshot_changed = match settings_rx.try_recv() {
                     Ok(snapshot) if startup_settings_apply(wake_live_seen.get()) => {
                         app.theme = ExplorerTheme::from_snapshot(&snapshot);
                         app.apply_double_click(&snapshot);
                         app.apply_icon_theme(&snapshot);
-                        document
-                            .request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
+                        let root = flamewm_api::paths::workspace_packaged_root();
+                        let backdrop = theme::window_backdrop(&snapshot, &root);
+                        document.request_window_backdrop(Some(backdrop));
                         true
                     }
                     _ => false,
                 };
-                if let Some(snapshot) = wake_snapshots.borrow_mut().take() {
+                if let Some(snapshot) = wake_live.lock().ok().and_then(|mut slot| slot.take()) {
                     wake_live_seen.set(true);
                     app.theme = ExplorerTheme::from_snapshot(&snapshot);
                     app.apply_double_click(&snapshot);
                     app.apply_icon_theme(&snapshot);
-                    document.request_window_backdrop(Some(theme::window_backdrop(&snapshot, &root)));
+                    let root = flamewm_api::paths::workspace_packaged_root();
+                    let backdrop = theme::window_backdrop(&snapshot, &root);
+                    document.request_window_backdrop(Some(backdrop));
                     snapshot_changed = true;
                 }
                 // Every X wake (a pure window move included) lands here. Project only when something this
@@ -1581,7 +1656,8 @@ fn run() -> Result<(), String> {
                     let before = app.marquee_selected_slots();
                     let count_before = app.model.tab().selected_paths.len();
                     let epoch_before = app.model.tab().band_epoch;
-                    if app.flush_rubber_band(Instant::now()) && !changed && !app.hidden.is_hidden() {
+                    if app.flush_rubber_band(Instant::now()) && !changed && !app.hidden.is_hidden()
+                    {
                         return if app.model.tab().band_epoch == epoch_before {
                             app.project_rubber(document)
                         } else {

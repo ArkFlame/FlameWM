@@ -34,6 +34,8 @@ struct Output {
     size: (u32, u32),
     dirty: bool,
     buffers: Vec<Buffer>,
+    /// The selection the surface shows. `None` until the first commit, so the first frame is whole.
+    committed: Option<Option<Rect>>,
 }
 
 impl Output {
@@ -73,6 +75,8 @@ struct Buffer {
     file: File,
     size: (u32, u32),
     busy: bool,
+    /// The selection whose pixels this buffer holds. `None` until it is first written.
+    shown: Option<Option<Rect>>,
 }
 
 #[derive(Default)]
@@ -85,6 +89,8 @@ struct Picker {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     bounds: Option<Rect>,
+    /// Reused render buffers for the changed area of one output, so motion allocates nothing.
+    scratch: Scratch,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -118,6 +124,7 @@ impl Picker {
         grid: Grid,
     ) -> Result<(), String> {
         let selected = self.bounds.and_then(|bounds| self.selection.live(bounds));
+        let scratch = &mut self.scratch;
         for (index, output) in self.outputs.iter_mut().enumerate() {
             if !output.configured || !output.dirty {
                 continue;
@@ -129,11 +136,16 @@ impl Picker {
             let rect = output.rect();
             // A display resize invalidates the old pool. Destroying a wl_buffer after commit
             // is legal; the compositor retains its own reference until it is done with it.
+            // The surface then shows a new frame, so the next commit must damage all of it.
             if output.buffers.first().is_some_and(|b| b.size != (w, h)) {
                 for buffer in output.buffers.drain(..) {
                     buffer.proxy.destroy();
                 }
+                output.committed = None;
             }
+            // What differs from the frame on screen. `None` when the selection did not move: the
+            // commit still goes out (it acknowledges configures), but with no pixels and no damage.
+            let on_screen = changed(output.committed, selected, rect);
             let slot = if let Some(slot) = output.buffers.iter().position(|b| !b.busy) {
                 slot
             } else if output.buffers.len() < 3 {
@@ -157,42 +169,144 @@ impl Picker {
                     file,
                     size: (w, h),
                     busy: false,
+                    shown: None,
                 });
                 output.buffers.len() - 1
             } else {
                 // A release event will wake the loop and retry this dirty output.
                 continue;
             };
-            let pixels = render(image, grid, rect, (w, h), selected)?;
             let buffer = &mut output.buffers[slot];
-            buffer
-                .file
-                .write_all_at(&pixels, 0)
-                .map_err(|e| format!("selection buffer: {e}"))?;
+            // The buffer still holds the frame it last showed; rewrite only what differs from now.
+            if let Some(area) =
+                changed(buffer.shown, selected, rect).and_then(|r| pixel_damage(r, rect, (w, h)))
+            {
+                render(image, grid, rect, (w, h), selected, area, scratch)?;
+                write_area(&buffer.file, &scratch.pixels, w, area)?;
+            }
+            buffer.shown = Some(selected);
             let surface = output.surface.as_ref().ok_or("selection surface missing")?;
             surface.attach(Some(&buffer.proxy), 0, 0);
-            // wl_surface.damage works with all compositor versions.
-            surface.damage(0, 0, w as i32, h as i32);
+            // Damage only what differs from the frame on screen. wl_surface.damage works with all
+            // compositor versions.
+            if let Some(area) = on_screen.and_then(|r| pixel_damage(r, rect, (w, h))) {
+                surface.damage(area.x, area.y, area.w as i32, area.h as i32);
+            }
             surface.commit();
             buffer.busy = true;
+            output.committed = Some(selected);
             output.dirty = false;
         }
         Ok(())
     }
 }
 
-/// Render from the frozen capture. Logical coordinates may have negative origins or gaps.
-/// Sampling uses the capture grid, so selection and export share the same geometry.
+/// The logical area whose pixels can differ between two selection states on one output, or `None`
+/// when they are identical. `old` is the state last drawn: `None` means nothing was drawn yet, so
+/// the whole output (`output`) is the area.
+fn changed(old: Option<Option<Rect>>, new: Option<Rect>, output: Rect) -> Option<Rect> {
+    match old {
+        None => Some(output),
+        Some(previous) if previous == new => None,
+        Some(Some(a)) => Some(new.map_or(a, |b| a.union(b))),
+        // Not equal to `new` and not `Some(_)`: the old state had no selection, so `new` is set.
+        Some(None) => new,
+    }
+}
+
+/// The pixels of one axis whose logical position lies in `[low, high)`. Pixel `p` shows logical
+/// position `origin + p * extent / pixels` (integer division, as [`render`] computes it), which
+/// never decreases, so the pixels form one run. Both ends widen by one pixel: a redrawn pixel that
+/// did not change costs nothing, while a missed one would leave a stale edge.
+fn pixel_span(low: i64, high: i64, origin: i64, extent: i64, pixels: i64) -> (i64, i64) {
+    let first = ((low - origin) * pixels).div_euclid(extent) - 1;
+    let end = -((-((high - origin) * pixels)).div_euclid(extent)) + 1;
+    (first.clamp(0, pixels), end.clamp(0, pixels))
+}
+
+/// Buffer pixels of an output at `output` (logical) and `size` that a logical `area` can change.
+/// `None` when the area misses the output.
+fn pixel_damage(area: Rect, output: Rect, (w, h): (u32, u32)) -> Option<Rect> {
+    if output.w == 0 || output.h == 0 {
+        return None;
+    }
+    let (x0, x1) = pixel_span(
+        i64::from(area.x),
+        i64::from(area.x) + i64::from(area.w),
+        i64::from(output.x),
+        i64::from(output.w),
+        i64::from(w),
+    );
+    let (y0, y1) = pixel_span(
+        i64::from(area.y),
+        i64::from(area.y) + i64::from(area.h),
+        i64::from(output.y),
+        i64::from(output.h),
+        i64::from(h),
+    );
+    (x1 > x0 && y1 > y0).then_some(Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        w: (x1 - x0) as u32,
+        h: (y1 - y0) as u32,
+    })
+}
+
+/// Writes the rows of `pixels` (from [`render`] for `area`) into a frame `frame_width` pixels wide.
+fn write_area(file: &File, pixels: &[u8], frame_width: u32, area: Rect) -> Result<(), String> {
+    let stride = u64::from(frame_width) * 4;
+    let top = u64::from(area.y as u32);
+    let left = u64::from(area.x as u32) * 4;
+    let write = |bytes: &[u8], offset: u64| {
+        file.write_all_at(bytes, offset)
+            .map_err(|e| format!("selection buffer: {e}"))
+    };
+    if area.w == frame_width {
+        // Full-width rows are contiguous in the frame: one write covers them all.
+        return write(pixels, top * stride);
+    }
+    let row_bytes = area.w as usize * 4;
+    for (row, bytes) in pixels.chunks_exact(row_bytes).enumerate() {
+        write(bytes, (top + row as u64) * stride + left)?;
+    }
+    Ok(())
+}
+
+/// Reused buffers for [`render`]: the ARGB pixels of an area, and one entry per column of it.
+#[derive(Default)]
+struct Scratch {
+    pixels: Vec<u8>,
+    columns: Vec<Column>,
+}
+
+/// What one column of a rendered area needs, worked out once per render rather than once per pixel.
+#[derive(Clone, Copy)]
+struct Column {
+    /// Byte offset of the frame column this one samples; `None` when it falls outside the frame.
+    source: Option<usize>,
+    /// Inside the selection's horizontal span.
+    inside: bool,
+    /// On the selection's left or right edge.
+    edge: bool,
+}
+
+/// Renders the `area` of an output's buffer (buffer pixels; the buffer is `size` pixels) from the
+/// frozen capture into `scratch.pixels`: 4 bytes per pixel, `area.w` pixels per row, ARGB order. Every
+/// byte of `area` is written, so the buffer may hold stale bytes. Logical coordinates may have negative
+/// origins or gaps. Sampling uses the capture grid, so selection and export share the same geometry.
+///
+/// A column's sample and selection tests depend only on its x, and a row's only on its y. Both are
+/// computed once per line, so each pixel costs a lookup and a copy instead of two 64-bit divisions.
 fn render(
     image: &Image,
     grid: Grid,
     output: Rect,
     size: (u32, u32),
     selected: Option<Rect>,
-) -> Result<Vec<u8>, String> {
+    area: Rect,
+    scratch: &mut Scratch,
+) -> Result<(), String> {
     let (w, h) = size;
-    let stride = w.checked_mul(4).ok_or("selection stride overflow")?;
-    let mut pixels = vec![0; bounded_frame_len(stride as usize, h)?];
     if grid.rect.w == 0 || grid.rect.h == 0 || image.width == 0 || image.height == 0 {
         return Err("empty selection grid".into());
     }
@@ -203,54 +317,65 @@ fn render(
     if image.rgba.len() != expected {
         return Err("invalid selection image".into());
     }
+    let row_len = area.w as usize * 4;
+    let Scratch { pixels, columns } = scratch;
+    pixels.resize(row_len * area.h as usize, 0);
     let left = i64::from(grid.rect.x);
     let top = i64::from(grid.rect.y);
-    for y in 0..h {
+    let (x0, y0) = (area.x as u32, area.y as u32);
+    columns.clear();
+    columns.extend((x0..x0 + area.w).map(|x| {
+        let rx = i64::from(output.x) + i64::from(x) * i64::from(output.w) / i64::from(w);
+        let px = ((rx - left) * i64::from(image.width)).div_euclid(i64::from(grid.rect.w));
+        Column {
+            source: (0..i64::from(image.width))
+                .contains(&px)
+                .then(|| px as usize * 4),
+            inside: selected
+                .is_some_and(|r| rx >= i64::from(r.x) && rx < i64::from(r.x) + i64::from(r.w)),
+            edge: selected
+                .is_some_and(|r| rx == i64::from(r.x) || rx == i64::from(r.x) + i64::from(r.w) - 1),
+        }
+    }));
+    for (row, y) in (y0..y0 + area.h).enumerate() {
         let ry = i64::from(output.y) + i64::from(y) * i64::from(output.h) / i64::from(h);
         let py = ((ry - top) * i64::from(image.height)).div_euclid(i64::from(grid.rect.h));
-        for x in 0..w {
-            let rx = i64::from(output.x) + i64::from(x) * i64::from(output.w) / i64::from(w);
-            let px = ((rx - left) * i64::from(image.width)).div_euclid(i64::from(grid.rect.w));
-            let dest = y as usize * stride as usize + x as usize * 4;
-            if px < 0 || py < 0 || px >= i64::from(image.width) || py >= i64::from(image.height) {
-                pixels[dest + 3] = 255;
+        let source_row = (0..i64::from(image.height))
+            .contains(&py)
+            .then(|| py as usize * image_stride);
+        let inside_y =
+            selected.is_some_and(|r| ry >= i64::from(r.y) && ry < i64::from(r.y) + i64::from(r.h));
+        let edge_y = selected
+            .is_some_and(|r| ry == i64::from(r.y) || ry == i64::from(r.y) + i64::from(r.h) - 1);
+        let line = &mut pixels[row * row_len..(row + 1) * row_len];
+        for (pixel, column) in line.as_chunks_mut::<4>().0.iter_mut().zip(columns.iter()) {
+            let (Some(source_row), Some(source_col)) = (source_row, column.source) else {
+                *pixel = [0, 0, 0, 255];
                 continue;
-            }
-            let src = py as usize * image_stride + px as usize * 4;
-            let inside = selected.is_some_and(|r| {
-                rx >= i64::from(r.x)
-                    && ry >= i64::from(r.y)
-                    && rx < i64::from(r.x) + i64::from(r.w)
-                    && ry < i64::from(r.y) + i64::from(r.h)
-            });
-            let border = selected.is_some_and(|r| {
-                inside
-                    && (rx == i64::from(r.x)
-                        || ry == i64::from(r.y)
-                        || rx == i64::from(r.x) + i64::from(r.w) - 1
-                        || ry == i64::from(r.y) + i64::from(r.h) - 1)
-            });
-            if border {
-                pixels[dest..dest + 4].fill(255);
+            };
+            let inside = column.inside && inside_y;
+            if inside && (column.edge || edge_y) {
+                *pixel = [255; 4];
             } else {
+                let src = source_row + source_col;
                 let dim = |v: u8| if inside { v } else { v / 2 };
-                pixels[dest] = dim(image.rgba[src + 2]);
-                pixels[dest + 1] = dim(image.rgba[src + 1]);
-                pixels[dest + 2] = dim(image.rgba[src]);
-                pixels[dest + 3] = 255;
+                *pixel = [
+                    dim(image.rgba[src + 2]),
+                    dim(image.rgba[src + 1]),
+                    dim(image.rgba[src]),
+                    255,
+                ];
             }
         }
     }
-    Ok(pixels)
+    Ok(())
 }
 
 /// Opens fullscreen surfaces after the screenshot has been captured. Returns a crop in the
-/// screenshot's pixel coordinates. Cancellation returns `None`.
-pub fn select(image: &Image, grid: Grid) -> Result<Option<Rect>, String> {
-    // The same connection the capture used: WAYLAND_DISPLAY, or the compositor's hinted socket.
-    let conn = crate::wayland::connect_display()?
-        .ok_or_else(|| "Wayland selection: no live compositor socket".to_owned())?;
-    let (globals, mut queue) = registry_queue_init::<Picker>(&conn)
+/// screenshot's pixel coordinates. Cancellation returns `None`. `conn` is the connection the capture
+/// used, which stays open for the selection: no second connection is opened.
+pub fn select(conn: &Connection, image: &Image, grid: Grid) -> Result<Option<Rect>, String> {
+    let (globals, mut queue) = registry_queue_init::<Picker>(conn)
         .map_err(|e| format!("Wayland selection registry: {e}"))?;
     let qh = queue.handle();
     let compositor: wl_compositor::WlCompositor = globals
@@ -665,9 +790,98 @@ mod tests {
             h: 1,
         };
         let grid = Grid { rect, px: (2, 1) };
-        let dim = render(&image, grid, rect, (2, 1), None).unwrap();
-        assert_eq!(dim, [15, 10, 5, 255, 50, 45, 40, 255]);
-        let bright = render(&image, grid, rect, (2, 1), Some(rect)).unwrap();
-        assert_eq!(bright, [255; 8]); // one-pixel-high selection is all border
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 1,
+        };
+        let mut dim = Scratch::default();
+        render(&image, grid, rect, (2, 1), None, whole, &mut dim).unwrap();
+        assert_eq!(dim.pixels, [15, 10, 5, 255, 50, 45, 40, 255]);
+        let mut bright = Scratch::default();
+        render(&image, grid, rect, (2, 1), Some(rect), whole, &mut bright).unwrap();
+        assert_eq!(bright.pixels, [255; 8]); // one-pixel-high selection is all border
+    }
+
+    #[test]
+    fn columns_outside_the_frame_render_black() {
+        // A one-pixel frame stretched over two columns: the second column samples past its edge.
+        let image = Image {
+            width: 1,
+            height: 1,
+            rgba: vec![200, 100, 50, 255],
+            captured_at: std::time::Instant::now(),
+        };
+        let grid = Grid {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            },
+            px: (1, 1),
+        };
+        let output = Rect {
+            x: 0,
+            y: 0,
+            w: 2,
+            h: 1,
+        };
+        let mut scratch = Scratch::default();
+        render(&image, grid, output, (2, 1), None, output, &mut scratch).unwrap();
+        assert_eq!(scratch.pixels, [25, 50, 100, 255, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn damaged_area_matches_full_redraw() {
+        let rgba: Vec<u8> = (0..48u32)
+            .flat_map(|i| [i as u8, (i * 3) as u8, (i * 7) as u8, 255])
+            .collect();
+        let image = Image {
+            width: 8,
+            height: 6,
+            rgba,
+            captured_at: std::time::Instant::now(),
+        };
+        let output = Rect {
+            x: -4,
+            y: 0,
+            w: 16,
+            h: 12,
+        };
+        let grid = Grid {
+            rect: output,
+            px: (8, 6),
+        };
+        let size = (16, 12);
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            w: 16,
+            h: 12,
+        };
+        let mut scratch = Scratch::default();
+        render(&image, grid, output, size, None, whole, &mut scratch).unwrap();
+        let mut frame = std::mem::take(&mut scratch.pixels);
+        let selected = Some(Rect {
+            x: -1,
+            y: 2,
+            w: 5,
+            h: 4,
+        });
+        let area = changed(Some(None), selected, output)
+            .and_then(|r| pixel_damage(r, output, size))
+            .unwrap();
+        assert!(area.w < 16 && area.h < 12, "damage must stay partial");
+        render(&image, grid, output, size, selected, area, &mut scratch).unwrap();
+        for (row, bytes) in scratch.pixels.chunks_exact(area.w as usize * 4).enumerate() {
+            let at = ((area.y as usize + row) * 16 + area.x as usize) * 4;
+            frame[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut full = Scratch::default();
+        render(&image, grid, output, size, selected, whole, &mut full).unwrap();
+        assert_eq!(frame, full.pixels);
+        assert_eq!(changed(Some(selected), selected, output), None);
     }
 }

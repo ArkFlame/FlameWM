@@ -379,7 +379,8 @@ impl SessionTable {
     }
 
     /// Ends every session idle for `idle` or longer, `Started` ones included. A started session
-    /// stays alive only while its stream owner calls `touch` on delivered frames. Returns how many
+    /// stays alive while its stream owner calls `touch` on delivered frames, or while
+    /// `touch_started_where` keeps it for a connected consumer. Returns how many
     /// ended. `now` is a parameter so tests need no sleep.
     pub fn expire_idle(&mut self, now: Instant, idle: Duration) -> usize {
         let before = self.sessions.len();
@@ -396,6 +397,17 @@ impl SessionTable {
         }
         entry.touched = Instant::now();
         Ok(())
+    }
+
+    /// Resets the idle clock of every `Started` session whose handle `keep` accepts, at `now`.
+    /// The sweep passes the streams with a connected consumer, so a static screen that delivers
+    /// no frames does not expire a stream someone is still reading.
+    pub fn touch_started_where(&mut self, now: Instant, mut keep: impl FnMut(&str) -> bool) {
+        for (handle, entry) in &mut self.sessions {
+            if entry.phase == Phase::Started && keep(handle.as_str()) {
+                entry.touched = now;
+            }
+        }
     }
 
     /// Handles of every `Started` session, whatever its owner. The stream owner tears down any

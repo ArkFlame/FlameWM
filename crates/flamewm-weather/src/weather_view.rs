@@ -31,7 +31,7 @@ pub fn weekday_label(date: &str) -> Option<&'static str> {
     let mut year: i32 = parts.next()?.parse().ok()?;
     let month: usize = parts.next()?.parse().ok()?;
     let day: i32 = parts.next()?.parse().ok()?;
-    if !(1..=12).contains(&month) {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     if month < 3 {
@@ -170,4 +170,19 @@ pub fn popup_view(state: &WeatherState, settings: &WeatherSettings) -> WeatherPo
 #[must_use]
 pub fn place_name(name: &str, country: Option<&str>) -> String {
     country.map_or_else(|| name.to_owned(), |country| format!("{name}, {country}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::weekday_label;
+
+    #[test]
+    fn weekday_label_reads_valid_iso_dates_and_rejects_bad_ones() {
+        assert_eq!(weekday_label("2026-10-28"), Some("Wed"));
+        assert_eq!(weekday_label("2000-01-01"), Some("Sat"));
+        assert_eq!(weekday_label("2026-01-00"), None);
+        assert_eq!(weekday_label("2026-01-32"), None);
+        assert_eq!(weekday_label("2026-13-01"), None);
+        assert_eq!(weekday_label("garbage"), None);
+    }
 }

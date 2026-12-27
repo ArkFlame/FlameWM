@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::hash::FastMap;
 use crate::layout::LayoutResult;
 use crate::model::*;
 
@@ -113,13 +114,22 @@ pub fn build_paint_commands_with_scroll(
     // Sized by the nodes this call walks, not the whole document: the per-node paint memo calls this once per node,
     // and a document-sized reservation there touched pages per node (about 50 MB for a 6k-node terminal grid).
     let mut commands = Vec::with_capacity(layout.z_order.len() * 2);
+    // Several nodes share their ancestors, so a multi-node call walks each chain once. A single
+    // node (the per-node paint memo) walks its own chain and skips the map.
+    let memoize = layout.z_order.len() > 1;
+    let mut visibility = FastMap::default();
     for index in layout.z_order.iter().copied() {
         let index = index as usize;
         // A stale z-order entry (index past the node list) is skipped, not a panic.
         let Some(node) = document.document.nodes.get(index) else {
             continue;
         };
-        if !document.is_effectively_visible(index as u32) {
+        let shown = if memoize {
+            document.is_effectively_visible_memo(index as u32, &mut visibility)
+        } else {
+            document.is_effectively_visible(index as u32)
+        };
+        if !shown {
             continue;
         }
         let style = document.runtime_style_cow(index as u32, interaction);
@@ -186,7 +196,7 @@ pub fn build_paint_commands_with_scroll(
                     });
                 }
             }
-            let border = apply_opacity(document.resolve_color(style.border_color), style.opacity);
+            let border = apply_opacity(border_color, style.opacity);
             // Every outline is the same uniform AA ring.
             if style.border_width > 0.0 && border.a != 0 {
                 commands.push(PaintCommand::StrokeRect {

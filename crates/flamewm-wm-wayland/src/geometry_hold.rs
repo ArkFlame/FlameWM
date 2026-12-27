@@ -140,6 +140,12 @@ impl GeometryHolds {
         self.holds.contains_key(&id)
     }
 
+    /// Whether `id` is already held for exactly `target`. A repeat `request` for it keeps the deadline
+    /// (and the timer) it already has.
+    pub(crate) fn is_sent(&self, id: WindowId, target: Geom) -> bool {
+        self.holds.get(&id).is_some_and(|hold| hold.sent == target)
+    }
+
     /// `managed` as the screen should show it now.
     pub(crate) fn presented<'a>(&self, managed: &'a Managed) -> Cow<'a, Managed> {
         let Some(hold) = self.holds.get(&managed.id) else {
@@ -213,6 +219,20 @@ mod tests {
         assert!(!holds.expire(now));
         assert!(holds.expire(now + HOLD_TIMEOUT));
         assert!(holds.is_empty());
+    }
+
+    #[test]
+    fn a_repeat_of_the_held_target_is_recognised_without_a_new_deadline() {
+        let mut holds = GeometryHolds::default();
+        let now = Instant::now();
+        holds.note_drawn(1, geom(200, Mode::Normal));
+        let target = geom(800, Mode::Maximized);
+        assert!(!holds.is_sent(1, target));
+        assert!(holds.request(1, target, Some((200, 100)), now));
+        assert!(holds.is_sent(1, target));
+        assert!(holds.request(1, target, Some((200, 100)), now + Duration::from_millis(5)));
+        assert_eq!(holds.holds[&1].deadline, now + HOLD_TIMEOUT);
+        assert!(!holds.is_sent(1, geom(900, Mode::Maximized)));
     }
 
     #[test]

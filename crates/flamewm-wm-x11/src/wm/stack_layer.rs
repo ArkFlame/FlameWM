@@ -89,8 +89,7 @@ impl<C: Connection> Wm<'_, C> {
         self.publish_window_state(client)?;
         // One root tree read serves both the layer check and the EWMH stacking list.
         // Only a corrective restack invalidates that snapshot.
-        workspace_counters().query_tree.increment();
-        let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+        let tree = self.query_root_tree()?;
         let restacked = self.enforce_stack_layers_from_tree(&tree)?;
         self.publish_client_list_from_tree(tree_reusable(!restacked).then_some(&tree))
     }
@@ -101,8 +100,7 @@ impl<C: Connection> Wm<'_, C> {
         if self.stack_layers.is_empty() && !self.switcher.is_open() {
             return self.raise_reveal_strips();
         }
-        workspace_counters().query_tree.increment();
-        let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+        let tree = self.query_root_tree()?;
         let restacked = self.enforce_stack_layers_from_tree(&tree)?;
         // A corrective restack invalidates the snapshot for `_NET_CLIENT_LIST_STACKING`;
         // publishing from the stale tree would keep the old order observable.
@@ -234,8 +232,7 @@ impl<C: Connection> Wm<'_, C> {
         if !self.switcher.is_open() {
             return Ok(());
         }
-        workspace_counters().query_tree.increment();
-        let tree = self.conn.query_tree(self.screen().root)?.reply()?;
+        let tree = self.query_root_tree()?;
         self.raise_switcher_cards(&tree).map(|_| ())
     }
 

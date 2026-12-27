@@ -161,32 +161,6 @@ pub fn audio_available(snapshot: &SystemSnapshot) -> bool {
     snapshot.audio.availability != ServiceAvailability::Unavailable
 }
 
-/// Deprecated duplicate of the core gated audio view: no production
-/// callers (grep: no `audio::project(` outside this file; the in-file
-/// availability test is the only remaining caller).
-///
-/// Parity verified field-by-field against
-/// `StatusViews::from_snapshot_gated` in `flamewm-shell-core/src/status.rs`,
-/// which `status::views` in `mod.rs` uses as the single source:
-/// `visible` (`availability != Unavailable`, also set by `apply` via
-/// `audio_available`), `enabled` (`== Available`), gated `muted`, the
-/// volume-bucket icon, the visibility-gated `sink_name` label, and
-/// `volume_percent.min(100)` all match exactly, with no intentional
-/// divergence. `StatusViews::from_snapshot` itself delegates to the
-/// gated constructor, so `apply` re-setting `visible` is idempotent.
-/// Use `StatusViews::from_snapshot_gated(snapshot).audio` instead.
-#[must_use]
-#[deprecated(
-    since = "0.2.48",
-    note = "use StatusViews::from_snapshot_gated(snapshot).audio"
-)]
-pub fn project(snapshot: &SystemSnapshot) -> AudioView {
-    apply(
-        flamewm_shell_core::StatusViews::from_snapshot(snapshot).audio,
-        snapshot,
-    )
-}
-
 /// Applies the audio visibility rule to a base view already derived from the
 /// same snapshot, so a caller that needs all three status views computes
 /// `StatusViews::from_snapshot` once instead of once per widget.
@@ -429,6 +403,11 @@ fn default_endpoint_of_kind(
 /// level change on the same sink from a different sink becoming the default.
 #[must_use]
 pub fn default_sink_level(snapshot: &AudioSnapshot) -> Option<(&str, u8, bool)> {
+    // Only a live server reports a level. While PulseAudio is down or reconnecting, the cached
+    // sink would otherwise look like a fresh change and show a false volume OSD.
+    if snapshot.availability != ServiceAvailability::Available {
+        return None;
+    }
     default_endpoint_of_kind(snapshot, AudioEndpointKind::Sink).map(|endpoint| {
         (
             endpoint.name.as_str(),
@@ -1082,7 +1061,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn availability_predicate_is_shared_by_visibility_popover_actions_and_intent() {
         for availability in [
             ServiceAvailability::Unknown,
@@ -1092,7 +1070,9 @@ mod tests {
             let snapshot = sink_fixture(availability);
             let allowed = audio_available(&snapshot);
             assert_eq!(
-                project(&snapshot).visible,
+                flamewm_shell_core::StatusViews::from_snapshot_gated(&snapshot)
+                    .audio
+                    .visible,
                 allowed,
                 "{availability:?} visibility"
             );

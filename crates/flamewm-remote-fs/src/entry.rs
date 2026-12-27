@@ -1,7 +1,9 @@
 //! Directory entries and parsers for remote `ls` output.
 //!
-//! Two dialects are accepted:
-//! - `ls -lAn --time-style=+%s` (what the client sends; numeric owner/group, epoch mtime).
+//! Three dialects are accepted:
+//! - `ls -lAn --time-style=+%s` (GNU hosts; numeric owner/group, epoch mtime).
+//! - POSIX `ls -lAn` (BSD and macOS hosts, which cannot print an epoch): the date is `Mon DD HH:MM`
+//!   or `Mon DD YYYY`, so the row parses with mtime 0 (unknown).
 //! - `ls -l` longname style used by sftp servers (`Mon DD HH:MM` / `Mon DD YYYY`).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +147,7 @@ fn build(mode_str: &str, size: u64, mtime: i64, name_raw: &str, listing: bool) -
     })
 }
 
-/// Parse one line of `ls -lAn --time-style=+%s`.
+/// Parse one line of `ls -lAn --time-style=+%s`, or of POSIX `ls -lAn` on a BSD or macOS host.
 #[must_use]
 pub fn parse_ls_numeric(line: &str) -> Option<Entry> {
     parse_numeric(line, true)
@@ -158,15 +160,28 @@ pub fn parse_ls_stat(line: &str) -> Option<Entry> {
     parse_numeric(line, false)
 }
 
+/// Shared by the GNU and POSIX row shapes. The sixth field decides: an integer is the GNU epoch;
+/// a month name starts the POSIX date (`Mon DD HH:MM` or `Mon DD YYYY`, three fields). A GNU row
+/// can never carry a month there, so the two readings do not overlap. Device rows (`14, 2`) fail
+/// the size parse and are dropped.
 fn parse_numeric(line: &str, listing: bool) -> Option<Entry> {
     let (mode, r) = next_field(line)?;
     let (_links, r) = next_field(r)?;
     let (_uid, r) = next_field(r)?;
     let (_gid, r) = next_field(r)?;
     let (size, r) = next_field(r)?;
-    let (time, r) = next_field(r)?;
-    let name = r.strip_prefix(' ')?;
-    build(mode, size.parse().ok()?, time.parse().ok()?, name, listing)
+    let (when, r) = next_field(r)?;
+    let size: u64 = size.parse().ok()?;
+    let (mtime, name) = if let Ok(epoch) = when.parse::<i64>() { (epoch, r.strip_prefix(' ')?) } else {
+        // POSIX date: no epoch is printed, so the mtime is unknown (0).
+        if !MONTHS.contains(&when) {
+            return None;
+        }
+        let (_day, r) = next_field(r)?;
+        let (_time_or_year, r) = next_field(r)?;
+        (0, r.strip_prefix(' ')?)
+    };
+    build(mode, size, mtime, name, listing)
 }
 
 /// Parse one sftp-longname line. `now_year` resolves `Mon DD HH:MM` timestamps (UTC).
@@ -270,6 +285,64 @@ mod tests {
         }
         // A mode that is genuinely malformed still has to be rejected.
         assert!(parse_ls_numeric("drwx 2 1000 1000 4096 1700000001 broken").is_none());
+    }
+
+    /// POSIX `ls -lAn` (BSD and macOS): `Mon DD HH:MM` or `Mon DD  YYYY`, no epoch, so mtime is 0.
+    #[test]
+    fn parses_posix_ls_rows_with_unknown_mtime() {
+        let f = parse_ls_numeric("-rw-r--r--  1 501 20 1234 Dec 27 10:00 notes with spaces.txt")
+            .unwrap();
+        assert_eq!(f.kind, Kind::File);
+        assert_eq!(f.size, 1234);
+        assert_eq!(f.mtime, 0);
+        assert_eq!(f.mode, 0o644);
+        assert_eq!(f.name, "notes with spaces.txt");
+
+        // Year form pads the day to two columns; the name keeps its inner spaces.
+        let d = parse_ls_numeric("drwxr-x---  2 0 0 4096 Mar  3  2019 old dir").unwrap();
+        assert_eq!(d.kind, Kind::Dir);
+        assert_eq!(d.mode, 0o750);
+        assert_eq!(d.mtime, 0);
+        assert_eq!(d.name, "old dir");
+
+        let l =
+            parse_ls_numeric("lrwxr-xr-x  1 0 0 11 Dec 27 10:00 current -> releases/v2").unwrap();
+        assert_eq!(l.kind, Kind::Symlink);
+        assert_eq!(l.name, "current");
+        assert_eq!(l.link_target.as_deref(), Some("releases/v2"));
+    }
+
+    #[test]
+    fn posix_rows_keep_leading_dashes_quotes_and_leading_spaces() {
+        let dash = parse_ls_numeric("-rw-r--r-- 1 0 0 1 Dec 27 10:00 -rf").unwrap();
+        assert_eq!(dash.name, "-rf");
+        let quoted = parse_ls_numeric("-rw-r--r-- 1 0 0 3 Dec 27 10:00 it's \"x\".txt").unwrap();
+        assert_eq!(quoted.name, "it's \"x\".txt");
+        let padded = parse_ls_numeric("-rw-r--r-- 1 0 0 3 Dec 27 10:00  lead").unwrap();
+        assert_eq!(padded.name, " lead");
+    }
+
+    #[test]
+    fn posix_rows_still_reject_separators_and_malformed_dates() {
+        assert!(parse_ls_numeric("-rw-r--r-- 1 0 0 1 Dec 27 10:00 ../x").is_none());
+        assert!(parse_ls_numeric("-rw-r--r-- 1 0 0 1 Foo 27 10:00 x").is_none());
+        // Device rows have `major, minor` in the size columns; they must not shift into a name.
+        assert!(parse_ls_numeric("crw-rw-rw- 1 0 0 14, 2 Dec 27 10:00 tty").is_none());
+    }
+
+    #[test]
+    fn posix_stat_row_names_the_operand_path() {
+        let d = parse_ls_stat("drwxr-xr-x 2 0 0 4096 Dec 27 10:00 /srv/new dir").unwrap();
+        assert_eq!(d.kind, Kind::Dir);
+        assert_eq!(d.name, "/srv/new dir");
+        assert_eq!(d.mtime, 0);
+    }
+
+    #[test]
+    fn gnu_epoch_rows_are_not_read_as_posix() {
+        let e = parse_ls_numeric("-rw-r--r-- 1 1000 1000 5 1700000000 Dec").unwrap();
+        assert_eq!(e.mtime, 1_700_000_000);
+        assert_eq!(e.name, "Dec");
     }
 
     #[test]

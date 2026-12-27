@@ -1,9 +1,10 @@
 use super::*;
 
 /// Single-present stage order for first show: project -> measure ->
-/// anchor -> prepare -> paint -> shape -> commit -> map+raise ->
-/// present -> grab -> flush. Each stage runs at most once per cycle;
-/// the cycle owns show/raise/present/grab with no feature redraw.
+/// anchor -> prepare -> paint -> shape -> commit -> present ->
+/// map+raise -> grab -> flush. The frame is copied before the map so the first
+/// mapped frame is the finished document. Each stage runs at most once per
+/// cycle; the cycle owns show/raise/present/grab with no feature redraw.
 pub const PRESENT_STAGE_ORDER: [&str; 10] = [
     "project",
     "measure",
@@ -12,8 +13,8 @@ pub const PRESENT_STAGE_ORDER: [&str; 10] = [
     "paint",
     "shape",
     "commit",
-    "map_raise",
     "present",
+    "map_raise",
     "grab_flush",
 ];
 
@@ -103,17 +104,22 @@ impl SurfaceController {
     pub fn redraw_dirty(&mut self) -> Result<(), String> {
         let _guard = flamewm_profiler::start("render.present");
         // Idle reactor turns call this with nothing to paint: return before
-        // collecting ids or scanning for the dock rect. The loop would be empty.
+        // scanning for the dock rect. The loop would be empty.
         if self.surfaces.is_empty() {
             return Ok(());
         }
-        let ids: Vec<SurfaceId> = self.surfaces.keys().copied().collect();
-        // The dock rect is a scan over every surface and cannot change while a redraw runs
-        // (redraw never resizes a surface), so resolve it once for the whole batch.
-        let dock = self.dock_rect();
-        for id in ids {
-            let flight = self.slides.kind(id.get());
-            let instance = self.instance_mut(id)?;
+        // The dock rect clips only an active slide, and a redraw never starts or resizes one. It is
+        // resolved once for the batch, and only while a transition runs: the idle path scans nothing.
+        let dock = if self.slides.is_empty() {
+            None
+        } else {
+            self.dock_rect()
+        };
+        // Iterates the map in place, so no id Vec is built. Splitting the borrow lets the loop hold
+        // the surfaces while it reads the timeline; `dock` was resolved above, before the loop.
+        let slides = &self.slides;
+        for (id, instance) in self.surfaces.iter_mut() {
+            let flight = slides.kind(id.get());
             // SAFETY: instance owns a live display + app resources.
             let painted = unsafe {
                 instance

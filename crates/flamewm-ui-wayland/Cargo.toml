@@ -1,0 +1,20 @@
+[package]
+name = "flamewm-ui-wayland"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Wayland UI backend: one xdg-toplevel window on a wl_shm CPU presenter, shared with flamewm-lock"
+
+[dependencies]
+calloop.workspace = true
+flamewm-render-core = { path = "../flamewm-render-core" }
+# memfd_create for the shared-memory pools (feature `fs` is in the workspace entry).
+rustix.workspace = true
+wayland-client.workspace = true
+# `staging` and `unstable` gate fractional-scale, cursor-shape and xdg-decoration.
+wayland-protocols = { workspace = true, features = ["client", "staging", "unstable"] }
+
+[lints]
+workspace = true

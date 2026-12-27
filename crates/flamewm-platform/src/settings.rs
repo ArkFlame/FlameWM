@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
@@ -28,12 +29,27 @@ impl ProductSettings {
     /// off never loses data and turning it back on restores them. Idempotent.
     #[must_use]
     pub fn effective(&self) -> Self {
+        self.effective_cow().into_owned()
+    }
+
+    /// [`effective`](Self::effective) without the copy when it would change nothing: borrowed unless
+    /// some switch that is off guards a member holding a non-default value. Readers that run per
+    /// event (key, pointer, volume) use this instead of cloning the whole struct each time. "Would
+    /// change nothing" is judged on the typed values the stable table's `get` reports.
+    #[must_use]
+    pub fn effective_cow(&self) -> Cow<'_, Self> {
+        let resets_needed = flamewm_api::settings_groups::SWITCH_GROUPS
+            .iter()
+            .any(|group| {
+                !switch_is_on(self, group.switch) && switch_guards_custom_values(self, group.switch)
+            });
+        if !resets_needed {
+            return Cow::Borrowed(self);
+        }
         let defaults = default_settings();
         let mut effective = self.clone();
         for group in flamewm_api::settings_groups::SWITCH_GROUPS {
-            let switch_on = stable_setting(group.switch)
-                .is_some_and(|row| (row.get)(self) == SettingValue::Boolean(true));
-            if switch_on {
+            if switch_is_on(self, group.switch) {
                 continue;
             }
             for (member, _) in group.members {
@@ -43,7 +59,7 @@ impl ProductSettings {
                 }
             }
         }
-        effective
+        Cow::Owned(effective)
     }
 
     /// Effective Start menu style. A disabled toggle or the `none` style both mean no animation.
@@ -96,6 +112,11 @@ impl ProductSettings {
 #[derive(Debug, Clone, Default)]
 pub struct ConfigStore {
     current: ProductSettings,
+}
+
+/// True when the boolean `switch` stored in `snapshot` is on. An absent or unknown switch is off.
+fn switch_is_on(snapshot: &ProductSettings, switch: &str) -> bool {
+    stable_setting(switch).is_some_and(|row| (row.get)(snapshot) == SettingValue::Boolean(true))
 }
 
 /// True when `switch` is a group switch and one of its members holds a non-default stored value.
@@ -267,6 +288,8 @@ mod accessibility_night_tests;
 mod dock_settings_tests;
 #[cfg(test)]
 mod edge_hot_corner_tests;
+#[cfg(test)]
+mod effective_cow_tests;
 #[cfg(test)]
 mod shake_settings_tests;
 #[cfg(test)]

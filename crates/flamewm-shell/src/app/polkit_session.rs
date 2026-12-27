@@ -19,8 +19,9 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
         let shared = Rc::clone(&self.polkit_dialog);
-        let dialog = shared.borrow();
+        let mut dialog = shared.borrow_mut();
         let Some(model) = dialog.active() else {
+            dialog.mark_shown();
             return self
                 .surfaces
                 .close_polkit(runtime)
@@ -38,14 +39,19 @@ impl ShellLoop {
                 );
             }
         }
-        runtime.with_document(self.surfaces.polkit, |document| {
+        let drawn = runtime.with_document(self.surfaces.polkit, |document| {
             if let Some(settings) = settings {
                 crate::entry::settings_projection::apply_surface_glass(
                     document, settings, "polkit",
                 )?;
             }
             projection::project_polkit(document, model)
-        })
+        });
+        // Recorded only once the card holds the prompt: a failed draw must not let input through.
+        if drawn.is_ok() {
+            dialog.mark_shown();
+        }
+        drawn
     }
 
     /// Keyboard text while the card is open: Escape cancels, Enter submits, others edit the field.
@@ -54,6 +60,9 @@ impl ShellLoop {
         runtime: &mut SurfaceRuntime,
         input: &str,
     ) -> Result<(), UiBackendError> {
+        if !self.polkit_dialog.borrow().shows_active() {
+            return self.sync_polkit(runtime);
+        }
         match input {
             "\u{1b}" => self.cancel_polkit(runtime),
             "\n" => self.submit_polkit(runtime),
@@ -70,13 +79,17 @@ impl ShellLoop {
         }
     }
 
-    /// Card controls. `text` carries the select or input payload.
+    /// Card controls. `text` carries the select or input payload. A control aimed at a prompt the
+    /// card did not draw is refused: the card resyncs to the active prompt and nothing is applied.
     pub(crate) fn route_polkit_action(
         &mut self,
         runtime: &mut SurfaceRuntime,
         action: &str,
         text: Option<&str>,
     ) -> Result<(), UiBackendError> {
+        if !self.polkit_dialog.borrow().shows_active() {
+            return self.sync_polkit(runtime);
+        }
         match action {
             "polkit.submit" => self.submit_polkit(runtime),
             "polkit.cancel" => self.cancel_polkit(runtime),

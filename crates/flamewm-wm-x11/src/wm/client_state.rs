@@ -502,22 +502,28 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn read_title(&self, client: Window) -> Result<String, ReplyError> {
-        // Both candidates are sent before either reply is awaited, so the legacy WM_NAME
-        // fallback for clients without _NET_WM_NAME does not add a second round trip.
-        let utf8_cookie = self.conn.get_property(
-            false,
-            client,
-            self.atoms.net_wm_name,
-            self.atoms.utf8_string,
-            0,
-            1024,
-        )?;
-        let legacy_cookie =
-            self.conn
-                .get_property(false, client, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)?;
-        let utf8 = utf8_cookie.reply()?.value;
-        let legacy = legacy_cookie.reply().map(|reply| reply.value);
-        let value = title_bytes_or_fallback(utf8, || legacy)?;
+        let utf8 = self
+            .conn
+            .get_property(
+                false,
+                client,
+                self.atoms.net_wm_name,
+                self.atoms.utf8_string,
+                0,
+                1024,
+            )?
+            .reply()?
+            .value;
+        // The legacy WM_NAME is requested only when _NET_WM_NAME is empty. Modern clients set the
+        // UTF-8 name, so a title notify costs one GetProperty instead of two; the fallback then
+        // adds one round trip only for the clients that need it.
+        let value = title_bytes_or_fallback(utf8, || -> Result<Vec<u8>, ReplyError> {
+            Ok(self
+                .conn
+                .get_property(false, client, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)?
+                .reply()?
+                .value)
+        })?;
         Ok(title_text(&value))
     }
 

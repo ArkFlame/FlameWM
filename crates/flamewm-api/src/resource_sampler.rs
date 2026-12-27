@@ -236,6 +236,32 @@ impl SamplerState {
         })
     }
 
+    /// Every eligible key in one pass over the inventory. A key is eligible when it appears and
+    /// all of its facts are eligible; calling [`Self::eligible`] per unit is quadratic in the
+    /// inventory, which can hold thousands of units.
+    fn eligible_keys(&self) -> BTreeSet<UnitId> {
+        let Some(ctx) = self.context.as_ref() else {
+            return BTreeSet::new();
+        };
+        let mut verdict: BTreeMap<&UnitId, bool> = BTreeMap::new();
+        for unit in &ctx.units {
+            verdict
+                .entry(&unit.key)
+                .and_modify(|all| *all &= unit.eligible())
+                .or_insert_with(|| unit.eligible());
+        }
+        verdict
+            .into_iter()
+            .filter(|(_, all)| *all)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// A unit is a quota candidate when its sustained rate is hot or it already holds a lease.
+    fn hot_or_leased(&self, key: &UnitId) -> bool {
+        self.observations.get(key).is_some_and(|obs| obs.hot >= 2) || self.leases.contains_key(key)
+    }
+
     fn gated(&self) -> bool {
         !self.degraded
             && self.context.as_ref().is_some_and(|ctx| {
@@ -247,14 +273,7 @@ impl SamplerState {
     }
 
     fn refresh(&mut self, now: u64) {
-        let eligible: BTreeSet<_> = self
-            .context
-            .as_ref()
-            .into_iter()
-            .flat_map(|ctx| &ctx.units)
-            .filter(|unit| self.eligible(&unit.key))
-            .map(|unit| unit.key.clone())
-            .collect();
+        let eligible = self.eligible_keys();
         self.observations.retain(|key, _| eligible.contains(key));
         for obs in self.observations.values_mut() {
             if obs
@@ -313,19 +332,13 @@ impl SamplerState {
         let hot = self
             .ranked
             .iter()
-            .filter(|key| {
-                self.observations.get(*key).is_some_and(|obs| obs.hot >= 2)
-                    || self.leases.contains_key(*key)
-            })
+            .filter(|key| self.hot_or_leased(key))
             .count();
         self.admissions = self.admissions.min(hot);
         let selected: BTreeSet<_> = self
             .ranked
             .iter()
-            .filter(|key| {
-                self.observations.get(*key).is_some_and(|obs| obs.hot >= 2)
-                    || self.leases.contains_key(*key)
-            })
+            .filter(|key| self.hot_or_leased(key))
             .take(self.admissions)
             .cloned()
             .collect();
@@ -408,10 +421,7 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
                         let hot = state
                             .ranked
                             .iter()
-                            .filter(|key| {
-                                state.observations.get(*key).is_some_and(|obs| obs.hot >= 2)
-                                    || state.leases.contains_key(*key)
-                            })
+                            .filter(|key| state.hot_or_leased(key))
                             .count();
                         if state.capacity_streak >= 2 && state.admissions < hot {
                             state.admissions += 1;
@@ -518,16 +528,7 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
                 let mut keys = BTreeSet::new();
                 keys.extend(state.ranked.iter().cloned());
                 keys.extend(state.leases.keys().cloned());
-                let eligible: Vec<_> = state
-                    .context
-                    .as_ref()
-                    .into_iter()
-                    .flat_map(|c| &c.units)
-                    .filter(|u| state.eligible(&u.key))
-                    .map(|u| u.key.clone())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
+                let eligible: Vec<_> = state.eligible_keys().into_iter().collect();
                 let start = state
                     .cursor
                     .as_ref()
@@ -649,5 +650,61 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
         read,
         next_wake_us: state.deadline,
         degraded: state.degraded,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(name: &str) -> UnitId {
+        UnitId {
+            manager: "systemd".into(),
+            unit: name.into(),
+            cgroup_identity: format!("cg-{name}"),
+            generation: 1,
+        }
+    }
+
+    fn facts(unit: UnitId, weight_applied: bool) -> UnitFacts {
+        UnitFacts {
+            key: unit,
+            class: PriorityClass::Background,
+            verified: true,
+            exclusive: true,
+            visibility_known: true,
+            excluded: false,
+            weight_applied,
+        }
+    }
+
+    #[test]
+    fn eligible_keys_need_every_fact_set_for_a_key_to_be_eligible() {
+        let state = SamplerState {
+            context: Some(Context {
+                stamp: Stamp {
+                    session: SessionId("session".into()),
+                    generation: 1,
+                },
+                now_us: 0,
+                active: true,
+                quota_opt_in: true,
+                quota_percent: 10,
+                recovery_ready: true,
+                capacity_cores: Some(2.0),
+                units: vec![
+                    facts(key("a"), true),
+                    facts(key("b"), true),
+                    facts(key("b"), false),
+                    facts(key("c"), false),
+                ],
+                psi: PsiState::Quiet,
+            }),
+            ..SamplerState::default()
+        };
+        let eligible: Vec<UnitId> = state.eligible_keys().into_iter().collect();
+        assert_eq!(eligible, vec![key("a")]);
+        assert!(state.eligible(&key("a")));
+        assert!(!state.eligible(&key("b")));
     }
 }

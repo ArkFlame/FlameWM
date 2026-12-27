@@ -7,6 +7,16 @@ startup -> validated ready -> running -> failure/cleanup -> exit to the original
   emitted only after the compositor reports a presented frame (code 8) and the socket is reachable. Env sync,
   Xwayland and probes are optional and never imply readiness. The requested backend flag is de-duplicated and
   must equal the initialized backend.
+* **Wayland timing and restarts** (`scripts/flamewm-wayland-session`, `crates/flamewm-wm-wayland`): a slow start is
+  never killed. `FLAMEWM_WAYLAND_READY_TIMEOUT_MS` (default 90 s) logs `stage=presented status=fail code=0
+  detail=slow_not_presented,continuing` once and keeps waiting. A dead start is ended by the compositor's own
+  first-frame deadline (`startup::FIRST_FRAME_DEADLINE`, 30 s after backend init; `detail=no_first_queue` or
+  `pageflip_timeout`). XWayland's `CONTENT_DEADLINE_MS` (90 s) is diagnostic only. A frozen main loop is declared
+  "not responding" after 15 s (`FLAMEWM_WATCHDOG_MS`), the wrapper shows the countdown on the VT, and the process
+  aborts only if it is still stalled after the 30 s wait (`RESTART_WAIT_MS`). A compositor that fails before
+  `presented` is retried every 5 s, with at most 3 restarts per 600 s; then the session ends and the display
+  manager takes over. A failed start is reported as `reason=died_before_ready detail=queued_but_not_presented`
+  (black panel: a flip was queued) or `detail=no_frame_queued`.
 * **X11** (`scripts/flamewm-session-wrapper`): `flamewm-session` writes `$FLAMEWM_SESSION_READY_FILE` after the WM
   gate and desktop roles. No marker within `FLAMEWM_X11_READY_TIMEOUT_S` (default 90, 0 = off) -> TERM, 5 s grace,
   KILL on that pid and its direct children, record `no_ready_timeout`, exit 124. Every pre-WM subprocess
@@ -39,7 +49,8 @@ Suggests (opt-in safe mode only); `x11-utils` moved Suggests -> Recommends. Arch
 No new hard dependency.
 
 ## Acceptance on the affected machine
-1. Install the build; log in via the FlameWM Wayland entry. Expected: desktop, or within ~30 s the recovery screen.
+1. Install the build; log in via the FlameWM Wayland entry. Expected: desktop. A dead start is named within ~30 s of
+   backend init (failure block on the VT); a slow start is logged at 90 s and keeps waiting.
 2. If it fails: read `wayland-session-last-failure.log` and `grep -A25 FATAL ~/.local/state/flamewm/session.log`;
    send both. Press Enter: the login screen must return without reboot.
 3. X11 entry: black screen must end by itself within `FLAMEWM_X11_READY_TIMEOUT_S` + ~10 s and show recovery.
@@ -51,7 +62,9 @@ No new hard dependency.
 * Wayland `--backend=drm` with a build lacking the `drm` feature: refused at the capability gate in ~250 ms
   (`drm_feature_missing`, exit 2): the requested backend is never silently replaced.
 * Wayland `--backend=nested` on Xvfb (no usable GL): real compositor produced no first frame; the wrapper stopped
-  it at 25.1 s (`no_first_frame_timeout`, `no_frame_queued`, TERM), wrote the durable report, left no process.
+  it at 25.1 s (`no_first_frame_timeout`, `no_frame_queued`, TERM), wrote the durable report, left no process. This was the
+  pre-2026-12-27 policy. The current one never stops a slow start; the same case now reports
+  `reason=died_before_ready detail=no_frame_queued` when the compositor exits on its own 30 s deadline.
 
 ## Last-good vs fixed (wrapper scripts, same 26-case matrix)
 Wrapper from 0de3a2ea: 145/148 (fails `abort-before-frame` raw-output and not-ready-after-env-sync, and the `envsync`

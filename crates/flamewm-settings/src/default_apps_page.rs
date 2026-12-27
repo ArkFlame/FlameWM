@@ -9,9 +9,7 @@
 //!
 //! [`cycle`] is the legacy opaque action still used by the current callers; it is kept until the
 //! page is wired to the explicit selector.
-use flamewm_settings_core::xdg_applications::{ApplicationSettings, InstalledHandler};
-use std::collections::BTreeMap;
-use std::io;
+use flamewm_settings_core::xdg_applications::ApplicationSettings;
 
 /// One Default Applications row: its label and the MIME types it governs, primary first.
 pub struct Group {
@@ -58,44 +56,6 @@ pub const GROUPS: [Group; 7] = [
         mimes: &["text/plain"],
     },
 ];
-
-/// The handler's display name when it is installed, otherwise the raw desktop ID.
-fn label_for(handlers: &[InstalledHandler], id: Option<&str>) -> String {
-    match id {
-        None => "Not set".to_owned(),
-        Some(id) => handlers
-            .iter()
-            .find(|handler| handler.id == id)
-            .map_or_else(|| id.to_owned(), |handler| handler.name.clone()),
-    }
-}
-
-/// Current default label for every [`GROUPS`] row, resolved in one pass from a facade the caller
-/// already opened, so the pages share one environment read. A failed read leaves every row at
-/// "Unavailable".
-pub fn labels_with(settings: &ApplicationSettings) -> Vec<String> {
-    let primaries: Vec<&str> = GROUPS.iter().map(|group| group.mimes[0]).collect();
-    labels_from(settings.handler_index(), settings.default_map(&primaries))
-}
-
-/// Combine the two reads behind [`labels_with`]. Either failing marks every row "Unavailable",
-/// never "Not set", so a read error is not mistaken for an absent default.
-fn labels_from(
-    index: io::Result<BTreeMap<String, Vec<InstalledHandler>>>,
-    defaults: io::Result<BTreeMap<String, String>>,
-) -> Vec<String> {
-    let (Ok(index), Ok(defaults)) = (index, defaults) else {
-        return vec!["Unavailable".to_owned(); GROUPS.len()];
-    };
-    GROUPS
-        .iter()
-        .map(|group| {
-            let primary = group.mimes[0];
-            let handlers: &[InstalledHandler] = index.get(primary).map_or(&[], Vec::as_slice);
-            label_for(handlers, defaults.get(primary).map(String::as_str))
-        })
-        .collect()
-}
 
 /// One installed, eligible application offered for a MIME type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +249,21 @@ pub fn confirm_group_with(
     Ok(scope)
 }
 
+/// The handler's display name when it is installed, otherwise the raw desktop ID.
+#[cfg(test)]
+fn label_for(
+    handlers: &[flamewm_settings_core::xdg_applications::InstalledHandler],
+    id: Option<&str>,
+) -> String {
+    match id {
+        None => "Not set".to_owned(),
+        Some(id) => handlers
+            .iter()
+            .find(|handler| handler.id == id)
+            .map_or_else(|| id.to_owned(), |handler| handler.name.clone()),
+    }
+}
+
 #[cfg(test)]
 fn current_label_with(settings: &ApplicationSettings, slot: usize) -> Result<String, String> {
     let group = GROUPS.get(slot).ok_or("unknown defaults row")?;
@@ -421,24 +396,6 @@ mod tests {
         assert!(!settings.config_dirs[0].join("mimeapps.list").exists());
         assert_eq!(current_label_with(&settings, mail).unwrap(), "Not set");
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn failed_defaults_read_is_unavailable_not_not_set() {
-        let unavailable = vec!["Unavailable".to_owned(); GROUPS.len()];
-        let not_set = vec!["Not set".to_owned(); GROUPS.len()];
-        assert_eq!(
-            labels_from(Ok(BTreeMap::new()), Ok(BTreeMap::new())),
-            not_set
-        );
-        assert_eq!(
-            labels_from(Err(io::Error::other("index")), Ok(BTreeMap::new())),
-            unavailable
-        );
-        assert_eq!(
-            labels_from(Ok(BTreeMap::new()), Err(io::Error::other("defaults"))),
-            unavailable
-        );
     }
 
     #[test]

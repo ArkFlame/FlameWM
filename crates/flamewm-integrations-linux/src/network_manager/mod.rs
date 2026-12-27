@@ -358,6 +358,9 @@ pub struct NetworkManagerProvider {
     scan_epoch: u64,
     /// `scan_epoch` at which every access point's properties were last read. `None` forces a full read.
     ap_props_epoch: Option<u64>,
+    /// An access-point row changed while handling this reactor turn. `on_ready` publishes the
+    /// list once at the end of the turn, instead of once per property reply of a scan burst.
+    access_points_dirty: bool,
 }
 
 impl NetworkManagerProvider {
@@ -396,6 +399,7 @@ impl NetworkManagerProvider {
             revision: 0,
             scan_epoch: 0,
             ap_props_epoch: None,
+            access_points_dirty: false,
         };
         provider.snapshot_cache = provider.controller.snapshot();
         provider
@@ -505,8 +509,29 @@ impl NetworkManagerProvider {
 }
 
 impl NetworkManagerProvider {
+    /// The instant the oldest live request, or the secret-agent prompt, expires; `None` when nothing
+    /// is pending. The owner wakes at it so a lost reply is swept without waiting for a bus event.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let oldest_request = self
+            .pending_sent_at
+            .iter()
+            .filter(|(serial, _)| self.pending.contains_key(*serial))
+            .map(|(_, sent)| *sent)
+            .min();
+        let secret_prompt = self.secret_context.as_ref().map(|context| context.sent_at);
+        oldest_request
+            .into_iter()
+            .chain(secret_prompt)
+            .min()
+            .map(|sent| sent + PENDING_TIMEOUT)
+    }
+
     /// Reissue one event-triggered root reconciliation. This is not a timer or poll operation.
     pub fn reconcile(&mut self) -> FlameResult<bool> {
+        // Expiry is time-driven, so it runs on every turn, including the deadline wake that
+        // `next_deadline` arms; it is not gated on a pending root reconciliation.
+        self.sweep_expired_pending()?;
         if !self.reconcile_pending {
             return Ok(false);
         }
@@ -701,7 +726,7 @@ impl NetworkManagerProvider {
             .pending_sent_at
             .iter()
             .filter(|(serial, sent)| {
-                self.pending.contains_key(serial)
+                self.pending.contains_key(*serial)
                     && now.saturating_duration_since(**sent) >= PENDING_TIMEOUT
             })
             .map(|(serial, _)| *serial)
@@ -860,6 +885,9 @@ impl NetworkManagerProvider {
         let events = incoming.into_inner();
         let changed = !events.is_empty();
         dispatch_incoming(events, |event| self.apply(event));
+        if std::mem::take(&mut self.access_points_dirty) {
+            self.publish_access_points();
+        }
         if changed {
             self.refresh_snapshot_cache();
         }

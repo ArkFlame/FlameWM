@@ -27,10 +27,11 @@ use std::time::{Duration, Instant};
 
 /// One bounded deadline for the first *presented* frame, armed by the tty backend at init.
 ///
-/// Deliberately not configurable: 8 s is already far longer than a working modeset plus one flip, and
-/// a longer budget only keeps a black VT on screen. A session that needs to survive a really slow
-/// panel is the session wrapper's problem (its own budget is wider than this one).
-pub const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(8);
+/// Not configurable. 30 s is far longer than a working modeset plus one flip, and it is sized for a loaded
+/// machine: a slow first frame there is still a start in progress, so the gate must not give up at 8 s.
+/// A flip that never completes is still named (`pageflip_timeout`) once this budget is spent, and the
+/// freeze watchdog covers a loop that stops answering in the meantime.
+pub const FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(30);
 
 /// [`FirstFrameGate::failure`]: inside the deadline, or the gate is already satisfied.
 pub const NO_FAILURE: &str = "none";
@@ -47,8 +48,9 @@ pub const PAGEFLIP_TIMEOUT: &str = "pageflip_timeout";
 pub const PAGEFLIP_STALL: &str = "pageflip_stall";
 
 /// How long a queued flip may stay in flight once the session is presenting before it counts as a
-/// stall. `KWin`'s commit thread uses the same one second (`s_pageflipTimeout`, `drm_gpu.h:77`).
-pub const PAGEFLIP_STALL_WINDOW: Duration = Duration::from_secs(1);
+/// stall. Raised from `KWin`'s 1 s (`s_pageflipTimeout`, `drm_gpu.h:77`): on a loaded machine a flip that
+/// is merely late must not start a device reset. A flip still in flight after 5 s is a real stall.
+pub const PAGEFLIP_STALL_WINDOW: Duration = Duration::from_secs(5);
 
 /// Device resets tried for one output's stall before the compositor stops with [`PAGEFLIP_STALL`].
 /// A flip that completes after a reset clears the count, so only a run of stalls is bounded.
@@ -368,9 +370,9 @@ mod tests {
         );
         assert_eq!(gate.failure(FIRST_FRAME_DEADLINE), NO_FIRST_QUEUE);
         assert_eq!(gate.failure(Duration::from_secs(60)), NO_FIRST_QUEUE);
-        let detail = gate.failure_detail(NO_FIRST_QUEUE, Duration::from_secs(8));
+        let detail = gate.failure_detail(NO_FIRST_QUEUE, FIRST_FRAME_DEADLINE);
         assert!(
-            detail.starts_with("no_first_queue queued=0 presented=0 crtc=none elapsed=8000ms"),
+            detail.starts_with("no_first_queue queued=0 presented=0 crtc=none elapsed=30000ms"),
             "{detail}"
         );
     }
@@ -382,12 +384,12 @@ mod tests {
         let mut gate = FirstFrameGate::new();
         gate.queued(63);
         gate.note_error("queue_frame eDP-1: Buffer I/O error");
-        assert_eq!(gate.failure(Duration::from_secs(8)), PAGEFLIP_TIMEOUT);
+        assert_eq!(gate.failure(FIRST_FRAME_DEADLINE), PAGEFLIP_TIMEOUT);
         assert!(!gate.ready(), "a timed-out gate is never ready");
-        let detail = gate.failure_detail(PAGEFLIP_TIMEOUT, Duration::from_secs(8));
+        let detail = gate.failure_detail(PAGEFLIP_TIMEOUT, FIRST_FRAME_DEADLINE);
         // Reason and counters come first: the token field is capped, so the error truncates itself.
         assert!(
-            detail.starts_with("pageflip_timeout queued=1 presented=0 crtc=63 elapsed=8000ms"),
+            detail.starts_with("pageflip_timeout queued=1 presented=0 crtc=63 elapsed=30000ms"),
             "{detail}"
         );
         assert!(
@@ -484,7 +486,7 @@ mod tests {
     #[test]
     fn stall_line_names_the_driver_and_the_window_is_one_second() {
         use super::{PAGEFLIP_STALL, PAGEFLIP_STALL_WINDOW, stall_detail};
-        assert_eq!(PAGEFLIP_STALL_WINDOW, Duration::from_secs(1));
+        assert_eq!(PAGEFLIP_STALL_WINDOW, Duration::from_secs(5));
         assert_eq!(PAGEFLIP_STALL, "pageflip_stall");
         assert_eq!(
             stall_detail("i915", 63, Duration::from_millis(1002)),

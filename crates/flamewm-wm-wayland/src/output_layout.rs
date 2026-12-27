@@ -139,7 +139,7 @@ pub(crate) fn physical_size(logical: (i32, i32), percent: u16) -> (i32, i32) {
 
 /// Origin of an output added after `placed` (logical sizes, in row order): the end of the row.
 /// With nothing placed this is the origin `(0, 0)`.
-pub(crate) fn origin_after(placed: &[(i32, i32)], _next: (i32, i32)) -> (i32, i32) {
+pub(crate) fn origin_after(placed: &[(i32, i32)]) -> (i32, i32) {
     // The row starts at x = 0 and each output advances it by its width, so the next origin is the
     // sum of the placed widths; building the whole row of `Rect`s for its last element was waste.
     (placed.iter().map(|&(width, _)| width).sum(), 0)
@@ -747,11 +747,11 @@ mod tests {
 
     #[test]
     fn single_output_stays_at_origin_and_later_outputs_follow_the_row() {
-        assert_eq!(origin_after(&[], (1920, 1080)), (0, 0));
-        assert_eq!(origin_after(&[(1920, 1080)], (2560, 1440)), (1920, 0));
+        assert_eq!(origin_after(&[]), (0, 0));
+        assert_eq!(origin_after(&[(1920, 1080)]), (1920, 0));
         let rects = arrange_row(&[(1920, 1080), (2560, 1440), (1280, 1024)]);
         assert_eq!(
-            origin_after(&[(1920, 1080), (2560, 1440)], (1280, 1024)),
+            origin_after(&[(1920, 1080), (2560, 1440)]),
             (rects[2].x, rects[2].y)
         );
     }

@@ -17,7 +17,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use flamewm_image_core::scale::{ScaleFilter, scale_rgba};
-use flamewm_image_core::{ImageSourceFormat, RgbaImage, decode_bytes, decode_bytes_at};
+use flamewm_image_core::{
+    ImageSourceFormat, RgbaImage, check_size_limits_within, decode_bytes, decode_bytes_at,
+    header_dimensions,
+};
 
 /// Refuse source files larger than this before reading them.
 pub const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
@@ -101,6 +104,12 @@ pub struct Rect {
     pub h: u32,
 }
 
+/// Whether `rect` is the whole `display`-sized view: the frame is then the scaled copy itself and
+/// needs no crop.
+fn covers_display(rect: Rect, display: (u32, u32)) -> bool {
+    rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1
+}
+
 pub enum Job {
     /// Make `path` the active image, decoding it if needed.
     Load { generation: u64, path: PathBuf },
@@ -148,6 +157,20 @@ pub enum Reply {
         path: PathBuf,
         images: Vec<PathBuf>,
     },
+}
+
+/// Whether a size is over the shared decode budget: [`check_size_limits_within`] at [`MAX_PIXELS`].
+/// Zero sides are not over budget here; the decoder reports them. A side that does not fit `u32`
+/// is never a decodable raster, so it is judged by its pixel product alone.
+fn over_pixel_budget(width: u64, height: u64) -> bool {
+    match (u32::try_from(width), u32::try_from(height)) {
+        (Ok(width_px), Ok(height_px)) => {
+            width_px != 0
+                && height_px != 0
+                && check_size_limits_within(width_px, height_px, MAX_PIXELS).is_err()
+        }
+        _ => width.saturating_mul(height) > MAX_PIXELS,
+    }
 }
 
 /// Raster size advertised by a container header, read without decoding pixels. `None` means the
@@ -267,47 +290,16 @@ fn declared_dimensions(bytes: &[u8], format: ImageSourceFormat) -> Option<(u64, 
             }
             None
         }
-        ImageSourceFormat::Ppm => {
-            let mut cursor = 0usize;
-            if ppm_header_token(bytes, &mut cursor)? != &b"P6"[..] {
-                return None;
-            }
-            let width = ppm_header_u32(ppm_header_token(bytes, &mut cursor)?)?;
-            let height = ppm_header_u32(ppm_header_token(bytes, &mut cursor)?)?;
-            Some((u64::from(width), u64::from(height)))
+        // PPM headers are read by the decoder crate's own parser (no pixels). SVG has no binary
+        // header; its intrinsic size comes from the parsed tree, with no raster allocated. Either
+        // size feeds the same pixel-bomb and prefetch gates as a raster header, and a reduced target
+        // renders directly at that size instead of at the natural one. A tree with no intrinsic size
+        // stays `None` and takes the natural path.
+        ImageSourceFormat::Ppm | ImageSourceFormat::Svg => {
+            header_dimensions(bytes, format)
+                .map(|(width, height)| (u64::from(width), u64::from(height)))
         }
-        // SVG has no binary header; its intrinsic size comes from the parsed tree, with no raster
-        // allocated. The size then feeds the same pixel-bomb and prefetch gates as a raster header,
-        // and a reduced target renders directly at that size instead of at the natural one. A tree
-        // with no intrinsic size stays `None` and takes the natural path.
-        ImageSourceFormat::Svg => flamewm_image_core::header_dimensions(bytes, format)
-            .map(|(width, height)| (u64::from(width), u64::from(height))),
     }
-}
-
-/// Next whitespace-delimited PPM header token, skipping comments like the P6 decoder does.
-fn ppm_header_token<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
-    loop {
-        while *cursor < bytes.len() && bytes[*cursor].is_ascii_whitespace() {
-            *cursor += 1;
-        }
-        if bytes.get(*cursor) == Some(&b'#') {
-            while *cursor < bytes.len() && bytes[*cursor] != b'\n' {
-                *cursor += 1;
-            }
-            continue;
-        }
-        break;
-    }
-    let start = *cursor;
-    while *cursor < bytes.len() && !bytes[*cursor].is_ascii_whitespace() && bytes[*cursor] != b'#' {
-        *cursor += 1;
-    }
-    (*cursor > start).then(|| &bytes[start..*cursor])
-}
-
-fn ppm_header_u32(token: &[u8]) -> Option<u32> {
-    std::str::from_utf8(token).ok()?.parse().ok()
 }
 
 /// Reads and decodes one image file. Format comes from the magic bytes, then the extension.
@@ -394,7 +386,7 @@ fn decode_file_bounded(
     // One header probe rejects a bomb before any allocation and supplies the reduced decode
     // target. The post-decode guard below still covers headers the probe cannot read.
     let declared = declared_dimensions(&bytes, format);
-    if declared.is_some_and(|(width, height)| width.saturating_mul(height) > MAX_PIXELS) {
+    if declared.is_some_and(|(width, height)| over_pixel_budget(width, height)) {
         return Err("image has too many pixels to show".into());
     }
     // A neighbour preview of a large image would hold a full decode (about 3 to 4 bytes per source
@@ -416,7 +408,7 @@ fn decode_file_bounded(
         )
     } else {
         let natural = decode_bytes(&bytes, format)?;
-        if u64::from(natural.width) * u64::from(natural.height) > MAX_PIXELS {
+        if over_pixel_budget(u64::from(natural.width), u64::from(natural.height)) {
             return Err("image has too many pixels to show".into());
         }
         // No header dimensions (SVG, a malformed header): the natural decode is the only
@@ -431,7 +423,7 @@ fn decode_file_bounded(
             (natural, true)
         }
     };
-    if u64::from(image.width) * u64::from(image.height) > MAX_PIXELS {
+    if over_pixel_budget(u64::from(image.width), u64::from(image.height)) {
         return Err("image has too many pixels to show".into());
     }
     Ok((image, full))
@@ -601,6 +593,9 @@ struct Shared {
     queued: VecDeque<PathBuf>,
     /// The prefetch decode in progress, if any.
     decoding: Option<PathBuf>,
+    /// Whether `decoding` is a neighbour preview (a bounded thumbnail from the preview decoder)
+    /// rather than a full decode. Only a full decode is worth waiting for.
+    decoding_preview: bool,
     /// Set when the worker drops, so the prefetch thread exits.
     closed: bool,
 }
@@ -703,14 +698,21 @@ impl Shared {
         let existing = self.cache.iter().position(|(cached, _)| cached == path);
         if let Some(index) = existing {
             let held_is_preview = self.previews.iter().any(|held| held == path);
-            // A full decode replaces a preview; a preview never replaces a full decode.
-            if held_is_preview && !preview {
-                self.cache[index].1 = image;
+            // A preview never replaces a full decode, and then the held stamp must stay: it describes
+            // the pixels still held, not the preview's. Keeping the new stamp beside the old pixels
+            // would let a stale full decode pass the freshness check.
+            if preview && !held_is_preview {
+                return;
+            }
+            // Otherwise the incoming pixels are the newest reading of the file: take them with their
+            // stamp, so the stamp never describes pixels other than the ones held.
+            self.cache[index].1 = image;
+            if !preview {
                 self.previews.retain(|held| held != path);
             }
             self.trim_decode_cache(path);
+            self.stamps.retain(|(stamped, _)| stamped != path);
             if let Some(stamp) = stamp {
-                self.stamps.retain(|(stamped, _)| stamped != path);
                 self.stamps.push((path.to_path_buf(), stamp));
             }
             return;
@@ -828,8 +830,11 @@ impl Worker {
     ) -> Result<Arc<RgbaImage>, String> {
         let (state, ready) = &*self.shared;
         let mut state = lock(state);
-        // The prefetch thread is decoding this image: wait for it instead of decoding it twice.
-        while state.decoding.as_deref() == Some(path) {
+        // The prefetch thread is decoding this image at full size: wait for it instead of decoding it
+        // twice. A neighbour preview is a bounded thumbnail that `touch` never serves, so waiting for
+        // it only delays the full decode; that decode starts now. `insert_graded` never lets a preview
+        // replace a full decode, so the two decodes cannot leave a thumbnail where the full raster was.
+        while state.decoding.as_deref() == Some(path) && !state.decoding_preview {
             state = ready.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         if let Some(image) = state.touch(path, stamp) {
@@ -866,8 +871,7 @@ impl Worker {
             .as_mut()
             .and_then(|cache| cache.get(path, stamp, display))
         {
-            let full = rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1;
-            return Ok(if full {
+            return Ok(if covers_display(rect, display) {
                 reduced.pixels.clone()
             } else {
                 crop_with_runs(&reduced, display, rect, &mut self.runs)
@@ -893,8 +897,7 @@ impl Worker {
             scale_rgba(&source, display.0, display.1, ScaleFilter::Area)
                 .ok_or("requested size overflows")?,
         );
-        let full = rect.x == 0 && rect.y == 0 && rect.w == display.0 && rect.h == display.1;
-        let pixels = if full {
+        let pixels = if covers_display(rect, display) {
             scaled.pixels.clone()
         } else {
             crop_with_runs(&scaled, display, rect, &mut self.runs)
@@ -974,6 +977,7 @@ fn prefetch_loop(shared: &SharedState, decode: Decode, preview: Option<PreviewDe
         }
         guard.remove(&path);
         guard.decoding = Some(path.clone());
+        guard.decoding_preview = preview.is_some();
         let epoch = guard.epoch;
         drop(guard);
         // A prefetch that fails or is cancelled is silent: the image is decoded again when opened.
@@ -988,6 +992,7 @@ fn prefetch_loop(shared: &SharedState, decode: Decode, preview: Option<PreviewDe
         };
         let mut guard = lock(state);
         guard.decoding = None;
+        guard.decoding_preview = false;
         // A decode that finished after the active image moved on is dropped here, not only at its
         // next cooperative check: the epoch no longer matches and it is not the new active image,
         // so a late neighbour preview must not take a cache slot from the image the user now sees.
@@ -1747,6 +1752,62 @@ mod tests {
     }
 
     #[test]
+    fn load_does_not_wait_for_an_in_flight_neighbour_preview() {
+        let dir = std::env::temp_dir().join(format!("imgv-preview-skip-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = write_ppm(&dir, "neighbour.ppm");
+        let worker = Worker::new(decode_file_until);
+        {
+            // A preview prefetch of this path is in flight. `touch` would discard its thumbnail, so
+            // the load must decode at once rather than wait for it.
+            let mut state = lock(&worker.shared.0);
+            state.decoding = Some(path.clone());
+            state.decoding_preview = true;
+        }
+        let (tx, rx) = mpsc::channel();
+        let loader = std::thread::spawn(move || {
+            let mut worker = worker;
+            let ok = worker.image(&path).is_ok();
+            let _ = tx.send(ok);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "the load decodes instead of waiting behind a preview"
+        );
+        let _ = loader.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_still_waits_for_an_in_flight_full_prefetch() {
+        let dir = std::env::temp_dir().join(format!("imgv-full-wait-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = write_ppm(&dir, "full.ppm");
+        let worker = Worker::new(decode_file_until);
+        let shared = Arc::clone(&worker.shared);
+        lock(&shared.0).decoding = Some(path.clone());
+        let (tx, rx) = mpsc::channel();
+        let loader = std::thread::spawn(move || {
+            let mut worker = worker;
+            let ok = worker.image(&path).is_ok();
+            let _ = tx.send(ok);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the load waits while a full prefetch decodes"
+        );
+        {
+            let (state, ready) = &*shared;
+            lock(state).decoding = None;
+            ready.notify_all();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
+        let _ = loader.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn load_does_not_wait_behind_a_stale_prefetch_and_queued_stale_prefetches_are_dropped() {
         let dir = std::env::temp_dir().join(format!("imgv-stale-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -1816,5 +1877,45 @@ mod tests {
             "decoded exactly once"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn raster(width: u32, height: u32, fill: u8) -> Arc<RgbaImage> {
+        Arc::new(RgbaImage {
+            width,
+            height,
+            pixels: vec![fill; raster_bytes(width, height)],
+        })
+    }
+
+    #[test]
+    fn stale_preview_does_not_pair_its_stamp_with_a_held_full_decode() {
+        let path = Path::new("/images/a.png");
+        let old = Some((SystemTime::UNIX_EPOCH, 1));
+        let new = Some((SystemTime::UNIX_EPOCH, 2));
+        let mut shared = Shared::default();
+        shared.insert(path, new, raster(4, 4, 9));
+        // A preview decoded from the older file version arrives late: it must not change the held
+        // full decode or move its stamp.
+        shared.insert_preview(path, old, raster(2, 2, 1));
+        assert_eq!(shared.stored_stamp(path), new);
+        assert!(shared.fresh(path, new));
+        assert!(!shared.fresh(path, old));
+        let held = shared.touch(path, new).expect("full decode is served");
+        assert_eq!((held.width, held.height), (4, 4));
+        assert_eq!(held.pixels[0], 9);
+    }
+
+    #[test]
+    fn full_decode_replaces_a_held_preview_with_its_own_stamp() {
+        let path = Path::new("/images/b.png");
+        let old = Some((SystemTime::UNIX_EPOCH, 1));
+        let new = Some((SystemTime::UNIX_EPOCH, 2));
+        let mut shared = Shared::default();
+        shared.insert_preview(path, old, raster(2, 2, 1));
+        shared.insert(path, new, raster(4, 4, 9));
+        assert_eq!(shared.previews, [] as [std::path::PathBuf; 0]);
+        assert_eq!(shared.stored_stamp(path), new);
+        let held = shared.touch(path, new).expect("full decode is served");
+        assert_eq!((held.width, held.height), (4, 4));
     }
 }

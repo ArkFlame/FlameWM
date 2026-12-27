@@ -12,8 +12,11 @@ use x11rb::rust_connection::RustConnection;
 const MINIMUM_WAIT: Duration = Duration::from_millis(1);
 
 /// First session-control bootstrap retry after EWMH reports the WM ready; doubles per attempt.
-pub(super) const CONTROL_BOOTSTRAP_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
-pub(super) const CONTROL_BOOTSTRAP_MAX_BACKOFF: Duration = Duration::from_secs(1);
+/// The cap is short because the desktop and shell wait for this probe. Each probe is one cheap bus
+/// call (about 15 across the whole window), so a control bus that answers late is seen within
+/// a quarter second.
+pub(super) const CONTROL_BOOTSTRAP_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+pub(super) const CONTROL_BOOTSTRAP_MAX_BACKOFF: Duration = Duration::from_millis(250);
 /// Session control is optional: past this window after EWMH readiness, the WM is accepted without it.
 pub(super) const CONTROL_BOOTSTRAP_WINDOW: Duration = Duration::from_secs(3);
 

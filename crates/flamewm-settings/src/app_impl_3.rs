@@ -50,6 +50,24 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
     }
 
+    /// Whether `action` would write a setting whose authoritative value is unread, or hotkeys whose
+    /// snapshot is unread. Such a control shows the unavailable state, and its action is dropped
+    /// before any write so a stale or stepped value never overwrites what the page could not read.
+    pub(crate) fn writes_unread_value(&self, action: &SettingsAction) -> bool {
+        match action {
+            SettingsAction::IntegerSelect { key, .. }
+            | SettingsAction::BooleanSelect { key, .. }
+            | SettingsAction::TextSelect { key, .. }
+            | SettingsAction::TextCycle { key, .. }
+            | SettingsAction::IntegerStep { key, .. }
+            | SettingsAction::ColorSwatch { key, .. }
+            | SettingsAction::PercentStep(key, _)
+            | SettingsAction::Toggle(key) => self.setting_value(key).is_none(),
+            SettingsAction::Hotkey(..) => self.client.shortcuts().is_none(),
+            _ => false,
+        }
+    }
+
     /// Projects the Startup page rows from the live XDG autostart entries.
     pub(crate) fn sync_startup(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
         // One facade read covers rows and the picker candidates, memoized until its XDG stamp
@@ -57,7 +75,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // re-parse the environment or re-join the watched XDG paths.
         let view = self.xdg_cache.borrow_mut().startup();
         let entries = &view.rows;
-        document.visible("startup-empty", entries.is_empty())?;
+        // With no list to show, the empty block says so; a readable empty list shows nothing.
+        document.text(
+            "startup-empty",
+            if view.unavailable { "Unavailable" } else { "" }.to_owned(),
+        )?;
+        document.visible("startup-empty", view.unavailable || entries.is_empty())?;
         for slot in 0..crate::startup_page::SLOTS {
             let entry = entries.get(slot);
             document.visible(&format!("startup-row-{slot}"), entry.is_some())?;
@@ -80,19 +103,6 @@ impl<T: ControlTransport> SettingsApplication<T> {
         document.visible("startup-overflow", overflow.is_some())?;
         document.text("startup-overflow-note", overflow.unwrap_or_default())?;
         self.sync_startup_extras(document, &view.candidates)
-    }
-
-    /// Projects the current default handler name for each Default Applications row.
-    pub(crate) fn sync_defaults(&self, document: &mut impl UiDocumentAccess) -> Result<(), String> {
-        let labels = self.xdg_cache.borrow_mut().defaults();
-        // Reuse one id buffer and borrow each label: a repaint formats no per-row String.
-        let mut id = String::new();
-        for (slot, value) in labels.iter().enumerate() {
-            id.clear();
-            let _ = write!(id, "defaults-value-{slot}");
-            document.text_ref(&id, value)?;
-        }
-        Ok(())
     }
 
     /// Draws the canvas: one node per output, positioned in the bounded canvas, with the
@@ -168,20 +178,73 @@ impl<T: ControlTransport> SettingsApplication<T> {
             .filter(|connector| !flamewm_api::output_brightness::is_panel_connector(connector))
     }
 
-    /// Brightness slider of the selected external output. The preview wins during a drag; otherwise
-    /// the WM's last published level shows. Without a target the slider reads as disabled.
+    /// The brightness released on the selected output, while its hold is live.
+    fn held_brightness(&self, now: Instant) -> Option<u8> {
+        let hold = self.brightness_hold.as_ref()?;
+        if self.selected_brightness_connector().as_deref() != Some(hold.key.as_str()) {
+            return None;
+        }
+        hold.shown(self.client.output_brightness_percent(&hold.key), now)
+    }
+
+    /// The scale released on the selected output, while its hold is live.
+    fn held_scale(&self, now: Instant) -> Option<u16> {
+        let hold = self.scale_hold.as_ref()?;
+        let output = self.selected_display()?;
+        if output.id != hold.key {
+            return None;
+        }
+        hold.shown(Some(output.shell_scale_percent), now)
+    }
+
+    /// Ends every hold the WM has published over or that reached its timeout. Returns whether one
+    /// ended, so the caller re-projects the slider to the WM's level.
+    pub(crate) fn expire_output_holds(&mut self) -> bool {
+        let now = Instant::now();
+        let brightness_ended = self.brightness_hold.as_ref().is_some_and(|hold| {
+            hold.shown(self.client.output_brightness_percent(&hold.key), now)
+                .is_none()
+        });
+        let scale_ended = self.scale_hold.as_ref().is_some_and(|hold| {
+            let published = self
+                .client
+                .displays()
+                .and_then(|snapshot| snapshot.outputs.iter().find(|output| output.id == hold.key))
+                .map(|output| output.shell_scale_percent);
+            hold.shown(published, now).is_none()
+        });
+        if brightness_ended {
+            self.brightness_hold = None;
+        }
+        if scale_ended {
+            self.scale_hold = None;
+        }
+        brightness_ended || scale_ended
+    }
+
+    /// Drops both holds. A refused write must not keep showing its value.
+    pub(crate) fn clear_output_holds(&mut self) {
+        self.brightness_hold = None;
+        self.scale_hold = None;
+    }
+
+    /// Brightness slider of the selected external output. The preview wins during a drag; then a
+    /// released value held until the WM publishes it; otherwise the WM's last published level shows.
+    /// Without a target the slider reads as disabled.
     pub(crate) fn sync_display_brightness(
         &self,
         document: &mut impl UiDocumentAccess,
         preview: Option<u8>,
     ) -> Result<(), String> {
-        let value = preview.or_else(|| {
-            self.selected_brightness_connector()
-                .and_then(|connector| self.client.output_brightness_percent(&connector))
-        });
+        let value = preview
+            .or_else(|| self.held_brightness(Instant::now()))
+            .or_else(|| {
+                self.selected_brightness_connector()
+                    .and_then(|connector| self.client.output_brightness_percent(&connector))
+            });
         let Some(value) = value else {
             document.text("display-brightness-value", "\u{200b}".to_owned())?;
-            document.attribute("display-brightness-track", "aria-disabled", "true")?;
+            set_control_available(document, "display-brightness-track", false)?;
             document.attribute(
                 "display-brightness-track",
                 "aria-valuetext",
@@ -195,7 +258,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return document.position("display-brightness-thumb", 0.0, DISPLAY_SCALE_THUMB_TOP);
         };
         document.text("display-brightness-value", format!("{value}%"))?;
-        document.attribute("display-brightness-track", "aria-disabled", "false")?;
+        set_control_available(document, "display-brightness-track", true)?;
         document.attribute(
             "display-brightness-track",
             "aria-valuenow",
@@ -222,14 +285,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
         document: &mut impl UiDocumentAccess,
         preview: Option<u16>,
     ) -> Result<(), String> {
-        let value = preview.or_else(|| {
-            self.selected_display()
-                .map(|output| output.shell_scale_percent)
-        });
+        let value = preview
+            .or_else(|| self.held_scale(Instant::now()))
+            .or_else(|| {
+                self.selected_display()
+                    .map(|output| output.shell_scale_percent)
+            });
         // No selected output: the pill must not claim a scale the slider cannot change.
         let Some(value) = value else {
             document.text("display-scale-value", "\u{200b}".to_owned())?;
-            document.attribute("display-scale-track", "aria-disabled", "true")?;
+            set_control_available(document, "display-scale-track", false)?;
             document.attribute(
                 "display-scale-track",
                 "aria-valuetext",
@@ -239,7 +304,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return document.position("display-scale-thumb", 0.0, DISPLAY_SCALE_THUMB_TOP);
         };
         document.text("display-scale-value", format!("{value}%"))?;
-        document.attribute("display-scale-track", "aria-disabled", "false")?;
+        set_control_available(document, "display-scale-track", true)?;
         document.attribute("display-scale-track", "aria-valuenow", &value.to_string())?;
         document.attribute(
             "display-scale-track",
@@ -271,9 +336,10 @@ impl<T: ControlTransport> SettingsApplication<T> {
         )?;
         self.sync_color_picker(document)?;
         self.sync_glass_rows(document)?;
-        if let Ok(value) = self.percent_setting("surfaceSaturationPercent") {
-            document.text("surface-saturation-value", format!("{value}%"))?;
-        }
+        let saturation = self
+            .percent_setting("surfaceSaturationPercent")
+            .map_or_else(|_| "Unavailable".to_owned(), |value| format!("{value}%"));
+        document.text("surface-saturation-value", saturation)?;
         self.sync_animation_speed(document)?;
         Ok(())
     }
@@ -284,10 +350,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
         &self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
-        let speed = self
+        let Some(speed) = self
             .drag_value("animationSpeed")
             .or_else(|| self.integer_setting("animationSpeed").ok())
-            .unwrap_or(ANIMATION_SPEED_DEFAULT);
+        else {
+            return project_unavailable_slider(document, "animation-speed");
+        };
         document.text(
             "animation-speed-value",
             format!("{:.2}x", speed as f64 / 100.0),
@@ -297,6 +365,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         let ratio = (speed.saturating_sub(ANIMATION_SPEED_MIN) as f64 / span).clamp(0.0, 1.0);
         let fill = ratio * ANIMATION_SPEED_TRACK_TRAVEL;
         let fill_width = (fill + ANIMATION_SPEED_THUMB / 2.0).min(ANIMATION_SPEED_TRACK_WIDTH);
+        set_control_available(document, "animation-speed-track", true)?;
         document.size(
             "animation-speed-fill",
             fill_width as f32,
@@ -335,35 +404,35 @@ impl<T: ControlTransport> SettingsApplication<T> {
     ) -> Result<(), String> {
         let accent = self.accent()?;
         for slider in &GLASS_SLIDERS {
-            let Some(value) = self
-                .drag_value(slider.key)
-                .or_else(|| self.number_setting(slider.key))
-            else {
-                continue;
-            };
-            self.sync_glass_slider(document, slider, value)?;
-        }
-        for slider in &INTEGER_SLIDERS {
-            if let Some(value) = self
+            match self
                 .drag_value(slider.key)
                 .or_else(|| self.number_setting(slider.key))
             {
-                project_slider(
+                Some(value) => self.sync_glass_slider(document, slider, value)?,
+                None => project_unavailable_slider(document, slider.slug)?,
+            }
+        }
+        for slider in &INTEGER_SLIDERS {
+            match self
+                .drag_value(slider.key)
+                .or_else(|| self.number_setting(slider.key))
+            {
+                Some(value) => project_slider(
                     document,
                     slider.slug,
                     slider.minimum,
                     slider.maximum,
                     slider.unit,
                     value,
-                )?;
+                )?,
+                None => project_unavailable_slider(document, slider.slug)?,
             }
         }
-        let mode = self
-            .text_setting("taskbarMaterialMode")
-            .unwrap_or_else(|_| "inherit".to_owned());
+        // An unread mode highlights nothing and disables the segments; the rows that depend on it stay hidden.
+        let mode = self.text_setting("taskbarMaterialMode").ok();
         highlight_options(
             document,
-            Some(mode.as_str()),
+            mode.as_deref(),
             &[
                 ("blur-only", "taskbar-material-blur-only"),
                 ("inherit", "taskbar-material-inherit"),
@@ -371,10 +440,17 @@ impl<T: ControlTransport> SettingsApplication<T> {
             ],
             accent,
         )?;
-        let inherits = mode == "inherit";
-        document.visible("taskbar-opacity-row", !inherits)?;
-        document.visible("taskbar-opacity-live", !inherits)?;
-        let custom = mode == "custom-tint";
+        for id in [
+            "taskbar-material-blur-only",
+            "taskbar-material-inherit",
+            "taskbar-material-custom-tint",
+        ] {
+            set_control_available(document, id, mode.is_some())?;
+        }
+        let inherits = mode.as_deref() == Some("inherit");
+        document.visible("taskbar-opacity-row", mode.is_some() && !inherits)?;
+        document.visible("taskbar-opacity-live", mode.is_some() && !inherits)?;
+        let custom = mode.as_deref() == Some("custom-tint");
         document.visible("taskbar-tint-row", custom)?;
         document.visible("taskbar-tint-live", custom)?;
         Ok(())
@@ -452,14 +528,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
         &self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
-        for (id, color) in picker_palette()? {
-            document.background(id, *color)?;
-        }
         let Some(picker) = self.color_picker.as_ref() else {
             document.visible("color-picker", false)?;
             return Ok(());
         };
         document.visible("color-picker", true)?;
+        // The 78 cells only matter while the panel is open; a closed picker writes none of them.
+        for (id, color) in picker_palette()? {
+            document.background(id, *color)?;
+        }
         let caret = if picker.focused { "|" } else { "" };
         let hex = if picker.buffer.is_empty() {
             "#RRGGBB".to_owned()
@@ -643,9 +720,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
         document.visible("dock-options", dock.options)?;
         document.visible("dock-reserve-row", dock.reserve_space)?;
         document.visible("dock-surface-body", dock.surface_controls)?;
-        let pinned = self.text_setting("dock.pinned").unwrap_or_default();
-        let count = pinned.split(',').filter(|id| !id.trim().is_empty()).count();
-        document.text("dock-pinned-value", format!("{count} pinned"))?;
+        let pinned = self
+            .text_setting("dock.pinned")
+            .map(|pinned| pinned.split(',').filter(|id| !id.trim().is_empty()).count());
+        let pinned_text = pinned.map_or_else(
+            |_| "Unavailable".to_owned(),
+            |count| format!("{count} pinned"),
+        );
+        document.text("dock-pinned-value", pinned_text)?;
         let clock = self.text_setting("taskbarClockFormat").ok();
         highlight_options(
             document,
@@ -672,10 +754,22 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 accent,
             )?;
         }
-        // Flat and Adaptive are two explicit segments; `pointerRawInput` true is Flat.
-        let flat = self.bool_setting("pointerRawInput");
-        highlight_segment(document, "pointer-accel-flat", flat, accent)?;
-        highlight_segment(document, "pointer-accel-adaptive", !flat, accent)?;
+        // Flat and Adaptive are two explicit segments; `pointerRawInput` true is Flat. An unread
+        // value selects neither and disables both, so Adaptive is never shown as the default.
+        let flat = match self.setting_value("pointerRawInput") {
+            Some(SettingValue::Boolean(flat)) => Some(*flat),
+            _ => None,
+        };
+        highlight_segment(document, "pointer-accel-flat", flat == Some(true), accent)?;
+        highlight_segment(
+            document,
+            "pointer-accel-adaptive",
+            flat == Some(false),
+            accent,
+        )?;
+        for id in ["pointer-accel-flat", "pointer-accel-adaptive"] {
+            set_control_available(document, id, flat.is_some())?;
+        }
         // libinput scales wheel scrolling only in the Wayland compositor; X11 has no equivalent
         // property, so the row is hidden there rather than offering a value that does nothing.
         document.visible(
@@ -888,19 +982,19 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 optional_text(document, row.node, "Press a key...".to_owned());
                 continue;
             }
-            let Some(snapshot) = self.client.shortcuts() else {
-                continue;
+            // No snapshot, or no binding for this row, is unread: say so rather than keep the last text.
+            let text = match self
+                .client
+                .shortcuts()
+                .and_then(|snapshot| snapshot.bindings.get(row.action))
+            {
+                Some(flamewm_api::shortcuts::KeyBinding(binding)) => binding
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("Not assigned")
+                    .to_owned(),
+                None => "Unavailable".to_owned(),
             };
-            let Some(flamewm_api::shortcuts::KeyBinding(binding)) =
-                snapshot.bindings.get(row.action)
-            else {
-                continue;
-            };
-            let text = binding
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .unwrap_or("Not assigned")
-                .to_owned();
             optional_text(document, row.node, text);
         }
     }
@@ -962,13 +1056,19 @@ impl<T: ControlTransport> SettingsApplication<T> {
             pages,
             page_label(self.pages.mode_page, DISPLAY_MODE_SLOTS, total),
         )?;
-        let note = if total == 0 {
-            "This output reports no selectable modes".to_owned()
+        // No selected output has no modes to list: say so instead of claiming the output has none.
+        let note = if self.selected_display().is_none() {
+            Some("No display selected")
+        } else if total == 0 {
+            Some("This output reports no selectable modes")
         } else {
-            "\u{200b}".to_owned()
+            None
         };
-        document.visible("display-mode-overflow", total == 0)?;
-        document.text("display-mode-overflow", note)?;
+        document.visible("display-mode-overflow", note.is_some())?;
+        document.text(
+            "display-mode-overflow",
+            note.unwrap_or("\u{200b}").to_owned(),
+        )?;
         Ok(())
     }
 
@@ -980,17 +1080,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
         );
         document.visible("usage-provider-settings", enabled)?;
         let accent = self.accent()?;
+        // An unread interval highlights no segment (300 s is not a default to show) and disables them all.
         let seconds = self
-            .client
-            .settings()
-            .and_then(|snapshot| {
-                flamewm_api::settings::integer_value(snapshot, "usage.refreshSeconds")
-            })
-            .unwrap_or(300)
-            .to_string();
+            .integer_setting("usage.refreshSeconds")
+            .ok()
+            .map(|seconds| seconds.to_string());
         highlight_options(
             document,
-            Some(&seconds),
+            seconds.as_deref(),
             &[
                 ("60", "usage-refresh-60"),
                 ("300", "usage-refresh-300"),
@@ -998,7 +1095,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 ("1800", "usage-refresh-1800"),
             ],
             accent,
-        )
+        )?;
+        for id in [
+            "usage-refresh-60",
+            "usage-refresh-300",
+            "usage-refresh-900",
+            "usage-refresh-1800",
+        ] {
+            set_control_available(document, id, seconds.is_some())?;
+        }
+        Ok(())
     }
 
     /// Highlights the saved units and shows the saved weather city (or the unset hint).

@@ -322,13 +322,13 @@ pub fn fit_lines(mut lines: Vec<Vec<Span>>) -> Vec<Vec<Span>> {
     lines.truncate(MAX_TEMPLATE_LINES);
     for line in &mut lines {
         if line.len() > MAX_LINE_SPANS {
+            // The merged tail takes the style of its first span, so the text after the fifth colour
+            // change keeps the colour the template gave it instead of the one before it.
+            let style = line[MAX_LINE_SPANS - 1].style;
             let overflow: String = line
                 .drain(MAX_LINE_SPANS - 1..)
                 .map(|span| span.text)
                 .collect();
-            let style = line
-                .last()
-                .map_or_else(SpanStyle::default, |span| span.style);
             line.push(Span {
                 text: overflow,
                 style,

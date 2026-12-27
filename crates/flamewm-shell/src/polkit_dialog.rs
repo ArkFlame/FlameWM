@@ -124,13 +124,6 @@ fn wipe(bytes: &mut Vec<u8>) {
     bytes.clear();
 }
 
-/// [`wipe`] for a `String` secret: the allocation (live bytes and spare capacity) is zeroed and the
-/// string is left empty, unlike `String::clear`, which keeps the bytes in the buffer.
-pub(crate) fn wipe_string(text: &mut String) {
-    let mut bytes = std::mem::take(text).into_bytes();
-    wipe(&mut bytes);
-}
-
 /// Overwrites the given bytes with zero; `black_box` keeps the optimiser from eliding the stores.
 fn wipe_bytes(bytes: &mut [u8]) {
     bytes.fill(0);
@@ -286,6 +279,8 @@ fn identity_label(uid: Option<u32>, kind: &str, name: Option<String>) -> String 
 pub struct PolkitDialog {
     active: Option<DialogModel>,
     pending: VecDeque<DialogModel>,
+    /// Cookie of the prompt the card last drew; see [`Self::mark_shown`].
+    shown: Option<String>,
 }
 
 impl PolkitDialog {
@@ -314,6 +309,20 @@ impl PolkitDialog {
     #[must_use]
     pub fn active(&self) -> Option<&DialogModel> {
         self.active.as_ref()
+    }
+
+    /// Records that the card now draws the active prompt, or none. Called on every card sync.
+    pub fn mark_shown(&mut self) {
+        self.shown = self.active.as_ref().map(|model| model.cookie.clone());
+    }
+
+    /// Whether the active prompt is the one the card last drew. False when a prompt arrived, left,
+    /// or changed since that draw; input must then be refused, not applied to the new prompt.
+    #[must_use]
+    pub fn shows_active(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|model| self.shown.as_deref() == Some(model.cookie.as_str()))
     }
 
     pub fn active_mut(&mut self) -> Option<&mut DialogModel> {
@@ -384,6 +393,23 @@ mod tests {
     }
 
     #[test]
+    fn input_applies_only_to_the_prompt_the_card_drew() {
+        let mut dialog = PolkitDialog::default();
+        assert!(!dialog.shows_active());
+        dialog.apply(PolkitEvent::Show(request("a", &[Some(1)])));
+        assert!(!dialog.shows_active(), "nothing has been drawn yet");
+        dialog.mark_shown();
+        assert!(dialog.shows_active());
+        // "a" leaves and "b" becomes active before the card is synced again.
+        dialog.apply(PolkitEvent::Show(request("b", &[Some(1)])));
+        dialog.apply(PolkitEvent::Dismiss("a".into()));
+        assert_eq!(dialog.active().unwrap().cookie, "b");
+        assert!(!dialog.shows_active());
+        dialog.mark_shown();
+        assert!(dialog.shows_active());
+    }
+
+    #[test]
     fn queue_is_bounded() {
         let mut dialog = PolkitDialog::default();
         let accepted = (0..=MAX_QUEUED_EVENTS)
@@ -405,6 +431,28 @@ mod tests {
         dialog.apply(PolkitEvent::Dismiss("a".into()));
         assert_eq!(dialog.active().unwrap().cookie, "c");
         assert_eq!(dialog.pending_len(), 0);
+    }
+
+    /// A redial dismisses the orphaned active prompt: its typed text goes with it, the next prompt
+    /// starts empty, and input is refused until the card has drawn that next prompt.
+    #[test]
+    fn dismissing_orphaned_active_prompt_wipes_typed_text() {
+        let mut dialog = PolkitDialog::default();
+        dialog.apply(PolkitEvent::Show(request("a", &[Some(1)])));
+        dialog.apply(PolkitEvent::Show(request("b", &[Some(1)])));
+        dialog.mark_shown();
+        dialog.active_mut().expect("active").input("typed");
+        assert!(dialog.apply(PolkitEvent::Dismiss("a".into())));
+        let next = dialog.active().expect("next prompt");
+        assert_eq!(next.cookie, "b");
+        assert!(next.password.is_empty());
+        assert!(
+            !dialog.shows_active(),
+            "card must resync before input applies"
+        );
+        dialog.apply(PolkitEvent::Dismiss("b".into()));
+        assert!(dialog.active().is_none());
+        assert!(!dialog.shows_active());
     }
 
     #[test]

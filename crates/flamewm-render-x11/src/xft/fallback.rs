@@ -135,8 +135,14 @@ impl XftBackend {
         if self.fallback_faces.len() >= MAX_FALLBACK_FACES {
             return None;
         }
+        // Same coverage rule as `open_font`: draw faces follow the user's settings, shadow-mask faces are greyscale.
+        let coverage = if key.gray {
+            ":antialias=true:rgba=none"
+        } else {
+            ""
+        };
         let pattern = format!(
-            "monospace:pixelsize={}:weight={}:antialias=true:hinting=true:hintstyle=hintslight:rgba=none:charset={:x}",
+            "monospace:pixelsize={}:weight={}{coverage}:charset={:x}",
             key.pixels,
             weight_name(key.weight),
             c as u32
@@ -229,11 +235,12 @@ impl XftBackend {
     }
 }
 
-/// Pixel and weight key of the font `font_for` opens for `size` and `weight`.
-pub(super) fn font_key(size: f32, weight: u16) -> FontKey {
+/// Key of the font `font_for` (or `font_for_mask` when `gray`) opens for `size` and `weight`.
+pub(super) fn font_key(size: f32, weight: u16, gray: bool) -> FontKey {
     FontKey {
         pixels: size.round().clamp(6.0, 96.0) as u16,
         weight: normalize_weight(weight),
+        gray,
     }
 }
 

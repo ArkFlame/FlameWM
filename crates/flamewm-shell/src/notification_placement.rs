@@ -19,32 +19,67 @@ pub(super) struct NotificationPlacement {
     pub scale_percent: u16,
 }
 
-/// Use the primary panel record's output, matching the shell's primary panel selection. If
-/// panels have not arrived yet, use the primary connected output until the next snapshot.
+/// Placement on the primary output: the toasts' home, since no taskbar opened them.
 pub(super) fn for_snapshot(snapshot: &ShellSnapshot) -> Option<NotificationPlacement> {
-    let panel_output = snapshot.panels.panels.iter().find_map(|panel| {
+    for_output(snapshot, None, None)
+}
+
+/// Placement on `requested` when it is connected, else on the primary output. `requested` is the
+/// output of the taskbar that was clicked. The centre is anchored to `icon` (the bell's root rect)
+/// when given. Both the output and the panel record come from the same snapshot, so the work area
+/// and scale always describe one monitor.
+pub(super) fn for_output(
+    snapshot: &ShellSnapshot,
+    requested: Option<&flamewm_api::OutputId>,
+    icon: Option<Rect>,
+) -> Option<NotificationPlacement> {
+    let requested = requested.and_then(|id| {
         snapshot
             .displays
             .outputs
             .iter()
-            .find(|output| output.connected && output.id == panel.output)
-            .map(|output| (Some(panel), output))
+            .find(|output| output.connected && &output.id == id)
     });
-    let (panel, output) = panel_output.or_else(|| {
-        snapshot
-            .displays
-            .outputs
+    let (panel, output) = match requested {
+        Some(output) => (
+            snapshot
+                .panels
+                .panels
+                .iter()
+                .find(|panel| panel.output == output.id),
+            output,
+        ),
+        // The first panel record on a connected output (the primary panel), else the primary
+        // connected output, else the first connected one. A `None` panel means panels have not
+        // arrived yet.
+        None => snapshot
+            .panels
+            .panels
             .iter()
-            .find(|output| output.connected && output.primary)
+            .find_map(|panel| {
+                snapshot
+                    .displays
+                    .outputs
+                    .iter()
+                    .find(|output| output.connected && output.id == panel.output)
+                    .map(|output| (Some(panel), output))
+            })
             .or_else(|| {
                 snapshot
                     .displays
                     .outputs
                     .iter()
-                    .find(|output| output.connected)
-            })
-            .map(|output| (None, output))
-    })?;
+                    .find(|output| output.connected && output.primary)
+                    .or_else(|| {
+                        snapshot
+                            .displays
+                            .outputs
+                            .iter()
+                            .find(|output| output.connected)
+                    })
+                    .map(|output| (None, output))
+            })?,
+    };
     place_with_visibility(
         output.geometry,
         panel.map(|panel| {
@@ -55,6 +90,7 @@ pub(super) fn for_snapshot(snapshot: &ShellSnapshot) -> Option<NotificationPlace
             )
         }),
         output.shell_scale_percent,
+        icon,
     )
 }
 
@@ -68,6 +104,7 @@ fn place(
         output,
         panel.map(|(rect, edge)| (rect, edge, true)),
         scale_percent,
+        None,
     )
 }
 
@@ -75,6 +112,7 @@ fn place_with_visibility(
     output: Rect,
     panel: Option<(Rect, PanelEdge, bool)>,
     scale_percent: u16,
+    icon: Option<Rect>,
 ) -> Option<NotificationPlacement> {
     if !output.is_valid() {
         return None;
@@ -119,10 +157,20 @@ fn place_with_visibility(
         };
         Rect::new(x, y, width, height)
     };
+    let mut center = rect(NOTIFICATION_CENTER_WIDTH, NOTIFICATION_CENTER_HEIGHT);
+    if let Some(icon) = icon.filter(|icon| icon.is_valid()) {
+        // Right edge on the bell's right edge, kept inside the work area of this output.
+        let left = area.x;
+        let right_limit = area.right().saturating_sub(center.width).max(left);
+        center.x = icon
+            .right()
+            .saturating_sub(center.width)
+            .clamp(left, right_limit);
+    }
     Some(NotificationPlacement {
         toast: rect(NOTIFICATION_WIDTH, NOTIFICATION_HEIGHT),
         toast_compact: rect(NOTIFICATION_WIDTH, NOTIFICATION_COMPACT_HEIGHT),
-        center: rect(NOTIFICATION_CENTER_WIDTH, NOTIFICATION_CENTER_HEIGHT),
+        center,
         scale_percent,
     })
 }
@@ -172,12 +220,79 @@ mod tests {
         let output = Rect::new(0, 0, 1920, 1080);
         let panel = Rect::new(0, 1036, 1920, 44);
         let bottom =
-            place_with_visibility(output, Some((panel, PanelEdge::Bottom, false)), 100).unwrap();
+            place_with_visibility(output, Some((panel, PanelEdge::Bottom, false)), 100, None)
+                .unwrap();
         assert_eq!(bottom.toast, Rect::new(1544, 916, 360, 148));
         assert_eq!(bottom.center, Rect::new(1524, 544, 380, 520));
-        let top = place_with_visibility(output, Some((panel, PanelEdge::Top, false)), 100).unwrap();
+        let top =
+            place_with_visibility(output, Some((panel, PanelEdge::Top, false)), 100, None).unwrap();
         assert_eq!(top.toast.y, 16);
         assert_eq!(top.center.y, 16);
+    }
+
+    #[test]
+    fn centre_anchors_to_the_bell_on_the_clicked_output_at_its_own_scale() {
+        // Two outputs: eDP at the origin at 125%, HDMI to its right at 100%. Each panel sits on
+        // its own output's bottom edge.
+        let edp = Rect::new(0, 0, 1920, 1080);
+        let edp_panel = Rect::new(0, 1024, 1920, 56);
+        let hdmi = Rect::new(1920, 0, 1920, 1080);
+        let hdmi_panel = Rect::new(1920, 1024, 1920, 56);
+        let hdmi_bell = Rect::new(3700, 1030, 40, 40);
+        let on_hdmi = place_with_visibility(
+            hdmi,
+            Some((hdmi_panel, PanelEdge::Bottom, true)),
+            100,
+            Some(hdmi_bell),
+        )
+        .unwrap();
+        // Right edge on the bell's right edge (3740), bottom gap 16 above the panel strip.
+        assert_eq!(on_hdmi.center, Rect::new(3360, 488, 380, 520));
+        assert_eq!(on_hdmi.scale_percent, 100);
+        let plain =
+            place_with_visibility(hdmi, Some((hdmi_panel, PanelEdge::Bottom, true)), 100, None)
+                .unwrap();
+        assert_eq!(
+            on_hdmi.toast, plain.toast,
+            "the toast keeps its own placement"
+        );
+
+        let on_edp = place_with_visibility(
+            edp,
+            Some((edp_panel, PanelEdge::Bottom, true)),
+            125,
+            Some(Rect::new(1800, 1030, 40, 40)),
+        )
+        .unwrap();
+        // 125%: 380x520 becomes 475x650, gap 16 becomes 20.
+        assert_eq!(on_edp.center, Rect::new(1365, 354, 475, 650));
+        assert_eq!(on_edp.scale_percent, 125);
+        assert!(edp.x <= on_edp.center.x && on_edp.center.right() <= edp.right());
+        assert!(hdmi.x <= on_hdmi.center.x && on_hdmi.center.right() <= hdmi.right());
+    }
+
+    #[test]
+    fn centre_stays_inside_the_output_when_the_bell_is_at_its_edge() {
+        let hdmi = Rect::new(1920, 0, 1920, 1080);
+        let panel = Rect::new(1920, 1024, 1920, 56);
+        let at_edge = place_with_visibility(
+            hdmi,
+            Some((panel, PanelEdge::Bottom, true)),
+            100,
+            Some(Rect::new(3830, 1030, 40, 40)),
+        )
+        .unwrap();
+        assert_eq!(at_edge.center.x, 3460, "clamped to the output's right edge");
+        assert!(at_edge.center.right() <= hdmi.right());
+        // An invalid icon rect falls back to the bottom-right default: 1920 + (1920 - 380 - 16).
+        let invalid = place_with_visibility(
+            hdmi,
+            Some((panel, PanelEdge::Bottom, true)),
+            100,
+            Some(Rect::new(0, 0, 0, 0)),
+        )
+        .unwrap();
+        assert_eq!(invalid.center.x, 3444);
     }
 
     #[test]

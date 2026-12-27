@@ -30,6 +30,15 @@ pub(super) fn expand_exec_tokens(
 ) -> FlameResult<Vec<String>> {
     let mut argv = Vec::new();
     for token in tokens {
+        // %i is a whole argument: `--icon` and the Icon value, or nothing without an Icon.
+        // Inside a larger token it has no two-argument form and is dropped, as in the session path.
+        if token.as_str() == "%i" {
+            if !app.icon_name.is_empty() {
+                argv.push("--icon".to_owned());
+                argv.push(app.icon_name.clone());
+            }
+            continue;
+        }
         let mut output = String::new();
         let mut chars = token.chars();
         while let Some(ch) = chars.next() {
@@ -41,12 +50,6 @@ pub(super) fn expand_exec_tokens(
                 Some('%') => output.push('%'),
                 Some('c') => output.push_str(&app.name),
                 Some('k') => output.push_str(&desktop_path.to_string_lossy()),
-                Some('i') => {
-                    if !app.icon_name.is_empty() {
-                        argv.push("--icon".to_owned());
-                        argv.push(app.icon_name.clone());
-                    }
-                }
                 // A standalone list code takes every URI as its own argument.
                 Some(code @ ('F' | 'U')) if token.as_str() == format!("%{code}") => {
                     argv.extend(
@@ -70,7 +73,8 @@ pub(super) fn expand_exec_tokens(
                     }
                 }
                 // Deprecated by the XDG Desktop Entry spec: must be ignored (removed).
-                Some('d' | 'D' | 'n' | 'N' | 'v' | 'm') => {}
+                // An embedded `%i` is dropped here; a whole-token `%i` is handled above.
+                Some('d' | 'D' | 'n' | 'N' | 'v' | 'm' | 'i') => {}
                 Some(code) => {
                     return Err(FlameError::invalid(format!(
                         "unsupported Exec field code %{code}"

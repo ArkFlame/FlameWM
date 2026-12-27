@@ -126,8 +126,7 @@ impl ExplorerApp {
                             *search_paths =
                                 Some(rows.iter().map(|entry| entry.path.clone()).collect());
                         }
-                        let paths = search_paths
-                            .get_or_insert_with(std::collections::HashSet::new);
+                        let paths = search_paths.get_or_insert_with(std::collections::HashSet::new);
                         for hit in hits {
                             if paths.insert(hit.path.clone()) {
                                 rows.push(Entry::new(
@@ -189,12 +188,12 @@ impl ExplorerApp {
     }
 
     /// Rows that fit between the column header and the status strip. Paint, hit-testing and keys all use this.
-    /// At most `ROW_SLOTS - 1`: DOM slot 0 is the glide buffer above the window (`row_slot_index`), so a
-    /// `ROW_SLOTS`-row window would leave its last row with no node to paint or hit.
+    /// At most `scroll::max_window_rows()`: the slots left over after the overscan band above and below the
+    /// window (`row_slot_index`). A taller window would leave its last rows with no node to paint or hit.
     pub(crate) fn visible_rows(&self) -> usize {
         let bottom = self.window.1 - STATUS_STRIP_HEIGHT;
         let fit = ((bottom - list_top(self.model.tabs.len() > 1)) / ROW_HEIGHT).floor();
-        fit.clamp(1.0, (ROW_SLOTS - 1) as f32) as usize
+        fit.clamp(1.0, flamewm_explorer::scroll::max_window_rows() as f32) as usize
     }
 
     pub(crate) fn sort_by(&mut self, column: Column) {
@@ -519,8 +518,8 @@ impl ExplorerApp {
         }
     }
 
-    /// Entry behind DOM row `explorer.row.<slot>`. Paint places slot k at window row k-1 (the
-    /// glide keeps one buffer slot above the window), so hit-testing must use the same mapping.
+    /// Entry behind DOM row `explorer.row.<slot>`. Paint places slot k at listing row `origin + k - OVERSCAN_ROWS`
+    /// (the overscan band sits above the window), so hit-testing must use the same mapping.
     pub(crate) fn row_entry(&self, slot: usize) -> Option<&Entry> {
         self.entry_at(flamewm_explorer::row_slot_index(
             self.origin(self.visible_rows()),

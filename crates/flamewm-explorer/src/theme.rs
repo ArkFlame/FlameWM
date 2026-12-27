@@ -7,7 +7,7 @@ use std::path::Path;
 use flamewm_api::settings::{SettingValue, SettingsSnapshot};
 use flamewm_skin::palette::{Overlays, Palette};
 use flamewm_ui_core::surface::surface_fill;
-use flamewm_ui_x11::backdrop::WindowBackdrop;
+use flamewm_ui_x11::backdrop::{WindowBackdrop, desktop_source};
 use flamewm_ui_x11::surface_style::surface_outline;
 use flamewm_ui_x11::{UiColor, UiDocumentAccess};
 
@@ -63,11 +63,6 @@ pub fn surface_opacity_percent(snapshot: &SettingsSnapshot) -> u8 {
 /// Backdrop for the window: the shared `wallpaper`/`wallpaperFit` settings, the surface opacity and `surfaceBlurPercent`.
 /// Installed at startup; the window API has no live swap, so later snapshot changes update fills but not the wallpaper layer.
 pub fn window_backdrop(snapshot: &SettingsSnapshot, packaged_root: &Path) -> WindowBackdrop {
-    let text = |key: &str| match snapshot.values.get(key) {
-        Some(SettingValue::Text(value)) => value.clone(),
-        _ => String::new(),
-    };
-    let fit = text("wallpaperFit");
     let blur = match snapshot.values.get("surfaceBlurPercent") {
         Some(SettingValue::Percent(percent)) => (*percent).min(100),
         _ => DEFAULT_BLUR_PERCENT,
@@ -79,13 +74,7 @@ pub fn window_backdrop(snapshot: &SettingsSnapshot, packaged_root: &Path) -> Win
         blur,
     );
     WindowBackdrop {
-        wallpaper: text("wallpaper"),
-        fit: if fit.trim().is_empty() {
-            "fill".to_owned()
-        } else {
-            fit
-        },
-        packaged_root: packaged_root.to_path_buf(),
+        wallpaper: desktop_source(snapshot, packaged_root),
         opacity_percent,
         blur_percent,
     }
@@ -202,6 +191,20 @@ impl ExplorerTheme {
                 "--accent-soft",
                 UiColor {
                     a: 48,
+                    ..self.accent
+                },
+            ),
+            (
+                "--accent-select",
+                UiColor {
+                    a: flamewm_ui_core::context_menu::MENU_SELECT_WASH_ALPHA,
+                    ..self.accent
+                },
+            ),
+            (
+                "--accent-select-edge",
+                UiColor {
+                    a: flamewm_ui_core::context_menu::MENU_SELECT_EDGE_ALPHA,
                     ..self.accent
                 },
             ),
@@ -328,8 +331,10 @@ mod tests {
             ".selection-rectangle { position:absolute; background:transparent; border:2px solid var(--preview-outline); border-radius:3px; }"
         ));
         // The band is one node with the desktop's rect style, not four edge strips.
-        assert!(include_str!("../../../ui/explorer/explorer.html")
-            .contains(r#"id="selection-rect" class="selection-rectangle""#));
+        assert!(
+            include_str!("../../../ui/explorer/explorer.html")
+                .contains(r#"id="selection-rect" class="selection-rectangle""#)
+        );
     }
 
     #[test]
@@ -427,8 +432,11 @@ mod tests {
         let defaults = window_backdrop(&glass_snapshot(1), root);
         assert_eq!((defaults.opacity_percent, defaults.blur_percent), (75, 80));
         assert_eq!(
-            (defaults.fit.as_str(), defaults.wallpaper.as_str()),
-            ("fill", "")
+            defaults.wallpaper,
+            flamewm_ui_x11::backdrop::DesktopSource::Image {
+                path: root.join(flamewm_image_core::wallpaper::DEFAULT_WALLPAPER_PATH),
+                fit: flamewm_image_core::wallpaper::WallpaperFit::Fill,
+            }
         );
         let mut settings = glass_snapshot(2);
         settings
@@ -443,11 +451,25 @@ mod tests {
         settings
             .values
             .insert("wallpaperFit".into(), SettingValue::Text("center".into()));
+        settings
+            .values
+            .insert("wallpaperMode".into(), SettingValue::Text("custom".into()));
         let live = window_backdrop(&settings, root);
         assert_eq!((live.opacity_percent, live.blur_percent), (70, 0));
         assert_eq!(
-            (live.wallpaper.as_str(), live.fit.as_str()),
-            ("/w.png", "center")
+            live.wallpaper,
+            flamewm_ui_x11::backdrop::DesktopSource::Image {
+                path: "/w.png".into(),
+                fit: flamewm_image_core::wallpaper::WallpaperFit::Center,
+            }
+        );
+        // A saved path that default mode ignores is not what the desktop shows, so it is not blurred.
+        settings
+            .values
+            .insert("wallpaperMode".into(), SettingValue::Text("default".into()));
+        assert_eq!(
+            window_backdrop(&settings, root).wallpaper,
+            defaults.wallpaper
         );
         assert!(live.is_translucent());
         settings

@@ -55,7 +55,7 @@ impl LockLoop {
             if background_dirty {
                 let background =
                     document::background_for_output(settings, root, surface.rect, canvas.as_ref());
-                surface.base_background = background.into();
+                surface.base_background = background;
                 if update_visible_background {
                     let base = &surface.base_background;
                     let result = runtime

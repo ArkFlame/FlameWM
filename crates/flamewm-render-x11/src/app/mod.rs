@@ -345,7 +345,9 @@ pub(crate) struct X11App {
     pub(crate) cursors: HashMap<CursorKind, Cursor>,
     pub(crate) current_cursor: Option<CursorKind>,
     pub(crate) xcursor: Option<Rc<RefCell<SurfaceCursor>>>,
-    pub(crate) fonts: HashMap<u8, *mut XFontStructHead>,
+    /// Core X fonts by size bucket. Loaded on the first core-text draw (`font_for_size`), so a
+    /// window that paints through Xft never pays the server round trips for them.
+    pub(crate) fonts: std::cell::OnceCell<HashMap<u8, *mut XFontStructHead>>,
     pub(crate) xft: Option<XftBackend>,
     /// Xft (fontconfig, FreeType, HarfBuzz) loads on the first text draw, so a surface that never
     /// draws text never pays for those libraries.
@@ -548,6 +550,7 @@ impl X11App {
         y: i32,
         initially_visible: bool,
     ) -> Result<Self, String> {
+        let _span = flamewm_profiler::start("render.window.create");
         let result = unsafe { Self::new_surface_inner(display, config, x, y, initially_visible) };
         if result.is_err() {
             // No app exists to drop, so no Drop-time purge will run; the
@@ -722,7 +725,6 @@ impl X11App {
         }
         set_window_role(display, window, config.role);
         if config.role == X11WindowRole::Dock {
-            let (root_w, root_h) = display_extent(display, screen);
             apply_dock_strut(
                 display,
                 window,
@@ -753,7 +755,7 @@ impl X11App {
             XSetGraphicsExposures(display, gc, 0);
         }
         let backbuffer = {
-            let (root_w, root_h) = display_extent(display, screen);
+            let _span = flamewm_profiler::start("render.window.backbuffer");
             let mut owned = X11ResourceAllocator::new();
             let created = unsafe {
                 owned.create_pixmap(display, window, width, height, depth as u32, root_w, root_h)
@@ -776,34 +778,8 @@ impl X11App {
             }
         };
         let (allocator, backbuffer, backbuffer_bytes) = backbuffer;
-        let mut fonts = HashMap::new();
-        for (bucket, name) in [
-            (10u8, "6x10"),
-            (13u8, "6x13"),
-            (15u8, "9x15"),
-            (20u8, "10x20"),
-        ] {
-            let name = CString::new(name).expect("static font name contains no NUL");
-            let font = unsafe { XLoadQueryFont(display, name.as_ptr()) };
-            if !font.is_null() {
-                fonts.insert(bucket, font);
-            }
-        }
-        if fonts.is_empty() {
-            let fixed = CString::new("fixed").expect("static font name contains no NUL");
-            let font = unsafe { XLoadQueryFont(display, fixed.as_ptr()) };
-            if !font.is_null() {
-                fonts.insert(13, font);
-            }
-        }
-        if fonts.is_empty() {
-            eprintln!(
-                "flamewm-render-x11: no core X font available; skipping core text; blast_radius=works:non-text-ui|degraded:core-text"
-            );
-        }
-        if let Some(font) = fonts.values().next().copied() {
-            unsafe { XSetFont(display, gc, (*font).fid) };
-        }
+        // Core fonts are not loaded here: `font_for_size` loads them on the first core-text draw,
+        // which sets the GC font itself, so an Xft window needs no GC font at creation.
         let mut xrender = match unsafe { XRenderBackend::new(display, backbuffer, visual) } {
             Ok(backend) => Some(backend),
             Err(error) => {
@@ -968,7 +944,7 @@ impl X11App {
             cursors,
             current_cursor: None,
             xcursor: Some(xcursor),
-            fonts,
+            fonts: std::cell::OnceCell::new(),
             xft: None,
             xft_pending: true,
             xrender,
@@ -1102,6 +1078,7 @@ impl X11App {
             return;
         }
         self.xft_pending = false;
+        let _span = flamewm_profiler::start("render.window.xft_open");
         // SAFETY: display, backbuffer, visual and colormap are live resources owned by `self`.
         match unsafe {
             XftBackend::new(
@@ -1220,10 +1197,59 @@ fn live_extent_or_cached(queried: bool, live: (u32, u32), cached: (i32, i32)) ->
     (w.max(1), h.max(1))
 }
 
+thread_local! {
+    /// Atom ids per display address, then per name. Only non-zero ids are stored: once the server
+    /// has an id it never changes, while a `0` answer may turn non-zero later.
+    static ATOM_CACHE: RefCell<HashMap<usize, HashMap<String, Atom>>> =
+        RefCell::new(HashMap::new());
+}
+
 /// Interns a static atom name; `0` when the server refuses it.
 fn intern_atom(display: *mut Display, name: &str) -> Atom {
-    let name = CString::new(name).expect("static atom contains no NUL");
-    unsafe { XInternAtom(display, name.as_ptr(), 0) }
+    intern_cached(display, name, false)
+}
+
+/// Interns `name` on `display` (`only_if_exists` as in `XInternAtom`), answering from the cache
+/// after the first lookup on this thread. Property writers call this on every window and every
+/// show, so a cached id saves one server round trip per name.
+///
+/// The cache is keyed by the display's address: a connection to a different server that reuses a
+/// closed display's address would see stale ids unless the owner purges it first
+/// (`forget_atoms_for_display`, called from `X11App::drop`).
+pub(crate) fn intern_cached(display: *mut Display, name: &str, only_if_exists: bool) -> Atom {
+    let key = display as usize;
+    let cached = ATOM_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&key)
+            .and_then(|names| names.get(name))
+            .copied()
+    });
+    if let Some(atom) = cached {
+        return atom;
+    }
+    let Ok(c_name) = CString::new(name) else {
+        return 0;
+    };
+    let atom = unsafe { XInternAtom(display, c_name.as_ptr(), c_int::from(only_if_exists)) };
+    if atom != 0 {
+        ATOM_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .entry(key)
+                .or_default()
+                .insert(name.to_owned(), atom);
+        });
+    }
+    atom
+}
+
+/// Drops this thread's cached atom ids for `display`. `X11App::drop` calls it before the owner
+/// closes the connection, so a Display address reused by a later connection starts empty. A missed
+/// purge costs one `XInternAtom` per name, never a wrong id.
+pub(crate) fn forget_atoms_for_display(display: *mut Display) {
+    let key = display as usize;
+    let _ = ATOM_CACHE.try_with(|cache| cache.borrow_mut().remove(&key));
 }
 
 /// Replaces `property` on `window` with `nelements` items of `format` bits (PROP_MODE_REPLACE).
@@ -1613,12 +1639,52 @@ unsafe fn visual_alpha_mask(display: *mut Display, visual: *mut Visual) -> u32 {
     mask
 }
 
+/// Loads the core X bitmap fonts used by the core-text fallback, keyed by size bucket. A missing
+/// face is skipped; a server with none of them falls back to `fixed` at bucket 13.
+///
+/// # Safety
+///
+/// `display` must be a live Xlib display that outlives the returned font handles.
+unsafe fn load_core_fonts(display: *mut Display) -> HashMap<u8, *mut XFontStructHead> {
+    let mut fonts = HashMap::new();
+    for (bucket, name) in [
+        (10u8, "6x10"),
+        (13u8, "6x13"),
+        (15u8, "9x15"),
+        (20u8, "10x20"),
+    ] {
+        let name = CString::new(name).expect("static font name contains no NUL");
+        // SAFETY: `display` is live per this function's contract; `name` outlives the call.
+        let font = unsafe { XLoadQueryFont(display, name.as_ptr()) };
+        if !font.is_null() {
+            fonts.insert(bucket, font);
+        }
+    }
+    if fonts.is_empty() {
+        let fixed = CString::new("fixed").expect("static font name contains no NUL");
+        // SAFETY: same contract as the loop above.
+        let font = unsafe { XLoadQueryFont(display, fixed.as_ptr()) };
+        if !font.is_null() {
+            fonts.insert(13, font);
+        }
+    }
+    if fonts.is_empty() {
+        eprintln!(
+            "flamewm-render-x11: no core X font available; skipping core text; blast_radius=works:non-text-ui|degraded:core-text"
+        );
+    }
+    fonts
+}
+
 impl Drop for X11App {
     fn drop(&mut self) {
         // Owners drop the app before XCloseDisplay; purge this display's
         // cached alpha masks now so the freed address cannot be reused
         // with stale entries. Mutex-only, safe on the broken path below.
         forget_visual_alpha_masks_for_display(self.display);
+        // The same address reuse applies to the atom and XI opcode caches.
+        forget_atoms_for_display(self.display);
+        crate::surface_controller::forget_raw_press_opcode_for_display(self.display);
         if x_io_broken() || x_error_seen() {
             // Broken-connection backstop mirrors SurfaceController::drop:
             // either latch (IO-error handler or an observed X failure) means
@@ -1659,8 +1725,10 @@ impl Drop for X11App {
             for cursor in self.cursors.values().copied() {
                 XFreeCursor(self.display, cursor);
             }
-            for font in self.fonts.values().copied() {
-                XFreeFont(self.display, font);
+            if let Some(fonts) = self.fonts.take() {
+                for font in fonts.into_values() {
+                    XFreeFont(self.display, font);
+                }
             }
             if self.backbuffer != 0 {
                 self.allocator

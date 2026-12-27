@@ -78,6 +78,8 @@ pub fn decode_file_composed_cached(
     height: u32,
     fit: WallpaperFit,
 ) -> Result<RgbaImage, String> {
+    // Gate the requested canvas before any read or allocation, as the `_until` sibling does.
+    crate::check_size_limits(width, height)?;
     decode_composed(path, width, height, fit, &|| false, |natural| {
         // Same-size natural is already the composed result (every fit maps it onto itself), so
         // move it instead of letting `compose` clone the full frame.
@@ -190,8 +192,8 @@ fn fit_code(fit: WallpaperFit) -> u8 {
     }
 }
 
-/// Identity of one decoded raster in this process. The same tuple that selects the on-disk
-/// entry also selects the in-process handle, so an edited file can never reuse stale pixels.
+/// Identity of one source file. The same tuple selects the on-disk entry and the composed memo,
+/// so an edited file can never reuse stale pixels.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct MemoryKey {
     path_hash: u64,
@@ -200,13 +202,6 @@ struct MemoryKey {
     dev: u64,
     ino: u64,
     ctime_ns: i128,
-}
-
-/// At most one root-sized raster is kept here. A new source replaces the old handle, so the
-/// previous full-resolution buffer is released instead of being retained beside the new one.
-fn memory() -> &'static Mutex<HashMap<MemoryKey, Arc<RgbaImage>>> {
-    static MEMORY: OnceLock<Mutex<HashMap<MemoryKey, Arc<RgbaImage>>>> = OnceLock::new();
-    MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Identity of one source file from a single metadata snapshot. Both the in-process memo key
@@ -246,19 +241,13 @@ fn file_identity(_meta: &fs::Metadata) -> (u64, u64, i128) {
     (0, 0, 0)
 }
 
-fn memory_get(key: &MemoryKey) -> Option<Arc<RgbaImage>> {
-    let map = memory()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.get(key).cloned()
-}
-
-fn memory_put(key: MemoryKey, image: Arc<RgbaImage>) {
-    let mut map = memory()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.clear();
-    map.insert(key, image);
+/// A composed output-sized frame. The byte buffer is an `Arc` so the memo and every consumer
+/// (the UI document) share one allocation; cloning it never copies pixels.
+#[derive(Clone, Debug)]
+pub struct SharedRaster {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Arc<Vec<u8>>,
 }
 
 /// Composed rasters for the current source, keyed by source identity and requested output.
@@ -268,20 +257,20 @@ type ComposedKey = (MemoryKey, u32, u32, u8);
 const MAX_COMPOSED_MEMO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COMPOSED_MEMO_ENTRIES: usize = 8;
 
-fn composed_memo() -> &'static Mutex<HashMap<ComposedKey, Arc<RgbaImage>>> {
-    static MEMO: OnceLock<Mutex<HashMap<ComposedKey, Arc<RgbaImage>>>> = OnceLock::new();
+fn composed_memo() -> &'static Mutex<HashMap<ComposedKey, SharedRaster>> {
+    static MEMO: OnceLock<Mutex<HashMap<ComposedKey, SharedRaster>>> = OnceLock::new();
     MEMO.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn composed_memo_get(key: &ComposedKey) -> Option<Arc<RgbaImage>> {
+fn composed_memo_get(key: &ComposedKey) -> Option<SharedRaster> {
     let map = composed_memo()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     map.get(key).cloned()
 }
 
-fn composed_memo_put(key: ComposedKey, image: Arc<RgbaImage>) {
-    let bytes = image.pixels.len();
+fn composed_memo_put(key: ComposedKey, raster: SharedRaster) {
+    let bytes = raster.pixels.len();
     if bytes > MAX_COMPOSED_MEMO_BYTES {
         return;
     }
@@ -293,68 +282,47 @@ fn composed_memo_put(key: ComposedKey, image: Arc<RgbaImage>) {
     if held + bytes > MAX_COMPOSED_MEMO_BYTES || map.len() >= MAX_COMPOSED_MEMO_ENTRIES {
         map.clear();
     }
-    map.insert(key, image);
+    map.insert(key, raster);
 }
 
 /// Like [`decode_file_composed_cached_until`], but returns a shared handle. Outputs that request the
 /// same size and fit for an unchanged source borrow one composed raster instead of re-reading it.
+/// The memo and the caller hold the same byte allocation; no pixel copy is made.
 pub fn decode_file_composed_shared_until(
     path: &Path,
     width: u32,
     height: u32,
     fit: WallpaperFit,
     cancelled: &impl Fn() -> bool,
-) -> Result<Arc<RgbaImage>, String> {
+) -> Result<SharedRaster, String> {
     check_cancelled(cancelled)?;
     let meta = fs::metadata(path).ok();
     let source = meta.as_ref().and_then(|meta| source_key(path, meta));
     let key = source.map(|key| (key, width, height, fit_code(fit)));
-    if let Some(image) = key.and_then(|key| composed_memo_get(&key)) {
-        return Ok(image);
+    if let Some(raster) = key.and_then(|key| composed_memo_get(&key)) {
+        return Ok(raster);
     }
     crate::check_size_limits(width, height)?;
-    let image = Arc::new(decode_composed_cached_keyed(
-        path,
-        source.as_ref(),
-        width,
-        height,
-        fit,
-        cancelled,
-    )?);
+    let image = decode_composed_cached_keyed(path, source.as_ref(), width, height, fit, cancelled)?;
+    let raster = SharedRaster {
+        width: image.width,
+        height: image.height,
+        pixels: Arc::new(image.pixels),
+    };
     // A decode the caller has already superseded (a newer request, a solid switch) must not park
     // its output-sized raster in the memo, where it would stay held with nothing showing it.
     if let Some(key) = key
         && !cancelled()
     {
-        composed_memo_put(key, Arc::clone(&image));
+        composed_memo_put(key, raster.clone());
     }
-    Ok(image)
+    Ok(raster)
 }
 
-/// Decodes `path` once per process for an unchanged path, byte length and mtime, returning a
-/// shared handle that every consumer can borrow. Other processes still reuse the on-disk entry
-/// produced by [`decode_file_cached`], so no consumer re-decodes the same pixels.
-pub fn decode_file_shared(path: &Path) -> Result<Arc<RgbaImage>, String> {
-    let meta = fs::metadata(path).ok();
-    let key = meta.as_ref().and_then(|meta| source_key(path, meta));
-    if let Some(image) = key.as_ref().and_then(memory_get) {
-        return Ok(image);
-    }
-    let image = Arc::new(decode_file_cached_keyed(path, key.as_ref(), &|| false)?);
-    if let Some(key) = key {
-        memory_put(key, Arc::clone(&image));
-    }
-    Ok(image)
-}
-
-/// Drops the process-local decoded raster. Call when no consumer needs it, for example when a
-/// solid fill covers the desktop, so the full-resolution buffer is not retained unnecessarily.
+/// Drops the process-local composed rasters. Call when no consumer needs them, for example when a
+/// solid fill covers the desktop, so output-sized buffers are not retained unnecessarily.
 /// The on-disk cache remains valid and the next request produces identical pixels.
 pub fn release_shared_raster() {
-    let mut map = memory()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    map.clear();
     composed_memo()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -370,7 +338,7 @@ fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 /// On-disk entry name for one source identity, hashed from the same snapshot that selects the
-/// in-process handle.
+/// composed memo entry.
 fn entry_for(key: &MemoryKey) -> Option<PathBuf> {
     let mut hash = fnv1a(key.path_hash, &key.len.to_le_bytes());
     hash = fnv1a(hash, &key.mtime_ns.to_le_bytes());
@@ -618,6 +586,15 @@ mod tests {
         fs::write(&entry, &bytes).unwrap();
         assert!(read_entry(&entry).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn composed_decode_refuses_an_over_budget_target_before_any_io() {
+        // The source does not exist: only the size gate, which runs first, can produce this message.
+        let missing = Path::new("/nonexistent/flamewm-composed-budget.png");
+        let error = decode_file_composed_cached(missing, 20_000, 20_000, WallpaperFit::Fill)
+            .expect_err("a 400 MP target is over the decode budget");
+        assert!(error.contains("pixel decode budget"), "{error}");
     }
 
     #[test]

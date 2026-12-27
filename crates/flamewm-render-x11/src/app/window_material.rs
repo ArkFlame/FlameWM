@@ -1,6 +1,5 @@
 //! X11 properties connecting app window materials to the owning compositor.
 
-use std::ffi::CString;
 use std::os::raw::{c_int, c_long, c_uchar, c_ulong};
 use std::ptr;
 
@@ -10,7 +9,6 @@ const CARDINAL: c_ulong = 6;
 const PROP_MODE_REPLACE: c_int = 0;
 
 unsafe extern "C" {
-    fn XInternAtom(display: *mut Display, name: *const i8, only_if_exists: c_int) -> Atom;
     fn XGetWindowProperty(
         display: *mut Display,
         window: Window,
@@ -50,11 +48,7 @@ pub(crate) fn compositor_backdrop_flag(words: &[u32]) -> bool {
 /// # Safety
 /// `display` must be live and `root` must belong to it.
 pub(crate) unsafe fn read_compositor_backdrop(display: *mut Display, root: Window) -> bool {
-    let Ok(name) = CString::new("_FLAMEWM_COMPOSITOR_BACKDROP") else {
-        return false;
-    };
-    // SAFETY: the X display is live for this constructor call.
-    let property = unsafe { XInternAtom(display, name.as_ptr(), 1) };
+    let property = crate::app::intern_cached(display, "_FLAMEWM_COMPOSITOR_BACKDROP", true);
     if property == 0 {
         return false;
     }
@@ -119,11 +113,7 @@ pub(crate) unsafe fn publish_window_material(
     if *previous == next {
         return;
     }
-    let Ok(name) = CString::new("_FLAMEWM_WINDOW_MATERIAL") else {
-        return;
-    };
-    // SAFETY: the X display is live for this app.
-    let property = unsafe { XInternAtom(display, name.as_ptr(), 0) };
+    let property = crate::app::intern_cached(display, "_FLAMEWM_WINDOW_MATERIAL", false);
     if property == 0 {
         return;
     }

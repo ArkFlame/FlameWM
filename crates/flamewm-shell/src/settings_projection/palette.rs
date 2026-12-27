@@ -19,19 +19,20 @@ pub(super) fn project_palette_tokens(
     ] {
         let _ = document.color_variable(name, rgb(color.0, 255));
     }
-    let _ = flamewm_ui_document::appearance_tokens::project_overlay_tokens(
-        document,
-        flamewm_ui_core::glass::overlays_from_settings(snapshot),
-    );
-    // The taskbar highlight is a third of the menu overlays, like the Windows 11 taskbar.
+    // One overlay and one appearance resolution serve every token below. The taskbar highlight is a
+    // third of the menu overlays, like the Windows 11 taskbar.
     let overlays = flamewm_ui_core::glass::overlays_from_settings(snapshot);
+    let _ = flamewm_ui_document::appearance_tokens::project_overlay_tokens(document, overlays);
     for (name, overlay) in [
         ("--entry-hover", overlays.hover),
         ("--entry-pressed", overlays.pressed),
     ] {
         let _ = document.color_variable(name, rgb(overlay.color.0, overlay.alpha / 3));
     }
-    let appearance = if flamewm_ui_core::glass::appearance_from_settings(snapshot).light {
+    // `appearance_is_light` is the flag `appearance_from_settings` stores in `light`; reading the
+    // single key skips the full appearance (and its cache key compare) for this projection.
+    let light = flamewm_ui_core::glass::appearance_is_light(snapshot);
+    let appearance = if light {
         Appearance::Light
     } else {
         Appearance::Dark
@@ -50,48 +51,21 @@ pub(super) fn project_palette_tokens(
             };
         let _ = document.color_variable(tone.name, rgb(value, alpha));
     }
-    crate::projection::set_start_header_ink(start_header_ink(
-        accent_color(snapshot),
-        flamewm_ui_core::glass::appearance_from_settings(snapshot).light,
-    ));
     Ok(())
 }
 
-/// Start section-letter ink. Dark keeps the accent. Light darkens the accent in 5% steps until it
-/// reaches `BODY_MIN_CONTRAST` on the light Start surface (`--c-1c2740` Light tone).
-pub(super) fn start_header_ink(accent: UiColor, light: bool) -> UiColor {
-    if !light {
-        return accent;
-    }
-    let surface = FIXED_TONES
-        .iter()
-        .find(|tone| tone.name == "--c-1c2740")
-        .map_or(flamewm_skin::palette::Rgb(0x00eb_edee), |tone| {
-            tone.light.color
-        });
-    let channels = |scale: u32| {
-        let scale_channel = |c: u8| u32::from(c) * scale / 100;
-        flamewm_skin::palette::Rgb(
-            (scale_channel(accent.r) << 16)
-                | (scale_channel(accent.g) << 8)
-                | scale_channel(accent.b),
-        )
-    };
-    (0..=100)
-        .rev()
-        .step_by(5)
-        .map(channels)
-        .find(|ink| {
-            flamewm_skin::palette::contrast_ratio(*ink, surface)
-                >= flamewm_skin::palette::BODY_MIN_CONTRAST
-        })
-        .map_or(rgb(0, 0xff), |ink| rgb(ink.0, 0xff))
-}
-
 /// `ui/shell/flamewm.css` accent-derived tokens with the alpha each keeps in its `:root` default.
-pub(super) const ACCENT_TOKEN_ALPHAS: [(&str, u8); 8] = [
+pub(super) const ACCENT_TOKEN_ALPHAS: [(&str, u8); 10] = [
     ("--accent", 0xff),
     ("--accent-soft", ACCENT_SOFT_ALPHA),
+    (
+        "--accent-select",
+        flamewm_ui_core::context_menu::MENU_SELECT_WASH_ALPHA,
+    ),
+    (
+        "--accent-select-edge",
+        flamewm_ui_core::context_menu::MENU_SELECT_EDGE_ALPHA,
+    ),
     ("--accent-strong", 0xdd),
     ("--desktop-hover", 0x26),
     ("--desktop-hover-border", 0x4d),
@@ -106,26 +80,22 @@ pub(super) fn project_accent_tokens(
     snapshot: &SettingsSnapshot,
 ) -> Result<(), String> {
     project_palette_tokens(document, snapshot)?;
+    // One accent resolution feeds every derived token: the hue is shared, only the alpha differs.
+    let accent = accent_color(snapshot);
     for (name, alpha) in ACCENT_TOKEN_ALPHAS {
-        document.color_variable(name, accent_tint(snapshot, alpha))?;
+        document.color_variable(name, accent_tint(accent, alpha))?;
     }
     // Only surfaces that draw a preview/selection outline compile this variable in.
     let _ = document.color_variable(
         "--preview-outline",
         UiColor {
             a: flamewm_ui_core::style::PREVIEW_OUTLINE_ALPHA,
-            ..accent_color(snapshot)
+            ..accent
         },
     );
     // Keyboard focus ring: the live accent hue, opaque at any accentOpacity (an indicator, like the
     // preview outline). Without this the built-in red default stays on every focus-visible border.
-    document.color_variable(
-        "--focus-ring",
-        UiColor {
-            a: 0xff,
-            ..rgb(flamewm_ui_core::accent::accent(snapshot).0, 255)
-        },
-    )?;
+    document.color_variable("--focus-ring", UiColor { a: 0xff, ..accent })?;
     Ok(())
 }
 
@@ -138,9 +108,9 @@ pub(super) fn accent_color(snapshot: &SettingsSnapshot) -> UiColor {
     }
 }
 
-/// Derived accent token: keeps the stylesheet's base alpha, scaled by `accentOpacity`.
-pub(super) fn accent_tint(snapshot: &SettingsSnapshot, base_alpha: u8) -> UiColor {
-    let accent = accent_color(snapshot);
+/// Derived accent token: keeps the stylesheet's base alpha, scaled by `accentOpacity`. `accent` is
+/// the [`accent_color`] of the same snapshot.
+pub(super) fn accent_tint(accent: UiColor, base_alpha: u8) -> UiColor {
     UiColor {
         a: ((u16::from(base_alpha) * u16::from(accent.a)) / 255) as u8,
         ..accent
@@ -161,34 +131,6 @@ pub(super) fn rgb(value: u32, alpha: u8) -> UiColor {
         g: (value >> 8) as u8,
         b: value as u8,
         a: alpha,
-    }
-}
-
-#[cfg(test)]
-mod start_header_tests {
-    use super::*;
-
-    #[test]
-    fn light_header_ink_meets_body_contrast_and_dark_keeps_accent() {
-        let accent = UiColor {
-            a: 0xff,
-            r: 0x3d,
-            g: 0xae,
-            b: 0xe9,
-        };
-        let ink = start_header_ink(accent, true);
-        let surface = flamewm_skin::palette::Rgb(0x00eb_edee);
-        let ratio = flamewm_skin::palette::contrast_ratio(
-            flamewm_skin::palette::Rgb(
-                (u32::from(ink.r) << 16) | (u32::from(ink.g) << 8) | u32::from(ink.b),
-            ),
-            surface,
-        );
-        assert!(
-            ratio >= flamewm_skin::palette::BODY_MIN_CONTRAST,
-            "ratio {ratio}"
-        );
-        assert_eq!(start_header_ink(accent, false), accent);
     }
 }
 

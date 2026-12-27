@@ -209,7 +209,10 @@ pub(super) fn spawn_with_startup(
     // refused) is not retried, so the probe in `set_app_scopes` is what keeps that case rare.
     let spawned = match scoped_command(command) {
         Some(mut scoped) => spawn_reaped_with_id(&mut scoped, startup_id.clone(), window_watch)
-            .or_else(|_| spawn_reaped_with_id(command, startup_id.clone(), window_watch)),
+            .or_else(|error| {
+                eprintln!("flamewm: systemd-run launch failed, starting {name} unscoped: {error}");
+                spawn_reaped_with_id(command, startup_id.clone(), window_watch)
+            }),
         None => spawn_reaped_with_id(command, startup_id.clone(), window_watch),
     };
     match spawned {
@@ -256,13 +259,22 @@ pub(super) fn spawn_reaped_with_id(
     })?;
     let pid = child.id();
     // If the OS refuses the thread, the closure (and the child handle) is dropped
-    // and this child stays unreaped. The application itself did launch.
+    // and this child stays unreaped. The application itself did launch, so the
+    // launch still succeeds; the refusal is logged rather than dropped silently.
     let started = std::time::Instant::now();
-    let _ = std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name(format!("flamewm-reap-{pid}"))
         .spawn(move || {
-            let Ok(status) = child.wait() else {
-                return;
+            let status = match child.wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    // The exit is unknown, so the startup badge is withdrawn now instead of timing out.
+                    eprintln!("flamewm: waiting for launched application {pid} failed: {error}");
+                    if let Some(id) = &startup_id {
+                        cancel_startup_feedback(id);
+                    }
+                    return;
+                }
             };
             let windowless = if status.success() {
                 // Only a GUI launch is judged by its window; a clean exit otherwise means nothing.
@@ -302,7 +314,10 @@ pub(super) fn spawn_reaped_with_id(
                     "",
                 );
             }
-        });
+        })
+    {
+        eprintln!("flamewm: could not start a waiter for application {pid}: {error}");
+    }
     Ok(pid)
 }
 

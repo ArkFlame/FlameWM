@@ -43,11 +43,17 @@ use smithay::reexports::wayland_server::protocol::{
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
 };
+use smithay::utils::{Logical, Rectangle};
+use smithay::wayland::input_method::{
+    InputMethodHandler, InputMethodSeat, PopupSurface as InputPopupSurface,
+};
 use smithay::wayland::security_context::{
     SecurityContext, SecurityContextHandler, SecurityContextListenerSource, SecurityContextState,
 };
+use smithay::wayland::text_input::{TextInputManagerState, TextInputSeat};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::session_lock::session_lock_held;
 use crate::state::ClientState;
 use flamewm_wm_wayland::protocols::security_context::{
     ClientKind, SECURITY_CONTEXT_MANAGER_INTERFACE, SandboxInfo,
@@ -281,8 +287,8 @@ use smithay::wayland::shell::wlr_layer::{
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ShellClient, ToplevelSurface, XDG_POPUP_ROLE, XdgShellHandler,
-    XdgShellState,
+    PopupSurface, PositionerState, ShellClient, ToplevelSurface, XDG_POPUP_ROLE, XDG_TOPLEVEL_ROLE,
+    XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::viewporter::ViewportCachedState;
@@ -408,16 +414,17 @@ impl CompositorHandler for State {
         // The snapshot is the slot of the output the surface sits on (primary when unmapped).
         let shown_on = self.output_name_ref(surface);
         crate::dmabuf::publish_surface_feedback(surface, Some(shown_on));
-        // Preferred buffer transform follows the debounced scanout hint; keep the client's own
-        // buffer scale. Smithay ignores surfaces below version 6 and caches identical state.
+        // The preferred buffer scale is the scale of the output the surface is on, rounded up. It must
+        // not echo the client's own buffer scale: that advertised 1 at 125% and told clients that do not
+        // bind wp_fractional_scale to keep rendering at density 1, which the compositor then upscaled.
+        // The preferred buffer transform follows the debounced scanout hint. Smithay ignores surfaces
+        // below version 6 and caches identical state.
+        let preferred_scale = crate::presentation_scale::buffer_scale(self.surface_scale(surface));
         with_states(surface, |states| {
-            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
-            let scale = attrs.current().buffer_scale;
-            drop(attrs);
             smithay::wayland::compositor::send_surface_state(
                 surface,
                 states,
-                scale,
+                preferred_scale,
                 crate::dmabuf::preferred_transform(),
             );
         });
@@ -441,6 +448,11 @@ impl CompositorHandler for State {
         let resized = reimports_on_resize(before, after);
         if resized {
             self.import_resized_buffer(surface);
+        }
+        // The client's declared minimum size can change on any toplevel commit (`set_min_size` is cached
+        // state). The model needs it so a snapped tile never shrinks below what the client can draw.
+        if role == Some(XDG_TOPLEVEL_ROLE) {
+            self.sync_client_min(surface);
         }
         // Popup bookkeeping only applies to a surface that has the popup role. Both lookups scan
         // every known popup tree, and the common commit (toplevel, cursor, subsurface) is never a
@@ -560,6 +572,24 @@ impl CompositorHandler for State {
 }
 
 impl State {
+    /// Passes the window's declared minimum size to the model. Repaints only when the stored limit
+    /// changed, so a commit that leaves the minimum alone costs one cached lookup and a compare.
+    fn sync_client_min(&mut self, surface: &WlSurface) {
+        let Some(id) = self.window_for_surface_cached(surface) else {
+            return;
+        };
+        self.sync_client_min_for(id);
+    }
+
+    /// Passes the window's current declared minimum (xdg or ICCCM) to the model and repaints when it
+    /// changed. Shared by the toplevel commit path and the `XWayland` `WM_NORMAL_HINTS` path.
+    pub(crate) fn sync_client_min_for(&mut self, id: crate::model::WindowId) {
+        let (min, _) = self.client_size_limits(id);
+        if self.model.set_client_min(id, min) {
+            self.request_redraw();
+        }
+    }
+
     /// Imports a just-resized buffer now, while the renderer is at hand. Nested sessions only:
     /// the DRM path has no renderer in the commit handler and keeps the render-time import.
     fn import_resized_buffer(&mut self, surface: &WlSurface) {
@@ -1308,6 +1338,8 @@ impl XdgShellHandler for State {
             // `None`: no edge bits. Nothing to resize from.
             return;
         };
+        // A maximized window resized from its edge first returns to its restore rect.
+        self.detach_maximized_for_resize(id);
         if let Some(managed) = self.model.get(id).cloned() {
             self.set_focus(Some(id));
             self.begin_pointer_grab(Grab::Resize {
@@ -1405,13 +1437,7 @@ impl XdgShellHandler for State {
         if let Some(id) = self.window_for_surface(surface.wl_surface()) {
             // A popup grab rooted on the window being hidden would keep keyboard focus on a popup
             // nobody can see until an outside click.
-            if self
-                .popup_grab
-                .as_ref()
-                .is_some_and(|grab| &grab.root == surface.wl_surface())
-            {
-                self.dismiss_popup_grab();
-            }
+            self.dismiss_popup_grab_rooted_at(surface.wl_surface());
             self.minimize_window(id);
         }
     }
@@ -1483,13 +1509,7 @@ impl XdgShellHandler for State {
         }
         // A grab rooted on this window has no popup left to hold, and the dead root can never
         // receive the key that would dismiss it: end the chain and restore focus.
-        if self
-            .popup_grab
-            .as_ref()
-            .is_some_and(|grab| grab.root == *surface.wl_surface())
-        {
-            self.dismiss_popup_grab();
-        }
+        self.dismiss_popup_grab_rooted_at(surface.wl_surface());
         if ended_grab {
             self.resolve_pointer_hover();
         }
@@ -1816,13 +1836,7 @@ impl WlrLayerShellHandler for State {
         self.request_redraw();
         // Same rule as a destroyed toplevel: a grab rooted on this layer dies with it, or the
         // keyboard stays pinned inside a popup with no visible UI.
-        if self
-            .popup_grab
-            .as_ref()
-            .is_some_and(|grab| grab.root == *surface.wl_surface())
-        {
-            self.dismiss_popup_grab();
-        }
+        self.dismiss_popup_grab_rooted_at(surface.wl_surface());
     }
 }
 
@@ -1842,6 +1856,7 @@ impl SeatHandler for State {
         set_data_device_focus(&self.display, seat, client.clone());
         set_primary_focus(&self.display, seat, client);
         self.sync_shortcuts_inhibitor(focused.cloned());
+        keep_text_input_out_of_lock(self, seat);
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -2269,6 +2284,104 @@ impl SecurityContextHandler for State {
 }
 
 smithay::delegate_security_context!(State);
+
+/// `zwp_text_input_manager_v3`: the client side of text input, which carries focus and preedit state.
+///
+/// `zwp_input_method_manager_v2` is deliberately not advertised. An input method that takes the keyboard
+/// receives every key through its grab and must pass the keys it does not use on through a virtual keyboard.
+/// The only virtual keyboard is the env-gated one in `input::virtual_input`, so a normal session has no way
+/// for that pass-through to reach applications, and typing would be lost. Re-advertise the input-method
+/// global only together with a pass-through path that a real input method has been seen to use.
+pub(crate) fn init_text_input_protocols(display: &DisplayHandle) {
+    let _text_input = TextInputManagerState::new::<State>(display);
+}
+
+/// Ends text input and any input-method keyboard grab for a session that has just locked. Called by the
+/// lock request after the lock flag is set. Runs outside every keyboard callback, so `unset_grab` is safe.
+pub(crate) fn release_input_methods_for_lock(state: &mut State) {
+    state.seat.text_input().set_focus(None);
+    release_keyboard_grab_for_lock(state);
+}
+
+/// Ends any keyboard grab while the session is locked, so the next key reaches the focused client and not
+/// an input method. Called before each key is forwarded. `KeyboardHandle::unset_grab` takes only smithay's
+/// keyboard mutex, so it is safe outside a keyboard callback. While locked, no grab may take the lock client's
+/// keys, whichever kind it is (an input method's grab is the one this guards against if it is ever advertised).
+pub(crate) fn release_keyboard_grab_for_lock(state: &mut State) {
+    if !session_lock_held() {
+        return;
+    }
+    if let Some(keyboard) = state.seat.get_keyboard()
+        && keyboard.is_grabbed()
+    {
+        keyboard.unset_grab(state);
+    }
+}
+
+/// Keeps text input and the input method out of a locked session, from inside `focus_changed`.
+///
+/// smithay moves text-input focus with keyboard focus, so the lock surface would otherwise be the
+/// focused text input. It is cleared here; the input method stays deactivated because smithay already
+/// deactivated it when the focus moved. An input method that holds the keyboard is released from the
+/// idle loop: `focus_changed` runs inside the keyboard's own lock, and `unset_grab` would deadlock there.
+/// `keyboard_grabbed` locks only the input method's mutex, so it is safe to read here.
+fn keep_text_input_out_of_lock(state: &mut State, seat: &Seat<State>) {
+    if !session_lock_held() {
+        return;
+    }
+    seat.text_input().set_focus(None);
+    if seat.input_method().keyboard_grabbed() {
+        state
+            .loop_handle
+            .insert_idle(release_keyboard_grab_for_lock);
+    }
+}
+
+/// Places an input-method popup just below the text cursor, so it does not cover the text being typed.
+/// The cursor rectangle is relative to the focused surface, which is also the popup's parent.
+fn place_below_cursor(popup: &InputPopupSurface) {
+    let cursor = popup.text_input_rectangle();
+    popup.set_location((cursor.loc.x, cursor.loc.y + cursor.size.h).into());
+}
+
+impl InputMethodHandler for State {
+    fn new_popup(&mut self, surface: InputPopupSurface) {
+        // Tracked in the same popup tree as xdg popups, so the scene walk paints it over its parent.
+        self.popups.cleanup();
+        let root = surface.get_parent().map(|parent| parent.surface.clone());
+        let Some(root) = root else {
+            return;
+        };
+        if !popup_budget_allows(PopupManager::popups_for_surface(&root).count()) {
+            return;
+        }
+        place_below_cursor(&surface);
+        let _ = self.popups.track_popup(PopupKind::InputMethod(surface));
+        self.request_redraw();
+    }
+
+    fn dismiss_popup(&mut self, surface: InputPopupSurface) {
+        let root = surface.get_parent().map(|parent| parent.surface.clone());
+        if let Some(root) = root {
+            let _ = PopupManager::dismiss_popup(&root, &PopupKind::InputMethod(surface));
+        }
+        self.request_redraw();
+    }
+
+    fn popup_repositioned(&mut self, surface: InputPopupSurface) {
+        place_below_cursor(&surface);
+        self.request_redraw();
+    }
+
+    fn parent_geometry(&self, parent: &WlSurface) -> Rectangle<i32, Logical> {
+        self.window_for_surface(parent)
+            .and_then(|id| self.model.get(id))
+            .map(|managed| Rectangle::from_size((managed.rect.w, managed.rect.h).into()))
+            .unwrap_or_default()
+    }
+}
+
+smithay::delegate_text_input_manager!(State);
 
 smithay::delegate_foreign_toplevel_list!(State);
 

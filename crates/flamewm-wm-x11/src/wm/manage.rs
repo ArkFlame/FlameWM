@@ -23,6 +23,39 @@ fn frame_is_above(stack: &[Window], frame: Window, other: Window) -> bool {
 }
 
 #[cfg(test)]
+mod adoption_tests {
+    use super::{adoption_key, desktop_index};
+    use crate::wm::workspace::NET_WM_DESKTOP_ALL;
+
+    #[test]
+    fn desktop_value_names_a_workspace_only_when_this_session_has_it() {
+        assert_eq!(desktop_index(0, 4), Some(0));
+        assert_eq!(desktop_index(3, 4), Some(3));
+        assert_eq!(desktop_index(4, 4), None);
+        assert_eq!(desktop_index(NET_WM_DESKTOP_ALL, 4), None);
+    }
+
+    #[test]
+    fn docks_and_desktops_adopt_before_managed_clients() {
+        let stacking = [10, 20];
+        assert!(adoption_key(false, 900, &stacking) < adoption_key(true, 10, &stacking));
+        // Non-managed windows all tie, so their root order survives a stable sort.
+        assert_eq!(
+            adoption_key(false, 1, &stacking),
+            adoption_key(false, 2, &stacking)
+        );
+    }
+
+    #[test]
+    fn managed_clients_adopt_in_saved_stacking_order_with_unknown_ones_last() {
+        let stacking = [30, 10, 20];
+        let mut windows = vec![10, 99, 20, 30];
+        windows.sort_by_key(|&window| adoption_key(true, window, &stacking));
+        assert_eq!(windows, [30, 10, 20, 99]);
+    }
+}
+
+#[cfg(test)]
 mod fullscreen_dock_tests {
     use super::{Rect, dock_blocked_by_fullscreen, frame_is_above};
 
@@ -51,9 +84,76 @@ mod fullscreen_dock_tests {
     }
 }
 
+/// What the previous window manager left on the root window, read before this instance publishes
+/// anything over it. A restarted WM uses it to put the session back as it was.
+pub(super) struct InheritedSession {
+    /// `_NET_CURRENT_DESKTOP`.
+    current_desktop: Option<u32>,
+    /// `_NET_ACTIVE_WINDOW`, the focused client.
+    active: Option<Window>,
+    /// `_NET_CLIENT_LIST_STACKING`, managed clients bottom to top.
+    stacking: Vec<Window>,
+}
+
+/// Workspace index a client's `_NET_WM_DESKTOP` names. `None` for every desktop (sticky, whose
+/// state comes from `_NET_WM_STATE`) and for an index this session does not have.
+fn desktop_index(value: u32, workspace_count: usize) -> Option<usize> {
+    if value == super::workspace::NET_WM_DESKTOP_ALL {
+        return None;
+    }
+    usize::try_from(value)
+        .ok()
+        .filter(|&desktop| desktop < workspace_count)
+}
+
+/// Adoption sort key. Docks and desktops adopt first, in root order, because the work area that
+/// managed clients are placed into comes from their struts. Managed clients follow the stacking the
+/// previous instance published, bottom to top: each adopted client's new frame is created on top of
+/// the ones before it, so adopting in that order rebuilds the saved stacking.
+fn adoption_key(managed: bool, window: Window, stacking: &[Window]) -> (bool, usize) {
+    if !managed {
+        return (false, 0);
+    }
+    (
+        true,
+        stacking
+            .iter()
+            .position(|&listed| listed == window)
+            .unwrap_or(usize::MAX),
+    )
+}
+
 impl<C: Connection> Wm<'_, C> {
-    pub(super) fn scan_existing(&mut self) -> Result<(), ReplyOrIdError> {
+    /// Reads the root state the previous window manager left behind. Best effort: a property that
+    /// is missing or unreadable keeps its default, as on a first start.
+    pub(super) fn read_inherited_session(&self) -> InheritedSession {
         let root = self.screen().root;
+        InheritedSession {
+            current_desktop: self.read_first_cardinal(root, self.atoms.net_current_desktop),
+            active: self
+                .read_first_cardinal(root, self.atoms.net_active_window)
+                .filter(|&window| window != 0),
+            stacking: self
+                .read_cardinals(root, self.atoms.net_client_list_stacking, 1 << 16)
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn scan_existing(
+        &mut self,
+        inherited: &InheritedSession,
+    ) -> Result<(), ReplyOrIdError> {
+        let root = self.screen().root;
+        // The previous instance's desktop becomes current before any client is placed, so the user
+        // stays on the desktop they were on. Publish it again: publish_desktop_state wrote desktop 0.
+        if let Some(desktop) = inherited
+            .current_desktop
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|&desktop| desktop < self.workspace_count)
+        {
+            self.current_workspace = desktop;
+            self.publish_current_workspace()?;
+        }
         let tree = self.conn.query_tree(root)?.reply()?;
 
         // Pipeline the per-window round trips in sweeps so many managed windows cost a
@@ -65,14 +165,36 @@ impl<C: Connection> Wm<'_, C> {
             if window == self.support_window {
                 continue;
             }
-            attribute_cookies.push((window, self.conn.get_window_attributes(window)?));
+            attribute_cookies.push((
+                window,
+                self.conn.get_window_attributes(window)?,
+                self.conn
+                    .get_property(false, window, self.atoms.wm_state, AtomEnum::ANY, 0, 2)?,
+            ));
         }
+        // A minimized client is iconic. Its old WM left it unmapped, or the server mapped it again
+        // when that WM died and reparented its clients to root. Both are adopted; an iconic one is
+        // then minimized again, so it stays hidden.
+        let mut iconic = std::collections::HashSet::new();
+        // Unmapped adoptions must not count an UnmapNotify that the reparent never sends.
+        let mut unmapped = std::collections::HashSet::new();
         let mut mapped = Vec::with_capacity(attribute_cookies.len());
-        for (window, attributes) in attribute_cookies {
+        for (window, attributes, wm_state) in attribute_cookies {
             let Ok(attributes) = attributes.reply() else {
                 continue;
             };
-            if attributes.map_state != MapState::UNMAPPED {
+            let is_iconic = wm_state
+                .reply()
+                .ok()
+                .and_then(|reply| reply.value32().and_then(|mut values| values.next()))
+                == Some(WM_STATE_ICONIC);
+            if is_iconic {
+                iconic.insert(window);
+            }
+            if attributes.map_state == MapState::UNMAPPED {
+                unmapped.insert(window);
+            }
+            if attributes.map_state != MapState::UNMAPPED || is_iconic {
                 mapped.push((window, attributes.override_redirect));
             }
         }
@@ -162,6 +284,15 @@ impl<C: Connection> Wm<'_, C> {
                 geometry.and_then(|cookie| cookie.reply().ok()),
             ));
         }
+        // Docks and desktops adopt first, in root order (the stable sort keeps it). Managed clients
+        // then follow the stacking the previous instance published, so the restored stacking holds.
+        ready.sort_by_key(|(window, kind, _)| {
+            adoption_key(
+                matches!(kind, WindowKind::Normal | WindowKind::Utility),
+                *window,
+                &inherited.stacking,
+            )
+        });
         // Drain strut replies in the same order as `read_strut`: partial first, then legacy,
         // keeping the first error per window exactly as the serialized version would.
         let mut strut_results = Vec::with_capacity(strut_cookies.len());
@@ -213,7 +344,8 @@ impl<C: Connection> Wm<'_, C> {
                     let Some(geometry) = geometry else {
                         continue;
                     };
-                    self.manage(window, &geometry, true, kind, true)
+                    self.manage(window, &geometry, true, kind, !unmapped.contains(&window))
+                        .and_then(|()| self.restore_adopted_state(window, iconic.contains(&window)))
                 }
             };
             // A client destroyed after the tree query is skipped; the scan keeps going.
@@ -222,6 +354,54 @@ impl<C: Connection> Wm<'_, C> {
                 Err(error) if is_destroyed_window_race(&error) => {}
                 Err(error) => return Err(error),
             }
+        }
+        // Focus last, so the client that had it keeps it when it is still on this desktop and not
+        // minimized. Any other case leaves focus to the normal fallback.
+        if let Some(active) = inherited.active
+            && self
+                .clients
+                .get(&active)
+                .is_some_and(|state| !state.minimized && state.visible_on(self.current_workspace))
+        {
+            self.focus(active)?;
+        }
+        Ok(())
+    }
+
+    /// Puts an adopted client back where the previous instance left it: on its desktop from
+    /// `_NET_WM_DESKTOP`, maximized from `_NET_WM_STATE`, and minimized when its `WM_STATE` is
+    /// iconic. Fullscreen and sticky already applied in `manage`.
+    fn restore_adopted_state(
+        &mut self,
+        window: Window,
+        iconic: bool,
+    ) -> Result<(), ReplyOrIdError> {
+        let desktop = self
+            .read_first_cardinal(window, self.atoms.net_wm_desktop)
+            .and_then(|value| desktop_index(value, self.workspace_count));
+        if let Some(desktop) = desktop
+            && self
+                .clients
+                .get(&window)
+                .is_some_and(|state| state.workspace != desktop)
+        {
+            self.move_to_workspace(window, desktop)?;
+        }
+        let states = self.cached_net_wm_state(window)?;
+        let wants_maximized = states.contains(&self.atoms.net_wm_state_maximized_vert)
+            && states.contains(&self.atoms.net_wm_state_maximized_horz);
+        if wants_maximized
+            && self
+                .clients
+                .get(&window)
+                .is_some_and(|state| state.is_floating() && !state.is_fullscreen())
+        {
+            self.commit_maximize(window)?;
+        }
+        // The same taskbar rule as `minimize`: without the running-window area a minimized client
+        // would have no entry to restore it from.
+        if iconic && crate::live_settings::taskbar_activities() {
+            self.commit_minimize(window)?;
         }
         Ok(())
     }

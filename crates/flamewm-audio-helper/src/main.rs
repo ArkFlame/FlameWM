@@ -8,6 +8,7 @@ mod equalizer;
 mod session;
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -29,12 +30,12 @@ use inotify::{Inotify, WatchMask};
 use equalizer::Equalizer;
 use session::{Backend, READY_WAIT, Requests, serve};
 
-/// Stdout plus the last block actually written. Every publish path (subscription callback,
+/// Stdout plus the last snapshot actually written. Every publish path (subscription callback,
 /// request reconcile, absence record) goes through [`publish`], so comparing against `last` never
 /// reads a stale copy: it compares with what the window manager already received.
 struct Emitter {
     out: io::Stdout,
-    last: Option<String>,
+    last: Option<AudioSnapshot>,
     order: Option<(u64, u64, u64, usize)>,
 }
 
@@ -78,8 +79,10 @@ impl Backend for AudioBackend {
     fn wait_until_ready(&self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         let (lock, wake) = &*self.wake;
-        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
+            // The snapshot is taken with no lock held: the Pulse callback takes `wake`, so calling Pulse
+            // under it could deadlock. The wait is sliced, so a notification sent between the check and
+            // the wait is seen within one slice instead of at the deadline.
             if self.snapshot().availability == ServiceAvailability::Available {
                 return true;
             }
@@ -87,14 +90,16 @@ impl Backend for AudioBackend {
             if now >= deadline {
                 return false;
             }
-            guard = wake
-                .wait_timeout(guard, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = wake
+                .wait_timeout(guard, (deadline - now).min(READY_WAIT_SLICE))
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
 
+/// Longest single wait between readiness checks while the backend is not ready yet.
+const READY_WAIT_SLICE: Duration = Duration::from_millis(50);
 const REQUEST_CAPACITY: usize = 256;
 
 #[derive(Default)]
@@ -175,6 +180,15 @@ impl RequestQueue {
 }
 
 impl Requests for RequestQueue {
+    fn has_pending(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lines
+            .is_empty()
+    }
+
     fn recv_tick(&self, period: Option<Duration>) -> Result<Option<String>, RecvTimeoutError> {
         let deadline = period.map(|period| Instant::now() + period);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -249,23 +263,25 @@ impl Requests for RequestQueue {
     }
 }
 
-/// Writes one snapshot block unless it is byte-identical to the last block written. The bytes on
-/// the wire are unchanged; only repeats are dropped, and the client already dedupes them too.
+/// Writes one snapshot block unless it equals the last snapshot written. A repeat is dropped before
+/// it is encoded, so an unchanged state costs a comparison, not an allocation; the client already
+/// dedupes repeats too.
 fn publish(stdout: &Stdout, snapshot: &AudioSnapshot) {
     // A poisoned lock (a panicked publisher) must not silence every later snapshot: the emitter
     // holds plain data, so recovering the guard is safe.
     let mut emitter = stdout.lock().unwrap_or_else(PoisonError::into_inner);
+    // An equal snapshot has an equal order, so the repeat check can run first.
+    if emitter.last.as_ref() == Some(snapshot) {
+        return;
+    }
     let order = publication_order(snapshot);
     if emitter.order.is_some_and(|last| order < last) {
         return;
     }
     let block = encode_snapshot(snapshot);
-    if emitter.last.as_deref() == Some(block.as_str()) {
-        return;
-    }
     let written = emitter.out.write_all(block.as_bytes()).is_ok();
     if written && emitter.out.flush().is_ok() {
-        emitter.last = Some(block);
+        emitter.last = Some(snapshot.clone());
         emitter.order = Some(order);
     }
 }
@@ -307,30 +323,79 @@ fn publication_order(snapshot: &AudioSnapshot) -> (u64, u64, u64, usize) {
     )
 }
 
+/// Consecutive watch failures (failed reads or failed re-creates) before the watch is abandoned.
+const WATCH_RETRY_LIMIT: u32 = 5;
+const WATCH_RETRY_DELAY: Duration = Duration::from_millis(500);
+
 /// Wakes `requests` whenever the settings file is written or replaced. The shell is the only writer
 /// and does not send a request, so the helper watches the directory instead of polling the file.
 fn watch_settings(path: &Path, requests: Arc<RequestQueue>) -> io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::other("settings path has no directory"));
     };
+    let dir = dir.to_owned();
     let name = name.to_owned();
-    let mut inotify = Inotify::init()?;
+    let inotify = open_settings_watch(&dir)?;
+    thread::spawn(move || run_settings_watch(inotify, &dir, &name, &requests));
+    Ok(())
+}
+
+fn open_settings_watch(dir: &Path) -> io::Result<Inotify> {
+    let inotify = Inotify::init()?;
     inotify.watches().add(
         dir,
         WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::CREATE | WatchMask::DELETE,
     )?;
-    thread::spawn(move || {
-        let mut buffer = [0_u8; 1024];
-        while let Ok(events) = inotify.read_events_blocking(&mut buffer) {
-            if events
-                .into_iter()
-                .any(|event| event.name == Some(name.as_os_str()))
-            {
-                requests.wake();
+    Ok(inotify)
+}
+
+/// Reads directory events until the watch is abandoned. A failed read is logged and the watch is
+/// re-created after a delay. A successful read resets the failure count, but a re-created watch does
+/// not, so a watch that fails at once every time still stops after `WATCH_RETRY_LIMIT` failures.
+/// A re-created watch wakes the requests once, because a write may have landed while it was down.
+fn run_settings_watch(mut inotify: Inotify, dir: &Path, name: &OsStr, requests: &RequestQueue) {
+    let mut buffer = [0_u8; 1024];
+    let mut failures = 0_u32;
+    loop {
+        match inotify.read_events_blocking(&mut buffer) {
+            Ok(events) => {
+                failures = 0;
+                if events.into_iter().any(|event| event.name == Some(name)) {
+                    requests.wake();
+                }
+            }
+            // A signal interrupting the blocking read is not a failed watch: read again.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                failures += 1;
+                eprintln!(
+                    "flamewm-audio-helper: settings watch read failed ({failures}/{WATCH_RETRY_LIMIT}): {error}"
+                );
+                loop {
+                    if failures >= WATCH_RETRY_LIMIT {
+                        eprintln!(
+                            "flamewm-audio-helper: settings watch abandoned; equalizer settings are no longer watched"
+                        );
+                        return;
+                    }
+                    thread::sleep(WATCH_RETRY_DELAY);
+                    match open_settings_watch(dir) {
+                        Ok(fresh) => {
+                            inotify = fresh;
+                            requests.wake();
+                            break;
+                        }
+                        Err(reopen_error) => {
+                            failures += 1;
+                            eprintln!(
+                                "flamewm-audio-helper: settings watch re-create failed ({failures}/{WATCH_RETRY_LIMIT}): {reopen_error}"
+                            );
+                        }
+                    }
+                }
             }
         }
-    });
-    Ok(())
+    }
 }
 
 fn main() -> ExitCode {
@@ -345,7 +410,11 @@ fn main() -> ExitCode {
     let requests = Arc::new(RequestQueue::default());
     let callback_requests = Arc::clone(&requests);
     let settings_path = settings::default_path();
-    let equalizer = Equalizer::new(settings_path.clone());
+    let waker_requests = Arc::clone(&requests);
+    let equalizer = Equalizer::new(
+        settings_path.clone(),
+        Arc::new(move || waker_requests.wake()),
+    );
     let callback_equalizer = Arc::clone(&equalizer);
     let adapter = match PulseAdapter::connect(move |snapshot| {
         {
@@ -472,5 +541,18 @@ mod tests {
         let state = queue.state.lock().unwrap();
         assert_eq!(state.lines.len(), REQUEST_CAPACITY);
         assert_eq!(state.lines.back().unwrap(), "mute sink:1 1 1 1");
+    }
+
+    #[test]
+    fn queue_reports_pending_only_while_requests_wait() {
+        let queue = RequestQueue::default();
+        assert!(!queue.has_pending());
+        assert!(queue.push("volume sink:1 10 1 1".into()));
+        assert!(queue.has_pending());
+        assert_eq!(
+            queue.recv_timeout(Duration::ZERO).unwrap(),
+            "volume sink:1 10 1 1"
+        );
+        assert!(!queue.has_pending());
     }
 }

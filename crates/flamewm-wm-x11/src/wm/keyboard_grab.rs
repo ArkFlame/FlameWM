@@ -48,7 +48,11 @@ impl KeymapCache {
 
     /// Returns the first keysym of `keycode`, as `get_keyboard_mapping(keycode, 1)` did. The
     /// whole range is fetched with one request on first use.
-    fn first_keysym<C: Connection>(&mut self, conn: &C, keycode: u8) -> Result<u32, ReplyError> {
+    pub(super) fn first_keysym<C: Connection>(
+        &mut self,
+        conn: &C,
+        keycode: u8,
+    ) -> Result<u32, ReplyError> {
         if self.table.is_none() {
             let setup = conn.setup();
             let (min, max) = (setup.min_keycode, setup.max_keycode);

@@ -132,6 +132,17 @@ impl SurfaceController {
         blur: u8,
     ) -> Option<Vec<u32>> {
         let root = self.root_geometry();
+        self.desktop_backdrop_in_root(root, rect, opacity, blur)
+    }
+
+    /// `desktop_backdrop` for a caller that already read the root size this show or tick.
+    fn desktop_backdrop_in_root(
+        &mut self,
+        root: (u32, u32),
+        rect: (i32, i32, u32, u32),
+        opacity: u8,
+        blur: u8,
+    ) -> Option<Vec<u32>> {
         let desktop = self.desktop.as_mut()?;
         // SAFETY: the controller owns a live display.
         let now = std::time::Instant::now();
@@ -149,6 +160,21 @@ impl SurfaceController {
             .as_ref()
             .map_or(&[][..], |(_, outputs)| outputs.as_slice());
         Some(desktop.crop(root, outputs, rect, opacity, blur))
+    }
+
+    /// When the desktop layer drops its held wallpaper composition for being idle; `None` while it
+    /// holds none, so the loop sleeps without a periodic wake-up.
+    pub(super) fn desktop_release_deadline(&self) -> Option<std::time::Instant> {
+        self.desktop
+            .as_ref()?
+            .idle_release_deadline(crate::backdrop::DESKTOP_SOURCE_IDLE)
+    }
+
+    /// Drops the desktop composition once it has gone unused for `DESKTOP_SOURCE_IDLE`.
+    pub(super) fn release_idle_desktop(&mut self, now: std::time::Instant) {
+        if let Some(desktop) = self.desktop.as_mut() {
+            desktop.release_idle_source(now, crate::backdrop::DESKTOP_SOURCE_IDLE);
+        }
     }
 
     /// Drops the shared live-composition key so the next `live_backdrop` resends pixels.
@@ -175,13 +201,9 @@ impl SurfaceController {
         let window = self.instance_mut(id)?.app.window;
         let (display, screen) = (self.display, self.screen);
         if self.live_scene.is_none() {
-            // SAFETY: the controller owns a live display.
+            // SAFETY: the controller owns a live display. The scene's root events are a claim on the
+            // shared root mask, so the root watch (`take_root_changed`) keeps its events.
             let scene = unsafe { crate::app::live_backdrop::LiveScene::new(display, screen) };
-            if scene.is_some() {
-                // LiveScene selects SubstructureNotify on the root, which replaces this client's root
-                // mask. Restore the root watch so root child changes still reach `take_root_changed`.
-                self.watch_root_changes();
-            }
             self.live_scene = Some(scene);
         }
         let Some(Some(scene)) = self.live_scene.as_mut() else {
@@ -209,9 +231,10 @@ impl SurfaceController {
     /// are dropped after the upload, so neither buffer outlives this call.
     fn capture_popup_rect(
         &self,
+        root: (u32, u32),
         rect: (i32, i32, u32, u32),
     ) -> Option<crate::backdrop::BackdropCapture> {
-        if !rect_inside_root(rect, self.root_geometry()) {
+        if !rect_inside_root(rect, root) {
             return None;
         }
         // The controller owns a live display and the rect is fully inside the root.
@@ -241,15 +264,22 @@ impl SurfaceController {
         // The root capture is window-inclusive only when nothing is redirected: then the windows
         // beneath are painted on the root. With redirected frames the live composition above is used,
         // so a capture never stands in for the real stack.
+        // One root-size read per show: the capture and the desktop fallback both need it.
+        let mut root = None;
         let capture = if live.is_none() && can_capture_root {
-            self.capture_popup_rect(rect)
+            let size = self.root_geometry();
+            root = Some(size);
+            self.capture_popup_rect(size, rect)
         } else {
             None
         };
         popup_backdrop_words(
             live,
             capture,
-            || self.desktop_backdrop(rect, opacity, blur),
+            || {
+                let size = root.unwrap_or_else(|| self.root_geometry());
+                self.desktop_backdrop_in_root(size, rect, opacity, blur)
+            },
             opacity,
             blur,
         )

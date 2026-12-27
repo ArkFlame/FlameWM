@@ -161,6 +161,17 @@ impl Backend {
         self.output_refresh_hz = hz;
     }
 
+    /// Whether a `Start` for this message could open a stream. It must name a caller, sit on the
+    /// portal object, and pass the lock gate with a consent source wired. Otherwise `answer` or
+    /// `start_session` refuses it before any stream opens, so the output refresh read for it would
+    /// never be used. Read-only: consent is not asked here, and the checks stay in `start_session`.
+    pub fn start_may_open(&self, message: &Message) -> bool {
+        let on_portal = message
+            .path()
+            .is_some_and(|path| on_portal_path(Some(&*path)));
+        message.sender().is_some() && on_portal && !self.lock.locked() && self.consent.is_some()
+    }
+
     /// A backend with a consent source and a stream owner wired in.
     pub fn wired(consent: Box<dyn ConsentSource>, streams: Box<dyn StreamBackend>) -> Self {
         Self {
@@ -194,10 +205,15 @@ impl Backend {
         0
     }
 
-    /// Ends idle sessions (unstarted for `IDLE_TIMEOUT`, or started without a delivered frame for
-    /// that long) and their streams. Runs on every call and whenever `next_expiry` fires in the
-    /// server loop. Returns how many sessions ended.
+    /// Ends idle sessions (unstarted for `IDLE_TIMEOUT`, or started without a delivered frame or a
+    /// connected consumer for that long) and their streams. A started stream with a connected
+    /// consumer is kept alive here, so a static screen (no frames) does not expire it. Runs on
+    /// every call and whenever `next_expiry` fires in the server loop. Returns how many sessions
+    /// ended.
     pub fn sweep(&mut self, now: Instant) -> usize {
+        let streams = &self.streams;
+        self.table
+            .touch_started_where(now, |handle| streams.consumer_connected(handle));
         let ended = self.table.expire_idle(now, session::IDLE_TIMEOUT);
         self.reconcile();
         self.arm_expiry(now);
@@ -1222,7 +1238,9 @@ mod owner_tests {
     #[test]
     fn idle_started_stream_is_torn_down_by_the_sweep() {
         let destroyed = Destroyed::default();
-        let mut backend = wired(Box::new(Grant), &destroyed);
+        // No consumer is connected, so nothing reads the stream and the sweep may end it.
+        let mut backend =
+            wired_with_consumer(Box::new(Grant), &destroyed, Rc::new(Cell::new(false)));
         let session = started(&mut backend, OWNER, "org.example.Idle");
         let later = Instant::now() + session::IDLE_TIMEOUT * 2;
         assert_eq!(backend.sweep(later), 1);
@@ -1231,6 +1249,25 @@ mod owner_tests {
             destroyed.0.borrow().as_slice(),
             std::slice::from_ref(&session)
         );
+    }
+
+    #[test]
+    fn connected_consumer_keeps_an_idle_started_stream_alive() {
+        let destroyed = Destroyed::default();
+        let connected = Rc::new(Cell::new(true));
+        let mut backend = wired_with_consumer(Box::new(Grant), &destroyed, connected.clone());
+        let session = started(&mut backend, OWNER, "org.example.StaticScreen");
+        // A static screen delivers no frame, yet the consumer is still reading: the stream lives.
+        let later = Instant::now() + session::IDLE_TIMEOUT * 2;
+        assert_eq!(backend.sweep(later), 0);
+        assert!(backend.streams.contains(&session));
+        assert!(backend.next_expiry().is_some());
+        // Once the consumer leaves, the idle clock runs from the last sweep that saw it.
+        connected.set(false);
+        let gone = later + session::IDLE_TIMEOUT * 2;
+        assert_eq!(backend.sweep(gone), 1);
+        assert_eq!(backend.streams.len(), 0);
+        assert_eq!(destroyed.0.borrow().as_slice(), [session]);
     }
 
     #[test]
@@ -1258,7 +1295,8 @@ mod owner_tests {
     #[test]
     fn the_armed_deadline_ends_an_idle_started_stream() {
         let destroyed = Destroyed::default();
-        let mut backend = wired(Box::new(Grant), &destroyed);
+        let mut backend =
+            wired_with_consumer(Box::new(Grant), &destroyed, Rc::new(Cell::new(false)));
         let session = started(&mut backend, OWNER, "org.example.Deadline");
         let deadline = backend
             .next_expiry()

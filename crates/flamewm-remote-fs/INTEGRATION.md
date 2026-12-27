@@ -9,7 +9,7 @@ ssh, ls, or cat itself. Nothing here touches UI or WM state.
   (default 4) std threads. Requests are queued; every call returns at once.
 - Parse user input with `Url::parse("sftp://user@host:port/path")`. Schemes: `sftp`, `ssh`, `fish`
   (supported), `smb`, `ftp` (parse only, `Error::UnsupportedProtocol`).
-- Empty path = remote home. `fish://host/~/x` = `~/x`. `Url::join`, `parent`, `file_name` build
+- Empty path = remote home. `fish://host/~/x` = `~/x`. `Url::join` for trusted names, `Url::try_join` for any name typed by the user or taken from a listing (rejects `/`, `.`, `..` and control bytes), `parent`, `file_name` build
   breadcrumbs. `Url::remote_path()` is internal, not for display.
 - Poll replies from the UI loop with `try_recv`/`try_take` (never block the UI thread). `wait()` is
   for workers and tests only.
@@ -25,7 +25,7 @@ ssh, ls, or cat itself. Nothing here touches UI or WM state.
 | Delete | `remove(&url, recursive)` | `Reply<()>`; refuses `/`, home, `.`, `..` |
 | Rename / move | `rename(&from, &to)` | `Reply<()>`; never overwrites (`AlreadyExists`) |
 | Copy to local | `download(&url, &local_path, &cancel)` | `Receiver<TransferEvent>`: `Progress{done,total}`, `Done{bytes}`, `Failed` |
-| Copy to remote | `upload(&local_path, &url, &cancel)` | same events; atomic temp-file rename |
+| Copy to remote | `upload(&local_path, &url, &cancel)` | same events; temp file then no-replace POSIX commit (`ln`, falling back to a noclobber claim plus `mv -f` where hard links are refused; `AlreadyExists` if the target exists, left untouched) |
 | Host trust | `probe_host_key(&url)` then `trust_host_key(&prompt)` | see below |
 | After external change | `invalidate(&url)` | next listing re-fetches |
 
@@ -61,10 +61,27 @@ ssh child within ~25 ms and emits `Failed(Error::Cancelled)`. A cancelled downlo
 - One ControlMaster socket per (user, host, port) under `$XDG_RUNTIME_DIR/flamewm-rfs/` (or the
   temp dir). `ServerAliveInterval=15` and `ServerAliveCountMax=3` detect dead links in about 45 s.
   `ControlPersist=600` keeps the master.
-- Both `sftp` and `fish` run remote `ls -lAn --time-style=+%s`, `cat`, `mv`, `mkdir`, `rm` through
-  the shell. The `sftp` scheme does not use the SFTP subsystem. One round trip per directory, and
-  it works on hosts that disable the subsystem but allow a shell. Remote hosts need POSIX sh and
-  GNU coreutils.
+- Both `sftp` and `fish` run remote `ls`, `cat`, `mv`, `mkdir`, `rm` through the shell. The `sftp`
+  scheme does not use the SFTP subsystem. One round trip per directory, and it works on hosts that
+  disable the subsystem but allow a shell. Remote hosts need POSIX sh.
+- Listing and stat choose their command on the remote, in the same round trip. `ls --version`
+  succeeds only on GNU `ls`: those hosts get the GNU command (`find -printf`/`-xtype`
+  plus `ls --time-style=+%s`). Other hosts (BSD, macOS) get a POSIX branch, run under `sh -c`
+  so zsh cannot abort on an unmatched glob. It lists the symlink-to-directory names with a glob loop
+  (`[ -L ] && [ -d ]`, the same rule as `-xtype d`) and runs `ls -lAn` with no GNU-only flags.
+  Its rows carry `Mon DD HH:MM` dates, so `mtime` is 0 (unknown) and the explorer shows no modified
+  time for those entries. Both shapes go through one row parser. Dashes, quotes and spaces in
+  paths stay single shell words on both branches.
+- Not verified on a real BSD or macOS host (none is available to the repo's tests). The POSIX
+  branch is covered by string tests (`shell.rs`) and parser tests for POSIX rows (`entry.rs`). It
+  uses only POSIX `ls -l -n -A -d --`, the glob loop and the `test` builtin. Open items: a real epoch
+  mtime there would need a per-entry `stat -f %m` (BSD/macOS) or `stat -c %Y` (GNU) call, which is
+  not written; and how BSD `ls` renders non-printable names when its output is piped is unchecked.
+  The upload commit (`shell::commit_atomic`) uses only POSIX utilities (`ln`, `mv -f`, `rm -f`,
+  `chmod`, `set -C`), so it has the same BSD/macOS status.
+- Upload commit residuals: a race between the existence checks and the commit can still let a
+  concurrent writer win, but the commit never replaces a file it did not create. On the hard-link
+  fallback path a cancel between the empty claim and the move can leave a 0-byte `dst`.
 - `FLAMEWM_RFS_SSH` overrides the ssh binary (tests use a shim).
 - Not implemented: smb:// and ftp:// backends (gvfs or FUSE fallback), password auth, SFTP
   subsystem, rename across hosts, resumable transfers, background keepalive thread (ServerAlive

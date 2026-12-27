@@ -287,6 +287,7 @@ fn truncate_profile_log_once(name: &str) {
         .create(true)
         .truncate(true)
         .write(true)
+        .mode(0o600)
         .open(path);
 }
 

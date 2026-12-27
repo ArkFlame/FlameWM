@@ -1015,13 +1015,12 @@ pub fn project_open_category_fill(
         // nothing to light. Returning `Err` would strand the app-layer caller,
         // which stores `painted_start_category` only on `Ok`, retrying the same
         // fill on every projection. Every other paint error still propagates.
-        let accent = crate::projection::task_accent();
-        match document.background(&node, UiColor { a: 0x66, ..accent }) {
+        match document.background(&node, crate::projection::selected_row_wash()) {
             Ok(()) => {}
             Err(error) if is_missing_node_error(&error) => return Ok(()),
             Err(error) => return Err(error),
         }
-        match document.border(&node, UiColor { a: 0x99, ..accent }) {
+        match document.border(&node, crate::projection::selected_row_edge()) {
             Ok(()) => Ok(()),
             Err(error) if is_missing_node_error(&error) => Ok(()),
             Err(error) => Err(error),

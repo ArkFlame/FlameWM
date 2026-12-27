@@ -133,16 +133,22 @@ impl ShellLoop {
         self.sync_bluetooth(runtime)
     }
 
-    /// The oldest prompt gets `Reject`; with no prompt the notice is dismissed.
+    /// The card's prompt gets `Reject`; with no prompt the notice is dismissed. A queue that moved
+    /// on since the card was drawn gets nothing, and the card resyncs to its oldest prompt.
     fn bluetooth_reject(&self) {
         let Some(shared) = self.bluetooth_agent.clone() else {
             return;
         };
         let mut agent = shared.borrow_mut();
-        let id = agent.prompts().next().map(|(id, _)| id);
-        match id {
-            Some(id) => report(agent.decide(id, Decision::Reject)),
-            None => agent.dismiss_notice(),
+        let shown = self.bluetooth_dialog.borrow().shown_prompt();
+        let queued = agent.prompts().next().map(|(id, _)| id);
+        match (answer_target(shown, queued), queued) {
+            (AnswerTarget::Prompt, Some(id)) => report(agent.decide(id, Decision::Reject)),
+            (AnswerTarget::Notice, _) => agent.dismiss_notice(),
+            _ => {
+                self.bluetooth_dialog.borrow_mut().follow(None);
+                return;
+            }
         }
         if matches!(
             self.bluetooth_dialog.borrow().state(),
@@ -154,40 +160,92 @@ impl ShellLoop {
         }
     }
 
-    /// The oldest prompt gets its accept answer, with the typed value when it takes one. An invalid
-    /// value keeps the prompt open with its reason. With no prompt the notice is dismissed.
+    /// The card's prompt gets its accept answer, with the typed value when it takes one. An invalid
+    /// value keeps the prompt open with its reason. With no prompt the notice is dismissed. A queue
+    /// that moved on since the card was drawn gets nothing, and the card resyncs.
     fn bluetooth_accept(&self) {
         let Some(shared) = self.bluetooth_agent.clone() else {
             return;
         };
         let mut agent = shared.borrow_mut();
+        let shown = self.bluetooth_dialog.borrow().shown_prompt();
         let prompt = agent.prompts().next().map(|(id, kind)| (id, kind.clone()));
-        let Some((id, kind)) = prompt else {
-            agent.dismiss_notice();
-            if matches!(
-                self.bluetooth_dialog.borrow().state(),
-                PairingState::Cancelled | PairingState::Failed(_)
-            ) {
-                self.bluetooth_dialog
-                    .borrow_mut()
-                    .set_state(PairingState::Idle);
+        match (
+            answer_target(shown, prompt.as_ref().map(|(id, _)| *id)),
+            prompt,
+        ) {
+            (AnswerTarget::Prompt, Some((id, kind))) => {
+                let decision = self.bluetooth_dialog.borrow_mut().accept(&kind);
+                if let Some(decision) = decision {
+                    report(agent.decide(id, decision));
+                    // The user's own answer is not a cancel: go idle so the next sync closes the
+                    // card instead of reading the emptied queue as "Pairing was cancelled."
+                    self.bluetooth_dialog
+                        .borrow_mut()
+                        .set_state(PairingState::Idle);
+                }
             }
-            return;
-        };
-        let decision = self.bluetooth_dialog.borrow_mut().accept(&kind);
-        if let Some(decision) = decision {
-            report(agent.decide(id, decision));
-            // The user's own answer is not a cancel: go idle so the next sync closes the card
-            // instead of reading the emptied queue as "Pairing was cancelled."
-            self.bluetooth_dialog
-                .borrow_mut()
-                .set_state(PairingState::Idle);
+            (AnswerTarget::Notice, _) => {
+                agent.dismiss_notice();
+                if matches!(
+                    self.bluetooth_dialog.borrow().state(),
+                    PairingState::Cancelled | PairingState::Failed(_)
+                ) {
+                    self.bluetooth_dialog
+                        .borrow_mut()
+                        .set_state(PairingState::Idle);
+                }
+            }
+            _ => self.bluetooth_dialog.borrow_mut().follow(None),
         }
+    }
+}
+
+/// Where a card answer may go. The answer is applied only when the prompt the card drew is still
+/// the oldest one queued; anything else is refused, so an answer never reaches a request the user
+/// did not see.
+#[derive(Debug, PartialEq, Eq)]
+enum AnswerTarget {
+    /// The card drew this prompt and it is still the oldest queued.
+    Prompt,
+    /// The card drew a notice (or nothing) and no prompt is queued.
+    Notice,
+    /// The queue changed since the card was drawn. Nothing is sent.
+    Stale,
+}
+
+/// Pure: `shown` is the prompt the card drew, `queued` the oldest prompt in the agent queue now.
+fn answer_target(shown: Option<u64>, queued: Option<u64>) -> AnswerTarget {
+    match (shown, queued) {
+        (Some(shown), Some(queued)) if shown == queued => AnswerTarget::Prompt,
+        (None, None) => AnswerTarget::Notice,
+        _ => AnswerTarget::Stale,
     }
 }
 
 fn report(result: Result<bool, flamewm_api::FlameError>) {
     if let Err(error) = result {
         flamewm_api::diag_eprintln!("flamewm-shell: bluetooth answer failed: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_goes_only_to_the_prompt_the_card_drew() {
+        assert_eq!(answer_target(Some(7), Some(7)), AnswerTarget::Prompt);
+        // A different device's prompt now heads the queue: the card's answer must not reach it.
+        assert_eq!(answer_target(Some(7), Some(8)), AnswerTarget::Stale);
+        // The prompt the card drew has left the queue (expired or cancelled).
+        assert_eq!(answer_target(Some(7), None), AnswerTarget::Stale);
+        // The card drew a notice and a prompt arrived since.
+        assert_eq!(answer_target(None, Some(8)), AnswerTarget::Stale);
+    }
+
+    #[test]
+    fn a_notice_is_answered_only_when_nothing_is_queued() {
+        assert_eq!(answer_target(None, None), AnswerTarget::Notice);
     }
 }

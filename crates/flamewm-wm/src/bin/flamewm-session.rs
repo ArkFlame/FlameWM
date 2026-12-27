@@ -48,8 +48,8 @@ use flamewm_control_dbus::ControlClient;
 use flamewm_dbus_reactor::BusKind;
 use flamewm_session_core::diagnostics::{
     BlastRadius, CHECK_EXIT_FATAL, FailureCode, FailureRecord, Severity, append_record,
-    check_exit_code, describe_exit, fallback_log_path, fallback_plan, fallback_plan_with_cause,
-    format_report, format_startup_failure, install_panic_hook, session_log_path, unix_seconds_now,
+    check_exit_code, describe_exit, fallback_log_path, fallback_plan_with_cause, format_report,
+    format_startup_failure, install_panic_hook, session_log_path, unix_seconds_now,
 };
 use flamewm_session_core::{
     ChildExit, Keyring, ProcessPlan, ProcessSupervisorPolicy, SessionRole, SupervisorDecision,
@@ -273,6 +273,8 @@ fn main() {
         SESSION_LOG_PREFIX,
         vec![primary_log, fallback.clone()],
     );
+    // Wraps the hooks above: a panic terminates the children before the abort, which skips `stop_all`.
+    supervision::install_child_teardown_on_panic();
     if env::args().nth(1).as_deref() == Some("--check") {
         std::process::exit(run_check());
     }
@@ -466,12 +468,11 @@ fn unexpected_spawn_now_delay() -> u64 {
 
 fn start_wm_or_fallback(
     running: &mut Vec<Running>,
-    role_plans: &mut [ProcessPlan],
+    role_plans: &[ProcessPlan],
     parent: Pid,
     stop_requested: &AtomicBool,
 ) -> Result<(), String> {
     let mut supervisor = ProcessSupervisorPolicy::default();
-    let original = role_plans[0].clone();
     loop {
         check_stop(stop_requested)?;
         let mut child = match spawn(role_plans[0].clone()) {
@@ -488,8 +489,7 @@ fn start_wm_or_fallback(
                 record_failure(&recovery.record);
                 match recovery.decision {
                     SupervisorDecision::GiveUp => {
-                        role_plans[0] = fallback_plan(&original, &log_path_text());
-                        running.push(spawn_replacement(role_plans[0].clone())?);
+                        running.push(fallback_slot(&role_plans[0], "kept failing to start")?);
                         return Ok(());
                     }
                     SupervisorDecision::RestartAfter(delay) => {
@@ -533,8 +533,7 @@ fn start_wm_or_fallback(
                 record_failure(&recovery.record);
                 match recovery.decision {
                     SupervisorDecision::GiveUp => {
-                        role_plans[0] = fallback_plan(&original, &log_path_text());
-                        running.push(spawn_replacement(role_plans[0].clone())?);
+                        running.push(fallback_slot(&role_plans[0], "kept failing to start")?);
                         return Ok(());
                     }
                     SupervisorDecision::RestartAfter(delay) => {
@@ -637,27 +636,32 @@ fn execute() -> Result<(), String> {
     for process in &mut plan.processes {
         clear_kde_session_identity(&mut process.environment);
     }
-    let mut role_plans = plan.processes;
+    let role_plans = plan.processes;
     let mut running: Vec<Running> = Vec::new();
 
     let result = (|| {
         check_stop(&stop_requested)?;
-        start_wm_or_fallback(&mut running, &mut role_plans, parent, &stop_requested)?;
+        start_wm_or_fallback(&mut running, &role_plans, parent, &stop_requested)?;
         // Desktop and shell need only the ready WM, so both are spawned before either one's startup
         // grace is waited out: they share one window instead of paying it back to back.
         let mut awaiting_grace = Vec::with_capacity(2);
         for index in [1, 2] {
             check_stop(&stop_requested)?;
-            let (child, in_grace) = launch_optional(&mut role_plans[index])?;
+            let (child, in_grace) = launch_optional(&role_plans[index])?;
             awaiting_grace.push((index, running.len(), in_grace));
             running.push(child);
         }
         let grace_ends = Instant::now() + STARTUP_GRACE;
+        // Autostart reads only the Desktop role's environment, and a fallback keeps that
+        // environment unchanged, so it can start while the grace window is waited out instead of
+        // after it. A pending stop or a vanished parent still prevents it, as before.
+        check_parent(parent, &stop_requested)?;
+        autostart::run(&home, &role_plans[1].environment);
         for (index, slot, in_grace) in awaiting_grace {
             check_stop(&stop_requested)?;
             if in_grace {
                 settle_optional(
-                    &mut role_plans[index],
+                    &role_plans[index],
                     &mut running[slot],
                     parent,
                     &stop_requested,
@@ -665,9 +669,6 @@ fn execute() -> Result<(), String> {
                 )?;
             }
         }
-        // The Desktop role's environment: the same XDG overlays, keyring and appearance values
-        // that its own children receive.
-        autostart::run(&home, &role_plans[1].environment);
         write_ready_marker();
         // The desktop owns its own frames; the layout watcher only reacts to RandR and lid
         // transitions with the saved layout, so the WM's panels and work areas follow it.

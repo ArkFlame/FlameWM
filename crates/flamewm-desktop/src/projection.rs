@@ -220,6 +220,22 @@ pub use transient::*;
 /// completions apply only on exact [`IconKey`] identity match per slot.
 pub struct ParallelIconService {
     service: IconService,
+    /// Chain of the theme change still waiting on the rebuild thread (see `pending_theme_chain`).
+    pending_chain: Option<(String, Vec<String>)>,
+}
+
+/// Chain for a theme change that is still pending. The UI turn asks again on every tick until the
+/// rebuild lands, and resolving the chain reads the desktop's config files, so the chain built for
+/// `theme` is kept in `pending` and reused. A different theme name resolves afresh.
+fn pending_theme_chain(
+    pending: &mut Option<(String, Vec<String>)>,
+    theme: &str,
+    resolve: impl FnOnce(&str) -> Vec<String>,
+) -> Vec<String> {
+    match pending.take() {
+        Some((name, chain)) if name == theme => chain,
+        _ => resolve(theme),
+    }
 }
 
 impl ParallelIconService {
@@ -230,7 +246,10 @@ impl ParallelIconService {
         let index = std::sync::Arc::clone(base.shared_index());
         let base = std::sync::Arc::new(base);
         let service = IconService::with_index(2, 128, move || base.fork_worker(), index);
-        Self { service }
+        Self {
+            service,
+            pending_chain: None,
+        }
     }
 
     #[must_use]
@@ -257,7 +276,9 @@ impl ParallelIconService {
     /// index. Returns `true` only once the installed index uses that chain, so the caller keeps
     /// retrying each tick until then.
     pub fn apply_icon_theme(&mut self, theme: &str) -> bool {
-        let wanted = flamewm_integrations_linux::icons::theme_chain(Some(theme));
+        let wanted = pending_theme_chain(&mut self.pending_chain, theme, |name| {
+            flamewm_integrations_linux::icons::theme_chain(Some(name))
+        });
         if self.service.shared_index().theme_names == wanted {
             return true;
         }
@@ -266,7 +287,11 @@ impl ParallelIconService {
             self.service.install_theme_index(next);
             THEME_GENERATION.store(self.service.theme_generation(), Ordering::Release);
         }
-        self.service.shared_index().theme_names == wanted
+        let installed = self.service.shared_index().theme_names == wanted;
+        if !installed {
+            self.pending_chain = Some((theme.to_owned(), wanted));
+        }
+        installed
     }
 
     /// UI-thread, non-blocking theme watch. Queues a check on the rebuild

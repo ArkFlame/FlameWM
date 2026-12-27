@@ -46,7 +46,7 @@ pub(crate) fn menu_row_actions(
                 )
             })
         }
-        ContextMenuKind::Taskbar => taskbar_menu()
+        ContextMenuKind::Taskbar => taskbar_menu(snapshot.workspaces.as_ref())
             .iter()
             .map(|row| taskbar_row_action(row.id))
             .collect(),
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn taskbar_rows_dispatch_the_settings_launch_actions() {
         use super::super::helpers::general_settings_launch;
-        let actions: Vec<String> = taskbar_menu()
+        let actions: Vec<String> = taskbar_menu(None)
             .iter()
             .map(|row| taskbar_row_action(row.id))
             .collect();
@@ -271,6 +271,43 @@ mod tests {
         for action in &actions {
             assert!(general_settings_launch(action).is_some(), "{action}");
         }
+    }
+
+    #[test]
+    fn taskbar_keyboard_rows_include_new_workspace_only_when_it_is_offered() {
+        use crate::taskbar::context_menu::TASKBAR_NEW_WORKSPACE_ACTION;
+        use flamewm_api::workspace::WorkspaceSnapshot;
+        let menu = ContextMenuState {
+            kind: ContextMenuKind::Taskbar,
+            revision: 1,
+            output: None,
+            interaction: None,
+            anchor: None,
+        };
+        let with_count = |count: usize| ShellSnapshot {
+            workspaces: Some(WorkspaceSnapshot {
+                revision: 1,
+                count,
+                active_index: 0,
+                last_index: None,
+                occupancy: Vec::new(),
+                names: Vec::new(),
+            }),
+            ..ShellSnapshot::default()
+        };
+        let one = menu_row_actions(Some(&menu), &with_count(1));
+        assert_eq!(
+            one.last().map(String::as_str),
+            Some(TASKBAR_NEW_WORKSPACE_ACTION)
+        );
+        let full = menu_row_actions(
+            Some(&menu),
+            &with_count(flamewm_api::workspace::MAX_WORKSPACES),
+        );
+        assert!(!full
+            .iter()
+            .any(|action| action == TASKBAR_NEW_WORKSPACE_ACTION));
+        assert_eq!(full.len(), 2);
     }
 
     #[test]

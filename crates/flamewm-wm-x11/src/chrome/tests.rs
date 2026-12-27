@@ -76,11 +76,28 @@ fn control_blits_land_on_whole_pixels_centred_in_their_cells() {
 }
 
 #[test]
-fn settings_color_rejects_sign_and_prefix_forms() {
-    assert_eq!(parse_settings_color("#+12345"), None);
-    assert_eq!(parse_settings_color("#-12345"), None);
-    assert_eq!(parse_settings_color("#0x1234"), None);
-    assert_eq!(parse_settings_color("#123456"), Some(Rgb(0x12_3456)));
+fn solid_wallpaper_colour_follows_the_desktop_rule() {
+    use crate::frame::titlebar_backdrop::WallpaperSource;
+    let solid = |color: &str| {
+        let mut snapshot = flamewm_api::settings::SettingsSnapshot::new(1);
+        snapshot.values.insert(
+            "wallpaperMode".into(),
+            flamewm_api::settings::SettingValue::Text("solid".into()),
+        );
+        snapshot.values.insert(
+            "wallpaperColor".into(),
+            flamewm_api::settings::SettingValue::Text(color.into()),
+        );
+        match wallpaper_source_from_settings(&snapshot) {
+            WallpaperSource::Solid(rgb) => rgb,
+            _ => panic!("solid mode must not blur an image"),
+        }
+    };
+    assert_eq!(solid("#123456"), [0x12, 0x34, 0x56]);
+    // Sign, prefix and bare forms are not colours for the desktop, so the default fill applies.
+    for malformed in ["#+12345", "#-12345", "#0x1234", "123456"] {
+        assert_eq!(solid(malformed), [0x23, 0x26, 0x29], "{malformed}");
+    }
 }
 
 #[test]

@@ -21,6 +21,7 @@ use crate::pool::Pool;
 use crate::pool::TIERS;
 use crate::pty::Launch;
 use crate::pty::PtySize;
+use crate::screen::{ScrollbackBudget, TOTAL_BYTE_BUDGET};
 use crate::session::FRAME;
 use crate::session::Session;
 use crate::session::SessionEvent;
@@ -34,12 +35,13 @@ use crate::themes::Palette;
 use crate::themes::Theme;
 use crate::view::RunCache;
 use crate::view::Span;
+use crate::wake_timer::WakeTimer;
 use flamewm_api::settings::SettingsSnapshot;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -93,6 +95,9 @@ pub struct Pane {
     pub selection_text: String,
     /// Scrollback drop count the selection was last checked against. A drop renumbers every absolute line index.
     selection_drops: u64,
+    /// Alternate-screen state the selection was last checked against. Entering or leaving it changes which lines the
+    /// absolute indices name (the alternate grid has no scrollback), so a selection made on the other screen is stale.
+    selection_alt: bool,
     /// Grid size last given to the PTY, so an unchanged layout does not signal the child again.
     size: (usize, usize),
     /// Test seam: pins the prompt check, which otherwise needs a line-editing shell on a live PTY.
@@ -130,6 +135,11 @@ pub struct App {
     pub active: usize,
     /// Window title last handed to the window loop; compared so only a real change is written.
     window_title: String,
+    /// Active tab and its focused pane at the last title probe; a switch in either is a new title source.
+    window_title_focus: Option<(usize, u64)>,
+    /// Set by a key press or by output from the focused pane, the only events that move the foreground job, its
+    /// directory or the program title. Cleared by the probe, so other events read no `/proc`.
+    window_title_due: bool,
     next_id: u64,
     pub cols: usize,
     pub grid_rows: usize,
@@ -138,6 +148,9 @@ pub struct App {
     pub cell_w: f32,
     pub cell_h: f32,
     pub config: TerminalConfig,
+    /// Scrollback memory shared by every open screen. Each screen keeps a fair share of it, and a new screen trims
+    /// the others to theirs.
+    scrollback_budget: Arc<ScrollbackBudget>,
     pub config_path: PathBuf,
     pub store: ThemeStore,
     pub themes: Vec<Theme>,
@@ -205,6 +218,8 @@ pub struct App {
     /// Deadline of the one-shot timer that wakes the loop when a synchronized-output window ends. `None` when none
     /// was started.
     sync_timer_at: Option<Instant>,
+    /// Thread that delivers both one-shot timers above, started by the first arm.
+    wake_timer: WakeTimer,
 }
 
 impl App {
@@ -225,6 +240,8 @@ impl App {
             tabs: Vec::new(),
             active: 0,
             window_title: String::new(),
+            window_title_focus: None,
+            window_title_due: true,
             next_id: 1,
             cols: 80,
             grid_rows: 24,
@@ -232,6 +249,7 @@ impl App {
             cell_w: 1.0,
             cell_h: 1.0,
             config,
+            scrollback_budget: ScrollbackBudget::new(TOTAL_BYTE_BUDGET),
             config_path,
             themes: Vec::new(),
             palette: crate::themes::DEFAULT_PALETTE.clone(),
@@ -276,6 +294,7 @@ impl App {
             last_window_layout: None,
             window_timer_at: None,
             sync_timer_at: None,
+            wake_timer: WakeTimer::default(),
         };
         app.refresh_metrics();
         app.set_window(window.0, window.1);
@@ -400,25 +419,12 @@ impl App {
         if self.window_timer_at.is_some_and(|at| at > now) {
             return true;
         }
-        if !self.spawn_wake_after("flamewm-terminal-resize", wait) {
+        let at = now + wait;
+        if !self.wake_timer.arm(at, &self.wake) {
             return false;
         }
-        self.window_timer_at = Some(now + wait);
+        self.window_timer_at = Some(at);
         true
-    }
-
-    /// Starts a thread that writes the wake byte once `wait` has passed. Returns `false` when no thread could start.
-    fn spawn_wake_after(&self, name: &str, wait: Duration) -> bool {
-        let Ok(mut wake) = self.wake.try_clone() else {
-            return false;
-        };
-        std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                std::thread::sleep(wait);
-                let _ = wake.write_all(&[1]);
-            })
-            .is_ok()
     }
 
     /// Whether the active tab's view is inside a synchronized-output window (DEC private mode 2026) at `now`, so the
@@ -444,8 +450,7 @@ impl App {
         {
             return true;
         }
-        let wait = deadline.saturating_duration_since(now);
-        if !self.spawn_wake_after("flamewm-terminal-sync", wait) {
+        if !self.wake_timer.arm(deadline, &self.wake) {
             return false;
         }
         self.sync_timer_at = Some(deadline);
@@ -477,9 +482,12 @@ impl App {
             launch,
             self.pty_size(cols.max(1), rows.max(1)),
             self.config.scrollback,
+            &self.scrollback_budget,
             self.events.clone(),
             wake,
         )?;
+        // A new screen lowers every share, so trim the open screens to theirs now.
+        self.trim_scrollback_budget();
         Ok(Box::new(Pane {
             session,
             input: LineInput::default(),
@@ -492,10 +500,21 @@ impl App {
             last_click: None,
             selection_text: String::new(),
             selection_drops: 0,
+            selection_alt: false,
             size: (cols.max(1), rows.max(1)),
             #[cfg(test)]
             prompt: None,
         }))
+    }
+
+    /// Trims every open screen to its current share of the scrollback budget. Runs when a screen joins, which lowers
+    /// every share. A screen that leaves only raises the others, so it needs no sweep.
+    fn trim_scrollback_budget(&mut self) {
+        for tab in &mut self.tabs {
+            for pane in tab.root.leaves_mut() {
+                pane.session.screen.trim_scrollback_to_budget();
+            }
+        }
     }
 
     /// Applies output or exit from a reader thread. Returns true when no tabs remain and the window should close.
@@ -519,6 +538,9 @@ impl App {
                     pane.session.consumed(bytes.len());
                     // Hand the buffer back so the reader's next batch reuses it instead of allocating again.
                     pane.session.recycle(bytes);
+                }
+                if self.focused_pane().map(|pane| pane.session.id) == Some(id) {
+                    self.window_title_due = true;
                 }
                 // No pane: the session is already dropped, so its queued-bytes
                 // counter dies with it when the reader thread exits on the

@@ -4,12 +4,11 @@
 //! requires attribution, shown with the Weather toggle in Settings. Check the current
 //! terms before shipping commercially.
 //!
-//! [`CurlFetcher`] runs the system curl binary directly (no shell) with bounded
-//! time and response size. URLs are never logged, and stderr is discarded.
+//! [`CurlFetcher`] runs the system curl binary directly (no shell) through the shared
+//! `flamewm_api::curl_get` helper, with bounded time and response size. URLs are never logged,
+//! and stderr is discarded.
 
-use std::io::Read;
-use std::process::{Command, Stdio};
-
+use flamewm_api::curl_get::{self, GetError};
 use flamewm_weather::weather::{
     DayForecast, HttpGet, WeatherCondition, WeatherError, WeatherLocation, WeatherProvider,
     WeatherSnapshot,
@@ -214,39 +213,29 @@ pub struct CurlFetcher;
 
 impl HttpGet for CurlFetcher {
     fn get(&self, url: &str) -> Result<String, WeatherError> {
-        let mut child = Command::new("curl")
-            .args(["-sS", "--fail", "--max-time", "8", "--connect-timeout", "4"])
-            .args(["--proto", "=https"])
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| WeatherError::Transport)?;
-        let mut buffer = Vec::new();
-        let limit = MAX_RESPONSE_BYTES as u64 + 1;
-        let read = match child.stdout.take() {
-            Some(out) => out.take(limit).read_to_end(&mut buffer).is_ok(),
-            None => false,
-        };
-        if !read || buffer.len() > MAX_RESPONSE_BYTES {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(if read {
-                WeatherError::TooLarge
-            } else {
-                WeatherError::Transport
-            });
-        }
-        if !child.wait().map_err(|_| WeatherError::Transport)?.success() {
+        // Weather is HTTPS-only: the shared helper would also accept `http://`.
+        if !url.starts_with("https://") {
             return Err(WeatherError::Transport);
         }
-        String::from_utf8(buffer).map_err(|_| WeatherError::Parse("not utf-8"))
+        curl_get::get(&curl_get::Request {
+            url,
+            headers: &[],
+            max_time_secs: 8,
+            connect_timeout_secs: Some(4),
+            max_bytes: MAX_RESPONSE_BYTES as u64,
+        })
+        .map_err(|error| match error {
+            GetError::TooLarge => WeatherError::TooLarge,
+            GetError::NotUtf8 => WeatherError::Parse("not utf-8"),
+            GetError::Spawn | GetError::Refused | GetError::Credential | GetError::Transport => {
+                WeatherError::Transport
+            }
+        })
     }
 }
 
 pub(crate) mod json {
-    use super::{WeatherError, MAX_JSON_DEPTH};
+    use super::{MAX_JSON_DEPTH, WeatherError};
 
     #[derive(Debug, Clone, PartialEq)]
     pub enum Json {
@@ -628,8 +617,11 @@ mod tests {
     #[test]
     fn urls_are_built_and_query_is_encoded() {
         let url = forecast_url(&berlin());
-        assert!(url
-            .starts_with("https://api.open-meteo.com/v1/forecast?latitude=52.52&longitude=13.41"));
+        assert!(
+            url.starts_with(
+                "https://api.open-meteo.com/v1/forecast?latitude=52.52&longitude=13.41"
+            )
+        );
         assert!(url.contains("forecast_days=7"));
         assert_eq!(
             search_url("São Paulo"),

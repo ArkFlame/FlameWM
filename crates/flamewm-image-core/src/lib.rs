@@ -234,13 +234,20 @@ pub fn rgba8_alpha_at(pixels: &[u8], width: u32, height: u32, x: u32, y: u32) ->
 pub const MAX_DECODE_PIXELS: u64 = 100_000_000;
 
 pub fn check_size_limits(width: u32, height: u32) -> Result<(), String> {
+    check_size_limits_within(width, height, MAX_DECODE_PIXELS)
+}
+
+/// [`check_size_limits`] against a caller's own pixel budget. The budget is clamped to
+/// [`MAX_DECODE_PIXELS`], so a caller can tighten the shared ceiling but never widen it.
+pub fn check_size_limits_within(width: u32, height: u32, max_pixels: u64) -> Result<(), String> {
     if width == 0 || height == 0 {
         return Err("image dimensions must be non-zero".to_string());
     }
+    let budget = max_pixels.min(MAX_DECODE_PIXELS);
     let pixels = u64::from(width).saturating_mul(u64::from(height));
-    if pixels > MAX_DECODE_PIXELS {
+    if pixels > budget {
         return Err(format!(
-            "image dimensions {width}x{height} exceed the {MAX_DECODE_PIXELS} pixel decode budget"
+            "image dimensions {width}x{height} exceed the {budget} pixel decode budget"
         ));
     }
     (width as usize)

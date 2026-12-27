@@ -5,16 +5,17 @@
 //! set is the user's arrangement and is never overwritten, and events caused by this watcher's
 //! own `xrandr` run compare equal to the key it just handled, so they cannot loop.
 //!
-//! The wait is one blocking `poll` over the session's X connection and the `UPower` bus, with no
-//! timeout: nothing polls. The lid comes from `UPower` `LidIsClosed` alone, the same reader the
-//! window manager uses; only its change signals wake this watcher.
+//! The wait is one blocking `poll` over the session's X connection and the `UPower` bus. It times
+//! out only at the provider's next deadline (a reconnect or a lost reply), never on a fixed tick.
+//! The lid comes from `UPower` `LidIsClosed` alone, the same reader the window manager uses; only
+//! its change signals wake this watcher.
 
 use super::*;
 use flamewm_api::ports::FdEvents;
 use flamewm_integrations_linux::PowerProvider;
 use flamewm_reactor::BorrowedRawFd;
 use flamewm_session_core::display_layout::{self, DisplayQuery, LidState};
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
@@ -86,6 +87,10 @@ fn run() {
             return;
         };
         if !changed {
+            // Due reconnects and lost replies are acted on before the wait arms the next deadline.
+            if let Some(power) = power.as_mut() {
+                power.tick(std::time::Instant::now());
+            }
             match wait_for_wake(&connection, power.as_ref()) {
                 None => return,
                 Some(BusWake::Quiet) => {}
@@ -95,9 +100,13 @@ fn run() {
                         let _ = power.on_ready();
                     }
                 }
-                // A hung-up bus stays readable forever, so it is dropped rather than polled again.
-                // The last lid reading is kept.
-                Some(BusWake::Hangup) => power = None,
+                // A hung-up bus stays readable forever, so the provider drops it to the silent
+                // dormant fd and re-arms its reconnect. The last lid reading is kept.
+                Some(BusWake::Hangup) => {
+                    if let Some(power) = power.as_mut() {
+                        power.drop_bus();
+                    }
+                }
             }
             let Some(after_wait) = drain_randr(&connection) else {
                 return;
@@ -158,8 +167,19 @@ fn wait_for_wake(connection: &RustConnection, power: Option<&PowerProvider>) -> 
     if let Some(fd) = bus_fd.as_ref() {
         fds.push(PollFd::new(fd, bus_flags));
     }
+    // Sleeps until the provider's next deadline; `None` (no bus, or nothing armed) waits for events.
+    // The remaining time is recomputed on each attempt, so an interrupted poll does not restart the
+    // full wait and push a due reconnect or reply timeout further out.
+    let deadline = power.and_then(PowerProvider::next_deadline);
     loop {
-        match poll(&mut fds, None) {
+        let timeout = deadline.map(|at| {
+            let wait = at.saturating_duration_since(std::time::Instant::now());
+            Timespec {
+                tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: wait.subsec_nanos().into(),
+            }
+        });
+        match poll(&mut fds, timeout.as_ref()) {
             Ok(_) => break,
             Err(Errno::INTR) => {}
             Err(_) => return None,

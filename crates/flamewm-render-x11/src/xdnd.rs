@@ -115,7 +115,7 @@ pub fn parse_uri_list(bytes: &[u8]) -> Vec<PathBuf> {
 }
 
 /// Largest accepted drop payload (uri-list, ark service or path), in bytes.
-pub const MAX_DROP_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const MAX_DROP_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 /// Target-side wait for one `XConvertSelection` reply (500 ms stall guard).
 #[cfg(test)]
 pub const SELECTION_TIMEOUT_MS: u64 = 500;

@@ -483,6 +483,21 @@ fn expand_exec_standalone_codes_without_uris_and_percent_literal() {
 }
 
 #[test]
+fn expand_exec_icon_pair_stays_in_place_and_embedded_icon_is_dropped() {
+    let options = ApplicationLaunchOptions::default();
+    // A whole-token %i keeps its position between the neighbouring arguments.
+    assert_eq!(
+        expand_exec("app a %i b", &app_with_icon("example"), &options).unwrap(),
+        vec!["app", "a", "--icon", "example", "b"]
+    );
+    // An embedded %i has no two-argument form: no icon pair, and the surrounding text stays.
+    assert_eq!(
+        expand_exec("app --x=%i", &app_with_icon("example"), &options).unwrap(),
+        vec!["app", "--x="]
+    );
+}
+
+#[test]
 fn terminal_true_entries_are_marked_for_terminal_wrapping() {
     let root = std::env::temp_dir().join(format!("flamewm-term-entry-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();

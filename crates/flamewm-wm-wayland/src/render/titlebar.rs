@@ -198,10 +198,10 @@ fn repaint_feedback_into(
         clipped.x1 = sx1;
         repaint_slot(out, w, h, rounded, None, &clipped, cell, feedback, edge);
     }
-    Some(Rectangle::new(
-        (x0, 0).into(),
-        ((x1 - x0), TITLEBAR_HEIGHT).into(),
-    ))
+    // Device rows: the bar is `h` device pixels tall, which is TITLEBAR_HEIGHT only at scale 1. A
+    // logical height uploads just the top 1/scale of a repainted control, and the rest keeps stale
+    // texels on the GPU until the texture is re-imported.
+    Some(Rectangle::new((x0, 0).into(), ((x1 - x0), h as i32).into()))
 }
 
 impl ChromeBuffer {
@@ -679,12 +679,15 @@ impl Decorations {
         // The buffer is device px; its logical size keeps the output scale from applying twice, and
         // the origin is a whole device pixel so the draw is not sub-pixel resampled.
         let location = super::physical_point(rect.x, rect.y, scale).to_f64();
+        // The source must be named: smithay otherwise takes it from the logical size, which shows only
+        // the top-left 1/scale of the device buffer, magnified, and crops the controls off the bar.
+        let (dw, dh) = device_bar_size(rect.w, scale);
         MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             location,
             &self.parts.get(&window)?.buffer,
             None,
-            None,
+            Some(Rectangle::from_size((dw as f64, dh as f64).into())),
             Some(Size::from((rect.w, TITLEBAR_HEIGHT))),
             Kind::Unspecified,
         )
@@ -859,7 +862,12 @@ impl Decorations {
             Point::from((f64::from(device.loc.x), f64::from(device.loc.y))),
             self.surfaces.get(&key)?,
             None,
-            None,
+            // The whole device buffer: an unset source is taken from the logical size and shows only
+            // the top-left 1/scale of it, magnified (the same fault `element` fixes for the titlebar).
+            Some(Rectangle::<f64, Logical>::from_size(Size::from((
+                f64::from(device.size.w),
+                f64::from(device.size.h),
+            )))),
             // The buffer is device px; without a logical size the output scale applies twice.
             Some(Size::from((rect.w, rect.h))),
             Kind::Unspecified,
@@ -1657,6 +1665,29 @@ mod hover_repaint_tests {
             pressed: None,
         };
         assert_eq!(feedback_damage(rest, minimize, &slots, narrow), None);
+    }
+
+    #[test]
+    fn feedback_damage_spans_the_device_bar_height_at_scale_two() {
+        let _guard = crate::render::GLASS_STATICS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scale = 2.0;
+        let rest = Feedback::default();
+        let hover = Feedback {
+            hover: Some(Button::Close),
+            pressed: None,
+        };
+        let (w, h) = device_bar_size(W, scale);
+        let slots = device_slots(control_slots(W, false), scale);
+        let edge = device_px(chrome_buttons::glyph_edge() as i32, scale) as u32;
+        let mut pixels = chrome_pixels_device(W, true, false, false, rest, "", scale);
+        let damage = repaint_feedback_into(&mut pixels, (w, h), false, rest, hover, &slots, edge)
+            .expect("the close control repaints");
+        // The whole device height: the GPU upload must cover every row the control draws in.
+        assert_eq!(damage.loc.y, 0);
+        assert_eq!(damage.size.h, h as i32);
+        assert_eq!(h, 2 * TITLEBAR_HEIGHT as usize);
     }
 
     #[test]

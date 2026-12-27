@@ -4,8 +4,9 @@
 //! stream every kept entry into a sibling `.partial` file and rename it over the original only on
 //! success. An added name replaces an existing entry of the same top-level name.
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use crate::create::{Walk, count_inputs};
@@ -40,6 +41,17 @@ pub fn add(
     rewrite(archive, &replaced, inputs, cancel, sink)
 }
 
+/// The file an edit rewrites. A symlinked archive resolves to its target, because the publish rename
+/// would otherwise replace the link itself with a regular file. The partial then sits beside the
+/// target, on its filesystem, and a dangling link fails here with nothing touched.
+fn edit_target(archive: &Path) -> Result<PathBuf> {
+    if fs::symlink_metadata(archive)?.file_type().is_symlink() {
+        Ok(fs::canonicalize(archive)?)
+    } else {
+        Ok(archive.to_path_buf())
+    }
+}
+
 fn rewrite(
     archive: &Path,
     removed: &[PathBuf],
@@ -47,10 +59,14 @@ fn rewrite(
     cancel: &CancelToken,
     sink: &mut dyn FnMut(Progress),
 ) -> Result<Summary> {
+    let target = edit_target(archive)?;
+    let archive = target.as_path();
     // Added inputs are sized first (as `collect` did) by a streaming metadata-only walk;
     // no `Vec<Source>` is retained. Pass 2 re-walks them in the same order.
     let added = count_inputs(inputs)?;
     let format = Format::detect(archive)?;
+    // The owner, group and mode the published archive must keep. Read before any write.
+    let original = fs::metadata(archive)?;
 
     // Pass 1: validate every existing name and size the job. Unsafe names abort before any write.
     // Non-7z formats stream through `visit` and keep only the totals, so sizing a rewrite never
@@ -102,6 +118,9 @@ fn rewrite(
     // Unique per invocation: removal only clears a pid/sequence collision with a leftover
     // from a dead process, never a live peer's partial (mirrors `sevenz`).
     let _ = fs::remove_file(&partial);
+    // Created here, so the owner, group and mode are set before any byte is written. The guard
+    // above removes the partial if this fails.
+    let file = create_partial(&partial, &original)?;
     let mut summary = Summary {
         skipped,
         ..Summary::default()
@@ -109,7 +128,7 @@ fn rewrite(
     match write_rewrite(
         format,
         archive,
-        &partial,
+        file,
         removed,
         inputs,
         &mut rep,
@@ -128,7 +147,7 @@ fn rewrite(
             // the same `.partial` removal as the `Err` arm below), then sync
             // the parent directory after rename so the rename itself is
             // durable (best-effort). Mirrors `create_inner` in `create.rs`.
-            match sync_and_rename(&partial, archive) {
+            match sync_and_rename(&partial, archive, true, cancel) {
                 Ok(()) => {
                     // Sync and rename both succeeded above; the partial path
                     // is now the archive, so the guard must not remove it.
@@ -137,7 +156,7 @@ fn rewrite(
                 }
                 Err(err) => {
                     let _ = fs::remove_file(&partial);
-                    Err(err.into())
+                    Err(err)
                 }
             }
         }
@@ -152,16 +171,65 @@ fn is_kept(rel: &Path, removed: &[PathBuf]) -> bool {
     !under_any(rel, removed)
 }
 
+/// Creates the `.partial` with the original's owner, group and mode. It is created with no mode
+/// bits, so nobody can open it while the owner and group are set; the open handle stays writable.
+/// The mode is applied last, so the partial never grants more than the original did. A non-root
+/// caller may give a file away only to itself and only to a group it belongs to, so each part the
+/// kernel refuses keeps the caller's own value instead.
+fn create_partial(partial: &Path, original: &fs::Metadata) -> Result<File> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o0)
+        .open(partial)?;
+    let (uid, gid) = (original.uid(), original.gid());
+    let (owner_kept, group_kept) = match fchown(&file, Some(uid), Some(gid)) {
+        Ok(()) => (true, true),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let group_kept = match fchown(&file, None, Some(gid)) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => false,
+                Err(error) => return Err(error.into()),
+            };
+            (file.metadata()?.uid() == uid, group_kept)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mode = kept_mode(original.mode(), owner_kept, group_kept);
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    Ok(file)
+}
+
+/// The mode a partial takes: the original's, minus what a lost owner or group would make wrong.
+/// Set-id bits go when either is lost, since they would run the file as its new owner. Group bits
+/// go when the group is lost, since they would grant access to a group the original never had.
+/// When the owner is lost, the caller becomes the owner and gets read on its own partial, so the
+/// publish can reopen it to sync. The caller already read the original to edit it, so this grants
+/// nothing new.
+fn kept_mode(mode: u32, owner_kept: bool, group_kept: bool) -> u32 {
+    let mut kept = mode & 0o7777;
+    if !(owner_kept && group_kept) {
+        kept &= !0o6000;
+    }
+    if !group_kept {
+        kept &= !0o070;
+    }
+    if !owner_kept {
+        kept |= 0o400;
+    }
+    kept
+}
+
 fn write_rewrite(
     format: Format,
     archive: &Path,
-    partial: &Path,
+    partial: File,
     removed: &[PathBuf],
     inputs: &[PathBuf],
     rep: &mut Reporter<'_>,
     summary: &mut Summary,
 ) -> Result<()> {
-    let mut writer = Writer::create(format, partial, None)?;
+    let mut writer = Writer::from_file(format, partial, None)?;
     visit(archive, |entry: Entry, data: &mut dyn Read| {
         rep.check()?;
         let Some(rel) = sanitize(&entry.path)? else {
@@ -209,4 +277,71 @@ fn write_rewrite(
     // removes the unfinalized partial on the error path.
     rep.check()?;
     writer.finish()
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use crate::progress::{CancelToken, Progress};
+    use crate::tests::{Scratch, make_zip};
+
+    #[test]
+    fn kept_mode_keeps_set_id_and_group_bits_when_owner_and_group_are_kept() {
+        assert_eq!(kept_mode(0o104_750, true, true), 0o4750);
+    }
+
+    #[test]
+    fn kept_mode_strips_set_id_when_only_the_owner_is_lost() {
+        assert_eq!(kept_mode(0o4750, false, true), 0o750);
+    }
+
+    #[test]
+    fn kept_mode_strips_set_id_and_group_bits_when_only_the_group_is_lost() {
+        assert_eq!(kept_mode(0o6770, true, false), 0o700);
+    }
+
+    #[test]
+    fn kept_mode_gives_a_lost_owner_read_on_its_own_partial() {
+        // Group-readable, owned by someone else: the caller keeps group read and gains owner read.
+        assert_eq!(kept_mode(0o4040, false, true), 0o440);
+    }
+
+    #[test]
+    fn partial_takes_the_original_owner_group_and_mode() {
+        let scratch = Scratch::new("edit-partial-meta");
+        let original = scratch.path().join("orig.zip");
+        fs::write(&original, b"x").expect("original");
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o640)).expect("chmod");
+        let meta = fs::metadata(&original).expect("original metadata");
+        let partial = scratch.path().join(".orig.zip.partial");
+        let file = create_partial(&partial, &meta).expect("partial");
+        let made = file.metadata().expect("partial metadata");
+        assert_eq!(made.mode() & 0o7777, 0o640);
+        assert_eq!((made.uid(), made.gid()), (meta.uid(), meta.gid()));
+    }
+
+    #[test]
+    fn remove_publishes_the_archive_with_its_original_mode_and_owner() {
+        let scratch = Scratch::new("edit-keeps-mode");
+        let archive = scratch.path().join("keep.zip");
+        make_zip(
+            &archive,
+            &[("keep.txt", Some(b"kept")), ("drop.txt", Some(b"dropped"))],
+        );
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o640)).expect("chmod");
+        let before = fs::metadata(&archive).expect("before");
+        let mut sink = |_: Progress| {};
+        remove(
+            &archive,
+            &[PathBuf::from("drop.txt")],
+            &CancelToken::new(),
+            &mut sink,
+        )
+        .expect("remove");
+        let after = fs::metadata(&archive).expect("after");
+        assert_eq!(after.mode() & 0o7777, 0o640);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        // Only the published archive remains: the partial was renamed, not copied beside it.
+        assert_eq!(fs::read_dir(scratch.path()).expect("dir").count(), 1);
+    }
 }

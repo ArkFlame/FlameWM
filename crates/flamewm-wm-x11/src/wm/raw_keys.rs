@@ -393,8 +393,12 @@ impl<C: Connection> Wm<'_, C> {
             .is_some_and(|state| {
                 state.placement.mode == crate::frame::model::PlacementMode::Fullscreen
             });
-        live_settings::hot_corners_enabled()
-            && super::hot_corner::corner_sampling_allowed(fullscreen)
+        let corners = live_settings::hot_corners_enabled()
+            && super::hot_corner::corner_sampling_allowed(fullscreen);
+        // A pointer-edge push owes the same samples, unless a move, resize or fullscreen holds it.
+        let edges =
+            live_settings::pointer_edge_settings().enabled && !self.pointer_edge_suspended();
+        corners || edges
     }
 
     /// Negotiates `XInput` 2.0 and selects raw key press/release on all master devices. A server
@@ -528,6 +532,14 @@ impl<C: Connection> Wm<'_, C> {
             // Raw key records reach the root whatever client holds focus: typing counts as input.
             self.focus_guard
                 .note_user_activity(std::time::Instant::now(), key.time);
+        }
+        // Raw records carry a server time too; it is the newest one for WM_TAKE_FOCUS.
+        self.focus_guard.note_server_time(key.time);
+        // An open keyboard move/resize grab owns every press. The passive path already routes this
+        // press to the grab, so the raw twin must not open the switcher, fire an escape chord or
+        // start the Super tap underneath it. Modifier state above is still tracked.
+        if key.press && self.kbd_grab.is_some() {
+            return Ok(());
         }
         // The raw feed owns the bare Start-bound Super tap: no passive grab reports that key.
         // A bare press looks up its action once here; the action lookup below reuses it when the

@@ -83,7 +83,7 @@ impl LockLoop {
         // an empty tick no longer makes a round trip or hides pending events.
         let pointer = (work.wake && input_wake) || work.safety;
         let pointer = pointer.then(|| self.session.borrow().pointer()).flatten();
-        let batch = std::mem::take(&mut *self.keys.borrow_mut());
+        let mut batch = std::mem::take(&mut *self.keys.borrow_mut());
         let clicks = std::mem::take(&mut *self.clicks.borrow_mut());
         let moved = matches!((pointer, self.last_pointer),
             (Some(current), Some(previous)) if current.moved_or_buttons_changed(&previous));
@@ -107,7 +107,7 @@ impl LockLoop {
         }
         self.power_event(PowerEvent::Tick(elapsed));
         if !consumed {
-            for key in batch.keys {
+            for &key in &batch.keys {
                 self.key(key, now);
             }
             for name in clicks {
@@ -116,6 +116,7 @@ impl LockLoop {
                 }
             }
         }
+        wipe_keys(&mut batch.keys);
         while let Ok(outcome) = self.outcome_rx.try_recv() {
             if self.state.finish(outcome, now) {
                 if self.pending_root_geometry.is_some() {

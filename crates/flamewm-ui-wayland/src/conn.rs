@@ -1,0 +1,63 @@
+//! The connection and the calloop loop that drives the window.
+//!
+//! The loop has two halves. The calloop source only reads the socket, which wakes the loop. The
+//! loop body then dispatches queued events, repaints if the window is dirty, flushes requests, and
+//! blocks again. Event handling therefore never runs inside a socket callback.
+
+use std::time::Duration;
+
+use calloop::generic::Generic;
+use calloop::{EventLoop, Interest, Mode, PostAction};
+use wayland_client::Connection;
+use wayland_client::globals::registry_queue_init;
+
+use crate::window::Client;
+use crate::{PaintFn, WindowError, WindowSpec};
+
+/// Connects, creates the window, and dispatches events until the compositor closes it.
+pub(crate) fn run(spec: WindowSpec, paint: PaintFn) -> Result<(), WindowError> {
+    let connection =
+        Connection::connect_to_env().map_err(|error| WindowError::Connect(error.to_string()))?;
+    let (globals, mut queue) = registry_queue_init::<Client>(&connection)
+        .map_err(|error| WindowError::Connect(error.to_string()))?;
+    let qh = queue.handle();
+    let mut client = Client::new(&globals, &qh, spec, paint)?;
+
+    let mut event_loop: EventLoop<Client> =
+        EventLoop::try_new().map_err(|error| WindowError::Protocol(error.to_string()))?;
+    let socket = Generic::new(connection.clone(), Interest::READ, Mode::Level);
+    event_loop
+        .handle()
+        .insert_source(socket, |_, socket, client: &mut Client| {
+            // A prepared read is cancelled by dropping its guard, so only a real read is kept.
+            if let Some(guard) = socket.prepare_read()
+                && let Err(error) = guard.read()
+                && client.failure.is_none()
+            {
+                client.failure = Some(error.to_string());
+            }
+            Ok(PostAction::Continue)
+        })
+        .map_err(|error| WindowError::Protocol(error.error.to_string()))?;
+
+    // Blocks until the socket is readable: there are no timers in the window yet.
+    let timeout: Option<Duration> = None;
+    loop {
+        queue
+            .dispatch_pending(&mut client)
+            .map_err(|error| WindowError::Protocol(error.to_string()))?;
+        if let Some(message) = client.failure.take() {
+            return Err(WindowError::Protocol(message));
+        }
+        client.window.repaint(&qh)?;
+        if client.exit {
+            return Ok(());
+        }
+        connection
+            .flush()
+            .map_err(|error| WindowError::Protocol(error.to_string()))?;
+        event_loop
+            .dispatch(timeout, &mut client)
+            .map_err(|error| WindowError::Protocol(error.to_string()))?;
+    }
+}

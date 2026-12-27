@@ -467,16 +467,15 @@ fn solve_linear_from(
         let option_alignment = pick(horizontal, options.vertical, options.horizontal);
         let item_alignment = pick(horizontal, item.spec.vertical, item.spec.horizontal);
         let cross_alignment = resolve_alignment(option_alignment, item_alignment);
-        let mut cross_size =
+        // Flex and stretched items fill the cross axis; the rest take their basis. `basis` already
+        // clamps to the cross measure, so one clamp covers both branches.
+        let cross_size =
             if cross_measure.mode == MeasureMode::Flex || cross_alignment == Alignment::Stretch {
                 cross
             } else {
                 basis(item, !horizontal)
             };
-        cross_size = clamp_measure(cross_size, cross_measure);
-        if cross_alignment == Alignment::Stretch {
-            cross_size = clamp_measure(cross, cross_measure);
-        }
+        let cross_size = clamp_measure(cross_size, cross_measure);
         let offset = aligned_offset(cross, cross_size, cross_alignment);
         let cross_at = cross_origin.saturating_add(offset);
         let rect = if horizontal {
@@ -608,6 +607,31 @@ mod tests {
     }
 
     /// Malformed or huge geometry must never panic (debug builds trap i32 overflow).
+    /// A centred content item on the cross axis takes its content width clamped to its own
+    /// measure, then sits centred in the container's cross extent.
+    #[test]
+    fn cross_axis_content_item_is_clamped_then_centred() {
+        let mut item = LayoutItem::content("a");
+        item.spec.width = Measure {
+            mode: MeasureMode::Content,
+            value: 0,
+            minimum: 30,
+            maximum: Some(50),
+        };
+        item.spec.horizontal = Alignment::Center;
+        item.spec.content = Size {
+            width: 80,
+            height: 10,
+        };
+        let stack = Stack {
+            direction: StackDirection::Vertical,
+            items: vec![item],
+        };
+        let result = solve_stack(&stack, Rect::new(0, 0, 100, 100), LayoutOptions::default());
+        assert_eq!(result[0].rect.width, 50);
+        assert_eq!(result[0].rect.x, 25);
+    }
+
     #[test]
     fn huge_grid_inputs_saturate_instead_of_overflowing() {
         let grid = Grid {

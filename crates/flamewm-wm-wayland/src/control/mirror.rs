@@ -288,6 +288,10 @@ fn output_levels(state: &State, outputs: &[OutputSnapshot]) -> Vec<OutputBrightn
         .collect()
 }
 
+/// Minimum gap between two stats of the workspace count file. Matches the output-scale bound, so a
+/// count written by hand lands within this window, and a turn inside it costs no syscall.
+const WORKSPACE_COUNT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
 impl Service {
     /// Refreshes the mirror from `state` and reports whether it changed.
     ///
@@ -385,9 +389,13 @@ impl Service {
     /// The chrome is applied only when `PlatformHost::settings_generation` moved, so an unchanged
     /// turn neither copies the settings map nor re-applies the chrome. The first sync always applies.
     /// The workspace count and the blue-light intensity stay outside the gate: the count is read from
-    /// its own file, and the blue-light schedule follows the time of day on every turn, using the
-    /// config cached by the last applied sync.
-    pub(super) fn sync_chrome_settings(&self, state: &mut State) {
+    /// its own file (throttled, see `persisted_workspace_count`), and the blue-light schedule follows
+    /// the time of day on every turn, using the config cached by the last applied sync.
+    ///
+    /// Returns whether a mirror input may have moved (the chrome was re-applied, or the count or the
+    /// visible workspace changed), so the turn knows whether it owes a closing `sync`.
+    pub(super) fn sync_chrome_settings(&self, state: &mut State) -> bool {
+        let mut changed = false;
         let generation = self.host.borrow().settings_generation();
         if self.settings_sync_key.get() != Some(generation) {
             let snapshot = self.host.borrow().settings_snapshot();
@@ -397,36 +405,25 @@ impl Service {
             self.arm_blue_light_wake(state);
             Self::apply_chrome_settings(state, snapshot);
             self.settings_sync_key.set(Some(generation));
+            changed = true;
         }
         state.zoom_origin = None;
         // The workspace topology is a product decision persisted beside the settings file, and X11
         // already honours it. Adopting it here is what makes the pager's cells match the session
         // instead of a compiled-in default.
-        // The count file is a sibling of settings and is asked for on every turn: stat it first
-        // and only re-read it when the stamp moved (the same change signal the scale uses).
-        let count_path = flamewm_platform::services::workspaces::count_store_path(&settings_path());
-        let count_stamp = std::fs::metadata(&count_path)
-            .and_then(|meta| meta.modified())
-            .ok();
-        let count = match self.workspace_count_cache.get() {
-            Some((cached_stamp, count)) if cached_stamp == count_stamp => count,
-            _ => {
-                let count = self.host.borrow().workspace_count();
-                self.workspace_count_cache.set(Some((count_stamp, count)));
-                count
-            }
-        };
-        if let Some(count) = count {
+        if let Some(count) = self.persisted_workspace_count(state) {
             let before = state.model.workspace_count();
             let moved = state.model.set_count(count);
             // The count is read on every turn: repaint only when it really moved, not for an
             // unchanged file value.
-            if state.model.workspace_count() != before {
+            let count_moved = state.model.workspace_count() != before;
+            if count_moved {
                 state.request_redraw();
             }
             if moved {
                 state.refocus();
             }
+            changed |= count_moved || moved;
         }
         // Blue light filter: the compositor has no DRM gamma ramp through Smithay, so it paints the
         // shared amber veil instead. One comparison per turn keeps this off the paint path.
@@ -440,6 +437,65 @@ impl Service {
                 state.bump_stamp_generation();
                 state.request_redraw();
             }
+        }
+        changed
+    }
+
+    /// The persisted workspace count to apply this turn, re-read only when the file's stamp moved.
+    ///
+    /// The stat runs at most once per `WORKSPACE_COUNT_CHECK_INTERVAL`. A turn inside that window
+    /// applies nothing (`None`) and arms one timer for the window's end, which re-reads the file. The
+    /// window must not re-apply the cached count: a plan applied this turn has already moved the model
+    /// ahead of the last read, and a stale count would pull it back. The first call always stats.
+    fn persisted_workspace_count(&self, state: &State) -> Option<usize> {
+        let now = Instant::now();
+        if let Some(last) = self.workspace_count_checked_at.get() {
+            let since = now.duration_since(last);
+            if since < WORKSPACE_COUNT_CHECK_INTERVAL {
+                self.arm_workspace_count_recheck(state, WORKSPACE_COUNT_CHECK_INTERVAL.checked_sub(since).unwrap());
+                return None;
+            }
+        }
+        self.workspace_count_checked_at.set(Some(now));
+        let stamp = std::fs::metadata(&self.workspace_count_path)
+            .and_then(|meta| meta.modified())
+            .ok();
+        match self.workspace_count_cache.get() {
+            Some((cached_stamp, count)) if cached_stamp == stamp => count,
+            _ => {
+                let count = self.host.borrow().workspace_count();
+                self.workspace_count_cache.set(Some((stamp, count)));
+                count
+            }
+        }
+    }
+
+    /// Arms the single timer that ends the count throttle window. A pending timer is kept, so a burst
+    /// of turns arms at most one. The callback re-runs the chrome sync, which stats the file now that
+    /// the window has ended, and closes the mirror if the count moved.
+    fn arm_workspace_count_recheck(&self, state: &State, remaining: std::time::Duration) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        if self.workspace_count_wake.get().is_some() {
+            return;
+        }
+        let delay = remaining.max(std::time::Duration::from_millis(1));
+        let inserted =
+            state
+                .loop_handle
+                .insert_source(Timer::from_duration(delay), |_, (), state| {
+                    if let Some(service) = state.control.clone() {
+                        service.workspace_count_wake.set(None);
+                        if service.sync_chrome_settings(state) {
+                            service.sync(state);
+                        }
+                    }
+                    TimeoutAction::Drop
+                });
+        match inserted {
+            Ok(token) => self.workspace_count_wake.set(Some(token)),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-wayland: workspace count recheck could not be armed: {error}"
+            ),
         }
     }
 

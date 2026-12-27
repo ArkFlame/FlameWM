@@ -64,7 +64,9 @@ impl ShellLoop {
     }
 
     /// Launcher and Start open: list apps installed since the last read. Gated on XDG application dir
-    /// mtimes (KDE kbuildsycoca precedent), so an unchanged set costs stat calls only. No watcher.
+    /// mtimes (KDE kbuildsycoca precedent), so an unchanged set costs stat calls only. The inotify
+    /// watch (`flamewm_applications::catalog_watch`) may already have published a newer snapshot;
+    /// the revision check below picks that up.
     pub(super) fn refresh_launcher_applications(&mut self) {
         // Catalog discovery runs on a startup worker. Until it lands, the Start snapshot from the
         // session bus already lists the applications, so skip this open instead of parsing every
@@ -72,17 +74,22 @@ impl ShellLoop {
         let Some(catalog) = flamewm_applications::ready_shared_application_catalog() else {
             return;
         };
-        match catalog.refresh_if_dirs_changed(flamewm_applications::cached_application_dirs()) {
-            Ok(delta) if !delta.is_empty() => {
-                let applications =
-                    flamewm_shell::start::with_settings_entry(catalog.current().all());
-                self.start_model.replace_applications(applications);
-            }
-            Ok(_) => {}
-            Err(error) => {
-                flamewm_api::diag_eprintln!("flamewm-shell: launcher app rescan failed: {error:?}");
-            }
+        // The stat-gated rescan runs on the catalog worker, so the open never stats or waits on a
+        // scan. The snapshot it publishes is picked up by the next open through the revision
+        // check below. The inotify watch usually queues the same rescan before the open anyway.
+        flamewm_applications::refresh_installed_applications_in_background();
+        // Read the revision before the snapshot: a publish in between then records an older
+        // revision, and the next open rebuilds rather than missing the change.
+        let revision = catalog.revision();
+        if !flamewm_applications::revision_refetch_needed(
+            self.start_model.catalog_revision(),
+            revision,
+        ) {
+            return;
         }
+        let applications = flamewm_shell::start::with_settings_entry(catalog.current().all());
+        self.start_model.replace_applications(applications);
+        self.start_model.set_catalog_revision(revision);
     }
 
     /// Hides the launcher and releases its popup lease. A no-op when it is closed.

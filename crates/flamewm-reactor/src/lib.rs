@@ -3,7 +3,7 @@
 //! Registered I/O objects are transferred to calloop and are released with the registration; this
 //! crate never duplicates a descriptor. Tokio is deliberately not part of this integration boundary.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::panic::Location;
 use std::rc::Rc;
@@ -28,6 +28,14 @@ pub use child_pipe::ChildPipe;
 pub use timeline::{Easing, Start, Timeline, TransitionId};
 
 /// Readiness flags exposed by the reactor without leaking calloop's source types.
+///
+/// Contract on the Linux backend (calloop 0.14.4 over `polling`): calloop never sets `error`.
+/// `polling` folds EPOLLHUP and EPOLLERR into both directions whatever the registered interest,
+/// so a direction the registration did not ask for can only be a hangup or an error. The reactor
+/// sets `hangup` in that case (see `fd_readiness`). For a read-write registration a hangup cannot
+/// be told apart from real readiness, so the consumer detects it from the I/O itself (a read
+/// returning EOF or an error) or from its connection's own liveness check. A consumer that stops
+/// on `hangup` discards whatever is still unread on that descriptor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FdReadiness {
     pub readable: bool,
@@ -46,15 +54,31 @@ pub enum FdAction {
 }
 
 impl From<Readiness> for FdReadiness {
+    /// Without the registered interest a hangup cannot be recognised, so this only mirrors `error`.
+    /// Sources registered through this crate use `fd_readiness` instead.
     fn from(readiness: Readiness) -> Self {
         Self {
             readable: readiness.readable,
             writable: readiness.writable,
             error: readiness.error,
-            // calloop's epoll backend delivers a peer hangup as plain readability and never sets
-            // `error`; the mapping is kept so any backend that reports errors surfaces both flags.
             hangup: readiness.error,
         }
+    }
+}
+
+/// Readiness of a source registered with `interest`. A direction the registration did not ask for
+/// is reported only for a hangup or an error (see [`FdReadiness`]), so it sets `hangup`. Without
+/// this, a dead peer on a read-only registration is only ever seen as readable, so a caller that
+/// stops on `hangup` never stops and its callback runs on every turn.
+#[must_use]
+fn fd_readiness(readiness: Readiness, interest: Interest) -> FdReadiness {
+    FdReadiness {
+        readable: readiness.readable,
+        writable: readiness.writable,
+        error: readiness.error,
+        hangup: readiness.error
+            || (readiness.readable && !interest.readable)
+            || (readiness.writable && !interest.writable),
     }
 }
 
@@ -75,6 +99,9 @@ pub struct Reactor {
     wake_dirty: Rc<Cell<bool>>,
     /// Cached earliest deadline over all slots; outer `None` means "recompute on next read".
     cached_wake: Option<Option<Instant>>,
+    /// Bus-backed registrations whose interest follows their live state; see
+    /// [`Reactor::register_bus_fd`].
+    bus_fds: BusFds,
 }
 
 /// Shared wake deadline: dispatch never sleeps past it. Owners set it from their tick without
@@ -160,6 +187,122 @@ impl AsRawFd for BorrowedRawFd {
     }
 }
 
+/// Live descriptor state of one bus connection, as its pump reports it.
+///
+/// libdbus enables a connection's write watch only while outgoing data is queued, so `writable` is
+/// set only then. A registration that keeps write interest after the queue drains is level-triggered
+/// and wakes the loop on every turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusFdState {
+    pub fd: RawFd,
+    pub readable: bool,
+    pub writable: bool,
+}
+
+/// Interest for a bus descriptor: read when the bus reads, write only while it has queued output.
+/// A state with neither direction still reads, so the registration is never empty.
+#[must_use]
+pub fn bus_interest(readable: bool, writable: bool) -> Interest {
+    Interest {
+        readable: readable || !writable,
+        writable,
+    }
+}
+
+type BusLive = Box<dyn Fn() -> Option<BusFdState>>;
+type BusCallback = Rc<RefCell<Box<dyn FnMut(i32, FdReadiness) -> FdAction>>>;
+type BusFds = Rc<RefCell<Vec<BusFdEntry>>>;
+
+/// One bus-backed registration the reactor keeps on its live state.
+struct BusFdEntry {
+    live: BusLive,
+    callback: BusCallback,
+    /// Set by the source when its callback returns [`FdAction::Remove`]. calloop has then dropped the
+    /// source, so the entry is only dropped, never re-armed.
+    ended: Rc<Cell<bool>>,
+    /// State the live source was armed with; `None` after a failed re-arm, so the next turn retries.
+    registered: Option<BusFdState>,
+    /// The live source; `None` only while a re-arm is pending.
+    token: Option<RegistrationToken>,
+}
+
+fn bus_callback(callback: impl FnMut(i32, FdReadiness) -> FdAction + 'static) -> BusCallback {
+    let boxed: Box<dyn FnMut(i32, FdReadiness) -> FdAction> = Box::new(callback);
+    Rc::new(RefCell::new(boxed))
+}
+
+fn insert_bus_source(
+    handle: &calloop::LoopHandle<'static, ()>,
+    state: BusFdState,
+    callback: BusCallback,
+    ended: Rc<Cell<bool>>,
+) -> calloop::Result<RegistrationToken> {
+    insert_fd_source(
+        handle,
+        BorrowedRawFd(state.fd),
+        bus_interest(state.readable, state.writable),
+        move |fd, _, readiness| {
+            let action = (*callback.borrow_mut())(fd, readiness);
+            if action == FdAction::Remove {
+                ended.set(true);
+            }
+            action
+        },
+    )
+}
+
+fn push_bus_entry(
+    handle: &calloop::LoopHandle<'static, ()>,
+    registry: &BusFds,
+    initial: BusFdState,
+    live: BusLive,
+    callback: BusCallback,
+) -> calloop::Result<()> {
+    let ended = Rc::new(Cell::new(false));
+    let token = insert_bus_source(handle, initial, Rc::clone(&callback), Rc::clone(&ended))?;
+    registry.borrow_mut().push(BusFdEntry {
+        live,
+        callback,
+        ended,
+        registered: Some(initial),
+        token: Some(token),
+    });
+    Ok(())
+}
+
+/// Re-arms one entry whose live state moved. A failed re-arm leaves the entry unarmed, and the next
+/// turn retries it, so a transient failure cannot silently end the registration.
+fn refresh_bus_entry(handle: &calloop::LoopHandle<'static, ()>, entry: &mut BusFdEntry) {
+    // `None` means the owner is busy or gone this turn: keep the registration, and its callback
+    // decides when it ends.
+    let Some(live) = (entry.live)() else {
+        return;
+    };
+    if entry.registered == Some(live) {
+        return;
+    }
+    if let Some(token) = entry.token.take() {
+        handle.remove(token);
+    }
+    match insert_bus_source(
+        handle,
+        live,
+        Rc::clone(&entry.callback),
+        Rc::clone(&entry.ended),
+    ) {
+        Ok(token) => {
+            entry.token = Some(token);
+            entry.registered = Some(live);
+        }
+        Err(error) => {
+            // Report the first failure only; a persistent one retries each turn without logging.
+            if entry.registered.take().is_some() {
+                eprintln!("flamewm-reactor: bus fd re-registration failed: {error}");
+            }
+        }
+    }
+}
+
 /// Deadline of the next repetition on a fixed cadence anchored at `anchor`.
 ///
 /// Re-arming with `Instant::now() + delay` folds the callback latency into every period, so the
@@ -196,6 +339,7 @@ impl Reactor {
             owned_wakes: Vec::new(),
             wake_dirty,
             cached_wake: None,
+            bus_fds: Rc::new(RefCell::new(Vec::new())),
         })
     }
 
@@ -323,7 +467,47 @@ impl Reactor {
     /// `&mut Reactor` is not reachable (for example a bus attached after startup).
     #[must_use]
     pub fn handle(&self) -> ReactorHandle {
-        ReactorHandle(Rc::downgrade(&self.handle_owner))
+        ReactorHandle {
+            loop_handle: Rc::downgrade(&self.handle_owner),
+            bus_fds: Rc::downgrade(&self.bus_fds),
+        }
+    }
+
+    /// Registers a bus-backed descriptor whose interest follows `live`; see
+    /// [`ReactorHandle::register_bus_fd`].
+    pub fn register_bus_fd<L, C>(
+        &mut self,
+        initial: BusFdState,
+        live: L,
+        callback: C,
+    ) -> calloop::Result<()>
+    where
+        L: Fn() -> Option<BusFdState> + 'static,
+        C: FnMut(i32, FdReadiness) -> FdAction + 'static,
+    {
+        let handle = self.event_loop.handle();
+        push_bus_entry(
+            &handle,
+            &self.bus_fds,
+            initial,
+            Box::new(live),
+            bus_callback(callback),
+        )
+    }
+
+    /// Re-arms every bus-backed registration whose live state moved since it was armed. Runs at the
+    /// start of each dispatch, before the epoll wait, so an outbound message queued between turns
+    /// arms write interest before the loop parks.
+    fn refresh_bus_fds(&mut self) {
+        let handle = self.event_loop.handle();
+        self.bus_fds.borrow_mut().retain_mut(|entry| {
+            // Ended sources are already gone from calloop; only the entry is dropped here.
+            if entry.ended.get() {
+                return false;
+            }
+            refresh_bus_entry(&handle, entry);
+            true
+        });
     }
 
     /// Registers a descriptor without taking ownership. The caller must keep it open until the
@@ -415,14 +599,47 @@ impl Reactor {
 /// even when a retired callback still holds a handle. Registering through an expired
 /// handle returns [`calloop::Error::InvalidToken`] and drops the passed source.
 #[derive(Clone)]
-pub struct ReactorHandle(std::rc::Weak<calloop::LoopHandle<'static, ()>>);
+pub struct ReactorHandle {
+    loop_handle: std::rc::Weak<calloop::LoopHandle<'static, ()>>,
+    /// Weak for the same reason: a registered callback may capture this handle, and a strong
+    /// reference from the registry back through the callback would be a cycle.
+    bus_fds: std::rc::Weak<RefCell<Vec<BusFdEntry>>>,
+}
 
 impl ReactorHandle {
     fn loop_handle(&self) -> calloop::Result<calloop::LoopHandle<'static, ()>> {
-        self.0
+        self.loop_handle
             .upgrade()
             .map(|handle| (*handle).clone())
             .ok_or(calloop::Error::InvalidToken)
+    }
+
+    /// Registers a bus-backed descriptor. `live` reports the descriptor's current state: the reactor
+    /// re-arms the source at the start of each dispatch whenever that state differs from the armed
+    /// one, so write interest exists only while the bus has queued output. `live` runs outside any
+    /// dispatch callback and returns `None` when its owner is busy or gone, which keeps the current
+    /// registration. It must not register or remove bus sources itself. When `live` reports a new
+    /// descriptor or direction, the old source is removed at the next dispatch, so the owner keeps
+    /// the old descriptor open until then.
+    pub fn register_bus_fd<L, C>(
+        &self,
+        initial: BusFdState,
+        live: L,
+        callback: C,
+    ) -> calloop::Result<()>
+    where
+        L: Fn() -> Option<BusFdState> + 'static,
+        C: FnMut(i32, FdReadiness) -> FdAction + 'static,
+    {
+        let handle = self.loop_handle()?;
+        let registry = self.bus_fds.upgrade().ok_or(calloop::Error::InvalidToken)?;
+        push_bus_entry(
+            &handle,
+            &registry,
+            initial,
+            Box::new(live),
+            bus_callback(callback),
+        )
     }
 
     /// Same contract as [`Reactor::register_raw_fd_with_action`].
@@ -478,7 +695,8 @@ impl ReactorHandle {
     }
 
     /// One-shot timer for registration from a dispatch callback. `callback` runs once after
-    /// `delay`. For a timer that must not outlive its owner, check a flag inside `callback`.
+    /// `delay`. Keep the returned token and pass it to [`ReactorHandle::remove`] to cancel the
+    /// timer; a timer that must not outlive its owner can also check a flag inside `callback`.
     pub fn register_timer<C>(
         &self,
         delay: Duration,
@@ -493,6 +711,19 @@ impl ReactorHandle {
                 TimeoutAction::Drop
             })
             .map_err(Into::into)
+    }
+
+    /// Removes a registered source (timer, fd or ping) so it never fires again. Safe to call from
+    /// the source's own callback, and for a token that has already fired or been removed: calloop
+    /// versions its slots, so a stale token is a no-op and never removes a newer source. Does
+    /// nothing once the reactor is dropped, because its sources are gone with it.
+    ///
+    /// Remove an fd source before closing its descriptor. After a close, the removal deletes
+    /// whatever epoll registration now uses that number.
+    pub fn remove(&self, token: RegistrationToken) {
+        if let Ok(handle) = self.loop_handle() {
+            handle.remove(token);
+        }
     }
 }
 
@@ -527,7 +758,7 @@ where
             move |readiness, source, _| {
                 #[allow(unsafe_code)]
                 let source = unsafe { source.get_mut() };
-                let action = callback(fd, source, readiness.into());
+                let action = callback(fd, source, fd_readiness(readiness, interest));
                 Ok(match action {
                     FdAction::Continue => PostAction::Continue,
                     FdAction::Remove => PostAction::Remove,
@@ -634,6 +865,7 @@ impl Reactor {
 
     /// Dispatches pending events, waiting no longer than `timeout` for the next event.
     pub fn dispatch(&mut self, timeout: Option<Duration>) -> calloop::Result<()> {
+        self.refresh_bus_fds();
         let requested = timeout;
         // Only read the clock when an owner actually asked for a deadline; the common idle and
         // event-driven turns then pay no `Instant::now()` before parking in epoll.
@@ -914,6 +1146,46 @@ mod tests {
         assert_eq!(wall_clock_delay_ms(fake.now_epoch_ms(), false), 28_766);
         assert!(fake.now_epoch_ms() % 60_000 != 0);
     }
+
+    #[test]
+    fn hangup_is_a_direction_the_registration_did_not_ask_for() {
+        let ready = |readable, writable, error| Readiness {
+            readable,
+            writable,
+            error,
+        };
+        // Data on a read registration is not a hangup; the same on a write registration is one.
+        assert!(!fd_readiness(ready(true, false, false), Interest::READ).hangup);
+        assert!(fd_readiness(ready(true, false, false), Interest::WRITE).hangup);
+        // Writable on a read registration is a hangup or error; readable on a write one likewise.
+        assert!(fd_readiness(ready(true, true, false), Interest::READ).hangup);
+        assert!(fd_readiness(ready(true, true, false), Interest::WRITE).hangup);
+        assert!(!fd_readiness(ready(false, true, false), Interest::WRITE).hangup);
+        // A read-write registration cannot tell a hangup from real readiness.
+        assert!(!fd_readiness(ready(true, true, false), Interest::BOTH).hangup);
+        // Error always reports a hangup and is passed through.
+        let errored = fd_readiness(ready(false, false, true), Interest::BOTH);
+        assert!(errored.error && errored.hangup);
+    }
+
+    #[test]
+    fn removed_timer_never_fires_and_stale_removal_is_a_noop() {
+        let mut reactor = Reactor::new().expect("reactor");
+        let handle = reactor.handle();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let fired_for_timer = Arc::clone(&fired);
+        let token = handle
+            .register_timer(Duration::ZERO, move || {
+                fired_for_timer.fetch_add(1, Ordering::SeqCst);
+            })
+            .expect("register timer");
+        handle.remove(token);
+        handle.remove(token);
+        reactor
+            .dispatch(Some(Duration::ZERO))
+            .expect("dispatch after cancel");
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[cfg(test)]
@@ -927,5 +1199,46 @@ mod timer_trace_tests {
         assert!(!timer_trace_flag(Some("")));
         assert!(!timer_trace_flag(Some("0")));
         assert!(!timer_trace_flag(Some("true")));
+    }
+}
+
+#[cfg(test)]
+mod bus_fd_tests {
+    use super::{BusFdState, bus_interest};
+
+    #[test]
+    fn bus_interest_writes_only_with_queued_output() {
+        let cases = [
+            ((false, false), (true, false)),
+            ((true, false), (true, false)),
+            ((false, true), (false, true)),
+            ((true, true), (true, true)),
+        ];
+        for ((readable, writable), (want_read, want_write)) in cases {
+            let interest = bus_interest(readable, writable);
+            assert_eq!(
+                (interest.readable, interest.writable),
+                (want_read, want_write),
+                "readable={readable} writable={writable}"
+            );
+        }
+    }
+
+    #[test]
+    fn bus_fd_state_compares_by_fd_and_direction() {
+        let read = BusFdState {
+            fd: 7,
+            readable: true,
+            writable: false,
+        };
+        assert_eq!(read, BusFdState { ..read });
+        assert_ne!(
+            read,
+            BusFdState {
+                writable: true,
+                ..read
+            }
+        );
+        assert_ne!(read, BusFdState { fd: 8, ..read });
     }
 }

@@ -227,27 +227,55 @@ unsafe fn root_cardinals_by_atom(display: *mut Display, atom: Atom, max_words: u
     words
 }
 
-/// What the desktop layer is made of, as the desktop draws it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DesktopSource {
-    Solid([u8; 3]),
-    Image {
-        path: std::path::PathBuf,
-        fit: flamewm_image_core::wallpaper::WallpaperFit,
-    },
-}
-
 /// Flat colour of the layer when the wallpaper cannot be decoded (the desktop's solid default).
 pub(super) const DESKTOP_FALLBACK_RGB: [u8; 3] = [0x23, 0x26, 0x29];
 
+/// Idle time after which [`DesktopLayer::release_idle_source`] drops the composed wallpaper.
+pub const DESKTOP_SOURCE_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Identity of a wallpaper file: byte length, modification time and the device, inode and change
+/// time the decode cache keys on, read from one metadata call.
+type FileStamp = (u64, u128, (u64, u64, i128));
+
+/// What a [`ComposedSource`] was composed from.
+#[derive(Debug)]
+struct ComposedKey {
+    file: FileStamp,
+    fit: flamewm_image_core::wallpaper::WallpaperFit,
+    root: (u32, u32),
+    outputs: Vec<(i32, i32, u32, u32)>,
+}
+
+impl ComposedKey {
+    /// Whether the same file, fit, root and output layout produced this composition.
+    fn matches(&self, other: &Self) -> bool {
+        self.file == other.file
+            && self.fit == other.fit
+            && self.root == other.root
+            && self.outputs == other.outputs
+    }
+}
+
+/// The wallpaper composed over the whole root as the desktop lays it out: the single source every
+/// small-blur crop cuts from. Released when the key changes or it sits unused for
+/// [`DESKTOP_SOURCE_IDLE`].
+#[derive(Debug)]
+struct ComposedSource {
+    key: ComposedKey,
+    image: flamewm_image_core::RgbaImage,
+    used: std::time::Instant,
+}
+
 /// One process's handle on the desktop layer that popups and panels blend over. Blurs that the
-/// canvas stores downscaled share [`desktop_canvas`] (one small canvas, cached on disk); smaller
-/// blurs and unblurred crops are composed per request from the decoded wallpaper and never kept,
-/// so no root-sized full-resolution copy stays resident.
+/// canvas stores downscaled share [`desktop_canvas`] (one small canvas, cached on disk). Smaller
+/// blurs and unblurred crops cut their pixels from one root-sized [`ComposedSource`], held so that
+/// popups and docks do not reread the wallpaper on every request; it is dropped when the wallpaper
+/// or layout changes and after an idle period (see [`DesktopLayer::release_idle_source`]).
 #[derive(Debug)]
 pub struct DesktopLayer {
     source: DesktopSource,
     canvas: Option<(CanvasLayout, Option<BlurredCanvas>)>,
+    composed: Option<ComposedSource>,
     /// Crop buffers reused by every repaint that samples the canvas.
     scratch: CropScratch,
 }
@@ -261,8 +289,35 @@ impl DesktopLayer {
         Self {
             source,
             canvas: None,
+            composed: None,
             scratch: CropScratch::default(),
         }
+    }
+
+    /// Drops the composed wallpaper once it has gone unused for `idle` as of `now`; returns whether
+    /// it did. The next small-blur crop composes it again from the same file.
+    pub fn release_idle_source(
+        &mut self,
+        now: std::time::Instant,
+        idle: std::time::Duration,
+    ) -> bool {
+        let idle_long_enough = self
+            .composed
+            .as_ref()
+            .is_some_and(|held| now.saturating_duration_since(held.used) >= idle);
+        if idle_long_enough {
+            self.composed = None;
+        }
+        idle_long_enough
+    }
+
+    /// When [`Self::release_idle_source`] with `idle` will next drop the composed wallpaper; `None`
+    /// while none is held, so an idle layer asks the loop for no wake-up.
+    #[must_use]
+    pub fn idle_release_deadline(&self, idle: std::time::Duration) -> Option<std::time::Instant> {
+        self.composed
+            .as_ref()
+            .and_then(|held| held.used.checked_add(idle))
     }
 
     #[must_use]
@@ -282,36 +337,50 @@ impl DesktopLayer {
         blur_percent: u8,
     ) -> Vec<u32> {
         let (x, y, width, height) = rect;
-        let flat = |rgb: [u8; 3]| {
-            let word =
-                0xff00_0000 | u32::from(rgb[0]) << 16 | u32::from(rgb[1]) << 8 | u32::from(rgb[2]);
-            vec![word; width as usize * height as usize]
-        };
+        let flat = |rgb: [u8; 3]| vec![opaque_word(rgb); width as usize * height as usize];
         let (path, fit) = match &self.source {
             DesktopSource::Solid(rgb) => return flat(*rgb),
             DesktopSource::Image { path, fit } => (path, *fit),
         };
         let radius = blur_radius_px(opacity_percent, blur_percent);
         if radius < 2.0 * BLUR_DOWNSCALE as f32 {
-            return flamewm_image_core::wallpaper::decode_file(path)
-                .ok()
-                .and_then(|natural| {
-                    flamewm_image_core::wallpaper::compose_outputs_region(
-                        &natural, root, outputs, fit, rect,
-                    )
-                })
-                .map_or_else(
-                    || flat(DESKTOP_FALLBACK_RGB),
-                    |region| {
-                        blurred_argb_words(
-                            width,
-                            height,
-                            region.pixels,
-                            opacity_percent,
-                            blur_percent,
+            let region = if outputs_within_root(root, outputs) {
+                match file_stamp(path) {
+                    Some(file) => {
+                        let key = ComposedKey {
+                            file,
+                            fit,
+                            root,
+                            outputs: outputs.to_vec(),
+                        };
+                        composed_slot(&mut self.composed, key, std::time::Instant::now(), || {
+                            load_composition(path, root, outputs, fit)
+                        })
+                        .and_then(|composed| {
+                            region_from_composition(composed, outputs.is_empty(), rect)
+                        })
+                    }
+                    None => {
+                        self.composed = None;
+                        None
+                    }
+                }
+            } else {
+                // An output reaching past the root paints pixels the root composition lacks, so
+                // those layouts compose the request directly.
+                flamewm_image_core::wallpaper::decode_file(path)
+                    .ok()
+                    .and_then(|natural| {
+                        flamewm_image_core::wallpaper::compose_outputs_region(
+                            &natural, root, outputs, fit, rect,
                         )
-                    },
-                );
+                    })
+                    .map(|region| region.pixels)
+            };
+            return region.map_or_else(
+                || flat(DESKTOP_FALLBACK_RGB),
+                |region| blurred_argb_words(width, height, region, opacity_percent, blur_percent),
+            );
         }
         if self
             .canvas
@@ -343,10 +412,12 @@ impl DesktopLayer {
         out: &mut Vec<u32>,
     ) {
         let (x, y, width, height) = rect;
+        if let DesktopSource::Solid(rgb) = &self.source {
+            fill_flat(out, *rgb, width, height);
+            return;
+        }
         let radius = blur_radius_px(opacity_percent, blur_percent);
-        let canvas_path = !matches!(self.source, DesktopSource::Solid(_))
-            && radius >= 2.0 * BLUR_DOWNSCALE as f32;
-        if !canvas_path {
+        if radius < 2.0 * BLUR_DOWNSCALE as f32 {
             *out = self.crop(root, outputs, rect, opacity_percent, blur_percent);
             return;
         }
@@ -369,32 +440,156 @@ impl DesktopLayer {
             Some(canvas) => {
                 canvas.crop_into_with((x, y), (width, height), out, &mut self.scratch);
             }
-            None => {
-                *out = vec![
-                    0xff00_0000
-                        | u32::from(DESKTOP_FALLBACK_RGB[0]) << 16
-                        | u32::from(DESKTOP_FALLBACK_RGB[1]) << 8
-                        | u32::from(DESKTOP_FALLBACK_RGB[2]);
-                    width as usize * height as usize
-                ];
-            }
+            None => fill_flat(out, DESKTOP_FALLBACK_RGB, width, height),
         }
     }
 }
 
-/// [`desktop_canvas`] for a window backdrop spec, laid out over `outputs`.
+/// Fills `out` with `width` x `height` pixels of `rgb`, keeping its allocation when it is large
+/// enough.
+fn fill_flat(out: &mut Vec<u32>, rgb: [u8; 3], width: u32, height: u32) {
+    out.clear();
+    out.resize(width as usize * height as usize, opaque_word(rgb));
+}
+
+/// Stamp of the wallpaper file at `path`; `None` when its metadata cannot be read.
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime_ns, source_identity(&meta)))
+}
+
+/// The wallpaper decoded and composed over the whole root with the same layout a direct request
+/// would use. `None` when the file cannot be decoded or composed.
+fn load_composition(
+    path: &std::path::Path,
+    root: (u32, u32),
+    outputs: &[(i32, i32, u32, u32)],
+    fit: flamewm_image_core::wallpaper::WallpaperFit,
+) -> Option<flamewm_image_core::RgbaImage> {
+    let natural = flamewm_image_core::wallpaper::decode_file(path).ok()?;
+    flamewm_image_core::wallpaper::compose_outputs_region(
+        &natural,
+        root,
+        outputs,
+        fit,
+        (0, 0, root.0, root.1),
+    )
+}
+
+/// The composition held for `key`, composed with `load` first when the slot holds a different one
+/// or none. The previous composition is released before `load` runs, so two never coexist.
+fn composed_slot(
+    slot: &mut Option<ComposedSource>,
+    key: ComposedKey,
+    now: std::time::Instant,
+    load: impl FnOnce() -> Option<flamewm_image_core::RgbaImage>,
+) -> Option<&flamewm_image_core::RgbaImage> {
+    if slot.as_ref().is_none_or(|held| !held.key.matches(&key)) {
+        *slot = None;
+        let image = load()?;
+        *slot = Some(ComposedSource {
+            key,
+            image,
+            used: now,
+        });
+    }
+    let held = slot.as_mut()?;
+    held.used = now;
+    Some(&held.image)
+}
+
+/// Whether every output lies inside the root, so the root composition holds every pixel an output
+/// paints.
+fn outputs_within_root(root: (u32, u32), outputs: &[(i32, i32, u32, u32)]) -> bool {
+    outputs.iter().all(|&(x, y, w, h)| {
+        x >= 0
+            && y >= 0
+            && i64::from(x) + i64::from(w) <= i64::from(root.0)
+            && i64::from(y) + i64::from(h) <= i64::from(root.1)
+    })
+}
+
+/// The RGBA8 pixels of `rect` cut from the root composition, with the wallpaper background wherever
+/// `rect` extends past the root.
+fn cut_root_region(
+    composed: &flamewm_image_core::RgbaImage,
+    rect: (i32, i32, u32, u32),
+) -> Vec<u8> {
+    let (rx, ry, width, height) = rect;
+    let background = flamewm_image_core::wallpaper::BACKGROUND;
+    let stride = composed.width as usize * 4;
+    // Leading columns of `rect` left of the root, and the end of the columns inside the root.
+    let left = (-i64::from(rx)).clamp(0, i64::from(width)) as usize;
+    let right =
+        (i64::from(composed.width) - i64::from(rx)).clamp(left as i64, i64::from(width)) as usize;
+    let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in 0..i64::from(height) {
+        let y = i64::from(ry) + row;
+        let (inside_from, inside_to) = if (0..i64::from(composed.height)).contains(&y) {
+            (left, right)
+        } else {
+            (0, 0)
+        };
+        for _ in 0..inside_from {
+            out.extend_from_slice(&background);
+        }
+        if inside_to > inside_from {
+            let line = y as usize * stride;
+            let first = (i64::from(rx) + inside_from as i64) as usize;
+            let last = (i64::from(rx) + inside_to as i64) as usize;
+            out.extend_from_slice(&composed.pixels[line + first * 4..line + last * 4]);
+        }
+        for _ in inside_to..width as usize {
+            out.extend_from_slice(&background);
+        }
+    }
+    out
+}
+
+/// The pixels [`DesktopLayer::crop`] blurs for `rect`, cut from the root composition exactly as
+/// composing `rect` directly gives them. `None` where that composition yields no pixels: an empty
+/// rect, or, with no outputs, a rect that extends past the root.
+fn region_from_composition(
+    composed: &flamewm_image_core::RgbaImage,
+    outputs_empty: bool,
+    rect: (i32, i32, u32, u32),
+) -> Option<Vec<u8>> {
+    let (x, y, width, height) = rect;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let inside_root = x >= 0
+        && y >= 0
+        && i64::from(x) + i64::from(width) <= i64::from(composed.width)
+        && i64::from(y) + i64::from(height) <= i64::from(composed.height);
+    (!outputs_empty || inside_root).then(|| cut_root_region(composed, rect))
+}
+
+/// [`desktop_canvas`] for a window backdrop spec, laid out over `outputs`. A solid layer needs no
+/// layout: it is one flat root-sized canvas.
 pub(crate) fn wallpaper_canvas(
     spec: &WindowBackdrop,
     root: (u32, u32),
     outputs: &[(i32, i32, u32, u32)],
 ) -> Result<BlurredCanvas, String> {
-    desktop_canvas(
-        &wallpaper_file(&spec.wallpaper, &spec.packaged_root),
-        flamewm_image_core::wallpaper::parse(&spec.fit),
-        outputs,
-        root,
-        spec.blur_percent,
-    )
+    match &spec.wallpaper {
+        DesktopSource::Solid(rgb) => Ok(solid_canvas(*rgb, root)),
+        DesktopSource::Image { path, fit } => {
+            desktop_canvas(path, *fit, outputs, root, spec.blur_percent)
+        }
+    }
+}
+
+/// Opaque, unblurred canvas of one colour over the whole root. Blur of a uniform colour is that
+/// colour, so the blur is skipped.
+pub(super) fn solid_canvas(rgb: [u8; 3], root: (u32, u32)) -> BlurredCanvas {
+    BlurredCanvas::solid(root.0, root.1, rgb)
 }
 
 #[cfg(test)]
@@ -478,5 +673,227 @@ mod frame_cache_tests {
         assert!(cache.is_desktop_atom(42));
         assert!(!cache.is_desktop_atom(0));
         assert!(!cache.is_desktop_atom(41));
+    }
+}
+
+#[cfg(test)]
+mod composed_source_tests {
+    use super::*;
+    use flamewm_image_core::RgbaImage;
+    use flamewm_image_core::wallpaper::{WallpaperFit, compose_outputs_region};
+    use std::time::{Duration, Instant};
+
+    fn natural(width: u32, height: u32) -> RgbaImage {
+        RgbaImage {
+            width,
+            height,
+            pixels: (0..width * height * 4)
+                .map(|i| (i * 29 % 251) as u8)
+                .collect(),
+        }
+    }
+
+    fn key(len: u64) -> ComposedKey {
+        ComposedKey {
+            file: (len, 1, (2, 3, 4)),
+            fit: WallpaperFit::Fill,
+            root: (64, 48),
+            outputs: Vec::new(),
+        }
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fw-desktop-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// Every rect, layout and fit must cut the same pixels that composing the rect directly gives,
+    /// including rects that reach past the root and outputs that leave root pixels uncovered.
+    #[test]
+    fn cut_matches_composing_each_rect_directly() {
+        let root = (64u32, 48u32);
+        let source = natural(37, 23);
+        let layouts: [&[(i32, i32, u32, u32)]; 3] =
+            [&[], &[(0, 0, 30, 48), (30, 0, 34, 20)], &[(0, 0, 64, 48)]];
+        let fits = [
+            WallpaperFit::Fill,
+            WallpaperFit::Fit,
+            WallpaperFit::Stretch,
+            WallpaperFit::Center,
+            WallpaperFit::Tile,
+        ];
+        let rects = [
+            (0, 0, 64, 48),
+            (-5, -3, 20, 15),
+            (50, 40, 30, 20),
+            (10, 10, 1, 1),
+            (63, 47, 1, 1),
+            (-70, 0, 10, 10),
+            (0, 0, 0, 5),
+            (20, 5, 17, 30),
+            (-3, 20, 70, 5),
+            (60, -10, 9, 60),
+        ];
+        for outputs in layouts {
+            for fit in fits {
+                let composed =
+                    compose_outputs_region(&source, root, outputs, fit, (0, 0, root.0, root.1))
+                        .expect("root composition");
+                for rect in rects {
+                    let direct = compose_outputs_region(&source, root, outputs, fit, rect)
+                        .map(|image| image.pixels);
+                    let cut = region_from_composition(&composed, outputs.is_empty(), rect);
+                    assert_eq!(cut, direct, "outputs {outputs:?} fit {fit:?} rect {rect:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn outputs_must_lie_inside_the_root() {
+        assert!(outputs_within_root((64, 48), &[]));
+        assert!(outputs_within_root((64, 48), &[(0, 0, 64, 48)]));
+        assert!(!outputs_within_root((64, 48), &[(1, 0, 64, 48)]));
+        assert!(!outputs_within_root((64, 48), &[(-1, 0, 10, 10)]));
+        assert!(!outputs_within_root((64, 48), &[(0, 0, 64, 49)]));
+    }
+
+    #[test]
+    fn same_key_reuses_the_held_composition() {
+        let mut slot = None;
+        let now = Instant::now();
+        let loads = std::cell::Cell::new(0);
+        let load = || {
+            loads.set(loads.get() + 1);
+            Some(natural(64, 48))
+        };
+        let first = composed_slot(&mut slot, key(10), now, &load).map(|i| i.pixels.as_ptr());
+        let again = composed_slot(&mut slot, key(10), now, load).map(|i| i.pixels.as_ptr());
+        assert_eq!(loads.get(), 1);
+        assert_eq!(first, again);
+    }
+
+    #[test]
+    fn a_changed_key_releases_the_old_composition_and_composes_again() {
+        let mut slot = None;
+        let now = Instant::now();
+        let loads = std::cell::Cell::new(0);
+        let load = || {
+            loads.set(loads.get() + 1);
+            Some(natural(64, 48))
+        };
+        assert!(composed_slot(&mut slot, key(10), now, &load).is_some());
+        assert!(composed_slot(&mut slot, key(11), now, load).is_some());
+        assert_eq!(loads.get(), 2);
+        assert_eq!(slot.as_ref().map(|held| held.key.file.0), Some(11));
+    }
+
+    #[test]
+    fn a_failed_load_holds_nothing() {
+        let mut slot = None;
+        let now = Instant::now();
+        assert!(composed_slot(&mut slot, key(10), now, || Some(natural(64, 48))).is_some());
+        assert!(composed_slot(&mut slot, key(11), now, || None).is_none());
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn idle_release_waits_for_the_full_idle_period() {
+        let mut layer = DesktopLayer::new(DesktopSource::Solid([0; 3]));
+        let start = Instant::now();
+        let idle = Duration::from_secs(30);
+        layer.composed = Some(ComposedSource {
+            key: key(10),
+            image: natural(64, 48),
+            used: start,
+        });
+        assert!(!layer.release_idle_source(start + Duration::from_secs(29), idle));
+        assert!(layer.composed.is_some());
+        assert!(layer.release_idle_source(start + idle, idle));
+        assert!(layer.composed.is_none());
+        assert!(!layer.release_idle_source(start + idle, idle));
+    }
+
+    #[test]
+    fn idle_deadline_follows_the_last_use_and_is_absent_once_released() {
+        let mut layer = DesktopLayer::new(DesktopSource::Solid([0; 3]));
+        let idle = Duration::from_secs(30);
+        assert_eq!(layer.idle_release_deadline(idle), None);
+        let start = Instant::now();
+        layer.composed = Some(ComposedSource {
+            key: key(10),
+            image: natural(64, 48),
+            used: start,
+        });
+        assert_eq!(layer.idle_release_deadline(idle), Some(start + idle));
+        assert!(layer.release_idle_source(start + idle, idle));
+        assert_eq!(layer.idle_release_deadline(idle), None);
+    }
+
+    /// A solid layer's `crop_into` fills the caller's buffer with the flat colour, keeps its
+    /// allocation, and equals `crop`.
+    #[test]
+    fn solid_crop_into_fills_the_callers_buffer_as_crop_does() {
+        let mut layer = DesktopLayer::new(DesktopSource::Solid([0x12, 0x34, 0x56]));
+        let root = (64u32, 48u32);
+        let rect = (-5, -3, 20, 15);
+        let mut out = Vec::with_capacity(4096);
+        out.extend_from_slice(&[1, 2, 3]);
+        let ptr = out.as_ptr();
+        layer.crop_into(root, &[], rect, 100, 0, &mut out);
+        assert_eq!(out, layer.crop(root, &[], rect, 100, 0));
+        assert_eq!(out.len(), 300);
+        assert!(out.iter().all(|&word| word == 0xff12_3456));
+        assert_eq!(out.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn a_rewritten_file_gets_a_new_stamp() {
+        let dir = scratch_dir("stamp");
+        let file = dir.join("wall.ppm");
+        std::fs::write(&file, b"P6 1 1 255 AAA").expect("first write");
+        let first = file_stamp(&file).expect("stamp");
+        std::fs::write(&file, b"P6 1 1 255 AAAAAA").expect("longer write");
+        assert_ne!(file_stamp(&file), Some(first));
+        assert_eq!(file_stamp(&dir.join("missing.ppm")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A held composition for the file's current stamp answers a crop without reading the file:
+    /// the file here is not an image, so any reload would fall back to the flat colour.
+    #[test]
+    fn crop_cuts_from_the_held_composition_without_reading_the_wallpaper() {
+        let dir = scratch_dir("crop");
+        let file = dir.join("wall.ppm");
+        std::fs::write(&file, b"not an image").expect("wallpaper");
+        let root = (64u32, 48u32);
+        let outputs = vec![(0, 0, 40, 48), (40, 0, 24, 48)];
+        let fit = WallpaperFit::Fill;
+        let source = natural(37, 23);
+        let image = compose_outputs_region(&source, root, &outputs, fit, (0, 0, root.0, root.1))
+            .expect("composition");
+        let mut layer = DesktopLayer::new(DesktopSource::Image {
+            path: file.clone(),
+            fit,
+        });
+        layer.composed = Some(ComposedSource {
+            key: ComposedKey {
+                file: file_stamp(&file).expect("stamp"),
+                fit,
+                root,
+                outputs: outputs.clone(),
+            },
+            image,
+            used: Instant::now(),
+        });
+        // Blur 0 keeps the crop on the unblurred path this cache serves.
+        let rect = (-4, 6, 30, 20);
+        let got = layer.crop(root, &outputs, rect, 0, 0);
+        let direct =
+            compose_outputs_region(&source, root, &outputs, fit, rect).expect("direct composition");
+        assert_eq!(got, blurred_argb_words(30, 20, direct.pixels, 0, 0));
+        assert!(layer.composed.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -222,15 +222,16 @@ pub(super) fn tool_destination(
     attempt: u32,
 ) -> Result<PathBuf, String> {
     let parent = source.parent().ok_or("source has no parent directory")?;
-    let stem = source
+    // Bytes, not a lossy copy: a non-UTF-8 stem must keep its exact name.
+    let mut name = source
         .file_stem()
         .ok_or("source has no file stem")?
-        .to_string_lossy();
-    let name = if attempt == 0 {
-        format!("{stem}{suffix}.{extension}")
+        .to_os_string();
+    if attempt == 0 {
+        name.push(format!("{suffix}.{extension}"));
     } else {
-        format!("{stem}{suffix} {}.{extension}", attempt + 1)
-    };
+        name.push(format!("{suffix} {}.{extension}", attempt + 1));
+    }
     Ok(parent.join(name))
 }
 
@@ -458,6 +459,11 @@ pub(super) fn extract_archive(source: &Path, directory: &Path) -> Result<PathBuf
 /// Run one quick tool off the UI thread. Same reservation, timeout and
 /// no-overwrite publishing rules as conversions.
 pub fn run_tool(source: &Path, tool: Tool) -> Result<PathBuf, String> {
+    // The tar helper runs with its working directory set to the source folder, so the temporary
+    // output path must be absolute too; an absolute source keeps every operand literal.
+    if !source.is_absolute() {
+        return Err("tool source must be an absolute path".to_owned());
+    }
     if !offered_tools(source).contains(&tool) {
         return Err(format!("tool not offered for this file: {}", tool.label()));
     }
@@ -573,18 +579,9 @@ pub fn run_tool(source: &Path, tool: Tool) -> Result<PathBuf, String> {
         {
             return Err("tool produced an empty file".to_owned());
         }
-        for attempt in 0..1000 {
-            let dest = tool_destination(source, tool.suffix(), &extension, attempt)?;
-            if fs::symlink_metadata(&dest).is_ok() {
-                continue;
-            }
-            match rename_entry_no_replace(&temp, &dest) {
-                Ok(()) => return Ok(dest),
-                Err(_) if fs::symlink_metadata(&dest).is_ok() => {}
-                Err(err) => return Err(format!("publish tool output: {err:?}")),
-            }
-        }
-        Err("too many files with this tool name".to_owned())
+        publish_no_replace(&temp, |attempt| {
+            tool_destination(source, tool.suffix(), &extension, attempt)
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);

@@ -18,7 +18,7 @@ use flamewm_dbus_reactor::{
 
 use crate::name_policy::{request_name_owned, session_name_request_policy};
 use crate::notification_history::{
-    HistoryWriter, NotificationHistory, PopupDecision, SuppressReason, write_snapshot_file,
+    HistoryWriter, NotificationHistory, PopupDecision, SuppressReason,
 };
 
 pub const NOTIFICATIONS_SERVICE: &str = "org.freedesktop.Notifications";
@@ -124,12 +124,13 @@ pub struct NotificationView {
     pub icon_name: Option<String>,
 }
 
-/// Straight RGBA8 pixels, row-major, `width * height * 4` bytes.
+/// Straight RGBA8 pixels, row-major, `width * height * 4` bytes. The pixels are shared, so cloning
+/// a view (history, replies, `Reset` snapshots) never copies them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationImage {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub rgba: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +153,13 @@ struct Notification {
     received_at_ms: u64,
     /// Resident notifications stay on screen after one of their actions is invoked.
     resident: bool,
+}
+
+/// The history entry behind a live notification id, and the sender allowed to replace it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryLink {
+    sender: Option<String>,
+    seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +217,8 @@ pub struct NotificationProvider {
     history_deadline: Option<Instant>,
     image_deadline: Option<Instant>,
     images: ImageWorker,
+    /// Live notification ids (toasts and muted alike) mapped to their history entry.
+    history_links: BTreeMap<u32, HistoryLink>,
 }
 
 /// `$XDG_STATE_HOME/flamewm/notification-history.tsv`, falling back to `~/.local/state`.
@@ -250,6 +260,7 @@ impl NotificationProvider {
             updates: VecDeque::new(),
             next_id: 1,
             history: NotificationHistory::new(HISTORY_CAPACITY),
+            history_links: BTreeMap::new(),
             history_path: None,
             persisted_revision: 0,
             history_writer: None,
@@ -259,17 +270,25 @@ impl NotificationProvider {
         })
     }
 
-    pub fn connect() -> FlameResult<Self> {
+    /// Builds the provider over a session connection that is already open. The history file loads
+    /// here on the calling thread, a small read. The shell's reconnect opens the connection on a
+    /// worker thread and hands it to this constructor, so the reactor never dials.
+    pub fn from_pump(pump: BusPump) -> Self {
         let history_path = history_path();
-        let history = history_path.as_deref().map_or_else(
+        let mut history = history_path.as_deref().map_or_else(
             || NotificationHistory::new(HISTORY_CAPACITY),
             |path| NotificationHistory::load_file(path, HISTORY_CAPACITY),
         );
         let persisted_revision = history.revision();
         // Loading happens first, on this thread; the writer only exists once a file can be written.
+        // The writer's replica starts as the loaded state; from then on the store journals its
+        // changes for the writer to replay. Without a writer, the store saves inline and keeps no log.
         let history_writer = history_path.clone().and_then(|path| {
-            match HistoryWriter::spawn(path, HISTORY_RETRY_INTERVAL) {
-                Ok(writer) => Some(writer),
+            match HistoryWriter::spawn(path, history.replica(), HISTORY_RETRY_INTERVAL) {
+                Ok(writer) => {
+                    history.enable_journal();
+                    Some(writer)
+                }
                 Err(error) => {
                     eprintln!(
                         "flamewm-notifications: history writer unavailable, saving on the reactor: {error}"
@@ -278,21 +297,26 @@ impl NotificationProvider {
                 }
             }
         });
-        Ok(Self {
-            pump: BusPump::connect(BusKind::Session)?,
+        Self {
+            pump,
             state: ProviderState::Stopped,
             owner_matches: Vec::new(),
             notifications: BTreeMap::new(),
             updates: VecDeque::new(),
             next_id: 1,
             history,
+            history_links: BTreeMap::new(),
             history_path,
             persisted_revision,
             history_writer,
             history_deadline: None,
             image_deadline: None,
             images: ImageWorker::new(),
-        })
+        }
+    }
+
+    pub fn connect() -> FlameResult<Self> {
+        BusPump::connect(BusKind::Session).map(Self::from_pump)
     }
 
     /// Recorded notifications, grouped and bounded, for the notification center.
@@ -363,10 +387,11 @@ impl NotificationProvider {
         );
     }
 
-    /// Saves history when it changed since the last save. The snapshot is encoded here and handed
-    /// to the writer thread, so the fsync and rename never run on the reactor. Without a writer the
-    /// snapshot is written inline. A failure is reported, never fatal, and retried after
-    /// `HISTORY_RETRY_INTERVAL`; the writer thread retries its own failed snapshots.
+    /// Saves history when it changed since the last save. With a writer, the changes since the last
+    /// save are handed over as a journal and replayed there, so the reactor neither encodes nor
+    /// copies the history, and the file is appended to when only entries were added. Without a
+    /// writer the store saves inline. A failure is reported, never fatal: the writer retries its own
+    /// failed saves, and an inline failure is retried after `HISTORY_RETRY_INTERVAL`.
     fn persist_history(&mut self) {
         self.history_deadline = None;
         let revision = self.history.revision();
@@ -377,21 +402,15 @@ impl NotificationProvider {
             self.persisted_revision = revision;
             return;
         };
-        let written =
-            self.history
-                .snapshot_for_save()
-                .and_then(|encoded| match &self.history_writer {
-                    Some(writer) => {
-                        writer.submit(encoded);
-                        Ok(())
-                    }
-                    None => write_snapshot_file(path, &encoded),
-                });
-        match written {
-            Ok(()) => {
-                self.history.mark_saved();
-                self.persisted_revision = revision;
+        let written: std::io::Result<()> = match &self.history_writer {
+            Some(writer) => {
+                writer.submit(&mut self.history);
+                Ok(())
             }
+            None => self.history.save_file(path),
+        };
+        match written {
+            Ok(()) => self.persisted_revision = revision,
             Err(error) => {
                 eprintln!("flamewm-notifications: saving notification history failed: {error}");
                 self.history_deadline = Some(Instant::now() + HISTORY_RETRY_INTERVAL);
@@ -498,19 +517,17 @@ impl NotificationProvider {
         self.pump.watch()
     }
 
-    /// Wake fd of the image decode worker: one byte per finished decode. The shell registers it
-    /// once at startup, so a finished raster is applied without waiting for the ramped poll.
-    #[must_use]
-    pub fn image_wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
-        self.images.wake_fd()
+    /// Hands out the image decode wake's read end, once. The shell registers it with the reactor,
+    /// and the registration owns it from then on, so a finished raster is applied without waiting
+    /// for the ramped poll.
+    pub fn take_image_wake(&mut self) -> Option<ImageWake> {
+        self.images.take_wake()
     }
 
-    /// Drains the decode wake and applies finished images. False means the wake pipe is dead and
-    /// the reactor source must be removed; the ramped poll remains the fallback.
-    pub fn on_image_wake(&mut self, now: Instant) -> bool {
-        let alive = self.images.wake_drain();
+    /// Applies the decodes that finished since the last turn. The caller drains the wake first;
+    /// the provider no longer reads the pipe itself.
+    pub fn apply_finished_images(&mut self, now: Instant) {
         self.apply_images(now);
-        alive
     }
 
     /// Handles one bounded reactor turn and sends generated closure signals after dispatch.
@@ -525,6 +542,7 @@ impl NotificationProvider {
         let updates = &mut self.updates;
         let next_id = &mut self.next_id;
         let history = &mut self.history;
+        let links = &mut self.history_links;
         let images = &mut self.images;
         let count = self.pump.on_ready(|message| {
             handle_message(
@@ -534,6 +552,7 @@ impl NotificationProvider {
                 updates,
                 next_id,
                 history,
+                links,
                 images,
                 &mut signals,
                 &mut name_freed,
@@ -594,13 +613,7 @@ impl NotificationProvider {
                 Vec::new()
             };
         for id in &expired {
-            self.notifications.remove(id);
-            self.push_update(NotificationUiUpdate::Close {
-                id: *id,
-                reason: NotificationCloseReason::Expired,
-            });
-            self.pump
-                .send(closed_signal(*id, NotificationCloseReason::Expired))?;
+            self.close_active(*id, NotificationCloseReason::Expired)?;
         }
         if self.image_deadline.is_some_and(|at| at <= now) {
             self.apply_images(now);
@@ -618,15 +631,10 @@ impl NotificationProvider {
 
     /// Dismiss one active notification from the UI and report the standard close reason.
     pub fn dismiss(&mut self, id: u32) -> FlameResult<bool> {
-        if self.notifications.remove(&id).is_none() {
+        if !self.notifications.contains_key(&id) {
             return Ok(false);
         }
-        self.push_update(NotificationUiUpdate::Close {
-            id,
-            reason: NotificationCloseReason::Dismissed,
-        });
-        self.pump
-            .send(closed_signal(id, NotificationCloseReason::Dismissed))?;
+        self.close_active(id, NotificationCloseReason::Dismissed)?;
         Ok(true)
     }
 
@@ -643,13 +651,7 @@ impl NotificationProvider {
         let resident = notification.resident;
         self.pump.send(action_invoked_signal(id, key))?;
         if !resident {
-            self.notifications.remove(&id);
-            self.push_update(NotificationUiUpdate::Close {
-                id,
-                reason: NotificationCloseReason::Dismissed,
-            });
-            self.pump
-                .send(closed_signal(id, NotificationCloseReason::Dismissed))?;
+            self.close_active(id, NotificationCloseReason::Dismissed)?;
         }
         Ok(true)
     }
@@ -676,10 +678,8 @@ impl NotificationProvider {
             .collect()
     }
 
-    /// The newest active toast alone (highest server-assigned id): the one view the toast surface
-    /// shows, without copying every other active view and its icon pixels.
-    #[must_use]
     /// Receive time of the newest active notification, in milliseconds since the Unix epoch.
+    #[must_use]
     pub fn newest_active_received_ms(&self) -> Option<u64> {
         self.notifications
             .values()
@@ -687,6 +687,8 @@ impl NotificationProvider {
             .map(|notification| notification.received_at_ms)
     }
 
+    /// The newest active toast alone (highest server-assigned id): the one view the toast surface
+    /// shows, without copying every other active view and its icon pixels.
     #[must_use]
     pub fn newest_active(&self) -> Option<NotificationView> {
         self.notifications
@@ -696,13 +698,15 @@ impl NotificationProvider {
     }
 
     fn push_update(&mut self, update: NotificationUiUpdate) {
-        if self.updates.len() >= MAX_UI_UPDATES {
-            self.updates.clear();
-            self.updates
-                .push_back(NotificationUiUpdate::Reset(self.active()));
-        } else {
-            self.updates.push_back(update);
-        }
+        push_update(&mut self.updates, &self.notifications, update);
+    }
+
+    /// Removes an active toast, reports it to the UI, and emits `NotificationClosed` with `reason`.
+    fn close_active(&mut self, id: u32, reason: NotificationCloseReason) -> FlameResult<()> {
+        self.notifications.remove(&id);
+        self.push_update(NotificationUiUpdate::Close { id, reason });
+        self.pump.send(closed_signal(id, reason))?;
+        Ok(())
     }
 }
 
@@ -725,6 +729,7 @@ fn handle_message(
     updates: &mut VecDeque<NotificationUiUpdate>,
     next_id: &mut u32,
     history: &mut NotificationHistory,
+    links: &mut BTreeMap<u32, HistoryLink>,
     images: &mut ImageWorker,
     signals: &mut Vec<Message>,
     name_freed: &mut bool,
@@ -804,6 +809,7 @@ fn handle_message(
             updates,
             next_id,
             history,
+            links,
             images,
             now,
         ),
@@ -828,6 +834,7 @@ fn notify(
     updates: &mut VecDeque<NotificationUiUpdate>,
     next_id: &mut u32,
     history: &mut NotificationHistory,
+    links: &mut BTreeMap<u32, HistoryLink>,
     images: &mut ImageWorker,
     now: Instant,
 ) -> MessageDisposition {
@@ -878,12 +885,17 @@ fn notify(
     let parsed = parse::parse_hints(hints);
     let urgency = parsed.urgency;
     let (actions, default_action) = parse::parse_actions(actions);
-    // Replacing an active toast keeps it on screen and is not a new history entry.
+    // A replacement names an id that the same sender still holds: an active toast, or a notification
+    // with a live history link. A muted source never gets a toast, so only the link can find it.
     let sender = message.sender();
     let sender = sender.as_deref();
-    let replacing = notifications
+    let replacing_toast = notifications
         .get(&replaces_id)
         .is_some_and(|active| active.sender.as_deref() == sender);
+    let linked = links
+        .get(&replaces_id)
+        .filter(|link| link.sender.as_deref() == sender)
+        .map(|link| link.seq);
     let mut view = NotificationView {
         id: 0,
         app_name: app_name.to_owned(),
@@ -899,22 +911,27 @@ fn notify(
     };
     // A muted source never shows, even when it replaces an active toast; an unmuted replacement
     // keeps the toast on screen (DND still lets progress updates through).
-    let decision = match history.popup_decision(view.app_key.as_deref(), urgency) {
-        PopupDecision::Suppress(SuppressReason::AppMuted) => {
-            PopupDecision::Suppress(SuppressReason::AppMuted)
-        }
-        _ if replacing => PopupDecision::Show,
-        decision => decision,
+    let decision = history.popup_decision(view.app_key.as_deref(), urgency);
+    let muted = decision == PopupDecision::Suppress(SuppressReason::AppMuted);
+    let replacing = replacing_toast || (muted && linked.is_some());
+    let decision = if replacing_toast && !muted {
+        PopupDecision::Show
+    } else {
+        decision
     };
     if decision != PopupDecision::Show && replacing && notifications.remove(&replaces_id).is_some()
     {
-        // The suppressed replacement must not leave the old toast on screen.
+        // A muted replacement hides the old toast but keeps the id: `Notify` returns
+        // `replaces_id` unchanged, and the spec defines no NotificationClosed for a replacement.
+        // Sending one would announce a closure for an id the reply still hands back, and its
+        // reason 2 would read as a user dismissal (flamewm-screenshot treats that as a stop).
+        // A later CloseNotification for this id finds nothing and emits nothing.
         push_update(
             updates,
             notifications,
             NotificationUiUpdate::Close {
                 id: replaces_id,
-                reason: NotificationCloseReason::Dismissed,
+                reason: NotificationCloseReason::Undefined,
             },
         );
     }
@@ -958,16 +975,24 @@ fn notify(
         id
     };
     view.id = id;
-    // Transient notifications never enter history; a replacement is not a new history entry, and
-    // neither is an exact repeat folded into a live toast or repeating the newest entry, with or
-    // without a popup (a loop must not evict real history).
     let received_at_ms = epoch_millis();
-    if !replacing
-        && coalesce_id.is_none()
-        && !parsed.transient
-        && !history.is_repeat_of_newest(&view, received_at_ms)
-    {
-        history.record(view.clone(), received_at_ms);
+    // A coalesced repeat is already on screen with the same content, so its entry is left alone.
+    // A replacement, shown or muted, updates the entry it names. Otherwise a repeat of the newest
+    // entry is not recorded again, so a looping sender cannot evict other applications' entries.
+    if coalesce_id.is_none() {
+        let stored = if replacing {
+            store_history(history, &view, received_at_ms, linked, parsed.transient)
+        } else if history.is_repeat_of_newest(&view, received_at_ms) {
+            None
+        } else {
+            store_history(history, &view, received_at_ms, None, parsed.transient)
+        };
+        match stored {
+            Some(seq) => remember_link(links, id, sender, seq),
+            None => {
+                links.remove(&id);
+            }
+        }
     }
     if decision == PopupDecision::Show {
         let path = parsed
@@ -1155,6 +1180,47 @@ fn duplicate_id(
     notifications.iter().find_map(|(&id, active)| {
         (active.sender.as_deref() == sender && DuplicateKey::of(&active.view) == key).then_some(id)
     })
+}
+
+/// Writes `view` to history and returns the key of its entry, or `None` when it is not stored.
+/// `previous` is the key of the entry a replacement names. That entry is replaced in place: it keeps
+/// its key, takes the new content and time, and moves to the newest position, so a replacement never
+/// adds a second row. When the previous entry is gone (evicted, cleared or removed), the replacement
+/// is added as a new entry. A transient notification is never added, but it still updates an entry
+/// that already exists.
+fn store_history(
+    history: &mut NotificationHistory,
+    view: &NotificationView,
+    received_at_ms: u64,
+    previous: Option<u64>,
+    transient: bool,
+) -> Option<u64> {
+    if let Some(seq) = previous
+        && history.replace(seq, view.clone(), received_at_ms)
+    {
+        return Some(seq);
+    }
+    if transient {
+        return None;
+    }
+    history.record(view.clone(), received_at_ms);
+    history.entries().next().map(|entry| entry.seq)
+}
+
+/// Remembers which history entry live notification `id` owns, so a later replacement can find it.
+/// The map is capped at the history capacity; the smallest id goes first, since ids are handed out
+/// in ascending order.
+fn remember_link(links: &mut BTreeMap<u32, HistoryLink>, id: u32, sender: Option<&str>, seq: u64) {
+    if !links.contains_key(&id) && links.len() >= HISTORY_CAPACITY {
+        links.pop_first();
+    }
+    links.insert(
+        id,
+        HistoryLink {
+            sender: sender.map(str::to_owned),
+            seq,
+        },
+    );
 }
 
 fn closed_signal(id: u32, reason: NotificationCloseReason) -> Message {

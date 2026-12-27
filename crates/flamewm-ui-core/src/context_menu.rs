@@ -39,8 +39,16 @@ pub const ROW_ICON_SIZE: i32 = 16;
 pub const ROW_GAP: i32 = 9;
 /// Left inset of row content in px.
 pub const ROW_PADDING_LEFT: i32 = 8;
-/// CSS custom property that fills a hovered row.
-pub const ROW_HOVER_TOKEN: &str = "--accent-soft";
+/// The one selected-row style of every menu and of the Start menu (category hover): the wash
+/// alpha of the live accent. Render-compiler built-ins and runtime palettes seed
+/// `--accent-select` with this alpha; the native Start projection paints the same value.
+pub const MENU_SELECT_WASH_ALPHA: u8 = 0x66;
+/// Outline alpha of the selected-row style (`--accent-select-edge`).
+pub const MENU_SELECT_EDGE_ALPHA: u8 = 0x99;
+/// CSS custom property that fills a hovered or selected row (`ui/shared/menu.css`).
+pub const ROW_HOVER_TOKEN: &str = "--accent-select";
+/// CSS custom property that outlines a hovered or selected row (`ui/shared/menu.css`).
+pub const ROW_EDGE_TOKEN: &str = "--accent-select-edge";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MenuMetrics {
@@ -383,6 +391,18 @@ mod css_contract_tests {
         );
         let hover = format!("var({ROW_HOVER_TOKEN})");
         assert_eq!(decl(css, ".menu-row:hover", "background"), hover.as_str());
+        let edge = format!("var({ROW_EDGE_TOKEN})");
+        assert_eq!(decl(css, ".menu-row:hover", "border-color"), edge.as_str());
+        assert_eq!(
+            decl(css, ".menu-row.is-selected", "background"),
+            hover.as_str()
+        );
+        assert_eq!(
+            decl(css, ".menu-row.is-selected", "border-color"),
+            edge.as_str()
+        );
+        // A 1px outline slot always exists, so selecting a row never shifts its content.
+        assert_eq!(decl(css, ".menu-row", "border"), "1px solid transparent");
     }
 
     #[test]
@@ -401,6 +421,62 @@ mod css_contract_tests {
             }
             assert!(selectors(MENU_CSS).iter().any(|item| item == owned));
         }
+    }
+
+    /// Menu selectors no sheet except `ui/shared/menu.css` may define: panel, row, every row
+    /// state, header and separator. A menu surface restyled elsewhere is the drift this guards.
+    const MENU_SELECTORS: [&str; 7] = [
+        ".context-menu",
+        ".menu-row",
+        ".menu-row:hover",
+        ".menu-row:active",
+        ".menu-row.is-selected",
+        ".menu-header",
+        ".menu-separator",
+    ];
+
+    #[test]
+    fn menu_selectors_are_owned_by_shared_sheet_in_every_menu_surface() {
+        const EXPLORER_CSS: &str = include_str!("../../../ui/explorer/explorer.css");
+        const TASK_MANAGER_CSS: &str = include_str!("../../../ui/task-manager/task-manager.css");
+        const SETTINGS_CSS: &str = include_str!("../../../ui/settings.css");
+        const ASSISTANT_CSS: &str = include_str!("../../../ui/assistant/assistant.css");
+        for (name, css) in [
+            ("shell flamewm.css", SHELL_CSS),
+            ("desktop.css", DESKTOP_CSS),
+            ("explorer.css", EXPLORER_CSS),
+            ("task-manager.css", TASK_MANAGER_CSS),
+            ("settings.css", SETTINGS_CSS),
+            ("assistant.css", ASSISTANT_CSS),
+        ] {
+            let found = selectors(css);
+            for owned in MENU_SELECTORS {
+                assert!(
+                    !found.iter().any(|item| item == owned),
+                    "{name} must not define `{owned}`; it lives in ui/shared/menu.css"
+                );
+            }
+        }
+        // The dock's row is the shared row with a local geometry override, not a bespoke row.
+        let shell = selectors(SHELL_CSS);
+        assert!(shell.iter().any(|item| item == ".dock-menu .menu-row"));
+        assert!(!shell.iter().any(|item| item == ".dock-menu-item"));
+    }
+
+    #[test]
+    fn explorer_menu_links_the_shared_sheet_and_uses_its_classes() {
+        const EXPLORER_HTML: &str = include_str!("../../../ui/explorer/explorer.html");
+        assert!(EXPLORER_HTML.contains("href=\"../shared/menu.css\""));
+        assert!(EXPLORER_HTML.contains("id=\"context-popup\" class=\"context-menu context\""));
+    }
+
+    #[test]
+    fn assistant_model_menu_links_the_shared_sheet_and_uses_its_classes() {
+        const ASSISTANT_HTML: &str = include_str!("../../../ui/assistant/assistant.html");
+        assert!(ASSISTANT_HTML.contains("href=\"../shared/menu.css\""));
+        assert!(ASSISTANT_HTML.contains("class=\"mrow menu-row\""));
+        assert!(ASSISTANT_HTML.contains("class=\"mhead menu-header\""));
+        assert!(!ASSISTANT_HTML.contains("class=\"mrow\""));
     }
 
     #[test]
@@ -466,13 +542,21 @@ mod css_contract_tests {
     }
 
     #[test]
-    fn accent_soft_hover_token_is_identical_across_sheets() {
-        // `--accent-soft` is a render-compiler built-in (collect_variables seeds it from
-        // DEFAULT_ACCENT_RGB), so sheets either both omit it or both declare the same value.
-        assert_eq!(
-            declared(SHELL_CSS, ":root", ROW_HOVER_TOKEN),
-            declared(DESKTOP_CSS, ":root", ROW_HOVER_TOKEN)
-        );
+    fn selected_row_tokens_are_builtins_not_sheet_literals() {
+        // The selected-row wash and outline are render-compiler built-ins seeded from the live
+        // accent, so no sheet may declare them. Only the shared sheet paints them.
+        for token in [ROW_HOVER_TOKEN, ROW_EDGE_TOKEN] {
+            assert_eq!(declared(SHELL_CSS, ":root", token), None);
+            assert_eq!(declared(DESKTOP_CSS, ":root", token), None);
+            assert_eq!(declared(MENU_CSS, ":root", token), None);
+        }
+    }
+
+    #[test]
+    fn selected_row_style_matches_start_category_alphas() {
+        // The native Start category hover paints these alphas; the CSS token must match them.
+        assert_eq!(MENU_SELECT_WASH_ALPHA, 0x66);
+        assert_eq!(MENU_SELECT_EDGE_ALPHA, 0x99);
     }
 }
 

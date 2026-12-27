@@ -515,12 +515,6 @@ impl SettingsTransaction {
     }
 }
 
-/// Keyboard layouts `keyboardLayout` accepts: xkb layout names as `xkbcommon` spells them, one
-/// Settings segment each. The list is the single source for the platform validation and the
-/// compositor's keymap, so a saved value is always one the seat can compile.
-///
-/// A fixed list rather than free text: a layout name that xkb does not ship would make the seat
-/// compile an empty keymap and leave the session without a keyboard.
 /// `appearanceStyle` presets. `default` keeps the shipped look; `inir` raises the popup and panel
 /// corner radius to the iNiR panel size. A preset only changes token values, so it costs no
 /// runtime work beyond the paint of the surfaces it already draws.
@@ -613,6 +607,12 @@ mod surface_option_tests {
     }
 }
 
+/// Keyboard layouts `keyboardLayout` accepts: xkb layout names as `xkbcommon` spells them, one
+/// Settings segment each. The list is the single source for the platform validation and the
+/// compositor's keymap, so a saved value is always one the seat can compile.
+///
+/// A fixed list rather than free text: a layout name that xkb does not ship would make the seat
+/// compile an empty keymap and leave the session without a keyboard.
 pub const KEYBOARD_LAYOUTS: &[&str] = &[
     "us", "gb", "de", "fr", "es", "it", "pt", "br", "nl", "be", "ch", "at", "se", "no", "dk", "fi",
     "pl", "cz", "hu", "ro", "ru", "ua", "tr", "gr", "ca", "jp", "kr",

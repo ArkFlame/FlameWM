@@ -777,6 +777,7 @@ fn create(runtime: &mut SurfaceRuntime) -> Result<SurfaceHandle, UiBackendError>
             initially_visible: false,
             x: 0,
             y: 0,
+            identity: None,
         },
     )
 }

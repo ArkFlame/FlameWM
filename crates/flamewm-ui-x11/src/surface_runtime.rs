@@ -5,7 +5,7 @@ use flamewm_render_core::{LayoutChange, RuntimeDocument, layout::Viewport};
 use flamewm_render_x11::backdrop::LiveSurfaceFrame;
 use flamewm_render_x11::{
     GeometryTrace, RawPressObservation, SurfaceConfig as RenderSurfaceConfig, SurfaceController,
-    SurfaceId,
+    SurfaceId, X11WindowIdentity,
 };
 pub use flamewm_render_x11::{SlideConfig, SlideEdge};
 
@@ -60,6 +60,8 @@ pub struct SurfaceConfig {
     pub initially_visible: bool,
     pub x: i32,
     pub y: i32,
+    /// Optional ICCCM `WM_CLASS` identity, forwarded to the render surface. `None` leaves it unset.
+    pub identity: Option<X11WindowIdentity>,
 }
 
 impl Default for SurfaceConfig {
@@ -73,6 +75,7 @@ impl Default for SurfaceConfig {
             initially_visible: true,
             x: 0,
             y: 0,
+            identity: None,
         }
     }
 }
@@ -89,6 +92,7 @@ impl From<SurfaceConfig> for RenderSurfaceConfig {
             x: config.x,
             y: config.y,
             file_drop_hover: false,
+            identity: config.identity,
         }
     }
 }
@@ -229,6 +233,13 @@ impl SurfaceRuntime {
             .map_err(UiBackendError::Renderer)
     }
 
+    /// Re-reads the `XWayland` device scale from the root window into the cache that `device_scale`
+    /// and the shell's placement math read. One property round trip: call it from relayout paths,
+    /// never per frame.
+    pub fn refresh_device_scale(&self) {
+        self.controller.refresh_device_scale();
+    }
+
     /// Apply the consumer-selected output scale to one retained surface.
     /// Call before first presentation and again when output assignment or
     /// output scale changes. Invalid scales fall back to 1.0; the document
@@ -246,7 +257,7 @@ impl SurfaceRuntime {
         scale: f32,
     ) -> Result<f32, UiBackendError> {
         let scale = effective_output_scale(scale);
-        self.controller.refresh_device_scale();
+        self.refresh_device_scale();
         let device = flamewm_render_x11::device_scale() as f32;
         self.document_mut(surface)?
             .set_ui_scale(scale)

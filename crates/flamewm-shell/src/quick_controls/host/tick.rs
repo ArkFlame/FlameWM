@@ -32,6 +32,14 @@ fn cancel_open_password(state: &std::rc::Rc<std::cell::RefCell<HostState>>) {
     }
 }
 
+/// Releases everything the current popup holds, in the order every end-of-popup path needs:
+/// the credential request, the held audio drag value, then Bluetooth discovery.
+fn end_popup_holds(state: &std::rc::Rc<std::cell::RefCell<HostState>>) {
+    cancel_open_password(state);
+    flush_audio_drag(state);
+    stop_bt_discovery(state);
+}
+
 /// Tick: drain queued parent commands; OPEN closes the current helper
 /// popup then projects/fits/shows/grabs; CLOSE closes; SHUTDOWN stops.
 pub(crate) fn tick_host(
@@ -52,17 +60,13 @@ pub(crate) fn tick_host(
         let open_before = state.borrow().surfaces.open;
         match command {
             Command::Shutdown => {
-                cancel_open_password(state);
+                end_popup_holds(state);
                 // Leave the open surface for the owning shutdown transaction
                 // below so close/ungrab/unmap/flush failures are observable.
-                flush_audio_drag(state);
-                stop_bt_discovery(state);
                 state.borrow_mut().shutdown = true;
             }
             Command::Close => {
-                cancel_open_password(state);
-                flush_audio_drag(state);
-                stop_bt_discovery(state);
+                end_popup_holds(state);
                 let mut guard = state.borrow_mut();
                 guard.surfaces.close(runtime);
                 guard.active_sequence = None;
@@ -70,9 +74,7 @@ pub(crate) fn tick_host(
             Command::CloseSession(sequence) => {
                 let matches = close_matches_active(state.borrow().active_sequence, sequence);
                 if matches {
-                    cancel_open_password(state);
-                    flush_audio_drag(state);
-                    stop_bt_discovery(state);
+                    end_popup_holds(state);
                     let mut guard = state.borrow_mut();
                     guard.surfaces.close(runtime);
                     guard.active_sequence = None;
@@ -95,15 +97,12 @@ pub(crate) fn tick_host(
                 }
                 // Live settings arrive on the signal FD as full snapshot payloads; opening
                 // consumes the already-applied snapshot and never waits on a control call.
-                let settings_refresh = Duration::ZERO;
-                // The previous popup's held drag value goes out before it closes.
-                cancel_open_password(state);
-                flush_audio_drag(state);
+                // The previous popup's holds end before it closes.
+                end_popup_holds(state);
                 let mut guard = state.borrow_mut();
                 let guard = &mut *guard;
                 // One helper popup at a time: close the current one first,
                 // timing the real close turn for the slow-open line.
-                stop_bluetooth_discovery(&mut guard.snapshot, guard.dispatcher.as_ref());
                 let close_start = std::time::Instant::now();
                 guard.surfaces.close(runtime);
                 let close_elapsed = close_start.elapsed();
@@ -120,7 +119,6 @@ pub(crate) fn tick_host(
                     &mut guard.audio_icons,
                     &request,
                     close_elapsed,
-                    settings_refresh,
                 ) {
                     flamewm_api::diag_eprintln!("flamewm-quick-control: open refused: {error}");
                     send_open_result(scoped_result(
@@ -305,35 +303,17 @@ pub(crate) fn apply_system_snapshot(
 ) -> bool {
     // A bump of the provider revision already says the content changed: skip the deep compare
     // of every audio/network/media field. Only an unbumped push pays for the equality check.
-    if snapshot.system.revision != system.revision {
-        if snapshot.system.network.generation != system.network.generation {
-            snapshot.network_forget_confirmation = None;
-        }
-        snapshot.bluetooth_forget_confirmation = None;
-        // A held audio drag value is keyed by the helper/server identity, not by the
-        // volume it writes: an ack of an earlier drag write shares the identity and
-        // must keep the newest held value, or the final pointer position is lost.
-        // Only a restarted helper or server invalidates the pending target.
-        if snapshot.system.audio.generation != system.audio.generation
-            || snapshot.system.audio.server_generation != system.audio.server_generation
-        {
-            snapshot.audio_drag_pending = None;
-            snapshot.audio_drag_slot = None;
-            reset_audio_drag_projection();
-        }
-        if system.bluetooth.discovering {
-            snapshot.bluetooth_discovery_requested = false;
-        }
-        snapshot.system = std::rc::Rc::new(system);
-        return true;
-    }
-    if *snapshot.system == system {
+    if snapshot.system.revision == system.revision && *snapshot.system == system {
         return false;
     }
     if snapshot.system.network.generation != system.network.generation {
         snapshot.network_forget_confirmation = None;
     }
     snapshot.bluetooth_forget_confirmation = None;
+    // A held audio drag value is keyed by the helper/server identity, not by the
+    // volume it writes: an ack of an earlier drag write shares the identity and
+    // must keep the newest held value, or the final pointer position is lost.
+    // Only a restarted helper or server invalidates the pending target.
     if snapshot.system.audio.generation != system.audio.generation
         || snapshot.system.audio.server_generation != system.audio.server_generation
     {

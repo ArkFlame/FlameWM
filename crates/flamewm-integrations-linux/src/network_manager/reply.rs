@@ -993,8 +993,20 @@ impl NetworkManagerProvider {
                     }
                     return Ok(());
                 }
-                PendingRequest::Action | PendingRequest::UpdateAutoconnect { .. } => return Ok(()),
-                PendingRequest::ReadAutoconnect { .. } => return Ok(()),
+                PendingRequest::Action => {
+                    eprintln!("flamewm: NetworkManager rejected a connection action");
+                    return Ok(());
+                }
+                PendingRequest::UpdateAutoconnect { .. } => {
+                    eprintln!(
+                        "flamewm: NetworkManager could not update the Wi-Fi autoconnect setting"
+                    );
+                    return Ok(());
+                }
+                PendingRequest::ReadAutoconnect { .. } => {
+                    eprintln!("flamewm: NetworkManager could not read the Wi-Fi profile settings");
+                    return Ok(());
+                }
                 PendingRequest::SetWifiEnabled { target, generation } => {
                     // A failed older request must not clear the marker of a newer toggle in flight.
                     if generation == self.controller.generation()
@@ -1357,7 +1369,7 @@ impl NetworkManagerProvider {
                         )?;
                     }
                 }
-                self.publish_access_points();
+                self.access_points_dirty = true;
                 Ok(())
             }
             PendingRequest::AccessPointProperties {
@@ -1383,7 +1395,7 @@ impl NetworkManagerProvider {
                         .is_some_and(|cached| strength_only_change(cached, &properties));
                 self.access_points.insert(access_point, properties);
                 if !quiet {
-                    self.publish_access_points();
+                    self.access_points_dirty = true;
                 }
                 Ok(())
             }

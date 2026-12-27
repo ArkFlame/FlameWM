@@ -178,7 +178,8 @@ impl ShellLoop {
                     requested.as_ref() == Some(&context.output),
                     context.display_generation == snapshot.displays.generation,
                     context.panels_revision == snapshot.panels.revision,
-                    self.surfaces.input_output(context.source_surface).as_ref() == Some(&context.output),
+                    self.surfaces.input_output(context.source_surface).as_ref()
+                        == Some(&context.output),
                     context.panels_revision,
                     snapshot.panels.revision,
                 );
@@ -333,14 +334,12 @@ impl ShellLoop {
                     self.close_transients(runtime)?;
                 }
                 ShellControl::DismissStartOutside => {
-                    // Latch only a Start that this press actually closes: a press with Start
-                    // closed must not swallow the next real Start opener release.
-                    if self.start_open {
-                        self.dismiss_latch = Some(crate::entry::event_router::DismissLatch {
-                            group: "start",
-                            at: Instant::now(),
-                        });
-                    }
+                    self.popup_machine.handle(
+                        flamewm_shell::taskbar::popup_machine::PopupEvent::StartPressDismissed {
+                            start_open: self.start_open,
+                        },
+                        Instant::now(),
+                    );
                     self.close_transients(runtime)?;
                 }
                 ShellControl::SelectStartCategory {
@@ -484,16 +483,17 @@ impl ShellLoop {
                     });
                 }
                 ShellControl::OpenContextMenu(state) => {
-                    // A second right-click on the same taskbar entry closes its menu.
-                    let same_entry = matches!(
-                        state.kind,
-                        flamewm_shell::ContextMenuKind::Task(_)
-                            | flamewm_shell::ContextMenuKind::StatusIndicator { .. }
-                    ) && self
-                        .context_menu
-                        .as_ref()
-                        .is_some_and(|open| open.kind == state.kind && open.output == state.output);
-                    if same_entry {
+                    // The popup machine decides: a repeat press on the open menu's trigger closes it.
+                    let decision = self.popup_machine.handle(
+                        flamewm_shell::taskbar::popup_machine::PopupEvent::MenuRequest {
+                            open: self.context_menu.as_ref(),
+                            requested: &state,
+                        },
+                        Instant::now(),
+                    );
+                    if decision
+                        == flamewm_shell::taskbar::popup_machine::PopupOutcome::CloseMenu
+                    {
                         self.close_transients(runtime)?;
                         continue;
                     }
@@ -529,6 +529,9 @@ impl ShellLoop {
                     ) else {
                         continue;
                     };
+                    // A menu still sliding out of its previous content must not show the new one
+                    // mid-slide: unmap it at once before the document changes.
+                    self.surfaces.unmap_task_menu_now(runtime)?;
                     // Borrow the cached snapshot for this open only: the arm then
                     // mutates other shell fields without cloning the settings map.
                     let backdrop = {
@@ -851,12 +854,17 @@ pub(super) fn active_output_target(
         })
         .map(osd_output);
     let panel = surfaces.placement().output.clone();
-    let preferred = pointer.or(Some(flamewm_shell::osd::OsdOutput {
+    let panel = flamewm_shell::osd::OsdOutput {
         geometry: panel.geometry,
         scale_percent: panel.shell_scale_percent,
         primary: panel.primary,
         connected: panel.connected,
-    }));
+    };
+    // A disconnected candidate (unplugged monitor, stale snapshot) must not win: `target_output`
+    // then picks the primary or first connected output instead of an output that is gone.
+    let preferred = pointer
+        .filter(|output| output.connected)
+        .or(Some(panel).filter(|output| output.connected));
     let outputs = snapshot
         .displays
         .outputs

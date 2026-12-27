@@ -284,6 +284,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 if matches!(follow, JobFollow::CommitHotkey) {
                     self.hotkey_armed = true;
                 }
+                // A refused write may be a released brightness or scale: show the WM's level instead.
+                self.clear_output_holds();
                 self.refuse_plan(&follow);
                 Err(error)
             }

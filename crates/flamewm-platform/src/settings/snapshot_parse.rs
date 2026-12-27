@@ -170,10 +170,15 @@ impl ConfigStore {
                 }
                 _ if key.starts_with("hotkey.") => {
                     let action = key.trim_start_matches("hotkey.");
-                    // An id this build does not know (a newer build's action) is skipped: keeping it
-                    // would fail `validate` and quarantine the whole file, resetting every setting.
+                    // An id this build does not know (a newer build's action) is kept verbatim as an
+                    // unknown key, so the next save writes the binding back instead of dropping it.
+                    // `validate` accepts exactly these keys; a known id in `unknown_keys` still fails.
                     if KNOWN_HOTKEYS.contains(&action) {
                         snapshot.hotkeys.insert(action.to_owned(), value.to_owned());
+                    } else {
+                        snapshot
+                            .unknown_keys
+                            .insert(key.to_owned(), value.to_owned());
                     }
                 }
                 _ => {
@@ -238,6 +243,8 @@ impl ConfigStore {
         }
         // Files clamp an out-of-range edge-snap distance instead of rejecting the whole file.
         snapshot.edge_snap_threshold_px = snapshot.edge_snap_threshold_px.clamp(4, 64);
+        // Same rule for the pointer-edge push delay (`desktopEdge.delayMs`, 0..=1000).
+        snapshot.desktop_edge_delay_ms = snapshot.desktop_edge_delay_ms.min(1000);
         // `clamp_ranges` reports whether it changed anything, so no full snapshot copy is needed.
         let clamped_any = clamp_ranges && snapshot.clamp_ranges();
         snapshot.validate()?;

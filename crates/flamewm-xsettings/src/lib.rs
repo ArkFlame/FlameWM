@@ -4,14 +4,15 @@
 //! Refuses to replace an existing owner. The pure parts (settings table, blob
 //! encoding, serial bookkeeping) live in [`blob`]; the claim sequence runs over
 //! the [`manager::ManagerPort`] trait, implemented for real X11 in [`x11`].
-//! [`SelectionOwner`] remains as the read-only ownership probe port.
 
 use std::collections::BTreeMap;
 
 use flamewm_api::settings::AppearanceMode;
-use flamewm_api::{FlameError, FlameResult};
 
 pub const XSETTINGS_SELECTION: &str = "_XSETTINGS_S0";
+
+/// `Xft/DPI` unit: dots per inch scaled by 1024, so 96 DPI is `BASE_DPI_X1024`.
+pub const BASE_DPI_X1024: u32 = 96 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XSettingsValue {
@@ -62,7 +63,7 @@ impl Default for XSettingsInput {
             font_family: "Liberation Sans".to_owned(),
             font_bold: false,
             font_size_points: 10,
-            dpi_x1024: 96 * 1024,
+            dpi_x1024: BASE_DPI_X1024,
             antialias: true,
             hinting: true,
             hint_style: "hintslight".to_owned(),
@@ -103,6 +104,27 @@ fn gtk3_theme_for(input: &XSettingsInput) -> &str {
         .unwrap_or_else(|| theme_name_for(input.appearance))
 }
 
+/// `Xft/DPI` for a device scale factor: 96 × scale in `Xft/DPI` units. This is the value
+/// `Xft.dpi` gets in `XWayland`'s `RESOURCE_MANAGER`, so GTK and Xlib clients agree. A
+/// non-finite or non-positive scale falls back to 96 DPI.
+#[must_use]
+pub fn dpi_x1024_for_scale(scale: f64) -> u32 {
+    if !scale.is_finite() || scale <= 0.0 {
+        return BASE_DPI_X1024;
+    }
+    (f64::from(BASE_DPI_X1024) * scale).round() as u32
+}
+
+/// `Gtk/FontName` value: `family`, then ` Bold` when requested, then the point size.
+fn gtk_font_name(input: &XSettingsInput) -> String {
+    format!(
+        "{}{} {}",
+        input.font_family,
+        if input.font_bold { " Bold" } else { "" },
+        input.font_size_points
+    )
+}
+
 #[must_use]
 pub fn build_settings(input: &XSettingsInput) -> XSettingsSnapshot {
     let dark = published_appearance(input.appearance).prefers_dark();
@@ -133,7 +155,7 @@ pub fn build_settings(input: &XSettingsInput) -> XSettingsSnapshot {
     );
     settings.insert(
         "Xft/DPI".to_owned(),
-        XSettingsValue::Integer(input.dpi_x1024 as i32),
+        XSettingsValue::Integer(i32::try_from(input.dpi_x1024).unwrap_or(i32::MAX)),
     );
     settings.insert(
         "Gtk/PreferDarkTheme".to_owned(),
@@ -161,15 +183,7 @@ pub fn string_table(input: &XSettingsInput) -> BTreeMap<String, String> {
         ("Net/IconThemeName".to_owned(), input.icon_theme.clone()),
         ("Xft/HintStyle".to_owned(), input.hint_style.clone()),
         ("Xft/RGBA".to_owned(), input.rgba_order.clone()),
-        (
-            "Gtk/FontName".to_owned(),
-            format!(
-                "{}{} {}",
-                input.font_family,
-                if input.font_bold { " Bold" } else { "" },
-                input.font_size_points
-            ),
-        ),
+        ("Gtk/FontName".to_owned(), gtk_font_name(input)),
         ("Xft/CursorTheme".to_owned(), input.cursor_theme.clone()),
     ])
 }
@@ -180,13 +194,10 @@ pub fn string_table(input: &XSettingsInput) -> BTreeMap<String, String> {
 #[must_use]
 pub fn published_settings(input: &XSettingsInput) -> BTreeMap<String, XSettingsValue> {
     let mut settings = build_settings(input).settings;
-    let strings = string_table(input);
-    if let Some(font) = strings.get("Gtk/FontName") {
-        settings.insert(
-            "Gtk/FontName".to_owned(),
-            XSettingsValue::Text(font.clone()),
-        );
-    }
+    settings.insert(
+        "Gtk/FontName".to_owned(),
+        XSettingsValue::Text(gtk_font_name(input)),
+    );
     settings.insert(
         "Gtk/CursorThemeName".to_owned(),
         XSettingsValue::Text(input.cursor_theme.clone()),
@@ -209,35 +220,9 @@ pub use manager::{
 };
 pub use x11::{X11ManagerPort, X11XSettingsManager, claim_x11_manager};
 
-/// Port the engine implements: report whether the selection is already owned.
-pub trait SelectionOwner {
-    fn selection_owner_exists(&self, selection: &str) -> bool;
-}
-
-/// Claim `_XSETTINGS_S0` only when no owner exists. Never steals ownership.
-pub fn claim_manager<O: SelectionOwner>(owner: &O) -> FlameResult<()> {
-    if owner.selection_owner_exists(XSETTINGS_SELECTION) {
-        return Err(FlameError::unavailable(
-            "XSettings manager already owned; refusing to replace existing owner",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct FakeOwner {
-        owned: bool,
-    }
-
-    impl SelectionOwner for FakeOwner {
-        fn selection_owner_exists(&self, selection: &str) -> bool {
-            assert_eq!(selection, XSETTINGS_SELECTION);
-            self.owned
-        }
-    }
 
     #[test]
     fn dark_is_default_and_publishes_dark_preference() {
@@ -265,15 +250,6 @@ mod tests {
             strings.get("Net/IconThemeName").map(String::as_str),
             Some("breeze-dark")
         );
-    }
-
-    #[test]
-    fn refuses_to_replace_existing_manager_owner() {
-        let owned = FakeOwner { owned: true };
-        let error = claim_manager(&owned).expect_err("must refuse existing owner");
-        assert_eq!(error.code, flamewm_api::ErrorCode::Unavailable);
-        let free = FakeOwner { owned: false };
-        claim_manager(&free).expect("free selection may be claimed");
     }
 
     #[test]
@@ -386,6 +362,25 @@ mod tests {
                 .get("Net/ThemeName")
                 .map(String::as_str),
             Some("Breeze-Dark")
+        );
+    }
+
+    #[test]
+    fn dpi_follows_the_device_scale_and_falls_back_on_bad_input() {
+        assert_eq!(dpi_x1024_for_scale(1.0), 96 * 1024);
+        assert_eq!(dpi_x1024_for_scale(2.0), 192 * 1024);
+        assert_eq!(dpi_x1024_for_scale(1.25), 120 * 1024);
+        assert_eq!(dpi_x1024_for_scale(0.0), 96 * 1024);
+        assert_eq!(dpi_x1024_for_scale(-2.0), 96 * 1024);
+        assert_eq!(dpi_x1024_for_scale(f64::NAN), 96 * 1024);
+        assert_eq!(dpi_x1024_for_scale(f64::INFINITY), 96 * 1024);
+        let input = XSettingsInput {
+            dpi_x1024: dpi_x1024_for_scale(2.0),
+            ..XSettingsInput::default()
+        };
+        assert_eq!(
+            published_settings(&input).get("Xft/DPI"),
+            Some(&XSettingsValue::Integer(192 * 1024))
         );
     }
 }

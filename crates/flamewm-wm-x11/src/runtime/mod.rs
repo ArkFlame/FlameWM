@@ -109,18 +109,20 @@ pub fn run_with_settings_observer(
     run_session(config, Some(Box::new(observer)), wake)
 }
 
-/// Decide the reactor action for one settings-owner wake. Error or hangup
-/// readiness removes the source without draining. A failed drain removes it
-/// too. Only a clean drain keeps it registered.
+/// Decide the reactor action for one settings-owner wake. The drain always runs first, because a
+/// hangup arrives with the manager's last events still unread. Error or hangup readiness then
+/// removes the source. A failed drain removes it too. Only a clean drain on a live connection
+/// keeps it registered.
 fn settings_wake_step(
     readiness: FdReadiness,
     drain: impl FnOnce() -> Result<(), String>,
 ) -> FdAction {
+    let drained = drain();
     if readiness.error || readiness.hangup {
         eprintln!("flamewm: XSettings manager connection closed; no longer watching it");
         return FdAction::Remove;
     }
-    match drain() {
+    match drained {
         Ok(()) => FdAction::Continue,
         Err(error) => {
             eprintln!("flamewm: XSettings manager wake failed; no longer watching it: {error}");
@@ -208,13 +210,11 @@ fn run_session(
             match reactor.borrow_mut().register_fd_with_source_action(
                 uevents,
                 Interest::READ,
-                move |_, source, readiness| {
-                    if readiness.error || readiness.hangup {
-                        if let Some(runtime) = integrations_for_uevent.borrow_mut().as_mut() {
-                            runtime.set_power_event_driven(false);
-                        }
-                        return FdAction::Remove;
-                    }
+                move |_, source, _readiness| {
+                    // A netlink uevent socket never reports a hangup. Its readiness reports an
+                    // error only after a receive-queue overrun, and the drain's recv clears that
+                    // error. So the source stays armed whatever the readiness says: removing it
+                    // would silently end event-driven battery and radio updates for the session.
                     let events =
                         flamewm_integrations_linux::device_watch::drain_kernel_events(source);
                     if (events.power_supply || events.rfkill)
@@ -604,13 +604,18 @@ fn run_session(
                 publish_settings_snapshot(&settings_observer_for_hook, &host.settings_snapshot());
                 host_started = true;
             }
-            // ProviderDirty audio domain: drain only snapshots the audio fd delivered.
+            // ProviderDirty audio domain: drain only snapshots the audio fd delivered. A drain of
+            // several changes publishes the final state once; each signal carries the whole snapshot.
             {
                 let mut audio_updates = audio_updates_for_hook.borrow_mut();
+                let mut audio_changed = false;
                 for snapshot in audio_updates.drain(..) {
                     if host.system_mut().update_audio(snapshot) {
-                        emit_system_signals(host, &control_for_hook);
+                        audio_changed = true;
                     }
+                }
+                if audio_changed {
+                    emit_system_signals(host, &control_for_hook);
                 }
             }
             if let Some(error) = provider_error_for_hook.borrow_mut().take() {
@@ -720,8 +725,12 @@ fn run_session(
             // Battery-menu CPU sampling: deadline armed only while the menu is open (zero idle
             // wakeups), and rewritten only when it moves so an idle turn leaves the reactor's
             // earliest-wake cache clean.
+            let cpu_owner_open = integrations_for_hook
+                .borrow()
+                .as_ref()
+                .map(flamewm_integrations_linux::LinuxIntegrationRuntime::power_cpu_sampling);
             let (changed, next_cpu_due) = tick_power_cpu(
-                battery_menu_open_for_hook.get(),
+                power_cpu_wanted(battery_menu_open_for_hook.get(), cpu_owner_open),
                 power_cpu_due_for_hook.get(),
                 Instant::now(),
                 || {
@@ -956,18 +965,10 @@ where
     E: flamewm_api::ports::EnginePorts,
 {
     let snapshot = host.system_snapshot();
-    emit_control(
-        control,
-        &ControlSignal::SystemSnapshotChanged {
-            snapshot: snapshot.clone(),
-        },
-    );
-    emit_control(
-        control,
-        &ControlSignal::SystemChanged {
-            revision: snapshot.revision,
-        },
-    );
+    // Only `revision` is read after the move, so the snapshot goes to the payload cache without a clone.
+    let revision = snapshot.revision;
+    emit_control_owned(control, ControlSignal::SystemSnapshotChanged { snapshot });
+    emit_control(control, &ControlSignal::SystemChanged { revision });
 }
 
 /// Persisted `cursorTheme` from the settings file at startup, before the session

@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 
 use crate::file_chooser::publish_background_completion;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Families offered even on a machine with no fontconfig.
 pub(crate) const DEFAULT_FAMILIES: [&str; 3] = ["Liberation Sans", "Noto Sans", "DejaVu Sans"];
@@ -528,22 +528,19 @@ fn run_fc_list(limit: Duration) -> Option<String> {
         }
         String::from_utf8(bytes).ok()
     });
-    let deadline = Instant::now() + limit;
     // Exponential backoff from 5 ms to 50 ms between polls; the deadline and kill path are unchanged.
-    let mut pause = Duration::from_millis(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return reader.join().ok().flatten(),
-            Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(pause);
-                pause = (pause * 2).min(Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+    match flamewm_api::child_wait::wait_until(
+        &mut child,
+        limit,
+        Duration::from_millis(5),
+        Duration::from_millis(50),
+    ) {
+        Ok(Some(status)) if status.success() => reader.join().ok().flatten(),
+        Ok(Some(_)) | Err(_) => None,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
         }
     }
 }
@@ -671,9 +668,8 @@ pub(crate) fn status_text(scan: &FontScan, active: &ActiveFamily) -> String {
     }
 }
 
-/// The picker rows for `fonts` filtered by `query` (case-insensitive substring). Groups keep the fixed order
-/// System, `~/.fonts`, `~/.local/share/fonts`; a group with no matches is left out.
-pub(crate) fn picker_rows(fonts: &[InstalledFont], query: &str) -> Vec<PickerRow> {
+/// Families matching `query` (case-insensitive substring), in input order, each with its group.
+fn matching_families<'a>(fonts: &'a [InstalledFont], query: &str) -> Vec<(FontGroup, &'a str)> {
     let needle = query.trim();
     let folded_needle = (!needle.is_ascii()).then(|| needle.to_lowercase());
     // Keep matches in one buffer; separate per-group vectors allocate on every keystroke.
@@ -697,24 +693,64 @@ pub(crate) fn picker_rows(fonts: &[InstalledFont], query: &str) -> Vec<PickerRow
             matched_fonts.push((font.group, font.family.as_str()));
         }
     }
-    let mut rows = Vec::new();
-    for group in FontGroup::ALL {
-        let count = matched_fonts
-            .iter()
-            .filter(|(found_group, _)| *found_group == group)
-            .count();
-        if count == 0 {
-            continue;
-        }
-        rows.push(PickerRow::Heading { group, count });
-        rows.extend(
-            matched_fonts
+    matched_fonts
+}
+
+/// One page of the filtered picker. Only the rows on the page are built: the list of every
+/// matching family is not, so a repaint never clones names it will not show.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PickerPage {
+    /// The page actually shown, clamped to the pages that exist.
+    pub(crate) page: usize,
+    /// Headings plus families across the whole filtered list.
+    pub(crate) row_count: usize,
+    /// Families across the whole filtered list, without headings.
+    pub(crate) family_count: usize,
+    /// At most [`FONT_ROW_SLOTS`] rows of `page`.
+    pub(crate) rows: Vec<PickerRow>,
+}
+
+/// Page `page` of the picker for `fonts` filtered by `query`. Groups keep the fixed order System,
+/// `~/.fonts`, `~/.local/share/fonts`; a group with no matches is left out and gets no heading.
+pub(crate) fn picker_page(fonts: &[InstalledFont], query: &str, page: usize) -> PickerPage {
+    let matched = matching_families(fonts, query);
+    let headings: Vec<(FontGroup, usize)> = FontGroup::ALL
+        .into_iter()
+        .filter_map(|group| {
+            let count = matched
                 .iter()
                 .filter(|(found_group, _)| *found_group == group)
-                .map(|(_, name)| PickerRow::Family((*name).to_owned())),
-        );
+                .count();
+            (count > 0).then_some((group, count))
+        })
+        .collect();
+    let family_count = matched.len();
+    let row_count = family_count + headings.len();
+    let page = clamp_page(page, row_count);
+    let start = page * FONT_ROW_SLOTS;
+    let end = (start + FONT_ROW_SLOTS).min(row_count);
+    let on_page = |position: usize| (start..end).contains(&position);
+    let mut rows = Vec::with_capacity(end - start);
+    // `position` walks the virtual row list: a heading, then that group's families.
+    let mut position = 0;
+    for (group, count) in headings {
+        if on_page(position) {
+            rows.push(PickerRow::Heading { group, count });
+        }
+        position += 1;
+        for (_, name) in matched.iter().filter(|(found_group, _)| *found_group == group) {
+            if on_page(position) {
+                rows.push(PickerRow::Family((*name).to_owned()));
+            }
+            position += 1;
+        }
     }
-    rows
+    PickerPage {
+        page,
+        row_count,
+        family_count,
+        rows,
+    }
 }
 
 /// Number of pages for `row_count` rows; an empty list still has one (empty) page.
@@ -725,13 +761,6 @@ pub(crate) fn page_count(row_count: usize) -> usize {
 /// `page` clamped to the pages that exist for `row_count` rows.
 pub(crate) fn clamp_page(page: usize, row_count: usize) -> usize {
     page.min(page_count(row_count) - 1)
-}
-
-/// The rows shown on `page`, at most [`FONT_ROW_SLOTS`].
-pub(crate) fn page_slice(rows: &[PickerRow], page: usize) -> &[PickerRow] {
-    let start = clamp_page(page, rows.len()).saturating_mul(FONT_ROW_SLOTS);
-    let end = start.saturating_add(FONT_ROW_SLOTS).min(rows.len());
-    &rows[start.min(rows.len())..end]
 }
 
 /// The family after (`step = 1`) or before (`step = -1`) `current`, wrapping. A current value that is not in
@@ -848,7 +877,7 @@ mod tests {
             font("Dotted Sans", FontGroup::DotFonts),
         ];
         assert_eq!(
-            picker_rows(&fonts, ""),
+            picker_page(&fonts, "", 0).rows,
             [
                 PickerRow::Heading {
                     group: FontGroup::System,
@@ -869,7 +898,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            picker_rows(&fonts, "  DOT "),
+            picker_page(&fonts, "  DOT ", 0).rows,
             [
                 PickerRow::Heading {
                     group: FontGroup::DotFonts,
@@ -879,7 +908,7 @@ mod tests {
                 PickerRow::Family("Dotted Sans".to_owned()),
             ]
         );
-        assert_eq!(picker_rows(&fonts, "nothing matches").len(), 0);
+        assert_eq!(picker_page(&fonts, "nothing matches", 0).rows.len(), 0);
     }
 
     #[test]
@@ -887,14 +916,22 @@ mod tests {
         let fonts: Vec<InstalledFont> = (0..20)
             .map(|index| font(&format!("Font {index:02}"), FontGroup::System))
             .collect();
-        let rows = picker_rows(&fonts, "");
-        assert_eq!(rows.len(), 21, "one heading plus twenty families");
-        assert_eq!(page_count(rows.len()), 3);
-        assert_eq!(page_slice(&rows, 0).len(), FONT_ROW_SLOTS);
-        assert_eq!(page_slice(&rows, 2).len(), 21 - 2 * FONT_ROW_SLOTS);
-        assert_eq!(page_slice(&rows, 99), page_slice(&rows, 2));
+        let first = picker_page(&fonts, "", 0);
+        assert_eq!(first.row_count, 21, "one heading plus twenty families");
+        assert_eq!(first.family_count, 20);
+        assert_eq!(page_count(first.row_count), 3);
+        assert_eq!(first.rows.len(), FONT_ROW_SLOTS);
+        // Page 1 starts at row 8: row 0 is the heading, so row 8 is the seventh family.
+        let second = picker_page(&fonts, "", 1);
+        assert_eq!(second.rows.len(), FONT_ROW_SLOTS);
+        assert_eq!(second.rows[0], PickerRow::Family("Font 07".to_owned()));
+        let last = picker_page(&fonts, "", 2);
+        assert_eq!(last.page, 2);
+        assert_eq!(last.rows.len(), 21 - 2 * FONT_ROW_SLOTS);
+        assert_eq!(picker_page(&fonts, "", 99), last);
         assert_eq!(page_count(0), 1);
-        assert_eq!(page_slice(&[], 4).len(), 0);
+        let empty = picker_page(&[], "", 4);
+        assert_eq!((empty.page, empty.row_count, empty.rows.len()), (0, 0, 0));
     }
 
     #[test]

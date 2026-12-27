@@ -249,13 +249,16 @@ struct PressedSlot {
 /// projections do not re-hash the whole buffer and identical icons share one source.
 #[must_use]
 pub fn pixmap_to_image(pixmap: &IconPixmap, key: &IconCacheKey) -> RuntimeImage {
-    let pixels = pixmap
-        .argb
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|argb| [argb[1], argb[2], argb[3], argb[0]])
-        .collect();
+    // Sized up front: a `flat_map` reports no exact length, so `collect` would regrow the buffer.
+    let mut pixels: Vec<u8> = Vec::with_capacity(pixmap.argb.len());
+    pixels.extend(
+        pixmap
+            .argb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|argb| [argb[1], argb[2], argb[3], argb[0]]),
+    );
     RuntimeImage {
         source: format!(
             "tray-sni-{:016x}-{}x{}",
@@ -355,21 +358,14 @@ impl TrayHost {
     /// the shell then runs without a tray.
     #[must_use]
     pub fn connect() -> Option<Self> {
+        // Covers the StatusNotifier name claims and AddMatch round trips (blocking, bus-bound).
+        let scope = flamewm_profiler::ProfilePoint::new("shell.tray.connect");
+        let _s = scope.start();
         match TrayWatcher::connect() {
             Ok(watcher) => {
                 // The connected decision emits no notice; the host stays live.
                 debug_assert!(tray_degrade_cause(&TrayStartup::Connected).is_none());
-                Some(Self {
-                    watcher,
-                    entries: Vec::new(),
-                    revision: None,
-                    page: 0,
-                    dirty: true,
-                    menu_request: None,
-                    pressed: None,
-                    slot_images: RefCell::new(std::array::from_fn(|_| None)),
-                    paints: RefCell::new(HashMap::new()),
-                })
+                Some(Self::from_watcher(watcher))
             }
             Err(error) => {
                 let startup = TrayStartup::WatcherUnavailable(error.message);
@@ -381,6 +377,26 @@ impl TrayHost {
                 }
                 None
             }
+        }
+    }
+
+    /// [`TrayHost::connect`] over a session connection that is already open. The shell's reconnect
+    /// dials on a worker thread and hands the connection here, so the reactor only claims the names.
+    pub fn from_pump(pump: flamewm_dbus_reactor::BusPump) -> flamewm_api::FlameResult<Self> {
+        TrayWatcher::from_pump(pump).map(Self::from_watcher)
+    }
+
+    fn from_watcher(watcher: TrayWatcher) -> Self {
+        Self {
+            watcher,
+            entries: Vec::new(),
+            revision: None,
+            page: 0,
+            dirty: true,
+            menu_request: None,
+            pressed: None,
+            slot_images: RefCell::new(std::array::from_fn(|_| None)),
+            paints: RefCell::new(HashMap::new()),
         }
     }
 

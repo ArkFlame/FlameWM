@@ -502,7 +502,15 @@ fn run() -> Result<i32, Box<dyn Error>> {
         );
     }
 
-    // Titlebar font resolved once before the first frame (`fc-match` runs here, never per frame).
+    // Titlebar font search starts on its worker here; `fc-match` and the directory walks never run on
+    // the loop. Titlebars paint without text until the worker pings this source, which repaints them.
+    let (font_ping, font_source) = smithay::reexports::calloop::ping::make_ping()?;
+    handle.insert_source(font_source, |(), (), state| {
+        if font::take_ready() {
+            state.request_redraw();
+        }
+    })?;
+    font::set_wake(font_ping);
     font::warm();
 
     // Backend first: the seat is taken here, and a failure must not leave a half-started
@@ -810,28 +818,21 @@ fn run() -> Result<i32, Box<dyn Error>> {
 
     // A completed flip is not a desktop. The first frame is painted inside backend init, before
     // XWayland exists, and contains only the clear colour and the cursor; XWayland readiness is what
-    // actually puts windows on screen. If autostart clients are configured but XWayland never
-    // becomes ready, the VT holds a near-black frame forever with no way forward, so end the run:
-    // `NativeSession::drop` releases DRM master and logind control, `main` exits non-zero and the
-    // session wrapper reports the failure, which returns the greeter instead of a dead black VT.
-    // A session with no autostart clients (a nested dev run, or one that deliberately skipped
-    // XWayland) is not waiting for a desktop and arms no deadline.
+    // actually puts windows on screen. This deadline is a diagnostic only: a slow XWayland (a thrashing
+    // machine took 27 s) is still a start in progress, so it is reported and the loop keeps running.
+    // A stalled loop is a different case and is handled by the freeze watchdog, which declares it,
+    // waits, and only then aborts. A session with no autostart clients (a nested dev run, or one that
+    // deliberately skipped XWayland) is not waiting for a desktop and arms no deadline.
     if !state.autostart.is_empty() {
         handle.insert_source(
             Timer::from_duration(Duration::from_millis(CONTENT_DEADLINE_MS)),
             |_, (), state| {
                 if state.desktop_pending() {
-                    stage_line(
-                        Stage::Xwayland,
-                        StageStatus::Fail,
-                        "no_client_before_deadline",
-                    );
+                    stage_line(Stage::Xwayland, StageStatus::Fail, "slow_no_desktop,continuing");
                     flamewm_api::diag_eprintln!(
                         "flamewm-wayland: no desktop after {CONTENT_DEADLINE_MS}ms \
-                         (XWayland never became ready); giving the VT back"
+                         (XWayland still starting); continuing, a slow start is not a failure"
                     );
-                    state.report_startup_failure("no_desktop_before_deadline");
-                    state.loop_signal.stop();
                 }
                 TimeoutAction::Drop
             },

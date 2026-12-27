@@ -80,6 +80,36 @@ pub fn project_network_status(
     document.text_ref("network-action-error", error.unwrap_or_default())
 }
 
+/// The device label of one AP: its interface name, or the device object path tail when no
+/// interface was reported.
+fn adapter_device_label(ap: &flamewm_api::system::NetworkAccessPointSnapshot) -> &str {
+    if ap.interface.is_empty() {
+        ap.device_path.rsplit('/').next().unwrap_or_default()
+    } else {
+        ap.interface.as_str()
+    }
+}
+
+/// True when the scan reports rows from more than one wireless device. Computed once per
+/// projection: [`ap_adapter_label`] then needs no scan for the common single-device case.
+fn multiple_adapter_devices(network: &flamewm_api::system::NetworkSnapshot) -> bool {
+    // Two distinct non-empty device labels, found by borrowed comparison: the previous
+    // BTreeSet allocated one String per access point on every call.
+    let mut first: Option<&str> = None;
+    for ap in &network.access_points {
+        let current = adapter_device_label(ap);
+        if current.is_empty() {
+            continue;
+        }
+        match first {
+            None => first = Some(current),
+            Some(existing) if existing != current => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
 /// Adapter label for one AP row, shown only when the scan spans more than one wireless
 /// device. The identity is the originating device's interface name
 /// (`NetworkAccessPointSnapshot::interface`, from that device's `Device.Interface`) —
@@ -87,43 +117,20 @@ pub fn project_network_status(
 /// would mislabel rows reported by another adapter. Falls back to the device object
 /// path tail when an interface was not reported. `Bluetooth` rows set the precedent:
 /// the real adapter path is appended to the status node when several adapters are present.
+/// `multiple_devices` is [`multiple_adapter_devices`] for the same snapshot.
 fn ap_adapter_label(
     network: &flamewm_api::system::NetworkSnapshot,
     ap_path: &str,
+    multiple_devices: bool,
 ) -> Option<String> {
-    fn label(ap: &flamewm_api::system::NetworkAccessPointSnapshot) -> &str {
-        if ap.interface.is_empty() {
-            ap.device_path.rsplit('/').next().unwrap_or_default()
-        } else {
-            ap.interface.as_str()
-        }
-    }
-    // Two distinct non-empty device labels, found by borrowed comparison: the previous
-    // BTreeSet allocated one String per access point on every call.
-    let mut first: Option<&str> = None;
-    let mut multiple = false;
-    for ap in &network.access_points {
-        let current = label(ap);
-        if current.is_empty() {
-            continue;
-        }
-        match first {
-            None => first = Some(current),
-            Some(existing) if existing != current => {
-                multiple = true;
-                break;
-            }
-            Some(_) => {}
-        }
-    }
-    if !multiple {
+    if !multiple_devices {
         return None;
     }
     let label = network
         .access_points
         .iter()
         .find(|ap| ap.path == ap_path)
-        .map(label)
+        .map(adapter_device_label)
         .unwrap_or_default();
     (!label.is_empty()).then(|| format!("device {label}"))
 }
@@ -161,7 +168,9 @@ pub fn project_network_details(
         },
         access_point,
     );
-    if let Some(adapter) = ap_adapter_label(&snapshot.system.network, &row.path) {
+    let network = &snapshot.system.network;
+    let multiple_devices = multiple_adapter_devices(network);
+    if let Some(adapter) = ap_adapter_label(network, &row.path, multiple_devices) {
         details.push_str(" · ");
         details.push_str(&adapter);
     }
@@ -207,6 +216,7 @@ pub fn project_network_full(
     let mut name_id = String::with_capacity(24);
     let mut status_id = String::with_capacity(28);
     let mut status = String::with_capacity(32);
+    let mut forget_id = String::with_capacity(24);
     // Dedicated connected container: independent of paging, shown on every page.
     // The connected row is filtered by the same search query as Available rows.
     let connected = crate::taskbar::status::network::connected_row(&snapshot.system)
@@ -318,6 +328,7 @@ pub fn project_network_full(
             query,
             scroll_offset,
         );
+        let multiple_devices = multiple_adapter_devices(network);
         for index in 0..crate::taskbar::status::network::NETWORK_SLOT_COUNT {
             let row = window.get(index);
             slot_id.clear();
@@ -341,12 +352,13 @@ pub fn project_network_full(
                 if pending_secret_path == Some(row.path.as_str()) {
                     status.push_str(" · password required");
                 }
-                if let Some(adapter) = ap_adapter_label(network, &row.path) {
+                if let Some(adapter) = ap_adapter_label(network, &row.path, multiple_devices) {
                     status.push_str(" · ");
                     status.push_str(&adapter);
                 }
             }
-            let forget_id = format!("{slot_id}-forget");
+            forget_id.clear();
+            let _ = write!(forget_id, "{slot_id}-forget");
             project_wifi_forget(
                 document,
                 &forget_id,

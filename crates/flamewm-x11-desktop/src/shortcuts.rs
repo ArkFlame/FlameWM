@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use flamewm_api::chord::chord_tokens;
 use flamewm_api::shortcuts::{
     ACTION_KEYBOARD_MOVE, ACTION_KEYBOARD_RESIZE, ACTION_WINDOW_CLOSE, KeyBinding,
 };
@@ -118,6 +119,10 @@ pub fn keysym_for_name(name: &str) -> Option<u32> {
     if let Some(only) = single.filter(char::is_ascii_alphanumeric) {
         return Some(u32::from(only.to_ascii_lowercase()));
     }
+    // The plus key (keysym `plus`, 0x2b) is the one punctuation key a chord names: `Ctrl++`.
+    if single == Some('+') {
+        return Some(u32::from('+'));
+    }
     KEYSYM_NAMES
         .iter()
         .find(|(known, _)| known.eq_ignore_ascii_case(name))
@@ -169,7 +174,7 @@ pub struct KeyChord {
 /// The last token is the key. A single modifier token is a bare-modifier key
 /// (for example `Super` means the left Super key).
 pub fn parse_binding(normalized: &str) -> FlameResult<KeyChord> {
-    let tokens: Vec<&str> = normalized.split('+').map(str::trim).collect();
+    let tokens: Vec<&str> = chord_tokens(normalized).collect();
     let Some((key, prefix)) = tokens.split_last() else {
         return Err(FlameError::new(ErrorCode::InvalidArgument, "empty binding"));
     };
@@ -876,6 +881,23 @@ mod tests {
             .expect_err("unmapped keysym must fail");
         assert_eq!(error.code, ErrorCode::NotFound);
         assert!(!grabs.has_staged());
+    }
+
+    #[test]
+    fn parse_keeps_the_plus_key() {
+        let plus = parse_binding("Ctrl++").expect("Ctrl with the plus key");
+        assert_eq!(plus.keysym, u32::from('+'));
+        assert_eq!(plus.modifiers, MOD_CONTROL);
+        assert_eq!(
+            parse_binding("+").expect("bare plus key").keysym,
+            u32::from('+')
+        );
+        assert_eq!(
+            parse_binding("Super+Shift++")
+                .expect("plus under two modifiers")
+                .modifiers,
+            MOD_SUPER | MOD_SHIFT
+        );
     }
 
     #[test]

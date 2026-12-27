@@ -168,7 +168,13 @@ impl LockLoop {
     /// A failed frame keeps the previous background; `next_frame` already moved on, so the
     /// next due frame retries.
     pub(super) fn animate(&mut self, runtime: &mut SurfaceRuntime, now: Instant) {
-        if self.obscured || self.saver.phase() != Phase::RibbonsActive || now < self.next_frame {
+        if self.saver.phase() != Phase::RibbonsActive {
+            // No frame is due outside the ribbons phase. Stopping the cadence also clears a deadline
+            // left in the past, which would otherwise keep the reactor on a zero timeout.
+            self.frame_pacer.set_running(false);
+            return;
+        }
+        if self.obscured || now < self.next_frame {
             return;
         }
         let Some(frames) = self.frames.as_mut() else {

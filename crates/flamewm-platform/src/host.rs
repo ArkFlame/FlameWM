@@ -549,6 +549,12 @@ impl<E: EnginePorts> PlatformHost<E> {
         self.settings.snapshot()
     }
 
+    /// Borrowed [`Self::settings_snapshot`] for readers that only look at a few keys.
+    #[must_use]
+    pub fn settings_snapshot_ref(&self) -> &SettingsSnapshot {
+        self.settings.snapshot_ref()
+    }
+
     /// Pushes the committed "raise maximum volume" value into the system service, the one
     /// authority every volume write (UI, keys, IPC) is clamped against.
     fn sync_volume_cap(&mut self) {

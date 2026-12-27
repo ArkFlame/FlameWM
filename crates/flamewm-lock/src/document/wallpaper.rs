@@ -1,12 +1,13 @@
 //! Per-output lock wallpaper: decode, cover-scale, shared-root crop, and the bounded raster cache.
 use std::fs;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use flamewm_api::Rect;
 use flamewm_image_core::scale::{ScaleFilter, scale_rgba};
 use flamewm_image_core::{ImageSourceFormat, RgbaImage, decode_bytes};
 use flamewm_ui_document::RuntimeImage;
 
+use super::SharedBackground;
 use crate::background;
 use crate::settings::{DEFAULT_BACKGROUND, LockBackgroundMode, LockSettings};
 
@@ -28,6 +29,12 @@ fn builtin_background_rgba() -> Option<RgbaImage> {
 /// fill of the configured `lockBackgroundColor`.
 #[must_use]
 pub fn background_image(settings: &LockSettings, width: u32, height: u32) -> RuntimeImage {
+    shared_background_image(settings, width, height).into()
+}
+
+/// The lock background as a shared handle. A cached cover is returned by handle, so the cache and
+/// the caller hold one allocation.
+fn shared_background_image(settings: &LockSettings, width: u32, height: u32) -> SharedBackground {
     if let Some(image) = decoded_background(settings, width, height) {
         return image;
     }
@@ -50,16 +57,16 @@ pub fn background_image(settings: &LockSettings, width: u32, height: u32) -> Run
         settings.blur_percent,
         settings.dim_percent,
     );
-    image
+    SharedBackground::from(image)
 }
 
 /// The root-sized lock background that every output crops from when `shareWallpaper` is on.
 /// Compute it once per pass and pass it to `background_for_output`; `None` when sharing is off
 /// or the root is empty.
 #[must_use]
-pub fn shared_root_background(settings: &LockSettings, root: Rect) -> Option<RuntimeImage> {
+pub fn shared_root_background(settings: &LockSettings, root: Rect) -> Option<SharedBackground> {
     (settings.share_wallpaper && root.is_valid())
-        .then(|| background_image(settings, root.width as u32, root.height as u32))
+        .then(|| shared_background_image(settings, root.width as u32, root.height as u32))
 }
 
 /// Background for `output`: the matching crop of the shared `canvas` when one is given,
@@ -69,8 +76,8 @@ pub fn background_for_output(
     settings: &LockSettings,
     root: Rect,
     output: Rect,
-    canvas: Option<&RuntimeImage>,
-) -> RuntimeImage {
+    canvas: Option<&SharedBackground>,
+) -> SharedBackground {
     let width = output.width.max(1) as u32;
     let height = output.height.max(1) as u32;
     if let Some(canvas) = canvas.filter(|_| output.is_valid())
@@ -84,16 +91,16 @@ pub fn background_for_output(
     {
         return crop;
     }
-    background_image(settings, width, height)
+    shared_background_image(settings, width, height)
 }
 
 fn crop_runtime_image(
-    image: &RuntimeImage,
+    image: &SharedBackground,
     x: u32,
     y: u32,
     width: u32,
     height: u32,
-) -> Option<RuntimeImage> {
+) -> Option<SharedBackground> {
     if width == 0
         || height == 0
         || x.checked_add(width)? > image.width
@@ -114,11 +121,11 @@ fn crop_runtime_image(
         let start = row.checked_mul(stride)?.checked_add(left)?;
         pixels.extend_from_slice(image.pixels.get(start..start.checked_add(row_bytes)?)?);
     }
-    Some(RuntimeImage {
+    Some(SharedBackground {
         source: image.source.clone(),
         width,
         height,
-        pixels,
+        pixels: Arc::new(pixels),
     })
 }
 
@@ -148,26 +155,27 @@ const MAX_OUTPUT_RASTERS: usize = 8;
 const MAX_OUTPUT_RASTER_BYTES: usize = 128 * 1024 * 1024;
 
 /// Resident bytes of a cache slice: the exact raster allocations retained, excluding the key.
-fn retained_bytes(cache: &[(OutputRasterKey, RuntimeImage)]) -> usize {
+fn retained_bytes(cache: &[(OutputRasterKey, SharedBackground)]) -> usize {
     cache.iter().map(|(_, image)| image.pixels.len()).sum()
 }
 
-static OUTPUT_RASTERS: OnceLock<std::sync::Mutex<Vec<(OutputRasterKey, RuntimeImage)>>> =
+static OUTPUT_RASTERS: OnceLock<std::sync::Mutex<Vec<(OutputRasterKey, SharedBackground)>>> =
     OnceLock::new();
 
-fn output_rasters() -> &'static std::sync::Mutex<Vec<(OutputRasterKey, RuntimeImage)>> {
+fn output_rasters() -> &'static std::sync::Mutex<Vec<(OutputRasterKey, SharedBackground)>> {
     OUTPUT_RASTERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 /// Returns the cached raster for `key`, decoding only on a miss. The full-resolution image is
 /// owned by the decode closure and dropped as soon as `cover_rgba` returns, so no second,
-/// source-sized copy stays resident beside the output-sized one.
+/// source-sized copy stays resident beside the output-sized one. The cache and the returned
+/// handle share one output-sized allocation.
 fn cached_cover(
     key: OutputRasterKey,
     decode: impl FnOnce() -> Option<RgbaImage>,
     width: u32,
     height: u32,
-) -> Option<RuntimeImage> {
+) -> Option<SharedBackground> {
     {
         let mut cache = output_rasters()
             .lock()
@@ -188,9 +196,10 @@ fn cached_cover(
     )
     .is_err()
     {
-        return Some(image);
+        return Some(SharedBackground::from(image));
     }
     // `natural` ends here; only the output-sized raster is retained below.
+    let image = SharedBackground::from(image);
     let mut cache = output_rasters()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -209,9 +218,8 @@ fn cached_cover(
     Some(image)
 }
 
-/// Moves a cache hit out and reinserts one clone as the newest entry. The returned image keeps
-/// the original raster allocation; only the retained copy is cloned, so a hit costs one deep copy
-/// of the full output raster rather than two.
+/// Moves a cache hit out and reinserts one clone as the newest entry. For a `SharedBackground`
+/// the clone is a handle copy, so the cache and the caller keep one raster allocation.
 fn promote_cached<T: Clone>(
     cache: &mut Vec<(OutputRasterKey, T)>,
     index: usize,
@@ -237,7 +245,11 @@ pub fn release_wallpaper_caches() {
 /// Reads and cover-scales the configured background image to the screen, or the
 /// built-in lock background when none is configured. Any failure returns `None`,
 /// so the caller falls back to a colour.
-fn decoded_background(settings: &LockSettings, width: u32, height: u32) -> Option<RuntimeImage> {
+fn decoded_background(
+    settings: &LockSettings,
+    width: u32,
+    height: u32,
+) -> Option<SharedBackground> {
     match (
         settings.background_mode,
         settings.background_image.as_deref(),
@@ -346,6 +358,10 @@ mod tests {
             assert_eq!(
                 first.pixels, second.pixels,
                 "cache hit must be pixel-identical"
+            );
+            assert!(
+                Arc::ptr_eq(&first.pixels, &second.pixels),
+                "cache hit must share the cached allocation"
             );
         }
         let held = output_rasters()
@@ -471,15 +487,15 @@ mod tests {
 
     #[test]
     fn shared_wallpaper_crop_uses_each_output_region() {
-        let image = RuntimeImage {
+        let image = SharedBackground::from(RuntimeImage {
             source: "test".to_string(),
             width: 2,
             height: 2,
             pixels: vec![1, 0, 0, 255, 2, 0, 0, 255, 3, 0, 0, 255, 4, 0, 0, 255],
-        };
+        });
         let crop = crop_runtime_image(&image, 1, 0, 1, 2).expect("valid crop");
         assert_eq!((crop.width, crop.height), (1, 2));
-        assert_eq!(crop.pixels, vec![2, 0, 0, 255, 4, 0, 0, 255]);
+        assert_eq!(*crop.pixels, vec![2, 0, 0, 255, 4, 0, 0, 255]);
         assert!(crop_runtime_image(&image, 2, 0, 1, 1).is_none());
     }
 

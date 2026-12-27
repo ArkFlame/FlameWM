@@ -369,9 +369,11 @@ fn text_script() -> Vec<(&'static str, Step, bool)> {
 /// Window backdrop at 80% opacity (`surface_alpha(80)` = 204 on the root), the terminal default.
 fn opacity_80_backdrop() -> crate::backdrop::WindowBackdrop {
     crate::backdrop::WindowBackdrop {
-        wallpaper: String::new(),
-        fit: "fill".to_string(),
-        packaged_root: std::path::PathBuf::new(),
+        // The bundled default, read relative to the working directory as before.
+        wallpaper: crate::backdrop::DesktopSource::Image {
+            path: std::path::PathBuf::from(flamewm_image_core::wallpaper::DEFAULT_WALLPAPER_PATH),
+            fit: flamewm_image_core::wallpaper::parse("fill"),
+        },
         opacity_percent: 80,
         blur_percent: 20,
     }

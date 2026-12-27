@@ -380,6 +380,11 @@ pub struct ProductSettings {
     pub edge_snap_enabled: bool,
     /// Edge-snap distance in px; file values are clamped to 4..=64 on load, API values must be in range.
     pub edge_snap_threshold_px: u16,
+    /// Pointer push onto an outer screen edge switches desktop (`desktopEdge.pointerSwitch`).
+    pub desktop_edge_pointer_switch: bool,
+    /// How long the pointer must push onto the edge before the switch, in ms (`desktopEdge.delayMs`,
+    /// 0..=1000; file values are clamped on load, API values must be in range).
+    pub desktop_edge_delay_ms: u16,
     pub hotkeys: BTreeMap<String, String>,
     pub unknown_keys: BTreeMap<String, String>,
 }
@@ -608,6 +613,8 @@ impl Default for ProductSettings {
             hot_corner_bottom_right: HotCornerAction::None,
             edge_snap_enabled: true,
             edge_snap_threshold_px: 16,
+            desktop_edge_pointer_switch: true,
+            desktop_edge_delay_ms: 75,
             hotkeys: BTreeMap::new(),
             unknown_keys: BTreeMap::new(),
         }

@@ -121,6 +121,8 @@ struct Assistant {
     clear_confirm: bool,
     /// The window is fully covered. The working ticker stops and repaints wait for the uncover event.
     obscured: bool,
+    /// `xdg-open` children started by the Powered link. Exited ones are reaped on the next click.
+    opened_links: Vec<std::process::Child>,
 }
 
 impl model::Pager for ChatStore {
@@ -183,6 +185,7 @@ impl Assistant {
             speech_stop: None,
             clear_confirm: false,
             obscured: false,
+            opened_links: Vec::new(),
         })
     }
 
@@ -198,6 +201,7 @@ impl Assistant {
                 self.notice = voice_setup_ui::progress_notice(percent, &label);
             }
             Msg::VoiceSetup(result) => self.fetched(result),
+            Msg::Captured(samples) => self.captured(samples),
             Msg::Heard(result) => self.heard(result),
             Msg::OsdClick => {
                 if self.osd.input(OsdInput::Click) == Some(OsdEvent::StopSpeaking) {
@@ -429,19 +433,33 @@ impl Assistant {
     fn cancel(&mut self) {
         if self.speaking || self.pending_speech.is_some() {
             self.stop_speech();
-            return;
+            // A turn can run while speech plays; Stop must end that turn too.
+            if !self.working {
+                return;
+            }
         }
         if self.osd.input(OsdInput::Escape) == Some(OsdEvent::CancelListening) {
             self.sync_osd();
         }
         if let Some(recording) = self.recording.take() {
-            let _ = recording.finish();
+            // Stopping waits on the capture process, so the discard runs off the window thread.
+            thread::spawn(move || {
+                let _ = recording.finish();
+            });
             self.notice = "Recording discarded.".into();
             return;
         }
         if self.working {
             self.cancel.cancel();
         }
+    }
+
+    /// The window is closing. Its only speech stop control is the OSD, which closes with it, so
+    /// speech stops here; the running turn is cancelled and the working ticker retires.
+    fn close(&mut self) {
+        self.cancel.cancel();
+        self.stop_ticker();
+        self.stop_speech();
     }
 
     /// Mic press: start recording, or stop and transcribe. Downloads the STT model first if absent.
@@ -451,13 +469,10 @@ impl Assistant {
             return;
         }
         if let Some(recording) = self.recording.take() {
-            let samples = recording.finish();
             self.set_osd(OsdState::Hidden);
-            if samples.is_empty() {
-                self.notice = "No audio was captured.".into();
-            } else {
-                self.transcribe(samples);
-            }
+            // Stopping waits on the capture process; the samples come back as a message.
+            let bus = self.bus.clone();
+            thread::spawn(move || bus.send(Msg::Captured(recording.finish())));
             return;
         }
         if self.downloading {
@@ -511,6 +526,15 @@ impl Assistant {
             );
             bus.send(Msg::Heard(stt.transcribe(&samples)));
         });
+    }
+
+    /// Samples of a capture that has stopped: transcribed, or reported as silence.
+    fn captured(&mut self, samples: Vec<i16>) {
+        if samples.is_empty() {
+            self.notice = "No audio was captured.".into();
+        } else {
+            self.transcribe(samples);
+        }
     }
 
     fn heard(&mut self, result: Result<String, AssistantError>) {
@@ -672,6 +696,16 @@ impl Assistant {
         }
     }
 
+    /// Opens `url` in the browser without waiting for it. The browser can keep `xdg-open` alive, so
+    /// the child is kept until it exits and the next click reaps it: no thread waits per click.
+    fn open_link(&mut self, url: &str) {
+        self.opened_links
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        if let Ok(child) = std::process::Command::new("xdg-open").arg(url).spawn() {
+            self.opened_links.push(child);
+        }
+    }
+
     fn action(&mut self, event: &UiActionEvent) {
         if event.action == "scroll" {
             if event.inside && !self.model_menu {
@@ -689,19 +723,7 @@ impl Assistant {
             return;
         }
         match event.action.as_str() {
-            "assistant.powered" => {
-                // A dropped `Child` stays a zombie until the assistant exits; a detached waiter reaps it.
-                if let Ok(mut child) = std::process::Command::new("xdg-open")
-                    .arg("https://ai.arkflame.com")
-                    .spawn()
-                {
-                    let _ = std::thread::Builder::new()
-                        .name("assistant-xdg-open-reap".to_owned())
-                        .spawn(move || {
-                            let _ = child.wait();
-                        });
-                }
-            }
+            "assistant.powered" => self.open_link("https://ai.arkflame.com"),
             "assistant.send" => self.submit(),
             "assistant.model-toggle" => self.toggle_model_menu(),
             "assistant.model-prev" => self.model_page = self.model_page.saturating_sub(1),
@@ -929,7 +951,7 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
     let app = Rc::new(RefCell::new(app));
     let event_app = Rc::clone(&app);
     let wake_app = Rc::clone(&app);
-    run_with_controller_events_role_two_readable_and_presses(
+    let result = run_with_controller_events_role_two_readable_and_presses(
         document,
         config,
         role,
@@ -1005,7 +1027,9 @@ fn show(state_dir: PathBuf, anchor: Option<popover::Anchor>) -> Result<(), Strin
             }
             Ok(())
         },
-    )
+    );
+    app.borrow_mut().close();
+    result
 }
 
 /// True when two working-animation steps show different text, so the header needs a repaint.

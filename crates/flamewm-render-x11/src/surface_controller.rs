@@ -244,7 +244,8 @@ pub struct SurfaceController {
     press_observer_armed: bool,
     /// Root presses observed while armed, drained by the owner.
     raw_press_observations: Vec<RawPressObservation>,
-    /// Desktop layer translucent popups and panels blend over; `None` keeps them solid.
+    /// Desktop layer translucent popups and panels blend over; `None` keeps them solid. Its held
+    /// wallpaper composition is released after `DESKTOP_SOURCE_IDLE` unused, one wake-up per hold.
     desktop: Option<crate::backdrop::DesktopLayer>,
     /// Last read of the root wallpaper-layout property and when it was read; refreshed at most
     /// once per second so per-tick backdrop requests skip the round trip.
@@ -302,11 +303,13 @@ impl SurfaceController {
         // their live scene, damage subscriptions and pending refresh deadline.
         let reopening =
             captures_backdrop && self.slides.kind(key).is_some_and(|active| !active.opening);
+        let backdrop_span = flamewm_profiler::start("render.show.popup_backdrop");
         if (!shown || reopening)
             && let Err(error) = self.install_popup_backdrop(id)
         {
             eprintln!("flamewm-render-x11: popup backdrop skipped (nonfatal): {error}");
         }
+        drop(backdrop_span);
         if let Some(config) = slide.filter(|config| config.transition != PopupTransition::Slide)
             && self.begin_overlay_show(id, config, shown, now)?
         {
@@ -398,6 +401,16 @@ impl SurfaceController {
         }
         cycle.advance("shape")?;
         cycle.advance("commit")?;
+        // Copy the finished frame before the map: a window mapped first shows its empty or stale
+        // backing for a frame (a hide releases the backbuffer), the flicker on every reopen.
+        let present_span = flamewm_profiler::start("render.show.present");
+        let instance = self.instance_mut(id)?;
+        unsafe {
+            instance.app.present_scene().map_err(mark_x_error)?;
+        }
+        drop(present_span);
+        cycle.advance("present")?;
+        let map_span = flamewm_profiler::start("render.show.map_raise");
         let map_status = unsafe { XMapWindow(display, window) };
         x_request_checked(map_status, "XMapWindow")?;
         // Slides stack above application windows; the panel clip keeps the emerging part hidden.
@@ -406,13 +419,9 @@ impl SurfaceController {
                 raise_above_taskbars(display, window, raise_targets(role, &taskbars));
             x_request_checked(raise_status, "XRaiseWindow")?;
         }
+        drop(map_span);
         cycle.advance("map_raise")?;
-        let instance = self.instance_mut(id)?;
-        unsafe {
-            instance.app.present_scene().map_err(mark_x_error)?;
-            flush_checked(display)?;
-        }
-        cycle.advance("present")?;
+        flush_checked(display)?;
         cycle.advance("grab_flush")?;
         debug_assert!(cycle.is_complete());
         self.instance_mut(id)?.shown = true;
@@ -444,16 +453,23 @@ impl SurfaceController {
         let token = self.register_x_wakeup(reactor)?;
         let mut events = Vec::new();
         let result: Result<usize, String> = (|| {
-            let timeout = match (
+            let now = Instant::now();
+            let desktop_release = self
+                .desktop_release_deadline()
+                .map(|due| due.saturating_duration_since(now));
+            let timeout = [
                 self.motion_frame_timeout(),
-                self.popup_live_timeout(Instant::now()),
-            ) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+                self.popup_live_timeout(now),
+                desktop_release,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             reactor
                 .dispatch(timeout)
                 .map_err(|error| error.to_string())?;
+            // Runs right after the wait so an idle deadline fires even if a later step fails.
+            self.release_idle_desktop(Instant::now());
             let drained = self.pump_events_owned(|event, _document| {
                 events.push(event);
                 Ok(())

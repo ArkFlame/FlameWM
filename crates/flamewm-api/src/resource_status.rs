@@ -148,6 +148,20 @@ impl StatusCell {
             .ok_or(StatusError::Unavailable)
     }
 
+    /// Reads only the fullscreen bit of the stored snapshot, without copying its app and group lists.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` when no status was stored or the slot is poisoned.
+    pub fn fullscreen_active(&self) -> Result<bool, StatusError> {
+        self.value
+            .lock()
+            .map_err(|_| StatusError::Unavailable)?
+            .as_ref()
+            .map(ResourceStatus::fullscreen_active)
+            .ok_or(StatusError::Unavailable)
+    }
+
     /// Clears and returns the change flag. Set by every `store` and by `mark_changed`.
     pub fn take_changed(&self) -> bool {
         self.changed.swap(false, Ordering::AcqRel)
@@ -223,17 +237,30 @@ impl StatusPublisher {
     ///
     /// `Unavailable` when no status was published or the slot is poisoned.
     pub fn snapshot(&self) -> Result<ResourceStatus, StatusError> {
+        // `load` already returns an owned copy, so its fields move into the redacted view instead
+        // of being copied a second time.
         let status = self.slot.load()?;
+        let fullscreen_active = status.fullscreen_active;
         Ok(ResourceStatus::new(
             status.generation,
-            status.capabilities.clone(),
+            status.capabilities,
             status.conflict,
             status.restore_health,
             (self.locked)(),
-            status.fullscreen_active(),
-            status.boost_app().cloned(),
-            status.cap_groups().to_vec(),
+            fullscreen_active,
+            status.boost_app,
+            status.cap_groups,
         ))
+    }
+
+    /// The fullscreen bit of the stored status. The lock does not redact it, so this equals
+    /// `snapshot()?.fullscreen_active()` without copying the boost app or the cap groups.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` when no status was published or the slot is poisoned.
+    pub fn fullscreen_active(&self) -> Result<bool, StatusError> {
+        self.slot.fullscreen_active()
     }
 }
 

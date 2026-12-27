@@ -14,6 +14,7 @@ mod paint;
 mod palette;
 mod preview;
 mod quick;
+mod rank;
 mod recent_docs;
 mod search;
 mod settings_sync;
@@ -29,6 +30,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -124,6 +126,8 @@ enum Loaded {
     Changed,
     /// A preview load finished: its generation, the entry and the content.
     Preview(u64, Entry, Preview),
+    /// A ranking finished or failed: applied only when it is for the newest request.
+    Ranked(rank::Reply),
 }
 
 /// Text and accent colours for the current glass tint.
@@ -174,14 +178,17 @@ struct Finder {
     hits_now: i64,
     hits_query: String,
     /// Parsed form of `hits_query` and every index position it matched, so a query that only adds
-    /// terms rescans those matches instead of the whole index (see `search::narrows`).
+    /// terms rescans those matches instead of the whole index (see `search::narrows`). Shared with
+    /// the ranking worker, which may scan only these positions.
     hits_parsed: Query,
-    hits_matches: Vec<usize>,
+    hits_matches: Arc<Vec<usize>>,
     /// Recent superseded pools, newest last, capped by `HITS_HISTORY_LIMIT`. Backspace (or any
     /// edit that widens the query) is not a narrowing of the current pool, so without these it
-    /// rescanned the whole index on the UI thread; any entry whose query narrows to the current
-    /// one is a valid superset pool instead. Cleared whenever the index revision moves.
-    hits_history: Vec<(Query, Vec<usize>)>,
+    /// rescanned the whole index; any entry whose query narrows to the current one is a valid
+    /// superset pool instead. Cleared whenever the index revision moves.
+    hits_history: Vec<(Query, Arc<Vec<usize>>)>,
+    /// Scans the index for the file results on the ranking worker (see `rank`).
+    rank_loader: rank::Loader,
     selected: usize,
     first: usize,
     navigating: bool,
@@ -194,6 +201,7 @@ struct Finder {
     /// The user's list or grid choice for search results. The home view is always tiles.
     grid: bool,
     groups: Vec<Vec<usize>>,
+    /// `Index::duplicates_revision` the `groups` were computed for.
     groups_revision: u64,
     theme: SettingsSnapshot,
     palette: Palette,
@@ -288,10 +296,6 @@ fn meta_line(entry: &Entry, now: i64) -> String {
 }
 
 fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::WindowBackdrop {
-    let text = |key: &str| match snapshot.values.get(key) {
-        Some(SettingValue::Text(value)) => value.clone(),
-        _ => String::new(),
-    };
     let blur = match snapshot.values.get("surfaceBlurPercent") {
         Some(SettingValue::Percent(value)) => (*value).min(100),
         _ => 80,
@@ -300,14 +304,14 @@ fn window_backdrop(snapshot: &SettingsSnapshot) -> flamewm_ui_x11::backdrop::Win
         Some(SettingValue::Percent(value)) => (*value).min(100),
         _ => 50,
     };
-    let fit = text("wallpaperFit");
     // One call: the pair was resolved twice, once per field, re-reading the appearance settings.
     let (opacity_percent, blur_percent) =
         flamewm_ui_core::glass::window_backdrop_material(snapshot, opacity, blur);
     flamewm_ui_x11::backdrop::WindowBackdrop {
-        wallpaper: text("wallpaper"),
-        fit: if fit.is_empty() { "fill".into() } else { fit },
-        packaged_root: flamewm_api::paths::workspace_packaged_root(),
+        wallpaper: flamewm_ui_x11::backdrop::desktop_source(
+            snapshot,
+            &flamewm_api::paths::workspace_packaged_root(),
+        ),
         opacity_percent,
         blur_percent,
     }
@@ -390,11 +394,14 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
     let backdrop = window_backdrop(&theme);
     let mut document = decode_document(UI)?.with_window_backdrop(backdrop);
     let shared = Shared::default();
+    // Connected before the window exists, so the first ranking request already has a worker to reach.
+    let (rank_loader, rank_job) = rank::channel(shared.clone());
     let mut app = Finder::new(
         home.to_owned(),
         shared.clone(),
         theme,
         pid_file.to_path_buf(),
+        rank_loader,
     );
     app.paint(&mut document)?;
 
@@ -416,6 +423,16 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                 .is_ok()
             {
                 let _ = preview_writer.write(&[1]);
+            }
+        });
+    });
+    let (mut rank_reader, mut rank_writer) = nonblocking_pair()?;
+    let rank_sender = sender.clone();
+    std::thread::spawn(move || {
+        // Each reply is for the newest request only; the window drops the rest by generation.
+        rank_job.run(|reply| {
+            if rank_sender.send(Loaded::Ranked(reply)).is_ok() {
+                let _ = rank_writer.write(&[1]);
             }
         });
     });
@@ -618,6 +635,14 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
             }
         })
         .map_err(|error| error.to_string())?;
+    let _rank_registration = reactor
+        .register_raw_fd_with_action(rank_reader.as_raw_fd(), Interest::READ, move |_, _| {
+            match drain(&mut rank_reader) {
+                UiWakeDrain::Keep => FdAction::Continue,
+                UiWakeDrain::Retire => FdAction::Remove,
+            }
+        })
+        .map_err(|error| error.to_string())?;
 
     let window = Rc::new(RefCell::new(app));
     let event_window = Rc::clone(&window);
@@ -713,6 +738,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                     Loaded::Preview(generation, entry, content) => {
                         app.accept_preview(generation, entry, content);
                     }
+                    Loaded::Ranked(reply) => app.accept_ranked(reply),
                 }
                 changed = true;
             }

@@ -205,22 +205,8 @@ fn stable_solid(
 ) -> SolidColorRenderElement {
     SOLID_SLOTS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.seq == u64::MAX {
-            let slots = &mut cache.slots;
-            let mut ordered: Vec<_> = slots
-                .iter()
-                .map(|(key, slot)| (key.clone(), slot.last_used))
-                .collect();
-            ordered.sort_unstable_by_key(|(_, stamp)| *stamp);
-            for (stamp, (key, _)) in ordered.into_iter().enumerate() {
-                // Keys were just collected from this map, so the slot is always present.
-                if let Some(slot) = slots.get_mut(&key) {
-                    slot.last_used = stamp as u64;
-                }
-            }
-            cache.seq = slots.len() as u64;
-        }
-        cache.seq += 1;
+        // A u64 stamp cannot realistically run out, so the clock only saturates.
+        cache.seq = cache.seq.saturating_add(1);
         let seq = cache.seq;
         let slots = &mut cache.slots;
         let (id, commit) = {
@@ -302,7 +288,8 @@ static TITLEBAR_FILL: std::sync::atomic::AtomicU32 =
 /// Desktop blur percent from `surface::surface_blur_percent`; 0 when flat.
 static DESKTOP_BLUR_PERCENT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// `reduceTransparency` as last committed. When set, no desktop blur is captured and no surface
-/// takes a backdrop: every material is opaque, so the blur has nothing to show.
+/// takes a backdrop: every material is opaque, so the blur has nothing to show. It starts `true` only
+/// until the first settings commit (see the opaque-before-settings rule above). The default is off.
 static GLASS_FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// Blur radius at 100% surface blur. Same value as the X11 `MAX_BLUR_RADIUS_PX` (render-x11).
 const MAX_BLUR_RADIUS_PX: f32 = 24.0;
@@ -358,13 +345,17 @@ pub(crate) fn current_titlebar_material() -> u32 {
     titlebar_fill().0
 }
 
-/// Records the shared glass fill and flat flag. Returns whether the titlebar fill changed.
+/// Records the shared glass fill, blur percent and flat flag. Returns whether the fill or the blur
+/// percent changed, so the caller invalidates the cached bars and repaints. A blur-only change used to
+/// return `false`, which skipped that repaint.
 pub(crate) fn set_glass_fill(rgb: u32, alpha: u8, blur_percent: u8, flat: bool) -> bool {
     let packed = (u32::from(alpha) << 24) | (rgb & 0x00ff_ffff);
-    let changed = TITLEBAR_FILL.swap(packed, std::sync::atomic::Ordering::Relaxed) != packed;
-    DESKTOP_BLUR_PERCENT.store(blur_percent, std::sync::atomic::Ordering::Relaxed);
+    let fill_changed = TITLEBAR_FILL.swap(packed, std::sync::atomic::Ordering::Relaxed) != packed;
+    let blur_changed = DESKTOP_BLUR_PERCENT
+        .swap(blur_percent, std::sync::atomic::Ordering::Relaxed)
+        != blur_percent;
     GLASS_FLAT.store(flat, std::sync::atomic::Ordering::Relaxed);
-    changed
+    fill_changed || blur_changed
 }
 
 /// Titlebar `(rgb, alpha)` as committed by `set_glass_fill`.
@@ -373,7 +364,7 @@ pub(crate) fn titlebar_fill() -> (u32, u8) {
     (packed & 0x00ff_ffff, (packed >> 24) as u8)
 }
 
-/// Whether `reduceTransparency` (the flat default) is in effect.
+/// Whether `reduceTransparency` is on, making glass flat. Off is the schema default.
 pub(crate) fn glass_flat() -> bool {
     GLASS_FLAT.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -409,14 +400,22 @@ fn prewarm_chrome_glyphs() {
     let edge = crate::chrome_buttons::glyph_edge();
     let key = (u64::from(edge) << 1) | u64::from(TITLEBAR_LIGHT.load(Ordering::Relaxed));
     if WARMED.swap(key, Ordering::Relaxed) != key {
-        crate::chrome_buttons::prewarm_glyphs(edge);
+        // The SVG rasterisation runs on a worker, like the titlebar font; a glyph the worker has not
+        // reached yet is still rasterised on demand, so a frame never waits on the worker.
+        let spawned = std::thread::Builder::new()
+            .name("chrome-glyph-prewarm".to_owned())
+            .spawn(move || {
+                flamewm_integrations_linux::background::lower_current_thread();
+                crate::chrome_buttons::prewarm_glyphs(edge);
+            });
+        if spawned.is_err() {
+            crate::chrome_buttons::prewarm_glyphs(edge);
+        }
     }
 }
 
 const BORDER: u32 = flamewm_skin::recipes::window_chrome::WINDOW_CHROME.border.0;
 
-/// Keep one premultiplied ARGB bitmap per managed window. No raster work or allocations on
-/// steady-state frames: rebuilding happens only on resize/focus/hover/title changes.
 /// Physical pixel of a logical coordinate at `scale`; identity at 1.0.
 pub(crate) fn physical_point(x: i32, y: i32, scale: f64) -> Point<i32, Physical> {
     (
@@ -441,13 +440,14 @@ fn physical_radius(radius: u8, scale: f64) -> u8 {
     (f64::from(radius) * scale).round().min(f64::from(u8::MAX)) as u8
 }
 
-/// Physical rectangle of a decorated client's body: the logical client rect rounded like surfaces.
-/// A floating taskbar's band `(x, y, w, h)` in window px, as element-local physical pixels at `scale`.
-/// The Dock's element origin is its window origin, so the band needs no offset.
+/// A floating taskbar's band `(x, y, w, h)` in X pixels, as element-local physical pixels. `scale` is the
+/// factor the element is drawn at per X pixel (`output scale / XWayland client scale`). The Dock's element
+/// origin is its window origin, so the band needs no offset.
 pub(crate) fn dock_band_physical(band: [u32; 4], scale: f64) -> [i32; 4] {
     band.map(|value| (f64::from(value) * scale).round() as i32)
 }
 
+/// Physical rectangle of a decorated client's body: the logical client rect rounded like surfaces.
 pub(crate) fn client_backdrop_rect(rect: Rect, scale: f64) -> Rectangle<i32, Physical> {
     let origin = physical_point(rect.x, rect.y, scale);
     let end = physical_point(rect.x + rect.w, rect.y + rect.h, scale);
@@ -1741,10 +1741,18 @@ fn scene_elements_with(
                             // A Dock's published pill radius clips its corners in the shader. The X11 buffer
                             // may be XRGB (software XWayland), whose corner pixels carry no alpha and would
                             // otherwise composite as opaque black.
-                            let radius = u8::try_from(entry.corner_radius).unwrap_or(u8::MAX);
+                            // The published radius is in X pixels too: convert it with the same factor as the band.
+                            let radius = physical_radius(
+                                u8::try_from(entry.corner_radius).unwrap_or(u8::MAX),
+                                scale / client_scale,
+                            );
                             // A floating taskbar draws only its bar: the strip beside it is transparent, so
                             // the clip band (element-local physical px) is applied through the same program.
-                            let band = entry.dock_band.map(|band| dock_band_physical(band, scale));
+                            // The band is in X pixels, and the X11 element is drawn at `scale / client_scale`
+                            // device px per X px, so the clip uses that same factor (not the output scale).
+                            let band = entry
+                                .dock_band
+                                .map(|band| dock_band_physical(band, scale / client_scale));
                             let program = (radius > 0 || band.is_some())
                                 .then(|| decorations.clip_program(renderer))
                                 .flatten();
@@ -2093,7 +2101,17 @@ pub fn render_frame(state: &mut State) {
     };
     state.flush_pending_configure();
     if let Err(error) = render_into(state, &mut backend, scene_dirty) {
-        flamewm_api::diag_eprintln!("flamewm-wayland: frame failed: {error}");
+        // A persistent failure prints when its text changes, not on every paint pass.
+        static FRAME_FAILED: std::sync::Mutex<flamewm_api::repeat_log::RepeatLog> =
+            std::sync::Mutex::new(flamewm_api::repeat_log::RepeatLog::new());
+        let text = error.to_string();
+        let fresh = FRAME_FAILED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .should_emit(&text);
+        if fresh {
+            flamewm_api::diag_eprintln!("flamewm-wayland: frame failed: {text}");
+        }
     }
     // The first submit has now bound and presented the surface. One query decides whether the
     // swapchain can take damage at all; a refusal is latched by `note_winit_buffer_age` and never
@@ -2143,7 +2161,16 @@ fn render_into(
     if scene_dirty || cached.is_none() {
         refresh_desktop_backdrop(state, backend.renderer(), size)?;
         if let Err(error) = refresh_dock_backdrops(state, backend.renderer()) {
-            flamewm_api::diag_eprintln!("flamewm-wayland: dock backdrop failed: {error}");
+            static DOCK_BACKDROP_FAILED: std::sync::Mutex<flamewm_api::repeat_log::RepeatLog> =
+                std::sync::Mutex::new(flamewm_api::repeat_log::RepeatLog::new());
+            let text = error.to_string();
+            let fresh = DOCK_BACKDROP_FAILED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .should_emit(&text);
+            if fresh {
+                flamewm_api::diag_eprintln!("flamewm-wayland: dock backdrop failed: {text}");
+            }
         }
     }
     lap.mark(stage_timers::Stage::DesktopBackdrop);

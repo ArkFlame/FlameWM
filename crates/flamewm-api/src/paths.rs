@@ -24,18 +24,23 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
     find_in_path_from(name, &paths)
 }
 
+/// Relative `PATH` entries, including the empty entry POSIX reads as the working directory, are
+/// skipped: a desktop session must not run a program a stray cwd or relative entry provides.
 fn find_in_path_from(name: &str, paths: &OsStr) -> Option<PathBuf> {
     env::split_paths(paths)
+        .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(name))
         .find(|path| path.is_file())
 }
 
-/// `$var` when set and non-empty, else `$HOME/<home_relative>`. `None` when neither resolves.
+/// `$var` when set to an absolute path, else `$HOME/<home_relative>`. `None` when neither resolves.
+/// A relative `$var` is ignored, as the XDG specification requires, matching [`XdgDirs`].
 #[must_use]
 pub fn xdg_dir(var: &str, home_relative: &str) -> Option<PathBuf> {
     env::var_os(var)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .or_else(|| home_dir().map(|home| home.join(home_relative)))
 }
 
@@ -250,6 +255,10 @@ mod tests {
             find_in_path_from("test-command", directory.as_os_str()),
             Some(expected)
         );
+        // Relative entries, including the empty entry POSIX reads as the working directory, are never
+        // searched. Cargo runs tests from the crate root, which holds `Cargo.toml`.
+        assert_eq!(find_in_path_from("Cargo.toml", OsStr::new(".")), None);
+        assert_eq!(find_in_path_from("Cargo.toml", OsStr::new("")), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 

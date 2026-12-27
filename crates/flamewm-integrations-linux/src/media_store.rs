@@ -9,10 +9,17 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use flamewm_image_core::{ImageSourceFormat, decode_bytes};
+use flamewm_image_core::{
+    ImageSourceFormat, check_size_limits_within, decode_bytes, header_dimensions,
+};
 
 /// Largest source file accepted for import (64 MiB).
 pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+/// Per-use decode caps, checked from the header before any pixel buffer exists (RGBA is 4 bytes a
+/// pixel). The shared 100 Mpx budget would let one hostile header allocate about 400 MB here.
+/// Wallpapers allow 8K UHD (about 132 MiB); avatars and start icons allow 4096 squared (64 MiB).
+const WALLPAPER_MAX_PIXELS: u64 = 7680 * 4320;
+const ICON_MAX_PIXELS: u64 = 4096 * 4096;
 const STORE_SUBDIR: &str = "flamewm/wallpapers";
 const SHORT_HASH_LEN: usize = 16;
 
@@ -39,6 +46,14 @@ impl MediaKind {
     /// Start icons are PNG/WebP/JPEG only; wallpapers and avatars also accept GIF.
     fn accepts(self, format: ImageSourceFormat) -> bool {
         !matches!(self, Self::StartIcon) || !matches!(format, ImageSourceFormat::Gif)
+    }
+
+    /// Largest decoded image this kind may hold.
+    fn max_pixels(self) -> u64 {
+        match self {
+            Self::DesktopWallpaper | Self::LockWallpaper => WALLPAPER_MAX_PIXELS,
+            Self::Avatar | Self::StartIcon => ICON_MAX_PIXELS,
+        }
     }
 }
 
@@ -127,6 +142,16 @@ impl MediaStore {
                 MediaKind::StartIcon => MediaError::UnsupportedStartIconFormat,
                 _ => MediaError::UnsupportedFormat,
             })?;
+        // An unreadable header, or one over this kind's cap, is refused before the decoder allocates.
+        let within_cap = header_dimensions(bytes, format).is_some_and(|(width, height)| {
+            check_size_limits_within(width, height, kind.max_pixels()).is_ok()
+        });
+        if !within_cap {
+            return Err(MediaError::Decode(format!(
+                "image header is unreadable or larger than {} pixels",
+                kind.max_pixels()
+            )));
+        }
         let image = decode_bytes(bytes, format).map_err(MediaError::Decode)?;
         let (width, height) = (image.width, image.height);
         let sha256_hex = sha256_hex(bytes);
@@ -596,6 +621,22 @@ mod tests {
 
     fn import_desktop(dir: &TempDir, src: &Path) -> Result<ImportedMedia, MediaError> {
         store_in(dir).import(src, MediaKind::DesktopWallpaper)
+    }
+
+    #[test]
+    fn header_over_the_kind_cap_is_refused_before_decoding() {
+        // Header-only PNG claiming 5000 x 5000 (25 Mpx), above the 4096 squared icon cap. No IDAT
+        // exists, so only the header gate can produce this error.
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&5000u32.to_be_bytes());
+        ihdr.extend_from_slice(&5000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        push_chunk(&mut png, *b"IHDR", &ihdr);
+        // The root is never touched: the gate fails before any write.
+        let store = MediaStore::new(PathBuf::from("/nonexistent-flamewm-media-test"));
+        let error = store.import_bytes(&png, MediaKind::Avatar).unwrap_err();
+        assert!(matches!(error, MediaError::Decode(message) if message.contains("larger than")));
     }
 
     #[test]

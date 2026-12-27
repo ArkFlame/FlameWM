@@ -48,7 +48,7 @@ fn settings_wake_drain_error_removes_registration() {
 }
 
 #[test]
-fn settings_wake_hangup_or_error_readiness_removes_without_draining() {
+fn settings_wake_hangup_or_error_drains_then_removes() {
     for readiness in [
         FdReadiness {
             error: true,
@@ -59,12 +59,12 @@ fn settings_wake_hangup_or_error_readiness_removes_without_draining() {
             ..FdReadiness::default()
         },
     ] {
-        let mut drained = false;
+        let mut drained = 0;
         let action = settings_wake_step(readiness, || {
-            drained = true;
+            drained += 1;
             Ok(())
         });
         assert_eq!(action, FdAction::Remove);
-        assert!(!drained);
+        assert_eq!(drained, 1);
     }
 }

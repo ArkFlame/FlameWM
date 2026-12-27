@@ -6,8 +6,9 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 
@@ -65,9 +66,11 @@ pub struct Sampler {
     text: String,
     /// Reused sanitized `cmdline` buffer, so a static-field refresh allocates only the `Arc<str>`.
     command_text: String,
-    /// Sorted pid list, kept in ascending order across samples: vanished pids are dropped and a
-    /// discovery scan binary-inserts new ones, so a sample never sorts the whole table.
+    /// Pids of the current `/proc` listing, ascending and unique. Each sample re-lists `/proc` into
+    /// `listing` and swaps it in, so an exited pid is never walked again.
     pids: Vec<u32>,
+    /// Reused buffer for the next `/proc` listing, swapped into `pids` once it is complete.
+    listing: Vec<u32>,
     /// Reused per-core counters for `/proc/stat`; swapped with `prev_cores` each sample.
     cores: Vec<Cpu>,
     /// Reused CPU ranking behind the hot set; cleared each sample, capacity kept.
@@ -97,6 +100,26 @@ pub fn slow_due(pid: u32, tick: u64) -> bool {
 /// A cold known pid keeps its last detail, and a stale one refreshes once it climbs into the set.
 pub fn detail_due(known: bool, hot: bool, stale: bool) -> bool {
     !known || (hot && stale)
+}
+
+/// Cadence multiplier while memory is nearly exhausted. A machine that is swapping pays for every
+/// `/proc` walk and every fresh snapshot, so the sampler backs off instead of competing for CPU.
+pub const PRESSURE_STRETCH: u32 = 3;
+
+/// Whether less than 5% of RAM is available, judged from one sample's own totals. A zero total
+/// (no reading yet) never counts as pressure.
+pub fn under_memory_pressure(mem_total: u64, mem_used: u64) -> bool {
+    mem_total != 0 && mem_used.saturating_mul(100) >= mem_total.saturating_mul(95)
+}
+
+/// The sample interval for this tick: `base` as given, stretched by `PRESSURE_STRETCH` under
+/// pressure. Saturates rather than overflowing for a huge `base`.
+pub fn stretched_interval(base: Duration, pressured: bool) -> Duration {
+    if pressured {
+        base.saturating_mul(PRESSURE_STRETCH)
+    } else {
+        base
+    }
 }
 
 /// CPU percent of one process over the span of global CPU ticks since its last `stat` read.
@@ -131,8 +154,6 @@ pub fn hot_pids_into(hot: &mut Vec<u32>, ranked: &mut Vec<(f64, u32)>, processes
 /// reuse, and at most every `STATIC_REFRESH_TICKS * 4` samples, which bounds stale setuid and
 /// same-name exec without paying for an identity probe on every tick.
 const STATIC_REFRESH_TICKS: u64 = 5;
-/// Discover new processes every five samples; known processes are still sampled each tick.
-const DISCOVERY_TICKS: u64 = 5;
 /// Permission-denied entries back off from one sample up to 32 samples at the normal cadence.
 const MAX_PERMISSION_BACKOFF_TICKS: u64 = 32;
 
@@ -140,8 +161,9 @@ fn permission_backoff_ticks(failures: u8) -> u64 {
     1_u64 << u32::from(failures.saturating_sub(1).min(5))
 }
 
-fn discovery_due(tick: u64) -> bool {
-    tick == 1 || (tick - 1).is_multiple_of(DISCOVERY_TICKS)
+/// Pid named by one `/proc` entry: digits only, so `.`, `..`, `self`, `thread-self` and `sys` are not.
+fn parse_pid_entry(name: &[u8]) -> Option<u32> {
+    parse_uint(name).and_then(|value| u32::try_from(value).ok())
 }
 
 #[derive(Default)]
@@ -380,18 +402,11 @@ fn page_size_bytes() -> u64 {
 /// kernel skip generating the VM, signal and cgroup counters the sampler never looks at.
 const STATUS_PREFIX: usize = 2048;
 /// Reads one procfs file into the reused buffer, optionally bounded by a byte limit.
+/// Reads at most `limit` bytes into the reused buffer. `read_to_end` appends straight into its
+/// spare capacity, so no zeroed stack chunk is copied per read; it also retries interrupted reads.
 fn read_proc<'a>(buf: &'a mut Vec<u8>, file: &mut fs::File, limit: usize) -> Option<&'a [u8]> {
     buf.clear();
-    let mut chunk = [0_u8; 2048];
-    while buf.len() < limit {
-        let len = (limit - buf.len()).min(chunk.len());
-        match file.read(&mut chunk[..len]) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
+    Read::take(&mut *file, limit as u64).read_to_end(buf).ok()?;
     Some(buf.as_slice())
 }
 
@@ -403,6 +418,33 @@ fn proc_path<'a>(path: &'a mut String, pid: u32, leaf: &str) -> &'a str {
     path.clear();
     let _ = write!(path, "/proc/{pid}/{leaf}");
     path.as_str()
+}
+/// Fills `out` with the pids listed in `/proc`, ascending and unique, reusing its capacity. The
+/// entries are read through one descriptor with no `String` or `OsString` per entry. `false` when
+/// `/proc` cannot be opened or read; `out` is then incomplete and must not be used.
+fn listed_pids_into(out: &mut Vec<u32>) -> bool {
+    out.clear();
+    let Ok(fd) = rustix::fs::open(
+        "/proc",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(dir) = rustix::fs::Dir::new(fd) else {
+        return false;
+    };
+    for entry in dir {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if let Some(pid) = parse_pid_entry(entry.file_name().to_bytes()) {
+            out.push(pid);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    true
 }
 /// mtime of a procfs file as `(secs, nanos)` since the Unix epoch. Procfs sets it when the task
 /// is created, so it is a stable identity token for a pid; `None` means the entry is gone.
@@ -604,26 +646,15 @@ impl Sampler {
         }
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
-        // The pid list stays sorted across samples: entries that vanished from the cache last
-        // sample are dropped here, and a discovery scan binary-inserts the new pids. That keeps
-        // the ascending invariant the hot-set cursor relies on without a per-sample sort.
-        let tasks = &self.tasks;
-        self.pids.retain(|pid| tasks.contains_key(pid));
-        if discovery_due(tick)
-            && let Ok(entries) = fs::read_dir("/proc")
-        {
-            for entry in entries.flatten() {
-                let Some(pid) = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|n| n.parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                if let Err(at) = self.pids.binary_search(&pid) {
-                    self.pids.insert(at, pid);
-                }
-            }
+        // Every sample re-lists `/proc`, as KDE System Monitor and htop do: a new pid is walked at
+        // once and an exited one drops out of this walk instead of lagging by several samples. The
+        // listing comes out ascending, which the hot-set cursor below relies on.
+        if listed_pids_into(&mut self.listing) {
+            std::mem::swap(&mut self.pids, &mut self.listing);
+        } else {
+            // A failed listing keeps the last pid list, minus the pids whose cache entry is gone.
+            let tasks = &self.tasks;
+            self.pids.retain(|pid| tasks.contains_key(pid));
         }
         result.processes.reserve(self.pids.len());
         // `pids` and `hot` are both ascending, so one forward cursor answers "is this pid hot"
@@ -745,11 +776,15 @@ impl Sampler {
         }
         // `start` is the kernel starttime and the stat inode mtime is stamped at task creation:
         // together they say whether a pid is still the same process. Probe the mtime on first
-        // sight or at the hard deadline only: one `stat` replaces the `status` + `cmdline`
-        // open/read/close pairs an unchanged pid used to pay on every refresh interval, and a
-        // setuid or same-comm exec cannot stay stale for more than 20 ticks.
+        // sight, at the hard deadline, or when a deferred detail read resolves: one `stat` replaces
+        // the `status` + `cmdline` open/read/close pairs an unchanged pid used to pay on every
+        // refresh interval, and a setuid or same-comm exec stays stale for at most 20 ticks.
         let hard_due = tick.saturating_sub(cached.refreshed) >= STATIC_REFRESH_TICKS * 4;
-        let mtime = if !known || hard_due {
+        let pending = cached.detail_pending;
+        // A row first seen off-screen never stored an mtime. Its deferred detail read is the first
+        // visible sample, so the mtime is probed there too; otherwise a same-start exec would go
+        // unseen until the hard deadline.
+        let mtime = if !known || hard_due || (pending && detail_needed) {
             stat_mtime(&stat)
         } else {
             cached.stat_mtime
@@ -757,7 +792,6 @@ impl Sampler {
         drop(stat);
         let identity_changed = !known || cached.stat_mtime != mtime;
         let stale = identity_changed || hard_due || cached.name != task.name;
-        let pending = cached.detail_pending;
         let due = detail_needed && (detail_due(known, hot, stale) || pending);
         if due {
             if identity_changed || hard_due || pending {
@@ -815,7 +849,10 @@ impl Sampler {
             // until a sample that shows the row performs them (see `detail_pending`).
             cached.detail_pending = true;
             if cached.command.is_empty() {
-                cached.command = Arc::from(format!("[{}]", task.name));
+                // Built in the reused text buffer, so the only allocation is the shared `Arc<str>`.
+                self.command_text.clear();
+                let _ = write!(self.command_text, "[{}]", task.name);
+                cached.command = Arc::from(self.command_text.as_str());
             }
             if cached.user.is_empty() {
                 cached.user = Arc::from("?");
@@ -902,28 +939,11 @@ pub fn change_nice(pid: u32, start: u64, nice: i32) -> Result<(), String> {
     if !check_identity(pid, start) {
         return Err(changed());
     }
-    // The pidfd only proves the process still exists at the second identity check; `renice` takes a
-    // pid number, so a recycled pid inside its fork+exec window (a few ms) is not excluded. Signals
-    // use the pidfd itself (`signal_with`); a direct `setpriority` call would shrink this window.
-    let pidfd = match pidfd_open(target, PidfdFlags::empty()) {
-        Ok(pidfd) => Some(pidfd),
-        Err(Errno::NOSYS) => None,
-        Err(error) => return Err(error.to_string()),
-    };
-    if !check_identity(pid, start) {
-        return Err(changed());
-    }
-    // `renice` is executed directly with numeric argv, never through a shell or sudo.
-    let output = std::process::Command::new("renice")
-        .args(["-n", &nice.to_string(), "-p", &pid.to_string()])
-        .output()
-        .map_err(|error| error.to_string())?;
-    drop(pidfd);
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(sanitize(&String::from_utf8_lossy(&output.stderr), 180))
-    }
+    // The call `renice -p` makes, issued in this process: no fork, no exec and no PATH lookup on the
+    // sampler thread, and one syscall between the identity check and the change (the old `renice`
+    // child left a fork+exec window in which a recycled pid could be reniced). Linux has no pidfd form
+    // of setpriority, so the pid number is the only handle; a pidfd would prove nothing here.
+    rustix::process::setpriority_process(Some(target), nice).map_err(|error| error.to_string())
 }
 
 pub fn terminate(pid: u32, start: u64) -> Result<(), String> {
@@ -1003,6 +1023,28 @@ fn signal_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_pressure_starts_below_five_percent_available() {
+        assert!(!under_memory_pressure(0, 0), "no reading is not pressure");
+        assert!(!under_memory_pressure(1000, 949));
+        assert!(under_memory_pressure(1000, 950));
+        assert!(under_memory_pressure(1000, 1000));
+        assert!(!under_memory_pressure(u64::MAX, 0));
+        assert!(
+            under_memory_pressure(u64::MAX, u64::MAX),
+            "saturating math must not wrap"
+        );
+    }
+
+    #[test]
+    fn stretched_interval_backs_off_only_under_pressure() {
+        let base = Duration::from_secs(1);
+        assert_eq!(stretched_interval(base, false), base);
+        assert_eq!(stretched_interval(base, true), Duration::from_secs(3));
+        assert_eq!(stretched_interval(Duration::MAX, true), Duration::MAX);
+    }
+
     #[test]
     fn signal_refuses_own_process_and_session_before_any_send() {
         assert!(kill(std::process::id(), 0).is_err());
@@ -1232,6 +1274,29 @@ mod tests {
         let _ = Sampler::default().collect();
     }
     #[test]
+    fn pid_entries_accept_digits_and_reject_procfs_names() {
+        assert_eq!(parse_pid_entry(b"1"), Some(1));
+        assert_eq!(parse_pid_entry(b"4194304"), Some(4_194_304));
+        let rejected: [&[u8]; 8] = [
+            b".",
+            b"..",
+            b"self",
+            b"thread-self",
+            b"sys",
+            b"",
+            b"12a",
+            b"4294967296",
+        ];
+        for name in rejected {
+            assert_eq!(
+                parse_pid_entry(name),
+                None,
+                "{}",
+                String::from_utf8_lossy(name)
+            );
+        }
+    }
+    #[test]
     fn proc_prefix_caps_the_read_and_reuses_the_buffer() {
         let mut buf = Vec::with_capacity(64);
         let ptr = buf.as_ptr();
@@ -1246,13 +1311,11 @@ mod tests {
         assert_eq!(buf.as_ptr(), ptr);
     }
     #[test]
-    fn discovery_is_periodic_and_known_tasks_are_sampled_between_scans() {
-        assert_eq!(
-            (1..=11)
-                .filter(|&tick| discovery_due(tick))
-                .collect::<Vec<_>>(),
-            vec![1, 6, 11]
-        );
+    fn every_sample_lists_proc_ascending_and_sees_this_process() {
+        let mut listing = Vec::new();
+        assert!(listed_pids_into(&mut listing));
+        assert!(listing.contains(&std::process::id()));
+        assert!(listing.windows(2).all(|pair| pair[0] < pair[1]));
         let mut sampler = Sampler::default();
         let pid = std::process::id();
         assert!(sampler.collect().processes.iter().any(|p| p.pid == pid));

@@ -558,6 +558,7 @@ fn traversal_order_and_boxes_match_fixture() {
         measures: Default::default(),
         flex_bases: Vec::new(),
         flex_depth: 0,
+        row_items: Default::default(),
     };
     assert_eq!(engine.children(0).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
     assert_eq!(engine.children(1).collect::<Vec<_>>(), vec![5, 6, 7]);

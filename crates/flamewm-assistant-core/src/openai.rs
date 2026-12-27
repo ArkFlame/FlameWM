@@ -20,6 +20,12 @@ pub const SYSTEM_PROMPT: &str =
     "Answer briefly: one to three short sentences unless the user asks for detail.";
 /// Most recent chat turns sent with each request.
 pub const HISTORY_TURNS: usize = 12;
+/// Most turn text (bytes) sent with each request. Stored replies can run to megabytes, so the turn
+/// count alone would put a huge request body on curl's stdin and in memory.
+pub const HISTORY_BYTES: usize = 256 * 1024;
+/// Whole-request ceiling for a request that sets no `max_time`. The stall guard only catches a
+/// transfer that stops moving; this also ends one that trickles on for longer than any reply should.
+const DEFAULT_MAX_TIME: Duration = Duration::from_secs(900);
 
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
@@ -36,7 +42,8 @@ pub struct Endpoint {
     /// Includes the `/v1` prefix. Paths such as `/models` are appended to it.
     pub base_url: String,
     pub bearer: String,
-    /// Whole-request limit. Set only for quick probes, never for streamed chat.
+    /// Whole-request limit. Quick probes set it; `None` falls back to `DEFAULT_MAX_TIME`, a ceiling
+    /// far above any real reply.
     pub max_time: Option<Duration>,
 }
 
@@ -165,10 +172,13 @@ impl OpenAiClient {
             .max_time
             .map_or(15.0, |limit| limit.as_secs_f64().min(15.0));
         let connect = format!("{connect:.3}");
-        let max_time = self
-            .endpoint
-            .max_time
-            .map(|limit| format!("{:.3}", limit.as_secs_f64()));
+        let max_time = format!(
+            "{:.3}",
+            self.endpoint
+                .max_time
+                .unwrap_or(DEFAULT_MAX_TIME)
+                .as_secs_f64()
+        );
         let mut args = vec!["--silent", "--show-error", "--include", "--no-buffer"];
         args.extend([
             "--connect-timeout",
@@ -178,9 +188,7 @@ impl OpenAiClient {
             "--speed-limit",
             "1",
         ]);
-        if let Some(secs) = max_time.as_deref() {
-            args.extend(["--max-time", secs]);
-        }
+        args.extend(["--max-time", max_time.as_str()]);
         args.extend([
             "--proto",
             self.proto,
@@ -327,9 +335,11 @@ fn consume_stream(
         };
         let Some(current) = state.head else { continue };
         if current.status != 200 {
-            if state.error_body.len() < MAX_ERROR_BODY {
-                state.error_body.extend_from_slice(&part);
-            }
+            // Keep at most `MAX_ERROR_BODY` bytes in total; a chunk past the cap is cut, not kept whole.
+            let room = MAX_ERROR_BODY.saturating_sub(state.error_body.len());
+            state
+                .error_body
+                .extend_from_slice(&part[..part.len().min(room)]);
             continue;
         }
         if state.json_mode.is_none()
@@ -483,8 +493,25 @@ fn quote(value: &str) -> String {
         .replace('\t', "\\t")
 }
 
+/// The turns one request carries: the newest `HISTORY_TURNS`, trimmed further from the oldest end
+/// until their text fits `HISTORY_BYTES`. The newest turn is always sent, even when it alone is larger.
+fn recent_turns(history: &[Turn]) -> &[Turn] {
+    let window = &history[history.len().saturating_sub(HISTORY_TURNS)..];
+    let mut bytes = 0usize;
+    let mut start = window.len();
+    for turn in window.iter().rev() {
+        let next = bytes.saturating_add(turn.content.len());
+        if next > HISTORY_BYTES && start < window.len() {
+            break;
+        }
+        bytes = next;
+        start -= 1;
+    }
+    &window[start..]
+}
+
 fn request_body(model: &str, history: &[Turn]) -> String {
-    let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
+    let recent = recent_turns(history);
     let mut messages = vec![json!({"role": "system", "content": SYSTEM_PROMPT})];
     messages.extend(
         recent
@@ -535,7 +562,26 @@ fn error_message(value: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .or_else(|| error.as_str())?;
     let line = raw.lines().next().unwrap_or("").trim();
-    Some(line.chars().take(MAX_MESSAGE_CHARS).collect())
+    // A server may echo the bearer key back. Words that look like a key never reach the screen.
+    let shown = line
+        .split_whitespace()
+        .map(|word| {
+            if looks_like_key(word) {
+                "[key removed]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(shown.chars().take(MAX_MESSAGE_CHARS).collect())
+}
+
+/// True for a word that holds a token shaped like an API key (`ark_...` or `sk-...`), including one
+/// after punctuation such as `key:ark_...` or `(sk-...)`.
+fn looks_like_key(word: &str) -> bool {
+    word.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .any(|token| token.starts_with("ark_") || token.starts_with("sk-"))
 }
 
 fn http_error(status: u16, body: &[u8]) -> AssistantError {
@@ -788,6 +834,26 @@ mod tests {
     }
 
     #[test]
+    fn history_text_is_bounded_by_bytes_newest_first() {
+        let turn = |role: &'static str, size: usize| Turn {
+            role,
+            content: "x".repeat(size),
+        };
+        // Two half-budget turns fit exactly; a third older one would exceed the budget.
+        let half = HISTORY_BYTES / 2;
+        let history = vec![turn("user", half), turn("assistant", half), turn("user", half)];
+        assert_eq!(recent_turns(&history).len(), 2);
+        assert_eq!(recent_turns(&history)[1].content.len(), half);
+        // The newest turn is sent even when it alone is over the budget.
+        let huge = vec![turn("user", 1), turn("user", HISTORY_BYTES * 2)];
+        assert_eq!(recent_turns(&huge), &huge[1..]);
+        // The turn count still applies to short turns.
+        let many: Vec<Turn> = (0..HISTORY_TURNS + 5).map(|_| turn("user", 1)).collect();
+        assert_eq!(recent_turns(&many).len(), HISTORY_TURNS);
+        assert_eq!(recent_turns(&[]), []);
+    }
+
+    #[test]
     fn stream_delta_accumulates_unicode_tokens() {
         let chunks = [
             r#"{"choices":[{"delta":{"content":"Héllo "}}]}"#,
@@ -995,5 +1061,19 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.is_retryable(), expected, "{error:?}");
         }
+    }
+
+    #[test]
+    fn server_error_text_never_shows_a_key() {
+        let value = json!({"error": {"message": "bad key ark_23bR3ryT and sk-abc123"}});
+        assert_eq!(
+            error_message(&value).as_deref(),
+            Some("bad key [key removed] and [key removed]")
+        );
+        let plain = json!({"error": {"message": "task-runner is busy"}});
+        assert_eq!(
+            error_message(&plain).as_deref(),
+            Some("task-runner is busy")
+        );
     }
 }

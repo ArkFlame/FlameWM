@@ -1,4 +1,5 @@
-//! Built-in presets from qmmp 2.4.2, `src/plugins/Ui/skinned/resources/eq.preset`, in qmmp's order.
+//! Built-in presets: Default, `FlameWM`'s Earbuds, then qmmp 2.4.2
+//! (`src/plugins/Ui/skinned/resources/eq.preset`) in qmmp's order.
 //!
 //! The "earphones" preset named in the feature request is qmmp's `Laptop/Headphones`.
 
@@ -15,8 +16,18 @@ pub struct Preset {
 /// The preset that is flat and cannot be deleted or edited in place.
 pub const DEFAULT_PRESET: &str = "Default";
 
-/// All built-in presets. Every preamp is 0 in qmmp's file.
-pub const BUILTIN: [Preset; 17] = [
+/// All built-in presets in list order. Every preamp is 0.
+pub const BUILTIN: [Preset; 18] = [
+    Preset {
+        name: DEFAULT_PRESET,
+        preamp: 0,
+        bands: [0; BAND_COUNT],
+    },
+    Preset {
+        name: "Earbuds",
+        preamp: 0,
+        bands: [5, 10, 5, -4, 0, -5, -3, -3, 0, 0],
+    },
     Preset {
         name: "Club",
         preamp: 0,
@@ -97,11 +108,6 @@ pub const BUILTIN: [Preset; 17] = [
         preamp: 0,
         bands: [8, 6, 0, -6, -5, 0, 8, 10, 10, 9],
     },
-    Preset {
-        name: DEFAULT_PRESET,
-        preamp: 0,
-        bands: [0; BAND_COUNT],
-    },
 ];
 
 /// The built-in preset with this exact name.
@@ -123,12 +129,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_list_matches_qmmp_order_and_names() {
+    fn builtin_list_leads_with_default_and_earbuds() {
         let names: Vec<&str> = BUILTIN.iter().map(|p| p.name).collect();
-        assert_eq!(names.len(), 17);
-        assert_eq!(names[0], "Club");
-        assert_eq!(names[5], "Laptop/Headphones");
-        assert_eq!(names[16], "Default");
+        assert_eq!(names.len(), 18);
+        assert_eq!(names[..3], [DEFAULT_PRESET, "Earbuds", "Club"]);
+        assert_eq!(names[7], "Laptop/Headphones");
+        assert_eq!(names[17], "Techno");
+        assert_eq!(
+            builtin("Earbuds").unwrap().bands,
+            [5, 10, 5, -4, 0, -5, -3, -3, 0, 0]
+        );
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();

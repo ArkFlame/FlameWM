@@ -286,15 +286,24 @@ impl LockGuard<'_> {
                     "insecure temporary file",
                 ));
             }
-            file.write_all(HEADER.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.write_all(BOOT_PREFIX.as_bytes())?;
-            file.write_all(boot_id.as_bytes())?;
-            file.write_all(b"\n")?;
+            // Assemble the whole snapshot and write it once: per-line writes cost one syscall each.
+            let mut body = String::with_capacity(
+                HEADER.len()
+                    + BOOT_PREFIX.len()
+                    + boot_id.len()
+                    + 3
+                    + lines.iter().map(|line| line.len() + 1).sum::<usize>(),
+            );
+            body.push_str(HEADER);
+            body.push('\n');
+            body.push_str(BOOT_PREFIX);
+            body.push_str(boot_id);
+            body.push('\n');
             for line in lines {
-                file.write_all(line.as_bytes())?;
-                file.write_all(b"\n")?;
+                body.push_str(line);
+                body.push('\n');
             }
+            file.write_all(body.as_bytes())?;
             fs::fsync(&file)?;
             fs::renameat(&self.journal.dir, TEMP, &self.journal.dir, SNAPSHOT)?;
             fs::fsync(&self.journal.dir)?;

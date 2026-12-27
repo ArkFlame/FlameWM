@@ -27,12 +27,8 @@ pub struct CalendarGrid {
 }
 
 impl CalendarGrid {
-    #[must_use]
-    pub fn build(year: i32, month: u8) -> Option<Self> {
-        let (today_year, today_month, today_day) = today_date();
-        Self::build_for_date(year, month, today_year, today_month, today_day)
-    }
-
+    /// `today` is supplied by the caller in local time. Deriving it here would take the UTC date,
+    /// which marks the wrong day near local midnight.
     #[must_use]
     pub fn build_for_date(
         year: i32,
@@ -124,31 +120,6 @@ pub fn shift_month(year: i32, month: u8, delta: i32) -> (i32, u8) {
     let year = index.div_euclid(12) as i32;
     let month = index.rem_euclid(12) as u8 + 1;
     (year, month)
-}
-
-#[must_use]
-fn today_date() -> (i32, u8, u8) {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    civil_date_from_days((seconds / 86_400) as i64)
-}
-
-// Howard Hinnant's proleptic Gregorian conversion, with epoch days as input.
-#[must_use]
-fn civil_date_from_days(days: i64) -> (i32, u8, u8) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_part = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
-    let month = month_part + if month_part < 10 { 3 } else { -9 };
-    (year as i32 + i32::from(month <= 2), month as u8, day as u8)
 }
 
 #[cfg(test)]

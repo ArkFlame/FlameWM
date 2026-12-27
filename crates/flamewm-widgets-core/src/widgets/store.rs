@@ -74,9 +74,8 @@ impl WidgetStore {
             || !widget_grid::allowed_spans(widget.kind).contains(&placement.span)
             || !placement.fits(metrics)
             || self
-                .placements_except(id)
-                .iter()
-                .any(|other| metrics.collides(placement, *other))
+                .cells_except(id)
+                .any(|other| metrics.collides(placement, other))
         {
             return false;
         }
@@ -101,27 +100,22 @@ impl WidgetStore {
         metrics: GridMetrics,
     ) -> Option<u32> {
         let span = self.get(id)?.grid?.span;
-        let others: Vec<(u32, Placement)> = self
+        let mut hits = self
             .widgets
             .iter()
             .filter(|widget| widget.id != id)
             .filter_map(|widget| widget.grid.map(|cell| (widget.id, cell)))
-            .collect();
-        let hits: Vec<&(u32, Placement)> = others
-            .iter()
-            .filter(|(_, cell)| metrics.collides(want, *cell))
-            .collect();
-        match hits.as_slice() {
-            [(partner, cell)]
-                if cell.span == span
-                    && cell.col == want.col
-                    && cell.row == want.row
-                    && self.get(*partner).is_some_and(|widget| !widget.locked) =>
-            {
-                Some(*partner)
-            }
-            _ => None,
+            .filter(|(_, cell)| metrics.collides(want, *cell));
+        // Exactly one hit may be the partner; two or more is never a swap.
+        let (partner, cell) = hits.next()?;
+        if hits.next().is_some() {
+            return None;
         }
+        (cell.span == span
+            && cell.col == want.col
+            && cell.row == want.row
+            && self.get(partner).is_some_and(|widget| !widget.locked))
+        .then_some(partner)
     }
 
     /// Drops a grid widget whose top-left is `origin`. Snaps to the nearest cell; a
@@ -183,12 +177,16 @@ impl WidgetStore {
         }
     }
 
-    pub(super) fn placements_except(&self, id: u32) -> Vec<Placement> {
+    /// Grid cells of every grid-placed widget except `id`, without allocating.
+    fn cells_except(&self, id: u32) -> impl Iterator<Item = Placement> + '_ {
         self.widgets
             .iter()
-            .filter(|widget| widget.id != id)
+            .filter(move |widget| widget.id != id)
             .filter_map(|widget| widget.grid)
-            .collect()
+    }
+
+    pub(super) fn placements_except(&self, id: u32) -> Vec<Placement> {
+        self.cells_except(id).collect()
     }
 
     pub fn remove(&mut self, id: u32) -> bool {
@@ -321,10 +319,16 @@ pub fn load(path: &Path) -> FlameResult<WidgetStore> {
 }
 
 pub fn persist(path: &Path, store: &WidgetStore) -> FlameResult<()> {
+    persist_serialized(path, &serialize(store))
+}
+
+/// Writes `text` from [`serialize`]. It reads the current file to quarantine a partially bad one, so
+/// callers on a UI turn should run it on a worker.
+pub fn persist_serialized(path: &Path, text: &str) -> FlameResult<()> {
     // A partially bad file must keep its bytes: quarantine it before the atomic overwrite.
-    flamewm_api::safe_config::quarantine_before_save(path, |text| parse(text).is_ok())
+    flamewm_api::safe_config::quarantine_before_save(path, |current| parse(current).is_ok())
         .map_err(FlameError::io)?;
-    flamewm_desktop_core::atomic_file::write_text(path, "desktop widgets", &serialize(store))
+    flamewm_desktop_core::atomic_file::write_text(path, "desktop widgets", text)
 }
 
 #[must_use]

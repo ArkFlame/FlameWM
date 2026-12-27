@@ -9,11 +9,11 @@ use std::{
     io::Read,
     os::unix::io::AsFd,
     process::Child,
-    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
-use super::protocol::{encode_command, Command, OpenRequest, OpenResult, OpenScope};
+use super::protocol::{Command, OpenRequest, OpenResult, OpenScope, encode_command};
+use flamewm_api::child_wait;
 use flamewm_weather::weather::{WeatherFeed, WeatherLocation};
 
 pub const DEFAULT_MAX_RESTARTS: u32 = 3;
@@ -101,37 +101,19 @@ fn spawn_host(program: &str) -> Result<Child, SupervisorError> {
 /// Reaps a killed host off the caller's thread.
 ///
 /// `Child::wait` on the UI/teardown thread blocks forever for a host stuck in
-/// uninterruptible I/O, so the child moves to a detached thread instead. The
-/// child sits behind an `Arc<Mutex<_>>` so a failed spawn hands it back; then a
-/// short `try_wait` loop runs instead of the unbounded wait this path exists to
-/// avoid, and the handle is dropped unreaped if the host stays.
+/// uninterruptible I/O, so the child moves to a detached thread instead
+/// ([`child_wait::reap_on_thread`]). If no thread can start, a short `try_wait`
+/// loop runs instead of the unbounded wait this path exists to avoid, and the
+/// handle is dropped unreaped if the host stays.
 fn reap_host(child: Child) {
-    let child = Arc::new(Mutex::new(Some(child)));
-    let thread_child = Arc::clone(&child);
-    // `Builder::spawn` reports OS thread failure as `Err` rather than panicking
-    // (unlike `thread::spawn`), so this stays safe inside `Drop` during unwind.
-    let spawned = std::thread::Builder::new()
-        .name("flamewm-quick-control-reap".into())
-        .spawn(move || {
-            let taken = thread_child
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some(mut child) = taken {
-                let _ = child.wait();
-            }
-        });
-    if spawned.is_err() {
+    if let Err(mut child) = child_wait::reap_on_thread(child, "flamewm-quick-control-reap".into()) {
         // No thread could be started: sample briefly so a just-killed host is
         // usually reaped, then drop the handle rather than block the caller.
-        let taken = child.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(mut child) = taken {
-            let deadline = Instant::now() + REAP_FALLBACK_GRACE;
-            while Instant::now() < deadline {
-                match child.try_wait() {
-                    Ok(None) => std::thread::sleep(REAP_FALLBACK_POLL),
-                    _ => break,
-                }
+        let deadline = Instant::now() + REAP_FALLBACK_GRACE;
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(None) => std::thread::sleep(REAP_FALLBACK_POLL),
+                _ => break,
             }
         }
     }

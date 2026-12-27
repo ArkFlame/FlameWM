@@ -30,12 +30,17 @@ git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail 'build-arch packages
 grep -Fq "'flamewm::$UPSTREAM'" packaging/arch/PKGBUILD || fail "packaging/arch/PKGBUILD no longer sources $UPSTREAM"
 
 VERSION="$(./scripts/version)"
+[[ -n "$VERSION" ]] || fail 'scripts/version printed no workspace version'
 COMMIT="$(git rev-parse HEAD)"
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
     printf 'FLAMEWM-ARCH-NOTICE: uncommitted changes are not packaged; makepkg builds commit %s\n' "$COMMIT" >&2
 fi
 
 rm -rf "$WORK"
+# Clear the previously published package before building, so a failed run leaves no
+# installable older package behind (same no-stale-artifact rule as scripts/build-deb).
+mkdir -p "$DIST"
+find "$DIST" -maxdepth 1 -type f -name 'flamewm-git-*.pkg.tar.*' -delete
 mkdir -p "$WORK/recipe" "$WORK/sources" "$WORK/build" "$PKGDIR" "$FLAMEWM_CARGO_TARGET_DIR"
 sed "s|'flamewm::$UPSTREAM'|'flamewm::git+file://$ROOT#commit=$COMMIT'|" packaging/arch/PKGBUILD > "$WORK/recipe/PKGBUILD"
 grep -Fq "git+file://$ROOT#commit=$COMMIT" "$WORK/recipe/PKGBUILD" || fail 'could not point the PKGBUILD at this checkout'
@@ -81,8 +86,6 @@ else
     printf 'FLAMEWM-ARCH-NOTICE: namcap not installed; package lint skipped\n' >&2
 fi
 
-mkdir -p "$DIST"
-find "$DIST" -maxdepth 1 -type f -name 'flamewm-git-*.pkg.tar.*' -delete
 published="$DIST/$(basename "$package")"
 cp -f "$package" "$published"
 ./scripts/dist-checksums "$DIST" >/dev/null

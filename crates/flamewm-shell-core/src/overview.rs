@@ -7,8 +7,8 @@ use flamewm_api::workspace::{WORKSPACE_ROWS, grid_position, workspace_columns};
 /// Thumbnail cells for `count` workspaces laid out in the two-row topology inside `area`.
 ///
 /// Cell `index` is the rectangle at `grid_position(index, count)`. Cells are separated by `gap`
-/// pixels and share `area` exactly; leftover pixels from integer division go to the last
-/// column and row so the grid never overflows `area`.
+/// pixels. Cell sizes round down, so up to one pixel per column and row is left unused at the
+/// right and bottom edges; the grid never overflows `area`.
 #[must_use]
 pub fn thumbnail_rects(count: usize, area: Rect, gap: i32) -> Vec<Rect> {
     // Intermediate math runs in i64 so a huge `gap` or `area` cannot overflow; cell positions

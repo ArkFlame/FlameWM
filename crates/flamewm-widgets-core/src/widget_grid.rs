@@ -152,36 +152,53 @@ pub fn edge_resize(
     metrics: GridMetrics,
 ) -> Placement {
     let current = metrics.from_right(current);
-    // Left/top boundaries sit at `origin + k * pitch`; right/bottom boundaries at
-    // `origin + k * pitch - gutter`, so the gutter is added before rounding.
-    let left_index =
-        |px: i32, origin: i32, pitch: i32| (px - origin + pitch / 2).div_euclid(pitch.max(1));
-    let right_index = |px: i32, origin: i32, pitch: i32| {
-        (px - origin + metrics.gutter + pitch / 2).div_euclid(pitch.max(1))
-    };
-    let x0 = metrics.work.x + metrics.margin;
-    let y0 = metrics.work.y + metrics.margin;
+    // Left/top edges snap to lane starts and right/bottom edges to lane ends (start - gutter),
+    // the same edges `rect_of` draws, so a dragged rect maps back to the cells it came from.
     let right_fixed = current.col + current.span.w;
     let bottom_fixed = current.row + current.span.h;
     let (col, width) = if edges.left && !edges.right {
-        let left = left_index(rect.x, x0, metrics.pitch_x);
+        let left = nearest_lane(
+            rect.x,
+            metrics.work.x,
+            metrics.work.width,
+            metrics.margin,
+            metrics.gutter,
+            metrics.cols,
+        );
         (left, right_fixed - left)
     } else if edges.right && !edges.left {
-        (
-            current.col,
-            right_index(rect.right(), x0, metrics.pitch_x) - current.col,
-        )
+        let right = nearest_edge(
+            rect.right() + metrics.gutter,
+            metrics.work.x,
+            metrics.work.width,
+            metrics.margin,
+            metrics.gutter,
+            metrics.cols,
+        );
+        (current.col, right - current.col)
     } else {
         (current.col, current.span.w)
     };
     let (row, height) = if edges.top && !edges.bottom {
-        let top = left_index(rect.y, y0, metrics.pitch_y);
+        let top = nearest_lane(
+            rect.y,
+            metrics.work.y,
+            metrics.work.height,
+            metrics.margin,
+            metrics.gutter,
+            metrics.rows,
+        );
         (top, bottom_fixed - top)
     } else if edges.bottom && !edges.top {
-        (
-            current.row,
-            right_index(rect.bottom(), y0, metrics.pitch_y) - current.row,
-        )
+        let bottom = nearest_edge(
+            rect.bottom() + metrics.gutter,
+            metrics.work.y,
+            metrics.work.height,
+            metrics.margin,
+            metrics.gutter,
+            metrics.rows,
+        );
+        (current.row, bottom - current.row)
     } else {
         (current.row, current.span.h)
     };
@@ -277,21 +294,32 @@ fn lane(start: i32, len: i32, margin: i32, gutter: i32, count: i32, index: i32) 
     start + margin + (index * total + count / 2) / count
 }
 
-/// Index of the lane whose start edge (see [`lane`]) is nearest to `point`. The nominal pitch
-/// only seeds the estimate: lane edges are rounded, so a pitch-based rounding drifts off the drawn
-/// cells on wide grids and can pick the neighbouring lane.
-fn nearest_lane(point: i32, start: i32, len: i32, margin: i32, gutter: i32, count: i32) -> i32 {
+/// Lanes past the grid that a dragged edge may still reach. `fit_span` caps spans at four cells,
+/// so a wider drag resolves the same; the bound keeps the lane arithmetic far from i32 overflow.
+const EDGE_OVERHANG: i32 = 8;
+
+/// Index of the lane edge (see [`lane`]) nearest to `point`. Index `count` is the far grid
+/// boundary; up to [`EDGE_OVERHANG`] lanes past it keep a rect dragged beyond the grid at its real
+/// extent. The nominal pitch only seeds the estimate: lane edges are rounded, so a pitch-based
+/// rounding drifts off the drawn cells on wide grids and can pick the neighbouring lane.
+fn nearest_edge(point: i32, start: i32, len: i32, margin: i32, gutter: i32, count: i32) -> i32 {
     let total = i64::from((len - 2 * margin + gutter).max(1));
     let count = count.max(1);
-    let offset = i64::from(point - start - margin);
-    let estimate = (offset * i64::from(count) / total) as i32;
+    let last = count + EDGE_OVERHANG;
+    let offset = i64::from(point) - i64::from(start) - i64::from(margin);
+    let estimate = (offset * i64::from(count) / total).clamp(0, i64::from(last)) as i32;
     (estimate - 1..=estimate + 1)
-        .map(|index| index.clamp(0, count - 1))
+        .map(|index| index.clamp(0, last))
         .min_by_key(|&index| {
             let edge = lane(start, len, margin, gutter, count, index);
             ((edge - point).abs(), index)
         })
         .unwrap_or(0)
+}
+
+/// Index of the lane whose start edge is nearest to `point`, clamped to the `count` lanes.
+fn nearest_lane(point: i32, start: i32, len: i32, margin: i32, gutter: i32, count: i32) -> i32 {
+    nearest_edge(point, start, len, margin, gutter, count).min(count.max(1) - 1)
 }
 
 /// Round-trip of a value between two axis ranges, clamped to the new range.
@@ -988,5 +1016,61 @@ mod edge_tests {
         });
         let got = edge_resize(WidgetKind::Clock, current, edges("se"), rect, m);
         assert_eq!(got, Placement::left(0, 0, Span::LARGE));
+    }
+
+    /// A drag that lands exactly on the drawn edges of every lane must resolve to that lane,
+    /// on a wide, offset work area where the nominal pitch is rounded down.
+    #[test]
+    fn drawn_edges_round_trip_through_edge_resize_on_every_lane() {
+        let m = GridMetrics::for_work_area(Rect::new(1920, 0, 3840, 2160), 100);
+        for col in 0..m.cols - 1 {
+            let rect = m.rect_of(Placement::left(col, 0, Span::WIDE));
+            let current = Placement::left(col + 1, 0, Span::SINGLE);
+            assert_eq!(
+                edge_resize(WidgetKind::Clock, current, edges("w"), rect, m),
+                Placement::left(col, 0, Span::WIDE),
+                "left edge of col {col}"
+            );
+            let current = Placement::left(col, 0, Span::SINGLE);
+            assert_eq!(
+                edge_resize(WidgetKind::Clock, current, edges("e"), rect, m),
+                Placement::left(col, 0, Span::WIDE),
+                "right edge of col {col}"
+            );
+        }
+        // Two-row widgets: a WIDE-wide current keeps the requested width at 2, so the height
+        // (2 rows) resolves to LARGE, the only allowed 2x2 size.
+        for row in 0..m.rows - 1 {
+            let rect = m.rect_of(Placement::left(0, row, Span::LARGE));
+            let current = Placement::left(0, row + 1, Span::WIDE);
+            assert_eq!(
+                edge_resize(WidgetKind::Clock, current, edges("n"), rect, m),
+                Placement::left(0, row, Span::LARGE),
+                "top edge of row {row}"
+            );
+            let current = Placement::left(0, row, Span::WIDE);
+            assert_eq!(
+                edge_resize(WidgetKind::Clock, current, edges("s"), rect, m),
+                Placement::left(0, row, Span::LARGE),
+                "bottom edge of row {row}"
+            );
+        }
+    }
+
+    /// A right-edge drag past the grid keeps its real extent up to the overhang cap, and the
+    /// bound never lets an extreme pointer position overflow the lane arithmetic.
+    #[test]
+    fn extreme_edge_drags_stay_inside_the_grid_without_overflow() {
+        let m = metrics();
+        let current = Placement::left(0, 0, Span::SINGLE);
+        for rect in [
+            Rect::new(i32::MIN / 2, i32::MIN / 2, 1, 1),
+            Rect::new(i32::MAX / 2, i32::MAX / 2, i32::MAX / 4, i32::MAX / 4),
+        ] {
+            for name in ["w", "e", "n", "s", "se", "nw"] {
+                let got = edge_resize(WidgetKind::Custom, current, edges(name), rect, m);
+                assert!(got.fits(m), "{name}: {got:?}");
+            }
+        }
     }
 }

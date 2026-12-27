@@ -164,6 +164,15 @@ impl BacklightProvider {
         )))
     }
 
+    /// `set_percent` with the logind call queued on the reactor bus, so a caller on the compositor
+    /// loop never waits on logind (up to [`LOGIND_TIMEOUT`]). A failed queue still falls back to sysfs.
+    pub fn set_percent_queued(&mut self, percent: u8, generation: u64) -> FlameResult<()> {
+        self.queued.set(true);
+        let result = self.set_percent(percent, generation);
+        self.queued.set(false);
+        result
+    }
+
     /// Enables reactor-driven writes for one input-path action.
     pub fn set_queued(&self, queued: bool) {
         self.queued.set(queued);

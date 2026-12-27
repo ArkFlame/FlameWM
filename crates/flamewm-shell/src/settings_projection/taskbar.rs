@@ -43,6 +43,23 @@ pub fn usage_item_enabled(snapshot: Option<&SettingsSnapshot>) -> bool {
     })
 }
 
+/// The usage bit of [`taskbar_items`] alone. Tick paths read only this bit, and the full
+/// struct also resolves the dock glass material and compares the whole settings map through the
+/// appearance cache, so a per-tick caller pays for that work only to discard it.
+#[must_use]
+pub fn taskbar_usage_item(snapshot: Option<&SettingsSnapshot>) -> bool {
+    USAGE_WIDGET_VISIBLE.load(std::sync::atomic::Ordering::Relaxed) && usage_item_enabled(snapshot)
+}
+
+/// The weather bit of [`taskbar_items`] alone (same reason as [`taskbar_usage_item`]). A missing
+/// snapshot keeps the default, which is shown.
+#[must_use]
+pub fn taskbar_weather_item(snapshot: Option<&SettingsSnapshot>) -> bool {
+    snapshot.is_none_or(|snapshot| {
+        crate::taskbar::status::indicator_visible(&snapshot.values, "weather")
+    })
+}
+
 /// Taskbar item visibility keys; a missing snapshot or key means its default.
 #[must_use]
 pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {

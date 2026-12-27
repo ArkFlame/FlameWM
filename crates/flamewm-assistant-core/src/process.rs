@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -13,6 +14,8 @@ use std::thread;
 use std::time::Duration;
 
 use crate::{AssistantError, CancelToken};
+use flamewm_api::child_wait;
+use rustix::process::{Pid, Signal, kill_process_group};
 
 /// Longest a pipe reader may keep draining after its child has exited or been killed. Output the
 /// child wrote before exiting is already in the kernel pipe buffer and drains in microseconds, so a
@@ -30,6 +33,19 @@ pub trait ProcessRunner: Send {
         stdin: &[u8],
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, AssistantError>;
+
+    /// [`run`](Self::run) with stdout kept to `max_stdout` bytes; the rest is drained and dropped.
+    /// Callers pass the cap for their use. The default ignores the cap, for runners that do not
+    /// read stdout.
+    fn run_capped(
+        &mut self,
+        argv: &[String],
+        stdin: &[u8],
+        cancel: &CancelToken,
+        _max_stdout: u64,
+    ) -> Result<Vec<u8>, AssistantError> {
+        self.run(argv, stdin, cancel)
+    }
 }
 
 /// Substitutes `{name}` placeholders token by token. Errors on an empty template or an
@@ -69,6 +85,16 @@ impl ProcessRunner for SystemRunner {
         stdin: &[u8],
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, AssistantError> {
+        self.run_capped(argv, stdin, cancel, MAX_STDOUT_BYTES)
+    }
+
+    fn run_capped(
+        &mut self,
+        argv: &[String],
+        stdin: &[u8],
+        cancel: &CancelToken,
+        max_stdout: u64,
+    ) -> Result<Vec<u8>, AssistantError> {
         let program = argv
             .first()
             .ok_or_else(|| AssistantError::NotConfigured("empty command".into()))?;
@@ -83,10 +109,12 @@ impl ProcessRunner for SystemRunner {
                 let _ = pipe.write_all(&payload);
             });
         }
-        let (stdout, stdout_done) = spawn_reader(child.stdout.take(), MAX_STDOUT_BYTES);
+        let (stdout, stdout_done) = spawn_reader(child.stdout.take(), max_stdout);
         let (stderr, stderr_done) = spawn_reader(child.stderr.take(), MAX_STDERR_BYTES);
         let status = wait_or_cancel(&mut child, cancel)?;
         if !drained(&stdout_done) {
+            // The grace ran out with the pipe still open, so a descendant of the group holds it.
+            kill_group(&child);
             return Err(AssistantError::Io(format!(
                 "{program} left its output open after exiting"
             )));
@@ -97,8 +125,10 @@ impl ProcessRunner for SystemRunner {
             // background job that inherited stderr would otherwise add the full grace to every call.
             return Ok(bytes);
         }
-        // A stuck stderr keeps whatever it has read so far.
-        drained(&stderr_done);
+        // A stuck stderr keeps whatever it has read so far; its holder is killed with the group.
+        if !drained(&stderr_done) {
+            kill_group(&child);
+        }
         let message = String::from_utf8_lossy(&take_kept(&stderr))
             .trim()
             .to_owned();
@@ -113,6 +143,9 @@ impl ProcessRunner for SystemRunner {
     }
 }
 
+/// Starts `argv` as the leader of its own process group, so a cancel can kill the whole tree: a
+/// wrapper script such as the speech `sh` scripts runs its runtime as a child, which a plain kill
+/// of the wrapper would orphan.
 fn spawn(argv: &[String]) -> Result<Child, AssistantError> {
     let program = &argv[0];
     Command::new(program)
@@ -120,6 +153,7 @@ fn spawn(argv: &[String]) -> Result<Child, AssistantError> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => AssistantError::NotConfigured(format!(
@@ -129,7 +163,26 @@ fn spawn(argv: &[String]) -> Result<Child, AssistantError> {
         })
 }
 
-/// Most output kept from a one-shot command (audio or text); a runaway command cannot exhaust RAM.
+/// SIGKILL to the child's process group. The child leads the group (spawned with `process_group(0)`),
+/// so the parent's group is never the target. An unreaped leader is always safe to pass. The two
+/// drain-failure calls in `run_capped` run after `wait_or_cancel` has reaped the leader: the group id
+/// stays reserved only while a member lives, so those calls rely on the still-open pipe, which a
+/// group member holds. A descendant that left the group (setsid) can leave no member, and then the
+/// pid could be reused by an unrelated group leader before the kill. That window is narrow but real.
+fn kill_group(child: &Child) {
+    let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+}
+
+/// Kills the child's process group, then the child, and reaps it. Errors are ignored: the process
+/// may already have exited.
+fn kill_tree(child: &mut Child) {
+    kill_group(child);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Default stdout cap for [`ProcessRunner::run`] (setup and synthesis, which return WAV bytes). Uses
+/// with a known small output pass their own cap to [`ProcessRunner::run_capped`].
 const MAX_STDOUT_BYTES: u64 = 256 * 1024 * 1024;
 /// Most stderr kept; it only feeds a one-line error message.
 const MAX_STDERR_BYTES: u64 = 64 * 1024;
@@ -199,23 +252,23 @@ fn wait_or_cancel(
     // command costs a few wakes per second instead of fifty, and a cancel is
     // still noticed within one cap.
     let mut pause = Duration::from_millis(5);
+    // The pidfd wakes the loop at the child's exit; the pause still bounds cancel checks.
+    let pidfd = child_wait::pidfd(child);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {}
             // A failed poll must not leave the child running and unreaped.
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree(child);
                 return Err(AssistantError::Io(error.to_string()));
             }
         }
         if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(child);
             return Err(AssistantError::Cancelled);
         }
-        thread::sleep(pause);
+        child_wait::park(pidfd.as_ref(), pause);
         pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
@@ -240,13 +293,14 @@ pub fn start_recording(argv: &[String]) -> Result<Recording, AssistantError> {
 }
 
 /// A recording dropped without `finish` (the window closed mid-capture) must not leave the capture
-/// command running and unreaped: `Child` neither kills nor waits on drop. After `finish` the child is
-/// already reaped, so both calls are harmless. The reader thread ends when the killed child's stdout
-/// closes, or once a descendant holding that stdout exits.
+/// command running and unreaped: `Child` neither kills nor waits on drop. `finish` reaps the child, and
+/// a reaped pid is never signalled again (its number could belong to another process by then). The
+/// reader thread ends when the killed child's stdout closes.
 impl Drop for Recording {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if matches!(self.child.try_wait(), Ok(None)) {
+            kill_tree(&mut self.child);
+        }
     }
 }
 
@@ -256,8 +310,7 @@ impl Recording {
     /// returned.
     #[must_use]
     pub fn finish(mut self) -> Vec<i16> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_tree(&mut self.child);
         drained(&self.done);
         let bytes = take_kept(&self.kept);
         bytes

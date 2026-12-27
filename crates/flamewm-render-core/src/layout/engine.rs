@@ -6,8 +6,10 @@ use super::*;
 /// sums without rounding to infinity, so a scroll offset clamped to it stays a real number.
 const SCROLL_EXTENT_CAP: f32 = f32::MAX / 1024.0;
 
-/// Node and available-size bits -> measured size.
-pub(super) type MeasureMemo = crate::hash::FastMap<(u32, u32, u32), (f32, f32)>;
+/// Node, available-size bits and whether the node was forced to that width (a flex grow item,
+/// see `measure_at_width`) -> measured size. A forced entry never shares a key with a natural one:
+/// the same width can be a natural constraint for one caller and a forced width for another.
+pub(super) type MeasureMemo = crate::hash::FastMap<(u32, u32, u32, bool), (f32, f32)>;
 
 /// One flow child's main-axis facts kept from the styling walk for the placement pass.
 /// The `Cow` stays borrowed for inherited styles, so keeping it costs no clone.
@@ -20,6 +22,10 @@ pub(super) type FlexBase<'a> = (
     f32,
     std::borrow::Cow<'a, Style>,
 );
+
+/// One flow child of a row flex container, kept from its first measure to its grow pass in
+/// `flow_extent`: child, resolved style, base main size and measured size.
+pub(super) type RowItem<'a> = (u32, std::borrow::Cow<'a, Style>, f32, (f32, f32));
 
 /// Placement request for one node during the layout walk: its index, top-left position,
 /// available size, and the optional forced dimensions its parent resolved.
@@ -40,7 +46,8 @@ pub(super) struct Engine<'a, 'b> {
     /// Caller-owned output rows. Independent of the document lifetime: the engine writes them
     /// during the walk and releases them on drop, so callers may read them again right after.
     pub(super) boxes: &'b mut [LayoutBox],
-    /// `measure_node` results for this pass, keyed by node and the exact available size bits.
+    /// `measure_node` and `measure_at_width` results for this pass, keyed by node, the exact
+    /// available size bits and the forced flag.
     /// Measuring reads only the document, so a node measured twice under one constraint (by its
     /// parent's measure and again by its own layout) returns the stored size.
     pub(super) measures: std::cell::RefCell<MeasureMemo>,
@@ -50,6 +57,10 @@ pub(super) struct Engine<'a, 'b> {
     pub(super) flex_bases: Vec<Vec<FlexBase<'a>>>,
     /// Number of `layout_flex` calls currently on the stack (the active pool depth).
     pub(super) flex_depth: usize,
+    /// Free row-flex item lists for `flow_extent`. `flow_extent` is `&self` and recurses through
+    /// `measure_node_styled`, so each call pops a list (or starts one) and pushes it back when done;
+    /// nested rows use their own list, and capacity survives for later rows.
+    pub(super) row_items: std::cell::RefCell<Vec<Vec<RowItem<'a>>>>,
 }
 
 impl<'a, 'b> Engine<'a, 'b> {
@@ -84,7 +95,7 @@ impl<'a, 'b> Engine<'a, 'b> {
         avail_h: f32,
         style: &Style,
     ) -> (f32, f32) {
-        let key = (index, avail_w.to_bits(), avail_h.to_bits());
+        let key = (index, avail_w.to_bits(), avail_h.to_bits(), false);
         if let Some(&size) = self.measures.borrow().get(&key) {
             return size;
         }
@@ -170,11 +181,20 @@ impl<'a, 'b> Engine<'a, 'b> {
     }
 
     /// Size of a flex item whose width is forced to `width`: the main size a row gives it after
-    /// grow. Uncached, because the forced style is not part of the `(index, avail)` cache key.
+    /// grow. Memoized under its own forced key, because nested grow rows otherwise re-measure the
+    /// same subtree once per enclosing row, multiplying the work at every nesting level. The
+    /// result is a pure function of the node, `width` and `avail_h`: every caller passes the
+    /// node's own resolved style for this pass, so the forced key names it exactly.
     fn measure_at_width(&self, index: u32, style: &Style, width: f32, avail_h: f32) -> (f32, f32) {
+        let key = (index, width.to_bits(), avail_h.to_bits(), true);
+        if let Some(&size) = self.measures.borrow().get(&key) {
+            return size;
+        }
         let mut forced = style.clone();
         forced.width = Length::Px(width);
-        self.measure_node_uncached(index, width, avail_h, &forced)
+        let size = self.measure_node_uncached(index, width, avail_h, &forced);
+        self.measures.borrow_mut().insert(key, size);
+        size
     }
 
     /// Intrinsic size of the flow children of `index` (absolute and hidden children excluded),
@@ -189,7 +209,7 @@ impl<'a, 'b> Engine<'a, 'b> {
                 // Each item's final width follows `layout_flex`: its base width plus its share of
                 // the free space. A grow item is measured at that width, so text wrapped inside it
                 // sets the row height as painted rather than at its zero-basis minimum.
-                let mut items = Vec::new();
+                let mut items = self.row_items.borrow_mut().pop().unwrap_or_default();
                 let mut base_total = 0.0f32;
                 let mut grow_total = 0.0f32;
                 for child in self.children(index) {
@@ -207,7 +227,7 @@ impl<'a, 'b> Engine<'a, 'b> {
                 }
                 let gaps = style.gap * items.len().saturating_sub(1) as f32;
                 let free = (inner_w - base_total - gaps).max(0.0);
-                for (child, child_style, base, measured) in items {
+                for (child, child_style, base, measured) in items.drain(..) {
                     let grow = child_style.flex_grow.max(0.0);
                     let mut width = measured.0;
                     let mut height = measured.1;
@@ -232,6 +252,7 @@ impl<'a, 'b> Engine<'a, 'b> {
                     content_h = content_h.max(height + child_style.margin.vertical());
                 }
                 content_w += gaps;
+                self.row_items.borrow_mut().push(items);
             }
             // Block and column flex both stack children along the vertical axis.
             Display::Block | Display::Flex => {

@@ -93,7 +93,8 @@ pub(crate) fn audio_key_request(
     let stops = audio_stop_count(count);
     let focus = snapshot.audio_focus_slot.filter(|&slot| slot < stops);
     if key == "Tab" {
-        let backward = modifiers.split('+').any(|modifier| modifier == "Shift");
+        let backward =
+            flamewm_api::chord::chord_tokens(modifiers).any(|modifier| modifier == "Shift");
         snapshot.audio_focus_slot = Some(next_audio_focus(focus, stops, backward));
         return None;
     }
@@ -107,9 +108,7 @@ pub(crate) fn audio_key_request(
     }
     let row = rows.into_iter().nth(slot)?;
     if matches!(key, "m" | "M")
-        && modifiers
-            .split('+')
-            .all(|modifier| modifier.is_empty() || modifier == "Shift")
+        && flamewm_api::chord::chord_tokens(modifiers).all(|modifier| modifier == "Shift")
     {
         // Toggle from the state the last `m` asked for while it is still inside the retry gap:
         // the projected `row.muted` lags one helper round trip, so two quick presses would

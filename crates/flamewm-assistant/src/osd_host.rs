@@ -257,6 +257,7 @@ pub fn run_host() -> Result<(), String> {
                 initially_visible: false,
                 x: 0,
                 y: 0,
+                identity: None,
             },
         )
         .map_err(|error| format!("create OSD surface: {error:?}"))?;

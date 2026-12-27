@@ -210,13 +210,16 @@ impl ApplicationSettings {
     pub fn installed_handlers(&self, mime: &str) -> io::Result<Vec<InstalledHandler>> {
         validate_key(mime)?;
         let graph = self.mime_graph();
-        let index = self.handler_index_with(&graph)?;
+        let entries = self.installed_entries(&graph)?;
+        let layers = self.mimeapps_layers()?;
+        let table = HandlerTable::new(&graph, &entries, &layers);
         let mut handlers = Vec::new();
         let mut seen = BTreeSet::new();
+        // Only the lineage of `mime` is resolved; the full index is not built for one lookup.
         for candidate in mime_lineage(&graph, mime) {
-            for handler in index.get(&candidate).into_iter().flatten() {
+            for handler in table.bucket(&candidate) {
                 if seen.insert(handler.id.clone()) {
-                    handlers.push(handler.clone());
+                    handlers.push(handler);
                 }
             }
         }
@@ -239,22 +242,18 @@ impl ApplicationSettings {
     ) -> io::Result<BTreeMap<String, Vec<InstalledHandler>>> {
         let entries = self.installed_entries(graph)?;
         let layers = self.mimeapps_layers()?;
-        let mut index: BTreeMap<String, Vec<InstalledHandler>> = BTreeMap::new();
-        for entry in &entries {
-            for mime in &entry.declared {
-                index
-                    .entry(mime.clone())
-                    .or_default()
-                    .push(entry.handler.clone());
-            }
-        }
-        for mime in association_mimes(&layers) {
-            let mime = canonical_mime(graph, &mime);
-            let handlers = ordered_handlers(&mime, &entries, &layers, graph);
-            if handlers.is_empty() {
-                index.remove(&mime);
-            } else {
-                index.insert(mime, handlers);
+        let table = HandlerTable::new(graph, &entries, &layers);
+        let keys: BTreeSet<&str> = table
+            .declared
+            .keys()
+            .copied()
+            .chain(table.associated.iter().map(String::as_str))
+            .collect();
+        let mut index = BTreeMap::new();
+        for key in keys {
+            let handlers = table.bucket(key);
+            if !handlers.is_empty() {
+                index.insert(key.to_owned(), handlers);
             }
         }
         Ok(index)
@@ -272,7 +271,8 @@ impl ApplicationSettings {
         let graph = self.mime_graph();
         let layers = self.mimeapps_layers()?;
         let entries = self.installed_entries(&graph)?;
-        Ok(default_for_mime(mime, &layers, &graph, &entries))
+        let installed = installed_ids(&entries);
+        Ok(default_for_mime(mime, &layers, &graph, &installed))
     }
 
     /// Effective default for each of `mimes`, reading every `mimeapps.list` once.
@@ -286,9 +286,10 @@ impl ApplicationSettings {
         let graph = self.mime_graph();
         let layers = self.mimeapps_layers()?;
         let entries = self.installed_entries(&graph)?;
+        let installed = installed_ids(&entries);
         let mut found = BTreeMap::new();
         for mime in mimes {
-            if let Some(id) = default_for_mime(mime, &layers, &graph, &entries) {
+            if let Some(id) = default_for_mime(mime, &layers, &graph, &installed) {
                 found.insert((*mime).to_owned(), id);
             }
         }
@@ -297,11 +298,7 @@ impl ApplicationSettings {
 
     /// Desktop-specific `mimeapps.list` names first, then the generic file.
     fn mimeapps_names(&self) -> impl Iterator<Item = String> + '_ {
-        self.desktops
-            .iter()
-            .filter(|d| valid_desktop_name(d))
-            .map(|d| format!("{d}-mimeapps.list"))
-            .chain(std::iter::once("mimeapps.list".to_owned()))
+        self.mimeapps_files().map(|(name, _)| name)
     }
 
     /// Every `mimeapps.list` layer in precedence order, each read once.
@@ -432,21 +429,18 @@ impl ApplicationSettings {
     /// [`Self::stamp_with`] instead of re-deriving it with [`Self::stamp`].
     #[must_use]
     pub fn watch(&self) -> XdgWatch {
-        let names = self.mimeapps_names().count();
+        // The names are formatted once and reused for every root.
+        let names: Vec<String> = self.mimeapps_names().collect();
         let mut paths =
-            Vec::with_capacity((self.config_dirs.len() + self.data_dirs.len()) * (1 + names));
+            Vec::with_capacity((self.config_dirs.len() + self.data_dirs.len()) * (1 + names.len()));
         for root in &self.config_dirs {
             paths.push(root.join("autostart"));
-            for name in self.mimeapps_names() {
-                paths.push(root.join(name));
-            }
+            paths.extend(names.iter().map(|name| root.join(name)));
         }
         for root in &self.data_dirs {
             let applications = root.join("applications");
             paths.push(applications.clone());
-            for name in self.mimeapps_names() {
-                paths.push(applications.join(name));
-            }
+            paths.extend(names.iter().map(|name| applications.join(name)));
             // Alias and subclass tables decide MIME inheritance, so a change there must move
             // the stamp that guards the cached resolver output.
             let mime = root.join("mime");
@@ -804,52 +798,122 @@ fn association_mimes(layers: &[MimeappsLayer]) -> BTreeSet<String> {
     mimes
 }
 
-fn ordered_handlers(
-    mime: &str,
-    entries: &[InstalledEntry],
-    layers: &[MimeappsLayer],
-    graph: &MimeGraph,
-) -> Vec<InstalledHandler> {
-    let lineage = mime_lineage(graph, mime);
-    let by_id: BTreeMap<&str, &InstalledEntry> = entries
-        .iter()
-        .map(|entry| (entry.handler.id.as_str(), entry))
-        .collect();
-    let declared: Vec<(&str, usize)> = entries
-        .iter()
-        .filter(|entry| lineage.iter().any(|mime| entry.declared.contains(mime)))
-        .map(|entry| (entry.handler.id.as_str(), entry.owner))
-        .collect();
-    let mut removed = BTreeSet::new();
-    let mut order: Vec<String> = Vec::new();
-    for layer in layers.iter().filter(|layer| !layer.desktop_specific) {
-        for candidate in &lineage {
-            let rules = associations(&layer.text, candidate);
-            for id in rules.removed {
-                // A lower-priority rule cannot remove a handler from a higher-priority file.
-                if declared
-                    .iter()
-                    .any(|(declared_id, owner)| *declared_id == id.as_str() && *owner >= layer.dir)
-                {
-                    removed.insert(id.clone());
-                    order.retain(|existing| existing != &id);
-                }
+/// Lookup tables for one settings read. A MIME key costs its own declared entries and rules,
+/// not a scan of every installed entry, and the full index and single lookups share `bucket`.
+struct HandlerTable<'a> {
+    graph: &'a MimeGraph,
+    entries: &'a [InstalledEntry],
+    layers: &'a [MimeappsLayer],
+    by_id: BTreeMap<&'a str, &'a InstalledEntry>,
+    /// Indices into `entries` that declare each canonical MIME type, in entry order.
+    declared: BTreeMap<&'a str, Vec<usize>>,
+    /// Canonical MIME keys named by a generic association group.
+    associated: BTreeSet<String>,
+}
+
+impl<'a> HandlerTable<'a> {
+    fn new(
+        graph: &'a MimeGraph,
+        entries: &'a [InstalledEntry],
+        layers: &'a [MimeappsLayer],
+    ) -> Self {
+        let by_id: BTreeMap<&str, &InstalledEntry> = entries
+            .iter()
+            .map(|entry| (entry.handler.id.as_str(), entry))
+            .collect();
+        let mut declared: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            for mime in &entry.declared {
+                declared.entry(mime.as_str()).or_default().push(index);
             }
-            for id in rules.added {
-                if !removed.contains(&id) && !order.contains(&id) {
-                    order.push(id);
+        }
+        let associated: BTreeSet<String> = association_mimes(layers)
+            .iter()
+            .map(|mime| canonical_mime(graph, mime))
+            .collect();
+        Self {
+            graph,
+            entries,
+            layers,
+            by_id,
+            declared,
+            associated,
+        }
+    }
+
+    /// One index bucket for a canonical MIME key: the reordered list when a generic
+    /// association rule names the key, otherwise the handlers that declare it.
+    fn bucket(&self, mime: &str) -> Vec<InstalledHandler> {
+        if self.associated.contains(mime) {
+            return self.ordered(mime);
+        }
+        self.declared
+            .get(mime)
+            .into_iter()
+            .flatten()
+            .map(|&index| self.entries[index].handler.clone())
+            .collect()
+    }
+
+    /// Declared handlers of `mime`'s lineage, reordered by the generic association rules.
+    fn ordered(&self, mime: &str) -> Vec<InstalledHandler> {
+        let lineage = mime_lineage(self.graph, mime);
+        let mut indices: Vec<usize> = lineage
+            .iter()
+            .filter_map(|candidate| self.declared.get(candidate.as_str()))
+            .flatten()
+            .copied()
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        let declared: Vec<(&str, usize)> = indices
+            .into_iter()
+            .map(|index| {
+                let entry = &self.entries[index];
+                (entry.handler.id.as_str(), entry.owner)
+            })
+            .collect();
+        let mut removed = BTreeSet::new();
+        let mut order: Vec<String> = Vec::new();
+        for layer in self.layers.iter().filter(|layer| !layer.desktop_specific) {
+            for candidate in &lineage {
+                let rules = associations(&layer.text, candidate);
+                for id in rules.removed {
+                    // A lower-priority rule cannot remove a handler from a higher-priority file.
+                    if declared.iter().any(|(declared_id, owner)| {
+                        *declared_id == id.as_str() && *owner >= layer.dir
+                    }) {
+                        removed.insert(id.clone());
+                        order.retain(|existing| existing != &id);
+                    }
+                }
+                for id in rules.added {
+                    if !removed.contains(&id) && !order.contains(&id) {
+                        order.push(id);
+                    }
                 }
             }
         }
-    }
-    for (id, _) in declared {
-        if !removed.contains(id) && !order.iter().any(|existing| existing.as_str() == id) {
-            order.push(id.to_owned());
+        for (id, _) in declared {
+            if !removed.contains(id) && !order.iter().any(|existing| existing.as_str() == id) {
+                order.push(id.to_owned());
+            }
         }
+        order
+            .into_iter()
+            .filter_map(|id| {
+                self.by_id
+                    .get(id.as_str())
+                    .map(|entry| entry.handler.clone())
+            })
+            .collect()
     }
-    order
-        .into_iter()
-        .filter_map(|id| by_id.get(id.as_str()).map(|entry| entry.handler.clone()))
+}
+
+fn installed_ids(entries: &[InstalledEntry]) -> BTreeSet<&str> {
+    entries
+        .iter()
+        .map(|entry| entry.handler.id.as_str())
         .collect()
 }
 
@@ -857,12 +921,8 @@ fn default_for_mime(
     mime: &str,
     layers: &[MimeappsLayer],
     graph: &MimeGraph,
-    entries: &[InstalledEntry],
+    installed: &BTreeSet<&str>,
 ) -> Option<String> {
-    let installed: BTreeSet<&str> = entries
-        .iter()
-        .map(|entry| entry.handler.id.as_str())
-        .collect();
     // Highest-priority well-formed ID is the last resort: a configured default whose
     // desktop file has not been installed yet is still reported instead of silently lost.
     let mut configured = None;
@@ -896,13 +956,14 @@ fn default_lists(text: &str, mime: &str, id: &str) -> bool {
 
 /// `fs::read_to_string` with the shared config cap (`safe_config::MAX_CONFIG_BYTES`), so a huge
 /// `.desktop`, `mimeapps.list` or mime database file is refused instead of read whole. A missing
-/// file keeps `NotFound`; an oversized or non-UTF-8 one is `InvalidData`, which the read-modify-write
-/// callers propagate, so a file this cannot read is never rewritten from an empty string.
+/// file keeps `NotFound`; an oversized or non-UTF-8 one is `InvalidData`, and a transient I/O error
+/// is an `Other` error. The read-modify-write callers propagate both, so a file this cannot read is
+/// never rewritten from an empty string.
 pub(crate) fn read_capped(path: &Path) -> io::Result<String> {
     use flamewm_api::safe_config::{ReadFailure, failure_reason, read_text};
     read_text(path).map_err(|failure| match failure {
         ReadFailure::NotFound => io::Error::from(io::ErrorKind::NotFound),
-        ReadFailure::Unreadable => io::Error::other(failure_reason(failure)),
+        ReadFailure::Unreadable | ReadFailure::Io => io::Error::other(failure_reason(failure)),
         ReadFailure::NotUtf8 | ReadFailure::TooLarge => {
             io::Error::new(io::ErrorKind::InvalidData, failure_reason(failure))
         }

@@ -54,9 +54,19 @@ pub(crate) fn run_display_confirmation(deadline_ms: u64) -> Result<bool, String>
     let timer = thread::Builder::new()
         .name("display-confirmation-countdown".into())
         .spawn(move || {
-            while let Err(RecvTimeoutError::Timeout) =
-                stopped.recv_timeout(Duration::from_millis(250))
-            {
+            // The label changes only when the whole-second count does, so sleep to the next such
+            // boundary instead of waking the window four times a second. Expiry is still polled.
+            loop {
+                let left = remaining();
+                let until_change = match left % 1_000 {
+                    0 if left > 0 => 1_000,
+                    0 => 250,
+                    rest => rest,
+                };
+                match stopped.recv_timeout(Duration::from_millis(until_change)) {
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                }
                 match writer.write(&[1]) {
                     Ok(_) => {}
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {}

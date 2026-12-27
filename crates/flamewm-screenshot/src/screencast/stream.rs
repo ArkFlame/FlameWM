@@ -155,11 +155,18 @@ impl FrameRing {
 
     /// Resizes the byte budget once the mode is known. Shrinking evicts the oldest frames.
     pub fn set_budget(&mut self, max_bytes: usize) {
+        let shrinking = max_bytes < self.max_bytes;
         self.max_bytes = max_bytes;
         while self.queued_bytes > self.max_bytes {
             if !self.evict_oldest() {
                 break;
             }
+        }
+        if shrinking {
+            // Pooled buffers keep the capacity of the larger mode they were sized for. Release them
+            // now, after the evictions above refilled the pool, so the stream holds no memory beyond
+            // its new budget. The next pushes allocate at the new size.
+            self.pool.clear();
         }
     }
 
@@ -608,6 +615,24 @@ mod tests {
         assert_eq!(ring.len(), 2);
         assert_eq!(ring.stats().dropped, 1);
         assert_eq!(ring.pop().unwrap().bytes, vec![2; 4]);
+    }
+
+    #[test]
+    fn shrinking_the_budget_releases_pooled_buffers() {
+        let mut ring = FrameRing::new(4, 100);
+        for fill in [1u8, 2, 3] {
+            ring.push(1, 1, 4, &[fill; 4]).unwrap();
+        }
+        // The eviction caused by the shrink parks its buffer in the pool; the shrink then frees it.
+        ring.set_budget(8);
+        assert_eq!(ring.pool, [] as [std::vec::Vec<u8>; 0]);
+        // A push at the shrunken budget evicts one frame and reuses its buffer; growing the budget
+        // back leaves the queue alone.
+        ring.push(1, 1, 4, &[4; 4]).unwrap();
+        ring.set_budget(100);
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.queued_bytes(), 8);
+        assert_eq!(ring.stats().reused, 1);
     }
 
     #[test]

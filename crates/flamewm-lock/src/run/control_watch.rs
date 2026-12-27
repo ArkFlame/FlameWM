@@ -22,38 +22,31 @@ pub(super) fn watch_control_signals(
     // the subscription and reaches `pending` after the snapshot. The reducer keeps the newest
     // generation, so an older snapshot never overwrites a newer signal.
     bootstrap_displays(&pending);
-    let watch = client.watch();
-    let interest = match (
-        watch
-            .events
-            .contains(flamewm_api::ports::FdEvents::READABLE),
-        watch
-            .events
-            .contains(flamewm_api::ports::FdEvents::WRITABLE),
-    ) {
-        (true, true) => calloop::Interest::BOTH,
-        (false, true) => calloop::Interest::WRITE,
-        _ => calloop::Interest::READ,
-    };
-    let result = reactor.register_raw_fd_with_action(watch.fd, interest, move |_, _| {
-        let pending = Rc::clone(&pending);
-        let ready = client.on_ready(|signal| {
-            if let signal @ (ControlSignal::SettingsSnapshotChanged { .. }
-            | ControlSignal::DisplaysSnapshotChanged { .. }) = signal
-            {
-                pending.borrow_mut().push(signal);
+    // Interest follows the connection's live state: write interest exists only while it has queued
+    // output, so a drained socket does not wake the loop on every turn.
+    let live = Rc::clone(&client);
+    let result = reactor.register_bus_fd(
+        client.watch().into(),
+        move || Some(live.watch().into()),
+        move |_, _| {
+            let ready = client.on_ready(|signal| {
+                if let signal @ (ControlSignal::SettingsSnapshotChanged { .. }
+                | ControlSignal::DisplaysSnapshotChanged { .. }) = signal
+                {
+                    pending.borrow_mut().push(signal);
+                }
+            });
+            if let Err(error) = &ready {
+                eprintln!("flamewm-lock: read settings/display update failed: {error}");
             }
-        });
-        if let Err(error) = &ready {
-            eprintln!("flamewm-lock: read settings/display update failed: {error}");
-        }
-        if ready.is_err() || !client.is_connected() {
-            // A dead connection stays readable, so keeping this registration would wake the
-            // locked session's loop on every turn. Stop watching it.
-            return FdAction::Remove;
-        }
-        FdAction::Continue
-    });
+            if ready.is_err() || !client.is_connected() {
+                // A dead connection stays readable, so keeping this registration would wake the
+                // locked session's loop on every turn. Stop watching it.
+                return FdAction::Remove;
+            }
+            FdAction::Continue
+        },
+    );
     if let Err(error) = result {
         eprintln!("flamewm-lock: live settings/display watch unavailable: {error}");
     }

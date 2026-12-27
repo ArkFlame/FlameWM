@@ -59,6 +59,9 @@ pub struct IconLookupIndex {
     pub ordered_themes: Vec<String>,
     /// Per-theme roots that actually carry the theme directory.
     pub theme_roots: HashMap<String, Vec<PathBuf>>,
+    /// `(root, theme dir)` per theme, resolved once by `build`; the scan reuses it instead of
+    /// probing the roots again. Empty for indexes made by `new`/`new_full`, which resolve on scan.
+    pub(super) located: HashMap<String, Vec<(PathBuf, PathBuf)>>,
     /// Parsed `index.theme` per theme, the real name -> existing-files index
     /// and pixmaps, all produced on the first lookup so processes that never
     /// resolve a themed icon keep no copy.
@@ -132,6 +135,7 @@ impl IconLookupIndex {
             roots,
             ordered_themes,
             theme_roots,
+            located: HashMap::new(),
             scan: std::sync::OnceLock::from(IconScan {
                 indexes,
                 files,
@@ -196,6 +200,18 @@ impl IconLookupIndex {
         if seeds.is_empty() {
             seeds.push("hicolor".to_owned());
         }
+        // Each theme's directories are resolved once per build: the inheritance walk, the root
+        // table and the lazy scan all reuse this memo instead of probing the roots again.
+        let memo: std::cell::RefCell<HashMap<String, Vec<(PathBuf, PathBuf)>>> =
+            std::cell::RefCell::new(HashMap::new());
+        let locate = |theme: &str| -> Vec<(PathBuf, PathBuf)> {
+            if let Some(hit) = memo.borrow().get(theme) {
+                return hit.clone();
+            }
+            let found = locate_theme(&roots, theme);
+            memo.borrow_mut().insert(theme.to_owned(), found.clone());
+            found
+        };
         // Parse needed indexes on demand through the inheritance walk.
         let parsed: std::cell::RefCell<HashMap<String, Option<IconThemeIndex>>> =
             std::cell::RefCell::new(HashMap::new());
@@ -203,7 +219,7 @@ impl IconLookupIndex {
             if let Some(hit) = parsed.borrow().get(theme) {
                 return hit.clone();
             }
-            let found = read_theme_inherits(&roots, theme);
+            let found = read_theme_inherits(&locate(theme), theme);
             parsed.borrow_mut().insert(theme.to_owned(), found.clone());
             found
         };
@@ -229,14 +245,14 @@ impl IconLookupIndex {
             let _ = load(theme);
         }
         let mut theme_roots: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut located: HashMap<String, Vec<(PathBuf, PathBuf)>> = HashMap::new();
         for theme in &ordered {
-            let mut truth = Vec::new();
-            for root in &roots {
-                if theme_dir(root, theme).is_some() && !truth.contains(root) {
-                    truth.push(root.clone());
-                }
-            }
-            theme_roots.insert(theme.clone(), truth);
+            let pairs = locate(theme);
+            theme_roots.insert(
+                theme.clone(),
+                pairs.iter().map(|(root, _)| root.clone()).collect(),
+            );
+            located.insert(theme.clone(), pairs);
         }
         let mut index = Self::new_full(
             roots,
@@ -250,6 +266,7 @@ impl IconLookupIndex {
             generation,
         );
         index.scan = std::sync::OnceLock::new();
+        index.located = located;
         // Captured before the lazy scan, so a change during the scan is caught by the next check.
         index.watch = WatchSet::capture(&index.roots, &index.data_dirs, listings.as_deref());
         index.listings = listings;
@@ -262,7 +279,13 @@ impl IconLookupIndex {
         let indexes: HashMap<String, Option<IconThemeIndex>> = self
             .ordered_themes
             .iter()
-            .map(|theme| (theme.clone(), read_theme_index(&self.roots, theme)))
+            .map(|theme| {
+                let index = match self.located.get(theme) {
+                    Some(located) => read_theme_index(located, theme),
+                    None => read_theme_index(&locate_theme(&self.roots, theme), theme),
+                };
+                (theme.clone(), index)
+            })
             .collect();
         let mut files = IconFileBuilder::default();
         for (theme_rank, theme) in self.ordered_themes.iter().enumerate() {
@@ -272,12 +295,15 @@ impl IconLookupIndex {
             let Some(roots_for_theme) = self.theme_roots.get(theme) else {
                 continue;
             };
-            // Resolve the theme directory once per root, not once per declared
-            // directory: `theme_dir` stats and, on a case-insensitive miss, lists the root.
-            let theme_paths: Vec<PathBuf> = roots_for_theme
-                .iter()
-                .filter_map(|root| theme_dir(root, theme))
-                .collect();
+            // Resolved once per theme, not once per declared directory (and not again here
+            // when the build already resolved it).
+            let theme_paths: Vec<PathBuf> = match self.located.get(theme) {
+                Some(located) => located.iter().map(|(_, dir)| dir.clone()).collect(),
+                None => roots_for_theme
+                    .iter()
+                    .filter_map(|root| theme_dir(root, theme))
+                    .collect(),
+            };
             for (directory_rank, dir) in index.directories.iter().enumerate() {
                 if !index.dirs.contains_key(dir) || !is_relative_subpath(dir) {
                     continue;
@@ -485,13 +511,19 @@ impl IconLookupIndex {
         if !self.watch.changed(self.watch.budget()) {
             return None;
         }
-        let mut next = Self::build(
+        let mut next = self.rebuild_next();
+        next.last_mtime_check = std::sync::Mutex::new(Some(now));
+        Some(next)
+    }
+
+    /// Full rebuild of the same theme set, one generation past `self`.
+    #[must_use]
+    pub(crate) fn rebuild_next(&self) -> IconLookupIndex {
+        Self::build(
             &self.theme_names,
             &self.data_dirs,
             self.generation.saturating_add(1),
-        );
-        next.last_mtime_check = std::sync::Mutex::new(Some(now));
-        Some(next)
+        )
     }
 
     /// (hits, misses) for the name memo.

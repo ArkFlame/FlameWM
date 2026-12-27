@@ -290,7 +290,7 @@ mod tests {
 
     #[test]
     fn radius_change_across_schedule_reruns() {
-        // 16 px -> offset 2.0, 2 passes; 24 px -> offset 3.0, 2 passes. Offset differs.
+        // 16 px -> offset 2.0, 3 passes; 24 px -> offset 3.0, 3 passes. Offset differs.
         let held = inputs(3, FHD, 16.0);
         let wanted = inputs(3, FHD, 24.0);
         assert_eq!(

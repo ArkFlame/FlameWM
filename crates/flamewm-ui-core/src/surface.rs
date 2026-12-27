@@ -524,6 +524,21 @@ mod glass_material_tests {
     }
 }
 
+#[cfg(test)]
+mod titlebar_surface_tests {
+    use super::*;
+
+    /// Titlebars take the shared surface fill unchanged, so with default settings a titlebar paints
+    /// the same colour and alpha as the panel and menus (black at 75%, the shipped surface contract).
+    #[test]
+    fn titlebar_fill_defaults_match_the_shared_surface() {
+        let snapshot = SettingsSnapshot::new(1);
+        let bar = titlebar_fill(&snapshot);
+        assert_eq!(bar, surface_fill(&snapshot));
+        assert_eq!((bar.rgb, bar.alpha), (0x0000_0000, 191));
+    }
+}
+
 /// Blend a configured surface contour over an opaque RGB pixel. This is
 /// shared by X11 frame pixels and software-rendered titlebar edges, which
 /// must round channels identically at the configured opacity.

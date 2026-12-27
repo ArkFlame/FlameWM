@@ -117,7 +117,7 @@ pub(crate) fn install_from_env(state: &mut State) {
         };
         // Virtual outputs are 100% scale so physical mode == logical size; origin_after places the
         // next output at the end of the row, the same arithmetic DRM uses for a second connector.
-        let origin = crate::output_layout::origin_after(&placed, VIRTUAL_MODE);
+        let origin = crate::output_layout::origin_after(&placed);
         output.change_current_state(
             Some(mode),
             Some(Transform::Normal),

@@ -7,6 +7,14 @@
 /// Hold time before a hovered entry activates, in milliseconds.
 pub const HOVER_ACTIVATE_MS: u64 = 1000;
 
+/// Taskbar entry a drag hold can activate: a task slot (0-based) or a pager cell (1-based).
+/// A pager cell activates by switching to the workspace it shows, never a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoverEntry {
+    Task(usize),
+    Workspace(usize),
+}
+
 /// One pending hover: the entry under the pointer and when it was entered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pending<K> {
@@ -139,6 +147,23 @@ mod tests {
         timer.cancel();
         assert_eq!(timer.poll(2000), None);
         assert_eq!(timer.wait_ms(2000), None);
+    }
+
+    #[test]
+    fn workspace_and_task_entries_are_separate_holds() {
+        let mut timer = DragHoverTimer::default();
+        timer.pointer_over(Some(HoverEntry::Workspace(2)), 0);
+        timer.pointer_over(Some(HoverEntry::Task(1)), 500);
+        assert_eq!(
+            timer.poll(1000),
+            None,
+            "moving onto a task restarts the hold"
+        );
+        assert_eq!(timer.poll(1500), Some(HoverEntry::Task(1)));
+        timer.pointer_over(Some(HoverEntry::Workspace(3)), 2000);
+        assert_eq!(timer.poll(2999), None);
+        assert_eq!(timer.poll(3000), Some(HoverEntry::Workspace(3)));
+        assert_ne!(HoverEntry::Task(0), HoverEntry::Workspace(0));
     }
 
     #[test]

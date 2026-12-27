@@ -413,6 +413,36 @@ fn pager_snapshot(count: usize, active_index: usize) -> WorkspaceSnapshot {
     }
 }
 
+// REGRESSION: the taskbar "New workspace" row, applied as the platform insert plan, must bring
+// the pager back: one workspace hides it, the resulting two show it.
+#[test]
+fn taskbar_new_workspace_plan_restores_the_pager_at_two_workspaces() {
+    let _scale = taskbar_scale::test_lock();
+    taskbar_scale::set_factor(1.0);
+    let items = TaskbarItems::default();
+    let single = pager_snapshot(1, 0);
+    assert!(!workspace_pager_visible(items, Some(&single)));
+    let Some(crate::taskbar::context_menu::ContextAction::InsertWorkspaceAfter {
+        index,
+        expected_revision,
+    }) = crate::taskbar::context_menu::taskbar_new_workspace_action(&single)
+    else {
+        panic!("one workspace must offer a new workspace");
+    };
+    let plan = flamewm_platform::workspace::WorkspacePlanner::insert_after(&single, index)
+        .expect("insert plan is valid");
+    let two = WorkspaceSnapshot {
+        revision: expected_revision + 1,
+        count: plan.new_count,
+        active_index: plan.new_active,
+        last_index: plan.new_last,
+        occupancy: Vec::new(),
+        names: plan.new_names,
+    };
+    assert_eq!(two.count, 2);
+    assert!(workspace_pager_visible(items, Some(&two)));
+}
+
 #[test]
 fn single_workspace_has_no_pager_capsule_and_multiple_workspaces_restore_it() {
     let _scale = taskbar_scale::test_lock();

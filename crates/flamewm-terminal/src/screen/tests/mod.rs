@@ -1,5 +1,6 @@
 use super::*;
 use crate::parser::Parser;
+use crate::screen::budget::SCREEN_BYTE_BUDGET;
 
 fn feed(screen: &mut Screen, bytes: &[u8]) {
     let mut parser = Parser::new();
@@ -140,6 +141,29 @@ fn scroll_region_bottom_past_the_screen_is_clamped_not_ignored() {
     assert_eq!(text(&screen, 2), "4");
     assert_eq!(text(&screen, 3), "5");
     assert_eq!(text(&screen, 4), "");
+}
+
+#[test]
+fn cnl_and_cpl_stop_at_the_scroll_margins_like_cud_and_cuu() {
+    let mut screen = Screen::new(5, 8, 10);
+    // Region rows 2..=4 (zero-based 1..=3); the cursor starts inside it at row 2.
+    feed(&mut screen, b"\x1b[2;4r\x1b[3;1H\x1b[20E");
+    assert_eq!(screen.cursor(), (3, 0), "CNL stops at the region bottom");
+    feed(&mut screen, b"\x1b[20F");
+    assert_eq!(screen.cursor(), (1, 0), "CPL stops at the region top");
+    // Below the region, both fall back to the screen edge, as CUD and CUU do.
+    feed(&mut screen, b"\x1b[7;1H\x1b[20E");
+    assert_eq!(
+        screen.cursor(),
+        (7, 0),
+        "CNL below the region stops at the screen bottom"
+    );
+    feed(&mut screen, b"\x1b[20F");
+    assert_eq!(
+        screen.cursor(),
+        (0, 0),
+        "CPL below the region stops at the screen top"
+    );
 }
 
 #[test]
@@ -432,8 +456,61 @@ fn byte_budget_evicts_wide_lines_before_the_line_limit() {
     );
     assert_eq!(screen.scrollback_drops(), 1);
     assert!(
-        (34 * MIB..=SCROLLBACK_BYTE_BUDGET).contains(&screen.scrollback_bytes),
+        (34 * MIB..=SCREEN_BYTE_BUDGET).contains(&screen.scrollback_bytes),
         "the newest line is retained and the total stays inside the budget"
+    );
+}
+
+#[test]
+fn a_joining_screen_trims_the_others_to_their_new_share() {
+    // Eight MiB in total: alone, a screen may keep all of it; once a second screen joins, each may keep four MiB.
+    const MIB: usize = 1024 * 1024;
+    let budget = ScrollbackBudget::new(8 * MIB);
+    let mut first = Screen::with_budget(4, 1, 10, &budget);
+    let wide = |bytes: usize| History::Uniform {
+        text: "x".repeat(bytes),
+        fg: Color::Default,
+        bg: Color::Default,
+        attrs: 0,
+    };
+    first.push_history(wide(3 * MIB));
+    first.push_history(wide(3 * MIB));
+    assert_eq!(
+        first.scrollback_len(),
+        2,
+        "alone, the eight MiB share holds both lines"
+    );
+    let _second = Screen::with_budget(4, 1, 10, &budget);
+    first.trim_scrollback_to_budget();
+    assert_eq!(
+        first.scrollback_len(),
+        1,
+        "the four MiB share keeps only the newest line"
+    );
+    assert_eq!(
+        first.scrollback_drops(),
+        1,
+        "the trimmed line counts as a drop"
+    );
+    assert!(first.scrollback_bytes <= 4 * MIB);
+}
+
+#[test]
+fn a_reset_screen_stays_in_the_shared_budget() {
+    const MIB: usize = 1024 * 1024;
+    let budget = ScrollbackBudget::new(8 * MIB);
+    let mut first = Screen::with_budget(4, 1, 10, &budget);
+    let _second = Screen::with_budget(4, 1, 10, &budget);
+    feed(&mut first, b"\x1bc");
+    assert_eq!(
+        budget.screens(),
+        2,
+        "a reset replaces the screen's share; it must not leave the budget"
+    );
+    assert_eq!(
+        first.share.screen_cap(),
+        4 * MIB,
+        "two live screens split the eight MiB total"
     );
 }
 
@@ -673,6 +750,26 @@ fn combining_marks_attach_to_the_base_cell() {
     assert_eq!(screen.line(0)[1].ch, 'x');
     assert_eq!(screen.combining_marks(&screen.line(0)[1]).len(), 0);
     assert_eq!(screen.cursor(), (0, 2));
+}
+
+#[test]
+fn combining_marks_cap_at_eight_per_cell_and_identical_sequences_share_one_index() {
+    let mut screen = Screen::new(10, 3, 100);
+    let mut bytes = b"a".to_vec();
+    for _ in 0..9 {
+        bytes.extend_from_slice("\u{301}".as_bytes());
+    }
+    feed(&mut screen, &bytes);
+    assert_eq!(
+        screen.combining_marks(&screen.line(0)[0]).len(),
+        8,
+        "a ninth scalar is dropped"
+    );
+    // Two cells that carry the same two-scalar sequence name one interned entry.
+    feed(&mut screen, "\r\nb\u{302}\u{301}c\u{302}\u{301}".as_bytes());
+    let (first, second) = (screen.line(1)[0].mark, screen.line(1)[1].mark);
+    assert_ne!(first, 0);
+    assert_eq!(first, second);
 }
 
 #[test]

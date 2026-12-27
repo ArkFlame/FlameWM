@@ -48,7 +48,8 @@ mkdir -p "$OUT"
 # The supplied Google Fonts archive uses these canonical static face names.
 # Match by basename so minor parent-directory layout differences do not matter.
 for FACE in Regular Medium SemiBold Bold; do
-  MATCH="$(unzip -Z1 "$ZIP" | awk -F/ -v f="IBMPlexSans-${FACE}.ttf" '$NF == f { print; exit }')"
+  # No early exit in awk: it would close the pipe under unzip and, with pipefail, abort the script silently.
+  MATCH="$(unzip -Z1 "$ZIP" | awk -F/ -v f="IBMPlexSans-${FACE}.ttf" '$NF == f { print }' | sed -n '1p')"
   if [[ -z "$MATCH" ]]; then
     echo "RWR_FONT_ERROR $ZIP does not contain IBMPlexSans-${FACE}.ttf" >&2
     exit 1

@@ -8,7 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use flamewm_assistant_core::{Message, Provider, Role};
-use flamewm_render_core::text_layout::line_height;
+use flamewm_render_core::text_layout::{
+    MeasureSource, REGULAR_WEIGHT, WrapStream, line_height, measure_identity,
+};
 use flamewm_render_core::{TextLayout, TextLine, TextWrap, layout_text};
 
 /// Bubble slots that exist in the document. Node count stays bounded by this.
@@ -17,6 +19,8 @@ pub const SLOTS: usize = 24;
 pub const PAGE: usize = 40;
 /// Messages kept in memory. Messages beyond the viewport are dropped from the far side.
 pub const MAX_LOADED: usize = 96;
+/// Message text bytes kept in memory. A reply can be megabytes, so the count alone is not a bound.
+pub const MAX_LOADED_BYTES: usize = 4 * 1024 * 1024;
 /// Fetch older messages when the viewport is this close to the top.
 const NEAR_TOP: usize = 3;
 /// Body font size and padding match `.bubble` in the assistant stylesheet.
@@ -138,14 +142,23 @@ pub struct Row<'a> {
     pub text: Cow<'a, str>,
 }
 
-/// Layout of the streaming reply kept between deltas. Finished paragraphs (text up to a line
-/// break) keep their lines: a break ends its paragraph, so those lines never change as more text
-/// arrives. Only the open paragraph is laid out again on each delta.
-#[derive(Debug, Default, Clone)]
+/// Layout of the streaming reply, kept between deltas. Text only grows between resets, so a delta
+/// lays out just its own characters. Lines of a paragraph that ends at a line break never change,
+/// so they are kept in `lines`. The open paragraph (the text after the last break) is wrapped
+/// incrementally in `open`, and `tail` holds the lines it would end with if it ended now.
+#[derive(Debug, Default)]
 struct StreamLayout {
-    /// Bytes of the pending text whose paragraphs are in `finished`.
-    done: usize,
-    finished: Vec<TextLine>,
+    /// The width and measure the lines were laid out under. Any change starts over.
+    key: Option<(u32, MeasureSource)>,
+    /// Bytes of the pending text already laid out.
+    fed: usize,
+    /// True once the text holds a carriage return: a return moves where paragraphs break, so the
+    /// whole text is laid out as `tail` and `lines` stays empty.
+    carriage: bool,
+    lines: Vec<TextLine>,
+    /// Wrap of the open paragraph. `None` only in carriage mode.
+    open: Option<WrapStream<'static>>,
+    tail: Vec<TextLine>,
 }
 
 /// Loaded slice of the chat (`lo..hi` in seq numbers), the viewport, and the streaming reply.
@@ -168,8 +181,8 @@ pub struct History {
     /// Streaming assistant text for the turn in flight.
     pending: Option<String>,
     extent: ListExtent,
-    /// Line counts by seq: `(text length, lines)`.
-    line_counts: RefCell<HashMap<u64, (usize, usize)>>,
+    /// Stored messages' layouts by seq at the current width: `(text length, layout)`.
+    layouts: RefCell<HashMap<u64, (usize, Rc<TextLayout>)>>,
     stream: RefCell<StreamLayout>,
 }
 
@@ -201,7 +214,7 @@ impl History {
         let budget = height.max(0.0) as usize;
         if (text_width - self.extent.text_width).abs() >= 1.0 {
             self.extent.text_width = text_width;
-            self.line_counts.get_mut().clear();
+            self.layouts.get_mut().clear();
             *self.stream.get_mut() = StreamLayout::default();
             if self.top < self.items() {
                 self.skip = self.skip.min(self.item_lines(self.top) - 1);
@@ -455,17 +468,32 @@ impl History {
     /// Drops loaded messages beyond `MAX_LOADED`. Messages above the viewport go first, then
     /// messages below it. Dropped messages reload through `scroll`.
     fn trim(&mut self) {
-        let excess = self.msgs.len().saturating_sub(MAX_LOADED);
-        if excess == 0 {
+        let len = self.msgs.len();
+        let mut bytes: usize = self.msgs.iter().map(|msg| msg.text.len()).sum();
+        // Drops from above the viewport while any is left there, then from below, until the count
+        // and the text bytes both fit. The last message always stays, so a huge one still shows.
+        let (mut front, mut back) = (0, 0);
+        loop {
+            let kept = len - front - back;
+            if kept <= MAX_LOADED && (bytes <= MAX_LOADED_BYTES || kept <= 1) {
+                break;
+            }
+            if front < self.top {
+                bytes -= self.msgs[front].text.len();
+                front += 1;
+            } else {
+                bytes -= self.msgs[len - back - 1].text.len();
+                back += 1;
+            }
+        }
+        if front + back == 0 {
             return;
         }
-        let front = excess.min(self.top);
         for _ in 0..front {
             self.msgs.pop_front();
         }
         self.lo += front as u64;
         self.top -= front;
-        let back = excess - front;
         for _ in 0..back {
             self.msgs.pop_back();
         }
@@ -496,25 +524,32 @@ impl History {
         lines.max(1)
     }
 
-    /// Lines of a stored message at the current width, cached per message.
+    /// Lines of a stored message at the current width.
     fn message_lines(&self, msg: &Message) -> usize {
+        self.message_layout(msg).lines.len()
+    }
+
+    /// Layout of a stored message at the current width, cached per message. A message cut at an
+    /// edge needs its lines on every paint, and a text over the shared layout cache's size cap
+    /// would otherwise be laid out again each time.
+    fn message_layout(&self, msg: &Message) -> Rc<TextLayout> {
         let len = msg.text.len();
         let cached = self
-            .line_counts
+            .layouts
             .borrow()
             .get(&msg.seq)
             .filter(|(l, _)| *l == len)
-            .map(|(_, lines)| *lines);
-        if let Some(lines) = cached {
-            return lines;
+            .map(|(_, layout)| Rc::clone(layout));
+        if let Some(layout) = cached {
+            return layout;
         }
-        let lines = layout_lines(&msg.text, self.extent.text_width).lines.len();
-        let mut cache = self.line_counts.borrow_mut();
-        if cache.len() > 4 * MAX_LOADED {
+        let layout = layout_lines(&msg.text, self.extent.text_width);
+        let mut cache = self.layouts.borrow_mut();
+        if cache.len() > 2 * MAX_LOADED {
             cache.clear();
         }
-        cache.insert(msg.seq, (len, lines));
-        lines
+        cache.insert(msg.seq, (len, Rc::clone(&layout)));
+        layout
     }
 
     /// The text of `lines` lines of item `item` from line `first`. Whole text is borrowed.
@@ -522,10 +557,10 @@ impl History {
         let Some(msg) = self.msgs.get(item) else {
             return self.pending_window(first, lines);
         };
-        if first == 0 && lines >= self.message_lines(msg) {
+        let layout = self.message_layout(msg);
+        if first == 0 && lines >= layout.lines.len() {
             return Cow::Borrowed(msg.text.as_str());
         }
-        let layout = layout_lines(&msg.text, self.extent.text_width);
         Cow::Owned(join_lines(
             layout
                 .lines
@@ -538,7 +573,7 @@ impl History {
 
     fn pending_count(&self) -> usize {
         self.pending_text().map_or(0, |text| {
-            self.with_stream(text, |finished, open| finished.len() + open.lines.len())
+            self.with_stream(text, |lines, tail| lines.len() + tail.len())
         })
     }
 
@@ -546,14 +581,14 @@ impl History {
         let Some(text) = self.pending_text() else {
             return Cow::Borrowed("");
         };
-        self.with_stream(text, |finished, open| {
-            if first == 0 && lines >= finished.len() + open.lines.len() {
+        self.with_stream(text, |settled, tail| {
+            if first == 0 && lines >= settled.len() + tail.len() {
                 return Cow::Borrowed(text);
             }
             Cow::Owned(join_lines(
-                finished
+                settled
                     .iter()
-                    .chain(open.lines.iter())
+                    .chain(tail)
                     .skip(first)
                     .take(lines)
                     .map(|line| &*line.text),
@@ -561,46 +596,53 @@ impl History {
         })
     }
 
-    /// Reads the streaming text's lines: the finished ones from the cache, then the layout of the
-    /// open paragraph. A carriage return in the open paragraph moves where paragraphs break, so
-    /// the whole text is laid out instead.
-    fn with_stream<R>(&self, text: &str, read: impl FnOnce(&[TextLine], &TextLayout) -> R) -> R {
-        let width = self.extent.text_width;
+    /// Reads the streaming text's lines: the settled ones, then the open paragraph's tail.
+    fn with_stream<R>(&self, text: &str, read: impl FnOnce(&[TextLine], &[TextLine]) -> R) -> R {
         let mut stream = self.stream.borrow_mut();
-        sync_stream(&mut stream, text, width);
-        let carriage = text[stream.done..].contains('\r');
-        let open = if carriage {
-            layout_lines(text, width)
-        } else {
-            layout_lines(&text[stream.done..], width)
-        };
-        let finished: &[TextLine] = if carriage { &[] } else { &stream.finished };
-        read(finished, &open)
+        sync_stream(&mut stream, text, self.extent.text_width);
+        read(&stream.lines, &stream.tail)
     }
 }
 
-/// Extends the finished lines of the streaming `text` up to its last line break. A paragraph with
-/// a carriage return is not finished: the return changes where paragraphs break.
+/// Brings the streaming layout up to `text`, which only grows between resets. A line break settles
+/// the open paragraph's lines; the rest of the delta is wrapped incrementally, so each delta costs
+/// its own characters plus one line of the open paragraph, not the whole reply.
 fn sync_stream(stream: &mut StreamLayout, text: &str, width: f32) {
-    if stream.done > text.len() || !text.is_char_boundary(stream.done) {
-        *stream = StreamLayout::default();
+    let key = (width.to_bits(), measure_identity());
+    if stream.key != Some(key) || stream.fed > text.len() || !text.is_char_boundary(stream.fed) {
+        let open = WrapStream::new(None, BODY_PX, REGULAR_WEIGHT, width);
+        let tail = open.tail();
+        *stream = StreamLayout {
+            key: Some(key),
+            open: Some(open),
+            tail,
+            ..StreamLayout::default()
+        };
     }
-    let done = stream.done;
-    let Some(at) = text[done..].rfind('\n') else {
+    if stream.fed == text.len() {
+        return;
+    }
+    let fresh = &text[stream.fed..];
+    stream.fed = text.len();
+    if stream.carriage || fresh.contains('\r') {
+        stream.carriage = true;
+        stream.open = None;
+        stream.lines.clear();
+        stream.tail = layout_lines(text, width).lines.clone();
+        return;
+    }
+    let Some(open) = stream.open.as_mut() else {
         return;
     };
-    let end = done + at + 1;
-    let finished = &text[done..end];
-    if finished.contains('\r') {
-        return;
+    let mut rest = fresh;
+    while let Some(at) = rest.find('\n') {
+        open.push_str(&rest[..at], &mut stream.lines);
+        let next = WrapStream::new(None, BODY_PX, REGULAR_WEIGHT, width);
+        std::mem::replace(open, next).finish(&mut stream.lines);
+        rest = &rest[at + 1..];
     }
-    // `finished` ends with the break: its last piece is the empty start of the next line.
-    for paragraph in finished[..finished.len() - 1].split('\n') {
-        stream
-            .finished
-            .extend(layout_lines(paragraph, width).lines.iter().cloned());
-    }
-    stream.done = end;
+    open.push_str(rest, &mut stream.lines);
+    stream.tail = open.tail();
 }
 
 /// Composer input, decoded from a key press.
@@ -713,6 +755,96 @@ mod tests {
             let streamed = lines_px(history.item_lines(history.items() - 1));
             assert_eq!(streamed, whole_px(&whole, width), "after {whole:?}");
         }
+    }
+
+    #[test]
+    fn streamed_open_layout_follows_carriage_returns_and_resets() {
+        let mut history = History::default();
+        history.set_pending(Some(String::new()));
+        let mut whole = String::new();
+        // A carriage return moves where paragraphs break, so the open layout covers the whole text.
+        let deltas = [
+            "first words that run on for a while ",
+            "and\r",
+            " more after the return\n",
+            "open ",
+        ];
+        for delta in deltas {
+            history.append_pending(delta);
+            whole.push_str(delta);
+            let width = history.extent.text_width;
+            let streamed = lines_px(history.item_lines(history.items() - 1));
+            assert_eq!(streamed, whole_px(&whole, width), "after {whole:?}");
+        }
+        // A new reply must not reuse the layout cached for the previous one.
+        history.set_pending(Some(String::new()));
+        history.append_pending("short");
+        let streamed = lines_px(history.item_lines(history.items() - 1));
+        assert_eq!(streamed, whole_px("short", history.extent.text_width));
+    }
+
+    /// A reply with no line break wraps word by word as it grows. Every character must leave the
+    /// streamed height equal to the whole-text layout, including across a width change mid-reply.
+    #[test]
+    fn streamed_open_paragraph_matches_the_whole_layout_per_character() {
+        let mut history = History::default();
+        history.set_pending(Some(String::new()));
+        let reply = "A long reply with no line break, wrapping word by word across the bubble \
+                     until it ends. Ünïcödé and 日本語 and a_very_long_token_without_spaces_at_all.";
+        let mut whole = String::new();
+        for (index, ch) in reply.chars().enumerate() {
+            if index == reply.chars().count() / 2 {
+                history.resize(420.0, 500.0);
+            }
+            history.append_pending(ch.encode_utf8(&mut [0; 4]));
+            whole.push(ch);
+            let width = history.extent.text_width;
+            let streamed = lines_px(history.item_lines(history.items() - 1));
+            assert_eq!(streamed, whole_px(&whole, width), "after {whole:?}");
+        }
+    }
+
+    #[test]
+    fn loaded_window_is_bounded_by_text_bytes_and_keeps_the_newest() {
+        let mut history = History::default();
+        let big = "z".repeat(MAX_LOADED_BYTES / 3);
+        for seq in 0..8 {
+            history.msgs.push_back(Message {
+                text: big.clone(),
+                ..msg(seq)
+            });
+        }
+        history.total = 8;
+        history.hi = 8;
+        // The viewport sits on the newest message, so the messages above it leave first.
+        history.top = 7;
+        history.trim();
+        let loaded: usize = history.msgs.iter().map(|msg| msg.text.len()).sum();
+        assert!(loaded <= MAX_LOADED_BYTES);
+        assert_eq!(history.msgs.len(), 3);
+        assert_eq!(history.lo, 5);
+        assert_eq!(history.hi, 8);
+        assert_eq!(history.msgs.back().map(|msg| msg.seq), Some(7));
+        // One message over the budget still stays: the window never empties.
+        let mut huge = History::default();
+        huge.msgs.push_back(Message {
+            text: "h".repeat(MAX_LOADED_BYTES * 2),
+            ..msg(0)
+        });
+        huge.total = 1;
+        huge.hi = 1;
+        huge.trim();
+        assert_eq!(huge.msgs.len(), 1);
+    }
+
+    #[test]
+    fn stored_message_layout_is_reused_until_its_text_or_width_changes() {
+        let mut history = History::default();
+        let stored = msg(3);
+        let first = history.message_layout(&stored);
+        assert!(Rc::ptr_eq(&first, &history.message_layout(&stored)));
+        history.resize(400.0, 500.0);
+        assert!(!Rc::ptr_eq(&first, &history.message_layout(&stored)));
     }
 
     #[test]

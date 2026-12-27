@@ -7,7 +7,6 @@ pub(crate) fn open_request(
     icons: &mut crate::projection::AudioIcons,
     request: &OpenRequest,
     close_elapsed: Duration,
-    settings_refresh: Duration,
 ) -> Result<(), OpenFailure> {
     let total_start = std::time::Instant::now();
     let _total = crate::runtime::shell_span("shell.quick.open.total").start();
@@ -215,7 +214,6 @@ pub(crate) fn open_request(
                 pointer_grab: grab_elapsed,
                 close: close_elapsed,
                 ensure: ensure_elapsed,
-                settings_refresh,
             }
             .render(request.kind)
         );

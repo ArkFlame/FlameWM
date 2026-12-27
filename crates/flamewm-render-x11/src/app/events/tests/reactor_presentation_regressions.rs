@@ -19,7 +19,7 @@ fn reactor_loop_source() -> &'static str {
 fn t18_reactor_only_document_mutation_presents_once_the_x_queue_drains() {
     let source = reactor_loop_source();
     let callback = source
-        .find("on_reactor(document)?")
+        .find("on_reactor(document))?")
         .expect("reactor callback is the document mutation boundary");
     let after_callback = &source[callback..];
     let queue_gate = after_callback
@@ -60,12 +60,12 @@ fn t19_noop_reactor_wakes_use_the_dirty_skip_not_an_unconditional_paint() {
 fn t20_same_turn_reactor_mutations_coalesce_at_one_final_state_gate() {
     let source = reactor_loop_source();
     assert_eq!(
-        source.matches("on_reactor(document)?").count(),
+        source.matches("on_reactor(document))?").count(),
         1,
         "one reactor callback owns the same-turn mutation batch"
     );
     let callback = source
-        .find("on_reactor(document)?")
+        .find("on_reactor(document))?")
         .expect("reactor callback is present");
     assert_eq!(
         source[callback..]
@@ -126,7 +126,7 @@ fn reactor_never_blocks_with_latched_damage_but_still_honours_the_backdrop_deadl
 fn t21_requested_window_backdrop_is_applied_in_the_reactor_turn_before_the_paint_gate() {
     let source = reactor_loop_source();
     let callback = source
-        .find("on_reactor(document)?")
+        .find("on_reactor(document))?")
         .expect("reactor callback is the document mutation boundary");
     let apply = source[callback..]
         .find("apply_window_backdrop_request(document)")
@@ -183,7 +183,7 @@ fn t22_queued_pointer_burst_defers_the_reactor_callback_within_a_bound() {
         .find("self.input_backlog()")
         .expect("reactor turn probes the queued-input backlog");
     let callback = source
-        .find("on_reactor(document)?")
+        .find("on_reactor(document))?")
         .expect("reactor callback is the document mutation boundary");
     assert!(
         backlog < callback,

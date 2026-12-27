@@ -5,7 +5,7 @@
 //! Compressed tars share one tar path: only the decoder placed under `tar::Archive` differs.
 
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,7 @@ use zstd::stream::read::Decoder as ZstdDecoder;
 
 use crate::error::{ArchiveError, Result};
 use crate::format::Format;
+use crate::progress::CancelToken;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -50,38 +51,117 @@ where
 ///
 /// Without a password, an encrypted entry is still reported, but its data reader fails with
 /// `ArchiveError::Io`, so listing works and nothing reads ciphertext as plaintext.
-pub fn visit_with_password<F>(archive: &Path, password: Option<&str>, mut f: F) -> Result<()>
+pub fn visit_with_password<F>(archive: &Path, password: Option<&str>, f: F) -> Result<()>
+where
+    F: FnMut(Entry, &mut dyn Read) -> Result<()>,
+{
+    visit_until(archive, password, &CancelToken::new(), f)
+}
+
+/// Like `visit`, but `cancel` stops the walk: it is checked before each entry and before each read
+/// from the archive, so a skipped entry inside a compressed stream stops too. A walk stopped this
+/// way returns `Cancelled`.
+pub fn visit_cancellable<F>(archive: &Path, cancel: &CancelToken, f: F) -> Result<()>
+where
+    F: FnMut(Entry, &mut dyn Read) -> Result<()>,
+{
+    visit_until(archive, None, cancel, f)
+}
+
+/// Reader that fails once its cancel flag is set. Wrapping the archive file, not each decoder,
+/// lets one check cover every format: the decoders read through it.
+struct Cancellable<'a, R> {
+    inner: R,
+    cancel: &'a CancelToken,
+}
+
+impl<R: Read> Read for Cancellable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::other("operation cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<R: BufRead> BufRead for Cancellable<'_, R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::other("operation cancelled"));
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+    }
+}
+
+impl<R: Seek> Seek for Cancellable<'_, R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// The one walk behind every streaming entry point. The entry check and the reader check both
+/// consult `cancel`; any failure of a cancelled walk is reported as `Cancelled`, because the read
+/// that stopped it may have surfaced as an I/O or decoder error.
+fn visit_until<F>(
+    archive: &Path,
+    password: Option<&str>,
+    cancel: &CancelToken,
+    mut f: F,
+) -> Result<()>
 where
     F: FnMut(Entry, &mut dyn Read) -> Result<()>,
 {
     let format = Format::detect(archive)?;
-    let file = BufReader::new(File::open(archive)?);
-    match format {
-        Format::Zip => visit_zip(file, password, &mut f),
-        Format::Tar => visit_tar(file, &mut f),
-        Format::TarGz => visit_tar(GzDecoder::new(file), &mut f),
-        Format::TarXz => visit_tar(XzDecoder::new(file), &mut f),
-        Format::TarBz2 => visit_tar(BzDecoder::new(file), &mut f),
-        Format::TarZst => visit_tar(ZstdDecoder::new(file)?, &mut f),
+    let file = Cancellable {
+        inner: BufReader::new(File::open(archive)?),
+        cancel,
+    };
+    let mut checked = |entry: Entry, data: &mut dyn Read| {
+        if cancel.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        f(entry, data)
+    };
+    let result = match format {
+        Format::Zip => visit_zip(file, password, &mut checked),
+        Format::Tar => visit_tar(file, &mut checked),
+        Format::TarGz => visit_tar(GzDecoder::new(file), &mut checked),
+        Format::TarXz => visit_tar(XzDecoder::new(file), &mut checked),
+        Format::TarBz2 => visit_tar(BzDecoder::new(file), &mut checked),
+        Format::TarZst => visit_tar(ZstdDecoder::new(file)?, &mut checked),
         Format::SevenZ => Err(ArchiveError::Unsupported(
             "7z entries are read by the 7z tool, not streamed".to_owned(),
         )),
+    };
+    if result.is_err() && cancel.is_cancelled() {
+        return Err(ArchiveError::Cancelled);
     }
+    result
 }
 
 /// Largest listing `list` collects. The archiver window holds the whole listing to page and
 /// select from it, so the collection must stop at the cap instead of growing without bound;
 /// extraction enforces the same limit on the archives it accepts (`extract::MAX_ENTRIES`).
-/// The 7z path is bounded by its byte cap in `sevenz::list` instead.
+/// The 7z path is bounded by its byte cap in `sevenz::list_cancellable` instead.
 const MAX_LISTED_ENTRIES: usize = 1_000_000;
 
 /// Entries of `archive` in archive order, without data.
 pub fn list(archive: &Path) -> Result<Vec<Entry>> {
+    list_cancellable(archive, &CancelToken::new())
+}
+
+/// Like `list`, but `cancel` stops it: a 7z listing kills its `7z l` child and reaps it, and the
+/// streamed formats stop at the next entry or read. A stopped listing returns `Cancelled`.
+pub fn list_cancellable(archive: &Path, cancel: &CancelToken) -> Result<Vec<Entry>> {
     if Format::detect(archive)? == Format::SevenZ {
-        return crate::sevenz::list(archive);
+        return crate::sevenz::list_cancellable(archive, cancel);
     }
     let mut entries = Vec::new();
-    visit(archive, |entry, _| {
+    visit_until(archive, None, cancel, |entry, _| {
         if entries.len() >= MAX_LISTED_ENTRIES {
             return Err(ArchiveError::Unsupported(format!(
                 "archive has more than {MAX_LISTED_ENTRIES} entries"

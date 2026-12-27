@@ -20,8 +20,10 @@ mod part01;
 
 mod part02;
 
+mod client_min;
 mod decoration;
 mod fullscreen;
 mod part03;
 
 mod part04;
+mod resize_grid;

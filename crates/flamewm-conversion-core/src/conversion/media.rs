@@ -92,22 +92,6 @@ pub(super) fn reserve_temporary(directory: &Path, format: &str) -> Result<PathBu
     Err("no unique conversion temporary output".to_owned())
 }
 
-/// Publish a finished temporary beside the source under the first free name.
-pub(super) fn publish_output(temp: &Path, source: &Path, format: &str) -> Result<PathBuf, String> {
-    for attempt in 0..1000 {
-        let dest = destination(source, format, attempt)?;
-        if fs::symlink_metadata(&dest).is_ok() {
-            continue;
-        }
-        match rename_entry_no_replace(temp, &dest) {
-            Ok(()) => return Ok(dest),
-            Err(_) if fs::symlink_metadata(&dest).is_ok() => {}
-            Err(err) => return Err(format!("publish converted media: {err:?}")),
-        }
-    }
-    Err("too many files with this converted name".to_owned())
-}
-
 /// Audio and video conversion through the optional ffmpeg provider. Missing
 /// ffmpeg removes these offers rather than failing at click time. Caller
 /// MUST run this off the UI thread.
@@ -148,7 +132,7 @@ pub(super) fn convert_media(source: &Path, format: &str) -> Result<PathBuf, Stri
         {
             return Err("ffmpeg produced an empty file".to_owned());
         }
-        publish_output(&temp, source, format)
+        publish_no_replace(&temp, |attempt| destination(source, format, attempt))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -160,12 +144,15 @@ pub(super) fn convert_media(source: &Path, format: &str) -> Result<PathBuf, Stri
 /// the probe worker; menu construction never waits for it (see [`ffmpeg_encoders`]).
 const FFMPEG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Run `read_to_end` through a hard cap so a talkative or malformed probe
-/// cannot grow memory without bound.
+/// Keeps at most [`FFMPEG_PROBE_MAX_BYTES`] of a probe's output so a talkative or malformed probe
+/// cannot grow memory without bound. The rest is drained, so the probe never blocks on a full pipe.
 fn read_probe_output(mut stdout: impl std::io::Read) -> Vec<u8> {
     let mut buffer = Vec::new();
-    let mut limited = std::io::Read::take(&mut stdout, FFMPEG_PROBE_MAX_BYTES);
-    let _ = std::io::Read::read_to_end(&mut limited, &mut buffer);
+    let _ = std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut stdout, FFMPEG_PROBE_MAX_BYTES),
+        &mut buffer,
+    );
+    let _ = std::io::copy(&mut stdout, &mut std::io::sink());
     buffer
 }
 
@@ -291,11 +278,11 @@ fn probe_ffmpeg_encoders() -> Option<EncoderSet> {
     let started = Instant::now();
     let mut wait = CONVERTER_POLL_FIRST;
     let status = loop {
-        match child.try_wait() {
+        match poll_group_leader(&mut child) {
             Ok(Some(status)) => break Some(status),
             Ok(None) if started.elapsed() >= FFMPEG_PROBE_TIMEOUT => {
                 terminate_converter(&mut child);
-                let _ = child.wait();
+                reap_killed(&mut child);
                 break None;
             }
             Ok(None) => {
@@ -304,12 +291,14 @@ fn probe_ffmpeg_encoders() -> Option<EncoderSet> {
             }
             Err(_) => {
                 terminate_converter(&mut child);
-                let _ = child.wait();
+                reap_killed(&mut child);
                 break None;
             }
         }
     };
-    let output = join_reader_bounded(reader, FFMPEG_READER_JOIN_TIMEOUT).unwrap_or_default();
+    // A reader still blocked after the group kill means a pipe is held open. The list is unknown,
+    // so nothing is cached: an empty set would hide every media offer until PATH changes.
+    let output = join_reader_bounded(reader, FFMPEG_READER_JOIN_TIMEOUT)?;
     // A failed run prints no usable list; caching it would hide media offers until PATH changes.
     if !status.is_some_and(|status| status.success()) {
         return None;
@@ -362,6 +351,15 @@ mod tests {
         let oversized = vec![b'x'; (FFMPEG_PROBE_MAX_BYTES as usize) * 2];
         let output = read_probe_output(std::io::Cursor::new(oversized));
         assert_eq!(output.len(), FFMPEG_PROBE_MAX_BYTES as usize);
+    }
+
+    #[test]
+    fn probe_output_is_drained_past_the_cap() {
+        // Past the cap the writer must still be read to its end, or ffmpeg blocks on a full pipe.
+        let mut source = std::io::Cursor::new(vec![b'x'; (FFMPEG_PROBE_MAX_BYTES as usize) * 2]);
+        let output = read_probe_output(&mut source);
+        assert_eq!(output.len(), FFMPEG_PROBE_MAX_BYTES as usize);
+        assert_eq!(source.position(), FFMPEG_PROBE_MAX_BYTES * 2);
     }
 
     #[test]

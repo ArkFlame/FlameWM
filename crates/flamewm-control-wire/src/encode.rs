@@ -45,11 +45,11 @@ pub fn settings_dict_shared(snapshot: &SettingsSnapshot) -> Arc<WireDict> {
 }
 
 /// Owned form for callers that need a plain `WireDict`. Production encoders use
-/// `settings_dict_shared` with `WireValue::SharedDict`. The cache keeps one handle, so
-/// `Arc::try_unwrap` cannot take the map; the fallback clone is the owned copy.
+/// `settings_dict_shared` with `WireValue::SharedDict`. The cache always keeps a handle, so the
+/// map is always copied here.
 #[must_use]
 pub fn settings_dict(snapshot: &SettingsSnapshot) -> WireDict {
-    Arc::try_unwrap(settings_dict_shared(snapshot)).unwrap_or_else(|shared| (*shared).clone())
+    (*settings_dict_shared(snapshot)).clone()
 }
 
 #[cfg(test)]
@@ -172,6 +172,20 @@ pub fn shortcut_dict(snapshot: &ShortcutSnapshot) -> WireDict {
         );
     }
     out
+}
+
+/// Appends `text` with tab and newline (the record separators) replaced by a space. Same bytes as
+/// `text.replace(['\t', '\n'], " ")`, without the intermediate `String`.
+fn push_record_text(out: &mut String, text: &str) {
+    out.extend(
+        text.chars()
+            .map(|ch| if matches!(ch, '\t' | '\n') { ' ' } else { ch }),
+    );
+}
+
+/// Appends a Bluetooth boolean flag as the digit `1` or `0`, the same text as `u8::from(flag)`.
+fn push_record_flag(out: &mut String, flag: bool) {
+    out.push(if flag { '1' } else { '0' });
 }
 
 #[must_use]
@@ -395,38 +409,37 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
         "bluetoothDiscovering".to_owned(),
         WireValue::Bool(snapshot.bluetooth.discovering),
     );
-    let device_records: Vec<String> = snapshot
-        .bluetooth
-        .devices
-        .iter()
-        .map(|device| {
-            format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                device.path,
-                device.address,
-                device.name.replace(['\t', '\n'], " "),
-                u8::from(device.paired),
-                u8::from(device.trusted),
-                u8::from(device.connected),
-                device.adapter.replace(['\t', '\n'], " "),
-            )
-        })
-        .collect();
+    // Both lists are written in one pass into two buffers: no per-record `String`, no per-field
+    // `replace` copy, no `join`. Path and address are written as stored; the rest is sanitised.
+    let mut device_records = String::new();
+    let mut device_icons = String::new();
+    for (index, device) in snapshot.bluetooth.devices.iter().enumerate() {
+        if index > 0 {
+            device_records.push('\n');
+            device_icons.push('\n');
+        }
+        device_records.push_str(&device.path);
+        device_records.push('\t');
+        device_records.push_str(&device.address);
+        device_records.push('\t');
+        push_record_text(&mut device_records, &device.name);
+        device_records.push('\t');
+        push_record_flag(&mut device_records, device.paired);
+        device_records.push('\t');
+        push_record_flag(&mut device_records, device.trusted);
+        device_records.push('\t');
+        push_record_flag(&mut device_records, device.connected);
+        device_records.push('\t');
+        push_record_text(&mut device_records, &device.adapter);
+        push_record_text(&mut device_icons, &device.icon);
+    }
     out.insert(
         "bluetoothDevices".to_owned(),
-        WireValue::String(device_records.join("\n")),
+        WireValue::String(device_records),
     );
     out.insert(
         "bluetoothDeviceIcons".to_owned(),
-        WireValue::String(
-            snapshot
-                .bluetooth
-                .devices
-                .iter()
-                .map(|device| device.icon.replace(['\t', '\n'], " "))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
+        WireValue::String(device_icons),
     );
     out.insert(
         "brightnessAvailability".to_owned(),

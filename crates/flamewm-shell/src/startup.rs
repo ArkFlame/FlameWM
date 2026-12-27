@@ -10,6 +10,9 @@ use std::cell::Cell;
 const BADGE_RETRY_BASE: Duration = Duration::from_millis(250);
 const BADGE_RETRY_CAP: Duration = Duration::from_secs(30);
 const BADGE_RETRY_LIMIT: u32 = 8;
+/// Log prefix for the session-ending stop of the launch-feedback observer.
+const BADGE_OBSERVER_ENDED: &str =
+    "flamewm-shell: launch notification observer ended, launch badges stop until the next session";
 /// A connection that stayed up this long starts a new failure count, so one rare drop does not
 /// spend the retry budget of the next one.
 const BADGE_STABLE_AFTER: Duration = Duration::from_secs(30);
@@ -235,7 +238,7 @@ fn badge_failed(
             );
         } else {
             l.stopped = true;
-            flamewm_api::diag_eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: {error}");
+            flamewm_api::diag_eprintln!("{BADGE_OBSERVER_ENDED}: {error}");
         }
         delay
     };
@@ -257,7 +260,7 @@ fn badge_arm(link: &BadgeLinkRef, handle: &flamewm_reactor::ReactorHandle, delay
         // its fd source may still be registered; this is the only path that keeps it.
         let mut l = link.borrow_mut();
         l.stopped = true;
-        flamewm_api::diag_eprintln!("flamewm-shell: launch notification observer ended, launch badges stop until the next session: arm retry: {error}");
+        flamewm_api::diag_eprintln!("{BADGE_OBSERVER_ENDED}: arm retry: {error}");
     }
 }
 
@@ -344,6 +347,9 @@ pub(super) fn execute() -> Result<(), String> {
     flamewm_applications::warm_application_catalog_in_background();
     let total = flamewm_profiler::ProfilePoint::new("shell.startup.total");
     let total_guard = total.start();
+    // process entry → first panel mapped (ends at the `panel_show` block below)
+    let to_panel = flamewm_profiler::ProfilePoint::new("shell.startup.to_panel");
+    let to_panel_guard = to_panel.start();
     let root = flamewm_ui_x11::root_geometry().unwrap_or((0, 0));
     let bootstrap_started = std::time::Instant::now();
     // `Some(timed_out)` when the bus is offline. A bootstrap that hit its call timeout is a slow
@@ -427,6 +433,7 @@ pub(super) fn execute() -> Result<(), String> {
                 .map_err(|e| format!("show panel: {e:?}"))?;
         }
     }
+    drop(to_panel_guard);
     let loader_root = flamewm_api::paths::workspace_packaged_root();
     // Separate X connection observes freedesktop startup notifications from
     // Flame launchers *and* compliant external launchers (Dolphin/xdg-open).
@@ -435,21 +442,23 @@ pub(super) fn execute() -> Result<(), String> {
     let badge_first = if flamewm_session_core::is_wayland_session() {
         Err(String::new())
     } else {
+        let scope = flamewm_profiler::ProfilePoint::new("shell.startup.launch_feedback_connect");
+        let _s = scope.start();
         launch_feedback::LaunchFeedback::connect(loader_root.clone())
     };
     let badge_link = BadgeLink::new(loader_root.clone(), badge_first);
-    let notifications = match NotificationHost::connect(
-        &mut runtime,
-        &snapshot,
-        loader_root.clone(),
-    ) {
-        Ok(Some(host)) => Some(Rc::new(RefCell::new(host))),
-        Ok(None) => None,
-        Err(error) => {
-            flamewm_api::diag_eprintln!(
-                "flamewm-shell: native notifications disabled (blast radius: no notifications): {error}"
-            );
-            None
+    let notifications = {
+        let scope = flamewm_profiler::ProfilePoint::new("shell.startup.notification_connect");
+        let _s = scope.start();
+        match NotificationHost::connect(&mut runtime, &snapshot, loader_root.clone()) {
+            Ok(Some(host)) => Some(Rc::new(RefCell::new(host))),
+            Ok(None) => None,
+            Err(error) => {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: native notifications disabled (blast radius: no notifications): {error}"
+                );
+                None
+            }
         }
     };
 
@@ -457,7 +466,10 @@ pub(super) fn execute() -> Result<(), String> {
     // registered agent always has a prompt card that takes input and answers the helper.
     // Without the system bus or logind the shell runs without one.
     let polkit = if POLKIT_AGENT_CAN_ANSWER {
-        match PolkitAgent::connect_system(std::env::var("XDG_SESSION_ID").ok().as_deref(), "C") {
+        let scope = flamewm_profiler::ProfilePoint::new("shell.startup.polkit_connect");
+        let _s = scope.start();
+        let session_id = std::env::var("XDG_SESSION_ID").ok();
+        match PolkitAgent::connect_system(session_id.as_deref(), "C", OnRegisterFailure::Stay) {
             Ok(agent) => Some(Rc::new(RefCell::new(agent))),
             Err(error) => {
                 flamewm_api::diag_eprintln!("flamewm-shell: polkit agent disabled: {error}");
@@ -471,36 +483,22 @@ pub(super) fn execute() -> Result<(), String> {
         None
     };
 
-    // Bluetooth pairing agent. It registers only when BLUETOOTH_AGENT_CAN_ANSWER is set, so a
-    // registered agent always has a pairing card that answers through `decide`. Without the system
-    // bus the shell runs without one.
-    let bluetooth = if BLUETOOTH_AGENT_CAN_ANSWER {
-        match BluetoothAgent::connect_system() {
-            Ok(agent) => Some(Rc::new(RefCell::new(agent))),
-            Err(error) => {
-                flamewm_api::diag_eprintln!("flamewm-shell: bluetooth agent disabled: {error}");
-                None
-            }
-        }
-    } else {
-        flamewm_api::diag_eprintln!(
-            "flamewm-shell: bluetooth agent not registered: no pairing card yet"
-        );
-        None
-    };
-
     let profile_interval = profile_interval_secs();
     let profile_due = Arc::new(AtomicBool::new(false));
     let profile_flag = Arc::clone(&profile_due);
 
-    let dispatcher = match flamewm_control_dbus::MutationDispatcher::start(BusKind::Session, 64) {
-        Ok(dispatcher) => Some(dispatcher),
-        Err(error) => {
-            flamewm_api::diag_eprintln!(
-                "flamewm-shell: mutation dispatcher unavailable; control actions will be dropped: {}",
-                error.message
-            );
-            None
+    let dispatcher = {
+        let scope = flamewm_profiler::ProfilePoint::new("shell.startup.dispatcher_start");
+        let _s = scope.start();
+        match flamewm_control_dbus::MutationDispatcher::start(BusKind::Session, 64) {
+            Ok(dispatcher) => Some(dispatcher),
+            Err(error) => {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: mutation dispatcher unavailable; control actions will be dropped: {}",
+                    error.message
+                );
+                None
+            }
         }
     };
     let mut reactor = {
@@ -541,6 +539,7 @@ pub(super) fn execute() -> Result<(), String> {
             timed_out,
         )?;
     }
+    // Span `shell.tray.connect` lives inside `TrayHost::connect`.
     let tray_host =
         flamewm_shell::tray_host::TrayHost::connect().map(|host| Rc::new(RefCell::new(host)));
     state.borrow_mut().tray.clone_from(&tray_host);
@@ -615,58 +614,72 @@ pub(super) fn execute() -> Result<(), String> {
     }
     // J07 parent: start the helper asynchronously after panel show. The
     // parent never blocks on the helper; spawn failure is nonfatal.
-    state.borrow_mut().start_helper_after_panel();
-    if let Some(watch) = state.borrow_mut().start_job_view_provider() {
+    {
+        let scope = flamewm_profiler::ProfilePoint::new("shell.startup.helper_start");
+        let _s = scope.start();
+        state.borrow_mut().start_helper_after_panel();
+    }
+    let job_view_watch = {
+        let scope = flamewm_profiler::ProfilePoint::new("shell.startup.job_view_provider");
+        let _s = scope.start();
+        state.borrow_mut().start_job_view_provider()
+    };
+    if let Some(watch) = job_view_watch {
         let job_state = Rc::clone(&state);
+        let live_state = Rc::clone(&state);
         reactor
-            .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
-                job_state.borrow_mut().job_view_ready();
-                flamewm_reactor::FdAction::Continue
-            })
+            .register_bus_fd(
+                watch.into(),
+                move || live_state.try_borrow().ok()?.job_view_bus_state(),
+                move |_, _| {
+                    job_state.borrow_mut().job_view_ready();
+                    flamewm_reactor::FdAction::Continue
+                },
+            )
             .map_err(|error| format!("register KIO job progress source: {error}"))?;
     }
-    if let Some(watch) = state.borrow_mut().start_launcher_entry_provider() {
+    let launcher_entry_watch = {
+        let scope = flamewm_profiler::ProfilePoint::new("shell.startup.launcher_entry_provider");
+        let _s = scope.start();
+        state.borrow_mut().start_launcher_entry_provider()
+    };
+    if let Some(watch) = launcher_entry_watch {
         let launcher_state = Rc::clone(&state);
+        let live_state = Rc::clone(&state);
         reactor
-            .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
-                launcher_state.borrow_mut().launcher_entry_ready();
-                flamewm_reactor::FdAction::Continue
-            })
+            .register_bus_fd(
+                watch.into(),
+                move || live_state.try_borrow().ok()?.launcher_entry_bus_state(),
+                move |_, _| {
+                    launcher_state.borrow_mut().launcher_entry_ready();
+                    flamewm_reactor::FdAction::Continue
+                },
+            )
             .map_err(|error| format!("register Unity launcher progress source: {error}"))?;
     }
     if let Some(host) = tray_host.as_ref() {
-        let watch = host.borrow().watch();
-        let tray_state = Rc::clone(host);
-        reactor
-            .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
-                match tray_state.borrow_mut().on_ready() {
-                    Ok(()) => flamewm_reactor::FdAction::Continue,
-                    Err(error) => {
-                        flamewm_api::diag_eprintln!(
-                            "flamewm-shell: tray D-Bus source failed: {error}"
-                        );
-                        flamewm_reactor::FdAction::Remove
-                    }
-                }
-            })
-            .map_err(|error| format!("register tray source: {error}"))?;
+        attach_host(
+            &reactor.handle(),
+            host,
+            "tray",
+            BusKind::Session,
+            |tray: &flamewm_shell::tray_host::TrayHost| tray.watch(),
+            |tray: &mut flamewm_shell::tray_host::TrayHost| tray.on_ready(),
+            Some(Box::new(reconnect_tray)),
+        )?;
     }
     if let Some(host) = notifications.as_ref() {
-        let watch = host.borrow().watch();
-        let notification_state = Rc::clone(host);
-        reactor
-            .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
-                match notification_state.borrow_mut().on_ready() {
-                    Ok(()) => flamewm_reactor::FdAction::Continue,
-                    Err(error) => {
-                        flamewm_api::diag_eprintln!(
-                            "flamewm-shell: notification D-Bus source failed: {error}"
-                        );
-                        flamewm_reactor::FdAction::Remove
-                    }
-                }
-            })
-            .map_err(|error| format!("register notification source: {error}"))?;
+        // Redials the bus in place. The runtime and snapshot are not needed: only the provider
+        // is replaced, the surfaces and the icon loader stay.
+        attach_host(
+            &reactor.handle(),
+            host,
+            "notification",
+            BusKind::Session,
+            |host: &NotificationHost| host.watch(),
+            |host: &mut NotificationHost| host.on_ready(),
+            Some(Box::new(reconnect_notifications)),
+        )?;
     }
     if let Some(agent) = polkit.as_ref() {
         {
@@ -675,48 +688,43 @@ pub(super) fn execute() -> Result<(), String> {
             shell.polkit_reactor = Some(reactor.handle());
         }
         let polkit_dialog = Rc::clone(&state.borrow().polkit_dialog);
-        let watch = agent.borrow().watch();
-        let polkit_state = Rc::clone(agent);
+        let redial_dialog = Rc::clone(&polkit_dialog);
         // The fd callback only records the prompt in the dialog model. The shell tick runs
         // after it in the same turn and maps the card, so the callback publishes no wake:
         // a persistent `set(now)` would keep dispatch at a zero timeout.
-        reactor
-            .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
-                let mut agent = polkit_state.borrow_mut();
-                match agent.on_ready() {
-                    Ok(_) => {
-                        drain_polkit_prompts(&mut agent, &polkit_dialog);
-                        flamewm_reactor::FdAction::Continue
-                    }
-                    Err(error) => {
-                        flamewm_api::diag_eprintln!(
-                            "flamewm-shell: polkit D-Bus source failed: {error}"
-                        );
-                        flamewm_reactor::FdAction::Remove
-                    }
-                }
-            })
-            .map_err(|error| format!("register polkit source: {error}"))?;
+        attach_host(
+            &reactor.handle(),
+            agent,
+            "polkit",
+            BusKind::System,
+            |agent: &PolkitAgent| agent.watch(),
+            move |agent: &mut PolkitAgent| {
+                agent.on_ready().map_err(|error| error.to_string())?;
+                drain_polkit_prompts(agent, &polkit_dialog);
+                Ok(())
+            },
+            Some(Box::new(
+                move |agent: &Rc<RefCell<PolkitAgent>>,
+                      handle: &flamewm_reactor::ReactorHandle,
+                      pump: flamewm_dbus_reactor::BusPump| {
+                    reconnect_polkit(agent, &redial_dialog, handle, pump)
+                },
+            )),
+        )?;
     }
-    if let Some(agent) = bluetooth.as_ref() {
-        state.borrow_mut().bluetooth_agent = Some(Rc::clone(agent));
-        let watch = agent.borrow().watch();
-        let bluetooth_state = Rc::clone(agent);
-        // As with polkit: the callback updates the card model, and the tick that follows in
-        // this same turn maps it. Publishing `now` would leave a permanent zero-timeout wake.
-        reactor
-            .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
-                match bluetooth_state.borrow_mut().on_ready() {
-                    Ok(_) => flamewm_reactor::FdAction::Continue,
-                    Err(error) => {
-                        flamewm_api::diag_eprintln!(
-                            "flamewm-shell: bluetooth D-Bus source failed: {error}"
-                        );
-                        flamewm_reactor::FdAction::Remove
-                    }
-                }
-            })
-            .map_err(|error| format!("register bluetooth source: {error}"))?;
+    // Bluetooth pairing agent. It registers only when BLUETOOTH_AGENT_CAN_ANSWER is set, so a
+    // registered agent always has a pairing card that answers through `decide`. The first connect
+    // runs on a worker (see `dial_bluetooth_agent`), so a hung BlueZ never delays startup.
+    if BLUETOOTH_AGENT_CAN_ANSWER {
+        let scope = flamewm_profiler::ProfilePoint::new("shell.startup.bluetooth_connect");
+        let _s = scope.start();
+        if let Err(error) = dial_bluetooth_agent(&state, &reactor.handle()) {
+            flamewm_api::diag_eprintln!("flamewm-shell: bluetooth agent disabled: {error}");
+        }
+    } else {
+        flamewm_api::diag_eprintln!(
+            "flamewm-shell: bluetooth agent not registered: no pairing card yet"
+        );
     }
     let event_state = Rc::clone(&state);
     let tray_events = tray_host.clone();
@@ -790,25 +798,7 @@ pub(super) fn execute() -> Result<(), String> {
     // Notification image decodes: each finished job writes one wake byte, so the reactor applies
     // the raster at once instead of waiting for the 16-100 ms ramp. The 2 s give-up is unchanged.
     if let Some(host) = notifications.as_ref() {
-        let image_fd = host.borrow().image_wake_fd();
-        if let Some(image_fd) = image_fd {
-            let image_state = Rc::clone(host);
-            reactor
-                .register_raw_fd_with_action(image_fd, calloop::Interest::READ, move |_, _| {
-                    // The shell tick runs after every fd callback in this same reactor turn,
-                    // so it drains the applied result without publishing an extra wake. A
-                    // persistent `set(now)` here would keep dispatch at a zero timeout.
-                    let alive = image_state.borrow_mut().on_image_wake();
-                    if alive {
-                        flamewm_reactor::FdAction::Continue
-                    } else {
-                        // The wake pipe failed or reads EOF forever: unregister it so a dead fd
-                        // cannot spin the loop. The ramped poll still applies pending decodes.
-                        flamewm_reactor::FdAction::Remove
-                    }
-                })
-                .map_err(|error| format!("register notification image source: {error}"))?;
-        }
+        register_notification_image_source(&reactor.handle(), host)?;
     }
     if flamewm_profiler::enabled() {
         reactor
@@ -853,10 +843,22 @@ pub(super) fn execute() -> Result<(), String> {
                 {
                     return Ok(());
                 }
-                if notification_state
-                    .as_ref()
-                    .is_some_and(|host| host.borrow_mut().handle_event(&event, runtime))
-                {
+                // The bell is consumed here, before the router, so the centre takes the clicked
+                // output from the panel surface that received the press.
+                let consumed = match notification_state.as_ref() {
+                    Some(host) => {
+                        let state = event_state.borrow();
+                        let origin = state.surfaces.input_output(event.surface);
+                        host.borrow_mut().handle_event(
+                            &event,
+                            runtime,
+                            state.shell.snapshot(),
+                            origin.as_ref(),
+                        )
+                    }
+                    None => false,
+                };
+                if consumed {
                     Ok(())
                 } else {
                     event_state.borrow_mut().route_event(event, runtime)
@@ -1170,6 +1172,8 @@ pub(super) fn execute() -> Result<(), String> {
             flamewm_api::diag_eprintln!("flamewm-shell: polkit unregister failed: {error}");
         }
     }
+    // The agent joins the shell when its worker connect lands, so read the shell's slot here.
+    let bluetooth = state.borrow().bluetooth_agent.clone();
     if let Some(agent) = bluetooth.as_ref() {
         if let Err(error) = agent.borrow_mut().shutdown() {
             flamewm_api::diag_eprintln!("flamewm-shell: bluetooth unregister failed: {error}");
@@ -1178,12 +1182,10 @@ pub(super) fn execute() -> Result<(), String> {
     run_result
 }
 
-/// Registration gate for the polkit agent. Keep false until the prompt UI (`polkit_dialog`) is wired
-/// and a password step exists: `polkit-agent-helper-1` via cosmic-osd's socket/binary conversation
-/// (`.vendor/cosmic-epoch/cosmic-osd/src/subscriptions/polkit_agent_helper.rs`) or libpolkit-agent
-/// sessions as in `.vendor/vela-main/polkit/agent/backend.cpp`, with the `BeginAuthentication` reply
-/// deferred to the outcome (`pkagent.c` `finish()` replies ok, or `Error.Cancelled`). A
-/// registered agent that cannot answer makes pkexec wait out polkit's timeout.
+/// Registration gate for the polkit agent. True: the prompt card (`polkit_dialog`) takes the
+/// password, and `polkit_answer` checks it through `polkit-agent-helper-1` before any success reply.
+/// A registered agent that cannot answer makes pkexec wait out polkit's timeout, so keep this false
+/// while either side is missing.
 const POLKIT_AGENT_CAN_ANSWER: bool = true;
 
 /// Feeds agent events to the dialog. A prompt the queue cannot hold is refused at once, so polkit
@@ -1304,6 +1306,8 @@ const BOOTSTRAP_CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 fn load_panels_bootstrap() -> Result<(ShellSnapshot, ControlSignalClient), String> {
     subscribe_then_load(
         || {
+            let scope = flamewm_profiler::ProfilePoint::new("shell.startup.control_subscribe");
+            let _s = scope.start();
             ControlSignalClient::connect(BusKind::Session)
                 .map_err(|error| format!("subscribe control signals: {error}"))
         },
@@ -1584,6 +1588,393 @@ fn arm_bus_retry_attempt(
         .map_err(|error| format!("register control bus retry: {error}"))
 }
 
+/// Installs a fresh host on a connection a worker thread already opened. Runs on the reactor thread
+/// and must not dial: the open happened off the reactor. The implementation swaps the new host into
+/// the cell; a host that must release its old connection first does so inside this call.
+type HostReconnectFn<H> = dyn Fn(
+    &Rc<RefCell<H>>,
+    &flamewm_reactor::ReactorHandle,
+    flamewm_dbus_reactor::BusPump,
+) -> Result<(), String>;
+type HostReconnect<H> = Rc<HostReconnectFn<H>>;
+
+/// Reconnect state for one D-Bus host source (tray, notifications, polkit, bluetooth). When the
+/// connection fails, its fd source is removed and a one-shot timer on the bus retry backoff opens a
+/// new connection to `bus` on a worker thread. The host is then installed in place and its new fd
+/// registered. A host without `reconnect` keeps the old behaviour: the source is removed and the
+/// host stays down for the session.
+struct HostLink<H> {
+    host: Rc<RefCell<H>>,
+    label: &'static str,
+    bus: BusKind,
+    watch: fn(&H) -> flamewm_dbus_reactor::BusWatch,
+    ready: Rc<dyn Fn(&mut H) -> Result<(), String>>,
+    reconnect: Option<HostReconnect<H>>,
+}
+
+type HostLinkRef<H> = Rc<RefCell<HostLink<H>>>;
+
+/// Registers a host's bus fd on the reactor. Returns the registration error so startup still
+/// fails on a host it cannot watch at all.
+fn attach_host<H: 'static>(
+    handle: &flamewm_reactor::ReactorHandle,
+    host: &Rc<RefCell<H>>,
+    label: &'static str,
+    bus: BusKind,
+    watch: fn(&H) -> flamewm_dbus_reactor::BusWatch,
+    ready: impl Fn(&mut H) -> Result<(), String> + 'static,
+    reconnect: Option<Box<HostReconnectFn<H>>>,
+) -> Result<(), String> {
+    let link: HostLinkRef<H> = Rc::new(RefCell::new(HostLink {
+        host: Rc::clone(host),
+        label,
+        bus,
+        watch,
+        ready: Rc::new(ready),
+        reconnect: reconnect.map(Rc::from),
+    }));
+    host_link_watch(&link, handle)
+}
+
+fn host_link_watch<H: 'static>(
+    link: &HostLinkRef<H>,
+    handle: &flamewm_reactor::ReactorHandle,
+) -> Result<(), String> {
+    let (label, initial) = {
+        let l = link.borrow();
+        let host = l.host.borrow();
+        let watch = (l.watch)(&host);
+        (l.label, flamewm_reactor::BusFdState::from(watch))
+    };
+    let weak = Rc::downgrade(link);
+    let live_weak = Rc::downgrade(link);
+    let source_handle = handle.clone();
+    handle
+        .register_bus_fd(
+            initial,
+            move || {
+                let link = live_weak.upgrade()?;
+                let l = link.try_borrow().ok()?;
+                let host = l.host.try_borrow().ok()?;
+                let watch = (l.watch)(&host);
+                Some(flamewm_reactor::BusFdState::from(watch))
+            },
+            move |_, _| match weak.upgrade() {
+                Some(link) => host_link_ready(&link, &source_handle),
+                None => flamewm_reactor::FdAction::Remove,
+            },
+        )
+        .map_err(|error| format!("register {label} source: {error}"))
+}
+
+fn host_link_ready<H: 'static>(
+    link: &HostLinkRef<H>,
+    handle: &flamewm_reactor::ReactorHandle,
+) -> flamewm_reactor::FdAction {
+    let (host, ready) = {
+        let l = link.borrow();
+        (Rc::clone(&l.host), Rc::clone(&l.ready))
+    };
+    let result = ready(&mut *host.borrow_mut());
+    match result {
+        Ok(()) => flamewm_reactor::FdAction::Continue,
+        Err(error) => {
+            let label = link.borrow().label;
+            flamewm_api::diag_eprintln!("flamewm-shell: {label} D-Bus source failed: {error}");
+            // Returning Remove detaches the fd; the connection itself is replaced by the timer.
+            host_link_lost(link, handle);
+            flamewm_reactor::FdAction::Remove
+        }
+    }
+}
+
+/// The connection failed: arm the first reconnect at the base of the bus retry backoff.
+fn host_link_lost<H: 'static>(link: &HostLinkRef<H>, handle: &flamewm_reactor::ReactorHandle) {
+    if link.borrow().reconnect.is_some() {
+        host_link_arm(link, handle, 0);
+    }
+}
+
+/// One reconnect link: a one-shot timer at the bus retry delay for `attempt`.
+fn host_link_arm<H: 'static>(
+    link: &HostLinkRef<H>,
+    handle: &flamewm_reactor::ReactorHandle,
+    attempt: u32,
+) {
+    let weak = Rc::downgrade(link);
+    let timer_handle = handle.clone();
+    let armed = handle.register_timer(bus_retry_link_delay(attempt, false), move || {
+        if let Some(link) = weak.upgrade() {
+            host_link_retry(&link, &timer_handle, attempt);
+        }
+    });
+    if let Err(error) = armed {
+        let label = link.borrow().label;
+        flamewm_api::diag_eprintln!("flamewm-shell: {label} reconnect not armed: {error}");
+    }
+}
+
+/// Timer body: starts the redial on a worker thread, so a hung bus stalls that thread and not the
+/// reactor. A failure to start re-arms the chain one step further along the bus retry schedule.
+fn host_link_retry<H: 'static>(
+    link: &HostLinkRef<H>,
+    handle: &flamewm_reactor::ReactorHandle,
+    attempt: u32,
+) {
+    let (label, bus) = {
+        let l = link.borrow();
+        (l.label, l.bus)
+    };
+    if let Err(error) = host_link_start_dial(link, handle, attempt, bus) {
+        flamewm_api::diag_eprintln!("flamewm-shell: {label} reconnect failed: {error}");
+        host_link_arm(link, handle, bus_retry_next_attempt(attempt, false));
+    }
+}
+
+/// Outcome of one worker dial: the opened connection, or why it failed.
+type BusDialResult = flamewm_api::FlameResult<flamewm_dbus_reactor::BusPump>;
+
+/// Starts one dial on a worker thread. The worker writes one byte to a pipe when its result is
+/// queued, and the reactor callback for that read end takes the result and runs `on_opened` on the
+/// reactor thread. The callback owns the read end and the pending connect, so the pipe's descriptor
+/// stays open for exactly as long as the registration, and returning `Remove` releases both.
+fn start_bus_dial(
+    handle: &flamewm_reactor::ReactorHandle,
+    bus: BusKind,
+    on_opened: impl FnOnce(&flamewm_reactor::ReactorHandle, BusDialResult) + 'static,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    let (mut wake_reader, mut wake_writer) = std::os::unix::net::UnixStream::pair()
+        .map_err(|error| format!("create reconnect wake: {error}"))?;
+    wake_reader
+        .set_nonblocking(true)
+        .map_err(|error| format!("reconnect wake nonblocking: {error}"))?;
+    let pending = flamewm_dbus_reactor::PendingConnect::start(bus, move || {
+        // A full pipe already holds a wake, so a failed write needs no handling.
+        let _ = wake_writer.write(&[1]);
+    })
+    .map_err(|error| error.message)?;
+    let loop_handle = handle.clone();
+    let mut on_opened = Some(on_opened);
+    handle
+        .register_raw_fd_with_action(
+            wake_reader.as_raw_fd(),
+            calloop::Interest::READ,
+            move |_, _| {
+                let mut buffer = [0_u8; 8];
+                let _ = wake_reader.read(&mut buffer);
+                match pending.take() {
+                    None => flamewm_reactor::FdAction::Continue,
+                    Some(opened) => {
+                        if let Some(on_opened) = on_opened.take() {
+                            on_opened(&loop_handle, opened);
+                        }
+                        flamewm_reactor::FdAction::Remove
+                    }
+                }
+            },
+        )
+        .map(|_| ())
+        .map_err(|error| format!("register reconnect wake: {error}"))
+}
+
+/// Starts one reconnect dial for a host link; see `start_bus_dial`.
+fn host_link_start_dial<H: 'static>(
+    link: &HostLinkRef<H>,
+    handle: &flamewm_reactor::ReactorHandle,
+    attempt: u32,
+    bus: BusKind,
+) -> Result<(), String> {
+    let weak = Rc::downgrade(link);
+    start_bus_dial(handle, bus, move |loop_handle, opened| {
+        if let Some(link) = weak.upgrade() {
+            host_link_dialed(&link, loop_handle, attempt, opened);
+        }
+    })
+}
+
+/// Installs a connection a worker opened, on the reactor thread. Success registers the host's fd
+/// again. A failed open or install re-arms the chain one step further along the retry schedule.
+fn host_link_dialed<H: 'static>(
+    link: &HostLinkRef<H>,
+    handle: &flamewm_reactor::ReactorHandle,
+    attempt: u32,
+    opened: flamewm_api::FlameResult<flamewm_dbus_reactor::BusPump>,
+) {
+    let (host, label, reconnect) = {
+        let l = link.borrow();
+        (Rc::clone(&l.host), l.label, l.reconnect.clone())
+    };
+    let Some(reconnect) = reconnect else {
+        return;
+    };
+    // The old fd source was removed before the dial started, so no descriptor is still polled. The
+    // reconnect holds its host borrow only for the call, so the watch below can borrow it again.
+    let outcome = opened
+        .map_err(|error| error.message)
+        .and_then(|pump| reconnect(&host, handle, pump))
+        .and_then(|()| host_link_watch(link, handle));
+    match outcome {
+        Ok(()) => flamewm_api::diag_eprintln!("flamewm-shell: {label} D-Bus source reconnected"),
+        Err(error) => {
+            flamewm_api::diag_eprintln!("flamewm-shell: {label} reconnect failed: {error}");
+            host_link_arm(link, handle, bus_retry_next_attempt(attempt, false));
+        }
+    }
+}
+
+/// Installs the tray watcher on a connection a worker opened. The old host drops at the swap.
+fn reconnect_tray(
+    host: &Rc<RefCell<flamewm_shell::tray_host::TrayHost>>,
+    _handle: &flamewm_reactor::ReactorHandle,
+    pump: flamewm_dbus_reactor::BusPump,
+) -> Result<(), String> {
+    let fresh = flamewm_shell::tray_host::TrayHost::from_pump(pump)
+        .map_err(|error| format!("StatusNotifier watcher unavailable: {error}"))?;
+    *host.borrow_mut() = fresh;
+    Ok(())
+}
+
+/// Starts the polkit agent's registration on a connection a worker opened. The shell shares the
+/// cell, so it sees the new agent once the swap is made. The session was resolved at startup and is
+/// reused, so the reactor makes no logind lookup. The registration reply arrives through `on_ready`;
+/// a refusal or a missed deadline returns an error there, so the redial chain tries again.
+///
+/// The old connection's pending prompts can no longer be answered. They are dismissed after the
+/// swap: each dismiss stops that prompt's running helper and drops its model, so its typed text is
+/// wiped and the card closes on the next shell tick instead of holding an orphaned prompt.
+fn reconnect_polkit(
+    agent: &Rc<RefCell<PolkitAgent>>,
+    dialog: &Rc<RefCell<flamewm_shell::polkit_dialog::PolkitDialog>>,
+    _handle: &flamewm_reactor::ReactorHandle,
+    pump: flamewm_dbus_reactor::BusPump,
+) -> Result<(), String> {
+    let session_id = agent.borrow().session_id().to_owned();
+    let fresh = PolkitAgent::begin_on(pump, &session_id, "C", OnRegisterFailure::Redial)
+        .map_err(|error| error.to_string())?;
+    let orphaned = agent.borrow().pending_cookies();
+    *agent.borrow_mut() = fresh;
+    let mut dialog = dialog.borrow_mut();
+    for cookie in orphaned {
+        dialog.apply(PolkitEvent::Dismiss(cookie));
+    }
+    Ok(())
+}
+
+/// First pairing-agent connect, started on a worker so a hung `BlueZ` never delays the desktop. When
+/// the connection lands, the reactor starts the registration (no wait on `BlueZ`) and attaches the
+/// agent. A failed registration leaves the agent off for the session, as the startup connect did
+/// before: `Stay` logs it and never redials.
+fn dial_bluetooth_agent(
+    state: &Rc<RefCell<ShellLoop>>,
+    handle: &flamewm_reactor::ReactorHandle,
+) -> Result<(), String> {
+    let state = Rc::clone(state);
+    start_bus_dial(handle, BusKind::System, move |reactor, opened| {
+        let begun = opened.and_then(|pump| BluetoothAgent::begin(pump, OnRegisterFailure::Stay));
+        match begun {
+            Ok(agent) => {
+                let agent = Rc::new(RefCell::new(agent));
+                if let Err(error) = attach_bluetooth_agent(&state, reactor, &agent) {
+                    flamewm_api::diag_eprintln!("flamewm-shell: bluetooth agent disabled: {error}");
+                }
+            }
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-shell: bluetooth agent disabled: {error}");
+            }
+        }
+    })
+}
+
+/// Registers the agent's bus fd on the reactor, then makes it the shell's agent.
+fn attach_bluetooth_agent(
+    state: &Rc<RefCell<ShellLoop>>,
+    handle: &flamewm_reactor::ReactorHandle,
+    agent: &Rc<RefCell<BluetoothAgent>>,
+) -> Result<(), String> {
+    // As with polkit: the callback updates the card model, and the tick that follows in
+    // this same turn maps it. Publishing `now` would leave a permanent zero-timeout wake.
+    attach_host(
+        handle,
+        agent,
+        "bluetooth",
+        BusKind::System,
+        |agent: &BluetoothAgent| agent.watch(),
+        |agent: &mut BluetoothAgent| {
+            agent
+                .on_ready()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        },
+        Some(Box::new(reconnect_bluetooth)),
+    )?;
+    state.borrow_mut().bluetooth_agent = Some(Rc::clone(agent));
+    Ok(())
+}
+
+/// Starts the bluetooth pairing agent's registration on a connection a worker opened. The fresh
+/// agent is attached by the caller, and its registration result arrives through `on_ready`. A
+/// failed registration returns an error there, so the redial chain tries again.
+fn reconnect_bluetooth(
+    agent: &Rc<RefCell<BluetoothAgent>>,
+    _handle: &flamewm_reactor::ReactorHandle,
+    pump: flamewm_dbus_reactor::BusPump,
+) -> Result<(), String> {
+    let fresh = BluetoothAgent::begin(pump, OnRegisterFailure::Redial)
+        .map_err(|error| error.to_string())?;
+    *agent.borrow_mut() = fresh;
+    Ok(())
+}
+
+/// Registers the notification host's image decode wake, so a finished decode wakes the loop that
+/// applies it. The callback owns the wake's read end, so its descriptor stays open while the
+/// registration exists. A bus reconnect registers the fresh provider's pipe. The old pipe's
+/// registration then reads EOF once its worker has exited, and removes itself.
+fn register_notification_image_source(
+    handle: &flamewm_reactor::ReactorHandle,
+    host: &Rc<RefCell<NotificationHost>>,
+) -> Result<(), String> {
+    let wake = host.borrow_mut().take_image_wake();
+    let Some(mut wake) = wake else {
+        return Ok(());
+    };
+    let image_state = Rc::clone(host);
+    handle
+        .register_raw_fd_with_action(wake.fd(), calloop::Interest::READ, move |_, _| {
+            // The shell tick runs after every fd callback in this same reactor turn, so it drains
+            // the applied result without publishing an extra wake. A persistent `set(now)` here
+            // would keep dispatch at a zero timeout.
+            let alive = wake.drain();
+            image_state.borrow_mut().apply_finished_images();
+            if alive {
+                flamewm_reactor::FdAction::Continue
+            } else {
+                // The wake pipe failed or reads EOF forever: unregister it so a dead fd cannot
+                // spin the loop, and the closure drops the read end. The ramped poll still applies
+                // pending decodes.
+                flamewm_reactor::FdAction::Remove
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| format!("register notification image source: {error}"))
+}
+
+/// Installs the notification provider on a connection a worker opened, then points the image wake
+/// at the fresh provider's pipe. A failed image registration is logged only: decodes then wait on
+/// the ramped poll fallback.
+fn reconnect_notifications(
+    host: &Rc<RefCell<NotificationHost>>,
+    handle: &flamewm_reactor::ReactorHandle,
+    pump: flamewm_dbus_reactor::BusPump,
+) -> Result<(), String> {
+    host.borrow_mut().reconnect_bus(pump)?;
+    if let Err(error) = register_notification_image_source(handle, host) {
+        flamewm_api::diag_eprintln!("flamewm-shell: {error} (nonfatal, decodes poll)");
+    }
+    Ok(())
+}
+
 /// A bootstrap settings snapshot cannot roll back a revision already applied from a signal.
 fn bootstrap_settings_stale(
     current: Option<&SettingsSnapshot>,
@@ -1603,8 +1994,47 @@ fn attach_control_bus_async(
     fast: bool,
     wake_writer: &Rc<BusRetryWakeWriter>,
 ) -> Result<(), String> {
-    let signal_client = ControlSignalClient::connect(BusKind::Session)
-        .map_err(|error| format!("subscribe control signals: {error}"))?;
+    // Exactly the members the source closure in `register_signal_source`, `note_signal` and
+    // `mark_signal` act on; every other arm is a no-op. A new arm there needs its pair here.
+    let signal_client = ControlSignalClient::connect_session_scoped_signals(&[
+        (
+            flamewm_control_core::IFACE_SETTINGS,
+            "SettingsSnapshotChanged",
+        ),
+        (
+            flamewm_control_core::IFACE_WINDOWS,
+            "WindowsSnapshotChanged",
+        ),
+        (
+            flamewm_control_core::IFACE_WORKSPACES,
+            "WorkspacesSnapshotChanged",
+        ),
+        (flamewm_control_core::IFACE_PANELS, "PanelsSnapshotChanged"),
+        (
+            flamewm_control_core::IFACE_DISPLAYS,
+            "DisplaysSnapshotChanged",
+        ),
+        (flamewm_control_core::IFACE_SYSTEM, "SystemSnapshotChanged"),
+        (
+            flamewm_control_core::IFACE_RESOURCE_SCHEDULER,
+            "StatusChanged",
+        ),
+        (flamewm_control_core::IFACE_ROOT, "SessionLocked"),
+        (flamewm_control_core::IFACE_ROOT, "SessionUnlocked"),
+        (flamewm_control_core::IFACE_ROOT, "SessionResumed"),
+        (flamewm_control_core::IFACE_ROOT, "StartMenuToggleRequested"),
+        (flamewm_control_core::IFACE_ROOT, "LauncherToggleRequested"),
+        (
+            flamewm_control_core::IFACE_ROOT,
+            "TransientDismissRequested",
+        ),
+        (
+            flamewm_control_core::IFACE_ROOT,
+            "ClipboardHistoryRequested",
+        ),
+        (flamewm_control_core::IFACE_ROOT, "WindowSwitcherChanged"),
+    ])
+    .map_err(|error| format!("subscribe control signals: {error}"))?;
     // Carries the Rc-free wire bootstrap: `ShellSnapshot` holds an `Rc` and is not `Send`.
     let (tx, rx) = std::sync::mpsc::sync_channel::<
         Result<
@@ -1725,81 +2155,92 @@ fn register_signal_source(
 ) -> Result<(), String> {
     // The source's closure owns the client through `slot`. The reactor never owns the fd, so the
     // client must outlive the registration. On failure the client stays in the slot through the
-    // callback, so it is not dropped while the source is still registered; calloop drops the
-    // closure (and with it the client, exactly once) after processing the `FdAction::Remove`
-    // returned below and deregistering the fd. A bus re-attach therefore no longer leaks one
-    // connection per failure. If the loop instead exits with the source still registered, the
-    // reactor teardown drops the source and closure the same way, so the client is bounded by
-    // loop exit rather than by a further dispatch.
-    let watch = client.watch();
+    // callback, so it is not dropped while the source is still registered. calloop removes the
+    // source after the `FdAction::Remove` returned below and deregisters the fd; the reactor then
+    // drops its retired bus entry (and with it the client) at the start of its next dispatch. A
+    // bus re-attach therefore no longer leaks one connection per failure. If the loop instead
+    // exits with the source still registered, the reactor teardown drops everything, so the client
+    // is bounded by loop exit.
+    let initial = flamewm_reactor::BusFdState::from(client.watch());
     let slot: Rc<RefCell<Option<ControlSignalClient>>> = Rc::new(RefCell::new(Some(client)));
+    let live_slot = Rc::clone(&slot);
     let signal_state = Rc::clone(state);
     let retry_reactor = reactor.clone();
     let retry_state = Rc::clone(state);
     let retry_wake = Rc::clone(wake_writer);
     reactor
-        .register_raw_fd_with_action(watch.fd, signal_interest(watch.events), move |_, _| {
-            let outcome = {
-                let guard = slot.borrow();
-                let Some(client) = guard.as_ref() else {
-                    // The source is already gone; do not keep a stale verdict.
-                    signal_state
-                        .borrow_mut()
-                        .game_mode
-                        .set_scheduler_verdict(None);
-                    return flamewm_reactor::FdAction::Remove;
+        .register_bus_fd(
+            initial,
+            move || {
+                live_slot
+                    .try_borrow()
+                    .ok()?
+                    .as_ref()
+                    .map(|client| flamewm_reactor::BusFdState::from(client.watch()))
+            },
+            move |_, _| {
+                let outcome = {
+                    let guard = slot.borrow();
+                    let Some(client) = guard.as_ref() else {
+                        // The source is already gone; do not keep a stale verdict.
+                        signal_state
+                            .borrow_mut()
+                            .game_mode
+                            .set_scheduler_verdict(None);
+                        return flamewm_reactor::FdAction::Remove;
+                    };
+                    client.on_ready(|signal: ControlSignal| {
+                        let mut state = signal_state.borrow_mut();
+                        if let ControlSignal::ResourceStatusChanged { fullscreen_active } = &signal
+                        {
+                            // Cached for the next game-mode tick; `None` reverts it to the window scan.
+                            state.game_mode.set_scheduler_verdict(*fullscreen_active);
+                        }
+                        // Session lifecycle edges (lock, unlock, resume) can change what the
+                        // kwallet/keyring/kde/breeze/gtk3 probes resolve to; drop the cached
+                        // answers once per edge, never on unrelated signals.
+                        if matches!(
+                            signal,
+                            ControlSignal::SessionLocked
+                                | ControlSignal::SessionUnlocked
+                                | ControlSignal::SessionResumed
+                        ) {
+                            flamewm_session_core::invalidate_session_probes();
+                        }
+                        state.note_signal(&signal);
+                    })
                 };
-                client.on_ready(|signal: ControlSignal| {
-                    let mut state = signal_state.borrow_mut();
-                    if let ControlSignal::ResourceStatusChanged { fullscreen_active } = &signal {
-                        // Cached for the next game-mode tick; `None` reverts it to the window scan.
-                        state.game_mode.set_scheduler_verdict(*fullscreen_active);
+                match outcome {
+                    Ok(_) => flamewm_reactor::FdAction::Continue,
+                    Err(error) => {
+                        // The source is being retired; a stale verdict would keep game mode
+                        // suspended until a fresh source reports, so fall back to the scan now.
+                        signal_state
+                            .borrow_mut()
+                            .game_mode
+                            .set_scheduler_verdict(None);
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: control signal source failed: {error}"
+                        );
+                        // The fd is level-triggered: a dead bus would keep it readable and spin the
+                        // loop. Drop the source and re-attach through the bounded bus retry chain,
+                        // which opens a fresh client and re-registers this source on success.
+                        // A dropped control source is a live bus that failed: no fast probe.
+                        arm_or_spawn_bus_retry_fallback(
+                            &retry_reactor,
+                            Rc::clone(&retry_state),
+                            &retry_wake,
+                            0,
+                        );
+                        // The retired client stays in `slot`, owned by this closure: it drops
+                        // exactly once when calloop removes this source after the `Remove` below
+                        // is processed, with no separate cleanup timer left to fire (or, if the
+                        // loop exits first, to be dropped with the reactor).
+                        flamewm_reactor::FdAction::Remove
                     }
-                    // Session lifecycle edges (lock, unlock, resume) can change what the
-                    // kwallet/keyring/kde/breeze/gtk3 probes resolve to; drop the cached
-                    // answers once per edge, never on unrelated signals.
-                    if matches!(
-                        signal,
-                        ControlSignal::SessionLocked
-                            | ControlSignal::SessionUnlocked
-                            | ControlSignal::SessionResumed
-                    ) {
-                        flamewm_session_core::invalidate_session_probes();
-                    }
-                    state.note_signal(&signal);
-                })
-            };
-            match outcome {
-                Ok(_) => flamewm_reactor::FdAction::Continue,
-                Err(error) => {
-                    // The source is being retired; a stale verdict would keep game mode
-                    // suspended until a fresh source reports, so fall back to the scan now.
-                    signal_state
-                        .borrow_mut()
-                        .game_mode
-                        .set_scheduler_verdict(None);
-                    flamewm_api::diag_eprintln!(
-                        "flamewm-shell: control signal source failed: {error}"
-                    );
-                    // The fd is level-triggered: a dead bus would keep it readable and spin the
-                    // loop. Drop the source and re-attach through the bounded bus retry chain,
-                    // which opens a fresh client and re-registers this source on success.
-                    // A dropped control source is a live bus that failed: no fast probe.
-                    arm_or_spawn_bus_retry_fallback(
-                        &retry_reactor,
-                        Rc::clone(&retry_state),
-                        &retry_wake,
-                        0,
-                    );
-                    // The retired client stays in `slot`, owned by this closure: it drops
-                    // exactly once when calloop removes this source after the `Remove` below
-                    // is processed, with no separate cleanup timer left to fire (or, if the
-                    // loop exits first, to be dropped with the reactor).
-                    flamewm_reactor::FdAction::Remove
                 }
-            }
-        })
-        .map(|_| ())
+            },
+        )
         .map_err(|error| format!("register control signal source: {error}"))
 }
 
@@ -1873,17 +2314,6 @@ fn project_panel_critical(
         })
         .map_err(|error| format!("project start flyout: {error:?}"))?;
     Ok(())
-}
-
-fn signal_interest(events: FdEvents) -> calloop::Interest {
-    match (
-        events.contains(FdEvents::READABLE),
-        events.contains(FdEvents::WRITABLE),
-    ) {
-        (true, true) => calloop::Interest::BOTH,
-        (false, true) => calloop::Interest::WRITE,
-        _ => calloop::Interest::READ,
-    }
 }
 
 fn profile_interval_secs() -> u64 {

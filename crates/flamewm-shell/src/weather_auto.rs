@@ -148,6 +148,10 @@ pub fn spawn_ip_lookup(
     crate::weather_host::spawn_worker("flamewm-auto-location", waker, || lookup_with(&CurlFetcher))
 }
 
+/// Minimum gap between a start and a network-up lookup. A link that flaps would otherwise start
+/// one IP lookup per up-edge; an edge inside the gap stays pending and fires once it has passed.
+const AUTO_LOOKUP_EDGE_SPACING: Duration = Duration::from_secs(5 * 60);
+
 type FixReceiver = Arc<Mutex<mpsc::Receiver<Result<IpFix, WeatherError>>>>;
 
 /// Lookup cadence. Returns a finished lookup when one settles; starts a new one when due.
@@ -157,11 +161,13 @@ pub struct AutoLookup {
     inflight: Option<FixReceiver>,
     was_enabled: bool,
     was_online: bool,
+    /// A network-up edge that has not started a lookup yet (it waits out [`AUTO_LOOKUP_EDGE_SPACING`]).
+    edge_pending: bool,
 }
 
 impl AutoLookup {
-    /// Due on enable, on a network-up edge, or when the last start is 6 hours old. Disabled
-    /// drops any in-flight lookup. Never blocks.
+    /// Due on enable, on a network-up edge (spaced by [`AUTO_LOOKUP_EDGE_SPACING`]), or when the
+    /// last start is 6 hours old. Disabled drops any in-flight lookup. Never blocks.
     pub fn tick(
         &mut self,
         now: Instant,
@@ -176,8 +182,10 @@ impl AutoLookup {
         if !enabled {
             self.inflight = None;
             self.last_started = None;
+            self.edge_pending = false;
             return None;
         }
+        self.edge_pending |= online_edge;
         let polled = match self
             .inflight
             .as_ref()
@@ -188,18 +196,18 @@ impl AutoLookup {
             Some(Ok(Err(mpsc::TryRecvError::Empty))) => None,
             Some(_) => Some(Err(WeatherError::Transport)),
         };
-        let finished = polled.is_some();
-        if finished {
+        if polled.is_some() {
             self.inflight = None;
         }
-        let due = online
-            && (enable_edge
-                || online_edge
-                || self
-                    .last_started
-                    .is_none_or(|started| now.duration_since(started) >= AUTO_LOOKUP_INTERVAL));
+        let since_start = |gap: Duration| {
+            self.last_started
+                .is_none_or(|started| now.duration_since(started) >= gap)
+        };
+        let edge_due = self.edge_pending && since_start(AUTO_LOOKUP_EDGE_SPACING);
+        let due = online && (enable_edge || edge_due || since_start(AUTO_LOOKUP_INTERVAL));
         if due && self.inflight.is_none() {
             self.last_started = Some(now);
+            self.edge_pending = false;
             self.inflight = Some(Arc::new(Mutex::new(start())));
         }
         polled
@@ -207,14 +215,20 @@ impl AutoLookup {
 
     /// Next scheduled lookup wake for the shell's shared reactor deadline, or `None` while idle.
     /// An in-flight worker already wakes the shell through its result fd, so it contributes no
-    /// deadline (a past-due absolute deadline would busy-poll until the worker answers).
+    /// deadline (a past-due absolute deadline would busy-poll until the worker answers). A pending
+    /// network-up edge wakes at the end of its spacing; otherwise the six-hour cadence applies.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
         if !self.was_enabled || !self.was_online || self.inflight.is_some() {
             return None;
         }
-        self.last_started
-            .map(|started| started + AUTO_LOOKUP_INTERVAL)
+        let started = self.last_started?;
+        let gap = if self.edge_pending {
+            AUTO_LOOKUP_EDGE_SPACING
+        } else {
+            AUTO_LOOKUP_INTERVAL
+        };
+        Some(started + gap)
     }
 }
 
@@ -433,14 +447,18 @@ mod tests {
         let soon = t0 + Duration::from_secs(60);
         assert!(host.tick(soon, true, true, || start(&mut starts)).is_none());
         assert_eq!(starts, 1);
-        // Offline then online again: network-up edge starts a lookup.
+        // Offline then online again: the network-up edge waits out the spacing after the last start.
         assert!(host
             .tick(soon, true, false, || start(&mut starts))
             .is_none());
         assert!(host.tick(soon, true, true, || start(&mut starts)).is_none());
-        assert_eq!(starts, 2);
+        assert_eq!(starts, 1, "edge inside the spacing stays pending");
+        assert_eq!(host.next_deadline(), Some(t0 + AUTO_LOOKUP_EDGE_SPACING));
+        let edge = t0 + AUTO_LOOKUP_EDGE_SPACING;
+        assert!(host.tick(edge, true, true, || start(&mut starts)).is_none());
+        assert_eq!(starts, 2, "pending edge starts once the spacing has passed");
         // Six hours after the last start: the settled result lands and the next lookup starts.
-        let later = soon + AUTO_LOOKUP_INTERVAL;
+        let later = edge + AUTO_LOOKUP_INTERVAL;
         assert!(host
             .tick(later, true, true, || start(&mut starts))
             .is_some());

@@ -3,10 +3,12 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::parser::Perform;
 
+mod budget;
 mod cell;
 mod charset;
 mod history;
@@ -14,6 +16,8 @@ mod marks;
 mod modes;
 mod sgr;
 
+use self::budget::ScrollbackShare;
+pub use self::budget::{ScrollbackBudget, TOTAL_BYTE_BUDGET};
 pub use self::cell::{Cell, Color, Line, Pen, attr};
 use self::cell::{blank_line, history_len};
 pub use self::charset::char_width;
@@ -30,11 +34,6 @@ const MAX_TITLE_CHARS: usize = 256;
 /// a batch holds hundreds of them, and the dispatch budget only checks between batches.
 const REP_BATCH_BUDGET: usize = 65536;
 
-/// Upper bound on retained scrollback RAM. The line limit alone cannot bound it: a retained line covers a whole
-/// row, so a large line limit on a wide pane would hold gigabytes per pane. The oldest lines are dropped once the
-/// budget is exceeded, even while the line limit still has room.
-const SCROLLBACK_BYTE_BUDGET: usize = 64 * 1024 * 1024;
-
 /// Longest a synchronized-output window (DEC private mode 2026) may hold the view. A program that never sends the
 /// reset cannot freeze the pane past this; the held frame is then shown as it stands.
 pub const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(150);
@@ -48,7 +47,8 @@ struct Saved {
     use_g1: bool,
 }
 
-/// Live-grid rows changed since the last `Screen::take_dirty`.
+/// Live-grid rows changed since the last take, as one owned value. Test-only: the renderer uses `take_dirty_into`.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Dirty {
     /// Every row may have changed (scroll, resize, mode switch, reset): rebuild the whole grid.
@@ -71,6 +71,9 @@ pub struct Screen {
     /// Bytes the retained `scrollback` lines charge, kept in step by `push_history_into` and the paths that pull or
     /// clear lines.
     scrollback_bytes: usize,
+    /// This screen's place in the shared scrollback budget. Its byte cap is its current fair share, and the share is
+    /// given back when the screen drops.
+    share: ScrollbackShare,
     row: usize,
     col: usize,
     wrap_next: bool,
@@ -135,8 +138,26 @@ fn default_tabs(cols: usize) -> Vec<bool> {
 }
 
 impl Screen {
+    /// A screen with a budget of its own: alone, it keeps up to `SCREEN_BYTE_BUDGET` of scrollback.
     #[must_use]
     pub fn new(cols: usize, rows: usize, scrollback_limit: usize) -> Self {
+        Self::with_budget(
+            cols,
+            rows,
+            scrollback_limit,
+            &ScrollbackBudget::new(TOTAL_BYTE_BUDGET),
+        )
+    }
+
+    /// A screen that shares `budget` with the other live screens. It joins at once, so every share the others hold
+    /// shrinks by its portion; `App` trims them to it, and the screen gives its own share back when it drops.
+    #[must_use]
+    pub fn with_budget(
+        cols: usize,
+        rows: usize,
+        scrollback_limit: usize,
+        budget: &Arc<ScrollbackBudget>,
+    ) -> Self {
         let cols = cols.max(1);
         let rows = rows.max(1);
         Self {
@@ -149,6 +170,7 @@ impl Screen {
             history_free: history::FreeList::default(),
             scrollback_limit,
             scrollback_bytes: 0,
+            share: budget.join(),
             row: 0,
             col: 0,
             wrap_next: false,
@@ -254,6 +276,7 @@ impl Screen {
     }
 
     /// Takes the rows changed since the last call, so a renderer rebuilds only those.
+    #[cfg(test)]
     pub fn take_dirty(&mut self) -> Dirty {
         let mut rows = Vec::new();
         if self.take_dirty_into(&mut rows) {
@@ -361,14 +384,15 @@ impl Screen {
         self.scrollback_rewinds
     }
 
-    /// Appends one already-packed line to the bounded ring. The cap and the rebuild token are enforced in this one
-    /// place so both producers (resize drain and live scroll) share a single owner of the bound.
-    #[allow(dead_code)]
+    /// Test helper: appends one already-packed line with the same bound and rebuild token the producers use (see
+    /// `push_history_into`, which the resize drain and live scroll call directly).
+    #[cfg(test)]
     fn push_history(&mut self, history: History) {
         self.bump();
         Self::push_history_into(
             &mut self.scrollback,
             self.scrollback_limit,
+            self.share.screen_cap(),
             &mut self.scrollback_bytes,
             &mut self.scrollback_drops,
             &mut self.history_free,
@@ -378,11 +402,11 @@ impl Screen {
 
     /// Field-wise scrollback push, so a caller holding a borrow of a grid can still record history. An evicted line
     /// returns its buffers to `free` for the next capture. The ring is bounded by both the configured line limit and
-    /// `SCROLLBACK_BYTE_BUDGET`, so wide lines cannot retain gigabytes; the newest line is always kept even when it
-    /// alone exceeds the budget.
+    /// `byte_cap` (this screen's share of the budget), so wide lines cannot retain gigabytes.
     fn push_history_into(
-        scrollback: &mut std::collections::VecDeque<History>,
+        scrollback: &mut VecDeque<History>,
         limit: usize,
+        byte_cap: usize,
         bytes: &mut usize,
         drops: &mut u64,
         free: &mut history::FreeList,
@@ -390,11 +414,23 @@ impl Screen {
     ) {
         *bytes = bytes.saturating_add(history.charged_bytes());
         scrollback.push_back(history);
-        // Enforce the whole bound here, not one line per push: the ring must satisfy both bounds after every append
-        // even if it was already over one of them, counting each evicted line as a drop.
+        Self::enforce_scrollback_bound(scrollback, limit, byte_cap, bytes, drops, free);
+    }
+
+    /// Evicts from the front until the ring satisfies both bounds, counting each evicted line as a drop. The newest
+    /// line is always kept, even when it alone exceeds `byte_cap`. Every append and every trim goes through here, so
+    /// the bound has one owner.
+    fn enforce_scrollback_bound(
+        scrollback: &mut VecDeque<History>,
+        limit: usize,
+        byte_cap: usize,
+        bytes: &mut usize,
+        drops: &mut u64,
+        free: &mut history::FreeList,
+    ) {
         loop {
             let over_limit = scrollback.len() > limit;
-            let over_budget = *bytes > SCROLLBACK_BYTE_BUDGET && scrollback.len() > 1;
+            let over_budget = *bytes > byte_cap && scrollback.len() > 1;
             if !over_limit && !over_budget {
                 break;
             }
@@ -404,6 +440,25 @@ impl Screen {
             *bytes = bytes.saturating_sub(evicted.charged_bytes());
             free.reclaim(evicted);
             *drops = drops.saturating_add(1);
+        }
+    }
+
+    /// Trims retained scrollback to this screen's current share of the budget. A screen that joins lowers every
+    /// other share, so the app calls this on each live screen then; this screen's own pushes keep it inside its share
+    /// in between. Evicted lines are counted as drops, so selections and offsets re-sync exactly as after a capped push.
+    pub fn trim_scrollback_to_budget(&mut self) {
+        let before = self.scrollback.len();
+        Self::enforce_scrollback_bound(
+            &mut self.scrollback,
+            self.scrollback_limit,
+            self.share.screen_cap(),
+            &mut self.scrollback_bytes,
+            &mut self.scrollback_drops,
+            &mut self.history_free,
+        );
+        if self.scrollback.len() != before {
+            self.bump();
+            self.mark_all();
         }
     }
 
@@ -513,6 +568,7 @@ impl Screen {
                         Self::push_history_into(
                             &mut self.scrollback,
                             self.scrollback_limit,
+                            self.share.screen_cap(),
                             &mut self.scrollback_bytes,
                             &mut self.scrollback_drops,
                             &mut self.history_free,
@@ -648,6 +704,7 @@ impl Screen {
                 Self::push_history_into(
                     &mut self.scrollback,
                     self.scrollback_limit,
+                    self.share.screen_cap(),
                     &mut self.scrollback_bytes,
                     &mut self.scrollback_drops,
                     &mut self.history_free,
@@ -686,6 +743,24 @@ impl Screen {
     fn autowrap_linefeed(&mut self) {
         self.set_wrap_mark(self.row, true);
         self.step_down();
+    }
+
+    /// Topmost row CUU/CPL may reach from `row`: the region top when `row` is inside the region, else the screen top.
+    fn up_floor(&self, row: usize) -> usize {
+        if row >= self.scroll_top && row <= self.scroll_bottom {
+            self.scroll_top
+        } else {
+            0
+        }
+    }
+
+    /// Bottommost row CUD/CNL may reach from `row`: the region bottom when `row` is above it, else the screen bottom.
+    fn down_ceiling(&self, row: usize) -> usize {
+        if row <= self.scroll_bottom {
+            self.scroll_bottom
+        } else {
+            self.rows - 1
+        }
     }
 
     /// Moves the cursor down one row, scrolling the region when it is at the bottom.
@@ -804,12 +879,17 @@ impl Screen {
         if self.marks.wants_rebuild() {
             self.rebuild_marks();
         }
-        let mut seq = self.combining_marks(&self.grid()[row][base]).to_vec();
-        if seq.len() >= MAX_MARKS_PER_CELL {
+        // The extended sequence is built on the stack and looked up before anything is copied to the heap, so a scalar
+        // whose sequence is already interned (the common case in Indic or Thai text) allocates nothing.
+        let existing = self.combining_marks(&self.grid()[row][base]);
+        let len = existing.len();
+        if len >= MAX_MARKS_PER_CELL {
             return;
         }
-        seq.push(mark);
-        let Some(index) = self.marks.intern(seq) else {
+        let mut seq = ['\0'; MAX_MARKS_PER_CELL];
+        seq[..len].copy_from_slice(existing);
+        seq[len] = mark;
+        let Some(index) = self.marks.intern(&seq[..=len]) else {
             return;
         };
         self.row_mut(row)[base].mark = index;
@@ -1233,21 +1313,11 @@ impl Perform for Screen {
         let (row, col) = (self.row, self.col);
         match (prefix, intermediates, action) {
             (None, [], b'A') => {
-                let floor = if row >= self.scroll_top && row <= self.scroll_bottom {
-                    self.scroll_top
-                } else {
-                    0
-                };
-                self.row = row.saturating_sub(n1(0)).max(floor);
+                self.row = row.saturating_sub(n1(0)).max(self.up_floor(row));
                 self.wrap_next = false;
             }
             (None, [], b'B' | b'e') => {
-                let ceiling = if row <= self.scroll_bottom {
-                    self.scroll_bottom
-                } else {
-                    self.rows - 1
-                };
-                self.row = (row + n1(0)).min(ceiling);
+                self.row = (row + n1(0)).min(self.down_ceiling(row));
                 self.wrap_next = false;
             }
             (None, [], b'C' | b'a') => {
@@ -1258,13 +1328,14 @@ impl Perform for Screen {
                 self.col = col.saturating_sub(n1(0));
                 self.wrap_next = false;
             }
+            // CNL/CPL are CUD/CUU plus CR, so they stop at the scroll margins like CUD/CUU do.
             (None, [], b'E') => {
-                self.row = (row + n1(0)).min(self.rows - 1);
+                self.row = (row + n1(0)).min(self.down_ceiling(row));
                 self.col = 0;
                 self.wrap_next = false;
             }
             (None, [], b'F') => {
-                self.row = row.saturating_sub(n1(0));
+                self.row = row.saturating_sub(n1(0)).max(self.up_floor(row));
                 self.col = 0;
                 self.wrap_next = false;
             }
@@ -1427,7 +1498,10 @@ impl Perform for Screen {
                 let generation = self.generation;
                 let drops = self.scrollback_drops;
                 let rewinds = self.scrollback_rewinds;
-                *self = Self::new(cols, rows, limit);
+                // The fresh screen joins the same shared budget. A new one would leave the app's count one short, and
+                // every other screen's share would overshoot the total.
+                let budget = self.share.budget();
+                *self = Self::with_budget(cols, rows, limit, &budget);
                 self.replies = replies;
                 self.rep_budget = rep_budget;
                 self.title = title;

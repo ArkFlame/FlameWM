@@ -54,8 +54,11 @@ fi
 
 printf '%s\n' 'UNEXECUTED runtime gate: ./scripts/xephyr'
 printf '%s\n' 'UNEXECUTED visual gate: ./scripts/verify-visual'
+# A release gate that did not run its deb acceptance has not passed: exit non-zero, so a caller
+# cannot read a skipped check as success.
 if [[ "$deb_status" == PASS ]]; then
     printf '%s\n' 'RELEASE_GATE PASS: build, metadata, package, and deb acceptance proof'
 else
     printf '%s\n' 'RELEASE_GATE PARTIAL: deb acceptance NOT_RUN; build, metadata, and package proof only'
+    exit 3
 fi

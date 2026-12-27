@@ -53,6 +53,12 @@ impl Drop for SurfaceController {
         }
         self.surfaces.clear();
         self.windows.clear();
+        // SAFETY: the display was verified live at the top of this drop, and is still open here.
+        unsafe { crate::device_scale::unwatch(self.display) };
+        // Purge this display's atom and XI opcode caches before the close, as `X11App::drop` does: a
+        // Display address reused by a later connection must not inherit stale entries.
+        crate::app::forget_atoms_for_display(self.display);
+        crate::surface_controller::forget_raw_press_opcode_for_display(self.display);
         unsafe {
             XCloseDisplay(self.display);
         }

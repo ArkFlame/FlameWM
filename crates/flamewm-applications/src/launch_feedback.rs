@@ -17,8 +17,10 @@ const MAX_MESSAGE: usize = 4096;
 const MAX_SEQUENCES: usize = 64;
 /// How long a launch stays pending without a completion. The shell and the Wayland compositor share it.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
+/// A change that arrives before its `New` is held this long and merged into that `New`.
+const PENDING_CHANGE_WINDOW: Duration = Duration::from_secs(60);
 /// Removed ids stay blocked this long; matches the pending-change merge window.
-const TOMBSTONE: Duration = Duration::from_secs(60);
+const TOMBSTONE: Duration = PENDING_CHANGE_WINDOW;
 /// Backstop only: time-based pruning in `expire` keeps this far below the cap.
 const MAX_TOMBSTONES: usize = 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -174,7 +176,7 @@ impl Sequences {
         }
         if message.kind == MessageKind::New
             && let Some((at, pending)) = self.pending_changes.remove(&id)
-            && now.saturating_duration_since(at) <= Duration::from_secs(60)
+            && now.saturating_duration_since(at) <= PENDING_CHANGE_WINDOW
         {
             for (key, value) in pending {
                 message.values.entry(key).or_insert(value);
@@ -275,7 +277,7 @@ impl Sequences {
             .retain(|_, sequence| now.saturating_duration_since(sequence.started) < TIMEOUT);
         self.counters.expired += (before - self.active.len()) as u64;
         self.pending_changes
-            .retain(|_, (at, _)| now.saturating_duration_since(*at) <= Duration::from_secs(60));
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) <= PENDING_CHANGE_WINDOW);
         self.tombstones
             .retain(|_, at| now.saturating_duration_since(*at) <= TOMBSTONE);
     }

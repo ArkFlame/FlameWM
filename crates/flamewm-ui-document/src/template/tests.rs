@@ -176,9 +176,7 @@ fn magenta_pixel_is_opaque_content_not_transparency() {
 fn window_backdrop_is_kept_only_for_translucent_specs() {
     use flamewm_render_core::backdrop::WindowBackdrop;
     let spec = |opacity_percent| WindowBackdrop {
-        wallpaper: String::new(),
-        fit: "fill".to_string(),
-        packaged_root: std::path::PathBuf::new(),
+        wallpaper: flamewm_render_core::backdrop::DesktopSource::Solid([0x23, 0x26, 0x29]),
         opacity_percent,
         blur_percent: 40,
     };

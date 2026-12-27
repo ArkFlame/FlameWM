@@ -598,14 +598,21 @@ impl App {
             self.send_to(id, bytes);
             false
         } else if let Some(from) = self.pane(id).map(|pane| pane.view_offset) {
-            let target = if up {
-                (from + SCROLL_LINES_PER_NOTCH).min(max)
-            } else {
-                from.saturating_sub(SCROLL_LINES_PER_NOTCH)
-            };
             let now = Instant::now();
             let running = self.scroll.pane() == id && self.scroll.is_animating(now);
-            let changed = target != from || (running && self.scroll.target() != target);
+            // A notch during a glide adds to the glide's target, so a burst inside one glide keeps every notch. The
+            // glide still starts from the displayed offset, so the motion stays continuous.
+            let base = if running { self.scroll.target() } else { from };
+            let target = if up {
+                (base + SCROLL_LINES_PER_NOTCH).min(max)
+            } else {
+                base.saturating_sub(SCROLL_LINES_PER_NOTCH)
+            };
+            let changed = if running {
+                target != self.scroll.target()
+            } else {
+                target != from
+            };
             if changed {
                 self.scroll.begin(id, from, target, now);
             }

@@ -6,9 +6,10 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,9 @@ pub struct HistoryEntry {
     pub view: NotificationView,
 }
 
-/// Entries from one application, newest first.
+/// Entries from one application, newest first. The centre groups with `notification_center::view`;
+/// this shape exists for the history tests only.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryGroup {
     pub app_name: String,
@@ -55,7 +58,30 @@ pub enum SuppressReason {
     DoNotDisturb,
 }
 
-#[derive(Debug)]
+/// One change to the store, in the order it happened. A replica that applies these in order ends
+/// equal to the store, so the writer thread can save without the reactor encoding anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryChange {
+    Insert {
+        seq: u64,
+        received_at_ms: u64,
+        view: NotificationView,
+    },
+    Replace {
+        seq: u64,
+        received_at_ms: u64,
+        view: NotificationView,
+    },
+    Remove(u64),
+    Clear,
+    SetDnd(bool),
+    SetMuted {
+        app_name: String,
+        muted: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct NotificationHistory {
     entries: VecDeque<HistoryEntry>,
     capacity: usize,
@@ -69,11 +95,18 @@ pub struct NotificationHistory {
     layout: u64,
     /// Highest `seq` known to be on disk; newer entries are appended, not re-encoded.
     saved_seq: u64,
+    /// Highest `seq` ever evicted. An entry evicted before it was saved never reaches the file, but
+    /// its size shaped the eviction of older entries; appending would let the file's replay keep
+    /// those older entries, so the next save rewrites instead.
+    evicted_seq: u64,
     /// Revision and layout last persisted by `save_file`.
     saved_revision: u64,
     saved_layout: u64,
     /// Set for a torn or legacy file so the next save rewrites a clean snapshot.
     needs_compaction: bool,
+    /// Changes since the last [`Self::take_journal`]. `None` until [`Self::enable_journal`], so a
+    /// store whose changes are not replayed elsewhere keeps no log.
+    journal: Option<Vec<HistoryChange>>,
 }
 
 /// How long after the newest entry an identical notification still counts as a repeat to fold.
@@ -103,6 +136,21 @@ fn entry_text_bytes(view: &NotificationView) -> usize {
         + escaped_bytes(&view.body, MAX_PERSISTED_TEXT_CHARS)
 }
 
+/// The part of a view that history retains. History never renders images or icons: the center rows
+/// show text, actions, progress and urgency only. The live toast keeps its own copy, so the decoded
+/// RGBA payload (up to 1 MiB per entry) and the icon-theme name are dropped here instead of being
+/// retained per entry. Text is cut to what persistence keeps, so the stored text and
+/// [`entry_text_bytes`] agree: an unbounded raw field would be counted at the capped size but
+/// retained in full. Idempotent, so a replayed change lands on the same view.
+fn retained(mut view: NotificationView) -> NotificationView {
+    view.image = None;
+    view.icon_name = None;
+    truncate_persisted(&mut view.app_name);
+    truncate_persisted(&mut view.summary);
+    truncate_persisted(&mut view.body);
+    view
+}
+
 impl NotificationHistory {
     /// `capacity` is clamped to at least one entry.
     #[must_use]
@@ -117,9 +165,11 @@ impl NotificationHistory {
             text_bytes: 0,
             layout: 0,
             saved_seq: 0,
+            evicted_seq: 0,
             saved_revision: 0,
             saved_layout: 0,
             needs_compaction: false,
+            journal: None,
         }
     }
 
@@ -177,19 +227,10 @@ impl NotificationHistory {
         self.push_with_seq(view, received_at_ms, seq);
     }
 
-    /// Used by decode to replay the original key instead of allocating a new one.
-    fn push_with_seq(&mut self, mut view: NotificationView, received_at_ms: u64, seq: u64) {
-        // History never renders images or icons: the center rows show text, actions, progress and
-        // urgency only. The live toast keeps its own copy, so the decoded RGBA payload (up to
-        // 1 MiB per entry) and the icon-theme name are dropped here instead of being retained per
-        // entry. Neither is persisted, so neither can affect the text budget or eviction replay.
-        view.image = None;
-        view.icon_name = None;
-        // Retain only what persistence keeps, so the stored text and [`entry_text_bytes`] agree:
-        // an unbounded raw field would be counted at the capped size but retained in full.
-        truncate_persisted(&mut view.app_name);
-        truncate_persisted(&mut view.summary);
-        truncate_persisted(&mut view.body);
+    /// Used by decode and by a replica to apply an insert with its original key, instead of
+    /// allocating a new one. Eviction is decided here, so a replay evicts exactly as the store did.
+    fn push_with_seq(&mut self, view: NotificationView, received_at_ms: u64, seq: u64) {
+        let view = retained(view);
         let bytes = entry_text_bytes(&view);
         while !self.entries.is_empty()
             && (self.entries.len() == self.capacity
@@ -198,6 +239,11 @@ impl NotificationHistory {
             self.evict_oldest();
         }
         self.text_bytes += bytes;
+        self.journal_with(|| HistoryChange::Insert {
+            seq,
+            received_at_ms,
+            view: view.clone(),
+        });
         self.entries.push_back(HistoryEntry {
             seq,
             received_at_ms,
@@ -210,6 +256,64 @@ impl NotificationHistory {
     fn evict_oldest(&mut self) {
         if let Some(evicted) = self.entries.pop_front() {
             self.text_bytes -= entry_text_bytes(&evicted.view);
+            self.evicted_seq = self.evicted_seq.max(evicted.seq);
+        }
+    }
+
+    fn journal_with(&mut self, change: impl FnOnce() -> HistoryChange) {
+        if let Some(journal) = self.journal.as_mut() {
+            journal.push(change());
+        }
+    }
+
+    /// A copy without the journal, equal to this store. Clone it before [`Self::enable_journal`]
+    /// to get a replica that starts from the same state as the store.
+    #[must_use]
+    pub fn replica(&self) -> Self {
+        let mut copy = self.clone();
+        copy.journal = None;
+        copy
+    }
+
+    /// Starts recording changes for [`Self::take_journal`].
+    pub fn enable_journal(&mut self) {
+        if self.journal.is_none() {
+            self.journal = Some(Vec::new());
+        }
+    }
+
+    /// Changes since the last call, oldest first. Empty when journaling is off.
+    pub fn take_journal(&mut self) -> Vec<HistoryChange> {
+        self.journal
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Replays one change made on the store this store is a replica of. Each mutator applies the
+    /// same rules as the store, so the replica's eviction and text budget match the store's.
+    pub fn apply(&mut self, change: HistoryChange) {
+        match change {
+            HistoryChange::Insert {
+                seq,
+                received_at_ms,
+                view,
+            } => self.push_with_seq(view, received_at_ms, seq),
+            HistoryChange::Replace {
+                seq,
+                received_at_ms,
+                view,
+            } => {
+                self.replace(seq, view, received_at_ms);
+            }
+            HistoryChange::Remove(seq) => {
+                self.remove(seq);
+            }
+            HistoryChange::Clear => self.clear(),
+            HistoryChange::SetDnd(enabled) => self.set_dnd(enabled),
+            HistoryChange::SetMuted { app_name, muted } => {
+                self.set_app_muted(&app_name, muted);
+            }
         }
     }
 
@@ -223,6 +327,37 @@ impl NotificationHistory {
         }
         self.layout += 1;
         self.revision += 1;
+        self.journal_with(|| HistoryChange::Remove(seq));
+        true
+    }
+
+    /// Replaces the content and time of entry `seq` in one step, keeping its key. The entry takes
+    /// the newest position, as a remove followed by a record would leave it, but it is never absent
+    /// in between and is not counted twice. Returns false when the entry was already evicted,
+    /// cleared or removed. The text budget is kept by evicting the oldest entries. The change is a
+    /// layout change, so the file is rewritten and the replaced text does not survive in it.
+    pub fn replace(&mut self, seq: u64, view: NotificationView, received_at_ms: u64) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| entry.seq == seq) else {
+            return false;
+        };
+        let Some(mut entry) = self.entries.remove(index) else {
+            return false;
+        };
+        self.text_bytes -= entry_text_bytes(&entry.view);
+        entry.view = retained(view);
+        entry.received_at_ms = received_at_ms;
+        self.text_bytes += entry_text_bytes(&entry.view);
+        self.journal_with(|| HistoryChange::Replace {
+            seq,
+            received_at_ms,
+            view: entry.view.clone(),
+        });
+        self.entries.push_back(entry);
+        while self.entries.len() > 1 && self.text_bytes > MAX_HISTORY_TEXT_BYTES {
+            self.evict_oldest();
+        }
+        self.layout += 1;
+        self.revision += 1;
         true
     }
 
@@ -232,6 +367,7 @@ impl NotificationHistory {
             self.text_bytes = 0;
             self.layout += 1;
             self.revision += 1;
+            self.journal_with(|| HistoryChange::Clear);
         }
     }
 
@@ -247,6 +383,7 @@ impl NotificationHistory {
             self.dnd = enabled;
             self.layout += 1;
             self.revision += 1;
+            self.journal_with(|| HistoryChange::SetDnd(enabled));
         }
     }
 
@@ -268,6 +405,10 @@ impl NotificationHistory {
             if self.muted_apps.remove(app_name) {
                 self.layout += 1;
                 self.revision += 1;
+                self.journal_with(|| HistoryChange::SetMuted {
+                    app_name: app_name.to_owned(),
+                    muted: false,
+                });
             }
             return true;
         }
@@ -282,6 +423,10 @@ impl NotificationHistory {
         self.muted_apps.insert(app_name.to_owned());
         self.layout += 1;
         self.revision += 1;
+        self.journal_with(|| HistoryChange::SetMuted {
+            app_name: app_name.to_owned(),
+            muted: true,
+        });
         true
     }
 
@@ -307,6 +452,7 @@ impl NotificationHistory {
 
     /// Groups by stable source identity, or by display name for an unidentified source. Groups are
     /// ordered by their newest entry, newest first.
+    #[cfg(test)]
     #[must_use]
     pub fn groups(&self) -> Vec<HistoryGroup> {
         let mut groups: Vec<HistoryGroup> = Vec::new();
@@ -535,6 +681,7 @@ impl NotificationHistory {
         }
         if !self.needs_compaction
             && self.layout == self.saved_layout
+            && self.evicted_seq <= self.saved_seq
             && let Some(mut file) = open_history(path, OFlags::WRONLY | OFlags::APPEND)
         {
             let metadata = file.metadata()?;
@@ -581,8 +728,7 @@ impl NotificationHistory {
         Ok(())
     }
 
-    /// Full snapshot text, encoded on the caller so a writer thread only performs I/O. Fails past
-    /// the file cap, so an oversized file is never written.
+    /// Full snapshot text. Fails past the file cap, so an oversized file is never written.
     pub fn snapshot_for_save(&self) -> std::io::Result<String> {
         let encoded = self.encode();
         if encoded.len() as u64 > MAX_HISTORY_FILE_BYTES {
@@ -615,117 +761,216 @@ pub fn write_snapshot_file(path: &Path, encoded: &str) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
         std::fs::remove_file(path)?;
     }
-    flamewm_api::safe_config::atomic_write_private(path, encoded)
+    write_private_replace(path, encoded)
 }
 
-/// Single-slot, latest-wins handoff. `put` replaces a value the consumer has not taken yet, so at
-/// most one snapshot waits and a burst of saves never queues stale copies behind the newest one.
-pub(crate) struct LatestSlot<T> {
-    state: Mutex<SlotState<T>>,
-    changed: Condvar,
+/// Writes `text` to a new owner-only sibling file, fsyncs it, and renames it over `path`. The
+/// history is always private, so no existing mode is kept, and nothing is read back to compare: a
+/// caller only gets here after a change, and the rename is the single step that changes `path`, so
+/// a crash leaves either the old snapshot or the new one. The directory fsync is best effort.
+fn write_private_replace(path: &Path, text: &str) -> std::io::Result<()> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let Some(file_name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "history path must name a file",
+        ));
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for _ in 0..16 {
+        let mut temp_name = file_name.to_os_string();
+        temp_name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temp = parent.join(temp_name);
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let written = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written.and_then(|()| std::fs::rename(&temp, path)) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        if let Ok(directory) = File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not reserve a unique history temporary file",
+    ))
 }
 
-struct SlotState<T> {
-    value: Option<T>,
+/// Most changes queued for the writer thread before the queue collapses into one snapshot. Each
+/// queued insert holds one retained view (text capped per field), so this bounds what a stalled
+/// disk can pin in memory.
+const MAX_QUEUED_CHANGES: usize = 256;
+
+/// What the writer takes in one wake-up: a snapshot to adopt, the changes that follow it, and
+/// whether the writer is closing.
+type Taken = (Option<Box<NotificationHistory>>, Vec<HistoryChange>, bool);
+
+/// Changes the reactor handed over and the writer has not taken, oldest first. Past
+/// [`MAX_QUEUED_CHANGES`] the queue collapses into one copy of the store. The store already
+/// reflects every queued change, so the copy replaces them all, removals and clears included, and
+/// nothing is lost. Changes handed over after a copy are applied on top of it.
+#[derive(Default)]
+struct Backlog {
+    snapshot: Option<Box<NotificationHistory>>,
+    changes: Vec<HistoryChange>,
     closed: bool,
 }
 
-impl<T> LatestSlot<T> {
-    pub(crate) fn new() -> Self {
-        Self {
-            state: Mutex::new(SlotState {
-                value: None,
-                closed: false,
-            }),
-            changed: Condvar::new(),
+impl Backlog {
+    /// Takes the store's journal and queues it, or collapses the queue when it would pass the
+    /// bound. Returns whether the store had any changes. Copying the store is the only cost, and it
+    /// runs only past the bound, so it never waits on the disk.
+    fn hand_over(&mut self, store: &mut NotificationHistory) -> bool {
+        let changes = store.take_journal();
+        if changes.is_empty() {
+            return false;
         }
-    }
-
-    pub(crate) fn put(&self, value: T) {
-        self.lock().value = Some(value);
-        self.changed.notify_one();
-    }
-
-    pub(crate) fn close(&self) {
-        self.lock().closed = true;
-        self.changed.notify_all();
-    }
-
-    /// Waits until a value is present, the slot is closed, or `timeout` elapses (`None` waits
-    /// without limit). Returns the value taken, if any, and whether the slot is closed.
-    pub(crate) fn wait(&self, timeout: Option<Duration>) -> (Option<T>, bool) {
-        let deadline = timeout.map(|limit| Instant::now() + limit);
-        let mut state = self.lock();
-        while state.value.is_none() && !state.closed {
-            match deadline {
-                None => {
-                    state = self
-                        .changed
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-                Some(at) => {
-                    let now = Instant::now();
-                    if now >= at {
-                        break;
-                    }
-                    state = self
-                        .changed
-                        .wait_timeout(state, at - now)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
-                }
-            }
+        if self.changes.len() + changes.len() <= MAX_QUEUED_CHANGES {
+            self.changes.extend(changes);
+        } else {
+            self.snapshot = Some(Box::new(store.replica()));
+            self.changes.clear();
         }
-        let value = state.value.take();
-        (value, state.closed)
+        true
     }
 
-    fn lock(&self) -> MutexGuard<'_, SlotState<T>> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn take(&mut self) -> Taken {
+        (
+            self.snapshot.take(),
+            std::mem::take(&mut self.changes),
+            self.closed,
+        )
     }
 }
 
-/// Owns the one thread that writes history files. The reactor encodes a snapshot and hands it
-/// over with [`HistoryWriter::submit`]; the fsync and rename happen on the writer.
+/// The backlog and the signal that wakes the writer.
+#[derive(Default)]
+struct Shared {
+    backlog: Mutex<Backlog>,
+    ready: Condvar,
+}
+
+impl Shared {
+    /// Blocks until there is something to save or the writer is closing. While a failed save is
+    /// backing off, only closing or the retry time wakes it: changes that arrive meanwhile queue
+    /// (and collapse past the bound) and go out with the retry, so a stalled disk is not hammered.
+    fn wait_for_work(&self, retry_at: Option<Instant>) -> Taken {
+        let mut backlog = self.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let ready = match retry_at {
+                Some(at) => backlog.closed || Instant::now() >= at,
+                None => backlog.closed || backlog.snapshot.is_some() || !backlog.changes.is_empty(),
+            };
+            if ready {
+                break;
+            }
+            backlog = match retry_at {
+                None => self
+                    .ready
+                    .wait(backlog)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(at) => {
+                    let timeout = at.saturating_duration_since(Instant::now());
+                    self.ready
+                        .wait_timeout(backlog, timeout)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+        backlog.take()
+    }
+}
+
+/// Owns the one thread that writes history files. The reactor hands its journal over with
+/// [`HistoryWriter::submit`] and never waits for the disk. The thread replays what it takes, in
+/// order, on a replica of the store and saves that replica with
+/// [`NotificationHistory::save_file`]: entry-only changes are appended in place, anything else
+/// rewrites the file atomically. While the disk stalls, the queue is bounded by
+/// `MAX_QUEUED_CHANGES`: past it, the queue becomes one copy of the store, so the next save writes
+/// the current state and no change is lost.
 pub struct HistoryWriter {
-    slot: Arc<LatestSlot<String>>,
+    shared: Arc<Shared>,
     done: mpsc::Receiver<()>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl HistoryWriter {
-    /// Starts the writer thread. A failed write is retried after `retry` unless a newer snapshot
-    /// arrives first.
-    pub fn spawn(path: PathBuf, retry: Duration) -> std::io::Result<Self> {
-        let slot = Arc::new(LatestSlot::new());
+    /// Starts the writer thread with `replica`, a copy of the store as it is on disk. A failed save
+    /// is retried after `retry`; changes that arrive in the meantime are applied before the retry.
+    pub fn spawn(
+        path: PathBuf,
+        replica: NotificationHistory,
+        retry: Duration,
+    ) -> std::io::Result<Self> {
+        let shared = Arc::new(Shared::default());
         let (done_tx, done_rx) = mpsc::channel();
-        let thread_slot = Arc::clone(&slot);
+        let writer_shared = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("flamewm-history-writer".to_owned())
             .spawn(move || {
-                run_writer(&thread_slot, &path, retry);
+                let mut replica = replica;
+                run_writer(&writer_shared, &mut replica, &path, retry);
                 let _ = done_tx.send(());
             })?;
         Ok(Self {
-            slot,
+            shared,
             done: done_rx,
             handle: Some(handle),
         })
     }
 
-    /// Queues the newest snapshot, replacing any older one still waiting.
-    pub fn submit(&self, encoded: String) {
-        self.slot.put(encoded);
+    /// Takes the store's journal and queues it, oldest first, for the writer. Never waits on the
+    /// disk and never grows past the bound.
+    pub fn submit(&self, store: &mut NotificationHistory) {
+        let queued = {
+            let mut backlog = self
+                .shared
+                .backlog
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            backlog.hand_over(store)
+        };
+        if !queued {
+            return;
+        }
+        if self.handle.as_ref().is_some_and(JoinHandle::is_finished) {
+            eprintln!(
+                "flamewm-notifications: history writer stopped; recent changes are not saved"
+            );
+        } else {
+            self.shared.ready.notify_one();
+        }
     }
 
-    /// Lets the writer write what is queued, then joins it. Waits at most `timeout`; past that the
-    /// thread is detached and the report says the latest snapshot may be unsaved.
+    /// Lets the writer apply and save what is queued, then joins it. Waits at most `timeout`; past
+    /// that the thread is detached and the report says the latest changes may be unsaved.
     pub fn finish(mut self, timeout: Duration) {
-        self.slot.close();
+        self.close();
         match self.done.recv_timeout(timeout) {
             Err(mpsc::RecvTimeoutError::Timeout) => eprintln!(
-                "flamewm-notifications: history writer did not finish within {timeout:?}; the latest snapshot may be unsaved"
+                "flamewm-notifications: history writer did not finish within {timeout:?}; the latest changes may be unsaved"
             ),
             _ => {
                 if let Some(handle) = self.handle.take() {
@@ -734,39 +979,63 @@ impl HistoryWriter {
             }
         }
     }
+
+    /// Marks the writer closed. It saves what is queued, makes one final attempt, then exits.
+    fn close(&self) {
+        let mut backlog = self
+            .shared
+            .backlog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        backlog.closed = true;
+        drop(backlog);
+        self.shared.ready.notify_one();
+    }
 }
 
 impl Drop for HistoryWriter {
     fn drop(&mut self) {
-        self.slot.close();
+        self.close();
     }
 }
 
-fn run_writer(slot: &LatestSlot<String>, path: &Path, retry: Duration) {
-    let mut pending: Option<String> = None;
+fn run_writer(shared: &Shared, replica: &mut NotificationHistory, path: &Path, retry: Duration) {
     let mut retry_at: Option<Instant> = None;
     loop {
-        let timeout = retry_at.map(|at| at.saturating_duration_since(Instant::now()));
-        let (fresh, closed) = slot.wait(timeout);
-        if fresh.is_some() {
-            // A newer snapshot supersedes a failed one: only the latest state is worth writing.
-            pending = fresh;
-            retry_at = None;
-        }
-        if let Some(text) = pending.take() {
-            match write_snapshot_file(path, &text) {
-                Ok(()) => retry_at = None,
-                Err(error) => {
-                    eprintln!("flamewm-notifications: saving notification history failed: {error}");
-                    pending = Some(text);
-                    retry_at = Some(Instant::now() + retry);
-                }
+        let (snapshot, changes, closed) = shared.wait_for_work(retry_at);
+        replay(replica, snapshot, changes);
+        match replica.save_file(path) {
+            Ok(()) => retry_at = None,
+            Err(error) => {
+                eprintln!("flamewm-notifications: saving notification history failed: {error}");
+                retry_at = Some(Instant::now() + retry);
             }
         }
         if closed {
-            // A close after a failed write gets one final attempt above, then the writer exits.
+            // A close after a failed save gets one final attempt above, then the writer exits.
             break;
         }
+    }
+}
+
+/// Brings `replica` to the store's state after a taken backlog. A snapshot replaces the replica but
+/// keeps what the replica knows about the file, so the next save is decided against the bytes on
+/// disk: the same append-or-rewrite choice as if every queued change had been replayed.
+fn replay(
+    replica: &mut NotificationHistory,
+    snapshot: Option<Box<NotificationHistory>>,
+    changes: Vec<HistoryChange>,
+) {
+    if let Some(store) = snapshot {
+        let mut store = *store;
+        store.saved_revision = replica.saved_revision;
+        store.saved_layout = replica.saved_layout;
+        store.saved_seq = replica.saved_seq;
+        store.needs_compaction = replica.needs_compaction;
+        *replica = store;
+    }
+    for change in changes {
+        replica.apply(change);
     }
 }
 
@@ -889,18 +1158,298 @@ mod tests {
         }
     }
 
+    fn spawn_writer(path: &Path, replica: NotificationHistory) -> HistoryWriter {
+        HistoryWriter::spawn(path.to_path_buf(), replica, Duration::from_millis(10))
+            .expect("spawn writer")
+    }
+
+    /// Replays the store's journal on its replica and checks the two encode the same bytes.
+    fn assert_replays(history: &mut NotificationHistory, replica: &mut NotificationHistory) {
+        for change in history.take_journal() {
+            replica.apply(change);
+        }
+        assert_eq!(replica.encode(), history.encode());
+    }
+
     #[test]
-    fn latest_slot_keeps_only_the_newest_unwritten_snapshot() {
-        let slot = LatestSlot::new();
-        slot.put(1);
-        slot.put(2);
-        slot.put(3);
-        assert_eq!(slot.wait(Some(Duration::ZERO)), (Some(3), false));
-        assert_eq!(slot.wait(Some(Duration::ZERO)), (None, false));
-        slot.put(4);
-        slot.close();
-        assert_eq!(slot.wait(None), (Some(4), true));
-        assert_eq!(slot.wait(None), (None, true));
+    fn journal_replay_reproduces_every_mutation() {
+        let mut history = NotificationHistory::new(3);
+        let mut replica = history.replica();
+        assert!(
+            history.take_journal().is_empty(),
+            "no journal until enabled"
+        );
+        history.enable_journal();
+
+        history.record(view("mail", "a", NotificationUrgency::Normal), 1);
+        history.record(view("chat", "b", NotificationUrgency::Normal), 2);
+        assert_replays(&mut history, &mut replica);
+
+        let newest = history.entries().next().unwrap().seq;
+        assert!(history.replace(newest, view("chat", "b2", NotificationUrgency::Critical), 5));
+        assert_replays(&mut history, &mut replica);
+
+        history.record(view("mail", "c", NotificationUrgency::Normal), 3);
+        history.record(view("mail", "d", NotificationUrgency::Normal), 4);
+        assert_eq!(history.len(), 3, "capacity eviction is replayed too");
+        assert_replays(&mut history, &mut replica);
+
+        history.set_app_muted("mail", true);
+        history.set_dnd(true);
+        assert_replays(&mut history, &mut replica);
+
+        let oldest = history.entries().last().unwrap().seq;
+        assert!(history.remove(oldest));
+        assert_replays(&mut history, &mut replica);
+
+        history.clear();
+        assert_replays(&mut history, &mut replica);
+        assert_eq!(replica.len(), 0);
+    }
+
+    /// Takes the backlog as the writer does and replays it on `replica`.
+    fn drain(backlog: &mut Backlog, replica: &mut NotificationHistory) {
+        let (snapshot, changes, _) = backlog.take();
+        replay(replica, snapshot, changes);
+    }
+
+    #[test]
+    fn backlog_under_the_bound_keeps_every_change_in_order() {
+        let mut store = NotificationHistory::new(4);
+        store.enable_journal();
+        let mut replica = store.replica();
+        let mut backlog = Backlog::default();
+
+        store.record(view("mail", "a", NotificationUrgency::Normal), 1);
+        store.record(view("chat", "b", NotificationUrgency::Normal), 2);
+        store.set_app_muted("mail", true);
+        store.set_dnd(true);
+        let newest = store.entries().next().unwrap().seq;
+        assert!(store.replace(newest, view("chat", "b2", NotificationUrgency::Critical), 5));
+        assert!(backlog.hand_over(&mut store));
+        assert!(backlog.snapshot.is_none(), "no collapse under the bound");
+        assert_eq!(backlog.changes.len(), 5);
+
+        drain(&mut backlog, &mut replica);
+        assert_eq!(replica.encode(), store.encode());
+        assert!(
+            !backlog.hand_over(&mut store),
+            "an empty journal queues nothing"
+        );
+    }
+
+    #[test]
+    fn stalled_backlog_collapses_and_replays_removals_and_clears_exactly() {
+        let mut store = NotificationHistory::new(8);
+        store.enable_journal();
+        let mut replica = store.replica();
+        let mut backlog = Backlog::default();
+
+        // The writer is stalled: batches keep arriving and none is taken.
+        for index in 0..(MAX_QUEUED_CHANGES as u64 + 100) {
+            store.record(
+                view("mail", &format!("m{index}"), NotificationUrgency::Normal),
+                index,
+            );
+            if index % 10 == 9 {
+                backlog.hand_over(&mut store);
+            }
+            assert!(backlog.changes.len() <= MAX_QUEUED_CHANGES);
+        }
+        assert!(backlog.snapshot.is_some(), "the backlog collapsed");
+
+        let oldest = store.entries().last().unwrap().seq;
+        assert!(store.remove(oldest));
+        backlog.hand_over(&mut store);
+        store.clear();
+        store.record(
+            view("chat", "after-clear", NotificationUrgency::Normal),
+            1_000,
+        );
+        backlog.hand_over(&mut store);
+
+        drain(&mut backlog, &mut replica);
+        assert_eq!(replica.encode(), store.encode());
+        assert_eq!(replica.len(), 1, "the clear reaches the replica");
+        assert!(backlog.snapshot.is_none() && backlog.changes.is_empty());
+    }
+
+    #[test]
+    fn muted_source_entries_are_still_queued_and_replayed() {
+        let mut store = NotificationHistory::new(4);
+        store.enable_journal();
+        let mut replica = store.replica();
+        let mut backlog = Backlog::default();
+
+        store.set_app_muted("spam", true);
+        store.record(view("spam", "buy now", NotificationUrgency::Critical), 1);
+        backlog.hand_over(&mut store);
+        drain(&mut backlog, &mut replica);
+
+        assert_eq!(replica.len(), 1, "a muted source keeps its history");
+        assert!(replica.is_app_muted("spam"));
+        assert_eq!(replica.encode(), store.encode());
+    }
+
+    #[test]
+    fn replace_keeps_key_moves_to_newest_and_drops_old_text() {
+        let dir = test_dir("replace");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(8);
+        history.record(view("app", "old-secret", NotificationUrgency::Normal), 1);
+        history.record(view("app", "other", NotificationUrgency::Normal), 2);
+        history.save_file(&path).expect("save");
+
+        assert!(history.replace(1, view("app", "new", NotificationUrgency::Critical), 3));
+        assert!(!history.replace(9, view("app", "ghost", NotificationUrgency::Normal), 4));
+        assert_eq!(history.len(), 2, "replace never adds or drops a row");
+        let newest = history.entries().next().unwrap();
+        assert_eq!((newest.seq, newest.view.summary.as_str()), (1, "new"));
+        assert_eq!(newest.received_at_ms, 3);
+
+        history.save_file(&path).expect("save replacement");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            !text.contains("old-secret"),
+            "replaced text leaves the file"
+        );
+        let loaded = NotificationHistory::load_file(&path, 8);
+        let summaries: Vec<&str> = loaded
+            .entries()
+            .map(|entry| entry.view.summary.as_str())
+            .collect();
+        assert_eq!(summaries, ["new", "other"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_keeps_the_text_budget() {
+        let mut history = NotificationHistory::new(1000);
+        for index in 0..200u64 {
+            history.record(
+                view("app", &"x".repeat(2000), NotificationUrgency::Normal),
+                index,
+            );
+        }
+        let before = history.len();
+        let newest = history.entries().next().unwrap().seq;
+        let summary = "y".repeat(MAX_PERSISTED_TEXT_CHARS);
+        let grown = NotificationView {
+            body: "z".repeat(MAX_PERSISTED_TEXT_CHARS),
+            ..view("app", &summary, NotificationUrgency::Normal)
+        };
+        assert!(history.replace(newest, grown, 999));
+        assert!(history.text_bytes() <= MAX_HISTORY_TEXT_BYTES);
+        assert!(history.len() < before, "the oldest entries make room");
+        assert_eq!(
+            history.entries().next().unwrap().view.summary.len(),
+            MAX_PERSISTED_TEXT_CHARS
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_applies_inserts_by_appending_in_place() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = test_dir("writer-append");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(8);
+        history.record(view("app", "first", NotificationUrgency::Normal), 1);
+        history.save_file(&path).expect("baseline save");
+        let inode = std::fs::metadata(&path).expect("metadata").ino();
+
+        history.enable_journal();
+        let writer = spawn_writer(&path, history.replica());
+        history.record(view("app", "second", NotificationUrgency::Normal), 2);
+        history.record(view("app", "third", NotificationUrgency::Normal), 3);
+        writer.submit(&mut history);
+        writer.finish(Duration::from_secs(5));
+
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata").ino(),
+            inode,
+            "entry-only changes append to the existing file"
+        );
+        let loaded = NotificationHistory::load_file(&path, 8);
+        assert_eq!(loaded.encode(), history.encode());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_rewrites_so_removed_and_cleared_text_leaves_the_file() {
+        let dir = test_dir("writer-remove");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(8);
+        history.record(view("app", "gone-secret", NotificationUrgency::Normal), 1);
+        history.record(view("app", "kept", NotificationUrgency::Normal), 2);
+        history.save_file(&path).expect("baseline save");
+
+        history.enable_journal();
+        let writer = spawn_writer(&path, history.replica());
+        history.record(view("app", "later", NotificationUrgency::Normal), 3);
+        let oldest = history.entries().last().unwrap().seq;
+        assert!(history.remove(oldest));
+        writer.submit(&mut history);
+        writer.finish(Duration::from_secs(5));
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            !text.contains("gone-secret"),
+            "removed text must leave the file"
+        );
+        assert_eq!(
+            NotificationHistory::load_file(&path, 8).encode(),
+            history.encode()
+        );
+
+        let cleared_path = dir.join("cleared.tsv");
+        let mut cleared = NotificationHistory::new(8);
+        cleared.record(view("app", "wiped-secret", NotificationUrgency::Normal), 1);
+        cleared.save_file(&cleared_path).expect("save");
+        cleared.enable_journal();
+        let writer = spawn_writer(&cleared_path, cleared.replica());
+        cleared.clear();
+        writer.submit(&mut cleared);
+        writer.finish(Duration::from_secs(5));
+        let text = std::fs::read_to_string(&cleared_path).expect("read");
+        assert!(
+            !text.contains("wiped-secret"),
+            "cleared text must leave the file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_evicted_before_its_save_does_not_resurrect_older_entries() {
+        let dir = test_dir("evicted-unsaved");
+        let path = dir.join("history.tsv");
+        let mut history = NotificationHistory::new(1000);
+        history.record(view("a", "", NotificationUrgency::Normal), 1);
+        history.save_file(&path).expect("baseline save");
+
+        // Each big entry persists 4097 bytes. The 64th pushes the baseline and the first big entry
+        // out of the byte budget. Neither reaches the file, so an append would make the file's replay
+        // keep the baseline entry alive.
+        let big = NotificationView {
+            summary: "x".repeat(MAX_PERSISTED_TEXT_CHARS),
+            body: "y".repeat(MAX_PERSISTED_TEXT_CHARS),
+            ..view("a", "", NotificationUrgency::Normal)
+        };
+        for index in 0..64 {
+            history.record(big.clone(), 2 + index);
+        }
+        assert!(
+            history.entries().all(|entry| entry.seq != 1),
+            "baseline entry is evicted"
+        );
+        history.save_file(&path).expect("save after eviction");
+        assert_eq!(
+            NotificationHistory::load_file(&path, 1000).encode(),
+            history.encode()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1032,7 +1581,7 @@ mod tests {
         with_image.image = Some(crate::notifications::NotificationImage {
             width: 512,
             height: 512,
-            rgba: vec![0; 512 * 512 * 4],
+            rgba: vec![0; 512 * 512 * 4].into(),
         });
         history.record(with_image, 1);
         let kept = history.entries().next().expect("one entry");

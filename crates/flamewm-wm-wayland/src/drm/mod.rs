@@ -2980,7 +2980,7 @@ impl Drm {
             .map(|out| refresh_interval(&out.output));
         let _slow = slow_frame::begin(budget);
         // DPMS hook 5: queued power writes land before this paint's per-output gate reads the registry.
-        outputs::commit_power(self, state);
+        outputs::commit_power(self, state, None);
         // A live shell scale change edits the outputs in place; re-place them and rebuild the layout
         // before this paint reads the pointer rows, output rects or the scale table.
         if outputs::layout_scales_stale(self, state) {
@@ -3328,21 +3328,31 @@ impl Drm {
         // all-output wake.
         let mut callbacks = Vec::with_capacity(self.surfaces.len());
         // One entry per surface: true while that output is off or its power change is in flight. Every
-        // full-scene wake below reads it, so a DPMS-off CRTC is never woken, drawn or answered.
+        // full-scene wake below reads it, so a DPMS-off CRTC is never woken, drawn or answered, except
+        // for a lock wake held in `outputs::commit_power`: its cover is drawn before the panel lights up.
         let mut asleep = Vec::with_capacity(self.surfaces.len());
+        let mut lock_wake_drawn = false;
         for out in &mut self.surfaces {
             // DPMS gate: an output that is off, or whose power change is in flight, paints nothing and
             // answers no callback until the wake lands. Its stale dirty flag is cleared so draw_pass cannot
             // draw it either. A never-registered output is not gated (`applied_mode` is None), so a missing
             // registration cannot freeze a screen. `callbacks` must still get one entry per surface.
             let out_name = out.output.name();
-            let powered_off = state.output_power.applied_mode(&out_name).is_some()
+            let lock_held = outputs::lock_wake_held(state, &out_name);
+            let powered_off = !lock_held
+                && state.output_power.applied_mode(&out_name).is_some()
                 && !state.output_power.frame_allowed(&out_name);
             asleep.push(powered_off);
             if powered_off {
                 out.frames.dirty = false;
                 callbacks.push(false);
                 continue;
+            }
+            if lock_held {
+                // The scanout still shows the desktop the output went dark with: repaint all of it.
+                out.frames.dirty = true;
+                out.cursor_snapshot = None;
+                lock_wake_drawn = true;
             }
             // The first frame after a wake repaints the whole output: its scanout contents are stale.
             if state.output_power.take_full_damage(&out_name) {
@@ -3404,6 +3414,10 @@ impl Drm {
             // An output that stays asleep keeps its windows' callbacks: `answer` below only names
             // the woken outputs, so their callbacks wait for their own pass, which `owed` ensures.
             callbacks.push(callback_owes_paint(wake_scoped, affected, owed));
+        }
+        if lock_wake_drawn {
+            // A held lock wake needs the whole scene, not a cursor-only plane update, to put the cover on its scanout.
+            scene_dirty = true;
         }
         // Only `Draw` is a reason to build elements: a `Deferred` output has a frame in flight and
         // is planned again by its vblank, and an `Idle` one has nothing to do.
@@ -3471,9 +3485,11 @@ impl Drm {
         }
         // The snap ring is judged by the outputs it covers now. Motion just moved it, so an output it newly
         // reaches was not woken by the scoped decision above: the next paint wakes it, and this one asks for it.
+        // The ring is a cursor-slice overlay (appended below on every pass), so this is a cursor-only request:
+        // a full request would rebuild the whole scene and wake every output for a ring crossing.
         let snap_after = snap_outputs(state);
         if snap_after != snap_now {
-            state.request_redraw();
+            state.request_cursor_paint();
         }
 
         // A map, unmap, move or relayout under a still pointer changes its target with no motion to
@@ -3898,6 +3914,11 @@ impl Drm {
                     flamewm_api::diag_eprintln!("flamewm-wayland: device reset failed: {error}");
                 }
             }
+        }
+
+        if lock_wake_drawn {
+            // The lock cover is queued on each held output (or drawing failed): its power-on may land now.
+            outputs::commit_power(self, state, Some(queued_this_pass.as_slice()));
         }
 
         // Steady-state pageflip watchdog: each flip queued after the first presented frame gets one stall
@@ -4997,7 +5018,7 @@ impl Drm {
                 // Paint runs only from vblank, and an output that is off has none: commit a queued DPMS
                 // wake here, or it waits until some other output paints.
                 if state.output_power.has_pending() {
-                    outputs::commit_power(&mut input_drm.borrow_mut(), state);
+                    outputs::commit_power(&mut input_drm.borrow_mut(), state, None);
                 }
                 slow_frame::note_dispatch("input", started.elapsed());
             })

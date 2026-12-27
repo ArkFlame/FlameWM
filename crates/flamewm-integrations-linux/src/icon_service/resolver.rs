@@ -5,9 +5,12 @@
 //! so every public `crate::icon_service::*` path stays unchanged. No behavior
 //! or pixel changes: bodies are moved verbatim.
 
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::sync::mpsc::TryRecvError;
+use std::time::Instant;
 
 use super::*;
+use crate::icon_theme::IndexWatcher;
 
 /// Spawns one service thread. A failed spawn is logged and yields `None` instead of panicking.
 pub(super) fn spawn_background(
@@ -169,26 +172,31 @@ struct RebuildState {
     ready: Mutex<Option<Arc<IconLookupIndex>>>,
 }
 
-/// Off-thread theme watch and rebuild owner.
-///
-/// [`IconLookupIndex::needs_rebuild`] stats the watch set and, on change, does
-/// a full index build (directory walks). That work runs on one dedicated
-/// thread here; callers only submit the current index and poll for the
-/// result, so no UI or caller thread blocks on it. At most one check is in
-/// flight; a finished result is held until polled. The thread exits and is
-/// joined when the rebuilder is dropped.
-/// Work for the rebuild thread: a throttled watch check of `current`, or a full build of
-/// `current`'s search roots under an explicit theme chain.
+/// Work for the rebuild thread.
 enum ThemeJob {
+    /// Watch check of `current`: arms the watch on it, and rebuilds when its directories changed.
     Watch(Arc<IconLookupIndex>),
+    /// Full build of `current`'s roots under an explicit theme chain.
     Theme {
         current: Arc<IconLookupIndex>,
         theme_names: Vec<String>,
     },
+    /// Watch `index` from now on. Produces no result and is not gated by `in_flight`.
+    Adopt(Arc<IconLookupIndex>),
 }
 
+/// Off-thread theme watch and rebuild owner.
+///
+/// Changes are found by an inotify watch on the newest index's directories, or by a stat check
+/// when that watch is unavailable. The rebuild thread blocks until a job, a directory event, or a
+/// due check; it never wakes on a fixed timer. The full index build runs on that thread; callers
+/// only submit jobs and poll for the result, so no UI or caller thread blocks on it. At most one
+/// check is in flight; a finished result is held until polled. The thread exits and is joined
+/// when the rebuilder is dropped.
 pub struct ThemeRebuilder {
     tx: Option<mpsc::Sender<ThemeJob>>,
+    /// Writer end of the job wake pipe; one byte per queued job wakes the thread's poll.
+    job_wake: Option<UnixStream>,
     state: Arc<RebuildState>,
     handle: Option<JoinHandle<()>>,
 }
@@ -204,22 +212,48 @@ impl ThemeRebuilder {
     /// `wake`, the owner's reactor wake pipe, so an idle event loop picks it up.
     #[must_use]
     pub fn with_wake(wake: Option<Arc<Mutex<UnixStream>>>) -> Self {
+        Self::with_notify(wake, None)
+    }
+
+    /// Like [`ThemeRebuilder::with_wake`], and also calls `hook` on the rebuild thread after each
+    /// published result. The hook must not block.
+    #[must_use]
+    pub fn with_notify(
+        wake: Option<Arc<Mutex<UnixStream>>>,
+        hook: Option<Box<dyn Fn() + Send>>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<ThemeJob>();
         let state = Arc::new(RebuildState {
             in_flight: AtomicBool::new(false),
             ready: Mutex::new(None),
         });
         let thread_state = Arc::clone(&state);
-        let handle = spawn_background(
-            thread::Builder::new().name("icon-theme-rebuild".to_owned()),
-            move || {
-                background::lower_current_thread();
-                rebuild_loop(&rx, &thread_state, wake.as_ref());
-            },
-        );
-        // No thread means no sender: `request` then reports that no check was queued.
+        let (job_reader, job_wake) = match job_pipe() {
+            Ok((reader, writer)) => (Some(reader), Some(writer)),
+            Err(err) => {
+                eprintln!("icon service: rebuild wake pipe unavailable: {err}");
+                (None, None)
+            }
+        };
+        let handle = job_reader.and_then(|job_reader| {
+            spawn_background(
+                thread::Builder::new().name("icon-theme-rebuild".to_owned()),
+                move || {
+                    background::lower_current_thread();
+                    rebuild_loop(
+                        &rx,
+                        job_reader,
+                        &thread_state,
+                        wake.as_ref(),
+                        hook.as_deref(),
+                    );
+                },
+            )
+        });
+        // No thread means no sender: `submit` then reports that no job was queued.
         Self {
             tx: handle.as_ref().map(|_| tx),
+            job_wake,
             state,
             handle,
         }
@@ -230,6 +264,19 @@ impl ThemeRebuilder {
     /// unpolled result is waiting.
     pub fn request(&self, current: Arc<IconLookupIndex>) -> bool {
         self.submit(ThemeJob::Watch(current))
+    }
+
+    /// Makes `index` the watched snapshot, so later directory changes rebuild it. Non-blocking;
+    /// call it whenever the shared index changes. Returns `false` if the thread is gone.
+    pub fn adopt(&self, index: Arc<IconLookupIndex>) -> bool {
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        if tx.send(ThemeJob::Adopt(index)).is_err() {
+            return false;
+        }
+        self.nudge();
+        true
     }
 
     /// Queues a full build of `current`'s roots under `theme_names`. Same gating as
@@ -253,7 +300,15 @@ impl ThemeRebuilder {
             self.state.in_flight.store(false, Ordering::Release);
             return false;
         }
+        self.nudge();
         true
+    }
+
+    /// Wakes the rebuild thread's poll. Best effort: a full pipe already holds a pending wake.
+    fn nudge(&self) {
+        if let Some(wake) = &self.job_wake {
+            let _ = (&*wake).write(&[1]);
+        }
     }
 
     /// Takes the finished replacement index, if any. Never blocks on the
@@ -278,44 +333,100 @@ impl Default for ThemeRebuilder {
 
 impl Drop for ThemeRebuilder {
     fn drop(&mut self) {
-        // Closing the sender ends the thread's `recv` loop.
+        // Dropping the sender and the wake writer ends the thread: `try_recv` reports
+        // disconnect, and the poll reports hang-up.
         self.tx.take();
+        self.job_wake.take();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
+/// Nonblocking wake pipe: the reader is polled by the rebuild thread, and the writer is nudged
+/// once per queued job.
+fn job_pipe() -> io::Result<(UnixStream, UnixStream)> {
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    writer.set_nonblocking(true)?;
+    Ok((reader, writer))
+}
+
+fn drain_wake(reader: &mut UnixStream) {
+    let mut sink = [0u8; 64];
+    while let Ok(read) = reader.read(&mut sink)
+        && read > 0
+    {}
+}
+
 fn rebuild_loop(
     rx: &Receiver<ThemeJob>,
+    mut job_reader: UnixStream,
     state: &RebuildState,
     wake: Option<&Arc<Mutex<UnixStream>>>,
+    hook: Option<&(dyn Fn() + Send)>,
 ) {
-    while let Ok(job) = rx.recv() {
-        let next = match job {
-            // Throttled (5s) stat; a full build only when watched mtimes changed.
-            ThemeJob::Watch(current) => current.needs_rebuild(),
-            ThemeJob::Theme {
-                current,
-                theme_names,
-            } => Some(IconLookupIndex::build(
-                &theme_names,
-                &current.data_dirs,
-                current.generation.saturating_add(1),
-            )),
-        };
-        if let Some(next) = next {
-            if let Ok(mut slot) = state.ready.lock() {
-                *slot = Some(Arc::new(next));
+    let mut watcher = IndexWatcher::default();
+    loop {
+        watcher.wait(&job_reader, Instant::now());
+        drain_wake(&mut job_reader);
+        loop {
+            let job = match rx.try_recv() {
+                Ok(job) => job,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            };
+            let now = Instant::now();
+            let (next, gated) = match job {
+                ThemeJob::Adopt(index) => {
+                    watcher.adopt(index, now);
+                    (None, false)
+                }
+                ThemeJob::Watch(current) => (watcher.check(&current, now), true),
+                ThemeJob::Theme {
+                    current,
+                    theme_names,
+                } => {
+                    let index = Arc::new(IconLookupIndex::build(
+                        &theme_names,
+                        &current.data_dirs,
+                        current.generation.saturating_add(1),
+                    ));
+                    watcher.adopt(Arc::clone(&index), now);
+                    (Some(index), true)
+                }
+            };
+            if let Some(next) = next {
+                publish(state, next, wake, hook);
             }
-            if let Some(wake) = wake
-                && let Ok(mut stream) = wake.lock()
-            {
-                let _ = stream.write_all(&[1]);
+            // Cleared after publishing so `is_idle` implies the result is visible.
+            if gated {
+                state.in_flight.store(false, Ordering::Release);
             }
         }
-        // Cleared after publishing so `is_idle` implies the result is visible.
-        state.in_flight.store(false, Ordering::Release);
+        if let Some(next) = watcher.tick(Instant::now()) {
+            publish(state, next, wake, hook);
+        }
+    }
+}
+
+/// Makes `next` the ready result, then runs the hook and the reactor wake.
+fn publish(
+    state: &RebuildState,
+    next: Arc<IconLookupIndex>,
+    wake: Option<&Arc<Mutex<UnixStream>>>,
+    hook: Option<&(dyn Fn() + Send)>,
+) {
+    if let Ok(mut slot) = state.ready.lock() {
+        *slot = Some(next);
+    }
+    if let Some(hook) = hook {
+        hook();
+    }
+    if let Some(wake) = wake
+        && let Ok(mut stream) = wake.lock()
+    {
+        let _ = stream.write_all(&[1]);
     }
 }
 

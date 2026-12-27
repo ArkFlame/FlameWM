@@ -8,11 +8,15 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use flamewm_desktop_core::file_actions::rename_entry_no_replace;
 use flamewm_desktop_core::model::TEMP_CONVERT_PREFIX;
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, kill_process_group as kill_group, waitid,
+};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CONVERSIONS: AtomicUsize = AtomicUsize::new(0);
@@ -25,6 +29,11 @@ const MAX_DOCUMENT_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 const MEDIA_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Largest `tar -tv` / `zipinfo -l` listing read before an archive is refused (about 100k entries).
 const LISTING_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// How long a listing reader may take to finish after its tool exits. Longer means a descendant
+/// that escaped the process group still holds the pipe open.
+const LISTING_PIPE_GRACE: Duration = Duration::from_secs(1);
+/// Longest wait for a child that was sent `SIGKILL`. Past it the child is abandoned, never waited on.
+const KILL_REAP_LIMIT: Duration = Duration::from_secs(2);
 /// First and largest wait between two `try_wait` checks of a converter child.
 const CONVERTER_POLL_FIRST: Duration = Duration::from_millis(5);
 const CONVERTER_POLL_MAX: Duration = Duration::from_millis(200);
@@ -105,6 +114,9 @@ fn available_program(program: &str) -> Option<PathBuf> {
     // so holding the cache mutex across it would block every other provider query.
     let found = path_env.as_deref().and_then(|paths| {
         std::env::split_paths(paths)
+            // A relative PATH entry (an empty one counts) resolves against the working directory,
+            // where an untrusted file of the same name may sit. Only absolute entries are searched.
+            .filter(|directory| directory.is_absolute())
             .map(|directory| directory.join(program))
             .find(|candidate| {
                 candidate.metadata().is_ok_and(|metadata| {
@@ -146,30 +158,48 @@ pub fn active_conversions() -> usize {
     ACTIVE_CONVERSIONS.load(Ordering::Acquire)
 }
 
+/// `SIGKILL` for every member of the process group that `child` leads (safe rustix call, no
+/// external `kill` binary). A group with no members left answers with an error, which is ignored.
+/// Only call this while `child` is unreaped: its pid, which is the group id, stays reserved until
+/// then, so the signal cannot reach a group that a reused pid happens to lead.
+fn kill_process_group(child: &std::process::Child) {
+    let _ = kill_group(Pid::from_child(child), Signal::KILL);
+}
+
 /// Kills a converter and every descendant in its process group. External
 /// delegates (`ImageMagick` -> `gs`, ffmpeg) survive a direct child kill, so the
-/// group is signalled through the external `kill` binary without libc/unsafe.
+/// whole group is signalled.
 fn terminate_converter(child: &mut std::process::Child) {
-    let pgid = child.id();
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pgid}")])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    kill_process_group(child);
     let _ = child.kill();
+}
+
+/// Reaps a child that was just sent `SIGKILL`. The wait is bounded by [`KILL_REAP_LIMIT`]: a child
+/// stuck in uninterruptible sleep is abandoned rather than hanging the worker thread.
+fn reap_killed(child: &mut std::process::Child) {
+    let deadline = Instant::now() + KILL_REAP_LIMIT;
+    loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < deadline => thread::sleep(CONVERTER_POLL_FIRST),
+            // Reaped, failed, or still alive at the limit: the caller returns the error either way.
+            _ => return,
+        }
+    }
 }
 
 fn wait_for_converter_with_timeout(
     mut command: Command,
     timeout: Duration,
 ) -> Result<ExitStatus, String> {
-    // Each converter leads its own process group so a timeout kills delegates too.
-    command.process_group(0);
+    // Each converter leads its own process group so a timeout kills delegates too. Converters never
+    // read the terminal: a stdin prompt (for example from zip) must see end of input, not hang.
+    command.process_group(0).stdin(std::process::Stdio::null());
+    // Read before the spawn: a cancel that lands between spawn and wait must still stop this child.
+    let epoch = CANCEL_EPOCH.load(Ordering::Acquire);
     let mut child = command
         .spawn()
         .map_err(|err| format!("run ImageMagick: {err}"))?;
-    wait_child_with_timeout(&mut child, timeout)
+    wait_child_with_timeout(&mut child, timeout, epoch)
 }
 
 /// Runs a listing tool under the same group, cancel and timeout rules as converters and
@@ -180,29 +210,25 @@ pub(super) fn output_with_timeout(
 ) -> Result<(ExitStatus, Vec<u8>), String> {
     command
         .process_group(0)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
+    let epoch = CANCEL_EPOCH.load(Ordering::Acquire);
     let mut child = command
         .spawn()
         .map_err(|err| format!("list archive: {err}"))?;
     let stdout = child.stdout.take().ok_or("archive listing has no stdout")?;
-    let reader = thread::spawn(move || -> std::io::Result<Vec<u8>> {
-        let mut stdout = stdout;
-        let mut buffer = Vec::new();
-        // One byte past the cap tells an oversized listing apart from an exact fit.
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(&mut stdout, LISTING_MAX_BYTES + 1),
-            &mut buffer,
-        )?;
-        // Keep draining past the cap: a child blocked on a full pipe would otherwise
-        // only be reaped at the full timeout instead of exiting at once.
-        std::io::copy(&mut stdout, &mut std::io::sink())?;
-        Ok(buffer)
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        // The caller may already have given up; a send to a dropped receiver is harmless.
+        let _ = sender.send(read_listing(stdout));
     });
-    let status = wait_child_with_timeout(&mut child, timeout)?;
-    let buffer = reader
-        .join()
-        .map_err(|_| "archive listing reader panicked".to_owned())?
+    let status = wait_child_with_timeout(&mut child, timeout, epoch)?;
+    // A descendant that escaped the process group can keep the pipe open after the tool exits, so
+    // the wait for the reader is bounded too. The reader thread is left to end with the pipe.
+    let buffer = receiver
+        .recv_timeout(LISTING_PIPE_GRACE)
+        .map_err(|_| "archive listing did not finish reading".to_owned())?
         .map_err(|err| format!("read archive listing: {err}"))?;
     if u64::try_from(buffer.len()).unwrap_or(u64::MAX) > LISTING_MAX_BYTES {
         return Err("archive listing is too large: refused".to_owned());
@@ -210,26 +236,59 @@ pub(super) fn output_with_timeout(
     Ok((status, buffer))
 }
 
+/// Reads a listing pipe to its end. Keeps one byte past [`LISTING_MAX_BYTES`] so an oversized
+/// listing is told apart from an exact fit, and keeps draining past the cap so a child blocked on a
+/// full pipe exits at once instead of only at the timeout.
+fn read_listing(mut stdout: std::process::ChildStdout) -> std::io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut stdout, LISTING_MAX_BYTES + 1),
+        &mut buffer,
+    )?;
+    std::io::copy(&mut stdout, &mut std::io::sink())?;
+    Ok(buffer)
+}
+
+/// Checks a converter that leads its own process group, reaping it only after the group is signalled.
+/// `waitid` with `WNOWAIT` reports an exit without reaping, so the zombie keeps its pid (the group
+/// id) reserved. The group is then `SIGKILL`ed, and only then is the leader reaped. `Ok(None)` while
+/// the child still runs; the poll never blocks.
+fn poll_group_leader(child: &mut std::process::Child) -> std::io::Result<Option<ExitStatus>> {
+    let exited = waitid(
+        WaitId::Pid(Pid::from_child(child)),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    )
+    .map_err(std::io::Error::from)?;
+    if exited.is_none() {
+        return Ok(None);
+    }
+    kill_process_group(child);
+    child.try_wait()
+}
+
+/// Waits for a converter that leads its own process group. `epoch` is the cancel epoch read before
+/// the spawn; a later [`cancel_conversions`] makes this child stop. A normal exit still signals the
+/// group, so a delegate the converter left running cannot outlive it and keep a pipe open.
 fn wait_child_with_timeout(
     child: &mut std::process::Child,
     timeout: Duration,
+    epoch: u64,
 ) -> Result<ExitStatus, String> {
     let started = Instant::now();
-    let epoch = CANCEL_EPOCH.load(Ordering::Acquire);
     // Short first waits keep a quick tool's latency low; the wait doubles to a cap so a
     // 30-minute transcode wakes about five times a second instead of twenty.
     let mut wait = CONVERTER_POLL_FIRST;
     loop {
-        match child.try_wait() {
+        match poll_group_leader(child) {
             Ok(Some(status)) => return Ok(status),
             Ok(None) if CANCEL_EPOCH.load(Ordering::Acquire) != epoch => {
                 terminate_converter(child);
-                let _ = child.wait();
+                reap_killed(child);
                 return Err("conversion cancelled".to_owned());
             }
             Ok(None) if started.elapsed() >= timeout => {
                 terminate_converter(child);
-                let _ = child.wait();
+                reap_killed(child);
                 return Err("image conversion timed out".to_owned());
             }
             Ok(None) => {
@@ -238,7 +297,7 @@ fn wait_child_with_timeout(
             }
             Err(err) => {
                 terminate_converter(child);
-                let _ = child.wait();
+                reap_killed(child);
                 return Err(format!("wait for ImageMagick: {err}"));
             }
         }
@@ -327,16 +386,37 @@ fn source_argument(source: &Path, format: &str) -> OsString {
 
 fn destination(source: &Path, format: &str, attempt: u32) -> Result<PathBuf, String> {
     let parent = source.parent().ok_or("source has no parent directory")?;
-    let stem = source
+    // The stem stays bytes: a lossy copy would publish under a different name than the source's.
+    let mut name = source
         .file_stem()
         .ok_or("source has no file stem")?
-        .to_string_lossy();
-    let name = if attempt == 0 {
-        format!("{stem}.{format}")
+        .to_os_string();
+    if attempt == 0 {
+        name.push(format!(".{format}"));
     } else {
-        format!("{stem} (converted {}).{format}", attempt + 1)
-    };
+        name.push(format!(" (converted {}).{format}", attempt + 1));
+    }
     Ok(parent.join(name))
+}
+
+/// Publishes `temp` under the first candidate name that is free. A symlink counts as taken, and an
+/// existing entry is never replaced. `candidate` maps an attempt number to its target name.
+fn publish_no_replace(
+    temp: &Path,
+    candidate: impl Fn(u32) -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    for attempt in 0..1000 {
+        let dest = candidate(attempt)?;
+        if fs::symlink_metadata(&dest).is_ok() {
+            continue;
+        }
+        match rename_entry_no_replace(temp, &dest) {
+            Ok(()) => return Ok(dest),
+            Err(_) if fs::symlink_metadata(&dest).is_ok() => {}
+            Err(err) => return Err(format!("publish output: {err:?}")),
+        }
+    }
+    Err("too many files with this converted name".to_owned())
 }
 
 /// The UI may show a non-authoritative prediction in this location until
@@ -381,21 +461,7 @@ pub fn convert_image(source: &Path, format: &str) -> Result<PathBuf, String> {
         available_converter().ok_or("ImageMagick missing: install the 'imagemagick' package")?;
     let _slot = ConversionSlot::acquire()?;
     let directory = source.parent().ok_or("source has no parent directory")?;
-    let mut reserved = None;
-    for _ in 0..64 {
-        let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{TEMP_CONVERT_PREFIX}{}-{seq}.{format}", std::process::id());
-        let temp = directory.join(name);
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(_) => {
-                reserved = Some(temp);
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(format!("create temporary conversion file: {err}")),
-        }
-    }
-    let temp = reserved.ok_or("no unique temporary conversion path")?;
+    let temp = reserve_temporary(directory, format)?;
     let result = (|| {
         let mut cmd = Command::new(executable);
         cmd.args([
@@ -426,22 +492,7 @@ pub fn convert_image(source: &Path, format: &str) -> Result<PathBuf, String> {
         {
             return Err("converter produced an empty image".into());
         }
-        for attempt in 0..1000 {
-            let dest = destination(source, format, attempt)?;
-            if fs::symlink_metadata(&dest).is_ok() {
-                continue;
-            }
-            match rename_entry_no_replace(&temp, &dest) {
-                Ok(()) => return Ok(dest),
-                Err(err) => {
-                    if fs::symlink_metadata(&dest).is_ok() {
-                        continue;
-                    }
-                    return Err(format!("publish conversion: {err:?}"));
-                }
-            }
-        }
-        Err("too many files with this converted name".into())
+        publish_no_replace(&temp, |attempt| destination(source, format, attempt))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -458,6 +509,11 @@ pub use tools::*;
 /// bounded `ImageMagick` provider; document formats use bounded external providers.
 /// The caller must run this off the UI thread.
 pub fn convert_file(source: &Path, format: &str) -> Result<PathBuf, String> {
+    // Checked first: every provider receives this path. Only an absolute path cannot be read as an
+    // option (`-x.pdf`) or resolved against another working directory than the temporary output.
+    if !source.is_absolute() {
+        return Err("conversion source must be an absolute path".to_owned());
+    }
     if image_source(source) {
         return convert_image(source, format);
     }
@@ -501,23 +557,7 @@ pub fn convert_file(source: &Path, format: &str) -> Result<PathBuf, String> {
         })?)
     };
     let directory = source.parent().ok_or("conversion source has no parent")?;
-    let mut reserved = None;
-    for _ in 0..64 {
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temp = directory.join(format!(
-            "{TEMP_CONVERT_PREFIX}{}-{sequence}.{format}",
-            std::process::id()
-        ));
-        match OpenOptions::new().create_new(true).write(true).open(&temp) {
-            Ok(_) => {
-                reserved = Some(temp);
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(format!("create conversion temporary output: {err}")),
-        }
-    }
-    let temp = reserved.ok_or("no unique conversion temporary output")?;
+    let temp = reserve_temporary(directory, format)?;
     let result = (|| {
         if source_ext == "txt" && format == "md" {
             fs::copy(source, &temp).map_err(|error| format!("copy text to Markdown: {error}"))?;
@@ -562,18 +602,7 @@ pub fn convert_file(source: &Path, format: &str) -> Result<PathBuf, String> {
         {
             return Err("converter returned an empty document".to_owned());
         }
-        for attempt in 0..1000 {
-            let dest = destination(source, format, attempt)?;
-            if fs::symlink_metadata(&dest).is_ok() {
-                continue;
-            }
-            match rename_entry_no_replace(&temp, &dest) {
-                Ok(()) => return Ok(dest),
-                Err(_) if fs::symlink_metadata(&dest).is_ok() => {}
-                Err(err) => return Err(format!("publish converted document: {err:?}")),
-            }
-        }
-        Err("too many files with this converted name".to_owned())
+        publish_no_replace(&temp, |attempt| destination(source, format, attempt))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);

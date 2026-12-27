@@ -395,7 +395,7 @@ impl Dispatcher {
                     applications: host.search_applications(""),
                     session: host.session_capabilities(),
                     displays,
-                    system: host.system_snapshot().clone(),
+                    system: host.system_snapshot(),
                 })
             }
             ControlRequest::GetWindows => {
@@ -550,7 +550,7 @@ impl Dispatcher {
                 ControlResponse::SessionCapabilities(host.session_capabilities())
             }
             ControlRequest::SessionAction(action) => unit(host.session_action(action))?,
-            ControlRequest::GetSystem => ControlResponse::System(host.system_snapshot().clone()),
+            ControlRequest::GetSystem => ControlResponse::System(host.system_snapshot()),
             ControlRequest::SystemAction {
                 action,
                 expected_revision,

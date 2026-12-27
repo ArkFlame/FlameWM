@@ -105,12 +105,15 @@ impl MouseWorkspaceCooldowns {
     }
 }
 
-/// A dwell in progress: `client` has held the pointer at `side` since `since`.
+/// A dwell in progress: `client` has held the pointer at `side` since `since`. `origin` is the
+/// pointer position where the dwell began, when the caller reports positions (see
+/// [`drag_edge_ready_at`]); `None` when it does not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EdgeDragPending<C> {
     pub client: C,
     pub side: DragEdge,
     pub since: Instant,
+    pub origin: Option<(i32, i32)>,
 }
 
 /// The outer edge of `area` that holds `(x, y)`, if any. At a corner the nearer edge wins; a
@@ -230,7 +233,7 @@ fn contains(area: Area, x: i32, y: i32) -> bool {
 }
 
 /// Whether another output holds the pixel just outside `area` on `side`, beside `(x, y)`.
-fn continues_past(
+pub(crate) fn continues_past(
     x: i32,
     y: i32,
     area: Area,
@@ -285,17 +288,42 @@ pub fn arrival_point(x: i32, y: i32, area: Area, side: DragEdge, frame_height: i
 }
 
 /// Dwell step: `previous` carries the pending edge for `client`. Returns the new state and whether
-/// the dwell has completed. Changing client or edge, or moving farther than
-/// [`DRAG_EDGE_RESET_PX`] from the dwell start, restarts it.
+/// the dwell has completed. Changing client or edge restarts it. Positions are not reported here,
+/// so the [`DRAG_EDGE_RESET_PX`] distance rule does not apply; use [`drag_edge_ready_at`] for that.
 pub fn drag_edge_ready<C: Copy + PartialEq>(
     previous: Option<EdgeDragPending<C>>,
     client: C,
     side: DragEdge,
     now: Instant,
 ) -> (Option<EdgeDragPending<C>>, bool) {
+    dwell_step(previous, client, side, None, now)
+}
+
+/// [`drag_edge_ready`] with the pointer position. A pointer that ends up farther than
+/// [`DRAG_EDGE_RESET_PX`] from where the dwell began restarts it, as `KWin` does.
+pub fn drag_edge_ready_at<C: Copy + PartialEq>(
+    previous: Option<EdgeDragPending<C>>,
+    client: C,
+    side: DragEdge,
+    pointer: (i32, i32),
+    now: Instant,
+) -> (Option<EdgeDragPending<C>>, bool) {
+    dwell_step(previous, client, side, Some(pointer), now)
+}
+
+fn dwell_step<C: Copy + PartialEq>(
+    previous: Option<EdgeDragPending<C>>,
+    client: C,
+    side: DragEdge,
+    pointer: Option<(i32, i32)>,
+    now: Instant,
+) -> (Option<EdgeDragPending<C>>, bool) {
     if let Some(pending) = previous
         && pending.client == client
         && pending.side == side
+        && pointer
+            .zip(pending.origin)
+            .is_none_or(|(at, origin)| within_reset(at, origin))
     {
         return (
             Some(pending),
@@ -308,9 +336,18 @@ pub fn drag_edge_ready<C: Copy + PartialEq>(
             client,
             side,
             since: now,
+            origin: pointer,
         }),
         false,
     )
+}
+
+/// True while `at` is within [`DRAG_EDGE_RESET_PX`] of `origin` (Euclidean, inclusive).
+fn within_reset(at: (i32, i32), origin: (i32, i32)) -> bool {
+    let dx = i64::from(at.0) - i64::from(origin.0);
+    let dy = i64::from(at.1) - i64::from(origin.1);
+    let reset = i64::from(DRAG_EDGE_RESET_PX);
+    dx * dx + dy * dy <= reset * reset
 }
 
 /// Frame x for a window that arrives from a horizontal crossing. The grab keeps the titlebar grip
@@ -449,6 +486,68 @@ mod tests {
         // Moving to the left edge starts a fresh dwell.
         let (_, ready) = step(pending, DragEdge::Left, 80);
         assert!(!ready);
+    }
+
+    #[test]
+    fn dwell_restarts_when_the_pointer_wanders_beyond_the_reset_distance() {
+        let t0 = Instant::now();
+        let (pending, ready) = drag_edge_ready_at(None, 7u32, DragEdge::Right, (1919, 500), t0);
+        assert!(!ready);
+        // Within 30 px of the dwell start the dwell keeps running.
+        let (pending, _) = drag_edge_ready_at(pending, 7u32, DragEdge::Right, (1919, 530), t0);
+        let (pending, ready) = drag_edge_ready_at(
+            pending,
+            7u32,
+            DragEdge::Right,
+            (1919, 530),
+            t0 + Duration::from_millis(75),
+        );
+        assert!(
+            ready,
+            "exactly 30 px from the start is still inside the reset"
+        );
+        // Past 30 px (Euclidean) the dwell restarts at the new spot, even after 75 ms.
+        let (pending, ready) = drag_edge_ready_at(
+            pending,
+            7u32,
+            DragEdge::Right,
+            (1919, 531),
+            t0 + Duration::from_millis(150),
+        );
+        assert!(!ready);
+        assert_eq!(pending.and_then(|p| p.origin), Some((1919, 531)));
+        let (_, ready) = drag_edge_ready_at(
+            pending,
+            7u32,
+            DragEdge::Right,
+            (1919, 531),
+            t0 + Duration::from_millis(225),
+        );
+        assert!(ready);
+    }
+
+    #[test]
+    fn dwell_without_positions_is_not_reset_by_distance() {
+        let t0 = Instant::now();
+        let (pending, _) = drag_edge_ready(None, 7u32, DragEdge::Left, t0);
+        assert_eq!(pending.and_then(|p| p.origin), None);
+        let (_, ready) = drag_edge_ready(
+            pending,
+            7u32,
+            DragEdge::Left,
+            t0 + Duration::from_millis(75),
+        );
+        assert!(
+            ready,
+            "no position is reported, so nothing resets the dwell"
+        );
+    }
+
+    #[test]
+    fn reset_distance_is_euclidean_and_inclusive() {
+        assert!(within_reset((30, 0), (0, 0)));
+        assert!(!within_reset((22, 22), (0, 0)), "about 31 px diagonally");
+        assert!(within_reset((-21, -21), (0, 0)), "about 29.7 px diagonally");
     }
 
     #[test]

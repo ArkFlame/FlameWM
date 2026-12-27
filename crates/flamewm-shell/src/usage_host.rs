@@ -21,10 +21,10 @@ use crate::weather_host::spawn_worker;
 /// How often enabled providers are refetched while the shell runs.
 pub const USAGE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
-/// Cap for retrying a refresh whose snapshots were all failed or unconfigured. `CodexBar`'s
+/// Cap for retrying a provider whose last fetch failed. `CodexBar`'s
 /// `.vendor/CodexBar-main/Sources/CodexBarCore/Providers/Claude/ClaudeOAuth/ClaudeOAuthRefreshFailureGate.swift`
 /// uses the same pattern: a transient base delay that doubles up to a cap.
-pub const USAGE_BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
+pub const USAGE_BACKOFF_CAP: Duration = Duration::from_secs(60 * 60);
 
 /// Floor for the retry delay, so even a misconfigured zero interval cannot busy-poll.
 const USAGE_RETRY_MIN: Duration = Duration::from_secs(60);
@@ -39,8 +39,9 @@ pub const DEFAULT_PROVIDERS: [UsageProvider; 3] = [
 
 type UsageResult = Vec<ProviderSnapshot>;
 
-/// Cancellation shared by workers from one enabled session.
-#[derive(Clone, Default)]
+/// Cancellation for one worker run. Each fetch and each widget probe gets its own token: a
+/// cancelled probe reports "hidden", so a fetch must never cancel the probe's token.
+#[derive(Clone, Debug, Default)]
 pub struct UsageCancellation(Arc<AtomicBool>);
 
 impl UsageCancellation {
@@ -62,17 +63,30 @@ impl UsageCancellation {
     }
 }
 
+/// Failure schedule of one provider whose last fetch failed. A provider with no entry is healthy
+/// or unfetched and is requested on every interval.
+#[derive(Debug, Clone, Copy)]
+struct ProviderBackoff {
+    provider: UsageProvider,
+    /// Consecutive failed fetches of this provider; drives the bounded doubling delay.
+    failures: u8,
+    /// Earliest instant this provider may be requested again.
+    retry_at: Instant,
+}
+
 #[derive(Debug)]
 pub struct UsageHost {
     pub enabled: Vec<UsageProvider>,
     interval: Duration,
     pub snapshots: UsageResult,
     last_started: Option<Instant>,
-    /// Earliest instant another fetch may start after a failed/unconfigured result.
-    retry_at: Option<Instant>,
-    /// Consecutive unsuccessful refreshes; drives the bounded doubling delay.
-    failures: u8,
+    /// Failed providers waiting out their own backoff. Other providers are never held back by it.
+    backoff: Vec<ProviderBackoff>,
     inflight: Option<mpsc::Receiver<UsageResult>>,
+    /// Providers the in-flight fetch was asked for, so its outcome is recorded per provider.
+    inflight_providers: Vec<UsageProvider>,
+    /// Token of the in-flight fetch only. Kept apart from the widget probe's token.
+    inflight_cancel: UsageCancellation,
     /// False while the usage popup is closed: no fetch starts, no credentials are read, and no
     /// wake is scheduled. Results already in flight are still polled.
     needed: bool,
@@ -85,9 +99,10 @@ impl Default for UsageHost {
             interval: USAGE_REFRESH_INTERVAL,
             snapshots: Vec::new(),
             last_started: None,
-            retry_at: None,
-            failures: 0,
+            backoff: Vec::new(),
             inflight: None,
+            inflight_providers: Vec::new(),
+            inflight_cancel: UsageCancellation::default(),
             needed: true,
         }
     }
@@ -99,40 +114,61 @@ impl UsageHost {
         self.needed = needed;
     }
 
-    /// Discards data and replies from the previous enabled session.
+    /// Discards data, replies and the in-flight fetch of the previous enabled session.
     pub fn disable(&mut self) {
         self.set_needed(false);
         self.configure(Vec::new(), self.interval);
+        self.drop_inflight();
         self.snapshots.clear();
     }
 
-    /// True when at least one provider is enabled, the popup needs data, no fetch is running,
-    /// and both the normal interval and any failure backoff have elapsed.
+    /// Whether `provider` may be requested at `now`: it is not backing off, or its backoff ended.
+    fn ready(&self, provider: UsageProvider, now: Instant) -> bool {
+        self.retry_at_of(provider).is_none_or(|at| now >= at)
+    }
+
+    /// Earliest instant `provider` may be requested again; `None` when it is not backing off.
+    fn retry_at_of(&self, provider: UsageProvider) -> Option<Instant> {
+        self.backoff
+            .iter()
+            .find(|entry| entry.provider == provider)
+            .map(|entry| entry.retry_at)
+    }
+
+    /// True when at least one provider is enabled and ready, the popup needs data, no fetch is
+    /// running, and the normal interval has elapsed. A provider still backing off is skipped,
+    /// never the whole refresh.
     #[must_use]
     pub fn due(&self, now: Instant) -> bool {
         self.needed
-            && !self.enabled.is_empty()
             && self.inflight.is_none()
-            && self.retry_at.is_none_or(|at| now >= at)
             && self
                 .last_started
                 .is_none_or(|t| now.duration_since(t) >= self.interval)
+            && self.enabled.iter().any(|&p| self.ready(p, now))
     }
 
     /// Applies the saved provider list and refresh interval; takes effect on the next due check.
-    /// A changed selection clears the backoff so a newly added credential is picked up promptly.
+    /// A changed selection clears every backoff so a newly added credential is picked up promptly.
     pub fn configure(&mut self, enabled: Vec<UsageProvider>, interval: Duration) {
         if self.enabled != enabled || self.interval != interval {
             self.enabled = enabled;
             self.interval = interval;
             self.last_started = None;
-            self.retry_at = None;
-            self.failures = 0;
-            // Drop any fetch started for the previous provider set (mirrors
+            self.backoff.clear();
+            // Cancel any fetch started for the previous provider set (mirrors
             // `WeatherHost::apply_settings`): its result would otherwise be applied in
             // `tick` against the new selection, overwriting snapshots and re-arming backoff.
-            self.inflight = None;
+            self.drop_inflight();
         }
+    }
+
+    /// Forgets the in-flight fetch: its receiver is dropped and its token cancelled, so the worker
+    /// stops before its next provider and its late result is never read.
+    fn drop_inflight(&mut self) {
+        self.inflight_cancel.cancel();
+        self.inflight = None;
+        self.inflight_providers.clear();
     }
 
     /// Instant the next refresh becomes due, for the reactor wake. `None` when no provider is
@@ -143,26 +179,34 @@ impl UsageHost {
             return None;
         }
         let interval_at = self.last_started.map(|started| started + self.interval);
-        match (interval_at, self.retry_at) {
+        // Earliest retry across enabled providers. `min` ranks `None` (not backing off) first, so
+        // any provider that is ready makes the interval alone the next deadline.
+        let retry_at = self
+            .enabled
+            .iter()
+            .map(|&p| self.retry_at_of(p))
+            .min()
+            .flatten();
+        match (interval_at, retry_at) {
             (Some(interval_at), Some(retry_at)) => Some(interval_at.max(retry_at)),
             (interval_at, retry_at) => interval_at.or(retry_at),
         }
     }
 
     /// Polls a finished fetch, then starts a new one when due. Returns `true` when snapshots changed.
+    /// The fetch receives the providers that are ready now and its own cancellation token.
     pub fn tick(
         &mut self,
         now: Instant,
-        fetch: impl FnOnce(Vec<UsageProvider>) -> mpsc::Receiver<UsageResult>,
+        fetch: impl FnOnce(Vec<UsageProvider>, UsageCancellation) -> mpsc::Receiver<UsageResult>,
     ) -> bool {
         let mut changed = false;
         if let Some(rx) = self.inflight.as_ref() {
             match rx.try_recv() {
-                Ok(snapshots) => {
-                    let usable = snapshots
-                        .iter()
-                        .any(|snapshot| matches!(snapshot.state, ProviderState::Ready(_)));
-                    self.record_outcome(now, usable);
+                Ok(fresh) => {
+                    let requested = std::mem::take(&mut self.inflight_providers);
+                    self.record_outcomes(now, &requested, Some(&fresh));
+                    let snapshots = self.merge_snapshots(&requested, fresh);
                     // Typed comparison: a refetch that returns the same states is not a change, so the
                     // card is not reprojected. The new snapshots are still stored (fresh `updated_at`).
                     changed = !same_provider_states(&self.snapshots, &snapshots);
@@ -171,42 +215,91 @@ impl UsageHost {
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.record_outcome(now, false);
+                    let requested = std::mem::take(&mut self.inflight_providers);
+                    self.record_outcomes(now, &requested, None);
                     self.inflight = None;
                 }
             }
         }
         if self.due(now) {
+            let providers: Vec<UsageProvider> = self
+                .enabled
+                .iter()
+                .copied()
+                .filter(|&p| self.ready(p, now))
+                .collect();
             self.last_started = Some(now);
-            self.inflight = Some(fetch(self.enabled.clone()));
+            self.inflight_providers.clone_from(&providers);
+            self.inflight_cancel = UsageCancellation::default();
+            self.inflight = Some(fetch(providers, self.inflight_cancel.clone()));
         }
         changed
     }
 
-    /// Advances the retry schedule: no usable snapshot means every enabled provider failed or
-    /// lacks credentials, so the next attempt waits longer, bounded by [`USAGE_BACKOFF_CAP`].
-    fn record_outcome(&mut self, now: Instant, usable: bool) {
-        if usable {
-            self.failures = 0;
-            self.retry_at = None;
-            return;
+    /// Records each requested provider's outcome. `Failed` (or no result at all, when the worker
+    /// vanished) extends that provider's own backoff; `Ready` or `NotConfigured` clears it. A
+    /// provider missing from a returned result keeps its backoff unchanged.
+    fn record_outcomes(
+        &mut self,
+        now: Instant,
+        requested: &[UsageProvider],
+        fresh: Option<&UsageResult>,
+    ) {
+        for &provider in requested {
+            let failed = match fresh {
+                None => true,
+                Some(fresh) => match fresh.iter().find(|s| s.provider == provider) {
+                    Some(snapshot) => matches!(snapshot.state, ProviderState::Failed(_)),
+                    None => continue,
+                },
+            };
+            if failed {
+                let failures = self
+                    .backoff
+                    .iter()
+                    .find(|entry| entry.provider == provider)
+                    .map_or(0, |entry| entry.failures)
+                    .saturating_add(1);
+                self.backoff.retain(|entry| entry.provider != provider);
+                self.backoff.push(ProviderBackoff {
+                    provider,
+                    failures,
+                    retry_at: now + retry_delay(self.interval, failures),
+                });
+            } else {
+                self.backoff.retain(|entry| entry.provider != provider);
+            }
         }
-        self.failures = self.failures.saturating_add(1);
-        self.retry_at = Some(now + retry_delay(self.interval, self.failures));
     }
 
-    /// Clears the failure backoff so the next due check may fetch at once. Called when the widget
-    /// becomes visible, so a credential that appeared while hidden is picked up without waiting out
-    /// a capped retry.
+    /// Stored snapshots after a fetch that asked only for `requested`. Enabled providers left out of
+    /// that fetch (still backing off) keep their last snapshot, in enabled order, so the card shows
+    /// them as before. When every enabled provider was requested, the fresh list is stored as is.
+    fn merge_snapshots(&self, requested: &[UsageProvider], mut fresh: UsageResult) -> UsageResult {
+        if self.enabled.iter().all(|p| requested.contains(p)) {
+            return fresh;
+        }
+        fresh.extend(
+            self.snapshots
+                .iter()
+                .filter(|s| self.enabled.contains(&s.provider) && !requested.contains(&s.provider))
+                .cloned(),
+        );
+        fresh.sort_by_key(|s| self.enabled.iter().position(|p| *p == s.provider));
+        fresh
+    }
+
+    /// Clears every provider's failure backoff so the next due check may fetch at once. Called when
+    /// the widget becomes visible, so a credential that appeared while hidden is picked up without
+    /// waiting out a capped retry.
     pub fn reset_backoff(&mut self) {
-        self.failures = 0;
-        self.retry_at = None;
+        self.backoff.clear();
     }
 }
 
-/// Retry delay after `failures` consecutive unusable refreshes: the interval doubled per failure,
-/// clamped to `[USAGE_RETRY_MIN, USAGE_BACKOFF_CAP]`. The shift stops at 5, so the multiply never
-/// overflows even for a long failure streak.
+/// Retry delay of one provider after `failures` consecutive failed fetches: the interval doubled per
+/// failure, clamped to `[USAGE_RETRY_MIN, USAGE_BACKOFF_CAP]`. The shift stops at 5, so the multiply
+/// never overflows even for a long failure streak.
 #[must_use]
 fn retry_delay(interval: Duration, failures: u8) -> Duration {
     let shift = u32::from(failures.min(5));
@@ -357,13 +450,29 @@ mod tests {
         }
     }
 
+    fn failed_snapshot(provider: UsageProvider) -> ProviderSnapshot {
+        ProviderSnapshot {
+            provider,
+            state: ProviderState::Failed("HTTP 429"),
+            updated_at: Some(1),
+        }
+    }
+
+    fn ready_snapshot(provider: UsageProvider, updated_at: i64) -> ProviderSnapshot {
+        ProviderSnapshot {
+            provider,
+            state: ProviderState::Ready(vec![]),
+            updated_at: Some(updated_at),
+        }
+    }
+
     #[test]
     fn tick_starts_one_fetch_then_waits_for_the_interval() {
         let mut host = UsageHost::default();
         let start = Instant::now();
         let (tx, rx) = mpsc::channel();
         let mut calls = 0;
-        assert!(!host.tick(start, |providers| {
+        assert!(!host.tick(start, |providers, _| {
             calls += 1;
             assert_eq!(providers, DEFAULT_PROVIDERS.to_vec());
             rx
@@ -375,7 +484,7 @@ mod tests {
             updated_at: Some(1),
         }])
         .unwrap();
-        assert!(host.tick(start, |_| panic!(
+        assert!(host.tick(start, |_, _| panic!(
             "no fetch while in flight or inside the interval"
         )));
         assert_eq!(host.snapshots.len(), 1);
@@ -394,24 +503,24 @@ mod tests {
         let mut host = UsageHost::default();
         let start = Instant::now();
         let (tx, rx) = mpsc::channel();
-        host.tick(start, |_| rx);
+        host.tick(start, |_, _| rx);
         tx.send(vec![ProviderSnapshot {
             provider: UsageProvider::Claude,
             state: ProviderState::Ready(vec![]),
             updated_at: Some(1),
         }])
         .unwrap();
-        assert!(host.tick(start, |_| panic!("inside interval")));
+        assert!(host.tick(start, |_, _| panic!("inside interval")));
         let later = start + USAGE_REFRESH_INTERVAL;
         let (tx2, rx2) = mpsc::channel();
-        host.tick(later, |_| rx2);
+        host.tick(later, |_, _| rx2);
         tx2.send(vec![ProviderSnapshot {
             provider: UsageProvider::Claude,
             state: ProviderState::Ready(vec![]),
             updated_at: Some(2),
         }])
         .unwrap();
-        assert!(!host.tick(later, |_| panic!("in flight")));
+        assert!(!host.tick(later, |_, _| panic!("in flight")));
         assert_eq!(host.snapshots[0].updated_at, Some(2));
     }
 
@@ -421,8 +530,8 @@ mod tests {
         let start = Instant::now();
         let (tx, rx) = mpsc::channel::<UsageResult>();
         drop(tx);
-        host.tick(start, |_| rx);
-        assert!(!host.tick(start, |_| mpsc::channel().1));
+        host.tick(start, |_, _| rx);
+        assert!(!host.tick(start, |_, _| mpsc::channel().1));
         assert_eq!(host.snapshots.len(), 0);
     }
 
@@ -431,21 +540,23 @@ mod tests {
         let mut host = UsageHost::default();
         let start = Instant::now();
         let (tx, rx) = mpsc::channel();
-        host.tick(start, |_| rx);
+        host.tick(start, |_, _| rx);
         host.snapshots.push(snapshot(UsageProvider::Codex));
         host.disable();
         assert!(tx.send(Vec::new()).is_err());
         assert_eq!(host.snapshots.len(), 0);
         assert!(!host.due(start));
         assert_eq!(host.next_deadline(), None);
-        assert!(!host.tick(start, |_| panic!("disabled usage must not spawn a worker")));
+        assert!(!host.tick(start, |_, _| panic!(
+            "disabled usage must not spawn a worker"
+        )));
 
         host.configure(DEFAULT_PROVIDERS.to_vec(), USAGE_REFRESH_INTERVAL);
         host.set_needed(true);
         let (tx, rx) = mpsc::channel();
-        host.tick(start, |_| rx);
+        host.tick(start, |_, _| rx);
         tx.send(vec![snapshot(UsageProvider::Codex)]).unwrap();
-        assert!(host.tick(start, |_| panic!("refresh already started")));
+        assert!(host.tick(start, |_, _| panic!("refresh already started")));
     }
 
     #[test]
@@ -459,28 +570,30 @@ mod tests {
     }
 
     #[test]
-    fn unconfigured_result_backs_off_then_a_usable_snapshot_restores_cadence() {
+    fn failed_providers_back_off_then_ready_snapshots_restore_cadence() {
         let mut host = UsageHost::default();
         let start = Instant::now();
         let (tx, rx) = mpsc::channel();
-        host.tick(start, |_| rx);
-        tx.send(vec![snapshot(UsageProvider::Claude)]).unwrap();
-        host.tick(start, |_| panic!("inside interval"));
-        assert_eq!(
-            host.next_deadline(),
-            Some(start + 2 * USAGE_REFRESH_INTERVAL)
-        );
-        assert!(!host.due(start + USAGE_REFRESH_INTERVAL));
+        host.tick(start, |_, _| rx);
+        tx.send(DEFAULT_PROVIDERS.map(failed_snapshot).to_vec())
+            .unwrap();
+        host.tick(start, |_, _| panic!("inside interval"));
+        // Every provider failed: the first retry is two intervals out.
         let retry_at = start + 2 * USAGE_REFRESH_INTERVAL;
+        assert_eq!(host.next_deadline(), Some(retry_at));
+        assert!(!host.due(start + USAGE_REFRESH_INTERVAL));
         let (tx2, rx2) = mpsc::channel();
-        assert!(!host.tick(retry_at, |_| rx2));
-        tx2.send(vec![ProviderSnapshot {
-            provider: UsageProvider::Claude,
-            state: ProviderState::Ready(vec![]),
-            updated_at: Some(2),
-        }])
+        assert!(!host.tick(retry_at, |providers, _| {
+            assert_eq!(providers, DEFAULT_PROVIDERS.to_vec());
+            rx2
+        }));
+        tx2.send(vec![
+            ready_snapshot(UsageProvider::Codex, 2),
+            ready_snapshot(UsageProvider::Claude, 2),
+            ready_snapshot(UsageProvider::CommandCode, 2),
+        ])
         .unwrap();
-        assert!(host.tick(retry_at, |_| panic!("in flight")));
+        assert!(host.tick(retry_at, |_, _| panic!("in flight")));
         assert_eq!(
             host.next_deadline(),
             Some(retry_at + USAGE_REFRESH_INTERVAL)
@@ -488,11 +601,77 @@ mod tests {
     }
 
     #[test]
-    fn retry_delay_doubles_per_failure_then_caps_at_thirty_minutes() {
+    fn failed_provider_backs_off_while_healthy_providers_keep_their_cadence() {
+        let mut host = UsageHost::default();
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        host.tick(start, |_, _| rx);
+        tx.send(vec![
+            ready_snapshot(UsageProvider::Codex, 1),
+            failed_snapshot(UsageProvider::Claude),
+            snapshot(UsageProvider::CommandCode),
+        ])
+        .unwrap();
+        host.tick(start, |_, _| panic!("inside interval"));
+        // Only Claude backs off, so the interval alone sets the next wake.
+        assert_eq!(host.next_deadline(), Some(start + USAGE_REFRESH_INTERVAL));
+
+        let second = start + USAGE_REFRESH_INTERVAL;
+        let (tx2, rx2) = mpsc::channel();
+        host.tick(second, |providers, _| {
+            assert_eq!(
+                providers,
+                vec![UsageProvider::Codex, UsageProvider::CommandCode]
+            );
+            rx2
+        });
+        tx2.send(vec![
+            ready_snapshot(UsageProvider::Codex, 2),
+            snapshot(UsageProvider::CommandCode),
+        ])
+        .unwrap();
+        // Same provider states (only `updated_at` moved), so the card is not reprojected.
+        assert!(!host.tick(second, |_, _| panic!("inside interval")));
+        // Claude is left out of the refresh but keeps its last failed snapshot in enabled order,
+        // so the card renders the same rows it did before.
+        assert_eq!(
+            host.snapshots,
+            vec![
+                ready_snapshot(UsageProvider::Codex, 2),
+                failed_snapshot(UsageProvider::Claude),
+                snapshot(UsageProvider::CommandCode),
+            ]
+        );
+        // Claude's retry falls on the next interval, which then requests every provider.
+        let retry_at = start + 2 * USAGE_REFRESH_INTERVAL;
+        assert_eq!(host.next_deadline(), Some(retry_at));
+        let (_tx3, rx3) = mpsc::channel();
+        host.tick(retry_at, |providers, _| {
+            assert_eq!(providers, DEFAULT_PROVIDERS.to_vec());
+            rx3
+        });
+    }
+
+    #[test]
+    fn not_configured_provider_is_fetched_every_interval() {
+        let mut host = UsageHost::default();
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        host.tick(start, |_, _| rx);
+        tx.send(DEFAULT_PROVIDERS.map(snapshot).to_vec()).unwrap();
+        host.tick(start, |_, _| panic!("inside interval"));
+        // No backoff without a failed request: credentials added later are seen on the next interval.
+        assert_eq!(host.next_deadline(), Some(start + USAGE_REFRESH_INTERVAL));
+        assert!(host.due(start + USAGE_REFRESH_INTERVAL));
+    }
+
+    #[test]
+    fn retry_delay_doubles_per_failure_then_caps_at_one_hour() {
         let interval = USAGE_REFRESH_INTERVAL;
         assert_eq!(retry_delay(interval, 1), interval * 2);
         assert_eq!(retry_delay(interval, 2), interval * 4);
-        assert_eq!(retry_delay(interval, 3), USAGE_BACKOFF_CAP);
+        assert_eq!(retry_delay(interval, 3), interval * 8);
+        assert_eq!(retry_delay(interval, 4), USAGE_BACKOFF_CAP);
         assert_eq!(retry_delay(interval, u8::MAX), USAGE_BACKOFF_CAP);
         assert_eq!(retry_delay(Duration::ZERO, 1), USAGE_RETRY_MIN);
     }
@@ -503,12 +682,43 @@ mod tests {
         let start = Instant::now();
         let (tx, rx) = mpsc::channel();
         host.set_needed(true);
-        host.tick(start, |_| rx);
-        tx.send(vec![snapshot(UsageProvider::Claude)]).unwrap();
-        host.tick(start, |_| panic!("inside interval"));
+        host.tick(start, |_, _| rx);
+        tx.send(DEFAULT_PROVIDERS.map(failed_snapshot).to_vec())
+            .unwrap();
+        host.tick(start, |_, _| panic!("inside interval"));
         assert!(!host.due(start + USAGE_REFRESH_INTERVAL));
         host.reset_backoff();
         assert!(host.due(start + USAGE_REFRESH_INTERVAL));
+    }
+
+    #[test]
+    fn configure_and_disable_cancel_only_the_inflight_fetch() {
+        let mut host = UsageHost::default();
+        let start = Instant::now();
+        let mut first = None;
+        let (_tx, rx) = mpsc::channel::<UsageResult>();
+        host.tick(start, |_, cancellation| {
+            first = Some(cancellation);
+            rx
+        });
+        let first = first.expect("fetch token");
+        assert!(!first.is_cancelled());
+        host.configure(vec![UsageProvider::Codex], USAGE_REFRESH_INTERVAL);
+        assert!(
+            first.is_cancelled(),
+            "a changed selection stops the old worker"
+        );
+
+        let mut second = None;
+        let (_tx2, rx2) = mpsc::channel::<UsageResult>();
+        host.tick(start, |_, cancellation| {
+            second = Some(cancellation);
+            rx2
+        });
+        let second = second.expect("fetch token");
+        assert!(!second.is_cancelled());
+        host.disable();
+        assert!(second.is_cancelled(), "disabling stops the worker too");
     }
 
     #[test]
@@ -518,9 +728,9 @@ mod tests {
         host.configure(vec![UsageProvider::Codex], Duration::ZERO);
         let (tx, rx) = mpsc::channel::<UsageResult>();
         drop(tx);
-        host.tick(start, |_| rx);
+        host.tick(start, |_, _| rx);
         assert!(!host.due(start));
-        assert!(!host.tick(start, |_| panic!("no immediate retry")));
+        assert!(!host.tick(start, |_, _| panic!("no immediate retry")));
         assert_eq!(host.next_deadline(), Some(start + USAGE_RETRY_MIN));
     }
 }

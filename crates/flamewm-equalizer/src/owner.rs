@@ -8,8 +8,11 @@
 //! Construct an `Owner` on a thread that lives as long as the equalizer (the main thread): the
 //! parent-death signal follows the thread that spawned the child.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use crate::graph::SINK_NODE_NAME;
 
@@ -18,29 +21,54 @@ use crate::graph::SINK_NODE_NAME;
 pub struct Owner {
     child: Child,
     stdin: ChildStdin,
+    /// Set by the reader thread once `pw-cli`'s output ends, which is when the process exits.
+    ended: Arc<AtomicBool>,
 }
 
 impl Owner {
     /// Starts `pw-cli` and loads the filter chain described by `args` (see `graph`).
-    pub fn start(args: &str) -> io::Result<Self> {
+    ///
+    /// `on_exit` runs on a helper thread once the process's output ends, which is when it exits (or is
+    /// killed by [`Drop`]). The caller uses it to check the process when it next runs, instead of
+    /// polling for the exit on a timer.
+    pub fn start(args: &str, on_exit: impl FnOnce() + Send + 'static) -> io::Result<Self> {
         let mut child = Command::new("setpriv")
             .args(["--pdeathsig", "TERM", "--", "pw-cli"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let Some(mut stdin) = child.stdin.take() else {
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::other("pw-cli stdin unavailable"));
+            return Err(io::Error::other("pw-cli stdin or stdout unavailable"));
         };
+        let ended = Arc::new(AtomicBool::new(false));
+        let reader_ended = Arc::clone(&ended);
+        let spawned = thread::Builder::new()
+            .name("equalizer-owner".to_owned())
+            .spawn(move || {
+                drain_until_end(stdout, || {
+                    reader_ended.store(true, Ordering::Release);
+                    on_exit();
+                });
+            });
+        if let Err(error) = spawned {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
         let line = format!("load-module libpipewire-module-filter-chain {args}");
         if let Err(error) = writeln!(stdin, "{line}").and_then(|()| stdin.flush()) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(error);
         }
-        Ok(Self { child, stdin })
+        Ok(Self {
+            child,
+            stdin,
+            ended,
+        })
     }
 
     /// Changes the running chain's controls (see `graph::filter_chain_params`). The sink and the
@@ -58,8 +86,9 @@ impl Owner {
 
     /// Whether the `pw-cli` process has exited, for example because `PipeWire` went away. A process
     /// that cannot be queried counts as exited, so the caller restarts it rather than trusting it.
+    /// Cheap: it reads a flag the reader thread sets, and asks the kernel only if that is not set.
     pub fn has_exited(&mut self) -> bool {
-        !matches!(self.child.try_wait(), Ok(None))
+        self.ended.load(Ordering::Acquire) || !matches!(self.child.try_wait(), Ok(None))
     }
 }
 
@@ -67,5 +96,33 @@ impl Drop for Owner {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Reads `reader` until it ends, discarding what it reads, then calls `on_end`. Reading keeps the
+/// pipe from filling, and the end of the output is the process exit, so no timer is needed to see it.
+fn drain_until_end(mut reader: impl Read, on_end: impl FnOnce()) {
+    let mut buffer = [0_u8; 512];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    on_end();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_is_reported_once_the_output_ends() {
+        let output = vec![b'x'; 5000];
+        let mut ended = false;
+        drain_until_end(output.as_slice(), || ended = true);
+        assert!(ended, "the end of the output is the exit notification");
     }
 }

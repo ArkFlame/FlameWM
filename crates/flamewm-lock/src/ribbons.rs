@@ -49,6 +49,11 @@ pub struct RibbonFrames {
     /// readable by that caller, and `Arc::make_mut` clones instead of writing if it is shared.
     /// `render_rgba` overwrites every output pixel, so a reused slot never needs zero-filling.
     pool: Vec<Arc<Vec<u8>>>,
+    /// Simulation generation and pool slot of the frame rendered last. Only that slot can hold a
+    /// frame that is still current, so a call that finds the generation unchanged returns it
+    /// without rasterising again. Several outputs of one size share this renderer, so each
+    /// extra output in a tick costs a handle clone instead of a full frame.
+    rendered: Option<(u64, usize)>,
 }
 
 /// Source name the lock background image is registered under.
@@ -84,6 +89,7 @@ impl RibbonFrames {
             height,
             started: now,
             pool: vec![Arc::new(vec![0u8; width as usize * height as usize * 4])],
+            rendered: None,
         }
     }
 
@@ -101,6 +107,12 @@ impl RibbonFrames {
     pub fn frame_shared(&mut self, now: Instant) -> Arc<Vec<u8>> {
         let t = now.saturating_duration_since(self.started).as_secs_f64();
         self.ribbons.step_to(t);
+        let generation = self.ribbons.generation();
+        if let Some((drawn, slot)) = self.rendered
+            && drawn == generation
+        {
+            return Arc::clone(&self.pool[slot]);
+        }
         let len = self.width as usize * self.height as usize * 4;
         let slot = if let Some(slot) = self.pool.iter().position(|buf| Arc::strong_count(buf) == 1)
         {
@@ -111,9 +123,12 @@ impl RibbonFrames {
         };
         // Sole owner: `make_mut` returns the buffer in place. Only a shared slot would be cloned,
         // and the slot selection above rules that out, so no held frame is ever written to.
+        // The cache is cleared first: if the raster panics, a half-written slot is never reused.
+        self.rendered = None;
         let buf = Arc::make_mut(&mut self.pool[slot]);
         buf.resize(len, 0);
         self.rasterizer.render_rgba(&self.ribbons, buf);
+        self.rendered = Some((generation, slot));
         Arc::clone(&self.pool[slot])
     }
 
@@ -262,6 +277,22 @@ mod tests {
             let b = owned.frame(at);
             assert_eq!(*a, b.pixels, "frame at {secs}s differs");
         }
+    }
+
+    /// A second request at an instant that moves no simulation step returns the same frame without
+    /// rasterising again, which is what a multi-output tick asks for.
+    #[test]
+    fn an_unchanged_simulation_reuses_the_last_frame() {
+        let now = Instant::now();
+        let mut frames = RibbonFrames::new(160, 90, &saver(), now);
+        let at = now + Duration::from_secs(1);
+        let first = frames.frame_shared(at);
+        let again = frames.frame_shared(at);
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "unchanged state was rasterised again"
+        );
+        assert_eq!(frames.pool.len(), 1);
     }
 
     /// A frame the caller still holds is never rendered over, even after later ticks.

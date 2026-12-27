@@ -143,9 +143,9 @@ pub(super) fn publish_dock_band(
     {
         return;
     }
+    let atom = crate::app::intern_cached(app.display, "_FLAMEWM_DOCK_BAND", false);
     // SAFETY: the value buffer holds four 32-bit units, matching format 32 with four items.
     unsafe {
-        let atom = XInternAtom(app.display, c"_FLAMEWM_DOCK_BAND".as_ptr(), 0);
         match band {
             None => {
                 let status = crate::xlib::XDeleteProperty(app.display, app.window, atom);
@@ -190,9 +190,9 @@ pub(super) fn publish_dock_band(
 /// The compositor clips the pill with it: an XShape mask does not reach the composited output, and
 /// the client's XRGB buffer has no alpha for the corners.
 pub(super) fn publish_dock_corner_radius(display: *mut Display, window: Window, radius: u32) {
+    let atom = crate::app::intern_cached(display, "_FLAMEWM_DOCK_CORNER_RADIUS", false);
     // SAFETY: the buffer holds one 32-bit property unit, matching format 32 (c_long items).
     unsafe {
-        let atom = XInternAtom(display, c"_FLAMEWM_DOCK_CORNER_RADIUS".as_ptr(), 0);
         let value: [std::os::raw::c_long; 1] = [radius as std::os::raw::c_long];
         XChangeProperty(
             display,
@@ -219,11 +219,7 @@ impl SurfaceController {
         corner_radius: u32,
         bar: Option<u32>,
     ) -> Result<(), String> {
-        let display = self.display;
-        // The strut is published in device pixels, like the window size and the bar thickness, and the
-        // WM divides it by the XWayland client scale. Root and origin must be device too: the logical
-        // `root_geometry()` with a device-sized window under-reserved every bar by the scale factor.
-        let (root_w, root_h) = crate::app::display_extent(self.display, self.screen);
+        let (display, screen) = (self.display, self.screen);
         let instance = self.instance_mut(id)?;
         if instance.role != SurfaceRole::Dock {
             return Err("set_dock_frame requires a dock surface".to_string());
@@ -234,6 +230,11 @@ impl SurfaceController {
         {
             return Ok(());
         }
+        // The strut is published in device pixels, like the window size and the bar thickness, and the
+        // WM divides it by the XWayland client scale. Root and origin must be device too: the logical
+        // `root_geometry()` with a device-sized window under-reserved every bar by the scale factor.
+        // Read only when the frame changes: an unchanged call costs no server round trip.
+        let (root_w, root_h) = crate::app::display_extent(display, screen);
         let mask = dock_mask_plan(instance.dock_radius, corner_radius);
         instance.dock_edge = edge;
         instance.dock_bar = bar;

@@ -17,15 +17,34 @@ pub(super) fn document_size(rect: Rect, ui: f32) -> (u32, u32) {
     (width, height)
 }
 
-pub(super) fn overlay_config(width: u32, height: u32, title: &str) -> SurfaceConfig {
+/// `WM_CLASS` of the real lock windows. The settings preview has its own identity.
+pub(super) fn lock_window_identity() -> X11WindowIdentity {
+    X11WindowIdentity {
+        instance: "flamewm-lock".to_owned(),
+        class: "flamewm-lock".to_owned(),
+    }
+}
+
+pub(super) fn overlay_config(
+    width: u32,
+    height: u32,
+    title: &str,
+    identity: X11WindowIdentity,
+) -> SurfaceConfig {
     overlay_at(
         Rect::new(0, 0, width as i32, height as i32),
         title,
         SurfaceInputMode::Interactive,
+        identity,
     )
 }
 
-pub(super) fn overlay_at(rect: Rect, title: &str, input: SurfaceInputMode) -> SurfaceConfig {
+pub(super) fn overlay_at(
+    rect: Rect,
+    title: &str,
+    input: SurfaceInputMode,
+    identity: X11WindowIdentity,
+) -> SurfaceConfig {
     SurfaceConfig {
         width: rect.width.max(1) as u32,
         height: rect.height.max(1) as u32,
@@ -35,6 +54,7 @@ pub(super) fn overlay_at(rect: Rect, title: &str, input: SurfaceInputMode) -> Su
         initially_visible: false,
         x: rect.x,
         y: rect.y,
+        identity: Some(identity),
     }
 }
 
@@ -125,16 +145,21 @@ pub(super) fn create_lock_surface_cheap(
     let template = document::template()?;
     let width = rect.width.max(1) as u32;
     let height = rect.height.max(1) as u32;
-    let background = RuntimeImage {
+    let background = document::SharedBackground::from(RuntimeImage {
         source: "lock-background-first-frame".to_string(),
         width,
         height,
         pixels: crate::background::flat(width, height, settings.background_color),
-    };
+    });
     let handle = runtime
         .create_surface(
             template,
-            overlay_at(rect, title, SurfaceInputMode::Interactive),
+            overlay_at(
+                rect,
+                title,
+                SurfaceInputMode::Interactive,
+                lock_window_identity(),
+            ),
         )
         .map_err(|error| format!("create {title} surface: {error:?}"))?;
     let ui = lock_ui_scale();
@@ -144,13 +169,13 @@ pub(super) fn create_lock_surface_cheap(
     let (css_width, css_height) = document_size(rect, ui);
     runtime
         .with_document(handle, |view| {
-            document::apply_document(view, settings, css_width, css_height, background.clone())
+            document::apply_document(view, settings, css_width, css_height, &background)
         })
         .map_err(|error| format!("theme {title} surface: {error:?}"))?;
     Ok(LockSurface {
         handle,
         rect,
-        base_background: background.into(),
+        base_background: background,
     })
 }
 
@@ -158,7 +183,7 @@ pub(super) fn create_lock_surface(
     runtime: &mut SurfaceRuntime,
     settings: &LockSettings,
     root: Rect,
-    canvas: Option<&RuntimeImage>,
+    canvas: Option<&document::SharedBackground>,
     rect: Rect,
     title: &str,
 ) -> Result<LockSurface, String> {
@@ -167,7 +192,12 @@ pub(super) fn create_lock_surface(
     let handle = runtime
         .create_surface(
             template,
-            overlay_at(rect, title, SurfaceInputMode::Interactive),
+            overlay_at(
+                rect,
+                title,
+                SurfaceInputMode::Interactive,
+                lock_window_identity(),
+            ),
         )
         .map_err(|error| format!("create {title} surface: {error:?}"))?;
     let ui = lock_ui_scale();
@@ -177,12 +207,12 @@ pub(super) fn create_lock_surface(
     let (css_width, css_height) = document_size(rect, ui);
     runtime
         .with_document(handle, |view| {
-            document::apply_document(view, settings, css_width, css_height, background.clone())
+            document::apply_document(view, settings, css_width, css_height, &background)
         })
         .map_err(|error| format!("theme {title} surface: {error:?}"))?;
     Ok(LockSurface {
         handle,
         rect,
-        base_background: background.into(),
+        base_background: background,
     })
 }

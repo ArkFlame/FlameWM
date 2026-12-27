@@ -241,6 +241,74 @@ fn window_snapshot_signal_applies_without_fetch() {
 }
 
 #[test]
+fn title_only_window_signal_is_stored_without_dirtying_the_domain() {
+    let mut runtime = ShellRuntime::default();
+    let reference = flamewm_api::WindowRef::new(1, 1);
+    runtime.mark_signal(&ControlSignal::WindowsSnapshotChanged {
+        revision: 1,
+        windows: vec![test_window(reference)],
+    });
+    assert!(runtime.reconcile_applied().windows);
+
+    let mut retitled = test_window(reference);
+    retitled.title = "renamed".to_owned();
+    runtime.mark_signal(&ControlSignal::WindowsSnapshotChanged {
+        revision: 2,
+        windows: vec![retitled.clone()],
+    });
+    assert_eq!(runtime.snapshot().windows, vec![retitled]);
+    assert!(!runtime.dirty().any());
+    assert!(!runtime.reconcile_applied().windows);
+}
+
+#[test]
+fn bootstrap_title_only_window_change_is_stored_without_dirtying_windows() {
+    let reference = flamewm_api::WindowRef::new(1, 1);
+    let mut runtime = ShellRuntime::new(ShellSnapshot {
+        windows: vec![test_window(reference)],
+        ..ShellSnapshot::default()
+    });
+    let mut retitled = ShellSnapshot {
+        windows: vec![test_window(reference)],
+        ..ShellSnapshot::default()
+    };
+    retitled.windows[0].title = "renamed".to_owned();
+    runtime.apply_bootstrap(retitled.clone());
+    assert_eq!(runtime.snapshot().windows, retitled.windows);
+    assert!(!runtime.reconcile_applied().windows);
+}
+
+#[test]
+fn window_signal_with_a_non_title_change_still_dirties_the_domain() {
+    let mut runtime = ShellRuntime::default();
+    let reference = flamewm_api::WindowRef::new(1, 1);
+    runtime.mark_signal(&ControlSignal::WindowsSnapshotChanged {
+        revision: 1,
+        windows: vec![test_window(reference)],
+    });
+    assert!(runtime.reconcile_applied().windows);
+
+    let mut retitled_and_unfocused = test_window(reference);
+    retitled_and_unfocused.title = "renamed".to_owned();
+    retitled_and_unfocused.focused = false;
+    runtime.mark_signal(&ControlSignal::WindowsSnapshotChanged {
+        revision: 2,
+        windows: vec![retitled_and_unfocused],
+    });
+    assert!(runtime.reconcile_applied().windows);
+
+    // A window added with no title change is a set change, not title churn.
+    runtime.mark_signal(&ControlSignal::WindowsSnapshotChanged {
+        revision: 3,
+        windows: vec![
+            test_window(reference),
+            test_window(flamewm_api::WindowRef::new(2, 1)),
+        ],
+    });
+    assert!(runtime.reconcile_applied().windows);
+}
+
+#[test]
 fn switcher_signal_is_pending_work_until_taken() {
     let mut runtime = ShellRuntime::default();
     assert!(!runtime.has_pending_switcher());
@@ -1258,6 +1326,46 @@ fn stale_workspace_removal_is_detected_without_retargeting() {
 
     std::rc::Rc::make_mut(&mut runtime.snapshot).workspaces = None;
     assert!(runtime.workspace_removal_is_stale("workspace.menu.remove", Some(&menu)));
+}
+
+// REGRESSION: after every extra workspace is removed the pager hides, and the taskbar
+// background menu must still add one back through the pager's insert-after control.
+#[test]
+fn taskbar_new_workspace_row_adds_at_the_end_and_stops_at_the_maximum() {
+    let snapshot = ShellSnapshot {
+        workspaces: Some(workspace_snapshot(1, 0)),
+        ..ShellSnapshot::default()
+    };
+    let mut runtime = ShellRuntime::new(snapshot);
+    let menu = ContextMenuState {
+        kind: ContextMenuKind::Taskbar,
+        revision: runtime.snapshot.panels.revision,
+        output: None,
+        interaction: None,
+        anchor: None,
+    };
+    let action = crate::taskbar::context_menu::TASKBAR_NEW_WORKSPACE_ACTION;
+    assert_eq!(
+        runtime.context_menu_request_for_action(action, Some(&menu)),
+        Some(ControlRequest::InsertWorkspaceAfter {
+            index: 0,
+            expected_revision: 1,
+        })
+    );
+    // Other taskbar rows keep their launch actions and have no typed control here.
+    assert_eq!(
+        runtime.context_menu_request_for_action("taskbar.menu.settings", Some(&menu)),
+        None
+    );
+
+    std::rc::Rc::make_mut(&mut runtime.snapshot).workspaces = Some(workspace_snapshot(
+        flamewm_api::workspace::MAX_WORKSPACES,
+        0,
+    ));
+    assert_eq!(
+        runtime.context_menu_request_for_action(action, Some(&menu)),
+        None
+    );
 }
 
 #[test]

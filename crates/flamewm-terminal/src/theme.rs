@@ -88,22 +88,12 @@ pub fn window_backdrop(
     if opacity >= 100 {
         return None;
     }
-    let fit = text_setting(snapshot, "wallpaperFit")
-        .unwrap_or("")
-        .trim()
-        .to_owned();
     let blur = match snapshot.values.get("surfaceBlurPercent") {
         Some(SettingValue::Percent(percent)) => (*percent).min(100),
         _ => DEFAULT_BLUR_PERCENT,
     };
     Some(WindowBackdrop {
-        wallpaper: text_setting(snapshot, "wallpaper").unwrap_or("").to_owned(),
-        fit: if fit.is_empty() {
-            "fill".to_owned()
-        } else {
-            fit
-        },
-        packaged_root: packaged_root.to_path_buf(),
+        wallpaper: flamewm_ui_x11::backdrop::desktop_source(snapshot, packaged_root),
         opacity_percent: flamewm_ui_core::glass::window_backdrop_material(
             snapshot,
             opacity.min(100),

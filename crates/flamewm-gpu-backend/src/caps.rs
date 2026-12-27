@@ -95,15 +95,19 @@ impl FormatTable {
     /// every device that touches it.
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
-        let mut out = Self::new();
+        let mut formats = BTreeMap::new();
         for (fourcc, modifiers) in &self.formats {
-            if let Some(theirs) = other.formats.get(fourcc) {
-                for modifier in modifiers.intersection(theirs) {
-                    out.insert(*fourcc, *modifier);
-                }
+            let Some(theirs) = other.formats.get(fourcc) else {
+                continue;
+            };
+            // Both sets hold only valid pairs (`insert` is the only writer), so the shared set
+            // needs no per-pair check and is stored in one step.
+            let shared: BTreeSet<u64> = modifiers.intersection(theirs).copied().collect();
+            if !shared.is_empty() {
+                formats.insert(*fourcc, shared);
             }
         }
-        out
+        Self { formats }
     }
 }
 

@@ -149,6 +149,15 @@ pub(super) fn theme_dir(root: &Path, theme: &str) -> Option<PathBuf> {
     })
 }
 
+/// `(root, theme dir)` for every root that carries `theme`, in root order. Each root is
+/// probed once; callers keep the result instead of calling [`theme_dir`] again.
+pub(super) fn locate_theme(roots: &[PathBuf], theme: &str) -> Vec<(PathBuf, PathBuf)> {
+    roots
+        .iter()
+        .filter_map(|root| theme_dir(root, theme).map(|dir| (root.clone(), dir)))
+        .collect()
+}
+
 /// Search roots: `$HOME/.icons`, `$XDG_DATA_HOME/icons`, each
 /// `$XDG_DATA_DIRS/icons`. Returned roots may not exist; callers skip missing.
 #[must_use]

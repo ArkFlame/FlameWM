@@ -303,8 +303,10 @@ pub struct ProgressFill {
     pub color: Color,
 }
 
-/// Key of the document-owned layout memo: the layout-relevant revisions plus the viewport. Any
-/// change replaces the memo, so a stale layout is never read.
+/// Key of the document-owned layout memo: the layout-relevant revisions, the viewport, and the
+/// text measure that widths came from. Any change misses the memo, so a stale layout is never read.
+/// The measure matters: a layout measured by the fallback (before Xft is installed, or in a callback
+/// outside the paint scope) must not be served where the paint scope measures.
 ///
 /// Viewport equality is by `==` or exact bits, not derived `f32` equality alone: a NaN
 /// viewport (a malformed caller extent) is unequal to itself under `==`, so a derived key
@@ -319,12 +321,14 @@ pub struct LayoutMemoKey {
     pub layout_revision: u64,
     pub geometry_revision: u64,
     pub viewport: (f32, f32),
+    pub measure: crate::text_layout::MeasureSource,
 }
 
 impl PartialEq for LayoutMemoKey {
     fn eq(&self, other: &Self) -> bool {
         self.layout_revision == other.layout_revision
             && self.geometry_revision == other.geometry_revision
+            && self.measure == other.measure
             && (self.viewport.0 == other.viewport.0
                 || self.viewport.0.to_bits() == other.viewport.0.to_bits())
             && (self.viewport.1 == other.viewport.1
@@ -346,6 +350,7 @@ impl LayoutMemoKey {
             layout_revision: document.layout_revision,
             geometry_revision: document.geometry_revision,
             viewport: (canonical(viewport.0), canonical(viewport.1)),
+            measure: crate::text_layout::measure_identity(),
         }
     }
 }
@@ -355,6 +360,10 @@ struct LayoutMemo {
     key: LayoutMemoKey,
     layout: LayoutResult,
 }
+
+/// Number of whole-document layouts the memo keeps, most recently used first. Two, so the paint
+/// layout and a callback's layout (different measures) do not evict each other on every event.
+const LAYOUT_MEMO_SLOTS: usize = 2;
 
 /// Compact classification of what a batch of mutations changed, reported by the document
 /// (the canonical owner of the change counters).
@@ -484,9 +493,10 @@ pub struct RuntimeDocument {
     /// helpers take `&mut self` while compute holds `&self`. A patch can therefore never
     /// apply moves recorded after a refusal to a layout measured before it.
     pub(crate) layout_patch: RefCell<Option<BTreeSet<u32>>>,
-    /// Whole-document layout reused across views while `LayoutMemoKey` is unchanged. Views are
-    /// recreated per callback, so the memo belongs to the document, not the view.
-    layout_memo: RefCell<Option<LayoutMemo>>,
+    /// Whole-document layouts reused across views while `LayoutMemoKey` is unchanged. Views are
+    /// recreated per callback, so the memo belongs to the document, not the view. Slot 0 is the most
+    /// recently used. Every slot was measured under the fonts in `layout_font_state`.
+    layout_memo: RefCell<[Option<LayoutMemo>; LAYOUT_MEMO_SLOTS]>,
     /// The single exact font snapshot: recorded at the start of every full compute
     /// (`begin_layout_pass`), or stored by a font-refused `patch_layout` (which also drops
     /// `layout_memo`); `None` when unknown (fresh or replaced document), which both paths treat
@@ -606,7 +616,7 @@ impl RuntimeDocument {
             geometry_revision: 0,
             font_revision: 0,
             layout_patch: RefCell::new(None),
-            layout_memo: RefCell::new(None),
+            layout_memo: RefCell::new([None, None]),
             layout_font_state: RefCell::new(None),
             font_stamp_cache: std::cell::Cell::new(None),
             id_index,
@@ -738,7 +748,7 @@ impl RuntimeDocument {
         // never repeats a (node, revision) pair the old document already painted.
         self.image_revision_counter = previous.image_revision_counter;
         // The counters now belong to a different document; drop any memo computed for the old one.
-        *self.layout_memo.get_mut() = None;
+        *self.layout_memo.get_mut() = [None, None];
         *self.layout_font_state.get_mut() = None;
         // Force the next stamp to recompute from this document's live font fields.
         self.font_stamp_cache.set(None);
@@ -849,8 +859,14 @@ impl RuntimeDocument {
     /// recomputes from the live fields instead of returning the cached value. Setters that
     /// already bump `layout_revision` call this too, so the cache stays correct even where
     /// the revision bump alone would have invalidated downstream layout keys.
+    ///
+    /// The whole-document memo is dropped here too. A font-only setter bumps no layout revision,
+    /// so a slot measured under the old fonts would otherwise still match its key; a later full
+    /// compute re-stores the font snapshot (`begin_layout_pass`), which would then validate that
+    /// stale slot. This runs with `&mut self`, so no memo borrow can be outstanding.
     pub(super) fn bump_font_revision(&mut self) {
         self.font_revision = self.font_revision.wrapping_add(1);
+        *self.layout_memo.get_mut() = [None, None];
     }
 
     /// Revision of the layout-relevant document state. Retained layout is valid while this is
@@ -863,39 +879,54 @@ impl RuntimeDocument {
         self.geometry_revision
     }
 
-    /// Whole-document layout at `viewport`, computed at most once per
-    /// (`layout_revision`, `geometry_revision`, viewport) and exact font state. The memo is owned by the document, so
-    /// views recreated for every callback reuse the same pass; any revision change, font
-    /// change or document replacement misses it. A hit allocates nothing: validity is an
-    /// exact comparison against the stored snapshot.
+    /// Whole-document layout at `viewport`, computed at most once per (`layout_revision`,
+    /// `geometry_revision`, viewport, measure) and exact font state. The memo is owned by the
+    /// document, so views recreated for every callback reuse the same pass; any revision change,
+    /// measure change, font change or document replacement misses it. A hit allocates nothing:
+    /// validity is an exact comparison against the stored snapshot.
     #[must_use]
     pub fn cached_layout(&self, viewport: (f32, f32)) -> std::cell::Ref<'_, LayoutResult> {
         let key = LayoutMemoKey::of(self, viewport);
         {
-            let mut memo = self.layout_memo.borrow_mut();
+            let mut memos = self.layout_memo.borrow_mut();
             let fonts_match = self
                 .layout_font_state
                 .borrow()
                 .as_ref()
                 .is_some_and(|stored| self.font_layout_matches(stored));
-            let hit = fonts_match && memo.as_ref().is_some_and(|memo| memo.key == key);
-            if !hit {
-                let font_layout_state = self.font_layout_state();
-                // Reuse the superseded layout's vectors: `compute_with` overwrites every
-                // field, so the result is identical while boxes/contents/z-order keep
-                // their capacity across recomputes.
-                let mut layout = memo
-                    .take()
-                    .map_or_else(LayoutResult::default, |memo| memo.layout);
-                crate::layout::LayoutEngine::compute_with(
-                    self,
-                    viewport.0,
-                    viewport.1,
-                    crate::InteractionState::default(),
-                    &mut layout,
-                );
-                *memo = Some(LayoutMemo { key, layout });
-                *self.layout_font_state.borrow_mut() = Some(font_layout_state);
+            // A slot measured under older fonts never hits, and is dropped below before the
+            // snapshot is replaced, so it cannot validate against the new snapshot later.
+            let hit = if fonts_match {
+                memos
+                    .iter()
+                    .position(|memo| memo.as_ref().is_some_and(|memo| memo.key == key))
+            } else {
+                None
+            };
+            match hit {
+                Some(0) => {}
+                Some(index) => memos.swap(0, index),
+                None => {
+                    let font_layout_state = self.font_layout_state();
+                    // Reuse the least recently used layout's vectors: `compute_with` overwrites every
+                    // field, so the result is identical while boxes/contents/z-order keep
+                    // their capacity across recomputes.
+                    // The newest entry becomes the second one unless its fonts are stale.
+                    let newest = memos[0].take().filter(|_| fonts_match);
+                    let mut layout = memos[1]
+                        .take()
+                        .map_or_else(LayoutResult::default, |memo| memo.layout);
+                    memos[1] = newest;
+                    crate::layout::LayoutEngine::compute_with(
+                        self,
+                        viewport.0,
+                        viewport.1,
+                        crate::InteractionState::default(),
+                        &mut layout,
+                    );
+                    memos[0] = Some(LayoutMemo { key, layout });
+                    *self.layout_font_state.borrow_mut() = Some(font_layout_state);
+                }
             }
         }
         // The returned layout is at `viewport` on both paths (fresh compute or memo hit
@@ -903,8 +934,11 @@ impl RuntimeDocument {
         // resize would leave the pre-resize cell value for `live_viewport` consumers
         // (extent fallback) until the render path next calls `set_live_viewport`.
         self.live_viewport.set(Some(viewport));
-        std::cell::Ref::map(self.layout_memo.borrow(), |memo| {
-            &memo.as_ref().expect("layout memo was just filled").layout
+        std::cell::Ref::map(self.layout_memo.borrow(), |memos| {
+            &memos[0]
+                .as_ref()
+                .expect("layout memo was just filled")
+                .layout
         })
     }
 
@@ -940,7 +974,7 @@ impl RuntimeDocument {
             // The single snapshot now describes the current fonts, and the caller recomputes
             // outside `cached_layout`; drop the memo measured under the older fonts so it
             // cannot validate against the updated snapshot on a later `cached_layout`.
-            *self.layout_memo.borrow_mut() = None;
+            *self.layout_memo.borrow_mut() = [None, None];
             *self.layout_patch.borrow_mut() = None;
             return false;
         }
@@ -1138,11 +1172,15 @@ impl RuntimeDocument {
         let same_box = self
             .node_image_override_meta(index)
             .is_some_and(|(w, h)| w == width && h == height);
+        // Cheap fields first. `Arc` equality returns early on the same allocation, else compares
+        // the bytes with one memcmp that stops at the first differing byte. Equal bytes in a new
+        // allocation are the only case that pays a full pass, and that pass is cheaper than the
+        // image-box repaint and texture upload it avoids. Hashing would read the same bytes.
         let unchanged = self.node_image_overrides.get(&index).is_some_and(|entry| {
             entry.width == width
                 && entry.height == height
                 && entry.source == source
-                && (Arc::ptr_eq(&entry.rgba8, &rgba8) || entry.rgba8 == rgba8)
+                && entry.rgba8 == rgba8
         });
         let revision = self.next_image_revision();
         if unchanged {
@@ -1435,6 +1473,51 @@ impl RuntimeDocument {
             index = parent;
         }
     }
+
+    /// [`Self::is_effectively_visible`] with `memo` holding the answers already found in this
+    /// pass. A node's answer is its own visibility and its parent's answer, so each walk stops at
+    /// the first memoized ancestor, and every node it passed takes the same answer. Across one
+    /// pass the ancestor chains are walked once, not once per node. The memo is valid for one
+    /// document state only.
+    pub fn is_effectively_visible_memo(&self, index: u32, memo: &mut FastMap<u32, bool>) -> bool {
+        if self.hidden_nodes.is_empty() {
+            return true;
+        }
+        let nodes = &self.document.nodes;
+        // Pass 1: the answer, and how many nodes the walk passes (visible, each with a parent).
+        let mut cur = index;
+        let mut passed = 0usize;
+        let value = loop {
+            if let Some(&known) = memo.get(&cur) {
+                break known;
+            }
+            if !self.is_visible(cur) {
+                break false;
+            }
+            let Some(node) = nodes.get(cur as usize) else {
+                break false;
+            };
+            let Some(parent) = node.parent else {
+                break true;
+            };
+            // A chain longer than the node list repeats a node: a cycle, which is not visible.
+            if passed == nodes.len() {
+                break false;
+            }
+            passed += 1;
+            cur = parent;
+        };
+        // Pass 2: the passed nodes are visible and share the answer the walk ended with.
+        let mut cur = index;
+        for _ in 0..passed {
+            memo.insert(cur, value);
+            let Some(parent) = nodes.get(cur as usize).and_then(|node| node.parent) else {
+                break;
+            };
+            cur = parent;
+        }
+        value
+    }
 }
 
 #[cfg(test)]
@@ -1446,6 +1529,7 @@ mod layout_memo_tests {
             layout_revision,
             geometry_revision,
             viewport,
+            measure: crate::text_layout::measure_identity(),
         }
     }
 
@@ -1467,6 +1551,18 @@ mod layout_memo_tests {
     #[test]
     fn viewport_change_misses() {
         assert_ne!(key(3, 2, (640.0, 480.0)), key(3, 2, (800.0, 480.0)));
+    }
+
+    /// A layout measured by the fallback (no scope) must not be served under a backend's scoped
+    /// measure with the same revisions and viewport.
+    #[test]
+    fn measure_change_misses() {
+        let fake = |text: &str, _: Option<&str>, size: f32, _weight: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
+        let unscoped = key(3, 2, (640.0, 480.0));
+        let scoped = crate::text_layout::with_measure_epoch(7, &fake, || key(3, 2, (640.0, 480.0)));
+        assert_ne!(unscoped, scoped);
     }
 }
 

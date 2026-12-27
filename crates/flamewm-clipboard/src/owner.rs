@@ -15,6 +15,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::codec::{Payloads, Secret};
 use crate::{err, intern, next_event};
 
 const TICK_PROPERTY: &str = "_FLAMEWM_CLIPBOARD_TIME";
@@ -45,7 +46,7 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) fn spawn(
     display: Option<String>,
     selection: &'static str,
-    payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
+    payloads: Payloads,
 ) -> Result<(), String> {
     spawn_inner(display, selection, payloads, false).map(|_| ())
 }
@@ -57,7 +58,7 @@ pub(crate) fn spawn(
 pub(crate) fn reserve_owned(
     display: Option<String>,
     selection: &'static str,
-    payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
+    payloads: Payloads,
 ) -> Result<Option<u32>, String> {
     spawn_inner(display, selection, payloads, true)
 }
@@ -65,7 +66,7 @@ pub(crate) fn reserve_owned(
 fn spawn_inner(
     display: Option<String>,
     selection: &'static str,
-    payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
+    payloads: Payloads,
     only_if_unowned: bool,
 ) -> Result<Option<u32>, String> {
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -95,7 +96,7 @@ fn spawn_inner(
 pub(crate) fn serve(
     display: Option<&str>,
     selection: &'static str,
-    payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
+    payloads: Payloads,
 ) -> Result<(), String> {
     // `run` reports readiness on this channel; nobody waits here, so keep the receiver alive.
     let (ready_tx, _ready_rx) = mpsc::channel();
@@ -129,7 +130,7 @@ struct Served {
     incr: Atom,
     owner_time: u32,
     chunk: usize,
-    payloads: Vec<(Atom, Arc<Vec<u8>>)>,
+    payloads: Vec<(Atom, Arc<Secret>)>,
 }
 
 /// An INCR transfer in progress: the next chunk goes out when the requestor deletes the property.
@@ -137,7 +138,7 @@ struct Transfer {
     window: u32,
     property: Atom,
     ty: Atom,
-    data: Arc<Vec<u8>>,
+    data: Arc<Secret>,
     offset: usize,
     /// Drop the transfer when no chunk delete arrives by this instant; each chunk
     /// sent refreshes it, so a slowly-read large value is bounded by idle time
@@ -158,7 +159,7 @@ impl Transfer {
 fn run(
     display: Option<&str>,
     selection_name: &'static str,
-    payloads: Vec<(&'static str, Arc<Vec<u8>>)>,
+    payloads: Payloads,
     only_if_unowned: bool,
     ready: &mpsc::Sender<Result<Option<u32>, String>>,
 ) -> Result<(), String> {

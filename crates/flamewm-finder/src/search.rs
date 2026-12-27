@@ -6,11 +6,15 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::ops::ControlFlow;
 
 use crate::index::{Entry, Index};
 
 /// Matches kept for display. The total count is still reported.
 pub const DISPLAY_LIMIT: usize = 200;
+/// Positions scored between two polls of the cancellation check in a ranking pass. A poll is an
+/// atomic read; at this stride it costs far less than the scoring it guards.
+const CANCEL_STRIDE: usize = 1024;
 /// Fuzzy (subsequence) matching needs at least this many characters, or it matches almost anything.
 const FUZZY_MIN_CHARS: usize = 3;
 
@@ -301,7 +305,8 @@ pub fn narrows(prev: &Query, next: &Query) -> bool {
 #[must_use]
 #[allow(dead_code)] // clippy: no caller in this crate yet; rank_pool is the live path
 pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
-    rank_impl::<false>(index, query, now, None).hits
+    rank_impl::<false>(index, query, now, None, &|| false)
+        .map_or_else(Hits::default, |ranked| ranked.hits)
 }
 
 /// Ranks `query`, scanning only `pool` when given. The pool must be a superset of the true matches
@@ -309,9 +314,17 @@ pub fn rank(index: &Index, query: &Query, now: i64) -> Hits {
 /// pool is an earlier `matches` vector, which records each position at most once. `now` only orders
 /// the matches (the recency bonus), never decides whether one matches, so a pool stays valid across
 /// seconds. `None` scans the whole index.
-#[must_use]
-pub fn rank_pool(index: &Index, query: &Query, now: i64, pool: Option<&[usize]>) -> Ranked {
-    rank_impl::<true>(index, query, now, pool)
+///
+/// `cancelled` is polled every 1024 positions (`CANCEL_STRIDE`). Once it returns true the scan stops and
+/// `None` comes back, so a superseded query never finishes its scan of a large index.
+pub fn rank_pool(
+    index: &Index,
+    query: &Query,
+    now: i64,
+    pool: Option<&[usize]>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Ranked> {
+    rank_impl::<true>(index, query, now, pool, cancelled)
 }
 
 /// Shared scan behind [`rank`] and [`rank_pool`]. `COLLECT_MATCHES` is a const parameter, so the
@@ -321,7 +334,8 @@ fn rank_impl<const COLLECT_MATCHES: bool>(
     query: &Query,
     now: i64,
     pool: Option<&[usize]>,
-) -> Ranked {
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Ranked> {
     if query.is_empty() {
         // Recently used documents lead, then the newest files that are not already listed. A set
         // replaces the per-item `contains` scan, which was quadratic in the recent list.
@@ -341,13 +355,13 @@ fn rank_impl<const COLLECT_MATCHES: bool>(
                 .copied()
                 .filter(|&pos| pos < index.entries.len() && seen.insert(pos)),
         );
-        return Ranked {
+        return Some(Ranked {
             hits: Hits {
                 total: indices.len(),
                 indices: indices.into_iter().take(DISPLAY_LIMIT).collect(),
             },
             matches: Vec::new(),
-        };
+        });
     }
     // Keep only the display limit in a min-heap, so a query over the whole index allocates a few
     // kilobytes instead of one tuple per entry, and sorts the kept matches only.
@@ -360,12 +374,17 @@ fn rank_impl<const COLLECT_MATCHES: bool>(
     // Hits-only runs cannot read the count off `matches`, so they count here. The const branch
     // removes both this counter and the push from the other instantiation.
     let mut hits_only_total = 0usize;
-    let mut visit = |pos: usize| {
+    let mut visited = 0usize;
+    let mut visit = |pos: usize| -> ControlFlow<()> {
+        visited += 1;
+        if visited.is_multiple_of(CANCEL_STRIDE) && cancelled() {
+            return ControlFlow::Break(());
+        }
         let Some(entry) = index.entries.get(pos) else {
-            return;
+            return ControlFlow::Continue(());
         };
         let Some(value) = score(entry, query, now) else {
-            return;
+            return ControlFlow::Continue(());
         };
         if COLLECT_MATCHES {
             matches.push(pos);
@@ -383,12 +402,14 @@ fn rank_impl<const COLLECT_MATCHES: bool>(
             best.pop();
             best.push(Reverse(candidate));
         }
+        ControlFlow::Continue(())
     };
-    match pool {
+    let finished = match pool {
         Some(pool) => {
             // `visit` pushes a position at most once and every pool is an earlier `matches`
-            // vector (see `state::rerank`), so entries are unique by induction from the full
-            // scan. The set that used to enforce this hashed the whole pool on every keystroke.
+            // vector (see `state::Finder::accept_ranked`), so entries are unique by induction from
+            // the full scan. The set that used to enforce this hashed the whole pool on every
+            // keystroke.
             debug_assert!(
                 {
                     let mut unique = std::collections::HashSet::with_capacity(pool.len());
@@ -396,9 +417,14 @@ fn rank_impl<const COLLECT_MATCHES: bool>(
                 },
                 "pool repeats a position"
             );
-            pool.iter().copied().for_each(&mut visit);
+            pool.iter().copied().try_for_each(&mut visit).is_continue()
         }
-        None => (0..index.entries.len()).for_each(&mut visit),
+        None => (0..index.entries.len())
+            .try_for_each(&mut visit)
+            .is_continue(),
+    };
+    if !finished {
+        return None;
     }
     let total = if COLLECT_MATCHES {
         matches.len()
@@ -407,13 +433,13 @@ fn rank_impl<const COLLECT_MATCHES: bool>(
     };
     let mut scored: Vec<Candidate<'_>> = best.into_iter().map(|Reverse(item)| item).collect();
     scored.sort_unstable_by(|a, b| b.cmp(a));
-    Ranked {
+    Some(Ranked {
         hits: Hits {
             total,
             indices: scored.into_iter().map(|item| item.index).collect(),
         },
         matches,
-    }
+    })
 }
 
 /// One borrowed piece of a name: either plain text or a highlighted term occurrence.
@@ -743,12 +769,12 @@ mod tests {
         let mut prev: Option<(Query, Vec<usize>)> = None;
         for text in steps {
             let query = Query::parse(text, "/h");
-            let full = rank_pool(&idx, &query, NOW, None);
+            let full = ranked(&idx, &query, NOW, None);
             let pool = prev
                 .as_ref()
                 .filter(|(old, _)| narrows(old, &query))
                 .map(|(_, matches)| matches.as_slice());
-            let narrowed = rank_pool(&idx, &query, NOW, pool);
+            let narrowed = ranked(&idx, &query, NOW, pool);
             assert_eq!(narrowed.hits, full.hits, "query {text:?}");
             let mut a = narrowed.matches.clone();
             let mut b = full.matches.clone();
@@ -1007,9 +1033,54 @@ mod tests {
             entry("/h/a/other.txt", false, 0),
         ]);
         let query = Query::parse("notes", "/h");
-        let earlier = rank_pool(&idx, &query, NOW, None);
+        let earlier = ranked(&idx, &query, NOW, None);
         let later = NOW + 3;
-        let pooled = rank_pool(&idx, &query, later, Some(earlier.matches.as_slice()));
-        assert_eq!(pooled, rank_pool(&idx, &query, later, None));
+        let pooled = ranked(&idx, &query, later, Some(earlier.matches.as_slice()));
+        assert_eq!(pooled, ranked(&idx, &query, later, None));
+    }
+
+    /// A ranking that is never cancelled, for the tests that do not exercise cancellation.
+    fn ranked(idx: &Index, query: &Query, now: i64, pool: Option<&[usize]>) -> Ranked {
+        rank_pool(idx, query, now, pool, &|| false).expect("an uncancelled scan finishes")
+    }
+
+    /// An index of `count` matching files, each at a distinct path.
+    fn matching_index(count: usize) -> Index {
+        index(
+            (0..count)
+                .map(|i| entry(&format!("/h/a/notes-{i}.txt"), false, 0))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn scan_polls_cancellation_once_per_stride_and_finishes_when_not_cancelled() {
+        let idx = matching_index(3 * CANCEL_STRIDE);
+        let polls = std::cell::Cell::new(0_usize);
+        let never = || {
+            polls.set(polls.get() + 1);
+            false
+        };
+        let query = Query::parse("notes", "/h");
+        let done = rank_pool(&idx, &query, NOW, None, &never);
+        assert_eq!(
+            done.map(|ranked| ranked.hits.total),
+            Some(3 * CANCEL_STRIDE)
+        );
+        assert_eq!(polls.get(), 3);
+    }
+
+    #[test]
+    fn cancelled_scan_returns_none_at_the_poll_that_cancels() {
+        let idx = matching_index(3 * CANCEL_STRIDE);
+        let polls = std::cell::Cell::new(0_usize);
+        // Polls happen after 1024, 2048 and 3072 positions; the second poll cancels.
+        let cancel_second = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 2
+        };
+        let query = Query::parse("notes", "/h");
+        assert_eq!(rank_pool(&idx, &query, NOW, None, &cancel_second), None);
+        assert_eq!(polls.get(), 2);
     }
 }

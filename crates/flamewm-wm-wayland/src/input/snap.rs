@@ -9,6 +9,9 @@ pub(super) fn move_activated(dx: i32, dy: i32) -> bool {
         || dy.unsigned_abs() >= MOVE_ACTIVATION_THRESHOLD_PX
 }
 
+/// [`move_candidate_framed`] for a window whose titlebar band is drawn. Test-only: live callers pass
+/// their band state to the framed variant.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn move_candidate(
     start: Rect,
@@ -20,6 +23,35 @@ pub(super) fn move_candidate(
     anchor_den: i32,
     anchor_y: i32,
     activated: bool,
+) -> Rect {
+    move_candidate_framed(
+        start,
+        start_mode,
+        restore,
+        start_pointer,
+        pointer,
+        anchor_num,
+        anchor_den,
+        anchor_y,
+        activated,
+        true,
+    )
+}
+
+/// Client-geometry candidate for a move. `anchor_y` is the pointer's offset inside the frame; the
+/// client rect sits one titlebar band below the frame top only when `titlebars` (the band is drawn).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn move_candidate_framed(
+    start: Rect,
+    start_mode: Mode,
+    restore: Rect,
+    start_pointer: (f64, f64),
+    pointer: Point<f64, Logical>,
+    anchor_num: i32,
+    anchor_den: i32,
+    anchor_y: i32,
+    activated: bool,
+    titlebars: bool,
 ) -> Rect {
     if start_mode == Mode::Normal {
         return Rect::new(
@@ -34,9 +66,10 @@ pub(super) fn move_candidate(
     }
     let anchor_x = (f64::from(restore.w) * f64::from(anchor_num) / f64::from(anchor_den.max(1)))
         .round() as i32;
+    let band = if titlebars { TITLEBAR_HEIGHT } else { 0 };
     Rect::new(
         pointer.x.round() as i32 - anchor_x,
-        pointer.y.round() as i32 - anchor_y + TITLEBAR_HEIGHT,
+        pointer.y.round() as i32 - anchor_y + band,
         restore.w,
         restore.h,
     )
@@ -79,11 +112,12 @@ pub(super) fn commit_move_snap(
     target: SnapTarget,
     work: Rect,
     candidate: Rect,
+    client_min: (i32, i32),
 ) {
     if target == SnapTarget::Maximize {
         model.maximize_to(id, work, candidate);
     } else {
-        model.snap_to(id, target, work, candidate);
+        model.snap_to(id, target, work, candidate, client_min);
     }
 }
 

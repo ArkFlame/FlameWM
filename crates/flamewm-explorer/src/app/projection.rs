@@ -374,29 +374,23 @@ thread_local! {
     static SIDEBAR_ROWS:RefCell<Vec<SidebarRow>>=const { RefCell::new(Vec::new()) };
 }
 
-/// Identity of the thumbnail requests one full pass makes: the listing generation, the window
-/// origin, the visible-row count and the exact visible slot mask. A projection that shows the same
-/// window re-requests exactly the rows that are already queued, so the queue is left alone instead of
-/// cloning and re-hashing every waiting key. `origin` (not `first`, which saturates to zero for both
-/// origin 0 and 1) and the mask are part of it because a one-row scroll or a settling glide moves
-/// rows out of view while the window origin and count can stay equal.
+/// Identity of the thumbnail requests one full pass makes: the listing generation, the window origin and
+/// the visible-row count. The painted band (window plus overscan) follows from those two, so the glide
+/// offset and the in-view flags do not change it. A projection that shows the same window re-requests
+/// exactly the rows that are already queued, so the queue is left alone instead of cloning and re-hashing
+/// every waiting key. `origin` (not `first`, which saturates to zero for both origin 0 and 1) is part of
+/// it because a one-row scroll moves the band while the row count stays equal.
 struct ThumbPassKey {
     path: PathBuf,
     revision: u64,
     origin: usize,
     rows: usize,
-    visible: [bool; ROW_SLOTS],
 }
 thread_local! {
     static THUMB_PASS:RefCell<Option<ThumbPassKey>>=const { RefCell::new(None) };
 }
-/// `true` when this pass shows a different window than the last one and must restart the queue.
-fn thumb_pass_changed(
-    tab: &flamewm_explorer::Tab,
-    origin: usize,
-    rows: usize,
-    visible: &[bool; ROW_SLOTS],
-) -> bool {
+/// `true` when this pass paints a different band than the last one and must restart the queue.
+fn thumb_pass_changed(tab: &flamewm_explorer::Tab, origin: usize, rows: usize) -> bool {
     THUMB_PASS.with(|cell| {
         let mut cell = cell.borrow_mut();
         if let Some(key) = cell.as_ref()
@@ -404,7 +398,6 @@ fn thumb_pass_changed(
             && key.revision == tab.revision()
             && key.origin == origin
             && key.rows == rows
-            && key.visible == *visible
         {
             return false;
         }
@@ -413,7 +406,6 @@ fn thumb_pass_changed(
             revision: tab.revision(),
             origin,
             rows,
-            visible: *visible,
         });
         true
     })
@@ -450,10 +442,11 @@ fn breadcrumbs_cached(path: &Path) -> Rc<Vec<(String, PathBuf)>> {
     })
 }
 
-// Leading-crumb fold for the address bar, keyed by path, window width and font size. Measuring a
-// candidate fold lays the document out, so all three inputs can affect its result.
+// Leading-crumb fold for the address bar, keyed by path, window width, font size and the layout
+// measure. Measuring a candidate fold lays the document out, so all four inputs can affect its
+// result; the measure carries the output scale and the backend that widths came from.
 thread_local! {
-    static CRUMB_FOLD:RefCell<Option<(PathBuf,u32,i32,usize)>>=const { RefCell::new(None) };
+    static CRUMB_FOLD:RefCell<Option<(PathBuf,u32,i32,flamewm_ui_document::MeasureSource,usize)>>=const { RefCell::new(None) };
 }
 /// Right inset of the address field's content box: 9px padding plus the 1px border
 /// (`ui/explorer/explorer.css` `.field`).
@@ -517,26 +510,42 @@ fn row_labels<'a>(
         None => true,
     };
     if stale {
-        cache[slot] = Some((
-            LabelKey {
-                path: entry.path.clone(),
-                size: entry.size,
-                modified: entry.modified,
-                directory: entry.directory,
-                symlink: entry.symlink,
-                day,
-            },
-            RowLabels {
-                size: entry.size_label(),
-                modified: entry.modified_label(),
-                kind: view::kind_name(entry),
-                icon: view::file_icon(entry),
-                // The key carries a path clone and a normalised extension; remote paths never thumbnail.
-                thumb: (!remote::is_remote(&entry.path))
-                    .then(|| ThumbKey::of(entry))
-                    .flatten(),
-            },
-        ));
+        let labels = RowLabels {
+            size: entry.size_label(),
+            modified: entry.modified_label(),
+            kind: view::kind_name(entry),
+            icon: view::file_icon(entry),
+            // The key carries a path clone and a normalised extension; remote paths never thumbnail.
+            thumb: (!remote::is_remote(&entry.path))
+                .then(|| ThumbKey::of(entry))
+                .flatten(),
+        };
+        match cache[slot].as_mut() {
+            // A scroll step restales every visible slot: reuse the slot's path buffer (`clone_from`)
+            // instead of allocating a fresh `PathBuf` for each one.
+            Some((key, old)) => {
+                key.path.clone_from(&entry.path);
+                key.size = entry.size;
+                key.modified = entry.modified;
+                key.directory = entry.directory;
+                key.symlink = entry.symlink;
+                key.day = day;
+                *old = labels;
+            }
+            None => {
+                cache[slot] = Some((
+                    LabelKey {
+                        path: entry.path.clone(),
+                        size: entry.size,
+                        modified: entry.modified,
+                        directory: entry.directory,
+                        symlink: entry.symlink,
+                        day,
+                    },
+                    labels,
+                ));
+            }
+        }
     }
     cache[slot]
         .as_ref()
@@ -620,7 +629,11 @@ impl ExplorerApp {
         let tab = self.model.tab();
         let ids = IdTables::get();
         let written = ROW_WRITTEN.with(|cell| *cell.borrow());
-        for (slot, was) in before.iter().enumerate().take(ROW_SLOTS.min(rows + 2)) {
+        for (slot, was) in before
+            .iter()
+            .enumerate()
+            .take(flamewm_explorer::scroll::painted_slots(rows))
+        {
             let index = flamewm_explorer::row_slot_index(origin, slot);
             // Only repaint a row if this DOM slot still contains the item whose selection
             // state was sampled. A recycled slot must wait for the next full row projection.
@@ -865,8 +878,9 @@ impl ExplorerApp {
         let rows = self.visible_rows();
         let fact_start = tab.window_start(rows);
         // Publish the rows the row projection materializes, not the template's static slot
-        // count: one overscan row above and below the viewport (same range as `project_rows`).
-        super::super::workers::set_fact_window(fact_start.saturating_sub(1), fact_start + rows + 1);
+        // count: the window plus its overscan band on both sides (same range as `project_rows`).
+        let band = flamewm_explorer::scroll::overscan_range(fact_start, rows, tab.entries.len());
+        super::super::workers::set_fact_window(band.start, band.end);
         // The path bar always shows the folder; search text belongs to the search field only.
         match self.edit {
             Some(EditMode::Path) => doc.text_ref("address-text", &self.field.display())?,
@@ -1288,8 +1302,8 @@ impl ExplorerApp {
     /// Leading crumbs folded into the "…" slot: 0 shows every crumb; `fold > 0` hides slots
     /// `0..fold-1`, shows "…" in slot `fold-1` and shows the rest. Slot `fold-1` keeps its own
     /// action, so the chevron navigates to the deepest folded ancestor and repeated clicks walk
-    /// up the path. The last crumb is never folded. Cached by path, window width and font size
-    /// because measuring a candidate fold lays the document out.
+    /// up the path. The last crumb is never folded. Cached by path, window width, font size and
+    /// measure identity because measuring a candidate fold lays the document out.
     fn crumb_fold(
         &self,
         doc: &mut impl UiDocumentAccess,
@@ -1299,13 +1313,17 @@ impl ExplorerApp {
     ) -> Result<usize, String> {
         let width = self.window.0.to_bits();
         let font_size = self.theme.font_size_offset();
+        let measure = flamewm_ui_document::measure_identity();
         let cached = CRUMB_FOLD.with(|cell| {
             cell.borrow()
                 .as_ref()
-                .filter(|(cached, key, font, _)| {
-                    cached.as_path() == path && *key == width && *font == font_size
+                .filter(|(cached, key, font, cached_measure, _)| {
+                    cached.as_path() == path
+                        && *key == width
+                        && *font == font_size
+                        && *cached_measure == measure
                 })
-                .map(|(_, _, _, fold)| *fold)
+                .map(|(_, _, _, _, fold)| *fold)
         });
         if let Some(fold) = cached {
             return Ok(fold);
@@ -1323,8 +1341,9 @@ impl ExplorerApp {
             fold += 1;
             self.project_crumbs(&mut *doc, crumbs, fold, ids)?;
         }
-        CRUMB_FOLD
-            .with(|cell| *cell.borrow_mut() = Some((path.to_path_buf(), width, font_size, fold)));
+        CRUMB_FOLD.with(|cell| {
+            *cell.borrow_mut() = Some((path.to_path_buf(), width, font_size, measure, fold));
+        });
         Ok(fold)
     }
 
@@ -1428,7 +1447,9 @@ impl ExplorerApp {
 
     /// One shared modal: four text lines and four fixed-slot buttons, labelled per dialog kind.
     /// Shows the row's decoded thumbnail, or the type icon until it is ready. A slot is rebound only when its image id changes.
-    /// List rows glide: slot k draws window row k-1 at its eased offset; the outer slots are off-window until they settle.
+    /// List rows glide: slot k draws listing row `origin + k - OVERSCAN_ROWS` at its eased offset. The overscan band
+    /// (`OVERSCAN_ROWS` slots each side) is filled here too, hidden, so its rows are complete when they scroll in.
+    /// Rows are filled in `scroll::slot_order`: the window, then the band the list is moving toward.
     /// A glide frame (`full == false`) only moves rows and toggles their visibility: the origin is unchanged, so each
     /// slot keeps the text, icon and background of the last full projection.
     pub(crate) fn project_rows(
@@ -1448,8 +1469,12 @@ impl ExplorerApp {
         let kind_shown = self.show_type;
         let rows = self.visible_rows();
         let origin = self.origin(rows);
-        // One snapshot of the source for all slots, same sequence as `entry_at`; slot k maps to position k-1+origin.
-        let first = origin.saturating_sub(1);
+        // One snapshot of the source for all slots, same sequence as `entry_at`; slot k maps to position
+        // `k - OVERSCAN_ROWS + origin` (`row_slot_index`), so the window starts at the band's first row.
+        let lead = flamewm_explorer::scroll::OVERSCAN_ROWS;
+        let lead_f = lead as f32;
+        let painted = flamewm_explorer::scroll::painted_slots(rows);
+        let first = origin.saturating_sub(lead);
         let today = today_cached();
         // A scroll wheel repeats a full projection for the same window on every glide tick. This key
         // records everything the last full pass rendered; while the glide is running and nothing else
@@ -1506,32 +1531,27 @@ impl ExplorerApp {
                 }
             }
         }
-        // A full pass replaces the thumbnail requests, but only when the window it shows changed:
-        // pruning and re-requesting the same rows cloned every queued key and re-hashed the pending
-        // set on each wake. Search results are re-ordered when the walk finishes, so they always restart.
-        // A job for a row that is still projected in view is kept as-is; only rows that left the view
-        // lose their request (and are never decoded).
+        // In-view flags only decide visibility; every painted row, in view or in the overscan band, is prefetched.
         let mut visible = [false; ROW_SLOTS];
         for (slot, shown) in visible.iter_mut().enumerate() {
-            let y = top + (slot as f32 - 1.0 + glide) * ROW_HEIGHT;
+            let y = top + (slot as f32 - lead_f + glide) * ROW_HEIGHT;
             *shown = y >= top - 0.5 && y + ROW_HEIGHT <= bottom + 0.5;
         }
+        // A full pass replaces the thumbnail requests, but only when the painted band changed: it follows the
+        // origin and the row count, not the glide, so a glide does not re-walk the queue. Pruning and re-requesting
+        // the same rows cloned every queued key and re-hashed the pending set on each wake. Search results are
+        // re-ordered when the walk finishes, so they always restart. A job whose row left the band is dropped.
         if let Some(queue) = self.thumb_queue.as_ref()
-            && (tab.search_rows().is_some() || thumb_pass_changed(tab, origin, rows, &visible))
+            && (tab.search_rows().is_some() || thumb_pass_changed(tab, origin, rows))
         {
             self.thumbs.borrow_mut().start_pass_keeping(queue, |key| {
-                // Window position `pos` holds the entry of absolute row `first + pos`, shown by slot
-                // `first + pos - origin + 1`; a listing at its first row shifts by one because `first`
-                // saturates at zero.
+                // Window position `pos` holds listing row `first + pos`, painted by slot
+                // `first + pos - origin + OVERSCAN_ROWS`; `first` already saturates at zero.
                 window.iter().enumerate().any(|(pos, entry)| {
-                    let slot = (first + pos) as isize - origin as isize + 1;
-                    let shown = usize::try_from(slot)
-                        .ok()
-                        .and_then(|slot| visible.get(slot).copied())
-                        .unwrap_or(false);
-                    shown
-                        && matches!(*entry,Some(entry)
-                        if entry.path==key.path&&entry.size==key.size&&entry.modified==key.modified)
+                    let slot = (first + pos) as isize - origin as isize + lead as isize;
+                    usize::try_from(slot).is_ok_and(|slot| slot < painted)
+                        && matches!(*entry, Some(entry)
+                        if entry.path == key.path && entry.size == key.size && entry.modified == key.modified)
                 })
             });
         }
@@ -1547,11 +1567,13 @@ impl ExplorerApp {
         let occupancy = ROW_LABELS.with(|cell| -> Result<[bool; ROW_SLOTS], String> {
             let mut labels = cell.borrow_mut();
             let mut occupancy = [false; ROW_SLOTS];
-            for slot in 0..ROW_SLOTS {
+            // Slot order is priority order: the window, then the band the list is moving toward. Each slot
+            // touches only its own cache entries, so the order changes when a row is prepared, not what it shows.
+            for slot in flamewm_explorer::scroll::slot_order(rows, self.glide.direction()) {
                 let row = &ids.rows[slot];
                 let index = flamewm_explorer::row_slot_index(origin, slot);
-                let y = top + (slot as f32 - 1.0 + glide) * ROW_HEIGHT;
-                let entry = if slot <= rows + 1 {
+                let y = top + (slot as f32 - lead_f + glide) * ROW_HEIGHT;
+                let entry = if slot < painted {
                     usize::try_from(index)
                         .ok()
                         .and_then(|i| i.checked_sub(first))
@@ -1619,7 +1641,6 @@ impl ExplorerApp {
                         doc,
                         slot,
                         entry,
-                        in_view,
                         text.icon,
                         text.thumb.as_ref(),
                     )?;
@@ -1665,7 +1686,9 @@ impl ExplorerApp {
                     continue;
                 }
                 let row = &ids.rows[slot];
-                let y = top + (slot as f32 - 1.0 + glide) * ROW_HEIGHT;
+                let y = top
+                    + (slot as f32 - flamewm_explorer::scroll::OVERSCAN_ROWS as f32 + glide)
+                        * ROW_HEIGHT;
                 let in_view = y >= top - 0.5 && y + ROW_HEIGHT <= bottom + 0.5;
                 doc.visible(&row.row, in_view)?;
                 doc.position(&row.row, SIDEBAR_WIDTH, y)?;
@@ -1679,12 +1702,11 @@ impl ExplorerApp {
         doc: &mut impl UiDocumentAccess,
         slot: usize,
         entry: &Entry,
-        in_view: bool,
         icon: &'static str,
         thumb: Option<&ThumbKey>,
     ) -> Result<(), String> {
         // The key is built with the row labels, so a full pass no longer clones the path per image row.
-        let thumbnail = thumb.and_then(|key| self.row_thumbnail(key, in_view));
+        let thumbnail = thumb.and_then(|key| self.row_thumbnail(key));
         let ids = IdTables::get();
         let ids = &ids.rows[slot];
         // Only the thumbnail branch asks `row_icon_choice`; the type branch reuses the icon family the
@@ -1768,19 +1790,16 @@ impl ExplorerApp {
     }
 
     /// Cached thumbnail for an image row. A cache miss queues one decode and shows the type icon meanwhile.
-    /// Only rows in view queue a decode: a row scrolled off-screen in the same pass is not decoded.
+    /// Every painted row queues a decode, the window first and the overscan band after it (`slot_order`), so the
+    /// rows that scroll in are already decoded. Rows outside the band never reach here.
     /// A covered window queues none: its uncover projection requests the visible rows again.
-    pub(crate) fn row_thumbnail(
-        &self,
-        key: &ThumbKey,
-        in_view: bool,
-    ) -> Option<(u64, Arc<Vec<u8>>)> {
+    pub(crate) fn row_thumbnail(&self, key: &ThumbKey) -> Option<(u64, Arc<Vec<u8>>)> {
         let mut cache = self.thumbs.borrow_mut();
         match cache.lookup(key) {
             Lookup::Ready(id, pixels) => Some((id, pixels)),
             Lookup::Failed => None,
             Lookup::Missing => {
-                if in_view && !self.hidden.is_hidden() && cache.begin(key)
+                if !self.hidden.is_hidden() && cache.begin(key)
                     && let Some(queue)=&self.thumb_queue
                     // A full queue must not strand the pending mark: drop it so the row asks again.
                     && !queue.push(key.clone())

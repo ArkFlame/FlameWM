@@ -5,13 +5,15 @@
 //! via `wake_fd` on the reactor turn. Full/closed queue is a nonfatal
 //! diagnostic (counter + stderr), never a panic or blocking call.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use flamewm_api::error::ErrorCode;
 use flamewm_api::settings::SettingsSnapshot as ApiSettingsSnapshot;
+use flamewm_api::system::SystemAction;
 use flamewm_control_core::{ControlMutationQueue, ControlRequest, MutationLane};
 use flamewm_control_dbus::MutationDispatcher;
 use flamewm_weather::weather::WeatherSettings;
@@ -78,7 +80,14 @@ thread_local! {
     static PENDING_CLIPBOARD_LISTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     static CLIPBOARD_LIST_OUTCOMES: RefCell<VecDeque<Result<Vec<flamewm_api::clipboard::ClipboardHistoryEntry>, String>>> = const { RefCell::new(VecDeque::new()) };
     static PENDING_WORKSPACE_REMOVALS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    // Volume, mute, brightness and Bluetooth requests whose failure must reach the desktop.
+    static PENDING_FAILURE_NOTICES: RefCell<Vec<(u64, &'static str)>> = const { RefCell::new(Vec::new()) };
+    static LAST_FAILURE_NOTICE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
+
+/// Shortest gap between two failure notifications for user actions. A device that keeps
+/// failing (a stuck Bluetooth adapter, a dragged volume slider) must not flood the desktop.
+const FAILURE_NOTICE_INTERVAL: Duration = Duration::from_secs(10);
 
 const STALE_WORKSPACE_REMOVAL: &str = "The workspace list changed. Open the menu again and retry.";
 
@@ -96,11 +105,15 @@ pub fn notify_stale_workspace_removal() {
 }
 
 fn notify_workspace_removal_failure(message: &str) {
+    notify_user_failure("Could not remove workspace", message);
+}
+
+fn notify_user_failure(summary: &str, message: &str) {
     let mut command = std::process::Command::new("notify-send");
     command
         .arg("--app-name=FlameWM")
         .arg("--")
-        .arg("Could not remove workspace")
+        .arg(summary)
         .arg(message)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -108,8 +121,55 @@ fn notify_workspace_removal_failure(message: &str) {
     if let Err(error) =
         flamewm_integrations_linux::realtime::spawn_user_program_reaped(&mut command)
     {
-        flamewm_api::diag_eprintln!("flamewm-shell: workspace notification unavailable: {error}");
+        flamewm_api::diag_eprintln!("flamewm-shell: failure notification unavailable: {error}");
     }
+}
+
+/// Notification title for a user action whose failure the user must see, or `None` when the
+/// action reports its failure elsewhere or is not a user-facing control.
+fn failure_notice_title(request: &ControlRequest) -> Option<&'static str> {
+    let ControlRequest::SystemAction { action, .. } = request else {
+        return None;
+    };
+    match action {
+        SystemAction::SetVolume(_) => Some("Could not change volume"),
+        SystemAction::SetMute(_) => Some("Could not change mute"),
+        SystemAction::SetBrightness(_) | SystemAction::SetOutputBrightness(_) => {
+            Some("Could not change brightness")
+        }
+        SystemAction::SetBluetoothPowered { .. }
+        | SystemAction::SetBluetoothDiscovering { .. }
+        | SystemAction::BluetoothDevice(_) => Some("Could not change Bluetooth"),
+        _ => None,
+    }
+}
+
+/// Show a failure notice unless one was shown less than [`FAILURE_NOTICE_INTERVAL`] ago.
+/// Suppressed failures still reach the stderr diagnostic.
+fn notify_action_failure(title: &'static str, message: &str) {
+    let now = Instant::now();
+    let due = LAST_FAILURE_NOTICE.with(|last| {
+        let due = last
+            .get()
+            .is_none_or(|previous| now.duration_since(previous) >= FAILURE_NOTICE_INTERVAL);
+        if due {
+            last.set(Some(now));
+        }
+        due
+    });
+    if due {
+        notify_user_failure(title, message);
+    }
+}
+
+fn take_pending_failure_notice(id: u64) -> Option<&'static str> {
+    PENDING_FAILURE_NOTICES.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let index = pending
+            .iter()
+            .position(|(pending_id, _)| *pending_id == id)?;
+        Some(pending.swap_remove(index).1)
+    })
 }
 
 fn take_pending_workspace_removal(id: u64) -> bool {
@@ -293,6 +353,7 @@ pub fn enqueue_action(
     request: ControlRequest,
 ) -> Option<u64> {
     let removing_workspace = matches!(&request, ControlRequest::RemoveWorkspace { .. });
+    let failure_title = failure_notice_title(&request);
     let Some(dispatcher) = dispatcher else {
         action_fail_counter().increment();
         flamewm_api::diag_eprintln!(
@@ -300,6 +361,9 @@ pub fn enqueue_action(
         );
         if removing_workspace {
             notify_workspace_removal_failure("The workspace service is unavailable. Try again.");
+        }
+        if let Some(title) = failure_title {
+            notify_action_failure(title, "The control service is unavailable. Try again.");
         }
         return None;
     };
@@ -311,6 +375,14 @@ pub fn enqueue_action(
             notify_workspace_removal_failure(
                 "The workspace request could not be submitted. Try again.",
             );
+        }
+    }
+    if let Some(title) = failure_title {
+        match id {
+            Some(id) => {
+                PENDING_FAILURE_NOTICES.with(|pending| pending.borrow_mut().push((id, title)));
+            }
+            None => notify_action_failure(title, "The request could not be submitted. Try again."),
         }
     }
     id
@@ -352,12 +424,28 @@ pub fn drain_results_with_settings(
         return;
     };
     while let Some(result) = dispatcher.try_recv_result() {
+        let failure = result.outcome.as_ref().err();
+        if let Some(error) = failure.filter(|error| error.code == ErrorCode::StaleRevision) {
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: control request {} superseded: {}",
+                result.id,
+                error.message
+            );
+        }
         if take_pending_workspace_removal(result.id) {
-            if let Err(error) = &result.outcome {
+            // A stale workspace removal keeps its notice: the user must reopen the menu and retry.
+            if let Some(error) = failure {
                 notify_workspace_removal_failure(&workspace_removal_failure(
                     Some(error.code),
                     &error.message,
                 ));
+            }
+        }
+        if let Some(title) = take_pending_failure_notice(result.id) {
+            // `StaleRevision` is transient: a slider drag sends each step against the state of the
+            // previous one, so a newer request supersedes a rejected one and no notice is due.
+            if let Some(error) = failure.filter(|error| error.code != ErrorCode::StaleRevision) {
+                notify_action_failure(title, &error.message);
             }
         }
         let clipboard_list = PENDING_CLIPBOARD_LISTS.with(|pending| {

@@ -1,10 +1,11 @@
 //! What an interactive move shows: the live client rect (content mode only) and the ring drawn
 //! around the landing rect. Pure, so the two `showContentWhileDragging` modes are unit-tested here.
 
-use flamewm_render_core::outline::RingOverlay;
-
 use crate::model::Rect;
+#[cfg(test)]
 use crate::snap_preview::{Piece, ring_pieces, stroke_damage};
+#[cfg(test)]
+use flamewm_render_core::outline::RingOverlay;
 
 /// Per-motion feedback for a move grab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,8 +38,9 @@ pub(super) fn move_feedback(
 /// Outline damage of a move motion: the stroke damage between the ring of `before` and the ring of
 /// `after`, through the shared [`stroke_damage`]. `style` is the snap-preview ring (the accent), so
 /// the pieces are the ones the preview draws. The live client rect is not outline and is ignored; a
-/// content-mode move with no snap zone therefore damages nothing.
-#[cfg_attr(not(test), allow(dead_code))]
+/// content-mode move with no snap zone therefore damages nothing. Test-only: the live path damages
+/// through `SnapPreview` itself.
+#[cfg(test)]
 pub(super) fn ring_damage(
     style: RingOverlay,
     before: &MoveFeedback,
@@ -51,6 +53,7 @@ pub(super) fn ring_damage(
 }
 
 /// The root-space pieces of a ring frame, empty when no ring is drawn.
+#[cfg(test)]
 fn ring_outline(style: RingOverlay, ring: Option<Rect>) -> Vec<Piece> {
     ring.map_or_else(Vec::new, |r| ring_pieces(style, r.w, r.h, (r.x, r.y)))
 }
@@ -58,22 +61,17 @@ fn ring_outline(style: RingOverlay, ring: Option<Rect>) -> Vec<Piece> {
 /// Whether a move motion must rebuild the cached scene. The DRM path reuses the cached elements on
 /// pointer-only paints, so a moved window or a ring change that the scene holds must rebuild it.
 ///
-/// In fast mode (`fast`, the cursor-slice ring) a ring that only moves or resizes while it stays
-/// visible is drawn by the cursor-only paint, so it does not rebuild. A ring that appears or
-/// disappears (`ring_toggled`) does not rebuild either (the hide scrub covers it); a moved window
-/// (content mode) does. The kill
-/// switch keeps the ring in the scene, so any ring change rebuilds, as before.
+/// In fast mode (`fast`, the cursor-slice ring) a ring that moves, resizes, appears or vanishes is
+/// drawn by the cursor-only paint (a vanishing ring also owes the single scrub paint that
+/// `SnapPreview::hide` queues), so only a moved window (content mode) rebuilds. Rebuilding for the
+/// ring as well made every snap-zone crossing cost two full builds. The kill switch keeps the ring
+/// in the scene, so any ring change rebuilds, as before.
 pub(super) const fn needs_scene_rebuild(
     fast: bool,
     ring_changed: bool,
-    ring_toggled: bool,
     rect_changed: bool,
 ) -> bool {
     if fast {
-        // A ring that appears is drawn by the cursor paint; one that vanishes owes the single scrub
-        // paint `SnapPreview::hide` queues. Rebuilding the scene here as well made every snap-zone
-        // crossing cost two full builds.
-        let _ = ring_toggled;
         rect_changed
     } else {
         ring_changed || rect_changed
@@ -148,27 +146,22 @@ mod tests {
     /// or moved window rebuilds it.
     #[test]
     fn kill_switch_rebuilds_on_any_ring_or_rect_change() {
-        assert!(needs_scene_rebuild(false, true, false, false));
-        assert!(needs_scene_rebuild(false, false, false, true));
-        assert!(needs_scene_rebuild(false, true, true, true));
-        assert!(!needs_scene_rebuild(false, false, false, false));
+        assert!(needs_scene_rebuild(false, true, false));
+        assert!(needs_scene_rebuild(false, false, true));
+        assert!(needs_scene_rebuild(false, true, true));
+        assert!(!needs_scene_rebuild(false, false, false));
     }
 
-    /// Fast mode: a ring that moves while visible is a cursor-only paint. Appearing or vanishing
-    /// rings are cursor paints too (the hide scrub clears them); content-mode window moves rebuild.
+    /// Fast mode: a ring that moves, appears or vanishes is a cursor-only paint (the hide scrub
+    /// clears a vanishing one), so the ring alone never rebuilds; a content-mode window move does.
     #[test]
     fn fast_ring_changes_are_cursor_only_and_only_a_window_move_rebuilds() {
-        assert!(!needs_scene_rebuild(true, true, false, false), "ring moved");
-        assert!(!needs_scene_rebuild(true, false, false, false), "no change");
         assert!(
-            !needs_scene_rebuild(true, true, true, false),
-            "ring appeared: the cursor paint draws it"
+            !needs_scene_rebuild(true, true, false),
+            "ring moved, appeared or vanished"
         );
-        assert!(
-            !needs_scene_rebuild(true, true, true, false),
-            "ring vanished: the hide scrub clears it"
-        );
-        assert!(needs_scene_rebuild(true, true, false, true), "window moved");
+        assert!(!needs_scene_rebuild(true, false, false), "no change");
+        assert!(needs_scene_rebuild(true, true, true), "window moved");
     }
 
     #[test]

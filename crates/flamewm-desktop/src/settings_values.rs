@@ -143,9 +143,17 @@ pub(crate) fn percent_alpha(percent: u8) -> u8 {
 }
 
 /// Accent-derived tokens of `ui/shell/flamewm.css`, with the alpha each keeps in its `:root`.
-pub(crate) const ACCENT_TOKEN_ALPHAS: [(&str, u8); 8] = [
+pub(crate) const ACCENT_TOKEN_ALPHAS: [(&str, u8); 10] = [
     ("--accent", 0xff),
     ("--accent-soft", 0x38),
+    (
+        "--accent-select",
+        flamewm_ui_core::context_menu::MENU_SELECT_WASH_ALPHA,
+    ),
+    (
+        "--accent-select-edge",
+        flamewm_ui_core::context_menu::MENU_SELECT_EDGE_ALPHA,
+    ),
     ("--accent-strong", 0xdd),
     ("--desktop-hover", 0x26),
     ("--desktop-hover-border", 0x4d),
@@ -165,7 +173,7 @@ pub(crate) fn accent_color(snapshot: &SettingsSnapshot) -> UiColor {
 }
 
 /// Accent-derived token values for the desktop; `accentOpacity` scales them like the shell does.
-pub(crate) fn accent_token_values(snapshot: &SettingsSnapshot) -> [(&'static str, UiColor); 8] {
+pub(crate) fn accent_token_values(snapshot: &SettingsSnapshot) -> [(&'static str, UiColor); 10] {
     let accent = accent_color(snapshot);
     let opacity = percent_alpha(setting_percent(snapshot, "accentOpacity", 100));
     ACCENT_TOKEN_ALPHAS.map(|(name, alpha)| {

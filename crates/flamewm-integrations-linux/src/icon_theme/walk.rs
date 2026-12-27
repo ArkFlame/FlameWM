@@ -147,9 +147,13 @@ pub(super) fn child_filter(paths: &[PathBuf], explicit: Option<&str>) -> Vec<Pat
     scored.into_iter().map(|(p, _)| p.clone()).collect()
 }
 
-pub(super) fn read_theme_inherits(roots: &[PathBuf], theme: &str) -> Option<IconThemeIndex> {
-    roots.iter().find_map(|root| {
-        let index_file = theme_dir(root, theme)?.join("index.theme");
+/// `located` is the `(root, theme dir)` list of one theme, in root order (see `locate_theme`).
+pub(super) fn read_theme_inherits(
+    located: &[(PathBuf, PathBuf)],
+    theme: &str,
+) -> Option<IconThemeIndex> {
+    located.iter().find_map(|(_, theme_path)| {
+        let index_file = theme_path.join("index.theme");
         if !index_file.is_file() {
             return None;
         }
@@ -170,9 +174,13 @@ pub(super) fn read_theme_inherits(roots: &[PathBuf], theme: &str) -> Option<Icon
     })
 }
 
-pub(super) fn read_theme_index(roots: &[PathBuf], theme: &str) -> Option<IconThemeIndex> {
-    roots.iter().find_map(|root| {
-        let index_file = theme_dir(root, theme)?.join("index.theme");
+/// Same selection as [`read_theme_inherits`]: the first theme dir whose `index.theme` reads.
+pub(super) fn read_theme_index(
+    located: &[(PathBuf, PathBuf)],
+    theme: &str,
+) -> Option<IconThemeIndex> {
+    located.iter().find_map(|(_, theme_path)| {
+        let index_file = theme_path.join("index.theme");
         if !index_file.is_file() {
             return None;
         }

@@ -3,7 +3,7 @@
 //! Linux abstract sockets avoid stale filesystem entries. Both ends verify the
 //! kernel's peer credentials. The session owner decides which children to stop.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::process::Child;
@@ -16,6 +16,8 @@ use rustix::process::getuid;
 
 const READY_ENV: &str = "FLAMEWM_COMPONENT_READY_SOCKET";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pause before accepting again after a transient accept failure.
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 static NEXT_READY: AtomicU64 = AtomicU64::new(0);
 
 fn display_name(display: &str) -> Result<&str, String> {
@@ -86,7 +88,18 @@ impl ControlServer {
         std::thread::Builder::new()
             .name("flamewm-component-control".into())
             .spawn(move || {
-                while let Ok((mut stream, _)) = listener.accept() {
+                loop {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(_) if thread_stop.load(Ordering::Acquire) => break,
+                        // A transient failure (descriptor exhaustion, an aborted handshake) must not
+                        // end the control thread while this server is still registered: retry after
+                        // a short pause, so a persistent failure costs no busy loop.
+                        Err(_) => {
+                            std::thread::sleep(ACCEPT_RETRY);
+                            continue;
+                        }
+                    };
                     if thread_stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -179,6 +192,11 @@ impl Readiness {
         );
         let listener =
             UnixListener::bind_addr(&address(&name)?).map_err(|error| error.to_string())?;
+        // Readiness is checked by poll before each accept; a connection that vanishes in between
+        // must not block the accept (which would ignore the pidfd and the deadline).
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
         Ok(Self { name, listener })
     }
 
@@ -192,16 +210,17 @@ impl Readiness {
         // A failed component should be reported promptly when pidfds are available.
         let pidfd = pidfd_open(Pid::from_child(child), PidfdFlags::empty()).ok();
         let deadline = Instant::now() + timeout;
+        // The poll set does not change between turns, so it is built once, not per wakeup.
+        let mut fds = vec![PollFd::new(&self.listener, PollFlags::IN)];
+        if let Some(fd) = pidfd.as_ref() {
+            fds.push(PollFd::new(fd, PollFlags::IN));
+        }
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err("component did not report readiness before the deadline".into());
             }
             let time = Timespec::try_from(remaining).map_err(|error| error.to_string())?;
-            let mut fds = vec![PollFd::new(&self.listener, PollFlags::IN)];
-            if let Some(fd) = pidfd.as_ref() {
-                fds.push(PollFd::new(fd, PollFlags::IN));
-            }
             match poll(&mut fds, Some(&time)) {
                 Ok(0) => continue,
                 Ok(_) => {}
@@ -211,9 +230,23 @@ impl Readiness {
             // Prefer a readiness connection already queued by the child: it may exit right
             // after reporting, and the pidfd becomes readable at the same time.
             if fds[0].revents().contains(PollFlags::IN) {
-                let (stream, _) = self.listener.accept().map_err(|error| error.to_string())?;
-                if same_user(&stream).is_ok_and(|pid| pid.as_raw_pid() as u32 == child.id()) {
-                    return Ok(());
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        let ours = same_user(&stream)
+                            .is_ok_and(|pid| pid.as_raw_pid() as u32 == child.id());
+                        if ours {
+                            return Ok(());
+                        }
+                    }
+                    // The queued connection went away between poll and accept; keep waiting.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionAborted
+                        ) => {}
+                    Err(error) => return Err(error.to_string()),
                 }
             }
             if fds.get(1).is_some_and(|fd| !fd.revents().is_empty()) {
@@ -289,5 +322,23 @@ mod tests {
         let mut child = command.spawn().unwrap();
         ready.wait(&child, Duration::from_secs(5)).unwrap();
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn readiness_skips_a_foreign_connection_and_still_honours_the_deadline() {
+        let ready = Readiness::new().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        // This test process is not the child, so its queued connection must not satisfy the wait,
+        // and the wait must return at its deadline instead of blocking in accept.
+        let _foreign = UnixStream::connect_addr(&address(&ready.name).unwrap()).unwrap();
+        let started = Instant::now();
+        let error = ready.wait(&child, Duration::from_millis(200)).unwrap_err();
+        assert!(error.contains("deadline"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

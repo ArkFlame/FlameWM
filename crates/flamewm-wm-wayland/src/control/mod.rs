@@ -253,11 +253,26 @@ pub struct Service {
     /// revision bump, so this stamp is what tells the compositor a scale was saved.
     scale_stamp: std::cell::Cell<Option<std::time::SystemTime>>,
     /// `(stamp, count)` last observed for the persisted workspace topology. The count lives in
-    /// its own file and is asked for on every turn, so an unchanged file must not be re-read.
+    /// its own file and is checked at most once per throttle window, so an unchanged file is not
+    /// re-read.
     workspace_count_cache: std::cell::Cell<Option<(Option<std::time::SystemTime>, Option<usize>)>>,
+    /// `workspaces.conf` beside the settings file. The settings path comes from the process
+    /// environment, which does not change while the service runs, so it is resolved once here.
+    workspace_count_path: PathBuf,
+    /// When the count file was last stat'ed. A turn inside the throttle window keeps the cached count.
+    workspace_count_checked_at: std::cell::Cell<Option<Instant>>,
+    /// The one timer that re-checks the count when the throttle window ends. Armed only while pending.
+    workspace_count_wake: std::cell::Cell<Option<RegistrationToken>>,
+    /// `NetworkManager` `(revision, connected)` last published to the system state. A provider that
+    /// connects or drops can reuse a revision, so the connection bit is part of the key.
+    network_published_key: std::cell::Cell<Option<(u64, bool)>>,
+    /// Sysfs power revision last published to the system state.
+    power_published_revision: std::cell::Cell<Option<u64>>,
     /// When the settings file was last stat'ed for the output scale. A pointer-moving compositor
     /// dispatches many times per second; without this bound each turn issued a `stat`.
     scale_checked_at: std::cell::Cell<Option<Instant>>,
+    /// Worker-parsed settings file for the output scale; the loop reads the finished result only.
+    scale_parse: Arc<Mutex<service::ScaleParse>>,
     /// Alt+Tab previews, kept across opens and bounded (see `ThumbCache`).
     thumbs: RefCell<ThumbCache>,
     started: Instant,
@@ -298,6 +313,9 @@ pub struct Service {
     clipboard_sent: std::cell::Cell<Option<(u64, bool)>>,
     /// Write-readiness source, present only while libdbus has outbound bytes it could not flush.
     write_watch: std::cell::Cell<Option<RegistrationToken>>,
+    /// Armed calloop timer for the `NetworkManager` request expiry, with the instant it fires at. A
+    /// lost reply sends no event, so this timer is the only wake that sweeps it; see `arm_network_wake`.
+    network_wake: std::cell::Cell<Option<(Instant, RegistrationToken)>>,
 }
 
 /// The product settings file. The precedence rule is shared with the X11 window manager in
@@ -427,6 +445,8 @@ pub fn install(
     service.drain_network();
     service.drain_bluetooth();
     service.drain_power();
+    // The initial reconcile may have queued requests; arm their expiry before the loop first blocks.
+    service.arm_network_wake(state);
     Ok(())
 }
 

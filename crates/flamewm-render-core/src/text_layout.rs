@@ -347,7 +347,7 @@ fn hash_key(key: &LayoutKeyRef<'_>) -> u64 {
 /// by an address, so a freed closure's address cannot alias a later one. Epoch-scoped measures are
 /// named by the backend's stable epoch, so their layouts survive across installs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum MeasureSource {
+pub enum MeasureSource {
     Scoped(u64),
     Epoch(u64),
     Default,
@@ -365,30 +365,22 @@ struct LayoutCache {
     /// Entries bucketed by key hash, so a lookup compares only same-hash stored keys. The keys
     /// are already hashes, so [`BucketBuildHasher`] replaces `SipHash` with one multiply-xor.
     entries: std::collections::HashMap<u64, Vec<CacheEntry>, BucketBuildHasher>,
-    /// Least-recently-used order as `stamp -> hash`. The clock is strictly increasing and one touch
-    /// updates one entry, so a stamp names exactly one cached entry: a hit re-files its token under
-    /// the new stamp, and the first key is always the oldest use, which lets eviction remove one
-    /// entry without scanning the map. The same `BTreeMap` order trick as `text_shadow_cache`.
-    order: std::collections::BTreeMap<u64, u64>,
     len: usize,
     clock: u64,
 }
 
 impl LayoutCache {
+    /// A hit restamps its entry and nothing else: no ordering structure is touched and nothing is
+    /// allocated, so the per-paint lookups of unchanged text cost one hash, one bucket probe and
+    /// one key compare.
     fn get(&mut self, key: &LayoutKeyRef<'_>, hash: u64, now: u64) -> Option<Rc<TextLayout>> {
         let entry = self
             .entries
             .get_mut(&hash)?
             .iter_mut()
             .find(|entry| key.matches(&entry.key))?;
-        let previous = entry.stamp;
         entry.stamp = now;
-        let layout = Rc::clone(&entry.layout);
-        // Re-filing under the new stamp is two `O(log n)` map operations and no copy, so a hit
-        // keeps the eviction order exact instead of leaving a stale token behind.
-        self.order.remove(&previous);
-        self.order.insert(now, hash);
-        Some(layout)
+        Some(Rc::clone(&entry.layout))
     }
 
     fn insert(&mut self, key: LayoutKey, hash: u64, layout: Rc<TextLayout>, now: u64) {
@@ -401,13 +393,22 @@ impl LayoutCache {
             layout,
         });
         self.len += 1;
-        self.order.insert(now, hash);
     }
 
-    /// Removes the least recently used entry in `O(log n)`. The first key names the oldest use, so
-    /// the entry is found by its stamp inside that one bucket: the map is never scanned.
+    /// Removes the least recently used entry. Stamps come from a strictly increasing clock and each
+    /// stamp belongs to one entry, so the minimum names the victim. This scans the at most
+    /// [`LAYOUT_CACHE_CAPACITY`] stored entries, but only on a miss, which already pays for a full
+    /// layout pass; a hit never reaches it.
     fn evict_oldest(&mut self) {
-        let Some((stamp, hash)) = self.order.pop_first() else {
+        let mut oldest: Option<(u64, u64)> = None;
+        for (&hash, bucket) in &self.entries {
+            for entry in bucket {
+                if oldest.is_none_or(|(stamp, _)| entry.stamp < stamp) {
+                    oldest = Some((entry.stamp, hash));
+                }
+            }
+        }
+        let Some((stamp, hash)) = oldest else {
             return;
         };
         let Some(bucket) = self.entries.get_mut(&hash) else {
@@ -440,6 +441,14 @@ fn measure_source() -> MeasureSource {
         None => MeasureSource::Fontdue,
         Some(source) => source,
     }
+}
+
+/// Identity of the layout measure in effect on this thread right now. Layout results that are
+/// cached outside this module (such as the document's whole-layout memo) must compare it, so a
+/// layout measured under one source is never served under another.
+#[must_use]
+pub fn measure_identity() -> MeasureSource {
+    measure_source()
 }
 
 /// Number of uncached layout passes run on this thread. A cache hit does not increment it.
@@ -595,75 +604,29 @@ fn layout_styled_uncached(
     let mut lines: Vec<TextLine> = Vec::new();
 
     for paragraph in normalized.split('\n') {
+        if wrap == TextWrap::Wrap && !break_anywhere {
+            let mut stream = WrapStream::new(family, size, weight, avail_width);
+            stream.push_str(paragraph, &mut lines);
+            stream.finish(&mut lines);
+            continue;
+        }
         let collapsed = collapse_whitespace(paragraph);
         if collapsed.is_empty() {
             lines.push(TextLine::default());
         } else if wrap == TextWrap::NoWrap {
             // A degenerate width (0 from an explicit `width:0`) must still measure one line:
-            // the greedy path below would split the run into one line per character.
+            // the char-split path would give one line per character.
             if overflow == TextOverflow::Ellipsis && avail_ok {
                 push_ellipsized(&mut lines, &collapsed, family, size, avail_width, weight);
             } else {
                 push_measured(&mut lines, &collapsed, family, size, weight);
             }
-        } else if break_anywhere {
+        } else {
+            // `break_anywhere`: runs of graphemes fill each line. Wrapping words never reach here.
             let tail = push_chunks(&mut lines, &collapsed, family, size, avail_width, weight);
             if !tail.is_empty() {
                 push_measured(&mut lines, tail, family, size, weight);
             }
-        } else {
-            // Greedy word fill; overlong or degenerate-avail tokens char-split.
-            // Sized once for the whole paragraph: a line never grows past its source text.
-            let mut current = String::with_capacity(collapsed.len());
-            let mut current_w = 0.0f32;
-            // Candidate lines are measured as whole strings, never summed from per-word widths:
-            // a backend's measure rounds per call, so sums drift from the painted line.
-            let flush = |current: &mut String, current_w: &mut f32, lines: &mut Vec<TextLine>| {
-                if !current.is_empty() {
-                    lines.push(TextLine {
-                        width: *current_w,
-                        text: Arc::from(current.as_str()),
-                    });
-                    // Clear instead of take: the paragraph buffer keeps its capacity for the
-                    // next line instead of regrowing from zero.
-                    current.clear();
-                }
-                *current_w = 0.0;
-            };
-            for word in collapsed.split(' ') {
-                let word_w = text_width(word, family, size, weight);
-                if !avail_ok || !fits(word_w, avail_width) {
-                    flush(&mut current, &mut current_w, &mut lines);
-                    // The unfinished last piece stays open so the next word can still join it.
-                    let tail = push_chunks(&mut lines, word, family, size, avail_width, weight);
-                    if !tail.is_empty() {
-                        current.push_str(tail);
-                        current_w = text_width(tail, family, size, weight);
-                    }
-                    continue;
-                }
-                if current.is_empty() {
-                    current.push_str(word);
-                    current_w = word_w;
-                    continue;
-                }
-                // Grow the candidate line in place and measure it as a whole string, then keep it
-                // or drop the appended word. Rebuilding `current` through `format!` allocated a
-                // fresh line buffer per word.
-                let kept = current.len();
-                current.push(' ');
-                current.push_str(word);
-                let candidate = text_width(&current, family, size, weight);
-                if fits(candidate, avail_width) {
-                    current_w = candidate;
-                } else {
-                    current.truncate(kept);
-                    flush(&mut current, &mut current_w, &mut lines);
-                    current.push_str(word);
-                    current_w = word_w;
-                }
-            }
-            flush(&mut current, &mut current_w, &mut lines);
         }
     }
 
@@ -823,6 +786,139 @@ fn push_chunks<'a>(
     }
     // The tail is empty exactly when the last grapheme stood alone as too wide.
     &text[start_byte..]
+}
+
+/// Greedy word wrap of one paragraph, fed its text in pieces.
+///
+/// Any split of the text gives the lines a whole-paragraph layout gives. A word is decided only
+/// once a space or the end of the paragraph ends it, and the decision measures only complete
+/// strings (the open line with the word appended, and the word alone). Those are strings a
+/// whole-paragraph layout measures too, so no split changes any measured width. Lines that can no
+/// longer change are pushed out as they settle. The unfinished word and the open
+/// line stay in the state; [`WrapStream::tail`] gives the lines the paragraph would end with now.
+///
+/// The text must not hold a line break: a caller splits paragraphs first. The measure in effect
+/// must not change while a paragraph is open.
+#[derive(Clone, Debug)]
+pub struct WrapStream<'a> {
+    family: Option<&'a str>,
+    font_size: f32,
+    weight: u16,
+    avail_width: f32,
+    /// Committed words of the open line, joined by single spaces.
+    line: String,
+    line_width: f32,
+    /// Characters of the word being typed. Never holds ASCII whitespace.
+    word: String,
+    /// True once the paragraph has a character that is not ASCII whitespace.
+    has_text: bool,
+}
+
+impl<'a> WrapStream<'a> {
+    /// An empty paragraph set in `family` at `font_size` and `weight`, wrapped at `avail_width`.
+    #[must_use]
+    pub fn new(family: Option<&'a str>, font_size: f32, weight: u16, avail_width: f32) -> Self {
+        Self {
+            family,
+            font_size,
+            weight,
+            avail_width,
+            line: String::new(),
+            line_width: 0.0,
+            word: String::new(),
+            has_text: false,
+        }
+    }
+
+    /// Appends `text`. Lines that can no longer change are pushed onto `out`.
+    pub fn push_str(&mut self, text: &str, out: &mut Vec<TextLine>) {
+        for ch in text.chars() {
+            if !ch.is_ascii_whitespace() {
+                self.word.push(ch);
+                self.has_text = true;
+            } else if !self.word.is_empty() {
+                // The space ends the word, so its place in the fill is now decided.
+                let word = std::mem::take(&mut self.word);
+                self.place(&word, out);
+                self.word = word;
+                self.word.clear();
+            }
+        }
+    }
+
+    /// Ends the paragraph, pushing its remaining lines onto `out`. A paragraph without text is one
+    /// empty line.
+    pub fn finish(mut self, out: &mut Vec<TextLine>) {
+        if !self.has_text {
+            out.push(TextLine::default());
+            return;
+        }
+        if !self.word.is_empty() {
+            let word = std::mem::take(&mut self.word);
+            self.place(&word, out);
+        }
+        self.flush(out);
+    }
+
+    /// The lines the paragraph would end with if it ended now. Leaves the stream unchanged.
+    /// Costs one open line and one word, not the whole paragraph.
+    #[must_use]
+    pub fn tail(&self) -> Vec<TextLine> {
+        let mut out = Vec::new();
+        self.clone().finish(&mut out);
+        out
+    }
+
+    /// The greedy step for one complete word.
+    fn place(&mut self, word: &str, out: &mut Vec<TextLine>) {
+        let (family, size, weight, avail) =
+            (self.family, self.font_size, self.weight, self.avail_width);
+        let avail_ok = avail.is_finite() && avail > 0.0;
+        let word_w = text_width(word, family, size, weight);
+        if !avail_ok || !fits(word_w, avail) {
+            // An overlong or degenerate-width word fills lines by itself. Its unfinished last piece
+            // stays open so the next word can still join it.
+            self.flush(out);
+            let tail = push_chunks(out, word, family, size, avail, weight);
+            if !tail.is_empty() {
+                self.line.push_str(tail);
+                self.line_width = text_width(tail, family, size, weight);
+            }
+            return;
+        }
+        if self.line.is_empty() {
+            self.line.push_str(word);
+            self.line_width = word_w;
+            return;
+        }
+        // Grow the candidate line in place and measure it as a whole string, then keep it or drop
+        // the appended word. Candidate lines are never summed from per-word widths: a backend's
+        // measure rounds per call, so sums drift from the painted line.
+        let kept = self.line.len();
+        self.line.push(' ');
+        self.line.push_str(word);
+        let candidate = text_width(&self.line, family, size, weight);
+        if fits(candidate, avail) {
+            self.line_width = candidate;
+        } else {
+            self.line.truncate(kept);
+            self.flush(out);
+            self.line.push_str(word);
+            self.line_width = word_w;
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<TextLine>) {
+        if !self.line.is_empty() {
+            out.push(TextLine {
+                width: self.line_width,
+                text: Arc::from(self.line.as_str()),
+            });
+            // Clear instead of take: the buffer keeps its capacity for the next line.
+            self.line.clear();
+        }
+        self.line_width = 0.0;
+    }
 }
 
 /// Collapses ASCII whitespace runs to one space and trims paragraph edges. Borrows the input
@@ -1399,54 +1495,40 @@ mod tests {
         assert_eq!(layout_pass_count() - before, 0);
     }
 
-    /// Live eviction tokens: one per entry that still carries the token's stamp. Every cached entry
-    /// must own at least one, or eviction could never remove it.
-    fn live_tokens(cache: &LayoutCache) -> usize {
-        cache
-            .order
-            .iter()
-            .filter(|token| {
-                let (stamp, hash) = (*token.0, *token.1);
-                cache
-                    .entries
-                    .get(&hash)
-                    .is_some_and(|bucket| bucket.iter().any(|entry| entry.stamp == stamp))
-            })
-            .count()
+    /// Entries actually stored across all buckets; must always equal the cached `len`.
+    fn stored_entries(cache: &LayoutCache) -> usize {
+        cache.entries.values().map(Vec::len).sum()
     }
 
-    /// The eviction order is the whole eviction cost: a hit re-files its own token and never scans
-    /// a bucket, so the queue holds one token per entry no matter how many paints hit it.
+    /// Repeated hits on one layout keep a single stored entry: a hit restamps, it never inserts.
     #[test]
-    fn hit_tokens_keep_the_eviction_queue_bounded() {
+    fn hits_do_not_grow_the_cache() {
         clear_layout_cache();
         for _ in 0..(LAYOUT_CACHE_CAPACITY * 4) {
             let _ = layout_text("hot", 13.0, 1000.0, TextWrap::NoWrap, false);
         }
-        let (len, order, live) = LAYOUT_CACHE.with(|cache| {
+        let (len, stored) = LAYOUT_CACHE.with(|cache| {
             let cache = cache.borrow();
-            (cache.len, cache.order.len(), live_tokens(&cache))
+            (cache.len, stored_entries(&cache))
         });
         assert_eq!(len, 1);
-        assert_eq!(order, len, "one eviction token per entry");
-        assert_eq!(live, len);
+        assert_eq!(stored, len);
     }
 
-    /// After a stream of distinct inserts every entry keeps exactly one live token, so eviction
-    /// removes one entry instead of scanning the map.
+    /// After a stream of distinct inserts the cache holds exactly its capacity, and the stored
+    /// entries agree with the counter, so every eviction removes exactly one entry.
     #[test]
-    fn eviction_queue_tracks_every_entry_after_inserts() {
+    fn stored_entries_match_len_after_inserts() {
         clear_layout_cache();
         for i in 0..(LAYOUT_CACHE_CAPACITY * 4) {
             let _ = layout_text(&format!("fill {i}"), 13.0, 1000.0, TextWrap::NoWrap, false);
         }
-        let (len, order, live) = LAYOUT_CACHE.with(|cache| {
+        let (len, stored) = LAYOUT_CACHE.with(|cache| {
             let cache = cache.borrow();
-            (cache.len, cache.order.len(), live_tokens(&cache))
+            (cache.len, stored_entries(&cache))
         });
         assert_eq!(len, LAYOUT_CACHE_CAPACITY);
-        assert_eq!(order, len, "one eviction token per entry");
-        assert_eq!(live, len, "every live entry must own one live token");
+        assert_eq!(stored, len);
     }
 
     /// A hit moves an entry to the most recently used end, so the next eviction takes its
@@ -1674,6 +1756,215 @@ mod tests {
             );
             assert_eq!(texts(&document), ["aaaa bbbb", "cccc"]);
             assert_eq!(texts(&wide), ["aaaa", "bbbb", "cccc"]);
+        });
+    }
+
+    /// The greedy fill as it was before [`WrapStream`], run over the whole text in one pass. Every
+    /// streamed split must reproduce it.
+    fn reference_wrap(text: &str, font_size: f32, avail_width: f32) -> Vec<TextLine> {
+        let weight = REGULAR_WEIGHT;
+        let avail_ok = avail_width.is_finite() && avail_width > 0.0;
+        let flush = |current: &mut String, current_w: &mut f32, lines: &mut Vec<TextLine>| {
+            if !current.is_empty() {
+                lines.push(TextLine {
+                    width: *current_w,
+                    text: Arc::from(current.as_str()),
+                });
+                current.clear();
+            }
+            *current_w = 0.0;
+        };
+        let mut lines = Vec::new();
+        for paragraph in text.split('\n') {
+            let collapsed = collapse_whitespace(paragraph);
+            if collapsed.is_empty() {
+                lines.push(TextLine::default());
+                continue;
+            }
+            let mut current = String::new();
+            let mut current_w = 0.0f32;
+            for word in collapsed.split(' ') {
+                let word_w = text_width(word, None, font_size, weight);
+                if !avail_ok || !fits(word_w, avail_width) {
+                    flush(&mut current, &mut current_w, &mut lines);
+                    let tail = push_chunks(&mut lines, word, None, font_size, avail_width, weight);
+                    if !tail.is_empty() {
+                        current.push_str(tail);
+                        current_w = text_width(tail, None, font_size, weight);
+                    }
+                    continue;
+                }
+                if current.is_empty() {
+                    current.push_str(word);
+                    current_w = word_w;
+                    continue;
+                }
+                let kept = current.len();
+                current.push(' ');
+                current.push_str(word);
+                let candidate = text_width(&current, None, font_size, weight);
+                if fits(candidate, avail_width) {
+                    current_w = candidate;
+                } else {
+                    current.truncate(kept);
+                    flush(&mut current, &mut current_w, &mut lines);
+                    current.push_str(word);
+                    current_w = word_w;
+                }
+            }
+            flush(&mut current, &mut current_w, &mut lines);
+        }
+        lines
+    }
+
+    /// Streams `text` in pieces cut at `cuts` (ascending char boundaries). After every piece the
+    /// settled lines plus the tail must equal the reference layout of the text so far, and
+    /// finishing must give the reference layout of the whole text.
+    fn assert_streams_like_reference(text: &str, cuts: &[usize], font_size: f32, avail: f32) {
+        let mut settled = Vec::new();
+        let mut stream = WrapStream::new(None, font_size, REGULAR_WEIGHT, avail);
+        let mut start = 0;
+        for end in cuts.iter().copied().chain(std::iter::once(text.len())) {
+            stream.push_str(&text[start..end], &mut settled);
+            start = end;
+            let mut shown = settled.clone();
+            shown.extend(stream.tail());
+            assert_eq!(
+                shown,
+                reference_wrap(&text[..end], font_size, avail),
+                "{text:?} cut at {end}, width {avail}"
+            );
+        }
+        stream.finish(&mut settled);
+        assert_eq!(
+            settled,
+            reference_wrap(text, font_size, avail),
+            "{text:?}, width {avail}"
+        );
+    }
+
+    /// Cut lists over the interior char boundaries of `text`: none, every boundary, every nth, and
+    /// a fixed pseudo-random third. Multi-byte characters are never split.
+    fn cut_patterns(text: &str) -> Vec<Vec<usize>> {
+        let boundaries: Vec<usize> = text.char_indices().map(|(at, _)| at).skip(1).collect();
+        let mut patterns = vec![Vec::new(), boundaries.clone()];
+        for step in [2, 3, 5, 7] {
+            patterns.push(boundaries.iter().copied().step_by(step).collect());
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        patterns.push(
+            boundaries
+                .iter()
+                .copied()
+                .filter(|_| {
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    seed >> 62 == 0
+                })
+                .collect(),
+        );
+        patterns
+    }
+
+    /// Widths that hit each fit decision: degenerate, narrow, wide, and the exact measured advance
+    /// of every prefix that ends a word, so a candidate line lands exactly on the limit.
+    fn probe_widths(text: &str) -> Vec<f32> {
+        let mut widths = vec![0.0, 1.0, 6.5, 13.0, 40.5, 1000.0];
+        for (at, ch) in text.char_indices() {
+            let end = at + ch.len_utf8();
+            if ch == ' ' || end == text.len() {
+                widths.push(text_width(&text[..end], None, 13.0, REGULAR_WEIGHT));
+            }
+        }
+        widths
+    }
+
+    fn stream_texts() -> Vec<&'static str> {
+        vec![
+            "",
+            " ",
+            "x",
+            "aa bb cc",
+            "  leading and trailing  ",
+            "tabs\tand\u{a0}nbsp  double\u{3000}space",
+            "averyveryverylongtokenthatoverflowsthewidth and more",
+            "héllo wörld, naïve café",
+            "日本語のテキスト と 日本語",
+            "e\u{301}e\u{301}e\u{301} a\u{308}b c",
+            "👍🏽 emoji 👨\u{200d}👩\u{200d}👧 family",
+            "שָׁלוֹם עולם חדש",
+            "ab cd ef gh ij kl mn op",
+        ]
+    }
+
+    fn check_stream_splits() {
+        for text in stream_texts() {
+            let patterns = cut_patterns(text);
+            for avail in probe_widths(text) {
+                for cuts in &patterns {
+                    assert_streams_like_reference(text, cuts, 13.0, avail);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_stream_equals_the_whole_layout_for_every_split() {
+        let fake = |text: &str, _: Option<&str>, size: f32, _: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
+        with_measure(&fake, check_stream_splits);
+        check_stream_splits();
+    }
+
+    #[test]
+    fn wrapped_layout_equals_the_reference_at_every_width() {
+        let mut texts = stream_texts();
+        texts.push("one two\n\nthree  four\n");
+        let fake = |text: &str, _: Option<&str>, size: f32, _: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
+        for measured in [true, false] {
+            let run = || {
+                for text in &texts {
+                    for avail in [0.0, 6.5, 13.0, 26.0, 40.5, 1000.0] {
+                        let laid = layout_text(text, 13.0, avail, TextWrap::Wrap, false);
+                        assert_eq!(
+                            laid.lines,
+                            reference_wrap(text, 13.0, avail),
+                            "{text:?} at width {avail}"
+                        );
+                    }
+                }
+            };
+            if measured {
+                with_measure(&fake, run);
+            } else {
+                run();
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_stream_tail_leaves_the_stream_unchanged() {
+        let fake = |text: &str, _: Option<&str>, size: f32, _: u16| {
+            text.chars().count() as f32 * size * 0.5
+        };
+        with_measure(&fake, || {
+            let mut settled = Vec::new();
+            let mut stream = WrapStream::new(None, 13.0, REGULAR_WEIGHT, 30.0);
+            stream.push_str("alpha beta gamma delta", &mut settled);
+            let before = stream.tail();
+            let again = stream.tail();
+            assert_eq!(before, again);
+            stream.push_str(" epsilon", &mut settled);
+            let mut shown = settled.clone();
+            shown.extend(stream.tail());
+            assert_eq!(
+                shown,
+                reference_wrap("alpha beta gamma delta epsilon", 13.0, 30.0)
+            );
         });
     }
 }

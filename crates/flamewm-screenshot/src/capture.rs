@@ -40,18 +40,21 @@ impl<'a, C: Connection> X11Capture<'a, C> {
 
 impl<C: Connection> Capture for X11Capture<'_, C> {
     fn capture(&self, rect: Rect) -> Result<Image> {
-        grab_or_shm(self.conn, self.screen, rect, &mut self.shm.borrow_mut())
+        let mut shm = self.shm.borrow_mut();
+        let image = grab_or_shm(self.conn, self.screen, rect, &mut shm);
+        // The pixels are in our memory once the grab returns. The segment is screen-sized and would
+        // otherwise stay attached through the interactive selection, so release it here.
+        shm.release(self.conn);
+        image
     }
 }
 
 impl<C: Connection> X11Capture<'_, C> {
-    /// Detaches the MIT-SHM segment once the owner has taken its last capture. The server otherwise
-    /// keeps a screen-sized buffer attached until the process exits, through encoding and the
-    /// notification. The pixels were already copied out of the segment by then.
+    /// Ends the capture. `capture` already releases the MIT-SHM segment once its pixels are copied
+    /// out, so this only detaches one a failed capture left behind.
     pub fn finish(self) {
-        if let Some(old) = self.shm.into_inner().segment.take() {
-            let _ = self.conn.shm_detach(old.seg);
-        }
+        let mut shm = self.shm.into_inner();
+        shm.release(self.conn);
     }
 }
 
@@ -77,6 +80,21 @@ impl Rect {
             w: (r - x) as u32,
             h: (b - y) as u32,
         })
+    }
+    /// Smallest rectangle covering both `self` and `other`.
+    pub fn union(self, other: Self) -> Self {
+        let x0 = i64::from(self.x).min(i64::from(other.x));
+        let y0 = i64::from(self.y).min(i64::from(other.y));
+        let x1 =
+            (i64::from(self.x) + i64::from(self.w)).max(i64::from(other.x) + i64::from(other.w));
+        let y1 =
+            (i64::from(self.y) + i64::from(self.h)).max(i64::from(other.y) + i64::from(other.h));
+        Self {
+            x: x0 as i32,
+            y: y0 as i32,
+            w: (x1 - x0) as u32,
+            h: (y1 - y0) as u32,
+        }
     }
     pub fn from_points(ax: i32, ay: i32, bx: i32, by: i32) -> Self {
         let x = ax.min(bx);
@@ -146,6 +164,9 @@ impl Image {
                 .copy_within(start..start + row_bytes, row * row_bytes);
         }
         self.rgba.truncate(bytes);
+        // The truncated buffer keeps the full frame's capacity; release it now, while the frame is
+        // gone, instead of holding it through encoding and the clipboard hand-off.
+        self.rgba.shrink_to_fit();
         self.width = rect.w;
         self.height = rect.h;
         Ok(self)
@@ -155,14 +176,17 @@ impl Image {
         if self.rgba.len() != bounded_frame_len(stride, self.height)? {
             return Err("invalid capture buffer length".into());
         }
-        let mut encoder = png::Encoder::new(output, self.width, self.height);
+        // The encoder emits each chunk as several small writes; buffering keeps them off the file.
+        let mut output = std::io::BufWriter::with_capacity(256 * 1024, output);
+        let mut encoder = png::Encoder::new(&mut output, self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
         let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
         stream.write_all(&self.rgba).map_err(|e| e.to_string())?;
         stream.finish().map_err(|e| e.to_string())?;
-        writer.finish().map_err(|e| e.to_string())
+        writer.finish().map_err(|e| e.to_string())?;
+        output.flush().map_err(|e| e.to_string())
     }
 }
 
@@ -583,14 +607,29 @@ pub fn image_stride(width: u32, scanline_pad: u8) -> usize {
     (width as usize * 32).div_ceil(pad) * pad / 8
 }
 
+/// Consecutive MIT-SHM failures after which a capture owner stops trying shared memory.
+const SHM_FAILURE_LIMIT: u8 = 3;
+
 /// MIT-SHM state for one capture owner. The segment is a file descriptor passed to the
-/// server (SHM 1.2), so no System V IPC or raw FFI is needed. A failed setup disables SHM
-/// for this owner and every capture falls back to `GetImage`.
+/// server (SHM 1.2), so no System V IPC or raw FFI is needed. A failed grab falls back to
+/// `GetImage` for that capture only; after [`SHM_FAILURE_LIMIT`] failures in a row, every
+/// later capture of this owner uses `GetImage`.
 #[derive(Default)]
 pub struct ShmState {
     segment: Option<ShmSegment>,
-    disabled: bool,
+    /// Failed grabs since the last success.
+    failures: u8,
     buffers: FrameBuffers,
+}
+
+impl ShmState {
+    /// Detaches the server-side segment, if one is attached. The next grab creates a new one. The
+    /// pixels must already be copied out: the server may write into the segment until it is detached.
+    fn release<C: Connection>(&mut self, conn: &C) {
+        if let Some(old) = self.segment.take() {
+            let _ = conn.shm_detach(old.seg);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -633,20 +672,27 @@ pub fn grab_or_shm<C: Connection>(
     let rect = requested
         .intersect(root_bounds(conn, screen))
         .ok_or("capture rectangle offscreen")?;
-    if !state.disabled {
+    if state.failures < SHM_FAILURE_LIMIT {
         match grab_shm(conn, screen, rect, state) {
-            Ok(image) => return Ok(image),
+            Ok(image) => {
+                state.failures = 0;
+                return Ok(image);
+            }
             Err(error) => {
-                // Report the failed shared-memory readback once, then keep capturing via GetImage.
-                eprintln!("FlameWM: shared-memory capture unavailable; using GetImage: {error}");
-                state.disabled = true;
-                // Detach before dropping the segment handle (as `finish` and the
-                // resize path do): dropping `ShmSegment` only closes the local
-                // file, so clearing it without this request leaks the server-side
-                // segment for the life of the connection.
-                if let Some(old) = state.segment.take() {
-                    let _ = conn.shm_detach(old.seg);
+                state.failures = state.failures.saturating_add(1);
+                if state.failures >= SHM_FAILURE_LIMIT {
+                    eprintln!(
+                        "FlameWM: shared-memory capture disabled after {SHM_FAILURE_LIMIT} failures; using GetImage: {error}"
+                    );
+                } else {
+                    eprintln!(
+                        "FlameWM: shared-memory capture failed; using GetImage for this capture: {error}"
+                    );
                 }
+                // Detach before dropping the segment handle: dropping `ShmSegment` only closes
+                // the local file, so clearing it without this request leaks the server-side
+                // segment for the life of the connection.
+                state.release(conn);
             }
         }
     }
@@ -671,9 +717,7 @@ fn grab_shm<C: Connection>(
     let len = bounded_frame_len(image_stride(rect.w, pad), rect.h)?;
     let reuse = matches!(&state.segment, Some(s) if s.len >= len);
     if !reuse {
-        if let Some(old) = state.segment.take() {
-            let _ = conn.shm_detach(old.seg);
-        }
+        state.release(conn);
         state.segment = Some(create_segment(conn, len)?);
     }
     let segment = state.segment.as_ref().ok_or("shm segment missing")?;

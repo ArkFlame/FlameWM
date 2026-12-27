@@ -733,31 +733,24 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     .spawn()
                 {
                     Ok(mut child) => {
-                        let deadline = std::time::Instant::now() + OPEN_DEADLINE;
                         // xdg-open is usually instant; when a handler hangs, probe on a
                         // widening interval instead of a fixed 50 ms tick for 30 s.
-                        let mut pause = std::time::Duration::from_millis(50);
-                        loop {
-                            match child.try_wait() {
-                                Ok(Some(status)) if status.success() => break Ok(()),
-                                Ok(Some(status)) => {
-                                    break Err(format!(
-                                        "could not open {uri}: xdg-open exited with {status}"
-                                    ));
-                                }
-                                Ok(None) if std::time::Instant::now() < deadline => {
-                                    thread::sleep(pause);
-                                    pause = (pause * 2).min(std::time::Duration::from_millis(250));
-                                }
-                                Ok(None) => {
-                                    let _ = child.kill();
-                                    let _ = child.wait();
-                                    break Err(format!("could not open {uri}: xdg-open timed out"));
-                                }
-                                Err(error) => {
-                                    break Err(format!("could not open {uri}: {error}"));
-                                }
+                        match flamewm_api::child_wait::wait_until(
+                            &mut child,
+                            OPEN_DEADLINE,
+                            std::time::Duration::from_millis(50),
+                            std::time::Duration::from_millis(250),
+                        ) {
+                            Ok(Some(status)) if status.success() => Ok(()),
+                            Ok(Some(status)) => Err(format!(
+                                "could not open {uri}: xdg-open exited with {status}"
+                            )),
+                            Ok(None) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                Err(format!("could not open {uri}: xdg-open timed out"))
                             }
+                            Err(error) => Err(format!("could not open {uri}: {error}")),
                         }
                     }
                     Err(error) => Err(format!("could not open {uri}: {error}")),
@@ -802,6 +795,27 @@ impl<T: ControlTransport> SettingsApplication<T> {
         // A step already at the bound writes nothing: no churn for an unchanged value.
         if next == current {
             return Ok(());
+        }
+        // A stepped member of a switched group turns its group on in the same transaction. Its
+        // stored value resolves to the default while the switch is off, so a step without this
+        // would store a value that changes nothing on screen.
+        if let Some(group) = flamewm_api::settings_groups::group_of(key)
+            && group.switch != key
+            && !self.group_custom(group.name)
+        {
+            return self.submit_settings_changes(
+                vec![
+                    flamewm_api::settings::SettingsChange {
+                        key: key.to_owned(),
+                        value: Some(SettingValue::Percent(next)),
+                    },
+                    flamewm_api::settings::SettingsChange {
+                        key: group.switch.to_owned(),
+                        value: Some(SettingValue::Boolean(true)),
+                    },
+                ],
+                JobFollow::None,
+            );
         }
         // The queued write keeps the stepped value on screen until its ack lands, so the glass
         // rows do not snap back to the cache between repeats.
@@ -861,14 +875,15 @@ impl<T: ControlTransport> SettingsApplication<T> {
         self.font_page = 0;
     }
 
-    /// The filtered picker rows for the current scan and filter. Never scans on the UI thread: with no
-    /// scan held it starts the background job and returns no rows until `poll_font_scan` installs it.
-    fn font_picker_rows(&mut self) -> Result<Vec<installed_fonts::PickerRow>, String> {
+    /// The page of the filtered picker for the current scan, filter and page. Never scans on the UI
+    /// thread: with no scan held it starts the background job and reports no rows until `poll_font_scan`
+    /// installs it.
+    fn font_picker_page(&mut self) -> installed_fonts::PickerPage {
         let Some(scan) = self.font_scan.as_ref() else {
             self.prepare_font_scan();
-            return Ok(Vec::new());
+            return installed_fonts::PickerPage::default();
         };
-        Ok(installed_fonts::picker_rows(&scan.picker, &self.font_query))
+        installed_fonts::picker_page(&scan.picker, &self.font_query, self.font_page)
     }
 
     /// Starts the font scan off the UI thread when none is held or in flight. The page shows
@@ -949,23 +964,20 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     /// Moves the picker one page: `step` 1 = next, -1 = previous. Stops at the first and last pages.
     pub(crate) fn step_font_page(&mut self, step: i8) -> Result<(), String> {
-        let rows = self.font_picker_rows()?;
-        let last = installed_fonts::page_count(rows.len()) - 1;
-        let page = installed_fonts::clamp_page(self.font_page, rows.len());
+        let picker = self.font_picker_page();
+        let last = installed_fonts::page_count(picker.row_count) - 1;
         self.font_page = if step >= 0 {
-            (page + 1).min(last)
+            (picker.page + 1).min(last)
         } else {
-            page.saturating_sub(1)
+            picker.page.saturating_sub(1)
         };
         Ok(())
     }
 
     /// Applies the family in picker row `slot` of the current page. Heading rows do nothing.
     pub(crate) fn pick_font_row(&mut self, slot: usize) -> Result<(), String> {
-        let rows = self.font_picker_rows()?;
-        let page = installed_fonts::clamp_page(self.font_page, rows.len());
-        let Some(installed_fonts::PickerRow::Family(family)) =
-            installed_fonts::page_slice(&rows, page).get(slot).cloned()
+        let picker = self.font_picker_page();
+        let Some(installed_fonts::PickerRow::Family(family)) = picker.rows.into_iter().nth(slot)
         else {
             return Ok(());
         };
@@ -988,18 +1000,16 @@ impl<T: ControlTransport> SettingsApplication<T> {
             return Ok(());
         };
         let active = installed_fonts::resolve_active_family(&configured, &scan.installed);
-        let rows = installed_fonts::picker_rows(&scan.picker, &self.font_query);
-        let page = installed_fonts::clamp_page(self.font_page, rows.len());
+        let picker = installed_fonts::picker_page(&scan.picker, &self.font_query, self.font_page);
         let search_text = match (self.font_search_focused, self.font_query.is_empty()) {
             (false, true) => "Type to filter".to_owned(),
             (true, _) => format!("{}|", self.font_query),
             (false, false) => self.font_query.clone(),
         };
         document.text("font-search-text", search_text)?;
-        let slice = installed_fonts::page_slice(&rows, page);
         for slot in 0..installed_fonts::FONT_ROW_SLOTS {
             let id = format!("font-row-{slot}");
-            match slice.get(slot) {
+            match picker.rows.get(slot) {
                 Some(installed_fonts::PickerRow::Heading { group, count }) => {
                     document.text(&id, format!("— {} ({count})", group.label()))?;
                     document.visible(&id, true)?;
@@ -1011,14 +1021,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
                 None => document.visible(&id, false)?,
             }
         }
-        let families = rows
-            .iter()
-            .filter(|row| matches!(row, installed_fonts::PickerRow::Family(_)))
-            .count();
-        let pages = installed_fonts::page_count(rows.len());
+        let pages = installed_fonts::page_count(picker.row_count);
         document.text(
             "font-page-status",
-            format!("Page {} of {pages} · {families} families", page + 1),
+            format!(
+                "Page {} of {pages} · {} families",
+                picker.page + 1,
+                picker.family_count
+            ),
         )?;
         document.text(
             "font-scan-status",
@@ -1126,7 +1136,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
         accent_color(
             &self
                 .text_setting("accent")
-                .unwrap_or(DEFAULT_ACCENT.to_owned()),
+                .unwrap_or_else(|_| DEFAULT_ACCENT.to_owned()),
         )
     }
 

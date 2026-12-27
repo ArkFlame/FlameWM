@@ -159,10 +159,9 @@ impl<C: Connection> Wm<'_, C> {
         self.conn.grab_server()?;
         let result: Result<(), ReplyError> = (|| {
             self.adopt_dragged_workspace(client, target)?;
-            self.store_controller(client, &next);
             // Preserve the reducer/native-effect authority for frame position,
             // but defer only the separate-connection paint until after ungrab.
-            self.execute_effects(client, &commit)?;
+            self.store_then_execute(client, &next, &commit)?;
             self.conn.warp_pointer(
                 x11rb::NONE,
                 self.screen().root,

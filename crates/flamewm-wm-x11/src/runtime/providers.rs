@@ -41,6 +41,14 @@ pub(super) fn advance_power_cpu_sampling(
     }
 }
 
+/// Whether the battery CPU sampler should run: the shell has the menu open and the integration that
+/// samples it has the same menu open. With no integration owner (disabled at startup) or a flag that
+/// diverged, a deadline would wake the reactor every second and sample nothing.
+#[must_use]
+pub(super) fn power_cpu_wanted(shell_open: bool, owner_open: Option<bool>) -> bool {
+    shell_open && owner_open == Some(true)
+}
+
 /// Whether the armed CPU-sample deadline moved. The hook writes the reactor wake slot only when
 /// this is true, so a turn that leaves the menu closed (or between two samples) does not dirty the
 /// reactor's earliest-wake cache.

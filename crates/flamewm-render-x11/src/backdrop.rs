@@ -37,18 +37,9 @@ pub const BACKDROP_BORDER_ALPHA: u8 = 0xdd;
 /// Border width family in device px: matches the compiled snap-preview CSS.
 pub const BACKDROP_BORDER_WIDTH_PX: u32 = 2;
 
-/// Re-exported from the dependency-free core so every backend names the same type.
-pub use flamewm_render_core::backdrop::WindowBackdrop;
-
-/// Wallpaper file for a `wallpaper` setting value (empty means the packaged default).
-#[must_use]
-pub fn wallpaper_file(wallpaper: &str, packaged_root: &std::path::Path) -> std::path::PathBuf {
-    if wallpaper.trim().is_empty() {
-        packaged_root.join(flamewm_image_core::wallpaper::DEFAULT_WALLPAPER_PATH)
-    } else {
-        std::path::PathBuf::from(wallpaper)
-    }
-}
+/// Re-exported from the dependency-free core so every backend names the same type. The desktop
+/// layer a backdrop blurs is resolved by the core's `desktop_source`, the rule the desktop uses.
+pub use flamewm_render_core::backdrop::{DesktopSource, WindowBackdrop, desktop_source};
 
 /// Whether the window snapshot must be recaptured now.
 /// A move keeps the window size, so it recaptures at once. A size change (interactive resize)
@@ -366,24 +357,15 @@ mod window_backdrop_tests {
     use super::*;
 
     #[test]
-    fn empty_wallpaper_setting_selects_packaged_default() {
-        let root = std::path::Path::new("/pkg");
-        assert_eq!(
-            wallpaper_file("  ", root),
-            root.join(flamewm_image_core::wallpaper::DEFAULT_WALLPAPER_PATH)
-        );
-        assert_eq!(
-            wallpaper_file("/home/u/bg.png", root),
-            std::path::PathBuf::from("/home/u/bg.png")
-        );
+    fn solid_canvas_is_one_opaque_colour_over_the_root() {
+        let canvas = super::desktop::solid_canvas([1, 2, 3], (4, 3));
+        assert_eq!(canvas.crop((0, 0), (4, 3)), vec![0xff01_0203; 12]);
     }
 
     #[test]
     fn only_translucent_opacity_needs_a_backdrop() {
         let mut spec = WindowBackdrop {
-            wallpaper: String::new(),
-            fit: String::new(),
-            packaged_root: std::path::PathBuf::new(),
+            wallpaper: DesktopSource::Solid([0; 3]),
             opacity_percent: 100,
             blur_percent: 40,
         };

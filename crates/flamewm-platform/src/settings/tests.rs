@@ -104,6 +104,44 @@ fn parser_preserves_unknown_compatible_keys() {
 }
 
 #[test]
+fn hotkey_for_an_action_this_build_lacks_survives_a_round_trip_and_validates() {
+    let text = "revision=2\nhotkey.futureAction=Ctrl+Shift+F9\n";
+    let parsed = load(text).expect("a newer build's hotkey action still loads");
+    assert_eq!(
+        parsed.unknown_keys.get("hotkey.futureAction"),
+        Some(&"Ctrl+Shift+F9".to_owned())
+    );
+    assert!(!parsed.hotkeys.contains_key("futureAction"));
+    assert!(parsed.validate().is_ok());
+    assert!(assert_round_trip(&parsed).contains("hotkey.futureAction=Ctrl+Shift+F9"));
+}
+
+#[test]
+fn known_hotkey_action_is_stored_as_a_hotkey_not_an_unknown_key() {
+    let action = crate::shortcuts::ACTIONS[0];
+    let parsed = load(&format!("revision=2\nhotkey.{action}=Ctrl+F1\n")).expect("known action");
+    assert_eq!(
+        parsed.hotkeys.get(action).map(String::as_str),
+        Some("Ctrl+F1")
+    );
+    assert!(
+        !parsed
+            .unknown_keys
+            .contains_key(&format!("hotkey.{action}"))
+    );
+}
+
+#[test]
+fn validate_rejects_a_known_hotkey_action_hidden_in_unknown_keys() {
+    let mut settings = ProductSettings::default();
+    settings.unknown_keys.insert(
+        format!("hotkey.{}", crate::shortcuts::ACTIONS[0]),
+        "Ctrl+F1".to_owned(),
+    );
+    assert!(settings.validate().is_err());
+}
+
+#[test]
 fn removed_startmenu_and_titlebar_colour_keys_load_as_unknown_and_survive_a_round_trip() {
     let text = "revision=2\nstartMenuColor=#112233\nstartMenuOpacity=80\nstartMenuBlurPercent=0\n\
         titlebarCloseColor=#FF0000\ntitlebarCloseHoverColor=#FFFFFF\ntitlebarMinimizeColor=#zz\n";

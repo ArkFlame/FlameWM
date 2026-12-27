@@ -294,13 +294,18 @@ pub(super) fn register_control(
     let host = Rc::clone(host);
     let now_ms = Rc::clone(now_ms);
     let settings_observer = Rc::clone(settings_observer);
+    // Generation of the settings this registration last pushed to the observer. A new registration
+    // starts unset, so its first readiness turn publishes the current settings once.
+    let settings_published = Cell::new(None::<u64>);
     let token = reactor.borrow_mut().register_raw_fd_with_action(
         watch.fd,
         interest_for(watch.events),
         move |_, readiness| {
-            // calloop never reports hangup or error on this path, and libdbus can close the socket
-            // without an error, so liveness is read from the connection itself.
-            if readiness.error || readiness.hangup || !server.is_connected() {
+            // libdbus can close the socket without an error, so liveness is read from the
+            // connection itself. A hangup is not acted on before the read: it arrives with the
+            // peer's last bytes still unread. `on_ready` consumes them, and the check after it
+            // drops the link once libdbus has seen EOF.
+            if !server.is_connected() {
                 drop_control_link(&slot, "connection closed");
                 return FdAction::Remove;
             }
@@ -309,10 +314,16 @@ pub(super) fn register_control(
             }
             let mut host = host.borrow_mut();
             let Some(host) = host.as_mut() else {
+                // Nothing can read the bus without the host, so a hangup would repeat every turn.
+                if readiness.hangup {
+                    drop_control_link(&slot, "connection closed");
+                    return FdAction::Remove;
+                }
                 return FdAction::Continue;
             };
-            let panels_before = host.panels_snapshot();
-            let displays_before = host.cached_display_snapshot();
+            // Revisions detect a change without copying the snapshots; each one is cloned only when it moved.
+            let panels_before = host.panels_revision();
+            let displays_before = host.displays_revision();
             if let Err(error) = server.on_ready(host, now_ms.get()) {
                 drop_control_link(&slot, error);
                 return FdAction::Remove;
@@ -324,18 +335,24 @@ pub(super) fn register_control(
                 drop_control_link(&slot, "connection closed");
                 return FdAction::Remove;
             }
-            publish_settings_snapshot(&settings_observer, &host.settings_snapshot());
+            // Settings are pushed only when their generation moved since this registration last published,
+            // so an idle turn neither copies the snapshot nor re-applies the same values.
+            let settings_generation = host.settings_generation();
+            if settings_published.get() != Some(settings_generation) {
+                publish_settings_snapshot(&settings_observer, &host.settings_snapshot());
+                settings_published.set(Some(settings_generation));
+            }
             // Displays first so the shell's display snapshot is current before panel geometry lands.
             let mut signals = Vec::new();
-            let displays = host.cached_display_snapshot();
-            if displays != displays_before
-                && let Some(snapshot) = displays
+            if host.displays_revision() != displays_before
+                && let Some(snapshot) = host.cached_display_snapshot()
             {
                 signals.push(ControlSignal::DisplaysSnapshotChanged { snapshot });
             }
-            let panels = host.panels_snapshot();
-            if panels != panels_before {
-                signals.push(ControlSignal::PanelsSnapshotChanged { snapshot: panels });
+            if host.panels_revision() != panels_before {
+                signals.push(ControlSignal::PanelsSnapshotChanged {
+                    snapshot: host.panels_snapshot(),
+                });
             }
             for signal in signals {
                 emit_control_owned(&slot, signal);

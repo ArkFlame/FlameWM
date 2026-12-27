@@ -177,6 +177,7 @@ struct ActionBuffers {
 /// Invokes the callback with `event.action` taken from `buffers.action`, then
 /// returns that buffer for reuse. `buffers.action` must already hold the name.
 fn invoke_action<F>(
+    app: &mut X11App,
     on_action: &mut F,
     document: &mut RuntimeDocument,
     buffers: &mut ActionBuffers,
@@ -186,13 +187,15 @@ where
     F: FnMut(&ActionEvent, &mut RuntimeDocument) -> Result<(), String>,
 {
     event.action = std::mem::take(&mut buffers.action);
-    let result = on_action(&*event, document);
+    let scale = document.ui_scale();
+    let result = app.with_callback_text(scale, || on_action(&*event, document));
     buffers.action = std::mem::take(&mut event.action);
     result
 }
 
 /// Dispatches `event` under a static or caller-owned action name.
 fn fire_static<F>(
+    app: &mut X11App,
     on_action: &mut F,
     document: &mut RuntimeDocument,
     buffers: &mut ActionBuffers,
@@ -204,12 +207,13 @@ where
 {
     buffers.action.clear();
     buffers.action.push_str(name);
-    invoke_action(on_action, document, buffers, event)
+    invoke_action(app, on_action, document, buffers, event)
 }
 
 /// Dispatches `event` under the action name of `nodes[node]`. Returns Ok(false)
 /// without invoking the callback when that name is empty.
 fn fire_node<F>(
+    app: &mut X11App,
     on_action: &mut F,
     document: &mut RuntimeDocument,
     buffers: &mut ActionBuffers,
@@ -225,7 +229,7 @@ where
     }
     buffers.action.clear();
     buffers.action.push_str(name);
-    invoke_action(on_action, document, buffers, event)?;
+    invoke_action(app, on_action, document, buffers, event)?;
     Ok(true)
 }
 
@@ -342,6 +346,7 @@ fn typed_key_payload(state: u32, symbol: u64, input_text: Option<&str>, payload:
 }
 
 fn emit_typed_key<F>(
+    app: &mut X11App,
     key: &XKeyEvent,
     symbol: u64,
     input_text: Option<&str>,
@@ -365,7 +370,14 @@ where
         Some(payload),
         key.state,
     );
-    let result = fire_static(on_action, document, buffers, TYPED_KEY_ACTION, &mut event);
+    let result = fire_static(
+        app,
+        on_action,
+        document,
+        buffers,
+        TYPED_KEY_ACTION,
+        &mut event,
+    );
     buffers.payload = event.text.take().unwrap_or_default();
     result
 }
@@ -416,7 +428,8 @@ impl X11App {
             time_ms: 0,
             text: None,
         };
-        on_action(&resize, document)?;
+        let scale = document.ui_scale();
+        self.with_callback_text(scale, || on_action(&resize, document))?;
         // The resize hand-off relayouts the document, so the whole window is stale. Latch a
         // full repaint only; the caller runs the one retained paint gate right after this
         // (event_loop.rs and window.rs both do), so a shrink shows the new layout with exactly

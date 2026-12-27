@@ -4,7 +4,10 @@ pub mod window;
 
 use std::path::{Path, PathBuf};
 
-use flamewm_archiver::{ArchiveError, Entry, Format, Kind, list, visit};
+use flamewm_archiver::{
+    ArchiveError, CancelToken, Entry, Format, Kind, list, list_cancellable, visit,
+    visit_cancellable,
+};
 
 /// What the binary was asked to do.
 #[derive(Debug, PartialEq, Eq)]
@@ -118,16 +121,37 @@ const STREAM_STOP: &str = "\0flamewm-archiver-stream-stop";
 /// format falls back to its bounded `list`, chopped into the same batch sizes here.
 pub fn stream_entry_batches<F: FnMut(usize, Vec<Entry>) -> bool>(
     archive: &Path,
+    cancel: &CancelToken,
     limit: usize,
+    sink: F,
+) -> flamewm_archiver::Result<usize> {
+    stream_entry_batches_from(archive, cancel, 0, limit, true, sink)
+}
+
+/// [`stream_entry_batches`] from entry `skip` on: `sink` receives offsets counted from the start of
+/// the archive, and the returned total counts the whole archive. Either way the archive is walked
+/// once, so resuming after a loaded prefix costs one walk instead of one walk per batch. `cap`
+/// applies `MAX_LISTED_ENTRIES` to the walk; a resume past a failed pass runs without it. `cancel`
+/// stops the walk (killing the 7z child, or stopping at the next entry or read) and the call then
+/// returns `Cancelled`; batches already handed to `sink` are not retracted.
+pub fn stream_entry_batches_from<F: FnMut(usize, Vec<Entry>) -> bool>(
+    archive: &Path,
+    cancel: &CancelToken,
+    skip: usize,
+    limit: usize,
+    cap: bool,
     mut sink: F,
 ) -> flamewm_archiver::Result<usize> {
     let limit = limit.max(1);
     if Format::detect(archive)? == Format::SevenZ {
-        let all = list(archive)?;
+        let all = list_cancellable(archive, cancel)?;
         let total = all.len();
-        let mut offset = 0_usize;
-        let mut iter = all.into_iter();
+        let mut offset = skip;
+        let mut iter = all.into_iter().skip(skip);
         loop {
+            if cancel.is_cancelled() {
+                return Err(ArchiveError::Cancelled);
+            }
             let batch: Vec<Entry> = iter.by_ref().take(limit).collect();
             if batch.is_empty() {
                 break;
@@ -139,22 +163,26 @@ pub fn stream_entry_batches<F: FnMut(usize, Vec<Entry>) -> bool>(
                 break;
             }
         }
-        return Ok(total);
+        return Ok(total.max(skip));
     }
     let mut batch: Vec<Entry> = Vec::with_capacity(limit);
     let mut seen = 0_usize;
-    let mut next_offset = 0_usize;
+    let mut next_offset = skip;
     let mut stopped = false;
-    let scanned = visit(archive, |entry, _| {
+    let scanned = visit_cancellable(archive, cancel, |entry, _| {
         seen += 1;
-        if seen > MAX_LISTED_ENTRIES {
+        if seen <= skip {
+            return Ok(());
+        }
+        if cap && seen > MAX_LISTED_ENTRIES {
             return Err(ArchiveError::Unsupported(format!(
                 "archive has more than {MAX_LISTED_ENTRIES} entries"
             )));
         }
         batch.push(entry);
         if batch.len() >= limit {
-            let taken = std::mem::take(&mut batch);
+            // The next batch keeps its full capacity instead of regrowing from zero every time.
+            let taken = std::mem::replace(&mut batch, Vec::with_capacity(limit));
             let len = taken.len();
             let cont = sink(next_offset, taken);
             next_offset += len;
@@ -165,20 +193,23 @@ pub fn stream_entry_batches<F: FnMut(usize, Vec<Entry>) -> bool>(
         }
         Ok(())
     });
+    // `seen` counts the skipped prefix too, so `next_offset` ends at `seen` whenever the archive
+    // reaches past `skip`; a shorter archive reports `skip`, as the per-batch scan did.
+    let total = seen.max(skip);
     if stopped && matches!(&scanned, Err(ArchiveError::Unsupported(text)) if text == STREAM_STOP) {
-        return Ok(seen);
+        return Ok(total);
     }
     scanned?;
     if !batch.is_empty() {
         let taken = std::mem::take(&mut batch);
         let len = taken.len();
         if !sink(next_offset, taken) {
-            return Ok(seen);
+            return Ok(total);
         }
         next_offset += len;
     }
-    debug_assert_eq!(next_offset, seen);
-    Ok(seen)
+    debug_assert_eq!(next_offset, total);
+    Ok(total)
 }
 
 /// Formatted lines for one streamed batch of `archive`; see [`entry_batch`].
@@ -239,5 +270,133 @@ mod tests {
             encrypted: false,
         };
         assert_eq!(format_entry(&entry), "file           42  docs/a.txt");
+    }
+
+    /// Writes an uncompressed tar of `count` empty files named `f00000`, `f00001`, ...
+    fn write_tar(path: &Path, count: usize) {
+        let mut bytes = Vec::new();
+        for index in 0..count {
+            let mut header = [0_u8; 512];
+            let name = format!("f{index:05}");
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[100..107].copy_from_slice(b"0000644");
+            header[108..115].copy_from_slice(b"0000000");
+            header[116..123].copy_from_slice(b"0000000");
+            header[124..135].copy_from_slice(b"00000000000");
+            header[136..147].copy_from_slice(b"00000000000");
+            header[148..156].copy_from_slice(b"        ");
+            header[156] = b'0';
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+            header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            bytes.extend_from_slice(&header);
+        }
+        bytes.extend_from_slice(&[0_u8; 1024]);
+        std::fs::write(path, bytes).expect("write tar");
+    }
+
+    #[test]
+    fn stream_batches_and_resume_share_offsets_and_total() {
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-archiver-app-batches-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let archive = dir.join("names.tar");
+        write_tar(&archive, 600);
+
+        // Full pass: batches of 256 at offsets 0, 256, 512, every entry once.
+        let mut full: Vec<(usize, usize)> = Vec::new();
+        let total = stream_entry_batches(&archive, &CancelToken::new(), 256, |offset, entries| {
+            full.push((offset, entries.len()));
+            true
+        })
+        .expect("full pass");
+        assert_eq!(total, 600);
+        assert_eq!(full, vec![(0, 256), (256, 256), (512, 88)]);
+
+        // Resume from a loaded prefix of 300: one walk, absolute offsets, the same total.
+        let mut resumed: Vec<(usize, Vec<PathBuf>)> = Vec::new();
+        let total = stream_entry_batches_from(
+            &archive,
+            &CancelToken::new(),
+            300,
+            256,
+            false,
+            |offset, entries| {
+                resumed.push((
+                    offset,
+                    entries.into_iter().map(|entry| entry.path).collect(),
+                ));
+                true
+            },
+        )
+        .expect("resume");
+        assert_eq!(total, 600);
+        let shape: Vec<(usize, usize)> = resumed
+            .iter()
+            .map(|(offset, names)| (*offset, names.len()))
+            .collect();
+        assert_eq!(shape, vec![(300, 256), (556, 44)]);
+        assert_eq!(resumed[0].1[0], PathBuf::from("f00300"));
+        assert_eq!(resumed[1].1[0], PathBuf::from("f00556"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cancel raised while a batch is handed over stops the walk before the next entry: one batch
+    /// arrives, and the call reports `Cancelled` rather than the total.
+    #[test]
+    fn cancel_during_a_batch_stops_the_walk() {
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-archiver-app-cancel-mid-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let archive = dir.join("cancel-mid.tar");
+        write_tar(&archive, 600);
+
+        let cancel = CancelToken::new();
+        let mut batches = 0;
+        let result = stream_entry_batches(&archive, &cancel, 256, |_, _| {
+            batches += 1;
+            cancel.cancel();
+            true
+        });
+        assert!(
+            matches!(result, Err(ArchiveError::Cancelled)),
+            "got {result:?}"
+        );
+        assert_eq!(batches, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A token cancelled before the walk starts yields no batch at all.
+    #[test]
+    fn pre_cancelled_stream_sends_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-archiver-app-pre-cancel-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let archive = dir.join("pre-cancel.tar");
+        write_tar(&archive, 10);
+
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let mut batches = 0;
+        let result = stream_entry_batches(&archive, &cancel, 256, |_, _| {
+            batches += 1;
+            true
+        });
+        assert!(
+            matches!(result, Err(ArchiveError::Cancelled)),
+            "got {result:?}"
+        );
+        assert_eq!(batches, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -641,9 +641,23 @@ pub struct History {
 }
 
 impl History {
-    /// Opens the store. When it does not exist yet, it is created from the shell history files.
+    /// Opens the store and builds its suggestions now. When it does not exist yet, it is created from the shell
+    /// history files.
     #[must_use]
     pub fn open(path: Option<PathBuf>, seeds: &[PathBuf]) -> Self {
+        Self::open_with(path, seeds, true)
+    }
+
+    /// Opens the store for a window: the secret purge and the store setup run now, but the suggestions are built
+    /// on the first `refresh` or `paste`, so the window's first frame does not read the store a second time.
+    #[must_use]
+    pub fn open_default() -> Self {
+        let (path, seeds) = default_locations();
+        Self::open_with(path, &seeds, false)
+    }
+
+    /// `load_now` builds the suggestions before returning; otherwise they wait for the first `sync` (`refresh`).
+    fn open_with(path: Option<PathBuf>, seeds: &[PathBuf], load_now: bool) -> Self {
         if let Some(path) = &path {
             if path.exists() {
                 // Stores written before 0600 was enforced are tightened here; the file may hold old typed commands.
@@ -671,14 +685,10 @@ impl History {
             read_buf: Vec::new(),
             writer,
         };
-        let _ = history.sync();
+        if load_now {
+            let _ = history.sync();
+        }
         history
-    }
-
-    #[must_use]
-    pub fn open_default() -> Self {
-        let (path, seeds) = default_locations();
-        Self::open(path, &seeds)
     }
 
     /// The best suffix that completes `prefix` from the store. Empty or absent when nothing extends it.
@@ -690,7 +700,9 @@ impl History {
             .filter(|suffix| !suffix.is_empty())
     }
 
-    /// Picks up other windows' new lines, at most once a second. Called on key presses, never per frame.
+    /// Picks up other windows' new lines, at most once a second. Called on key presses, never per frame. The first
+    /// call after a deferred open applies up to `SYNC_READ_BYTES` of the store; later calls apply the rest a
+    /// chunk at a time.
     pub fn refresh(&mut self) {
         if self.checked.is_none_or(|at| at.elapsed() >= REFRESH_EVERY) {
             let _ = self.sync();
@@ -1559,6 +1571,29 @@ mod tests {
         let history = History::open(Some(path), &[]);
         assert_eq!(history.suggest("g"), Some("it status"));
         assert_eq!(history.suggest("git commit -m \"test\""), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A deferred open purges the same secrets as an eager one and builds no suggestions until the first refresh.
+    #[test]
+    fn deferred_open_purges_then_loads_on_first_refresh() {
+        let dir = tmp_dir("deferred-open");
+        let path = dir.join("terminal-history");
+        fs::write(&path, "2\tls\n1\texport TOKEN=abc\n3\tgit status\n").unwrap();
+        let mut history = History::open_with(Some(path.clone()), &[], false);
+        assert_eq!(
+            history.uses("ls"),
+            None,
+            "no suggestions before the first refresh"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "2\tls\n3\tgit status\n",
+            "secret line purged at open"
+        );
+        history.refresh();
+        assert_eq!(history.uses("ls"), Some(2));
+        assert_eq!(history.suggest("g"), Some("it status"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

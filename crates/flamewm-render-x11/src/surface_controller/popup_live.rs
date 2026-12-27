@@ -47,19 +47,15 @@ impl SurfaceController {
     ) -> Result<Option<LiveSurfaceFrame>, String> {
         let window = self.instance_ref(id)?.app.window;
         let (display, screen) = (self.display, self.screen);
-        if !self.popup_live.contains_key(&id) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.popup_live.entry(id) {
             // SAFETY: the controller owns a live display.
             let Some(scene) = (unsafe { LiveScene::new(display, screen) }) else {
                 return Ok(None);
             };
-            self.watch_root_changes();
-            self.popup_live.insert(
-                id,
-                PopupLive {
+            e.insert(PopupLive {
                     scene,
                     refresh: Refresh::new(Instant::now()),
-                },
-            );
+                });
         }
         let popup = self.popup_live.get_mut(&id).expect("popup scene inserted");
         // SAFETY: the display and this surface's window are live.
@@ -82,10 +78,8 @@ impl SurfaceController {
             && !x_error_seen()
             && display_fd_alive(self.display)
         {
-            // SAFETY: the display is live. Restore the controller's root selection
-            // after releasing a scene, which clears that selection.
+            // SAFETY: the display is live. Releasing the scene drops only its root claim.
             unsafe { popup.scene.release(self.display) };
-            self.watch_root_changes();
         }
     }
 

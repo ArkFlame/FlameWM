@@ -80,24 +80,28 @@ impl ShellRuntime {
             .collect()
     }
 
-    /// Opens the flat dbusmenu popup for a tray item at a root-coordinate pointer anchor.
+    /// Opens the flat dbusmenu popup for a tray item at a root-coordinate pointer anchor. `output`
+    /// is the monitor the click landed on; without one the shell's selected output is used.
     pub fn open_tray_menu(
         &mut self,
         key: flamewm_tray::ItemKey,
         menu_path: String,
         rows: Vec<flamewm_tray::TrayMenuRow>,
         pointer: flamewm_api::Point,
+        output: Option<flamewm_api::OutputId>,
     ) {
-        self.push_context_menu(
-            ContextMenuKind::TrayItem {
-                key,
-                menu_path,
-                rows,
-            },
-            self.snapshot.panels.revision,
-            Some(pointer),
-            None,
-        );
+        self.controls
+            .push_back(ShellControl::OpenContextMenu(ContextMenuState {
+                kind: ContextMenuKind::TrayItem {
+                    key,
+                    menu_path,
+                    rows,
+                },
+                revision: self.snapshot.panels.revision,
+                output: output.or_else(|| self.selected_output()),
+                interaction: None,
+                anchor: Some(pointer),
+            }));
     }
 
     pub(super) fn push_context_menu(

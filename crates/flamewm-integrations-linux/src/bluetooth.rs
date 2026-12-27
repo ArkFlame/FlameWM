@@ -22,6 +22,7 @@ use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisp
 
 use crate::bluetooth_power::{self, PowerIntent, StartupPowerRestore};
 use crate::mpris::retry_delay;
+use crate::sender_pin::name_owner_change;
 
 pub use flamewm_api::system::BluetoothDeviceOp as DeviceOp;
 
@@ -42,7 +43,6 @@ const MATCH_OBJECTS: &str =
 /// Owner changes of the `BlueZ` service: a restart drops the object tree and agent registration.
 pub(crate) const MATCH_OWNER: &str = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.bluez'";
 
-/// Validates an adapter name (`hciN`) so it cannot inject path segments.
 /// Address of a device object path (`.../dev_AA_BB_CC_DD_EE_FF`), or empty when absent.
 pub(crate) fn address_from_path(path: &str) -> String {
     path.rsplit("/dev_")
@@ -52,6 +52,7 @@ pub(crate) fn address_from_path(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Validates an adapter name (`hciN`) so it cannot inject path segments.
 fn is_adapter_name(adapter: &str) -> bool {
     adapter
         .strip_prefix("hci")
@@ -257,21 +258,7 @@ pub fn add_match_message(rule: &str) -> FlameResult<Message> {
 /// report this: a peer can unicast a signal carrying the same interface and member, and the agent
 /// would drop its cached names for a daemon that never left.
 pub(crate) fn bluez_owner_change(message: &Message) -> Option<bool> {
-    if message.path().as_deref() != Some(DBUS_PATH)
-        || message.interface().as_deref() != Some(DBUS_SERVICE)
-        || message.member().as_deref() != Some("NameOwnerChanged")
-        || !flamewm_dbus_reactor::sent_by_bus_daemon(message)
-    {
-        return None;
-    }
-    match message.get_items().as_slice() {
-        [
-            MessageItem::Str(name),
-            MessageItem::Str(_),
-            MessageItem::Str(new),
-        ] if name.as_str() == BLUEZ_SERVICE => Some(new.is_empty()),
-        _ => None,
-    }
+    name_owner_change(message, BLUEZ_SERVICE)
 }
 
 /// `GetAll("org.bluez.Device1")` on a device object, sent on the agent's connection. Pure.
@@ -1395,6 +1382,12 @@ impl BluetoothDeviceControl {
             // Not seen yet: keep the choice for the first observation instead of dropping it.
             self.pending_power.set(Some(powered));
             return Ok(());
+        }
+        // A change the radio switch forbids must fail visibly, not return Ok as if it applied.
+        if self.rfkill_blocked.get() && self.state.borrow().powered != powered {
+            return Err(FlameError::unavailable(
+                "Bluetooth is blocked by a radio switch (rfkill)",
+            ));
         }
         self.request_power(powered)
     }

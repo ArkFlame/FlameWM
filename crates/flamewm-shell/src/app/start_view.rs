@@ -446,11 +446,78 @@ impl ShellLoop {
         self.start_session_rows_shown() && row.available(self.shell.snapshot().session)
     }
 
-    /// Moves the keyboard selection through the visible Start rows (clamped, no wrap
-    /// within the app rows). At the top/bottom visible row, keyboard movement scrolls
-    /// the list one row instead; when the list cannot scroll further, movement past
-    /// the last app row enters the visible session rows in order, and movement past
-    /// the last session row wraps back to the app rows.
+    /// Whether a flyout row (app or session) owns the shared selection. While none does, the
+    /// keyboard is on the rail and Up/Down step its categories.
+    pub(crate) fn start_in_flyout_selection(&self) -> bool {
+        self.start_selection.highlighted().is_some() || self.start_session_highlight.is_some()
+    }
+
+    /// Up/Down on the rail: steps the open category (wrapping), which opens its flyout just as a
+    /// hover on that category does, so the mouse and the keyboard share one category state.
+    fn step_start_rail(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        step: isize,
+    ) -> Result<(), UiBackendError> {
+        let session = self.shell.snapshot().session;
+        let visible = projection::start_visible_categories(&self.start_model, &session);
+        let Some(next) = crate::start::rail_step_category(&visible, self.start_category, step)
+        else {
+            return Ok(());
+        };
+        if next == self.start_category {
+            return Ok(());
+        }
+        self.start_category = next;
+        self.start_scroll = 0;
+        self.start_selection.reset();
+        self.start_view.forget_projection();
+        self.project_start(runtime)
+    }
+
+    /// Right on the rail (or Enter on an open rail category): moves the shared selection into the
+    /// open category's flyout, onto its first app row, or its first visible session row. A flyout
+    /// with no rows leaves the selection on the rail.
+    pub(crate) fn enter_start_flyout(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), UiBackendError> {
+        self.open_start_flyout(runtime)?;
+        if !self.surfaces.is_start_flyout_shown() || self.start_in_flyout_selection() {
+            return Ok(());
+        }
+        let (_, count) = self.start_selectable_window();
+        if count > 0 {
+            self.start_selection.jump(0, count);
+        } else if let Some(row) = SessionRow::ALL
+            .into_iter()
+            .find(|row| self.is_visible_start_session_row(*row))
+        {
+            self.start_session_highlight = Some(SessionHighlight::keyboard(row));
+        } else {
+            return Ok(());
+        }
+        self.project_start_selection_inner(runtime, false, false)
+    }
+
+    /// Left inside a flyout: returns the shared selection to the rail. The open category stays
+    /// open and lit on the rail; the caller closes the flyout only when nothing is selected in it.
+    pub(crate) fn leave_start_flyout_selection(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), UiBackendError> {
+        self.start_selection.reset();
+        self.start_session_highlight = None;
+        self.project_start_selection_inner(runtime, false, false)
+    }
+
+    /// Moves the keyboard selection around the flyout as one ring, like the category rail: the
+    /// visible app rows, then the visible session rows. At the top/bottom app row, keyboard
+    /// movement scrolls the list one row instead; when it cannot scroll further, the step moves
+    /// into the session rows (or wraps to the other end when there are none). Leaving the last
+    /// session row wraps to the first app row, and Up from the first session row or app row wraps
+    /// to the last row. With no flyout row selected the keyboard is on the rail, and the step moves
+    /// between categories instead.
     pub(crate) fn move_start_selection(
         &mut self,
         runtime: &mut SurfaceRuntime,
@@ -460,6 +527,12 @@ impl ShellLoop {
             return Ok(());
         }
         let step = delta.signum();
+        if !self.start_in_flyout_selection()
+            && self.start_query.trim().is_empty()
+            && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories
+        {
+            return self.step_start_rail(runtime, step);
+        }
         // One allocation-free pass over the visible session rows (the shared
         // search/Power gate in `is_visible_start_session_row`): the first and
         // last visible rows for end entry below, and the highlighted row's
@@ -495,7 +568,15 @@ impl ShellLoop {
         // back to the app rows below; the painted identity is kept so the next
         // selection pass clears the old session row's tint.
         if highlighted_row.is_some() {
-            let target = if step > 0 { successor } else { predecessor };
+            // `seen_highlighted` is set only when the highlighted row is visible. A hidden row has
+            // no neighbours, so the predecessor scan must not hand a backward step the last row.
+            let target = if !seen_highlighted {
+                None
+            } else if step > 0 {
+                successor
+            } else {
+                predecessor
+            };
             if let Some(row) = target {
                 // Keyboard movement takes ownership: a hovered row swaps its
                 // wash for the keyboard fill plus ring on the same row.
@@ -503,6 +584,14 @@ impl ShellLoop {
                 return self.project_start_selection_inner(runtime, false, false);
             }
             self.start_session_highlight = None;
+            // Up from the first session row wraps to the last app row (the flyout is one ring).
+            if step < 0 && seen_highlighted {
+                let (selectable, count) = self.start_selectable_window();
+                if let Some(last) = selectable[..count].iter().rposition(|row| *row) {
+                    self.start_selection.jump(last, count);
+                    return self.project_start_selection_inner(runtime, false, false);
+                }
+            }
         }
         // Headers are never selectable: step past them in the same direction. The window's
         // length is the visible count (both derive from the same scroll clamp), so one row
@@ -537,6 +626,19 @@ impl ShellLoop {
             Some(cursor) => delta > 0 && selectable.iter().skip(cursor + 1).all(|row| !*row),
             None => !selectable.iter().any(|row| *row),
         };
+        // Both ends wrap, as the category rail does. Up from the first app row enters the last
+        // visible session row, or the last app row when the flyout has no session rows.
+        if delta < 0 && self.start_selection.highlighted() == Some(0) {
+            if let Some(row) = last_visible {
+                self.start_selection.reset();
+                self.start_session_highlight = Some(SessionHighlight::keyboard(row));
+                return self.project_start_selection_inner(runtime, false, false);
+            }
+            if let Some(last) = selectable.iter().rposition(|row| *row) {
+                self.start_selection.jump(last, count);
+                return self.project_start_selection_inner(runtime, false, false);
+            }
+        }
         if past_last_app {
             let entry = if delta > 0 {
                 first_visible
@@ -546,6 +648,11 @@ impl ShellLoop {
             if let Some(row) = entry {
                 self.start_selection.reset();
                 self.start_session_highlight = Some(SessionHighlight::keyboard(row));
+                return self.project_start_selection_inner(runtime, false, false);
+            }
+            // Nothing after the last app row (no session rows): Down wraps to the first app row.
+            if let Some(first) = selectable.iter().position(|row| *row) {
+                self.start_selection.jump(first, count);
                 return self.project_start_selection_inner(runtime, false, false);
             }
         }
@@ -855,6 +962,7 @@ impl ShellLoop {
     /// pass would, instead of reopening the rail for it.
     pub(super) fn start_highlight_open_lit(&self) -> bool {
         self.start_visible_highlight().is_none()
+            && self.start_session_highlight.is_none()
             && self.start_query.trim().is_empty()
             && self.start_model.view == flamewm_shell_core::start_menu::StartView::Categories
     }

@@ -15,7 +15,11 @@ use dbus::{Message, MessageType};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, MessageDisposition};
 
-use crate::sender_pin::{OwnerPin, access_denied, name_owner};
+use crate::agent_registration::OnRegisterFailure;
+use crate::bluetooth::add_match_message;
+use crate::sender_pin::{
+    OwnerPin, access_denied, name_owner, name_owner_change, owner_match_rule, reply_from_owner,
+};
 
 pub const AUTHORITY_DEST: &str = "org.freedesktop.PolicyKit1";
 pub const AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
@@ -229,6 +233,15 @@ impl AgentSessions {
         }
     }
 
+    /// Cancels every pending request, as when the authority that sent them is gone and can no
+    /// longer receive the answers. Each prompt is dismissed and its call gets `Cancelled`.
+    pub fn cancel_all(&mut self, prompt: &mut impl AuthPrompt) {
+        let cookies: Vec<String> = self.pending.keys().cloned().collect();
+        for cookie in &cookies {
+            self.cancel(prompt, cookie);
+        }
+    }
+
     /// Answers a request with its outcome once the UI has decided it.
     pub fn finish(&mut self, cookie: &str, outcome: AuthOutcome) -> Option<BeginRequest> {
         let pending = self.pending.remove(cookie)?;
@@ -271,6 +284,12 @@ impl AgentSessions {
             .map(|pending| pending.since)
             .min()
             .map(|since| since + PROMPT_TIMEOUT)
+    }
+
+    /// Cookies of the requests still awaiting an answer, in cookie order.
+    #[must_use]
+    pub fn cookies(&self) -> Vec<String> {
+        self.pending.keys().cloned().collect()
     }
 
     /// Takes the replies to send on the bus, in the order they were decided.
@@ -433,12 +452,12 @@ fn error_reply(call: &Message, error: &FlameError) -> Message {
     error_named(call, INVALID_ARGS, &error.to_string())
 }
 
+/// Error reply named `name`. Every caller passes a constant valid name, so the `expect` cannot fire.
+/// It never falls back to a success reply: for `BeginAuthentication` that would read as authenticated.
 fn error_named(call: &Message, name: &str, text: &str) -> Message {
     let text = CString::new(text).unwrap_or_default();
-    match ErrorName::new(name).ok() {
-        Some(name) => call.error(&name, &text),
-        None => call.method_return(),
-    }
+    let name = ErrorName::new(name).expect("constant polkit error name");
+    call.error(&name, &text)
 }
 
 fn parse_identity(item: &MessageItem) -> FlameResult<Identity> {
@@ -656,16 +675,79 @@ fn logind_error(error: dbus::Error) -> FlameError {
     FlameError::new(code, format!("polkit: logind: {error}"))
 }
 
+/// Progress of the `RegisterAuthenticationAgent` call. The reply is matched by serial, and the call
+/// fails once it is `AUTHORITY_REPLY_TIMEOUT` overdue. Pure: no bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    /// The call is in flight, sent at `since`.
+    Awaiting { serial: u32, since: Instant },
+    /// polkit accepted the agent.
+    Active,
+    /// polkit refused the agent, or the call timed out and was reported.
+    Failed,
+}
+
+impl Registration {
+    /// Whether `serial` is the reply this registration waits for.
+    fn awaits(&self, serial: u32) -> bool {
+        matches!(*self, Self::Awaiting { serial: awaited, .. } if awaited == serial)
+    }
+
+    /// Applies the reply `serial`. `None` when it is not the awaited reply; otherwise whether polkit
+    /// accepted the agent.
+    fn answer(&mut self, serial: u32, accepted: bool) -> Option<bool> {
+        match *self {
+            Self::Awaiting {
+                serial: awaited, ..
+            } if awaited == serial => {
+                *self = if accepted { Self::Active } else { Self::Failed };
+                Some(accepted)
+            }
+            _ => None,
+        }
+    }
+
+    /// Fails the call at its deadline. Returns `true` on the step from awaiting to failed.
+    fn expire(&mut self, now: Instant) -> bool {
+        match *self {
+            Self::Awaiting { since, .. }
+                if now.saturating_duration_since(since) >= AUTHORITY_REPLY_TIMEOUT =>
+            {
+                *self = Self::Failed;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// When the awaited reply times out. `None` once the registration is settled either way.
+    fn deadline(&self) -> Option<Instant> {
+        match *self {
+            Self::Awaiting { since, .. } => Some(since + AUTHORITY_REPLY_TIMEOUT),
+            Self::Active | Self::Failed => None,
+        }
+    }
+}
+
 /// Shell-owned polkit agent: one system-bus pump, the pending prompt state and the bounded event
-/// queue the shell drains. `connect_system` registers the agent; `shutdown` unregisters it on
-/// orderly exit only. No thread and no event source of its own.
+/// queue the shell drains. `connect_system` and `begin_on` send the registration without waiting;
+/// `on_ready` settles its reply. `shutdown` unregisters the agent on orderly exit only. No thread
+/// and no event source of its own.
 pub struct PolkitAgent {
     pump: BusPump,
     session_id: String,
+    /// Locale sent with the registration, kept so a re-registration sends the same call.
+    locale: String,
     sessions: AgentSessions,
     queue: PolkitEventQueue,
     /// The polkit daemon's unique name. Only it may send `BeginAuthentication`/`CancelAuthentication`.
     authority: OwnerPin,
+    /// Progress of the registration; see [`Registration`].
+    registration: Registration,
+    /// Set when `expire_due` failed the registration, until `on_ready` reports it. The bus source
+    /// must report it: only its callback can retire the source before a redial.
+    lapsed: bool,
+    on_failure: OnRegisterFailure,
 }
 
 /// Whether `message` is a polkit request that must come from the authority.
@@ -680,34 +762,68 @@ fn is_authority_request(message: &Message) -> bool {
 }
 
 impl PolkitAgent {
-    /// Opens the system bus, resolves this process's logind session and registers the agent.
+    /// Opens the system bus, resolves this process's logind session and starts the registration;
+    /// see [`Self::begin_on`].
     ///
     /// # Errors
-    /// Returns the bus, session-lookup or registration error; the caller runs without an agent.
-    pub fn connect_system(env_session_id: Option<&str>, locale: &str) -> FlameResult<Self> {
+    /// Returns the bus, session-lookup or encoding error of the first call.
+    pub fn connect_system(
+        env_session_id: Option<&str>,
+        locale: &str,
+        on_failure: OnRegisterFailure,
+    ) -> FlameResult<Self> {
         let pump = BusPump::connect(BusKind::System)?;
         let lookup = LogindLookup::new(SystemLogind::connect()?);
         let session_id = resolve_session_id(env_session_id, std::process::id(), &lookup)?;
-        Self::register_on(pump, &session_id, locale)
+        Self::begin_on(pump, &session_id, locale, on_failure)
     }
 
-    /// Registers the agent for `session_id` over an already-open bus. `connect_system` uses it
-    /// after logind lookup; tests use it with a private bus.
+    /// Starts registering the agent for `session_id` over an already-open bus and returns at once:
+    /// the call is queued and nothing waits for polkit's reply. `on_ready` settles the reply, and
+    /// a refusal or a missed deadline goes to `on_failure`. Tests use it with a private bus.
     ///
     /// # Errors
-    /// Returns the encoding or bus error of the register call.
-    pub fn register_on(pump: BusPump, session_id: &str, locale: &str) -> FlameResult<Self> {
-        pump.send_with_reply(
-            register_message(session_id, locale)?,
-            AUTHORITY_REPLY_TIMEOUT,
-        )?;
+    /// Returns the encoding error of the register call or the send error.
+    pub fn begin_on(
+        pump: BusPump,
+        session_id: &str,
+        locale: &str,
+        on_failure: OnRegisterFailure,
+    ) -> FlameResult<Self> {
+        // The owner match goes first, as on BlueZ, so a polkitd restart is seen and the agent is
+        // registered again. Best effort: a failure only loses that recovery.
+        if let Err(error) = add_match_message(&owner_match_rule(AUTHORITY_DEST))
+            .and_then(|call| pump.send(call).map(|_| ()))
+        {
+            eprintln!("flamewm-integrations-linux: polkit agent match failed: {error}");
+        }
+        let serial = pump.send(register_message(session_id, locale)?)?;
         Ok(Self {
             pump,
             session_id: session_id.to_owned(),
+            locale: locale.to_owned(),
             sessions: AgentSessions::default(),
             queue: PolkitEventQueue::default(),
             authority: OwnerPin::default(),
+            registration: Registration::Awaiting {
+                serial,
+                since: Instant::now(),
+            },
+            lapsed: false,
+            on_failure,
         })
+    }
+
+    /// The logind session this agent registered for, resolved once at connect time.
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// True once polkit has accepted the registration; `BeginAuthentication` arrives only after it.
+    #[must_use]
+    pub fn is_registered(&self) -> bool {
+        matches!(self.registration, Registration::Active)
     }
 
     #[must_use]
@@ -720,14 +836,25 @@ impl PolkitAgent {
     /// # Errors
     /// Returns the bus error from the pump turn.
     pub fn on_ready(&mut self) -> FlameResult<usize> {
+        let now = Instant::now();
         let Self {
             pump,
+            session_id,
+            locale,
             sessions,
             queue,
             authority,
+            registration,
+            lapsed,
+            on_failure,
             ..
         } = self;
         let bus: &BusPump = pump;
+        let on_failure = *on_failure;
+        let timed_out = std::mem::take(lapsed);
+        let mut replied = None;
+        let mut owner_lost = false;
+        let mut owner_gained = false;
         let visited = bus.on_ready_with_object_path(
             AGENT_PATH,
             |message| {
@@ -741,33 +868,130 @@ impl PolkitAgent {
                 }
                 handle_agent_call(sessions, queue, message)
             },
-            |_| MessageDisposition::Unhandled,
+            |message| {
+                // Matched by serial and by sender: only the authority, or the daemon's own error, may
+                // settle the registration.
+                if let Some(serial) = message.get_reply_serial()
+                    && registration.awaits(serial)
+                    && reply_from_owner(
+                        bus,
+                        AUTHORITY_DEST,
+                        message.sender().map(|value| value.to_string()).as_deref(),
+                    )
+                    && let Some(accepted) =
+                        registration.answer(serial, message.msg_type() == MessageType::MethodReturn)
+                {
+                    replied = Some(accepted);
+                    return MessageDisposition::Handled;
+                }
+                if let Some(lost) = name_owner_change(message, AUTHORITY_DEST) {
+                    if lost {
+                        owner_lost = true;
+                    } else {
+                        owner_gained = true;
+                    }
+                    return MessageDisposition::Handled;
+                }
+                MessageDisposition::Unhandled
+            },
         )?;
+        if owner_lost {
+            // The authority that sent the pending calls is gone: they can no longer be answered.
+            // The registration is not held either, until a restart registers again.
+            *authority = OwnerPin::default();
+            sessions.cancel_all(queue);
+            *registration = Registration::Failed;
+        }
+        let mut register_failed = false;
+        if owner_gained {
+            // A restarted polkitd forgot this agent and the pinned owner. Register again; the reply
+            // is settled by `on_ready` as for the first registration. A call still in flight is
+            // kept: when it activates polkitd, the name is announced before the reply, and a second
+            // call would be refused as a duplicate.
+            *authority = OwnerPin::default();
+            if !matches!(*registration, Registration::Awaiting { .. }) {
+                match register_message(session_id, locale).and_then(|call| pump.send(call)) {
+                    Ok(serial) => *registration = Registration::Awaiting { serial, since: now },
+                    Err(error) => {
+                        *registration = Registration::Failed;
+                        register_failed = true;
+                        eprintln!(
+                            "flamewm-integrations-linux: polkit agent re-register failed: {error}"
+                        );
+                    }
+                }
+            }
+        }
+        let (failed, lapsed) = if let Some(accepted) = replied { (!accepted, false) } else {
+            // A lapse from before a restart is superseded by the registration sent above, so
+            // it must not withdraw that new call.
+            let lapsed = (timed_out && !owner_gained) || registration.expire(now);
+            (lapsed, lapsed)
+        };
+        let failed = failed || register_failed;
+        if lapsed {
+            // A timed-out call may still be accepted later. Withdraw on this connection, so polkit
+            // cannot keep an agent this shell has already reported as not registered.
+            if let Err(error) =
+                unregister_message(session_id).and_then(|call| pump.send(call).map(|_| ()))
+            {
+                eprintln!("flamewm-integrations-linux: polkit agent withdraw failed: {error}");
+            }
+        }
+        let outcome = if failed {
+            on_failure.report(
+                "polkit agent",
+                format!("{REGISTER}: refused, timed out or not sent"),
+            )
+        } else {
+            Ok(())
+        };
         sessions.expire(queue, Instant::now(), PROMPT_TIMEOUT);
         flush(pump, sessions)?;
+        outcome?;
         Ok(visited)
     }
 
-    /// The instant the oldest unanswered prompt times out, or `None` with no prompt pending.
+    /// The earliest instant a prompt or the registration call times out, or `None` with neither
+    /// pending.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.sessions.next_deadline()
+        [self.sessions.next_deadline(), self.registration.deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
-    /// Fails every prompt past [`PROMPT_TIMEOUT`] at `now` and sends the replies. Called by the
-    /// shell when [`Self::next_deadline`] fires, so a prompt expires with no bus traffic.
+    /// Fails every prompt past [`PROMPT_TIMEOUT`] at `now`, sends the replies, and lapses the
+    /// registration call once it is overdue. Called by the shell when [`Self::next_deadline`]
+    /// fires, so a prompt expires with no bus traffic. A lapsed registration is reported by
+    /// `on_ready`, the bus source's callback, which is the only place that can retire the source
+    /// before a redial: this wakes that source.
     ///
     /// # Errors
-    /// Returns the bus error when a reply cannot be queued on the bus.
+    /// Returns the bus error when a reply cannot be queued on the bus or the wake cannot be queued.
     pub fn expire_due(&mut self, now: Instant) -> FlameResult<usize> {
         let expired = self.sessions.expire(&mut self.queue, now, PROMPT_TIMEOUT);
-        flush(&self.pump, &mut self.sessions)?;
+        let woken = if self.registration.expire(now) {
+            self.lapsed = true;
+            self.pump.wake()
+        } else {
+            Ok(())
+        };
+        flush(&self.pump, &mut self.sessions).and(woken)?;
         Ok(expired)
     }
 
     /// Takes the prompt events queued since the last call, in arrival order.
     pub fn take_events(&mut self) -> Vec<PolkitEvent> {
         self.queue.drain().collect()
+    }
+
+    /// Cookies of the requests this registration still owes an answer. A replacement registration
+    /// starts with none, so the owner of the old one reads these before it swaps the agent.
+    #[must_use]
+    pub fn pending_cookies(&self) -> Vec<String> {
+        self.sessions.cookies()
     }
 
     /// Removes a request once the UI has answered it or the shell cannot show it.
@@ -784,15 +1008,22 @@ impl PolkitAgent {
         Ok(request)
     }
 
-    /// Unregisters the agent for this session. Call only on orderly exit.
+    /// Unregisters the agent for this session. Call only on orderly exit. The exit path does not wait
+    /// for polkit's reply; it waits only until the call has left.
     ///
     /// # Errors
-    /// Returns the encoding or bus error of the unregister call.
+    /// Returns the encoding or bus error of the unregister call, or when it has not left before the
+    /// deadline.
     pub fn shutdown(&self) -> FlameResult<()> {
         let call = unregister_message(&self.session_id)?;
-        self.pump
-            .send_with_reply(call, AUTHORITY_REPLY_TIMEOUT)
-            .map(|_| ())
+        self.pump.send(call)?;
+        if self.pump.flush_outgoing(AUTHORITY_REPLY_TIMEOUT)? {
+            Ok(())
+        } else {
+            Err(FlameError::unavailable(
+                "polkit unregister not sent before the deadline",
+            ))
+        }
     }
 }
 
@@ -1100,6 +1331,43 @@ mod tests {
     }
 
     #[test]
+    fn cookies_lists_only_unanswered_requests_in_order() {
+        let mut sessions = AgentSessions::default();
+        let mut prompt = MockPrompt::default();
+        assert_eq!(sessions.cookies(), [] as [std::string::String; 0]);
+        let _ = handle_agent_call(&mut sessions, &mut prompt, &call(BEGIN, &begin_items("e2")));
+        let _ = handle_agent_call(&mut sessions, &mut prompt, &call(BEGIN, &begin_items("e1")));
+        assert_eq!(sessions.cookies(), vec!["e1".to_owned(), "e2".to_owned()]);
+        sessions.finish("e1", AuthOutcome::Success);
+        assert_eq!(sessions.cookies(), vec!["e2".to_owned()]);
+    }
+
+    #[test]
+    fn cancel_all_dismisses_every_pending_call_once() {
+        let mut sessions = AgentSessions::default();
+        let mut prompt = MockPrompt::default();
+        let _ = handle_agent_call(&mut sessions, &mut prompt, &call(BEGIN, &begin_items("d1")));
+        let _ = handle_agent_call(&mut sessions, &mut prompt, &call(BEGIN, &begin_items("d2")));
+        assert_eq!(sessions.len(), 2);
+
+        sessions.cancel_all(&mut prompt);
+        assert_eq!(sessions.len(), 0);
+        assert_eq!(prompt.dismissed, vec!["d1".to_owned(), "d2".to_owned()]);
+        let outbox = sessions.take_outbox();
+        assert_eq!(outbox.len(), 2, "each pending begin gets its reply");
+        assert!(
+            outbox
+                .iter()
+                .all(|reply| reply.msg_type() == MessageType::Error)
+        );
+
+        // Nothing is pending any more, so a second sweep dismisses nothing.
+        sessions.cancel_all(&mut prompt);
+        assert_eq!(prompt.dismissed.len(), 2);
+        assert!(sessions.take_outbox().is_empty());
+    }
+
+    #[test]
     fn success_replies_only_on_finish() {
         let mut sessions = AgentSessions::default();
         let mut prompt = MockPrompt::default();
@@ -1299,6 +1567,47 @@ mod tests {
             handle_agent_call(&mut sessions, &mut prompt, &other),
             MessageDisposition::Unhandled
         ));
+    }
+
+    fn awaiting(serial: u32, since: Instant) -> Registration {
+        Registration::Awaiting { serial, since }
+    }
+
+    #[test]
+    fn registration_reply_settles_only_the_awaited_serial() {
+        let since = Instant::now();
+        let mut state = awaiting(7, since);
+        assert_eq!(
+            state.answer(8, true),
+            None,
+            "another serial is not the reply"
+        );
+        assert_eq!(state, awaiting(7, since));
+
+        assert_eq!(state.answer(7, true), Some(true));
+        assert_eq!(state, Registration::Active);
+        assert_eq!(state.deadline(), None);
+
+        let mut state = awaiting(7, since);
+        assert_eq!(state.answer(7, false), Some(false));
+        assert_eq!(state, Registration::Failed);
+    }
+
+    #[test]
+    fn registration_fails_only_at_its_deadline_and_settles_once() {
+        let since = Instant::now();
+        let mut state = awaiting(3, since);
+        assert_eq!(state.deadline(), Some(since + AUTHORITY_REPLY_TIMEOUT));
+        let just_before = (since + AUTHORITY_REPLY_TIMEOUT).checked_sub(Duration::from_millis(1)).unwrap();
+        assert!(!state.expire(just_before));
+        assert!(state.expire(since + AUTHORITY_REPLY_TIMEOUT));
+        assert_eq!(state, Registration::Failed);
+        assert_eq!(state.deadline(), None);
+        assert!(
+            !state.expire(since + AUTHORITY_REPLY_TIMEOUT * 2),
+            "a failed registration is not settled twice"
+        );
+        assert_eq!(state.answer(3, true), None, "a late reply is ignored");
     }
 }
 

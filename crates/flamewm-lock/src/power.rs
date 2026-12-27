@@ -13,8 +13,17 @@ use flamewm_dbus_reactor::BusKind;
 use crate::wake::Waker;
 
 const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(2);
-/// Minimum gap between capability queries while every answer so far was all-false.
+/// Gap before the first retry while every answer so far was all-false; each later retry doubles it.
 const CAPABILITIES_RETRY: Duration = Duration::from_secs(2);
+/// Longest gap between capability queries while every answer so far was all-false.
+const CAPABILITIES_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Wait after `fetches` capability queries have been requested: 2 s, 4 s, 8 s, 16 s, then the cap.
+/// A lock whose control bus never answers therefore stops waking the reactor every few seconds.
+fn capability_retry_delay(fetches: u32) -> Duration {
+    let factor = 1u32 << fetches.min(4);
+    (CAPABILITIES_RETRY * factor).min(CAPABILITIES_RETRY_MAX)
+}
 const PERFORM_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a failure message stays visible.
 const ERROR_TTL: Duration = Duration::from_secs(4);
@@ -231,6 +240,8 @@ pub struct PowerUi {
     error_age: Duration,
     /// Time since the last capability query was requested or answered.
     capabilities_age: Duration,
+    /// Capability queries requested so far; sets the wait before the next one.
+    capability_fetches: u32,
 }
 
 impl PowerUi {
@@ -241,6 +252,7 @@ impl PowerUi {
             state: PowerState::Idle,
             error_age: Duration::ZERO,
             capabilities_age: Duration::ZERO,
+            capability_fetches: 0,
         }
     }
 
@@ -341,18 +353,20 @@ impl PowerUi {
         }
     }
 
-    /// Asks again while every answer so far was the fail-closed default, at most once per
-    /// [`CAPABILITIES_RETRY`] of accumulated tick time. Ticks reach the loop only on non-idle
+    /// Asks again while every answer so far was the fail-closed default, once per
+    /// [`capability_retry_delay`] of accumulated tick time. Ticks reach the loop only on non-idle
     /// turns, so an idle lock sees the safety-net tick (about every 10 s) and asks then. A session
-    /// that really has no capabilities costs one bus call per such tick; a transient failure no
-    /// longer disables the power row for the whole lock.
+    /// that really has no capabilities costs one bus call per retry, and the retries back off to
+    /// [`CAPABILITIES_RETRY_MAX`]; a transient failure no longer disables the power row for the
+    /// whole lock.
     fn retry_capabilities(&mut self) -> Effect {
         if self.capabilities != SessionCapabilities::default()
-            || self.capabilities_age < CAPABILITIES_RETRY
+            || self.capabilities_age < capability_retry_delay(self.capability_fetches)
         {
             return Effect::None;
         }
         self.capabilities_age = Duration::ZERO;
+        self.capability_fetches = self.capability_fetches.saturating_add(1);
         Effect::FetchCapabilities
     }
 
@@ -737,15 +751,28 @@ mod tests {
             p.handle(PowerEvent::Tick(Duration::from_secs(1))),
             Effect::None
         );
-        // A still-false answer restarts the interval.
+        // A still-false answer restarts the interval, which has doubled since the first query.
         assert_eq!(
             p.handle(PowerEvent::Capabilities(SessionCapabilities::default())),
             Effect::None
         );
         assert_eq!(
             p.handle(PowerEvent::Tick(Duration::from_secs(2))),
+            Effect::None
+        );
+        assert_eq!(
+            p.handle(PowerEvent::Tick(Duration::from_secs(2))),
             Effect::FetchCapabilities
         );
+    }
+
+    #[test]
+    fn capability_retries_back_off_to_a_cap() {
+        assert_eq!(capability_retry_delay(0), Duration::from_secs(2));
+        assert_eq!(capability_retry_delay(1), Duration::from_secs(4));
+        assert_eq!(capability_retry_delay(3), Duration::from_secs(16));
+        assert_eq!(capability_retry_delay(4), CAPABILITIES_RETRY_MAX);
+        assert_eq!(capability_retry_delay(u32::MAX), CAPABILITIES_RETRY_MAX);
     }
 
     #[test]
@@ -757,6 +784,11 @@ mod tests {
         );
         assert_eq!(
             p.handle(PowerEvent::Click(PowerButton::Shutdown)),
+            Effect::None
+        );
+        // The second query waits twice as long as the first.
+        assert_eq!(
+            p.handle(PowerEvent::Tick(Duration::from_secs(2))),
             Effect::None
         );
         assert_eq!(

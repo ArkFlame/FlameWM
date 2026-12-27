@@ -85,7 +85,7 @@ impl State {
         })
     }
 
-    fn focused_is_fullscreen(&self) -> bool {
+    pub(crate) fn focused_is_fullscreen(&self) -> bool {
         self.focused
             .and_then(|id| self.model.get(id))
             .is_some_and(|window| window.mode == Mode::Fullscreen)

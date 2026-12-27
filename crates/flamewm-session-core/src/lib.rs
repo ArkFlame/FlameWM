@@ -36,6 +36,22 @@ pub use exec_line::{tokenize_exec, unescape_string_value};
 /// Consumers must check the socket is live before using it.
 pub const WAYLAND_SOCKET_HINT_ENV: &str = "FLAMEWM_WAYLAND_DISPLAY";
 
+/// Exit status of `flamewm-lock` when it refuses before taking any lock, because its PAM service is
+/// unusable (`EX_CONFIG` from sysexits). A supervisor that sees it on the first launch knows nothing
+/// holds the session: it clears the locked state and tells the user. Every other exit may come from
+/// a locker that holds the session, so it is respawned.
+pub const LOCK_REFUSED_EXIT_CODE: u8 = 78;
+/// Notice title for a refused lock; the session stays unlocked.
+pub const LOCK_REFUSED_SUMMARY: &str = "Could not lock the session";
+/// Notice body for a refused lock.
+pub const LOCK_REFUSED_DETAIL: &str = "The lock screen's PAM service (flamewm-lock) is missing or incomplete in /etc/pam.d or /usr/lib/pam.d. Add it, then lock again.";
+
+/// Whether a `flamewm-lock` exit code (`None` when a signal ended the process) is the pre-lock refusal.
+#[must_use]
+pub fn lock_exit_refused(code: Option<i32>) -> bool {
+    code == Some(i32::from(LOCK_REFUSED_EXIT_CODE))
+}
+
 /// True inside a Wayland session, including for `XWayland` clients, which only see the hint.
 #[must_use]
 pub fn is_wayland_session() -> bool {
@@ -673,8 +689,7 @@ pub fn cursor_environment(
     );
     environment.insert(
         "XCURSOR_THEME_CORE".to_owned(),
-        existing_env
-            .get("XCURSOR_THEME_CORE")
+        non_empty("XCURSOR_THEME_CORE")
             .cloned()
             .unwrap_or_else(|| "1".to_owned()),
     );
@@ -903,6 +918,14 @@ pub fn apply_current_process_env(vars: &std::collections::BTreeMap<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_refusal_code_is_a_pre_lock_refusal() {
+        assert!(lock_exit_refused(Some(78)));
+        assert!(!lock_exit_refused(Some(1)));
+        assert!(!lock_exit_refused(Some(0)));
+        assert!(!lock_exit_refused(None));
+    }
 
     #[test]
     fn kwallet_version_prefers_kde6_unless_explicitly_overridden() {

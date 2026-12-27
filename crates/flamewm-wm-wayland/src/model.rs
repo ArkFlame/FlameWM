@@ -16,7 +16,7 @@ mod geometry;
 pub mod occlusion;
 mod shortcuts;
 use geometry::*;
-pub use geometry::{ResizeEdge, resize_edge_at};
+pub use geometry::{ResizeEdge, ResizeGrid, resize_edge_at};
 #[cfg(test)]
 use shortcuts::{Chord, parse_chord};
 pub use shortcuts::{Mods, Shortcuts};
@@ -214,6 +214,10 @@ pub struct Managed {
     pub client_side: bool,
     /// Un-margined tile frame of a snapped window; edge-tile resize moves this, then re-applies margin.
     pub snap_frame: flamewm_api::Rect,
+    /// The client's declared `(min_w, min_h)` size limit, `(0, 0)` when it declares none. Every
+    /// snapped rebuild reads it, so no reflow can configure a tile below it. Kept current by
+    /// [`WindowModel::set_client_min`] and by each snap or edge resize.
+    pub client_min: (i32, i32),
     /// Floating client rectangle retained across snapped/maximized/fullscreen placements.
     pub restore: Rect,
     /// Placement under maximize; keeping mode and rect separate preserves snapped resume state.
@@ -444,13 +448,7 @@ impl WindowModel {
                         window.rect = maximized_client(work, titlebars, self.window_margin);
                     }
                     Mode::Snapped(target) => {
-                        window.rect = snapped_client(
-                            target,
-                            work,
-                            window.restore,
-                            titlebars,
-                            self.window_margin,
-                        );
+                        relayout_snapped(window, target, work, self.window_margin);
                     }
                     Mode::Normal | Mode::Fullscreen => {}
                 }
@@ -465,6 +463,7 @@ impl WindowModel {
                         work,
                         titlebars,
                         self.window_margin,
+                        window.client_min,
                     );
                 }
                 if window.mode == Mode::Fullscreen {
@@ -475,6 +474,7 @@ impl WindowModel {
                         work,
                         titlebars,
                         self.window_margin,
+                        window.client_min,
                     );
                 }
             }
@@ -680,6 +680,7 @@ impl WindowModel {
             titlebars: self.titlebars,
             client_side: false,
             snap_frame: flamewm_api::Rect::new(rect.x, rect.y, rect.w, rect.h),
+            client_min: (0, 0),
             restore: rect,
             maximize_restore_mode: Mode::Normal,
             maximize_restore_rect: rect,
@@ -727,11 +728,29 @@ impl WindowModel {
             let band = window.band_drawn();
             match window.mode {
                 Mode::Maximized => window.rect = maximized_client(work, band, margin),
-                Mode::Snapped(target) => {
-                    window.rect = snapped_client(target, work, window.restore, band, margin);
-                }
+                Mode::Snapped(target) => relayout_snapped(window, target, work, margin),
                 Mode::Normal | Mode::Fullscreen => {}
             }
+        }
+        self.bump_revision();
+        true
+    }
+
+    /// Records the client's declared `(min_w, min_h)` size limit. A snapped window is re-laid out at
+    /// once, so its tile grows to the new minimum. Returns whether the limit changed.
+    pub fn set_client_min(&mut self, id: WindowId, client_min: (i32, i32)) -> bool {
+        let (primary, margin) = (self.work_area(), self.window_margin);
+        let Some(window) = self.get_mut(id) else {
+            return false;
+        };
+        if window.client_min == client_min {
+            return false;
+        }
+        window.client_min = client_min;
+        if let Mode::Snapped(target) = window.mode
+            && let Some(work) = window.work.or(primary)
+        {
+            relayout_snapped(window, target, work, margin);
         }
         self.bump_revision();
         true
@@ -789,6 +808,14 @@ impl WindowModel {
     pub fn is_hidden(&self, id: WindowId) -> bool {
         self.get(id)
             .is_some_and(|w| w.minimized || w.workspace != self.current)
+    }
+
+    /// Whether `id` can take keys now: a managed window that is neither minimised nor on another
+    /// workspace. Unlike [`Self::is_hidden`], an id the model does not hold is not shown, so a focus
+    /// request that outlived its window is refused instead of becoming stale focus.
+    pub fn is_shown(&self, id: WindowId) -> bool {
+        self.get(id)
+            .is_some_and(|w| !w.minimized && w.workspace == self.current)
     }
 
     /// Brings `id` on screen for focus: switches to its workspace, restores it if minimised and
@@ -1073,6 +1100,21 @@ impl WindowModel {
         changed
     }
 
+    /// Sets a managed window from its outer (frame) rect: the titlebar band, when drawn, sits above
+    /// the client rect, so the client is the frame minus that band.
+    pub fn set_outer_rect(&mut self, id: WindowId, frame: Rect) {
+        let Some(decorated) = self.get(id).map(Managed::decorated) else {
+            return;
+        };
+        let band = if decorated { TITLEBAR_HEIGHT } else { 0 };
+        // Same floor as `client_from_frame`: a frame shorter than the band keeps one client pixel.
+        let band = band.min((frame.h - 1).max(0));
+        self.set_rect(
+            id,
+            Rect::new(frame.x, frame.y + band, frame.w, frame.h - band),
+        );
+    }
+
     /// Sets the client rect (origin and size) of a managed window.
     pub fn set_rect(&mut self, id: WindowId, rect: Rect) {
         // The live move path calls this on every sub-pixel step; an unchanged rect must not churn
@@ -1178,24 +1220,29 @@ impl WindowModel {
         }
     }
 
-    /// Geometry for a snap preview. This uses the same frame-to-client conversion as commit.
+    /// Geometry for a snap preview. This uses the same frame-to-client conversion as commit, so
+    /// `client_min` (the window's declared `(min_w, min_h)`, `(0, 0)` for none) grows the preview
+    /// exactly as the commit would.
     pub fn snap_client_geometry(
         &self,
         id: WindowId,
         target: SnapTarget,
         work: Rect,
+        client_min: (i32, i32),
     ) -> Option<Rect> {
         let window = self.get(id)?;
         Some(if target == SnapTarget::Maximize {
             maximized_client(work, window.band_drawn(), self.window_margin)
         } else {
-            snapped_client(
+            snapped_placement(
                 target,
                 work,
                 window.restore,
                 window.band_drawn(),
                 self.window_margin,
+                client_min,
             )
+            .1
         })
     }
 
@@ -1236,35 +1283,46 @@ impl WindowModel {
         }
     }
 
-    /// Commits one snapped layout while retaining its floating restore geometry.
-    pub fn snap_to(&mut self, id: WindowId, target: SnapTarget, work: Rect, restore: Rect) {
+    /// Commits one snapped layout while retaining its floating restore geometry. `client_min` is
+    /// the window's declared `(min_w, min_h)` client minimum (`(0, 0)` for none): a tile too small
+    /// for it is grown to fit, so the client is never configured below its minimum.
+    pub fn snap_to(
+        &mut self,
+        id: WindowId,
+        target: SnapTarget,
+        work: Rect,
+        restore: Rect,
+        client_min: (i32, i32),
+    ) {
         let margin = self.window_margin;
         let Some(window) = self.get_mut(id) else {
             return;
         };
         window.work = Some(work);
-        let titlebars = window.band_drawn();
         if window.mode == Mode::Fullscreen {
             window.clear_fullscreen_state();
         }
         window.restore = restore;
         window.detached_borderless = false;
         window.mode = Mode::Snapped(target);
-        window.snap_frame = snapped_frame(target, work, restore);
-        window.rect = snapped_client(target, work, restore, titlebars, margin);
+        window.client_min = client_min;
+        relayout_snapped(window, target, work, margin);
         self.bump_revision();
     }
 
     /// Moves the edge the focused snapped tile shares with its neighbour one `step` toward
     /// `direction`, by the same amount on both sides. Both tiles stay `Mode::Snapped`; the next
     /// Super+arrow tile step re-snaps to the canonical half or quarter. Returns the partner's id,
-    /// or `None` when no snapped neighbour shares that seam or the move would collapse a tile.
+    /// or `None` when no snapped neighbour shares that seam, the move would collapse a tile, or a
+    /// tile's client would shrink below its declared minimum. `client_min` gives each window's
+    /// `(min_w, min_h)` client size limit (`(0, 0)` when it declares none).
     pub fn resize_snapped_edge(
         &mut self,
         id: WindowId,
         direction: Direction,
         step: i32,
         work: Rect,
+        client_min: impl Fn(WindowId) -> (i32, i32),
     ) -> Option<WindowId> {
         const MIN_TILE_EXTENT: i32 = 120;
         let margin = self.window_margin;
@@ -1272,7 +1330,12 @@ impl WindowModel {
         if !matches!(focused.mode, Mode::Snapped(_)) {
             return None;
         }
-        let (frame, workspace, own_work) = (focused.snap_frame, focused.workspace, focused.work);
+        let (frame, workspace, own_work, own_band) = (
+            focused.snap_frame,
+            focused.workspace,
+            focused.work,
+            focused.band_drawn(),
+        );
         let vertical = matches!(direction, Direction::Left | Direction::Right);
         let forward = matches!(direction, Direction::Right | Direction::Down);
         let axis = if vertical {
@@ -1305,12 +1368,27 @@ impl WindowModel {
                 (w.snap_frame, frame, (other, id))
             };
             let (a, b) = move_shared_edge(first, second, axis, edge, MIN_TILE_EXTENT)?;
+            // The client's declared minimum binds too: a step that would hold either tile's client
+            // below it is refused here, so the tile never reaches the client under its minimum.
+            let other_band = w.band_drawn();
+            let band_of = |wid: WindowId| if wid == id { own_band } else { other_band };
+            let fits = |wid: WindowId, tile: flamewm_api::Rect| {
+                let (min_w, min_h) = client_min(wid);
+                let client =
+                    client_from_frame(apply_window_margin(tile, work, margin), band_of(wid));
+                client.w >= min_w && client.h >= min_h
+            };
+            if !(fits(ids.0, a) && fits(ids.1, b)) {
+                return None;
+            }
             Some((other, ids, a, b))
         });
         let (other, ids, a, b) = found?;
         for (wid, tile) in [(ids.0, a), (ids.1, b)] {
+            let min = client_min(wid);
             if let Some(window) = self.get_mut(wid) {
                 window.snap_frame = tile;
+                window.client_min = min;
                 window.rect =
                     client_from_frame(apply_window_margin(tile, work, margin), window.band_drawn());
             }
@@ -1351,6 +1429,32 @@ impl WindowModel {
         }
     }
 
+    /// Leaves maximize for the placement it replaced: the floating or snapped rect it had before.
+    fn leave_maximize(window: &mut Managed) {
+        window.mode = window.maximize_restore_mode;
+        window.rect = if window.mode == Mode::Normal {
+            window.restore
+        } else {
+            window.maximize_restore_rect
+        };
+    }
+
+    /// Leaves maximize without toggling it back on, so a resize that starts on a maximized window
+    /// works from the placement it returns to. Returns `true` when the window was maximized.
+    pub fn detach_maximized(&mut self, id: WindowId) -> bool {
+        let detached = match self.get_mut(id) {
+            Some(window) if window.mode == Mode::Maximized => {
+                Self::leave_maximize(window);
+                true
+            }
+            _ => false,
+        };
+        if detached {
+            self.bump_revision();
+        }
+        detached
+    }
+
     /// Toggle maximize into `work` (the usable area; the frame fills it, inset by `windowMargin`).
     pub fn toggle_maximize(&mut self, id: WindowId, work: Rect) {
         let margin = self.window_margin;
@@ -1360,14 +1464,7 @@ impl WindowModel {
         window.work = Some(work);
         let titlebars = window.band_drawn();
         match window.mode {
-            Mode::Maximized => {
-                window.mode = window.maximize_restore_mode;
-                window.rect = if window.mode == Mode::Normal {
-                    window.restore
-                } else {
-                    window.maximize_restore_rect
-                };
-            }
+            Mode::Maximized => Self::leave_maximize(window),
             Mode::Normal | Mode::Snapped(_) => {
                 window.maximize_restore_mode = window.mode;
                 window.maximize_restore_rect = window.rect;
@@ -1464,6 +1561,7 @@ impl WindowModel {
                         work,
                         titlebars,
                         margin,
+                        window.client_min,
                     );
                 }
                 window.fullscreen_restore_rect = layout_rect(
@@ -1473,6 +1571,7 @@ impl WindowModel {
                     work,
                     titlebars,
                     margin,
+                    window.client_min,
                 );
             }
             Mode::Maximized => {
@@ -1484,14 +1583,13 @@ impl WindowModel {
                     work,
                     titlebars,
                     margin,
+                    window.client_min,
                 );
             }
-            Mode::Snapped(target) => {
-                // `snap_frame` is the seam source for `resize_snapped_edge`: it must follow the
-                // new work area too, or the next edge resize rebuilds the old tile.
-                window.snap_frame = snapped_frame(target, work, window.restore);
-                window.rect = snapped_client(target, work, window.restore, titlebars, margin);
-            }
+            // `snap_frame` is the seam source for `resize_snapped_edge`: the shared rebuild sets it
+            // from the same measurement as the client rect, so the next edge resize starts from the
+            // tile that is configured.
+            Mode::Snapped(target) => relayout_snapped(window, target, work, margin),
             Mode::Normal => {}
         }
         self.bump_revision();

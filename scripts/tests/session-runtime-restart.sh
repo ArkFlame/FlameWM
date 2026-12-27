@@ -30,7 +30,21 @@ decide drm 134 1 0 100 0 0 "$NOW"
 decide drm 139 1 0 30 $((NOW - 120)) 1 "$NOW"
 [[ "$OUT" == "restart $((NOW - 120)) 2" && $DRC == 0 ]]; check "segv inside window, second attempt keeps window start" $?
 decide drm 135 1 0 30 $((NOW - 120)) 2 "$NOW"
-[[ "$OUT" == stop\ budget_exhausted* && $DRC == 1 ]]; check "third crash in window is refused (${OUT})" $?
+[[ "$OUT" == "restart $((NOW - 120)) 3" && $DRC == 0 ]]; check "third restart (third retry) in window is allowed (${OUT})" $?
+decide drm 135 1 0 30 $((NOW - 120)) 3 "$NOW"
+[[ "$OUT" == "stop budget_exhausted count=3" && $DRC == 1 ]]; check "fourth crash in window ends the session (${OUT})" $?
+decide drm 134 1 0 30 $((NOW - 120)) 4 "$NOW"
+[[ "$OUT" == "stop budget_exhausted count=4" && $DRC == 1 ]]; check "budget never grows past the three retries (${OUT})" $?
+decide drm 1 0 0 3 $((NOW - 10)) 1 "$NOW"
+[[ "$OUT" == "restart $((NOW - 10)) 2" && $DRC == 0 ]]; check "failed restart attempt (exit 1) is retried inside the chain" $?
+decide drm 134 0 0 3 $((NOW - 10)) 2 "$NOW"
+[[ "$OUT" == "restart $((NOW - 10)) 3" && $DRC == 0 ]]; check "retry before presented still counts toward the budget" $?
+decide drm 134 0 0 3 $((NOW - 10)) 3 "$NOW"
+[[ "$OUT" == "stop budget_exhausted count=3" && $DRC == 1 ]]; check "retries stop at the budget (${OUT})" $?
+decide drm 0 0 0 3 $((NOW - 10)) 1 "$NOW"
+[[ "$OUT" == "stop not_crash rc=0" && $DRC == 1 ]]; check "clean exit inside a chain is still not a retry" $?
+decide drm 134 0 0 3 $((NOW - 601)) 3 "$NOW"
+[[ "$OUT" == "stop before_presented" && $DRC == 1 ]]; check "expired window: a pre-presented failure is startup again" $?
 decide drm 134 1 0 30 $((NOW - 601)) 2 "$NOW"
 [[ "$OUT" == "restart $NOW 1" && $DRC == 0 ]]; check "expired window (601 s) starts a fresh budget" $?
 decide drm 134 1 0 700 $((NOW - 30)) 2 "$NOW"
@@ -76,6 +90,33 @@ for script in "$WAY" "$WRAP"; do
       ran_then_exit_decision 100 60 1 0 ); rc=$?
     [[ $rc == 1 ]]; check "$name: rc 0 is not this path (handled as ok before)" $?
 done
+
+# ---- responsiveness countdown (the health file is written by the compositor's freeze watchdog) ----
+load_block "$WAY" responsiveness-overlay responsiveness-overlay
+out="$(countdown_text 30000)"
+[[ "$out" == "FlameWM has not responded. Restarting in 30 s" ]]; check "countdown starts at the full 30 s wait (${out})" $?
+out="$(countdown_text 29001)"
+[[ "$out" == *"Restarting in 30 s" ]]; check "a part second rounds up, so the countdown never shows 0 early (${out})" $?
+out="$(countdown_text 29000)"
+[[ "$out" == *"Restarting in 29 s" ]]; check "whole seconds step down once a second (${out})" $?
+out="$(countdown_text 1)"
+[[ "$out" == *"Restarting in 1 s" ]]; check "last second shows 1 s (${out})" $?
+out="$(countdown_text -250)"
+[[ "$out" == *"Restarting in 0 s" ]]; check "a passed deadline shows 0 s, never a negative count (${out})" $?
+out="$(health_deadline_ms "not_responding deadline_uptime_ms=123456 wait_ms=30000 limit_ms=15000")"
+[[ "$out" == 123456 ]]; check "deadline is read from the health file body (${out})" $?
+out="$(health_deadline_ms "not_responding deadline_uptime_ms=abc wait_ms=30000")"
+[[ -z "$out" ]]; check "a non-numeric deadline is ignored (${out})" $?
+out="$(health_deadline_ms "")"
+[[ -z "$out" ]]; check "an empty health file means no countdown" $?
+out="$(health_deadline_ms "something_else=1")"
+[[ -z "$out" ]]; check "a body without a deadline means no countdown" $?
+
+# ---- zombie-aware liveness (the countdown loop must end when the compositor has exited) ------------
+load_block "$WAY" pid-running pid-running
+pid_running "" ; [[ $? == 1 ]]; check "empty pid is not running" $?
+pid_running "$$"; [[ $? == 0 ]]; check "this live shell is running" $?
+pid_running 999999999; [[ $? == 1 ]]; check "a pid that does not exist is not running" $?
 
 # ---- syntax of the touched scripts ----------------------------------------------------------------
 bash -n "$WAY" && bash -n "$WRAP"; check "bash -n passes for both session scripts" $?

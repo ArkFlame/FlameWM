@@ -1,6 +1,6 @@
 use std::env;
 
-use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+use flamewm_api::settings::SettingsSnapshot;
 use flamewm_ui_core::glass::{self, MaterialRole, RendererCaps};
 use flamewm_ui_x11::backdrop::WindowBackdrop;
 use flamewm_ui_x11::{UiDocument, decode_document};
@@ -23,11 +23,6 @@ pub fn document_with_backdrop(snapshot: Option<&SettingsSnapshot>) -> Result<UiD
 }
 
 fn window_backdrop(snapshot: Option<&SettingsSnapshot>) -> WindowBackdrop {
-    let text = |key: &str| match snapshot.and_then(|value| value.values.get(key)) {
-        Some(SettingValue::Text(value)) => value.clone(),
-        _ => String::new(),
-    };
-    let fit = text("wallpaperFit");
     let empty = SettingsSnapshot::new(0);
     let appearance = glass::appearance_from_settings(snapshot.unwrap_or(&empty));
     let body = glass::resolve(
@@ -39,9 +34,10 @@ fn window_backdrop(snapshot: Option<&SettingsSnapshot>) -> WindowBackdrop {
         },
     );
     WindowBackdrop {
-        wallpaper: text("wallpaper"),
-        fit: if fit.is_empty() { "fill".into() } else { fit },
-        packaged_root: flamewm_api::paths::workspace_packaged_root(),
+        wallpaper: flamewm_ui_x11::backdrop::desktop_source(
+            snapshot.unwrap_or(&empty),
+            &flamewm_api::paths::workspace_packaged_root(),
+        ),
         opacity_percent: u8::try_from(u32::from(body.alpha_permille.min(1000)) / 10).unwrap_or(100),
         blur_percent: glass::blur_percent_from_px(body.blur_px),
     }

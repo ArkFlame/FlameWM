@@ -100,14 +100,15 @@ fn aliases_bare(bare: &str, other: &str) -> bool {
 /// available so an ambiguous last segment is rejected.
 #[must_use]
 pub fn same_identity(left: &str, right: &str) -> bool {
-    let (Some(left), Some(right)) = (normalize_token(left), normalize_token(right)) else {
+    let (Some(left), Some(right)) = (normalize_token_cow(left), normalize_token_cow(right)) else {
         return false;
     };
-    if strong_equal(&left, &right) {
+    let (left, right): (&str, &str) = (&left, &right);
+    if strong_equal(left, right) {
         return true;
     }
     let one_dotted = left.contains('.') != right.contains('.');
-    one_dotted && (aliases_bare(&left, &right) || aliases_bare(&right, &left))
+    one_dotted && (aliases_bare(left, right) || aliases_bare(right, left))
 }
 
 /// Whether two ids name the same app given every id visible in the current context.
@@ -115,40 +116,36 @@ pub fn same_identity(left: &str, right: &str) -> bool {
 /// known id carries that alias; two different apps sharing a last segment stay apart.
 #[must_use]
 pub fn same_identity_among(left: &str, right: &str, known: &[&str]) -> bool {
-    let (Some(left), Some(right)) = (normalize_token(left), normalize_token(right)) else {
+    let (Some(left), Some(right)) = (normalize_token_cow(left), normalize_token_cow(right)) else {
         return false;
     };
+    let (left, right): (&str, &str) = (&left, &right);
     if left == right {
         return true;
     }
     if left.contains('.') && right.contains('.') {
-        return snap_alias(&left) == Some(right.as_str())
-            || snap_alias(&right) == Some(left.as_str());
+        return snap_alias(left) == Some(right) || snap_alias(right) == Some(left);
     }
     let (bare, other) = if left.contains('.') {
-        (right.as_str(), left.as_str())
+        (right, left)
     } else {
-        (left.as_str(), right.as_str())
+        (left, right)
     };
     if bare.contains('.') || other == bare || !aliases_bare(bare, other) {
         return false;
     }
-    let mut matches: Vec<String> = Vec::new();
-    for candidate in known {
-        let Some(candidate) = normalize_token(candidate) else {
-            continue;
-        };
-        if candidate != bare
-            && (reverse_dns_last(&candidate) == Some(bare) || snap_alias(&candidate) == Some(bare))
-            && !matches.contains(&candidate)
-        {
-            matches.push(candidate);
-        }
-    }
-    if !matches.iter().any(|candidate| candidate == other) {
-        matches.push(other.to_owned());
-    }
-    matches.len() == 1
+    // `other` already aliases `bare`, so the match is unambiguous exactly when no other
+    // known id aliases `bare` too. Short-circuits on the first conflict, no allocation.
+    known
+        .iter()
+        .filter_map(|candidate| normalize_token_cow(candidate))
+        .all(|candidate| {
+            let candidate: &str = &candidate;
+            candidate == bare
+                || candidate == other
+                || (reverse_dns_last(candidate) != Some(bare)
+                    && snap_alias(candidate) != Some(bare))
+        })
 }
 
 #[cfg(test)]
@@ -175,6 +172,19 @@ mod tests {
             &["foo", "org.a.foo.desktop", "org.b.foo.desktop"]
         ));
         assert!(!same_identity("org.a.foo.desktop", "org.b.foo.desktop"));
+    }
+
+    #[test]
+    fn normalization_borrows_canonical_input_and_owns_when_changed() {
+        assert!(matches!(
+            normalize_token_cow("firefox"),
+            Some(Cow::Borrowed("firefox"))
+        ));
+        assert!(matches!(
+            normalize_token_cow("Firefox.desktop"),
+            Some(Cow::Owned(ref id)) if id == "firefox"
+        ));
+        assert!(normalize_token_cow("  .desktop ").is_none());
     }
 
     #[test]

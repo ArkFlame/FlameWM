@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_api::{OutputId, Point, Rect};
+use flamewm_desktop_core::paste::Pasted;
 use flamewm_reactor::WakeDeadline;
 use flamewm_ui_x11::{
     SurfaceConfig, SurfaceHandle, SurfaceInputMode, SurfaceRole, SurfaceRuntime, UiActionEvent,
@@ -202,7 +203,7 @@ impl DialogModel {
     pub(crate) fn job_finished(
         &mut self,
         sources: &[PathBuf],
-        results: &[Result<PathBuf, String>],
+        results: &[Result<Pasted, String>],
     ) -> bool {
         if let Some(progress) = self.progress.as_mut() {
             progress.running = progress.running.saturating_sub(1);
@@ -345,21 +346,24 @@ pub(crate) fn is_permission_error(text: &str) -> bool {
 /// One line per failed source, in source order. Permission refusals read "Permission denied".
 pub(crate) fn failure_lines(
     sources: &[PathBuf],
-    results: &[Result<PathBuf, String>],
+    results: &[Result<Pasted, String>],
 ) -> Vec<String> {
     sources
         .iter()
         .zip(results)
-        .filter_map(|(source, result)| {
-            let error = result.as_ref().err()?;
-            let name = file_names(std::slice::from_ref(source))
-                .pop()
-                .unwrap_or_default();
-            Some(if is_permission_error(error) {
-                format!("{name}: Permission denied")
-            } else {
-                error.clone()
-            })
+        .filter_map(|(source, result)| match result {
+            // Moved, but a leftover original needs the user's attention: the warning already names it.
+            Ok(pasted) => pasted.warning.clone(),
+            Err(error) => {
+                let name = file_names(std::slice::from_ref(source))
+                    .pop()
+                    .unwrap_or_default();
+                Some(if is_permission_error(error) {
+                    format!("{name}: Permission denied")
+                } else {
+                    error.clone()
+                })
+            }
         })
         .collect()
 }
@@ -394,6 +398,7 @@ impl DropWindow {
                     initially_visible: false,
                     x: 0,
                     y: 0,
+                    identity: None,
                 },
             )
             .map_err(|error| format!("create drop dialog: {error:?}"))?;
@@ -772,7 +777,7 @@ pub(crate) struct DropJobs {
 /// One finished run: its sources and one result per source.
 pub(crate) struct JobDone {
     pub(crate) sources: Vec<PathBuf>,
-    pub(crate) results: Vec<Result<PathBuf, String>>,
+    pub(crate) results: Vec<Result<Pasted, String>>,
 }
 
 impl DropJobs {
@@ -964,9 +969,15 @@ mod tests {
         m.job_started(1, false, start);
         m.tick(start + PROGRESS_DELAY);
         let sources = paths(&["a.txt", "b.txt"]);
-        let ok: [Result<PathBuf, String>; 2] = [
-            Ok(PathBuf::from("/home/u/Desktop/a.txt")),
-            Ok(PathBuf::from("/home/u/Desktop/b.txt")),
+        let ok: [Result<Pasted, String>; 2] = [
+            Ok(Pasted {
+                destination: PathBuf::from("/home/u/Desktop/a.txt"),
+                warning: None,
+            }),
+            Ok(Pasted {
+                destination: PathBuf::from("/home/u/Desktop/b.txt"),
+                warning: None,
+            }),
         ];
         assert!(
             m.job_finished(&sources[..1], &ok[..1]),
@@ -991,7 +1002,10 @@ mod tests {
         let results = [
             Err("Permission denied (os error 13)".to_owned()),
             Err("Operation not permitted (os error 1)".to_owned()),
-            Ok(PathBuf::from("/home/u/Desktop/ok.txt")),
+            Ok(Pasted {
+                destination: PathBuf::from("/home/u/Desktop/ok.txt"),
+                warning: None,
+            }),
             Err("/home/u/Downloads/other.txt: No space left on device (os error 28)".to_owned()),
         ];
         m.job_started(4, true, start);
@@ -1017,7 +1031,7 @@ mod tests {
         let sources = paths(&["a", "b", "c", "d"]);
         let results = sources
             .iter()
-            .map(|_| Err::<PathBuf, String>("Read-only file system (os error 30)".to_owned()))
+            .map(|_| Err::<Pasted, String>("Read-only file system (os error 30)".to_owned()))
             .collect::<Vec<_>>();
         m.job_started(4, true, Instant::now());
         m.job_finished(&sources, &results);

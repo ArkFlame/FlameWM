@@ -10,9 +10,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
 cd "$ROOT"
 
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
-export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
-
+# Shared target dir, mold (as CI sets it) and job defaults, so lint reuses what gate and dev/check.sh built.
+. "$ROOT/scripts/dev/env.sh"
 . "$ROOT/scripts/lib/rust-toolchain.sh"
 flamewm_select_toolchain lint
 echo "lint: $(cargo --version) | $(rustc --version)"

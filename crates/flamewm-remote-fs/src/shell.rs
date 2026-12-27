@@ -1,5 +1,6 @@
 //! Remote shell command builders. Every user-controlled path goes through `path_arg`.
-//! Remote hosts are assumed POSIX sh with GNU coreutils (Linux). Exit code 17 means "exists".
+//! Remote hosts need POSIX sh. Listing and stat use GNU `ls`/`find` when the remote has GNU `ls`
+//! (the fast path, unchanged) and a POSIX-only branch otherwise (BSD, macOS). Exit code 17 means "exists".
 
 /// Single-quote for POSIX sh.
 #[must_use]
@@ -40,27 +41,63 @@ fn find_arg(path: &str) -> String {
     }
 }
 
-/// One round trip: NUL-separated names of symlinks that point at a directory, then [`LINK_MARK`] and a newline,
-/// then the normal `ls` listing. `find` runs first, so the prefix is complete before any entry row arrives.
-///
-/// `-xtype d` asks `find` itself for the resolved target type, so a directory full of symlinks no longer
-/// forks one `test` process per link (GNU `find` on the assumed Linux host).
-///
-/// The `ls` rows are line-based by design, so a name containing a newline is inherently ambiguous in
-/// the listing (the symlink prefix is NUL-delimited; `stat` rejects control bytes in a link target).
-#[must_use]
-pub fn list_with_links(path: &str) -> String {
-    let p = path_arg(path);
+/// Succeeds only on GNU `ls`: BSD and macOS `ls` reject `--version` with status 1 and no stdout.
+/// The probe runs on the remote in the same round trip as the listing, so no extra trip is needed.
+const GNU_LS: &str = "ls --version >/dev/null 2>&1";
+
+/// Wraps a POSIX script in `sh -c`, so the remote login shell (zsh on recent macOS) never parses
+/// the glob loop: zsh aborts a command on an unmatched glob, where POSIX sh keeps the literal word.
+fn posix_script(script: &str) -> String {
+    format!("sh -c {}", quote(script))
+}
+
+/// POSIX body of [`list_with_links`]. `dir` is an already-quoted shell word. The glob loop covers
+/// `*`, dot-names (`.[!.]*` skips `.` and `..`) and `..?*`. `[ -d ]` follows the link, which matches
+/// GNU `find -xtype d`. Only the names are emitted, NUL-terminated, as `find -printf '%f\0'` does.
+/// The final `ls` operand ends in `/` (see [`list_with_links`]).
+fn posix_list_script(dir: &str) -> String {
     format!(
-        "find {} -mindepth 1 -maxdepth 1 -type l -xtype d -printf '%f\\0' 2>/dev/null; \
-         printf '\\036\\n'; LC_ALL=C ls -lAn --time-style=+%s -- {p}",
-        find_arg(path)
+        "d={dir}; for f in \"$d\"/* \"$d\"/.[!.]* \"$d\"/..?*; do \
+         if [ -L \"$f\" ] && [ -d \"$f\" ]; then printf \"%s\\0\" \"${{f##*/}}\"; fi; done; \
+         printf \"\\036\\n\"; LC_ALL=C ls -lAn -- \"$d\"/"
     )
 }
 
+/// One round trip: NUL-separated names of symlinks that point at a directory, then [`LINK_MARK`] and a newline,
+/// then the normal `ls` listing. `find` runs first, so the prefix is complete before any entry row arrives.
+///
+/// GNU hosts run the `find -xtype d` form unchanged: `-xtype d` asks `find` for the resolved target type, so
+/// a directory full of symlinks does not fork one `test` per link. Other hosts run [`posix_list_script`].
+///
+/// The `ls` rows are line-based by design, so a name containing a newline is inherently ambiguous in
+/// the listing (the symlink prefix is NUL-delimited; `stat` rejects control bytes in a link target).
+///
+/// The directory operand of both `find` and `ls` ends in `/`. Without it a symlink operand names the
+/// link itself (`ls -l link` prints one `link -> target` row, `find link` prints nothing), so opening
+/// a linked directory showed no entries. With it both follow the link and list the target.
+#[must_use]
+pub fn list_with_links(path: &str) -> String {
+    let p = path_arg(path);
+    let gnu = format!(
+        "find {}/ -mindepth 1 -maxdepth 1 -type l -xtype d -printf '%f\\0' 2>/dev/null; \
+         printf '\\036\\n'; LC_ALL=C ls -lAn --time-style=+%s -- {p}/",
+        find_arg(path)
+    );
+    format!(
+        "if {GNU_LS}; then {gnu}; else {}; fi",
+        posix_script(&posix_list_script(&p))
+    )
+}
+
+/// `ls -lAnd` of one path. The POSIX branch drops `--time-style` (BSD `ls` rejects it); its row has
+/// no epoch, which `parse_ls_stat` reads as mtime 0.
 #[must_use]
 pub fn stat(path: &str) -> String {
-    format!("LC_ALL=C ls -lAnd --time-style=+%s -- {}", path_arg(path))
+    let p = path_arg(path);
+    format!(
+        "if {GNU_LS}; then LC_ALL=C ls -lAnd --time-style=+%s -- {p}; \
+         else LC_ALL=C ls -lAnd -- {p}; fi"
+    )
 }
 
 #[must_use]
@@ -90,20 +127,30 @@ pub fn cat(path: &str) -> String {
 
 /// Stream stdin into `tmp`. The move over `dst` is a separate command ([`commit_atomic`]) so a
 /// cancel between the two phases can never commit a partial file. `umask 077` keeps the partial
-/// file private while it is being written.
+/// file private while it is being written. `set -C` (noclobber) makes `>` fail on an existing
+/// name, including a symlink, so a planted temp path is never written through.
 #[must_use]
 pub fn stream_to(tmp: &str) -> String {
-    format!("umask 077; LC_ALL=C cat > {}", path_arg(tmp))
+    format!("umask 077; set -C; LC_ALL=C cat > {}", path_arg(tmp))
 }
 
-/// Move a fully streamed `tmp` over `dst`. The temporary file is created private, so before the
-/// move it takes the mode of the file it replaces (a `0600` key stays `0600`), or the normal
-/// umask-filtered default for a new file (`chmod +rw` honours the umask).
+/// Move a fully streamed `tmp` over `dst`, replacing an existing file as uploads always have.
+///
+/// The move is `mv -f`, a `rename(2)` within one directory: a reader sees the old file or the new
+/// one, never a truncated mix, and a failed or cancelled stream never reaches this command. A
+/// directory at `dst` is refused with exit 17 (`exists`), because `mv` would otherwise move the
+/// temporary file inside it. The temporary file is created private, so before the move it takes
+/// the mode of the file it replaces (a `0600` key stays `0600`), or the umask-filtered default for
+/// a new file. `chmod --reference` is GNU-only; other hosts fall back to the default mode.
+/// POSIX-only otherwise (no `mv -T`, no `ln -T`, which GNU-only BSD/macOS hosts reject).
 #[must_use]
 pub fn commit_atomic(tmp: &str, dst: &str) -> String {
     let (t, d) = (path_arg(tmp), path_arg(dst));
     format!(
-        "if [ -e {d} ]; then chmod --reference {d} -- {t}; else chmod +rw -- {t}; fi 2>/dev/null; LC_ALL=C mv -f -- {t} {d}"
+        "if [ -d {d} ]; then exit 17; fi; \
+         if [ -e {d} ]; then chmod --reference {d} -- {t} 2>/dev/null || chmod +rw -- {t} 2>/dev/null; \
+         else chmod +rw -- {t} 2>/dev/null; fi; \
+         LC_ALL=C mv -f -- {t} {d}"
     )
 }
 
@@ -117,5 +164,150 @@ mod tests {
         assert_eq!(path_arg("~"), "\"$HOME\"");
         assert_eq!(path_arg("~/a b"), "\"$HOME\"/'a b'");
         assert_eq!(cat("/x;rm -rf /"), "LC_ALL=C cat -- '/x;rm -rf /'");
+    }
+
+    #[test]
+    fn commit_replaces_an_existing_file_by_rename_of_the_temp() {
+        let cmd = commit_atomic("/srv/a.flamewm-part-1", "/srv/a");
+        assert!(
+            cmd.ends_with("LC_ALL=C mv -f -- '/srv/a.flamewm-part-1' '/srv/a'"),
+            "the move must be the final, atomic rename: {cmd}"
+        );
+        // Replacing is the upload contract: no refusal for an existing regular file or symlink.
+        assert!(!cmd.contains("[ -e '/srv/a' ] || [ -L"), "{cmd}");
+        assert!(!cmd.contains("ln -- ") && !cmd.contains("set -C"), "{cmd}");
+    }
+
+    #[test]
+    fn commit_refuses_a_directory_destination_before_moving() {
+        let cmd = commit_atomic("/srv/a.part", "/srv/a");
+        assert!(
+            cmd.starts_with("if [ -d '/srv/a' ]; then exit 17; fi;"),
+            "{cmd}"
+        );
+        let refuse = cmd.find("exit 17").expect("refusal");
+        let mv = cmd.find("mv -f -- ").expect("move");
+        assert!(refuse < mv, "{cmd}");
+    }
+
+    #[test]
+    fn commit_keeps_an_existing_files_mode_with_a_posix_fallback() {
+        let cmd = commit_atomic("/srv/a.part", "/srv/a");
+        assert!(
+            cmd.contains("chmod --reference '/srv/a' -- '/srv/a.part' 2>/dev/null || chmod +rw -- '/srv/a.part'"),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("else chmod +rw -- '/srv/a.part' 2>/dev/null; fi"),
+            "a new destination takes the umask default: {cmd}"
+        );
+    }
+
+    #[test]
+    fn commit_uses_only_posix_flags_outside_the_reference_fallback() {
+        let cmd = commit_atomic("/srv/a.part", "/srv/a");
+        for gnu_only in [
+            "mv -T", "ln -T", "mv -t", "--backup", "-n ", "ln -f", "ln -s",
+        ] {
+            assert!(!cmd.contains(gnu_only), "GNU-only `{gnu_only}` in: {cmd}");
+        }
+    }
+
+    #[test]
+    fn commit_quotes_apostrophes_and_spaces() {
+        let cmd = commit_atomic("/srv/it's.part", "/srv/it's a file");
+        assert!(
+            cmd.ends_with("LC_ALL=C mv -f -- '/srv/it'\\''s.part' '/srv/it'\\''s a file'"),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("chmod --reference '/srv/it'\\''s a file' -- '/srv/it'\\''s.part'"),
+            "{cmd}"
+        );
+    }
+
+    /// The GNU and POSIX branches of a command built by [`list_with_links`] or [`stat`].
+    fn branches(cmd: &str) -> (&str, &str) {
+        cmd.split_once("; else ").expect("GNU and POSIX branches")
+    }
+
+    #[test]
+    fn gnu_listing_branch_is_the_fast_path() {
+        let cmd = list_with_links("/srv/logs");
+        assert!(
+            cmd.starts_with(
+                "if ls --version >/dev/null 2>&1; then find '/srv/logs'/ -mindepth 1 -maxdepth 1 \
+                 -type l -xtype d -printf '%f\\0' 2>/dev/null; printf '\\036\\n'; \
+                 LC_ALL=C ls -lAn --time-style=+%s -- '/srv/logs'/; else "
+            ),
+            "{cmd}"
+        );
+        assert!(cmd.ends_with("; fi"), "{cmd}");
+    }
+
+    #[test]
+    fn posix_branches_use_no_gnu_only_syntax() {
+        for cmd in [
+            list_with_links("/srv/logs"),
+            list_with_links("~/a b"),
+            list_with_links("-rf"),
+            stat("/srv/x"),
+        ] {
+            let (_, posix) = branches(&cmd);
+            for gnu_only in [
+                "--time-style",
+                "-printf",
+                "-xtype",
+                "-mindepth",
+                "-maxdepth",
+                "find ",
+                "stat -c",
+                "readlink -f",
+                "head -c",
+            ] {
+                assert!(
+                    !posix.contains(gnu_only),
+                    "GNU-only `{gnu_only}` in: {posix}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn posix_listing_body_quotes_leading_dashes_quotes_and_spaces() {
+        let body = posix_list_script(&path_arg("-rf/it's a dir"));
+        assert!(
+            body.starts_with(
+                "d='-rf/it'\\''s a dir'; for f in \"$d\"/* \"$d\"/.[!.]* \"$d\"/..?*; do "
+            ),
+            "{body}"
+        );
+        assert!(body.ends_with("LC_ALL=C ls -lAn -- \"$d\"/"), "{body}");
+        // The body reaches the remote as one quoted `sh -c` argument, never as raw login-shell text.
+        let cmd = list_with_links("-rf/it's a dir");
+        assert!(cmd.contains("; else sh -c '"), "{cmd}");
+    }
+
+    #[test]
+    fn posix_listing_expands_home_inside_the_script() {
+        let body = posix_list_script(&path_arg("~/a b"));
+        assert!(body.starts_with("d=\"$HOME\"/'a b'; "), "{body}");
+    }
+
+    #[test]
+    fn stat_has_a_posix_fallback_without_time_style() {
+        let cmd = stat("/srv/x y");
+        assert_eq!(
+            cmd,
+            "if ls --version >/dev/null 2>&1; then LC_ALL=C ls -lAnd --time-style=+%s -- '/srv/x y'; \
+             else LC_ALL=C ls -lAnd -- '/srv/x y'; fi"
+        );
+    }
+
+    #[test]
+    fn stream_refuses_to_write_through_an_existing_name() {
+        let cmd = stream_to("~/.part");
+        assert!(cmd.contains("set -C"), "{cmd}");
+        assert!(cmd.ends_with("cat > \"$HOME\"/'.part'"), "{cmd}");
     }
 }

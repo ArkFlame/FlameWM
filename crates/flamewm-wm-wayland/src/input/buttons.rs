@@ -211,16 +211,17 @@ impl State {
                         u32::from(self.pointer_controls.double_click_ms),
                     );
                 if dragged && !completes {
+                    let titlebars = self
+                        .model
+                        .get(id)
+                        .map_or_else(|| self.model.titlebars(), crate::model::Managed::band_drawn);
                     let candidate = clamp_move_candidate(
-                        move_candidate(
+                        move_candidate_framed(
                             start, start_mode, restore, pointer, location, anchor_num, anchor_den,
-                            anchor_y, true,
+                            anchor_y, true, titlebars,
                         ),
                         self.move_bounds(),
-                        self.model.get(id).map_or_else(
-                            || self.model.titlebars(),
-                            crate::model::Managed::band_drawn,
-                        ),
+                        titlebars,
                     );
                     // A Dock may have changed its strut while this drag was active. Refresh only
                     // at commit, after the motion hot path has kept its cached work area.
@@ -229,9 +230,14 @@ impl State {
                     if target == SnapTarget::None {
                         self.model.commit_move(id, candidate);
                     } else {
-                        commit_move_snap(&mut self.model, id, target, work, candidate);
+                        let client_min = self.client_size_limits(id).0;
+                        commit_move_snap(&mut self.model, id, target, work, candidate, client_min);
                     }
                     self.apply_geometry(id);
+                    // The release configure carries the final rect; the paint flush must not repeat it.
+                    if self.pending_configure == Some(id) {
+                        self.pending_configure = None;
+                    }
                     self.refresh_window_outputs();
                     // A real drag never counts as either half of a double click.
                     self.last_title_click = None;
@@ -302,6 +308,10 @@ impl State {
                 }
                 // A fullscreen window grabbed by Super is detached lazily, on the first motion past the
                 // drag threshold (`settle_fullscreen_grab`); a bare click leaves it fullscreen.
+                // A maximized window resized from here first returns to its restore rect.
+                if button != BTN_LEFT {
+                    self.detach_maximized_for_resize(id);
+                }
                 if let Some(managed) = self.model.get(id).cloned() {
                     consumed = true;
                     self.begin_pointer_grab(if button == BTN_LEFT {

@@ -113,3 +113,16 @@ Use existing session `slow-frame` and kernel logs to correlate the observations.
 
 Drop this patch when upstream exposes equivalent bounded stage diagnostics or when #631 no longer
 needs this investigation.
+
+## Tenth patch: damage reset when the buffer size changes (`src/backend/renderer/utils/wayland.rs`)
+
+Why: `RendererSurfaceState::update_buffer` kept the damage of earlier commits when a new buffer of a different size was
+attached. Damage is in the pixels of the buffer it was reported against. If a surface shrank (32 px wide to 10 px) and
+committed again before a render, the stale 32 px rect reached the cached texture as a `TexSubImage2D` wider than the
+texture (`GL_INVALID_VALUE`, width 32 > 10). The new helper `set_buffer_dimensions` resets the damage bag whenever the
+buffer size differs from the previous one. `DamageBag::reset` bumps the commit counter, so every consumer that last saw an
+older commit gets full-buffer damage. Scale and transform are not part of the change: they do not alter the buffer's pixel
+grid, so damage stays valid for the texture. Unit tests `resized_buffer_drops_damage_of_the_old_buffer` and
+`unchanged_buffer_size_keeps_damage` are in the same file. Unverified: not built or run (static edit).
+
+Drop this patch when upstream smithay resets or clamps buffer damage on a resize.

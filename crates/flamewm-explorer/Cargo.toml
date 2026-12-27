@@ -21,6 +21,7 @@ flamewm-desktop-core = { path = "../flamewm-desktop-core" }
 flamewm-image-core = { path = "../flamewm-image-core" }
 flamewm-integrations-linux = { path = "../flamewm-integrations-linux" }
 flamewm-profiler = { path = "../flamewm-profiler" }
+flamewm-reactor = { path = "../flamewm-reactor" }
 flamewm-ui-core = { path = "../flamewm-ui-core" }
 flamewm-ui-document = { path = "../flamewm-ui-document" }
 flamewm-skin = { path = "../flamewm-skin" }

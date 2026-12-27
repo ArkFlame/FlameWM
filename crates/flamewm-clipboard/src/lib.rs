@@ -14,8 +14,9 @@ mod history;
 mod keeper;
 mod owner;
 
-/// Starts the clipboard keeper (see `keeper.rs`): text on CLIPBOARD survives its owner window
-/// closing, in a history of up to 20 items and 256 KiB. Intended to be called once by the window manager.
+/// Starts the clipboard keeper (see `keeper.rs`): text, file lists and PNG images on CLIPBOARD survive
+/// their owner window closing, in a history of up to 20 items and 32 MiB. Intended to be called once by
+/// the window manager.
 pub fn spawn_keeper(display: Option<&str>) -> Result<(), String> {
     keeper::spawn(display.map(str::to_owned))
 }
@@ -62,8 +63,11 @@ const INCR_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// however steadily it progresses. Mirrors `owner.rs`'s
 /// `TRANSFER_MAX_LIFETIME`: a trickling owner cannot pin the reader forever.
 const INCR_MAX_LIFETIME: Duration = Duration::from_secs(30);
-/// Largest value one read keeps, whole or summed across INCR chunks. A bigger value is refused.
+/// Largest text value one read keeps, whole or summed across INCR chunks. A bigger value is refused.
 const MAX_READ_BYTES: usize = 1 << 20;
+/// Largest file list or PNG image one read keeps, and the largest history item. Text keeps the
+/// smaller `MAX_READ_BYTES`.
+pub(crate) const MAX_ITEM_BYTES: usize = 16 << 20;
 /// Request length in 32-bit units for a `limit`-byte cap: enough to see one byte past the cap, so an
 /// oversize value is detected through `bytes_after` (or its length) instead of being pulled in full.
 const fn read_units(limit: usize) -> u32 {
@@ -154,28 +158,44 @@ impl Clipboard {
     }
 
     /// Reads the file list on CLIPBOARD. Returns `Ok(None)` when the clipboard holds no
-    /// file list, or when the owner does not answer within 500 ms.
+    /// file list, when the list is over `MAX_ITEM_BYTES`, or when the owner does not answer within 500 ms.
     pub fn get_files(&self) -> Result<Option<(Vec<PathBuf>, FileOp)>, String> {
+        self.get_files_within(MAX_ITEM_BYTES)
+    }
+
+    /// `get_files` for a caller that keeps at most `limit` bytes of the list. A larger value is refused.
+    pub(crate) fn get_files_within(
+        &self,
+        limit: usize,
+    ) -> Result<Option<(Vec<PathBuf>, FileOp)>, String> {
         let deadline = Instant::now() + GET_TIMEOUT;
         let requester = self.requester.lock().map_err(err)?;
-        if let Some(bytes) = requester.read(requester.gnome, deadline)?
+        if let Some(bytes) = requester.read_within(requester.gnome, deadline, limit)?
             && let Some((op, paths)) = codec::parse_gnome_files(&bytes)
             && !paths.is_empty()
         {
             return Ok(Some((paths, op)));
         }
-        let Some(uri_list) = requester.read(requester.uri_list, deadline)? else {
+        let Some(uri_list) = requester.read_within(requester.uri_list, deadline, limit)? else {
             return Ok(None);
         };
         let paths = codec::parse_uri_list(&uri_list);
         if paths.is_empty() {
             return Ok(None);
         }
-        let op = match requester.read(requester.kde_cut, deadline)? {
+        let op = match requester.read_within(requester.kde_cut, deadline, limit)? {
             Some(bytes) => codec::parse_kde_cut(&bytes),
             None => FileOp::Copy,
         };
         Ok(Some((paths, op)))
+    }
+
+    /// Reads the `image/png` target of CLIPBOARD. `Ok(None)` when it is absent, over `limit` bytes,
+    /// or unanswered within 500 ms.
+    pub(crate) fn get_png_within(&self, limit: usize) -> Result<Option<Vec<u8>>, String> {
+        let deadline = Instant::now() + GET_TIMEOUT;
+        let requester = self.requester.lock().map_err(err)?;
+        requester.read_within(requester.png, deadline, limit)
     }
 }
 
@@ -216,6 +236,7 @@ struct Requester {
     text_plain_utf8: Atom,
     text_plain: Atom,
     text: Atom,
+    png: Atom,
 }
 
 impl Requester {
@@ -236,6 +257,7 @@ impl Requester {
                 codec::TEXT_PLAIN_CHARSET_UTF8,
                 codec::TEXT_PLAIN,
                 codec::TEXT,
+                codec::IMAGE_PNG,
             ],
         )?;
         let window = owner::helper_window(&conn, screen)?;
@@ -254,6 +276,7 @@ impl Requester {
             text_plain_utf8: atoms[9],
             text_plain: atoms[10],
             text: atoms[11],
+            png: atoms[12],
         })
     }
 
@@ -363,8 +386,16 @@ impl Requester {
         let started = Instant::now();
         let mut idle_deadline = started + INCR_IDLE_TIMEOUT;
         let absolute_deadline = started + INCR_MAX_LIFETIME;
-        let mut data = Vec::new();
-        let mut refused = false;
+        // The marker announces the total size. A value that cannot fit `limit` is refused from the
+        // start: its chunks are still drained, but never stored. Otherwise the buffer is sized once
+        // instead of regrown by doubling, which briefly held up to 1.5x the value.
+        let announced = incr_size(&reply.value);
+        let mut refused = announced.is_some_and(|size| size > limit);
+        let mut data = Vec::with_capacity(if refused {
+            0
+        } else {
+            announced.unwrap_or(0).min(limit)
+        });
         // Own-delete echoes still queued for this reader. The helper window
         // selects PROPERTY_CHANGE (`owner.rs::helper_window`), so every
         // `take_property(delete = true)` above/below that removed a present
@@ -496,6 +527,13 @@ impl Requester {
     }
 }
 
+/// The total size an INCR marker announces: one 32-bit value in the requestor's byte order (the same
+/// order `advertised` reads TARGETS in). `None` when the marker is not 4 bytes.
+fn incr_size(marker: &[u8]) -> Option<usize> {
+    let bytes: [u8; 4] = marker.try_into().ok()?;
+    usize::try_from(u32::from_ne_bytes(bytes)).ok()
+}
+
 /// Appends one INCR chunk unless the total would pass `limit`. False means refuse the value.
 fn accumulate(data: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
     if data.len() + chunk.len() > limit {
@@ -583,6 +621,28 @@ mod tests {
         assert_eq!(data.len(), MAX_READ_BYTES);
         assert!(!accumulate(&mut data, &[9], MAX_READ_BYTES));
         assert_eq!(data.len(), MAX_READ_BYTES, "a refused chunk is not kept");
+    }
+
+    #[test]
+    fn incr_marker_announces_its_size_or_is_malformed() {
+        assert_eq!(incr_size(&(1_u32 << 20).to_ne_bytes()), Some(1 << 20));
+        assert_eq!(incr_size(&0_u32.to_ne_bytes()), Some(0));
+        assert_eq!(incr_size(&[1, 2, 3]), None);
+        assert_eq!(incr_size(&[0; 8]), None);
+    }
+
+    #[test]
+    fn oversize_announcement_is_refused_before_any_chunk() {
+        let refused =
+            |announced: Option<usize>| announced.is_some_and(|size| size > MAX_READ_BYTES);
+        assert!(refused(incr_size(
+            &(MAX_READ_BYTES as u32 + 1).to_ne_bytes()
+        )));
+        assert!(!refused(incr_size(&(MAX_READ_BYTES as u32).to_ne_bytes())));
+        assert!(
+            !refused(incr_size(&[0; 2])),
+            "a malformed marker is not an oversize one"
+        );
     }
 
     #[test]

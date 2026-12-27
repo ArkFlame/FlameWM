@@ -8,6 +8,7 @@ use flamewm_api::settings::{SettingValue, SettingsSnapshot, setting_bool};
 use flamewm_platform::settings::HotCornerAction;
 use flamewm_window_core::dock_reserve::{ReserveEdge, dock_reserve_from_snapshot};
 use flamewm_window_core::hot_corner::{Corner, corner_index, hot_corners_from_snapshot};
+use flamewm_window_core::pointer_edge::PointerEdgeSettings;
 
 const DEFAULT_SNAP_PREVIEW_ENABLED: bool = true;
 const DEFAULT_FOCUS_FOLLOWS_MOUSE: bool = false;
@@ -36,6 +37,14 @@ static HOT_CORNERS: std::sync::Mutex<[HotCornerAction; 4]> =
 /// `dock.*`: the edge and thickness the Dock cuts from the work area; `None` while it is hidden.
 static DOCK_RESERVE: std::sync::Mutex<Option<(ReserveEdge, i32)>> = std::sync::Mutex::new(None);
 
+/// `desktopEdge.*`: a pointer push onto an outer screen edge switches desktop.
+static POINTER_EDGE: std::sync::Mutex<PointerEdgeSettings> =
+    std::sync::Mutex::new(PointerEdgeSettings::DEFAULT);
+
+/// True when any `hotCorner.*` has an action. Derived from `HOT_CORNERS` at sync time so the
+/// per-turn gate reads one atomic instead of locking and scanning the array.
+static HOT_CORNERS_ENABLED: AtomicBool = AtomicBool::new(false);
+
 static SNAP_PREVIEW_ENABLED: AtomicBool = AtomicBool::new(DEFAULT_SNAP_PREVIEW_ENABLED);
 static EDGE_SNAP_ENABLED: AtomicBool = AtomicBool::new(DEFAULT_EDGE_SNAP_ENABLED);
 static EDGE_SNAP_THRESHOLD_PX: AtomicU32 = AtomicU32::new(DEFAULT_EDGE_SNAP_THRESHOLD_PX as u32);
@@ -47,9 +56,6 @@ static WINDOW_SHADOWS: AtomicBool = AtomicBool::new(DEFAULT_WINDOW_SHADOWS);
 static TASKBAR_ACTIVITIES: AtomicBool = AtomicBool::new(DEFAULT_TASKBAR_ACTIVITIES);
 /// `shareWallpaper`: one wallpaper spans the outputs instead of one copy per output.
 static SHARE_WALLPAPER: AtomicBool = AtomicBool::new(false);
-/// `surfaceSaturationPercent`: backdrop saturation behind translucent titlebars (100 is identity).
-static SATURATION_PERCENT: AtomicU32 =
-    AtomicU32::new(flamewm_ui_core::glass::DARK.saturation_percent as u32);
 /// Live `accent` packed as `0x00RRGGBB`.
 static ACCENT_RGB: AtomicU32 = AtomicU32::new(flamewm_api::settings::DEFAULT_ACCENT_RGB);
 static WINDOW_MARGIN: AtomicU32 = AtomicU32::new(DEFAULT_WINDOW_MARGIN);
@@ -164,11 +170,14 @@ pub(crate) fn hot_corner_action(corner: Corner) -> HotCornerAction {
 
 /// True when any corner has an action, so the WM must receive root pointer motion.
 pub(crate) fn hot_corners_enabled() -> bool {
-    HOT_CORNERS.lock().is_ok_and(|actions| {
-        actions
-            .iter()
-            .any(|action| *action != HotCornerAction::None)
-    })
+    HOT_CORNERS_ENABLED.load(Ordering::Relaxed)
+}
+
+/// `desktopEdge.*` as last synced; the defaults until the first sync.
+pub(crate) fn pointer_edge_settings() -> PointerEdgeSettings {
+    POINTER_EDGE
+        .lock()
+        .map_or(PointerEdgeSettings::DEFAULT, |settings| *settings)
 }
 
 /// Pure mapping from a settings snapshot to `windowShadows`; missing or ill-typed keeps off.
@@ -195,9 +204,18 @@ pub(crate) fn sync(snapshot: &SettingsSnapshot) {
     EDGE_SNAP_THRESHOLD_PX.store(edge_threshold as u32, Ordering::Relaxed);
     if let Ok(mut actions) = HOT_CORNERS.lock() {
         *actions = hot_corners_from_snapshot(snapshot);
+        HOT_CORNERS_ENABLED.store(
+            actions
+                .iter()
+                .any(|action| *action != HotCornerAction::None),
+            Ordering::Relaxed,
+        );
     }
     if let Ok(mut reserve) = DOCK_RESERVE.lock() {
         *reserve = dock_reserve_from_snapshot(snapshot);
+    }
+    if let Ok(mut edge) = POINTER_EDGE.lock() {
+        *edge = PointerEdgeSettings::from_snapshot(snapshot);
     }
     FOCUS_FOLLOWS_MOUSE.store(focus_follows_mouse, Ordering::Relaxed);
     SHOW_CONTENT_WHILE_DRAGGING.store(show_content_from_snapshot(snapshot), Ordering::Relaxed);
@@ -212,10 +230,6 @@ pub(crate) fn sync(snapshot: &SettingsSnapshot) {
     );
     SHARE_WALLPAPER.store(
         setting_bool(snapshot, "shareWallpaper", false),
-        Ordering::Relaxed,
-    );
-    SATURATION_PERCENT.store(
-        flamewm_ui_core::surface::glass_material(snapshot).saturation_percent,
         Ordering::Relaxed,
     );
     ACCENT_RGB.store(pack_rgb(accent_from_snapshot(snapshot)), Ordering::Relaxed);
@@ -264,11 +278,6 @@ pub(crate) fn snap_preview_enabled() -> bool {
 
 pub(crate) fn focus_follows_mouse() -> bool {
     FOCUS_FOLLOWS_MOUSE.load(Ordering::Relaxed)
-}
-
-/// `surfaceSaturationPercent` (Dark preset default); 100 leaves the backdrop unchanged.
-pub(crate) fn saturation_percent() -> u32 {
-    SATURATION_PERCENT.load(Ordering::Relaxed)
 }
 
 /// `shareWallpaper` (default `false`): whether the desktop shares one wallpaper over all outputs.

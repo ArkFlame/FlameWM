@@ -25,6 +25,17 @@ fn retry_delay(failures: u8) -> Duration {
     capped_doubling(failures, RETRY_FLOOR, RETRY_CAP)
 }
 
+/// Lead time for a wake whose expiry has already passed. The sweep clears every due entry, so a due
+/// deadline after a sweep means a handler failed to clear it; this floor keeps that from spinning
+/// the loop, at a cost of at most one wake per second.
+const DUE_WAKE_FLOOR: Duration = Duration::from_secs(1);
+
+/// Turns a provider expiry instant into a wake instant. A future expiry stays exact; a due one is
+/// pushed out by [`DUE_WAKE_FLOOR`] so it is never a zero-length wait. `None` stays `None`.
+fn wake_deadline(next: Option<Instant>, now: Instant) -> Option<Instant> {
+    next.map(|at| if at > now { at } else { now + DUE_WAKE_FLOOR })
+}
+
 /// `NetworkManager` provider slot. `Unavailable` keeps the reason and a never-ready fd so the
 /// reactor registration shape is unchanged without any timer or polling.
 pub enum NetworkManagerSlot {
@@ -130,7 +141,11 @@ impl NetworkManagerSlot {
         let Some(mut provider) = outcome else {
             return matches!(self, Self::Connected(_));
         };
-        let _ = provider.start();
+        if let Err(error) = provider.start() {
+            eprintln!(
+                "flamewm: NetworkManager reconnected but its start failed, waiting for the bus to answer: {error}"
+            );
+        }
         *self = Self::Connected(provider);
         true
     }
@@ -147,6 +162,17 @@ impl NetworkManagerSlot {
                 .map(|retry_at| retry_at.saturating_duration_since(now)),
             Self::Unavailable(_) => None,
         }
+    }
+
+    /// Wake instant for the connected provider's oldest request or secret prompt expiry (see
+    /// [`wake_deadline`]). `None` while unconnected or when nothing is pending.
+    #[must_use]
+    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        wake_deadline(
+            self.provider()
+                .and_then(NetworkManagerProvider::next_deadline),
+            now,
+        )
     }
 
     #[must_use]
@@ -390,5 +416,24 @@ mod tests {
             .status()
             .expect("spawn child test process");
         assert!(status.success(), "child exited with {status}");
+    }
+
+    // OBSERVABLE: a pending expiry wakes the loop at its own instant while it is ahead, and a due
+    // expiry is pushed out by the floor instead of being returned in the past (a zero-length wait
+    // that would spin the loop until the sweep clears it).
+    // MUTATION: returning the raw instant makes a due entry a zero wait on every turn; dropping the
+    // floor's `now +` term returns the past instant itself.
+    #[test]
+    fn wake_deadline_keeps_future_expiry_and_floors_due_expiry() {
+        let now = Instant::now();
+        let past = now
+            .checked_sub(Duration::from_secs(3))
+            .expect("monotonic clock has run for 3 s");
+        let later = now + Duration::from_secs(7);
+
+        assert_eq!(wake_deadline(None, now), None);
+        assert_eq!(wake_deadline(Some(later), now), Some(later));
+        assert_eq!(wake_deadline(Some(now), now), Some(now + DUE_WAKE_FLOOR));
+        assert_eq!(wake_deadline(Some(past), now), Some(now + DUE_WAKE_FLOOR));
     }
 }

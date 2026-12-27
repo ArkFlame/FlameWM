@@ -54,7 +54,23 @@ impl Assistant {
         let surface = surface_fill(&self.theme);
         doc.background("assistant", UiColor::from_rgb(surface.rgb, surface.alpha))?;
         flamewm_ui_x11::surface_style::project_surface_outline(doc, "assistant", &self.theme)?;
-        doc.color_variable("--accent", UiColor::from_rgb(accent(&self.theme), 255))?;
+        let accent_rgb = accent(&self.theme);
+        doc.color_variable("--accent", UiColor::from_rgb(accent_rgb, 255))?;
+        // Menu selected-row style (ui/shared/menu.css): the Start category wash and outline.
+        doc.color_variable(
+            "--accent-select",
+            UiColor::from_rgb(
+                accent_rgb,
+                flamewm_ui_core::context_menu::MENU_SELECT_WASH_ALPHA,
+            ),
+        )?;
+        doc.color_variable(
+            "--accent-select-edge",
+            UiColor::from_rgb(
+                accent_rgb,
+                flamewm_ui_core::context_menu::MENU_SELECT_EDGE_ALPHA,
+            ),
+        )?;
         self.paint_chat(doc, viewport)
     }
 

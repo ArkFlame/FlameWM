@@ -2,11 +2,12 @@
 use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use flamewm_api::settings::SettingsSnapshot;
@@ -109,6 +110,9 @@ fn run() -> Result<(), String> {
         return Ok(());
     };
     flamewm_profiler::init_process("flamewm-terminal");
+    // Pre-window phases are timed under FLAMEWM_PROFILE=1 (no cost otherwise); `to_window` is the total before the
+    // window loop takes over.
+    let started = Instant::now();
     // One-shot: startup's font and config temporaries stay free-but-resident in the malloc arena.
     // A single sleeping thread hands them back; no periodic wake is added.
     // Both threads are best-effort: a refused spawn keeps the terminal running, it only forgoes
@@ -137,7 +141,10 @@ fn run() -> Result<(), String> {
         .transpose()?;
     let config_dir = store::config_dir();
     let config_path = config_dir.join("terminal.toml");
-    let config = store::load_config(&config_path);
+    let config = {
+        let _span = flamewm_profiler::start("terminal.startup.config");
+        store::load_config(&config_path)
+    };
     let store = ThemeStore::new(config_dir.join("themes"));
     let (events_tx, events) = mpsc::channel::<SessionEvent>();
     let (mut reader, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
@@ -146,28 +153,45 @@ fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     // First paint never waits on the desktop: it uses the last-known snapshot (or defaults on a first run). The live
     // `GetSettings` answer arrives on a worker thread and is applied from the wake socket.
-    let cache_path = settings_cache::cache_path();
-    let cached = cache_path.as_deref().and_then(settings_cache::load);
-    let snapshot = cached.clone();
-    let (settings_tx, settings_rx) = mpsc::channel::<SettingsSnapshot>();
-    let settings_wake = writer.try_clone().map_err(|error| error.to_string())?;
-    spawn_settings_fetch(cache_path, cached, settings_tx, settings_wake);
+    let (snapshot, settings_rx, live_settings) = {
+        let _span = flamewm_profiler::start("terminal.startup.settings_cache");
+        let cache_path = settings_cache::cache_path();
+        let cached = cache_path.as_deref().and_then(settings_cache::load);
+        let snapshot = cached.clone();
+        let (settings_tx, settings_rx) = mpsc::channel::<SettingsSnapshot>();
+        let live_settings = Arc::new(Mutex::new(None::<SettingsSnapshot>));
+        let settings_wake = writer.try_clone().map_err(|error| error.to_string())?;
+        spawn_settings_fetch(
+            cache_path,
+            cached,
+            settings_tx,
+            Arc::clone(&live_settings),
+            settings_wake,
+        );
+        (snapshot, settings_rx, live_settings)
+    };
     // Compute the backdrop before the snapshot moves into the app, so no owned snapshot is cloned.
-    let root = flamewm_api::paths::workspace_packaged_root();
-    let backdrop = backdrop_for(snapshot.as_ref(), &root, config.background_opacity);
-    flamewm_terminal::settings::prewarm_mono_fonts();
-    let mut app = App::new(
-        config,
-        config_path,
-        store,
-        snapshot,
-        root,
-        events_tx,
-        writer,
-        DEFAULT_WINDOW,
-        None,
-    );
-    app.clipboard = flamewm_clipboard::Clipboard::connect().ok();
+    let (root, backdrop) = {
+        let _span = flamewm_profiler::start("terminal.startup.backdrop");
+        let root = flamewm_api::paths::workspace_packaged_root();
+        let backdrop = backdrop_for(snapshot.as_ref(), &root, config.background_opacity);
+        flamewm_terminal::settings::prewarm_mono_fonts();
+        (root, backdrop)
+    };
+    let mut app = {
+        let _span = flamewm_profiler::start("terminal.startup.app_new");
+        App::new(
+            config,
+            config_path,
+            store,
+            snapshot,
+            root,
+            events_tx,
+            writer,
+            DEFAULT_WINDOW,
+            None,
+        )
+    };
     let normal_shell = options.command.is_none();
     let launch = options.command.unwrap_or_else(|| Launch::shell(cwd));
     let launch = if normal_shell && flamewm_terminal::fetch::startup_enabled() {
@@ -185,15 +209,28 @@ fn run() -> Result<(), String> {
     } else {
         launch
     };
-    app.open_tab(launch)?;
+    {
+        let _span = flamewm_profiler::start("terminal.startup.open_tab");
+        app.open_tab(launch)?;
+    }
+    // The system clipboard is not connected here: it is a second X connection, so it connects on the first copy or
+    // paste (`ensure_clipboard` in app/selection.rs) instead of before first paint.
     // The pool tier the window's document was built with. Both loop callbacks swap the document when a layout needs another.
     let tier = Rc::new(std::cell::Cell::new(app.pool_tier));
-    // Files dragged onto the window are pasted at the prompt (see `drop_target`).
-    let mut doc = decode_document(UI[tier.get()])?.with_file_drop_target();
-    if let Some(spec) = backdrop {
-        doc = doc.with_window_backdrop(spec);
+    let mut doc = {
+        let _span = flamewm_profiler::start("terminal.startup.decode");
+        // Files dragged onto the window are pasted at the prompt (see `drop_target`).
+        let doc = decode_document(UI[tier.get()])?.with_file_drop_target();
+        match backdrop {
+            Some(spec) => doc.with_window_backdrop(spec),
+            None => doc,
+        }
+    };
+    {
+        let _span = flamewm_profiler::start("terminal.startup.project");
+        app.project(&mut doc)?;
     }
-    app.project(&mut doc)?;
+    flamewm_profiler::record_elapsed("terminal.startup.to_window", started.elapsed());
     let app = Rc::new(RefCell::new(app));
     let event_app = Rc::clone(&app);
     let wake_app = Rc::clone(&app);
@@ -205,31 +242,8 @@ fn run() -> Result<(), String> {
     let visible = Rc::new(std::cell::Cell::new(true));
     let event_visible = Rc::clone(&visible);
     let wake_visible = Rc::clone(&visible);
-    let pending_snapshot = Rc::new(RefCell::new(None::<SettingsSnapshot>));
-    let wake_snapshot = Rc::clone(&pending_snapshot);
-    let notifications = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
-        .ok()
-        .map(|signals| {
-            let fd = signals.watch().fd;
-            let queue = Rc::clone(&pending_snapshot);
-            (
-                fd,
-                Box::new(move || {
-                    if signals
-                        .on_ready(|signal| {
-                            if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
-                                *queue.borrow_mut() = Some(snapshot);
-                            }
-                        })
-                        .is_ok()
-                    {
-                        UiWakeDrain::Keep
-                    } else {
-                        UiWakeDrain::Retire
-                    }
-                }) as Box<dyn FnMut() -> UiWakeDrain>,
-            )
-        });
+    // Live settings arrive from the settings worker, which owns the bus connection (see `settings_worker`).
+    let wake_live = Arc::clone(&live_settings);
     // Output pulled off the session channel and held per tab between wakes, so one tab's flood cannot starve others.
     let wake_backlog = Rc::new(RefCell::new(wake::OutputBacklog::default()));
     let event_backlog = Rc::clone(&wake_backlog);
@@ -265,7 +279,7 @@ fn run() -> Result<(), String> {
                 }
             }
         },
-        notifications,
+        None,
         move |event, document| {
             let mut app = event_app.borrow_mut();
             let changed = match event {
@@ -317,7 +331,7 @@ fn run() -> Result<(), String> {
             if let Ok(snapshot) = settings_rx.try_recv() {
                 settings_changed |= apply_settings(&mut app, snapshot);
             }
-            if let Some(snapshot) = wake_snapshot.borrow_mut().take() {
+            if let Some(snapshot) = wake_live.lock().ok().and_then(|mut slot| slot.take()) {
                 settings_changed |= apply_settings(&mut app, snapshot);
             }
             if settings_changed {
@@ -366,30 +380,85 @@ const SETTINGS_ATTEMPT: Duration = Duration::from_millis(300);
 const SETTINGS_BUDGET: Duration = Duration::from_millis(2_000);
 const SETTINGS_RETRY_PAUSE: Duration = Duration::from_millis(100);
 
-/// Fetches the live snapshot on a worker thread. A changed snapshot is persisted to the cache, sent to the UI loop and
-/// announced on the wake socket; an unchanged one is only sent (the UI loop skips the repaint).
+/// Session-bus settings worker: subscribes to settings changes, fetches the live snapshot, then forwards
+/// every later change through `live` and the wake socket until the bus connection goes away. Subscribing
+/// first means a change made during the fetch waits on the bus socket, not lost. A changed startup
+/// snapshot is persisted to the cache; an unchanged one is only sent (the UI loop skips the repaint).
+fn settings_worker(
+    cache_path: Option<PathBuf>,
+    cached: Option<SettingsSnapshot>,
+    tx: Sender<SettingsSnapshot>,
+    live: Arc<Mutex<Option<SettingsSnapshot>>>,
+    mut wake: UnixStream,
+) {
+    let signals = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS)).ok();
+    if let Some(snapshot) = initial_settings() {
+        if let Some(path) = cache_path.as_deref()
+            && cached.as_ref() != Some(&snapshot)
+        {
+            let _ = settings_cache::store(path, &snapshot);
+        }
+        if tx.send(snapshot).is_ok() {
+            let _ = wake.write(&[1]);
+        }
+    }
+    let Some(signals) = signals else {
+        return;
+    };
+    let fd = signals.watch().fd;
+    while wait_readable(fd) {
+        let mut changed = None;
+        if signals
+            .on_ready(|signal| {
+                if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
+                    changed = Some(snapshot);
+                }
+            })
+            .is_err()
+        {
+            return;
+        }
+        if let Some(snapshot) = changed {
+            if let Ok(mut slot) = live.lock() {
+                *slot = Some(snapshot);
+            }
+            let _ = wake.write(&[1]);
+        }
+        // A dead bus connection can stay readable; stop here rather than poll it again at once.
+        if !signals.is_connected() {
+            return;
+        }
+    }
+}
+
+/// Blocks until `fd` is readable or hung up. False when the wait fails for good.
+fn wait_readable(fd: RawFd) -> bool {
+    // The caller keeps the bus connection that owns `fd` alive for the whole wait.
+    let source = flamewm_reactor::BorrowedRawFd(fd);
+    let mut fds = [rustix::event::PollFd::new(
+        &source,
+        rustix::event::PollFlags::IN,
+    )];
+    loop {
+        match rustix::event::poll(&mut fds, None) {
+            Ok(_) => return true,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Runs `settings_worker` on its own thread. A refused thread keeps the cached/default palette: the terminal must still open.
 fn spawn_settings_fetch(
     cache_path: Option<PathBuf>,
     cached: Option<SettingsSnapshot>,
     tx: Sender<SettingsSnapshot>,
-    mut wake: UnixStream,
+    live: Arc<Mutex<Option<SettingsSnapshot>>>,
+    wake: UnixStream,
 ) {
-    // A refused thread keeps the cached/default palette: the terminal must still open.
     let spawned = std::thread::Builder::new()
         .name("flamewm-terminal-settings".into())
-        .spawn(move || {
-            let Some(snapshot) = initial_settings() else {
-                return;
-            };
-            if let Some(path) = cache_path.as_deref()
-                && cached.as_ref() != Some(&snapshot)
-            {
-                let _ = settings_cache::store(path, &snapshot);
-            }
-            if tx.send(snapshot).is_ok() {
-                let _ = wake.write(&[1]);
-            }
-        });
+        .spawn(move || settings_worker(cache_path, cached, tx, live, wake));
     if spawned.is_err() {
         static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         if WARNED.set(()).is_ok() {

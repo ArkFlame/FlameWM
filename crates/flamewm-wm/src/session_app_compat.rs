@@ -11,7 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn installed(executable: &Path) -> bool {
     executable
@@ -563,31 +563,29 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
             eprintln!("flamewm-session: unable to run PAM KWallet handoff helper");
             return false;
         };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return true,
-                Ok(Some(_)) => {
-                    eprintln!("flamewm-session: PAM KWallet handoff failed; wallet may require manual unlock");
-                    return false;
-                }
-                Err(_) => {
-                    flamewm_wm_x11::startup_safety::reap_after_kill(
-                        &mut child,
-                        flamewm_wm_x11::startup_safety::KILL_REAP_LIMIT,
-                    );
-                    eprintln!("flamewm-session: PAM KWallet handoff failed; wallet may require manual unlock");
-                    return false;
-                }
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
-                Ok(None) => {
-                    flamewm_wm_x11::startup_safety::reap_after_kill(
-                        &mut child,
-                        flamewm_wm_x11::startup_safety::KILL_REAP_LIMIT,
-                    );
-                    eprintln!("flamewm-session: PAM KWallet handoff timed out; wallet may require manual unlock");
-                    return false;
-                }
+        // Waits on the helper's pidfd, so the verdict arrives when the helper exits instead of up to
+        // a 25 ms poll tick later. The helper is on the pre-WM path, so every tick is login time.
+        match flamewm_wm_x11::startup_safety::wait_bounded(&mut child, Duration::from_secs(3)) {
+            Ok(Some(status)) if status.success() => true,
+            Ok(Some(_)) => {
+                eprintln!("flamewm-session: PAM KWallet handoff failed; wallet may require manual unlock");
+                false
+            }
+            Err(_) => {
+                flamewm_wm_x11::startup_safety::reap_after_kill(
+                    &mut child,
+                    flamewm_wm_x11::startup_safety::KILL_REAP_LIMIT,
+                );
+                eprintln!("flamewm-session: PAM KWallet handoff failed; wallet may require manual unlock");
+                false
+            }
+            Ok(None) => {
+                flamewm_wm_x11::startup_safety::reap_after_kill(
+                    &mut child,
+                    flamewm_wm_x11::startup_safety::KILL_REAP_LIMIT,
+                );
+                eprintln!("flamewm-session: PAM KWallet handoff timed out; wallet may require manual unlock");
+                false
             }
         }
     })

@@ -21,6 +21,7 @@ impl App {
         if event.phase != UiKeyPhase::Press {
             return;
         }
+        self.window_title_due = true;
         if self.menu.take().is_some() && event.key.eq_ignore_ascii_case("escape") {
             return;
         }

@@ -119,12 +119,31 @@ pub(crate) fn handle_desktop_key(
     show_confirm(document, state)
 }
 
+/// True while a clipboard file read is on a worker thread. A read can hold for up to 30 s (INCR)
+/// and up to 16 MiB, so a second Ctrl+V during it is dropped instead of stacking another worker.
+static PASTE_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Frees the paste slot when the worker ends, including on a panic or when the thread never starts.
+struct PasteSlot;
+
+impl Drop for PasteSlot {
+    fn drop(&mut self) {
+        PASTE_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Reads files from the system clipboard on a worker thread and copies or moves them into `directory`.
 /// Cut sources are removed only after each copy succeeds; the desktop watcher shows the new entries.
+/// The UI thread only spawns the worker; at most one read runs at a time.
 pub(crate) fn paste_clipboard_files(directory: PathBuf) {
+    if PASTE_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let slot = PasteSlot;
     let spawned = std::thread::Builder::new()
         .name("flamewm-paste".to_owned())
         .spawn(move || {
+            let _slot = slot;
             let _ = flamewm_session_core::diagnostics::guard("desktop-paste", move || {
                 let read = flamewm_clipboard::Clipboard::connect()
                     .and_then(|clipboard| clipboard.get_files());
@@ -146,8 +165,13 @@ pub(crate) fn paste_clipboard_files(directory: PathBuf) {
 /// Copies or moves `paths` into `directory` on the calling (worker) thread, reporting each failure.
 fn paste_paths_now(directory: &Path, paths: &[PathBuf], cut: bool) {
     for outcome in flamewm_desktop_core::paste::paste_into(directory, paths, cut) {
-        if let Err(error) = outcome {
-            report_action_failure("paste file", error);
+        match outcome {
+            Ok(pasted) => {
+                if let Some(warning) = pasted.warning {
+                    eprintln!("desktop: paste file moved with a warning: {warning}");
+                }
+            }
+            Err(error) => report_action_failure("paste file", error),
         }
     }
 }

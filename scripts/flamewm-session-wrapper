@@ -32,9 +32,8 @@ SYSD_STEM=""
 # Private per-user runtime dir for sessions started without logind/elogind/pam_systemd (sysvinit,
 # runit, bare startx). Only ever a dir this uid owns with mode 0700; prints its path, or returns 1.
 make_private_runtime_dir() {
-    local uid dir mode
-    uid="$(id -u 2>/dev/null)" || return 1
-    dir="${TMPDIR:-/tmp}/flamewm-runtime-$uid"
+    local dir mode
+    dir="${TMPDIR:-/tmp}/flamewm-runtime-$EUID"
     if [[ ! -e "$dir" && ! -L "$dir" ]]; then mkdir -m 700 "$dir" 2>/dev/null || return 1; fi
     [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 1
     mode="$(stat -c %a "$dir" 2>/dev/null)" || return 1
@@ -44,6 +43,20 @@ make_private_runtime_dir() {
 if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "${XDG_RUNTIME_DIR:-}" ]]; then
     if _flamewm_rt="$(make_private_runtime_dir)"; then export XDG_RUNTIME_DIR="$_flamewm_rt"; fi
 fi
+
+# Directory for the logout marker: XDG_RUNTIME_DIR when it is this uid's directory with no group or other
+# access, otherwise the private per-user fallback. Prints the path or returns 1; never a shared temp dir.
+logout_marker_dir() {
+    local dir="${XDG_RUNTIME_DIR:-}" mode
+    if [[ -n "$dir" && -d "$dir" && ! -L "$dir" && -O "$dir" ]]; then
+        mode="$(stat -c %a "$dir" 2>/dev/null)"
+        if [[ "$mode" =~ ^[0-7]+$ ]] && (( (8#$mode & 077) == 0 )); then
+            printf '%s' "$dir"
+            return 0
+        fi
+    fi
+    make_private_runtime_dir
+}
 
 CHAIN_CACHE_DIR=""
 if [[ -n "${HOME:-}${XDG_CACHE_HOME:-}" ]]; then
@@ -90,9 +103,10 @@ export FLAMEWM_SESSION_TOKEN
 # Fresh per session (pid + random), exported, so stage re-execs share it and a stale file from an
 # earlier login can never be mistaken for this one.
 if [[ -z "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" ]]; then
-    _logout_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
-    [[ -d "$_logout_dir" && -w "$_logout_dir" ]] || _logout_dir="${TMPDIR:-/tmp}"
-    FLAMEWM_SESSION_LOGOUT_MARKER="$_logout_dir/flamewm-logout-$$-${RANDOM}${RANDOM}"
+    # No private directory means no marker (the writer then records nothing), never a shared temp path.
+    if _logout_dir="$(logout_marker_dir)"; then
+        FLAMEWM_SESSION_LOGOUT_MARKER="$_logout_dir/flamewm-logout-$$-${RANDOM}${RANDOM}"
+    fi
 fi
 export FLAMEWM_SESSION_LOGOUT_MARKER
 unset _logout_dir
@@ -169,7 +183,13 @@ chain_wait() {
     return "$rc"
 }
 
-chain_pause() { read -r -t "$1" <> <(:) 2>/dev/null || :; }
+# Fork-free bounded pause: `read -t` on a pipe whose write end this shell holds, opened once on first use.
+# The read waits the full interval because nothing ever closes that write end (no EOF, no external sleep).
+_chain_pause_fd=""
+chain_pause() {
+    if [[ -z "$_chain_pause_fd" ]]; then exec {_chain_pause_fd}<> <(:); fi
+    read -r -t "$1" -u "$_chain_pause_fd" 2>/dev/null || :
+}
 
 # Run a command with a hard bound. Without `timeout`, poll the pid with `read -t` and escalate
 # TERM then KILL, so a stuck loginctl can never hold the logout forever.
@@ -196,7 +216,8 @@ chain_run_bounded() { # seconds command...
 # A requested logout is recorded by the window manager in FLAMEWM_SESSION_LOGOUT_MARKER. Consume the
 # record: one logout can only excuse one stage exit, and a later crash is a crash again.
 chain_logout_requested() {
-    [[ -n "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" && -e "$FLAMEWM_SESSION_LOGOUT_MARKER" ]] || return 1
+    [[ -n "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" && -f "$FLAMEWM_SESSION_LOGOUT_MARKER" \
+        && ! -L "$FLAMEWM_SESSION_LOGOUT_MARKER" ]] || return 1
     rm -f "$FLAMEWM_SESSION_LOGOUT_MARKER" 2>/dev/null || :
     return 0
 }
@@ -297,14 +318,12 @@ esac; }
 # Attach only to an X display this uid owns and that answers a bounded probe. A foreign (greeter or
 # other user) or stale socket is skipped; without a probe tool nothing is attached and Xvfb is used.
 find_own_x_display() {
-    local uid candidate n sock_uid wm_check
-    uid="$(id -u 2>/dev/null)" || return 1
+    local candidate n wm_check
     command -v timeout >/dev/null 2>&1 && command -v xdpyinfo >/dev/null 2>&1 \
         && command -v xprop >/dev/null 2>&1 || return 1
     for candidate in /tmp/.X11-unix/X*; do
-        [[ -S "$candidate" && ! -L "$candidate" ]] || continue
-        sock_uid="$(stat -c %u "$candidate" 2>/dev/null)" || continue
-        [[ "$sock_uid" == "$uid" ]] || continue
+        # -O: owned by this uid (same check as the stat-based comparison, without a fork per socket).
+        [[ -S "$candidate" && ! -L "$candidate" && -O "$candidate" ]] || continue
         n="${candidate##*X}"
         [[ "$n" =~ ^[0-9]+$ ]] || continue
         timeout 2 xdpyinfo -display ":$n" >/dev/null 2>&1 || continue
@@ -735,7 +754,9 @@ if [[ -n "$ready_file" ]]; then launch_prefix+=(env "FLAMEWM_SESSION_READY_FILE=
 # Bounded session stderr: `flamewm-session --log-cap` writes x11-session.log (10 MiB cap, rotation, collapsed
 # repeats) instead of the display manager's stream. Startup retention for both log directories runs first.
 # Without the helper the session keeps the inherited stderr.
-X11_LOG_HELPER="${FLAMEWM_SESSION_BINARY:-/usr/bin/flamewm-session}"
+# The same binary that is launched below ($SESSION). It may differ from /usr/bin/flamewm-session when the
+# repository-local build is used.
+X11_LOG_HELPER="$SESSION"
 X11_LOG=""
 if [[ -x "$X11_LOG_HELPER" ]]; then
     [[ -n "$CHAIN_CACHE_DIR" ]] && "$X11_LOG_HELPER" --log-prune="$CHAIN_CACHE_DIR" 9>&- >/dev/null 2>&1 || :
@@ -793,13 +814,13 @@ if [[ -n "$ready_file" ]]; then
                 exit 0
             fi
             kill -s 0 "$session_pid" 2>/dev/null || exit 0
-            sleep 0.1
+            chain_pause 0.1
             spent=$(( spent + 1 ))
         done
         : >"$ready_file.timeout"
         signal_session TERM
         grace=0
-        while (( grace < 50 )) && kill -s 0 "$session_pid" 2>/dev/null; do sleep 0.1; grace=$(( grace + 1 )); done
+        while (( grace < 50 )) && kill -s 0 "$session_pid" 2>/dev/null; do chain_pause 0.1; grace=$(( grace + 1 )); done
         if kill -s 0 "$session_pid" 2>/dev/null || [[ -n "$session_group" ]]; then
             signal_session KILL
         fi
@@ -837,7 +858,7 @@ if [[ -n "$bridge_pid" ]]; then
     kill -TERM "$bridge_pid" 2>/dev/null || :
     # Bounded: a bridge that ignores TERM is killed after 3 s instead of holding the logout forever.
     bridge_wait=0
-    while (( bridge_wait < 30 )) && kill -s 0 "$bridge_pid" 2>/dev/null; do sleep 0.1; bridge_wait=$(( bridge_wait + 1 )); done
+    while (( bridge_wait < 30 )) && kill -s 0 "$bridge_pid" 2>/dev/null; do chain_pause 0.1; bridge_wait=$(( bridge_wait + 1 )); done
     kill -s 0 "$bridge_pid" 2>/dev/null && kill -KILL "$bridge_pid" 2>/dev/null
     wait "$bridge_pid" 2>/dev/null || :
 fi

@@ -424,25 +424,64 @@ fn convert(text: &str) -> Option<String> {
     Some(format!("{} {}", format_number(converted)?, to.label))
 }
 
+/// Buffers reused across the apps of one ranking. Without them a keystroke allocated three times per
+/// app: the lowercased name, the query characters and the subsequence positions.
+#[derive(Default)]
+struct FuzzyScratch {
+    name: String,
+    wanted: Vec<char>,
+    latest: Vec<Option<usize>>,
+}
+
 /// Score of `query` (lowercase) against `name`: prefix, then substring, then in-order subsequence.
+#[cfg(test)]
 fn fuzzy(name: &str, query: &str) -> Option<i64> {
-    let name = name.to_lowercase();
+    fuzzy_with(&mut FuzzyScratch::default(), name, query)
+}
+
+/// Score of `query` against `name` over caller-owned buffers, so a ranking over the whole catalog
+/// reuses them.
+fn fuzzy_with(scratch: &mut FuzzyScratch, name: &str, query: &str) -> Option<i64> {
+    lowercase_into(&mut scratch.name, name);
+    let name = scratch.name.as_str();
     if name.starts_with(query) {
         return Some(10_000 - len_i64(name.len()));
     }
     if let Some(position) = name.find(query) {
         return Some(5_000 - len_i64(position));
     }
-    subsequence_score(&name, query)
+    subsequence_score(&mut scratch.wanted, &mut scratch.latest, name, query)
+}
+
+/// Writes `name` lowercased into `buf`, the same text as `str::to_lowercase`. ASCII folds byte by
+/// byte with no temporary String. Other text keeps `to_lowercase`, because its word-final sigma rule
+/// is not a per-character fold.
+fn lowercase_into(buf: &mut String, name: &str) {
+    buf.clear();
+    if name.is_ascii() {
+        buf.extend(
+            name.bytes()
+                .map(|byte| char::from(byte.to_ascii_lowercase())),
+        );
+    } else {
+        buf.push_str(&name.to_lowercase());
+    }
 }
 
 /// Best in-order subsequence score: fewest skipped characters inside the match, then the earliest
 /// start. Counts characters, not bytes, and tries every start, so a later start can win over the
 /// leftmost greedy match.
-fn subsequence_score(name: &str, query: &str) -> Option<i64> {
-    let wanted: Vec<char> = query.chars().collect();
+fn subsequence_score(
+    wanted: &mut Vec<char>,
+    latest: &mut Vec<Option<usize>>,
+    name: &str,
+    query: &str,
+) -> Option<i64> {
+    wanted.clear();
+    wanted.extend(query.chars());
     // `latest[j]`: the latest start of a match of `wanted[..=j]` ending at or before the current char.
-    let mut latest: Vec<Option<usize>> = vec![None; wanted.len()];
+    latest.clear();
+    latest.resize(wanted.len(), None);
     let mut best: Option<i64> = None;
     for (index, ch) in name.chars().enumerate() {
         // Right to left, so one character never completes two positions of the same match.
@@ -479,16 +518,17 @@ impl Frecency {
     /// Reads `id<TAB>count<TAB>last` rows; malformed rows are skipped and a missing file is empty.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        // An oversized table is treated like a missing one, so a huge file cannot exhaust memory.
-        let Ok(meta) = fs::metadata(path) else {
+        use std::io::Read;
+        // An oversized table is treated like a missing one. The read is bounded itself rather than
+        // by a size check first, so a file that grows after the check cannot exhaust memory either.
+        let Ok(file) = fs::File::open(path) else {
             return Self::default();
         };
-        if meta.len() > MAX_FRECENCY_BYTES {
+        let mut text = String::new();
+        let read = file.take(MAX_FRECENCY_BYTES + 1).read_to_string(&mut text);
+        if read.is_err() || text.len() as u64 > MAX_FRECENCY_BYTES {
             return Self::default();
         }
-        let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
-        };
         let uses = text
             .lines()
             .filter_map(|line| {
@@ -624,11 +664,12 @@ pub fn rank_apps(
     if needle.is_empty() {
         return Vec::new();
     }
+    let mut scratch = FuzzyScratch::default();
     let mut scored: Vec<(i64, usize)> = apps
         .iter()
         .enumerate()
         .filter_map(|(index, app)| {
-            let base = fuzzy(&app.name, &needle)?;
+            let base = fuzzy_with(&mut scratch, &app.name, &needle)?;
             Some((base + frecency.bonus(app.id.as_str(), now), index))
         })
         .collect();
@@ -853,6 +894,38 @@ mod tests {
             "recently used app moves up among equal matches"
         );
         assert_eq!(rank_apps(&apps, "", &frecency, 0).len(), 0);
+    }
+
+    #[test]
+    fn reused_buffers_score_like_fresh_ones_and_fold_like_to_lowercase() {
+        // Final sigma and dotted capital I are the cases a per-character fold would get wrong.
+        let names = [
+            "Text Editor",
+            "Émile Éditeur",
+            "ΟΔΥΣΣΕΥΣ",
+            "Straße Tool",
+            "Firefox",
+            "a_xab_bc",
+            "",
+            "Terminal",
+            "İstanbul",
+        ];
+        let queries = ["ter", "fire", "abc", "éd", "σ", "ss", "frfx", "xyz", "t"];
+        let mut scratch = FuzzyScratch::default();
+        for name in names {
+            let mut lower = String::from("stale");
+            lowercase_into(&mut lower, name);
+            assert_eq!(lower, name.to_lowercase());
+        }
+        for query in queries {
+            for name in names {
+                assert_eq!(
+                    fuzzy_with(&mut scratch, name, query),
+                    fuzzy(name, query),
+                    "{name:?} against {query:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,11 +1,12 @@
 //! Clipboard keeper: keeps the last CLIPBOARD text after its owner goes away.
 //!
-//! A background thread watches CLIPBOARD owner changes through `XFixes`. For each new owner it
-//! reads its best text target (`UTF8_STRING`, then the `text/plain` family, `TEXT`, and `STRING`)
-//! and pushes it into a bounded [`ClipHistory`]. Owners that advertise
-//! `x-kde-passwordManagerHint` in TARGETS, or that do not answer TARGETS, are never kept. When the
-//! owner window or client closes, it serves the newest kept text again through
-//! [`Clipboard::set_text`]. An explicit clear (`SetSelectionOwner` with no owner) empties the
+//! A background thread watches CLIPBOARD owner changes through `XFixes`. For each new owner it reads
+//! the best content the owner advertises: a file list (`text/uri-list` or `x-special/gnome-copied-files`,
+//! with `application/x-kde-cutselection`), then `image/png`, then text (`UTF8_STRING`, the `text/plain`
+//! family, `TEXT`, and `STRING`). It pushes the result into a bounded [`ClipHistory`]. Owners that
+//! advertise `x-kde-passwordManagerHint` in TARGETS, or that do not answer TARGETS, are never kept. When
+//! the owner window or client closes, it re-serves the newest kept item on CLIPBOARD. An explicit clear
+//! (`SetSelectionOwner` with no owner) empties the
 //! history, and so does a root-property write by the window manager when the session locks; such
 //! a lock clear also relinquishes the keeper's own re-served selection, so its serve thread exits
 //! instead of answering with pre-lock text. Without `XFixes` the keeper reports once and ends.
@@ -23,8 +24,8 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::{CURRENT_TIME, NONE};
 
-use crate::history::{ClipHistory, MAX_BYTES};
-use crate::{Clipboard, GET_TIMEOUT, codec, err, intern, owner};
+use crate::history::{ClipHistory, Item, wipe};
+use crate::{Clipboard, GET_TIMEOUT, MAX_ITEM_BYTES, MAX_READ_BYTES, codec, err, intern, owner};
 
 /// KDE/KeePassXC convention: owners advertising this target hold a password.
 const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
@@ -172,6 +173,55 @@ fn advertised(clipboard: &Clipboard, targets: Atom) -> Option<Vec<Atom>> {
     )
 }
 
+/// Atoms of the non-text targets the keeper keeps in preference to text.
+#[derive(Clone, Copy)]
+struct Offer {
+    uri_list: Atom,
+    gnome: Atom,
+    png: Atom,
+}
+
+/// Reads what a new owner offers, file lists first, then `image/png`, then text. A kind is read only
+/// when the owner advertised it, and a kind that is refused, empty or over its cap falls through to the
+/// next one, so an owner that offers the same content as text and as files keeps the files.
+fn fetch(clipboard: &Clipboard, offered: &[Atom], offer: Offer) -> Option<Item> {
+    let files = (offered.contains(&offer.uri_list) || offered.contains(&offer.gnome))
+        .then(|| clipboard.get_files_within(MAX_ITEM_BYTES).ok().flatten())
+        .flatten()
+        .filter(|(paths, _)| !paths.is_empty())
+        .map(|(paths, op)| Item::Files { paths, op });
+    files
+        .or_else(|| {
+            offered
+                .contains(&offer.png)
+                .then(|| clipboard.get_png_within(MAX_ITEM_BYTES).ok().flatten())
+                .flatten()
+                .filter(|bytes| codec::is_png(bytes))
+                .map(|bytes| Item::Png(codec::shared(bytes)))
+        })
+        .or_else(|| {
+            clipboard
+                .get_text_within(MAX_READ_BYTES)
+                .ok()
+                .flatten()
+                .map(Item::Text)
+        })
+}
+
+/// Current owner window of `selection`; `None` when the request fails.
+fn current_owner(conn: &RustConnection, selection: Atom) -> Option<Window> {
+    conn.get_selection_owner(selection)
+        .ok()?
+        .reply()
+        .ok()
+        .map(|reply| reply.owner)
+}
+
+/// Whether the owner read now is still the owner that announced the content being kept.
+fn still_owned(current: Option<Window>, announced: Window) -> bool {
+    current == Some(announced)
+}
+
 /// Whether the keeper's own re-serve window still owns the selection. A selection owned by
 /// another client must never be relinquished.
 fn keeper_owns(owner: Window, own: Option<Window>) -> bool {
@@ -219,10 +269,18 @@ fn run(display: Option<&str>) -> Result<(), String> {
             PASSWORD_HINT,
             CLEAR_PROPERTY,
             "PRIMARY",
+            codec::URI_LIST,
+            codec::GNOME_FILES,
+            codec::IMAGE_PNG,
         ],
     )?;
     let (selection, targets, hint, clear, primary) =
         (atoms[0], atoms[1], atoms[2], atoms[3], atoms[4]);
+    let offer = Offer {
+        uri_list: atoms[5],
+        gnome: atoms[6],
+        png: atoms[7],
+    };
     let root = conn.setup().roots[screen].root;
     conn.xfixes_select_selection_input(
         root,
@@ -275,32 +333,43 @@ fn run(display: Option<&str>) -> Result<(), String> {
                 state.kept = Some((note.owner, note.selection_timestamp));
             }
             Action::Fetch => {
-                // A foreign owner replaced the keeper's re-served text, so the echo guard no longer applies.
+                // A foreign owner replaced the re-served content: the echo guard no longer applies.
                 state.own = None;
                 let owner_targets = advertised(&clipboard, targets);
-                let text = if keepable(owner_targets.as_deref(), hint) {
-                    // Only text the history can hold is transferred; a larger value is refused early.
-                    clipboard.get_text_within(MAX_BYTES).ok().flatten()
-                } else {
-                    None
+                let item = match owner_targets.as_deref() {
+                    // Only content the history can hold is transferred; a larger value is refused early.
+                    Some(offered) if keepable(Some(offered), hint) => {
+                        fetch(&clipboard, offered, offer)
+                    }
+                    _ => None,
                 };
-                // A duplicate of the newest item is still the live text; a rejected item is not.
-                let live = text.is_some_and(|text| {
-                    let same_as_newest = state.history.iter().next() == Some(text.as_str());
-                    state.history.push(text) || same_as_newest
+                // TARGETS and the content were read from whoever owns CLIPBOARD at that moment. If the
+                // owner changed meanwhile, the content may belong to a newer owner whose targets were never
+                // checked (a password manager's secret, say). Drop it; that owner's own notification follows.
+                let item = match item {
+                    Some(item) if still_owned(current_owner(&conn, selection), note.owner) => {
+                        Some(item)
+                    }
+                    Some(item) => {
+                        wipe(item);
+                        None
+                    }
+                    None => None,
+                };
+                // A duplicate of the newest item is still the live content; a rejected item is not.
+                let live = item.is_some_and(|item| {
+                    let same_as_newest = state.history.newest() == Some(&item);
+                    state.history.push(item) || same_as_newest
                 });
                 state.live = live;
                 state.kept = live.then_some((note.owner, note.selection_timestamp));
             }
             Action::Forget => {}
             Action::Reserve => {
-                if let Some(text) = state.history.iter().next().filter(|_| state.live) {
+                let newest = state.history.newest().filter(|_| state.live);
+                if let Some(payloads) = newest.map(Item::payloads) {
                     // Same owner as `Clipboard::set_text`, but keeps the window id for the echo above.
-                    match owner::reserve_owned(
-                        clipboard.display.clone(),
-                        "CLIPBOARD",
-                        codec::text_payloads(text),
-                    ) {
+                    match owner::reserve_owned(clipboard.display.clone(), "CLIPBOARD", payloads) {
                         Ok(Some(window)) => state.own = Some(window),
                         // A newer copy is already owned: the re-serve is not needed, and the
                         // state stays exactly as a failed verification left it (no window,
@@ -340,7 +409,7 @@ mod tests {
 
     fn live_state(owner: Window, timestamp: u32) -> Keeper {
         let mut state = Keeper::new();
-        assert!(state.history.push("kept".into()));
+        assert!(state.history.push(Item::Text("kept".into())));
         state.live = true;
         state.kept = Some((owner, timestamp));
         state
@@ -378,7 +447,7 @@ mod tests {
         assert_eq!(state.advance(&note), Action::Reserve);
         assert_eq!(state.kept, None);
         assert!(state.live);
-        assert_eq!(state.history.iter().next(), Some("kept"));
+        assert_eq!(state.history.newest(), Some(&Item::Text("kept".into())));
     }
 
     #[test]
@@ -399,7 +468,7 @@ mod tests {
         assert_eq!(state.kept, None);
         assert_eq!(state.own, None);
         assert!(!state.live);
-        assert_eq!(state.history.iter().count(), 0);
+        assert!(state.history.newest().is_none());
     }
 
     #[test]
@@ -449,6 +518,14 @@ mod tests {
         ] {
             assert_eq!(action(&note, kept, live), Action::Fetch);
         }
+    }
+
+    #[test]
+    fn content_read_after_an_owner_change_is_not_kept() {
+        assert!(still_owned(Some(42), 42));
+        assert!(!still_owned(Some(43), 42));
+        assert!(!still_owned(Some(NONE), 42));
+        assert!(!still_owned(None, 42));
     }
 
     #[test]

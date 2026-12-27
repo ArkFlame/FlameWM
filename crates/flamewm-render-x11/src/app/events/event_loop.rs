@@ -23,6 +23,7 @@ struct PropertyEvent {
 /// Delivers a hover change: `leave` gets `inside == false`, `enter` gets `inside == true`.
 /// Returns whether any owner handled one of the two notifications.
 pub(crate) fn fire_hover_change<F>(
+    app: &mut X11App,
     on_action: &mut F,
     document: &mut RuntimeDocument,
     buffers: &mut ActionBuffers,
@@ -46,7 +47,7 @@ where
             None,
             0,
         );
-        fired |= fire_node(on_action, document, buffers, left, &mut event)?;
+        fired |= fire_node(app, on_action, document, buffers, left, &mut event)?;
     }
     if let Some(entered) = change.enter {
         let mut event = action_event(
@@ -59,7 +60,7 @@ where
             None,
             0,
         );
-        fired |= fire_node(on_action, document, buffers, entered, &mut event)?;
+        fired |= fire_node(app, on_action, document, buffers, entered, &mut event)?;
     }
     Ok(fired)
 }
@@ -195,7 +196,7 @@ impl X11App {
                 Some(text),
                 release.state,
             );
-            fire_node(on_action, document, buffers, drag_index, &mut event)?;
+            fire_node(self, on_action, document, buffers, drag_index, &mut event)?;
             reclaim_payload(buffers, &mut event);
         }
         self.pointer_button = None;
@@ -212,7 +213,7 @@ impl X11App {
                 None,
                 release.state,
             );
-            fire_node(on_action, document, buffers, index, &mut event)?;
+            fire_node(self, on_action, document, buffers, index, &mut event)?;
         }
         Ok((hit, dispatch))
     }
@@ -234,7 +235,7 @@ impl X11App {
             return Ok(false);
         }
         let pointer = self.pointer_pos.unwrap_or((0, 0));
-        let fired = fire_hover_change(on_action, document, buffers, pending, pointer, 0)?;
+        let fired = fire_hover_change(self, on_action, document, buffers, pending, pointer, 0)?;
         // No owner handled the change: the changed node has no action, so no document edit or
         // damage exists and an input repaint would only rebuild the command list to skip it.
         if fired {
@@ -302,7 +303,8 @@ impl X11App {
             time_ms: 0,
             text: None,
         };
-        let result = on_action(&event, document);
+        let scale = document.ui_scale();
+        let result = self.with_callback_text(scale, || on_action(&event, document));
         let action = std::mem::take(&mut event.action);
         BATCH_END_NAME.with(|slot| slot.set(action));
         result
@@ -727,8 +729,14 @@ impl X11App {
                             Some(text),
                             motion.state,
                         );
-                        let fired =
-                            fire_node(on_action, document, &mut buffers, drag_index, &mut event)?;
+                        let fired = fire_node(
+                            self,
+                            on_action,
+                            document,
+                            &mut buffers,
+                            drag_index,
+                            &mut event,
+                        )?;
                         reclaim_payload(&mut buffers, &mut event);
                         if fired {
                             // Coverage of a fired slider action by a document revision or damage bump
@@ -761,7 +769,7 @@ impl X11App {
                             motion.state,
                         );
                         // fire_node reports dispatch, not a visible change; see `motion_needs_repaint`.
-                        fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                        fire_node(self, on_action, document, &mut buffers, index, &mut event)?;
                         if motion_needs_repaint(changed) {
                             self.mark_input_repaint();
                         }
@@ -770,6 +778,7 @@ impl X11App {
                         // so a list owner clears the stale row on the surface that painted it.
                         if changed {
                             fire_hover_change(
+                                self,
                                 on_action,
                                 document,
                                 &mut buffers,
@@ -802,7 +811,7 @@ impl X11App {
                                 None,
                                 motion.state,
                             );
-                            fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                            fire_node(self, on_action, document, &mut buffers, index, &mut event)?;
                         }
                         if motion_needs_repaint(changed) {
                             self.mark_input_repaint();
@@ -837,7 +846,7 @@ impl X11App {
                                 None,
                                 crossing.state,
                             );
-                            fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                            fire_node(self, on_action, document, &mut buffers, index, &mut event)?;
                         }
                         if changed {
                             self.mark_input_repaint();
@@ -874,7 +883,7 @@ impl X11App {
                                 None,
                                 crossing.state,
                             );
-                            fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                            fire_node(self, on_action, document, &mut buffers, index, &mut event)?;
                             self.mark_input_repaint();
                         }
                     }
@@ -888,6 +897,7 @@ impl X11App {
                     // falls back to the keysym's own character.
                     let input_text = self.text_input.lookup(&key);
                     emit_typed_key(
+                        self,
                         &key,
                         typed_symbol,
                         input_text.as_deref(),
@@ -939,7 +949,7 @@ impl X11App {
                             None,
                             key.state,
                         );
-                        fire_static(on_action, document, &mut buffers, action, &mut event)?;
+                        fire_static(self, on_action, document, &mut buffers, action, &mut event)?;
                         self.mark_input_repaint();
                     } else if inserts_text(key.state)
                         && let Some(text) = keyboard_text(typed_symbol, input_text.as_deref())
@@ -955,6 +965,7 @@ impl X11App {
                             key.state,
                         );
                         fire_static(
+                            self,
                             on_action,
                             document,
                             &mut buffers,
@@ -970,6 +981,7 @@ impl X11App {
                     // SAFETY: The discriminator identifies XKeyEvent in this match arm.
                     let (symbol, typed_symbol) = unsafe { key_symbols(&key) };
                     emit_typed_key(
+                        self,
                         &key,
                         typed_symbol,
                         None,
@@ -996,6 +1008,7 @@ impl X11App {
                                 key.state,
                             );
                             fire_static(
+                                self,
                                 on_action,
                                 document,
                                 &mut buffers,
@@ -1052,11 +1065,18 @@ impl X11App {
                             Some(text),
                             button.state,
                         );
-                        fire_static(on_action, document, &mut buffers, "scroll", &mut event)?;
+                        fire_static(
+                            self,
+                            on_action,
+                            document,
+                            &mut buffers,
+                            "scroll",
+                            &mut event,
+                        )?;
                         // Same tick, same event shape, under the hit node's action name.
                         let hit = self.hit_test(document, button.x as f32, button.y as f32);
                         if let Some(index) = wheel_node_target(self.node_wheel_targets, hit) {
-                            fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                            fire_node(self, on_action, document, &mut buffers, index, &mut event)?;
                         }
                         reclaim_payload(&mut buffers, &mut event);
                         self.mark_input_repaint();
@@ -1121,6 +1141,7 @@ impl X11App {
                                             button.state,
                                         );
                                         fire_static(
+                                            self,
                                             on_action,
                                             document,
                                             &mut buffers,
@@ -1167,7 +1188,14 @@ impl X11App {
                                     None,
                                     button.state,
                                 );
-                                fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                                fire_node(
+                                    self,
+                                    on_action,
+                                    document,
+                                    &mut buffers,
+                                    index,
+                                    &mut event,
+                                )?;
                             }
                             // Range drag arm: action names starting with "range." or
                             // "slider." capture the press as a slider drag; pointer
@@ -1231,7 +1259,7 @@ impl X11App {
                                 None,
                                 button.state,
                             );
-                            fire_node(on_action, document, &mut buffers, index, &mut event)?;
+                            fire_node(self, on_action, document, &mut buffers, index, &mut event)?;
                         }
                         (hit, dispatch)
                     };
@@ -1299,7 +1327,8 @@ impl X11App {
                     time_ms: 0,
                     text: None,
                 };
-                on_action(&focus, document)?;
+                let scale = document.ui_scale();
+                self.with_callback_text(scale, || on_action(&focus, document))?;
             }
             if let Some(obscured) = self.pending_visibility.take() {
                 let visibility = ActionEvent {
@@ -1313,7 +1342,8 @@ impl X11App {
                     time_ms: 0,
                     text: None,
                 };
-                on_action(&visibility, document)?;
+                let scale = document.ui_scale();
+                self.with_callback_text(scale, || on_action(&visibility, document))?;
             }
             if self.single_event {
                 return Ok(());
@@ -1376,9 +1406,9 @@ pub(crate) fn focus_out_is_focus_loss(mode: c_int, detail: c_int) -> bool {
 }
 
 /// Whether a FocusIn is a real focus gain: grabs and child-window focus are excluded, exactly
-/// like `focus_out_is_focus_loss`.
+/// like `focus_out_is_focus_loss` (the same filter, mirrored on the gaining side).
 pub(crate) fn focus_in_is_focus_gain(mode: c_int, detail: c_int) -> bool {
-    mode != NOTIFY_GRAB && mode != NOTIFY_WHILE_GRABBED && detail != NOTIFY_INFERIOR
+    focus_out_is_focus_loss(mode, detail)
 }
 
 /// Whether a pointer button recorded at press time is still down, judged by the `state` mask of a

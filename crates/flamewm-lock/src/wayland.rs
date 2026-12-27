@@ -7,18 +7,18 @@
 //! The compositor is the authority: it confirms the lock, decides each surface size, and shows
 //! nothing else while the surfaces are up. This code never draws over another client.
 
-use std::os::unix::io::AsFd;
 use std::time::{Duration, Instant};
 use wayland_client::WEnum;
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::{Event as BufferEvent, WlBuffer};
+use wayland_client::protocol::wl_callback::{Event as CallbackEvent, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
 use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_registry::{Event as RegistryEvent, WlRegistry};
 use wayland_client::protocol::wl_seat::{Event as SeatEvent, WlSeat};
-use wayland_client::protocol::wl_shm::{Format, WlShm};
+use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
@@ -31,11 +31,16 @@ use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::{
 };
 
 use crate::present::Frame;
+use crate::seat::{CapabilityChange, advertises_keyboard, capability_change};
+use crate::secret::{push_key, wipe_keys};
+use flamewm_ui_wayland::shm::{BufferCache, ShmError, paintable};
 
 /// A lock surface the compositor configured, and the size it asked for.
 pub struct ConfiguredSurface {
     pub surface: WlSurface,
     pub lock_surface: ExtSessionLockSurfaceV1,
+    /// The output this surface covers; removing that output retires the surface.
+    pub output: WlOutput,
     pub width: u32,
     pub height: u32,
 }
@@ -72,16 +77,26 @@ impl std::fmt::Display for LockError {
 
 impl std::error::Error for LockError {}
 
+impl From<ShmError> for LockError {
+    fn from(error: ShmError) -> Self {
+        match error {
+            ShmError::Paint(message) => Self::Paint(message),
+            ShmError::Protocol(message) => Self::Protocol(message),
+        }
+    }
+}
+
 /// Client-side state, owned by the event loop.
 pub struct LockClient {
     frame: FrameFn,
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
-    seat: Option<WlSeat>,
     pointer: Option<wayland_client::protocol::wl_pointer::WlPointer>,
     pub lock: Option<ExtSessionLockV1>,
     /// Lock surfaces created but not yet configured.
     pending: Vec<(WlSurface, ExtSessionLockSurfaceV1, WlOutput)>,
+    /// Outputs this lock bound, by registry name, so `global_remove` can find the one that left.
+    outputs: Vec<(u32, WlOutput)>,
     /// Surfaces the compositor configured.
     pub configured: Vec<ConfiguredSurface>,
     /// Set once the compositor reports `locked`; nothing else may be drawn from then on.
@@ -118,7 +133,12 @@ pub struct LockClient {
     pub(crate) dirty: bool,
     /// The lock owns the saver clock; the compositor still owns the secure surfaces.
     last_activity: Instant,
+    /// Saver cadence floor: the earliest time the next saver frame may be drawn. A frame is drawn
+    /// only once this has passed and a lock surface has no frame callback outstanding.
     saver_next_frame: Option<Instant>,
+    /// Frame callbacks the saver waits on, as `(surface, callback)`: one per lock surface that
+    /// committed a saver frame and has not had `done` yet. Cleared when the saver ends.
+    saver_callbacks: Vec<(ObjectId, WlCallback)>,
     saver_frames: std::collections::BTreeMap<(u32, u32), crate::ribbons::RibbonFrames>,
 }
 
@@ -128,10 +148,10 @@ impl LockClient {
             frame,
             compositor: None,
             shm: None,
-            seat: None,
             pointer: None,
             lock: None,
             pending: Vec::new(),
+            outputs: Vec::new(),
             configured: Vec::new(),
             locked: false,
             finished: false,
@@ -156,6 +176,7 @@ impl LockClient {
             dirty: false,
             last_activity: Instant::now(),
             saver_next_frame: None,
+            saver_callbacks: Vec::new(),
             saver_frames: std::collections::BTreeMap::new(),
         }
     }
@@ -171,7 +192,7 @@ impl LockClient {
     ) -> Result<(wayland_client::EventQueue<Self>, QueueHandle<Self>), LockError> {
         // Lock-screen probes must not reuse pre-lock backend decisions cached in this process.
         flamewm_session_core::invalidate_session_probes();
-        let (globals, queue) = registry_queue_init::<Self>(connection)
+        let (globals, mut queue) = registry_queue_init::<Self>(connection)
             .map_err(|error| LockError::Connect(error.to_string()))?;
         let qh = queue.handle();
 
@@ -205,99 +226,115 @@ impl LockClient {
             })
             .ok_or_else(|| LockError::Connect("no wl_shm".to_string()))?;
 
-        let outputs: Vec<WlOutput> = globals
+        // The seat carries the password: without it the lock could never be unlocked. Binding it
+        // makes the compositor send its capabilities, and this roundtrip dispatches them, so
+        // `Dispatch<WlSeat>` creates the keyboard and pointer before the lock is requested. A
+        // compositor sends key events only to a client that already holds a keyboard when it gives
+        // the lock surface focus, and it may never send motion to wake the saver before a pointer
+        // exists. `get_keyboard` is a protocol error on a seat that never advertised one, so neither
+        // object is requested blindly. The roundtrip also comes before the output list below, so an
+        // output announced while it runs is in that list and gets a lock surface.
+        if globals.bind::<WlSeat, _, _>(&qh, 1..=9, ()).is_ok() {
+            queue
+                .roundtrip(self)
+                .map_err(|error| LockError::Protocol(error.to_string()))?;
+        }
+
+        let outputs: Vec<(u32, WlOutput)> = globals
             .contents()
             .clone_list()
             .into_iter()
             .filter(|global| global.interface == "wl_output")
             .map(|global| {
-                globals.registry().bind::<WlOutput, _, _>(
+                let output = globals.registry().bind::<WlOutput, _, _>(
                     global.name,
                     global.version.min(4),
                     &qh,
                     (),
-                )
+                );
+                (global.name, output)
             })
             .collect();
 
-        // The seat carries the password: without it the lock could never be unlocked. The
-        // keyboard is created now, before the lock is requested, because a compositor only sends
-        // key events to a client that already holds a keyboard resource when it gives the lock
-        // surface focus. Creating it later would leave the lock permanently deaf.
-        let seat = globals.bind::<WlSeat, _, _>(&qh, 1..=9, ()).ok();
-        let keyboard = seat.as_ref().map(|seat| seat.get_keyboard(&qh, ()));
-        // Bind before requesting the lock, like the keyboard. If the compositor focuses the
-        // lock surface before our pointer exists, it may never send motion to wake the saver.
-        self.pointer = seat.as_ref().map(|seat| seat.get_pointer(&qh, ()));
-
         let lock = manager.lock(&qh, ());
         // Surfaces must exist before the lock confirms, so create them now.
-        for output in outputs {
+        for (name, output) in outputs {
             let surface = compositor.create_surface(&qh, ());
             let lock_surface = lock.get_lock_surface(&surface, &output, &qh, ());
+            self.outputs.push((name, output.clone()));
             self.pending.push((surface, lock_surface, output));
         }
 
         self.compositor = Some(compositor);
         self.shm = Some(shm);
-        self.seat = seat;
-        self.input.keyboard = keyboard;
         self.lock = Some(lock);
         Ok((queue, qh))
     }
 
-    /// Attaches a freshly painted frame to `surface` and commits it. `Ok(false)` means every
-    /// buffer is still held by the compositor, so the repaint is deferred until a release.
+    /// Attaches a freshly painted frame to `surface` and commits it. `Ok(false)` means the frame
+    /// was not painted: every buffer is still held by the compositor (the repaint is deferred until
+    /// a release), or a saver frame still waits for this surface's frame callback.
     fn present(
         &mut self,
         surface: &ConfiguredSurface,
         qh: &QueueHandle<Self>,
     ) -> Result<bool, LockError> {
-        let shm = self.shm.clone().ok_or(LockError::NoGlobal)?;
+        // An empty surface has no pixels to show; this keeps a zero-sized pool from ever being created.
+        if !paintable(surface.width, surface.height) {
+            return Ok(false);
+        }
+        let shm = self.shm.as_ref().ok_or(LockError::NoGlobal)?;
+        let saver = self.saver_next_frame.is_some();
+        let surface_id = surface.surface.id();
+        // A saver frame waits for the callback of the one before it on this surface. Checked before
+        // a buffer is reserved, so a held frame neither marks the arena deferred nor takes a buffer.
+        if saver && self.saver_callbacks.iter().any(|(id, _)| *id == surface_id) {
+            return Ok(false);
+        }
         // Acquire first: a frame with no free buffer to go into is never painted and thrown away.
         // A miss marks the arena deferred, so the caller keeps the dirty flag and retries.
         let Some(slot) = self
             .buffers
-            .acquire(&shm, qh, surface.width, surface.height)?
+            .acquire(shm, qh, surface.width, surface.height)?
         else {
             return Ok(false);
         };
-        let painted = if self.saver_next_frame.is_some() {
+        // Each source is only read below. A screensaver frame stays in the pool and is handed out
+        // by shared handle, so it is never copied here; a painted frame is owned by this call.
+        let owned: Frame;
+        let shared: std::sync::Arc<Vec<u8>>;
+        let (width, height, rgba): (u32, u32, &[u8]) = if saver {
             let now = Instant::now();
             let settings = &self.settings.saver;
-            let image = self
+            shared = self
                 .saver_frames
                 .entry((surface.width, surface.height))
                 .or_insert_with(|| {
                     crate::ribbons::RibbonFrames::new(surface.width, surface.height, settings, now)
                 })
-                .frame(now);
-            Ok(Frame {
-                width: image.width,
-                height: image.height,
-                pixels: image.pixels,
-            })
+                .frame_shared(now);
+            (surface.width, surface.height, shared.as_slice())
         } else {
-            (self.frame)(&self.view, surface.width, surface.height)
-        };
-        let mut frame = match painted {
-            Ok(frame) => frame,
-            Err(error) => {
-                self.buffers.release_acquired(&slot);
-                return Err(LockError::Paint(error));
+            match (self.frame)(&self.view, surface.width, surface.height) {
+                Ok(frame) => {
+                    owned = frame;
+                    (owned.width, owned.height, owned.pixels.as_slice())
+                }
+                Err(error) => {
+                    self.buffers.release_acquired(&slot);
+                    return Err(LockError::Paint(error));
+                }
             }
         };
-        if frame.width != surface.width || frame.height != surface.height {
+        if width != surface.width || height != surface.height {
             self.buffers.release_acquired(&slot);
             return Err(LockError::Paint(format!(
-                "frame is {}x{} but the surface is {}x{}",
-                frame.width, frame.height, surface.width, surface.height
+                "frame is {width}x{height} but the surface is {}x{}",
+                surface.width, surface.height
             )));
         }
-        // `frame.pixels` is owned here: swapping channels in place avoids a second full-size
-        // RGBA -> ARGB copy on every repaint.
-        rgba_to_wl_argb8888(&mut frame.pixels);
-        if let Err(error) = self.buffers.write(&slot, &frame.pixels) {
+        // The RGBA -> ARGB channel swap happens inside `write`, in the same pass as the copy.
+        if let Err(error) = self.buffers.write(&slot, rgba) {
             self.buffers.release_acquired(&slot);
             return Err(LockError::Protocol(format!("write shm buffer: {error}")));
         }
@@ -305,264 +342,14 @@ impl LockClient {
         surface
             .surface
             .damage_buffer(0, 0, surface.width as i32, surface.height as i32);
+        if saver {
+            // The next saver frame on this surface waits for this callback. The compositor answers
+            // it once the frame is shown, and withholds it while the output is powered off.
+            let callback = surface.surface.frame(qh, ());
+            self.saver_callbacks.push((surface_id, callback));
+        }
         surface.surface.commit();
         Ok(true)
-    }
-}
-
-/// Number of buffers in one shm arena. Two are enough for a steady double-buffered repaint; the
-/// third absorbs a compositor that holds the previous frame while the next is painted. The pool
-/// never grows past this bound, so a slow compositor defers frames instead of leaking buffers.
-const BUFFERS_PER_ARENA: usize = 3;
-/// Distinct output geometries kept before an idle arena is recycled. Monitor hotplug can change
-/// the configured size repeatedly without growing this cache without limit.
-const MAX_BUFFER_ARENAS: usize = 4;
-
-/// A bounded set of recyclable protocol objects. A slot is reserved from `acquire` until the
-/// compositor's `release` event matches its token; a reserved slot is never handed out twice or
-/// overwritten while the compositor may still read it.
-#[derive(Debug)]
-struct SlotRing<T> {
-    tokens: Vec<T>,
-    reserved: Vec<bool>,
-    next: usize,
-}
-
-impl<T: PartialEq> SlotRing<T> {
-    fn new(tokens: Vec<T>) -> Self {
-        let len = tokens.len();
-        Self {
-            tokens,
-            reserved: vec![false; len],
-            next: 0,
-        }
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.tokens.len()
-    }
-
-    #[cfg(test)]
-    fn is_reserved(&self, index: usize) -> bool {
-        self.reserved[index]
-    }
-
-    /// Reserves the next free slot. `None` means every slot is still held by the compositor.
-    fn acquire(&mut self) -> Option<usize> {
-        let len = self.reserved.len();
-        if len == 0 || self.reserved.iter().all(|&held| held) {
-            return None;
-        }
-        for step in 0..len {
-            let index = (self.next + step) % len;
-            if !self.reserved[index] {
-                self.reserved[index] = true;
-                self.next = (index + 1) % len;
-                return Some(index);
-            }
-        }
-        None
-    }
-
-    /// Frees the slot whose token matches. Unknown tokens and releases of an already free slot are
-    /// ignored. The token is the only identity, so a compliant compositor sends one release per
-    /// attach; a duplicate sent after the slot was re-acquired cannot be told apart.
-    fn release(&mut self, token: &T) -> bool {
-        match self.tokens.iter().position(|held| held == token) {
-            Some(index) if self.reserved[index] => {
-                self.reserved[index] = false;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Frees a reserved slot when a write failed before the frame was committed.
-    fn release_index(&mut self, index: usize) -> bool {
-        if index < self.reserved.len() && self.reserved[index] {
-            self.reserved[index] = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn all_free(&self) -> bool {
-        self.reserved.iter().all(|&held| !held)
-    }
-}
-
-/// One private shm file, one pool, and a fixed ring of buffers into disjoint offsets of it.
-struct BufferArena {
-    width: u32,
-    height: u32,
-    bytes_per_buffer: usize,
-    file: std::fs::File,
-    pool: WlShmPool,
-    buffers: Vec<WlBuffer>,
-    slots: SlotRing<ObjectId>,
-}
-
-impl BufferArena {
-    /// Releases the protocol objects and the shm mapping. Called only when every slot is free.
-    fn destroy(&self) {
-        for buffer in &self.buffers {
-            buffer.destroy();
-        }
-        self.pool.destroy();
-    }
-}
-
-pub(crate) struct AcquiredSlot {
-    arena: usize,
-    index: usize,
-    pub(crate) buffer: WlBuffer,
-}
-
-#[derive(Default)]
-pub(crate) struct BufferCache {
-    arenas: Vec<BufferArena>,
-    /// A repaint was skipped because every buffer was busy; a release must retry it.
-    deferred: bool,
-}
-
-impl BufferCache {
-    /// Reserves a buffer for `width` x `height`, reusing an existing arena for that geometry. At
-    /// the arena cap only a fully released arena is recycled; if nothing can be freed the frame
-    /// is deferred. The cache never grows past `MAX_BUFFER_ARENAS` * `BUFFERS_PER_ARENA`.
-    pub(crate) fn acquire<D>(
-        &mut self,
-        shm: &WlShm,
-        qh: &QueueHandle<D>,
-        width: u32,
-        height: u32,
-    ) -> Result<Option<AcquiredSlot>, LockError>
-    where
-        D: Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
-    {
-        let mut arena = self
-            .arenas
-            .iter()
-            .position(|entry| entry.width == width && entry.height == height);
-        if arena.is_none() {
-            if self.arenas.len() < MAX_BUFFER_ARENAS {
-                self.arenas.push(Self::new_arena(shm, qh, width, height)?);
-                arena = Some(self.arenas.len() - 1);
-            } else if let Some(index) = self.arenas.iter().position(|entry| entry.slots.all_free())
-            {
-                // Only a fully released arena may be destroyed; its buffers no longer back a
-                // committed frame and no late release event can arrive for them.
-                // Build the replacement first: if it fails, the old arena stays intact and
-                // registered instead of a destroyed one that a later lookup could still match.
-                let fresh = Self::new_arena(shm, qh, width, height)?;
-                self.arenas[index].destroy();
-                self.arenas[index] = fresh;
-                arena = Some(index);
-            }
-        }
-        let Some(index) = arena else {
-            self.deferred = true;
-            return Ok(None);
-        };
-        let entry = &mut self.arenas[index];
-        if let Some(slot) = entry.slots.acquire() {
-            return Ok(Some(AcquiredSlot {
-                arena: index,
-                index: slot,
-                buffer: entry.buffers[slot].clone(),
-            }));
-        }
-        self.deferred = true;
-        Ok(None)
-    }
-
-    fn new_arena<D>(
-        shm: &WlShm,
-        qh: &QueueHandle<D>,
-        width: u32,
-        height: u32,
-    ) -> Result<BufferArena, LockError>
-    where
-        D: Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
-    {
-        let stride = width
-            .checked_mul(4)
-            .ok_or_else(|| LockError::Paint("surface stride overflow".to_string()))?;
-        let per_buffer = usize::try_from(stride)
-            .ok()
-            .and_then(|stride| stride.checked_mul(height as usize))
-            .ok_or_else(|| LockError::Paint("surface buffer size overflow".to_string()))?;
-        let total = per_buffer
-            .checked_mul(BUFFERS_PER_ARENA)
-            .ok_or_else(|| LockError::Paint("shm pool size overflow".to_string()))?;
-        if stride > i32::MAX as u32 || total > i32::MAX as usize {
-            return Err(LockError::Paint("shm pool too large".to_string()));
-        }
-        let file = shm_file(total).map_err(|error| LockError::Protocol(error.to_string()))?;
-        let pool = shm.create_pool(file.as_fd(), total as i32, qh, ());
-        let mut buffers = Vec::with_capacity(BUFFERS_PER_ARENA);
-        let mut tokens = Vec::with_capacity(BUFFERS_PER_ARENA);
-        for index in 0..BUFFERS_PER_ARENA {
-            let buffer = pool.create_buffer(
-                (index * per_buffer) as i32,
-                width as i32,
-                height as i32,
-                stride as i32,
-                // `Argb8888` is little-endian B, G, R, A; `present` converts the painter's RGBA
-                // in place. Unlike `Abgr8888`, every compositor must offer this format.
-                Format::Argb8888,
-                qh,
-                (),
-            );
-            tokens.push(buffer.id());
-            buffers.push(buffer);
-        }
-        Ok(BufferArena {
-            width,
-            height,
-            bytes_per_buffer: per_buffer,
-            file,
-            pool,
-            buffers,
-            slots: SlotRing::new(tokens),
-        })
-    }
-
-    /// Writes converted ARGB8888 bytes into the reserved slot before the surface commits.
-    pub(crate) fn write(&mut self, slot: &AcquiredSlot, pixels: &[u8]) -> std::io::Result<()> {
-        use std::os::unix::fs::FileExt;
-        let arena = &self.arenas[slot.arena];
-        if pixels.len() != arena.bytes_per_buffer {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "shm frame size mismatch",
-            ));
-        }
-        let mut offset = (slot.index * arena.bytes_per_buffer) as u64;
-        let mut rest = pixels;
-        while !rest.is_empty() {
-            let written = arena.file.write_at(rest, offset)?;
-            if written == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "short shm write",
-                ));
-            }
-            offset += written as u64;
-            rest = &rest[written..];
-        }
-        Ok(())
-    }
-
-    pub(crate) fn release_acquired(&mut self, slot: &AcquiredSlot) {
-        self.arenas[slot.arena].slots.release_index(slot.index);
-    }
-
-    /// Handles `wl_buffer.release`: returns true when a reserved slot became free.
-    pub(crate) fn release(&mut self, buffer: &WlBuffer) -> bool {
-        let id = buffer.id();
-        self.arenas.iter_mut().any(|arena| arena.slots.release(&id))
     }
 }
 
@@ -576,40 +363,25 @@ fn minute_changed(shown: Option<(u8, u8)>, now: Option<crate::native_time::Local
     clock_minute(now) != shown
 }
 
-/// Reorders the painter's straight `R, G, B, A` bytes in place into the `B, G, R, A` bytes of
-/// `wl_shm` `Argb8888`. Writing them unchanged swaps red and blue on screen. The frame Vec is
-/// owned by `present`, so no second full-size copy is needed for the channel swap.
-pub(crate) fn rgba_to_wl_argb8888(pixels: &mut [u8]) {
-    for px in pixels.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
-    }
-}
-
-/// A private, unlinked file for one shm buffer.
-fn shm_file(len: usize) -> std::io::Result<std::fs::File> {
-    let mut path = std::env::temp_dir();
-    path.push(format!(
-        "flamewm-lock-shm-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    file.set_len(len as u64)?;
-    // Unlink immediately: the descriptor keeps it alive and nothing leaks on a crash.
-    let _ = std::fs::remove_file(&path);
-    Ok(file)
-}
-
 /// Whether a global announced by the registry needs a lock surface of its own. Only an output
 /// that appears after the lock was requested, while it is still live, is covered here: outputs
 /// present at `lock` time get their surfaces there. Precedent: ext-session-lock-v1 leaves the
 /// per-output surface to the client, and Vela's `lock/main.cpp` covers every active output.
 pub(crate) fn covers_late_output(interface: &str, lock_requested: bool, finished: bool) -> bool {
     interface == "wl_output" && lock_requested && !finished
+}
+
+/// Removes the output bound under registry `name`, returning it when this lock tracked it.
+fn take_output<T>(outputs: &mut Vec<(u32, T)>, name: u32) -> Option<T> {
+    let index = outputs.iter().position(|(bound, _)| *bound == name)?;
+    Some(outputs.swap_remove(index).1)
+}
+
+/// Destroys a lock surface and its `wl_surface`. The role object goes first, as the protocol
+/// expects: the compositor drops the surface's role before the surface itself is destroyed.
+fn destroy_lock_surface(surface: &WlSurface, lock_surface: &ExtSessionLockSurfaceV1) {
+    lock_surface.destroy();
+    surface.destroy();
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for LockClient {
@@ -621,26 +393,31 @@ impl Dispatch<WlRegistry, GlobalListContents> for LockClient {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        // Outputs present at `lock` time were read from the list there. A hotplugged output gets
-        // its lock surface here, or it would stay blank with no password prompt.
-        let RegistryEvent::Global {
-            name,
-            interface,
-            version,
-        } = event
-        else {
-            return;
-        };
-        if !covers_late_output(&interface, state.lock.is_some(), state.finished) {
-            return;
+        match event {
+            // Outputs present at `lock` time were read from the list there. A hotplugged output gets
+            // its lock surface here, or it would stay blank with no password prompt.
+            RegistryEvent::Global {
+                name,
+                interface,
+                version,
+            } => {
+                if !covers_late_output(&interface, state.lock.is_some(), state.finished) {
+                    return;
+                }
+                let (Some(compositor), Some(lock)) = (state.compositor.clone(), state.lock.clone())
+                else {
+                    return;
+                };
+                let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
+                let surface = compositor.create_surface(qh, ());
+                let lock_surface = lock.get_lock_surface(&surface, &output, qh, ());
+                state.outputs.push((name, output.clone()));
+                state.pending.push((surface, lock_surface, output));
+            }
+            // An unplugged output takes its lock surface with it; the lock itself stays held.
+            RegistryEvent::GlobalRemove { name } => state.remove_output(name),
+            _ => {}
         }
-        let (Some(compositor), Some(lock)) = (state.compositor.clone(), state.lock.clone()) else {
-            return;
-        };
-        let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
-        let surface = compositor.create_surface(qh, ());
-        let lock_surface = lock.get_lock_surface(&surface, &output, qh, ());
-        state.pending.push((surface, lock_surface, output));
     }
 }
 
@@ -725,6 +502,26 @@ impl Dispatch<WlBuffer, ()> for LockClient {
     }
 }
 
+impl Dispatch<WlCallback, ()> for LockClient {
+    fn event(
+        state: &mut Self,
+        callback: &WlCallback,
+        event: CallbackEvent,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // `done` releases the surface that asked for it. The compositor destroys the callback after
+        // it, and a callback the saver has already forgotten matches nothing and is ignored.
+        if let CallbackEvent::Done { .. } = event {
+            let id = callback.id();
+            state
+                .saver_callbacks
+                .retain(|(_, pending)| pending.id() != id);
+        }
+    }
+}
+
 impl Dispatch<ExtSessionLockManagerV1, ()> for LockClient {
     fn event(
         _: &mut Self,
@@ -744,14 +541,11 @@ impl Dispatch<ExtSessionLockV1, ()> for LockClient {
         event: LockEvent,
         (): &(),
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
         match event {
             LockEvent::Locked => {
                 eprintln!("flamewm-lock: session locked; painting lock surfaces");
-                // The seat may have advertised its keyboard before the lock confirmed; bind then
-                // so no keystroke is lost.
-                state.ensure_keyboard(qh);
                 state.locked = true;
             }
             LockEvent::Finished => state.finished = true,
@@ -777,6 +571,26 @@ impl Dispatch<ExtSessionLockSurfaceV1, ()> for LockClient {
         else {
             return;
         };
+        // A surface retired by an unplugged output is already destroyed. Acking it would be a
+        // protocol error, and a configure that raced the unplug must not end the lock.
+        let known = state
+            .pending
+            .iter()
+            .any(|(_, lock_surface, _)| lock_surface == surface)
+            || state
+                .configured
+                .iter()
+                .any(|configured| &configured.lock_surface == surface);
+        if !known {
+            return;
+        }
+        // The spec sets no meaning for a zero size, and an empty buffer cannot be shown. Leaving this
+        // configure unacked keeps the last acked size the one last painted, so a later repaint never
+        // commits a size the compositor has not acked; the next non-zero configure paints as usual.
+        if !paintable(width, height) {
+            eprintln!("flamewm-lock: ignoring a {width}x{height} lock surface configure");
+            return;
+        }
         surface.ack_configure(serial);
         // Find the surface this configure belongs to and paint it.
         let Some(index) = state
@@ -784,12 +598,14 @@ impl Dispatch<ExtSessionLockSurfaceV1, ()> for LockClient {
             .iter()
             .position(|(_, lock_surface, _)| lock_surface == surface)
         else {
+            state.reconfigure(surface, width, height, qh);
             return;
         };
-        let (wl_surface, lock_surface, _output) = state.pending.remove(index);
+        let (wl_surface, lock_surface, output) = state.pending.remove(index);
         let configured = ConfiguredSurface {
             surface: wl_surface,
             lock_surface,
+            output,
             width,
             height,
         };
@@ -957,22 +773,29 @@ impl Dispatch<WlSeat, ()> for LockClient {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let SeatEvent::Capabilities { capabilities } = event {
-            let WEnum::Value(capabilities) = capabilities else {
-                return;
-            };
-            if capabilities.contains(wayland_client::protocol::wl_seat::Capability::Pointer)
-                && state.pointer.is_none()
-            {
-                state.pointer = Some(seat.get_pointer(qh, ()));
-            }
-            // The seat may advertise a keyboard later than the initial bind.
-            if crate::seat::advertises_keyboard(std::slice::from_ref(&capabilities))
-                && !state.input.has_keyboard()
-            {
-                let keyboard = seat.get_keyboard(qh, ());
-                state.input.keyboard = Some(keyboard);
-            }
+        let SeatEvent::Capabilities { capabilities } = event else {
+            return;
+        };
+        let WEnum::Value(capabilities) = capabilities else {
+            return;
+        };
+        // Each capability is acquired when the seat advertises it and released when it withdraws it,
+        // so a replugged keyboard or mouse gets a fresh object and no stale one stays held.
+        match capability_change(
+            capabilities.contains(wayland_client::protocol::wl_seat::Capability::Pointer),
+            state.pointer.is_some(),
+        ) {
+            CapabilityChange::Acquire => state.pointer = Some(seat.get_pointer(qh, ())),
+            CapabilityChange::Release => state.release_pointer(),
+            CapabilityChange::Keep => {}
+        }
+        match capability_change(
+            advertises_keyboard(capabilities),
+            state.input.has_keyboard(),
+        ) {
+            CapabilityChange::Acquire => state.input.keyboard = Some(seat.get_keyboard(qh, ())),
+            CapabilityChange::Release => state.release_keyboard(),
+            CapabilityChange::Keep => {}
         }
     }
 }
@@ -980,12 +803,22 @@ impl Dispatch<WlSeat, ()> for LockClient {
 impl Dispatch<WlKeyboard, ()> for LockClient {
     fn event(
         state: &mut Self,
-        _: &WlKeyboard,
+        keyboard: &WlKeyboard,
         event: wayland_client::protocol::wl_keyboard::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // Only the keyboard the lock holds may feed the password. A released keyboard can still
+        // deliver events on a seat older than version 3, which has no release request to stop them.
+        if !state
+            .input
+            .keyboard
+            .as_ref()
+            .is_some_and(|held| held.id() == keyboard.id())
+        {
+            return;
+        }
         // Consume the first press that wakes the saver; it must never enter the password.
         if matches!(
             event,
@@ -997,31 +830,42 @@ impl Dispatch<WlKeyboard, ()> for LockClient {
         {
             return;
         }
-        // Collect the keys first: the handler needs `&mut self` for repaint and submit.
+        // Collect the keys first: the handler needs `&mut self` for repaint and submit. The keys are
+        // typed password text, so the batch is wiped after use and `push_key` wipes any grown block.
         let mut keys = Vec::new();
         let caps_before = state.input.caps_lock();
-        state.input.handle(event, |key| keys.push(key));
+        state.input.handle(event, |key| push_key(&mut keys, key));
         // A Caps Lock toggle changes the status hint, so the next turn must repaint.
         state.dirty |= state.input.caps_lock() != caps_before;
         if keys.is_empty() {
             return;
         }
-        for key in keys {
+        for &key in &keys {
             state.apply_key(key);
         }
+        wipe_keys(&mut keys);
     }
 }
 
 impl Dispatch<wayland_client::protocol::wl_pointer::WlPointer, ()> for LockClient {
     fn event(
         state: &mut Self,
-        _: &wayland_client::protocol::wl_pointer::WlPointer,
+        pointer: &wayland_client::protocol::wl_pointer::WlPointer,
         event: wayland_client::protocol::wl_pointer::Event,
         (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         use wayland_client::protocol::wl_pointer::Event;
+        // Only the pointer the lock holds may wake the saver. A released pointer can still deliver
+        // events on a seat older than version 3, which has no release request to stop them.
+        if !state
+            .pointer
+            .as_ref()
+            .is_some_and(|held| held.id() == pointer.id())
+        {
+            return;
+        }
         if matches!(
             event,
             Event::Motion { .. } | Event::Button { .. } | Event::Axis { .. }
@@ -1037,6 +881,8 @@ impl LockClient {
         self.last_activity = now;
         if self.saver_next_frame.take().is_some() {
             self.saver_frames.clear();
+            // The prompt draws at once and never waits on these; a later saver starts a new chain.
+            self.saver_callbacks.clear();
             self.dirty = true;
             true
         } else {
@@ -1051,14 +897,20 @@ impl LockClient {
         })
     }
 
+    /// Marks a saver frame due once the cadence floor has passed and some lock surface is free of
+    /// callbacks. The floor only caps the rate; the compositor's `done` paces the frames.
     fn advance_saver(&mut self, now: Instant) {
-        if self.saver_next_frame.is_some_and(|next| now >= next) {
+        if let Some(next) = self.saver_next_frame
+            && now >= next
+            && self.saver_surface_free()
+        {
             let pixels = self
                 .configured
                 .iter()
                 .map(|s| u64::from(s.width) * u64::from(s.height))
                 .sum();
-            self.saver_next_frame = Some(now + crate::ribbons::frame_interval(pixels));
+            let interval = crate::ribbons::frame_interval(pixels);
+            self.saver_next_frame = Some(next_saver_frame(next, now, interval));
             self.dirty = true;
         } else if self.saver_next_frame.is_none()
             && self.saver_deadline().is_some_and(|at| now >= at)
@@ -1068,25 +920,58 @@ impl LockClient {
         }
     }
 
-    fn wait_duration(&self, now: Instant) -> Option<Duration> {
-        [
-            wait_for(self.outcomes.is_some()),
-            self.saver_next_frame
-                .or_else(|| self.saver_deadline())
-                .map(|at| at.saturating_duration_since(now)),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+    /// Whether some lock surface has no saver frame callback outstanding.
+    fn saver_surface_free(&self) -> bool {
+        self.configured.iter().any(|surface| {
+            let id = surface.surface.id();
+            !self
+                .saver_callbacks
+                .iter()
+                .any(|(pending, _)| *pending == id)
+        })
     }
 
-    /// Binds the keyboard once the seat advertises one and it is not bound yet.
-    fn ensure_keyboard(&mut self, qh: &QueueHandle<Self>) {
-        if self.input.has_keyboard() {
-            return;
+    /// How long the loop may sleep for the saver. While every surface waits on a callback, its
+    /// `done` wakes the loop, so the saver arms no timer of its own.
+    fn saver_wait(&self, now: Instant) -> Option<Duration> {
+        match self.saver_next_frame {
+            Some(next) => self
+                .saver_surface_free()
+                .then(|| next.saturating_duration_since(now)),
+            None => self
+                .saver_deadline()
+                .map(|at| at.saturating_duration_since(now)),
         }
-        if let Some(seat) = self.seat.clone() {
-            self.input.keyboard = Some(seat.get_keyboard(qh, ()));
+    }
+
+    fn wait_duration(&self, now: Instant) -> Option<Duration> {
+        [wait_for(self.outcomes.is_some()), self.saver_wait(now)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Releases the keyboard the seat withdrew. The password typed so far stays in the lock state.
+    /// Caps Lock is cleared with the decoder, so the status hint must repaint when it was on.
+    fn release_keyboard(&mut self) {
+        let caps_before = self.input.caps_lock();
+        if let Some(keyboard) = self.input.drop_keyboard()
+            && keyboard.version() >= 3
+        {
+            keyboard.release();
+        }
+        if caps_before {
+            self.dirty = true;
+        }
+    }
+
+    /// Releases the pointer the seat withdrew. Clearing the field is what lets a replugged mouse get
+    /// a new object; the protocol release is sent where the seat version supports it.
+    fn release_pointer(&mut self) {
+        if let Some(pointer) = self.pointer.take()
+            && pointer.version() >= 3
+        {
+            pointer.release();
         }
     }
 
@@ -1207,9 +1092,74 @@ impl LockClient {
         for surface in surfaces {
             self.configured.push(surface);
         }
-        // Skipping a frame is not a paint: keep the dirty flag so a release retries it.
-        if self.buffers.deferred {
-            self.dirty = true;
+        // A deferred frame is retried by the buffer release that frees a slot
+        // (`Dispatch<WlBuffer>`), so no dirty flag is re-armed here. Re-arming it would repaint
+        // twice per loop turn with no buffer to paint into.
+    }
+
+    /// Repaints a configured surface the compositor resized. The next commit must match the size
+    /// just acked, or the compositor raises `dimensions_mismatch`, so this paints at once. The old
+    /// size's frame callback is dropped with it: the new frame must not wait on it.
+    fn reconfigure(
+        &mut self,
+        lock_surface: &ExtSessionLockSurfaceV1,
+        width: u32,
+        height: u32,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(index) = self
+            .configured
+            .iter()
+            .position(|configured| &configured.lock_surface == lock_surface)
+        else {
+            return;
+        };
+        let mut surface = self.configured.remove(index);
+        surface.width = width;
+        surface.height = height;
+        let id = surface.surface.id();
+        self.saver_callbacks.retain(|(pending, _)| *pending != id);
+        let painted = self.present(&surface, qh);
+        self.configured.insert(index, surface);
+        if let Err(error) = painted {
+            eprintln!("flamewm-lock: {error}");
+            self.finished = true;
+        }
+    }
+
+    /// Retires the lock surfaces on an output that was unplugged. The lock stays held and every
+    /// other output keeps its surface; with no outputs left the lock simply covers nothing until
+    /// one is plugged in and `covers_late_output` gives it a surface.
+    fn remove_output(&mut self, name: u32) {
+        let Some(output) = take_output(&mut self.outputs, name) else {
+            return;
+        };
+        let (gone_pending, kept_pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|(_, _, bound)| *bound == output);
+        self.pending = kept_pending;
+        let (gone_configured, kept_configured): (Vec<ConfiguredSurface>, Vec<ConfiguredSurface>) =
+            std::mem::take(&mut self.configured)
+                .into_iter()
+                .partition(|configured| configured.output == output);
+        self.configured = kept_configured;
+
+        let retired = gone_pending
+            .into_iter()
+            .map(|(surface, lock_surface, _)| (surface, lock_surface))
+            .chain(
+                gone_configured
+                    .into_iter()
+                    .map(|configured| (configured.surface, configured.lock_surface)),
+            );
+        for (surface, lock_surface) in retired {
+            destroy_lock_surface(&surface, &lock_surface);
+            let id = surface.id();
+            self.saver_callbacks.retain(|(held, _)| *held != id);
+        }
+        // The protocol asks for `release` once the output is gone (version 3 and later).
+        if output.version() >= 3 {
+            output.release();
         }
     }
 
@@ -1221,6 +1171,17 @@ impl LockClient {
             lock.unlock_and_destroy();
         }
         self.locked = false;
+    }
+}
+
+/// Next saver cadence floor on a fixed grid. While a frame is on time (less than one interval after
+/// `next`) the grid advances by one interval; a stall of a whole interval or more restarts it at
+/// `now`, so the saver never bursts frames to catch up.
+fn next_saver_frame(next: Instant, now: Instant, interval: Duration) -> Instant {
+    if now.saturating_duration_since(next) < interval {
+        next + interval
+    } else {
+        now + interval
     }
 }
 
@@ -1311,48 +1272,26 @@ mod tests {
     }
 
     #[test]
-    fn painter_rgba_bytes_become_wayland_argb8888_bytes() {
-        let mut rgba = [10_u8, 20, 30, 255, 1, 2, 3, 4];
-        super::rgba_to_wl_argb8888(&mut rgba);
-        assert_eq!(rgba, [30, 20, 10, 255, 3, 2, 1, 4]);
-    }
-
-    #[test]
-    fn the_slot_ring_never_hands_out_a_busy_buffer() {
-        let mut ring = super::SlotRing::new([10_u32, 11, 12].to_vec());
-        assert_eq!(ring.len(), 3);
-        assert_eq!(ring.acquire(), Some(0));
-        assert_eq!(ring.acquire(), Some(1));
-        assert_eq!(ring.acquire(), Some(2));
+    fn saver_cadence_grid_advances_on_time_and_never_bursts_after_a_stall() {
+        use super::{Duration, Instant, next_saver_frame};
+        let interval = Duration::from_millis(16);
+        let start = Instant::now();
         assert_eq!(
-            ring.acquire(),
-            None,
-            "a bounded ring cannot grow while the compositor holds every buffer"
+            next_saver_frame(start, start + Duration::from_millis(1), interval),
+            start + interval,
+            "an on-time frame advances the grid by one interval"
         );
-        assert_eq!(ring.len(), 3, "the bound holds across failed acquisitions");
-        assert!(!ring.release(&99), "an unknown release is ignored");
-        assert!(ring.release(&11), "release matches the protocol token");
-        assert_eq!(ring.acquire(), Some(1), "the released slot is reused");
-        assert!(ring.release(&11));
-        assert!(
-            !ring.release(&11),
-            "a release of an already free slot is ignored"
+        assert_eq!(
+            next_saver_frame(start, start + Duration::from_millis(15), interval),
+            start + interval,
+            "a frame late by less than an interval stays on the grid"
         );
-        assert!(!ring.is_reserved(1));
-    }
-
-    #[test]
-    fn only_a_fully_released_arena_can_be_recycled() {
-        let mut ring = super::SlotRing::new([1_u32, 2].to_vec());
-        assert!(ring.all_free());
-        let first = ring.acquire().expect("first slot");
-        let second = ring.acquire().expect("second slot");
-        assert!(!ring.all_free());
-        assert!(ring.release_index(first));
-        assert!(!ring.all_free(), "one free slot among reserved is not idle");
-        assert!(!ring.release_index(first), "freeing twice has no effect");
-        assert!(ring.release_index(second));
-        assert!(ring.all_free());
+        let stalled = start + Duration::from_secs(10);
+        assert_eq!(
+            next_saver_frame(start, stalled, interval),
+            stalled + interval,
+            "a stall restarts the grid from now, with no catch-up burst"
+        );
     }
 
     #[test]
@@ -1519,5 +1458,22 @@ mod tests {
         );
         assert_eq!(client.state.status(), Status::Unavailable);
         assert!(client.dirty, "the unavailable status must be repainted");
+    }
+
+    #[test]
+    fn an_unplugged_output_is_taken_once_and_the_others_stay_tracked() {
+        let mut outputs = vec![(3_u32, "left"), (7, "right")];
+        assert_eq!(take_output(&mut outputs, 7), Some("right"));
+        assert_eq!(take_output(&mut outputs, 7), None, "a name is taken once");
+        assert_eq!(outputs, vec![(3, "left")]);
+    }
+
+    #[test]
+    fn removing_an_output_this_lock_never_tracked_changes_nothing() {
+        let mut client = client();
+        client.locked = true;
+        client.remove_output(42);
+        assert!(client.locked && !client.finished && !client.unlock);
+        assert!(client.pending.is_empty() && client.configured.is_empty());
     }
 }

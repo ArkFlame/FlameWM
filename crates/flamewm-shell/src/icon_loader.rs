@@ -8,25 +8,47 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use flamewm_integrations_linux::icon_service::ThemeRebuilder;
 use flamewm_integrations_linux::icons::{IconResolver, IconSize, Rgb8Raster};
 
-/// Swaps in a rebuilt lookup index when the theme directories changed and
-/// notifies the resolver's generation-keyed caches. Returns true on swap.
-/// The watch check and any full rebuild run on `rebuilder`'s thread: this
-/// call only queues a check (if none is in flight) and applies a finished
-/// result, so the loader worker never blocks on index build I/O.
+/// Installs a rebuilt lookup index that the rebuild thread published, and notifies the resolver's
+/// generation-keyed caches. Only a newer snapshot is taken, so a result built before a theme change
+/// cannot undo that change. Returns true on swap. Never blocks: the build ran on the rebuild thread.
+fn apply_ready_index(
+    resolver: &mut IconResolver,
+    rebuilder: &ThemeRebuilder,
+    epoch: &AtomicU64,
+    wake: &mut UnixStream,
+) -> bool {
+    let Some(next) = rebuilder.take() else {
+        return false;
+    };
+    if next.generation <= resolver.shared_index().generation {
+        return false;
+    }
+    resolver.set_shared_index(next);
+    // Adopted from the index, the canonical generation, so one number feeds both the resolver
+    // caches and the worker→main snapshot.
+    let generation = resolver.theme_generation();
+    resolver.notify_theme_changed(generation);
+    // Release pairs with the Acquire in `observe_index_change`. The wake tells the main thread.
+    epoch.store(generation, Ordering::Release);
+    let _ = wake.write_all(&[1]);
+    true
+}
+
+/// Test helper: queues a watch check, then takes a finished result if one is ready. The worker
+/// applies results through [`apply_ready_index`] instead.
+#[cfg(test)]
 fn refresh_icon_index(resolver: &mut IconResolver, rebuilder: &ThemeRebuilder) -> bool {
     rebuilder.request(resolver.shared_index().clone());
     let Some(next) = rebuilder.take() else {
         return false;
     };
     resolver.set_shared_index(next);
-    // Adopted from the index, the canonical generation, so one number feeds
-    // both the resolver caches and the worker→main snapshot below.
     let generation = resolver.theme_generation();
     resolver.notify_theme_changed(generation);
     true
@@ -149,12 +171,6 @@ const RETRY_CAP: usize = 64;
 /// variants at once; the cap only bites if worker replies stall, and bounds both the per-target
 /// `Vec` and the worker queue a repeated reprojection of an over-cap key could otherwise feed.
 const PENDING_PER_TARGET_CAP: usize = 32;
-/// Idle watch cadence. While the loader worker lives it re-checks the icon theme watch this often
-/// even with no request: a warm cache would otherwise check only on the next request, and an
-/// external theme file change under an unchanged icon name would go unseen until a miss. The
-/// check is a few stats plus mtime compares on the rebuilder thread, so 5s is cheap.
-const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconTarget {
     StartSlot(u8),
@@ -203,6 +219,19 @@ pub struct IconResult {
 pub enum WorkerMsg {
     Icon(IconRequest),
     Theme(String),
+    /// The rebuild thread published an index. The worker applies it on receipt.
+    IndexReady,
+}
+
+/// Sender the rebuild hook uses for [`WorkerMsg::IndexReady`]. Emptied by [`IconLoader`]'s drop.
+type IndexNotifier = Arc<Mutex<Option<SyncSender<WorkerMsg>>>>;
+
+/// Drops the hook's sender, so the worker's queue disconnects once the loader's own sender is gone
+/// too. The hook lives on the rebuild thread, which the worker joins, so it would otherwise keep
+/// the worker's `recv` open forever. Never blocks and cannot lose a message on a full queue.
+fn release_index_notifier(slot: &IndexNotifier) {
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    drop(guard.take());
 }
 
 /// Pending icon keys grouped by target. A visible slot reprojects often and re-requests the same
@@ -290,6 +319,7 @@ impl PendingSet {
 
 pub struct IconLoader {
     req_tx: SyncSender<WorkerMsg>,
+    index_notifier: IndexNotifier,
     res_rx: Receiver<IconResult>,
     wake_reader: UnixStream,
     /// Request-invalidation epoch, not the theme generation: bumped on a theme
@@ -327,6 +357,15 @@ pub struct IconLoader {
     seen_index_epoch: u64,
 }
 
+impl Drop for IconLoader {
+    fn drop(&mut self) {
+        // Releasing the hook's sender lets the worker's `recv` fail once this loader's `req_tx`
+        // drops with the struct. The worker exits after any job in progress; it is not joined, so
+        // the UI thread never waits on an icon resolve.
+        release_index_notifier(&self.index_notifier);
+    }
+}
+
 impl IconLoader {
     #[must_use]
     pub fn generation(&self) -> u64 {
@@ -361,6 +400,9 @@ impl IconLoader {
     pub fn spawn(packaged_root: std::path::PathBuf, theme: String) -> Option<Self> {
         let (req_tx, req_rx) = sync_channel::<WorkerMsg>(16);
         let initial_theme = theme.clone();
+        // The rebuild hook queues `IndexReady` through this slot; the loader's drop empties it.
+        let index_notifier: IndexNotifier = Arc::new(Mutex::new(Some(req_tx.clone())));
+        let hook_notifier = Arc::clone(&index_notifier);
         let (res_tx, res_rx) = sync_channel::<IconResult>(16);
         let (wake_reader, mut wake_writer) = UnixStream::pair().ok()?;
         wake_reader.set_nonblocking(true).ok()?;
@@ -379,76 +421,54 @@ impl IconLoader {
                     let mut packaged_root = packaged_root;
                     let mut theme_name = initial_theme;
                     let mut resolver: Option<IconResolver> = None;
-                    let rebuilder = ThemeRebuilder::new();
-                    // Last time a watch check was queued from this loop. A request burst must not
-                    // queue one check per icon: `needs_rebuild` is throttled to 5s anyway, so the
-                    // extra jobs only take its mutex and return `None`. The idle timeout below
-                    // still checks once per `WATCH_INTERVAL`, so external theme updates are seen.
-                    let mut last_index_check: Option<std::time::Instant> = None;
-                    // Bounded idle wait instead of a blocking `recv`: every `WATCH_INTERVAL`
-                    // without a message re-checks the theme watch, so a warm cache (no request)
-                    // still notices an external theme file change. This arms once per idle wait,
-                    // never storms (the wake byte is written only on an actual index swap), and
-                    // disarms when the loader drops its sender (`Disconnected`), so no shutdown
-                    // flag or second thread is needed. A request also refreshes first, below,
-                    // at most once per `WATCH_INTERVAL`.
-                    loop {
-                        let msg = match req_rx.recv_timeout(WATCH_INTERVAL) {
-                            Ok(msg) => msg,
-                            Err(RecvTimeoutError::Timeout) => {
-                                // Nested form (no let-chain): flamewm-shell is edition 2021.
-                                if let Some(resolver) = resolver.as_mut() {
-                                    last_index_check = Some(std::time::Instant::now());
-                                    if refresh_icon_index(resolver, &rebuilder) {
-                                        // Same swap contract as the request path: publish the
-                                        // canonical generation before the main thread can observe
-                                        // it, then wake its tick.
-                                        worker_epoch.store(
-                                            resolver.shared_index().generation,
-                                            Ordering::Release,
-                                        );
-                                        let _ = wake_writer.write_all(&[1]);
-                                    }
-                                }
-                                continue;
+                    // Index changes are watched by the rebuild thread (inotify, with a stat fallback)
+                    // and come back as `IndexReady` messages through the hook. Nothing here runs on
+                    // a timer: the worker sleeps in `recv` until work or a published index arrives.
+                    let rebuilder = ThemeRebuilder::with_notify(
+                        None,
+                        Some(Box::new(move || {
+                            let slot = hook_notifier.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let Some(tx) = slot.as_ref() {
+                                let _ = tx.try_send(WorkerMsg::IndexReady);
                             }
-                            Err(RecvTimeoutError::Disconnected) => break,
-                        };
+                        })),
+                    );
+                    while let Ok(msg) = req_rx.recv() {
+                        if let Some(resolver) = resolver.as_mut() {
+                            apply_ready_index(
+                                resolver,
+                                &rebuilder,
+                                &worker_epoch,
+                                &mut wake_writer,
+                            );
+                        }
                         let req = match msg {
                             WorkerMsg::Icon(req) => req,
                             // Off the UI thread: the index scan runs here.
                             WorkerMsg::Theme(name) => {
                                 match resolver.as_mut() {
                                     Some(resolver) => {
-                                        resolver.set_preferred_theme(Some(&name));
+                                        // A changed theme installs a new index: watch that one.
+                                        if resolver.set_preferred_theme(Some(&name)) {
+                                            rebuilder.adopt(Arc::clone(resolver.shared_index()));
+                                        }
                                     }
                                     None => theme_name = name,
                                 }
                                 continue;
                             }
+                            WorkerMsg::IndexReady => continue,
                         };
                         let resolver = resolver.get_or_insert_with(|| {
-                            IconResolver::from_environment_with_theme(
+                            let created = IconResolver::from_environment_with_theme(
                                 std::mem::take(&mut packaged_root),
                                 0,
                                 Some(&theme_name),
-                            )
+                            );
+                            // Arms the watch on the first index. Later changes arrive as results.
+                            rebuilder.adopt(Arc::clone(created.shared_index()));
+                            created
                         });
-                        // Throttled (5s) mtime check runs off this thread; a finished
-                        // rebuilt index is applied here and advances the resolver's
-                        // theme generation when themes change. Gate the queueing too:
-                        // otherwise every icon request in a burst queues a watch job
-                        // that `needs_rebuild` immediately throttles to a no-op.
-                        if last_index_check.is_none_or(|last| last.elapsed() >= WATCH_INTERVAL) {
-                            last_index_check = Some(std::time::Instant::now());
-                            if refresh_icon_index(resolver, &rebuilder) {
-                                // Release pairs with the Acquire in `observe_index_change`. The
-                                // canonical generation is published before the reply below, so the
-                                // reply's own tick sees the swap.
-                                worker_epoch
-                                    .store(resolver.shared_index().generation, Ordering::Release);
-                            }
-                        }
                         // Generic app miss must never rasterize brand artwork:
                         // no empty-name retry (it resolves to the brand
                         // fallback) and any brand fallback raster is dropped to
@@ -486,6 +506,7 @@ impl IconLoader {
         }
         Some(Self {
             req_tx,
+            index_notifier,
             res_rx,
             wake_reader,
             generation: 1,
@@ -763,6 +784,7 @@ pub(crate) fn test_loader() -> (IconLoader, Receiver<WorkerMsg>) {
     let (wake_reader, _wake_writer) = UnixStream::pair().expect("wake pair");
     let loader = IconLoader {
         req_tx,
+        index_notifier: Arc::new(Mutex::new(None)),
         res_rx,
         wake_reader,
         generation: 1,
@@ -806,6 +828,28 @@ mod tests {
             vec!["XTerm".to_owned(), "xterm".to_owned()]
         );
         assert_eq!(icon_name_candidates("  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn releasing_the_notifier_disconnects_the_worker_queue_without_blocking() {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+        // A full queue: the release must not wait for room, and the queued message still arrives.
+        let (tx, rx) = sync_channel::<WorkerMsg>(1);
+        tx.try_send(WorkerMsg::IndexReady).expect("queue has room");
+        let slot: IndexNotifier = Arc::new(Mutex::new(Some(tx)));
+        // The rebuild hook's clone of the slot outlives the release.
+        let hook_clone = Arc::clone(&slot);
+        release_index_notifier(&slot);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(WorkerMsg::IndexReady)
+        ));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(hook_clone);
     }
 
     #[test]
@@ -1114,6 +1158,7 @@ mod tests {
         let (wake_reader, _w) = UnixStream::pair().expect("wake pair");
         IconLoader {
             req_tx,
+            index_notifier: Arc::new(Mutex::new(None)),
             res_rx,
             wake_reader,
             generation: 1,

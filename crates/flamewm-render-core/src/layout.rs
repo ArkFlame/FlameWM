@@ -308,6 +308,7 @@ impl LayoutEngine {
             measures: Default::default(),
             flex_bases: Vec::new(),
             flex_depth: 0,
+            row_items: Default::default(),
         };
         // Finite popup constraint only; never f32::MAX here.
         let (w, h) = probe.measure_node(node, max_w, max_h);
@@ -432,6 +433,7 @@ impl LayoutEngine {
                 measures: Default::default(),
                 flex_bases: std::mem::take(&mut scratch.flex_bases),
                 flex_depth: std::mem::take(&mut scratch.flex_depth),
+                row_items: Default::default(),
             };
             engine.layout_node(NodePlace {
                 index: document.document.root,
@@ -461,6 +463,7 @@ impl LayoutEngine {
             measures,
             flex_bases: Vec::new(),
             flex_depth: 0,
+            row_items: Default::default(),
         };
         for (index, entry) in boxes.iter().enumerate() {
             let style = document.runtime_style_cow(index as u32, interaction);
@@ -551,6 +554,7 @@ impl LayoutResult {
             measures: Default::default(),
             flex_bases: Vec::new(),
             flex_depth: 0,
+            row_items: Default::default(),
         };
         for &(index, parent) in &plan {
             // A full compute never visits a hidden box or its text, so they keep the default box.
@@ -707,6 +711,7 @@ mod memo_key_tests {
             measures: Default::default(),
             flex_bases: Vec::new(),
             flex_depth: 0,
+            row_items: Default::default(),
         };
         let first = probe.measure_node(0, 100.0, 50.0);
         assert_eq!(probe.measures.borrow().len(), 3);

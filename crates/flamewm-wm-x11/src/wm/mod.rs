@@ -30,7 +30,6 @@ fn log_once(once: &std::sync::Once, message: &str) {
 }
 
 static TRANSITION_SKIP_LOG: std::sync::Once = std::sync::Once::new();
-static DESTROYED_WINDOW_RACE_LOG: std::sync::Once = std::sync::Once::new();
 
 /// Desktop-kind windows never raise: a configure from one is forced to the
 /// bottom of the root stack with no sibling. Other kinds keep their intent.
@@ -56,23 +55,14 @@ fn is_destroyed_window_race(error: &ReplyOrIdError) -> bool {
     matches!(error, ReplyOrIdError::X11Error(x11) if is_destroyed_window_kind(x11.error_kind))
 }
 
-/// Per-turn variant of [`is_destroyed_window_race`] for requests that are not tied to one event.
+/// Per-turn fate for requests that are not tied to one event (repaints, timer ticks). Same policy as
+/// event dispatch: an X protocol error is logged and survived, a lost connection still ends the WM.
+/// The name predates that policy; `is_destroyed_window_race` remains the narrow check for manage and
+/// startup scans, which skip a window rather than continue a step.
 pub(super) fn ignore_destroyed_window_race(
     result: Result<(), ReplyError>,
 ) -> Result<(), ReplyError> {
-    match result {
-        Err(ReplyError::X11Error(x11)) if is_destroyed_window_kind(x11.error_kind) => {
-            log_once(
-                &DESTROYED_WINDOW_RACE_LOG,
-                &format!(
-                    "ignored a request that raced a destroyed window: {:?}",
-                    x11.error_kind
-                ),
-            );
-            Ok(())
-        }
-        other => other,
-    }
+    event_errors::survive_or_propagate("per-turn request", result, event_errors::reply_error_fate)
 }
 
 /// Rect a maximized client returns to on unmaximize, when that is a floating restore.
@@ -601,6 +591,8 @@ pub(crate) struct Wm<'a, C: Connection> {
     switcher_budget: switcher_thumb_provider::CaptureBudget,
     /// DAMAGE objects on the windows the open switcher lists; a repaint refreshes their preview.
     switcher_damage: HashMap<Window, u32>,
+    /// A watched window repainted since the last switcher pump: one republish covers them all.
+    switcher_republish_due: bool,
     /// Alt+Tab previews: captured while the switcher is open, dropped when it closes.
     dock_struts: HashMap<Window, [u32; 12]>,
     /// Mapped override-redirect popups (menus, flyouts). Stack order is desktop < normal <
@@ -615,7 +607,7 @@ pub(crate) struct Wm<'a, C: Connection> {
         Window,
         (
             crate::frame::chrome::ClientEdgesKey,
-            crate::frame::chrome::ClientEdges,
+            Rc<crate::frame::chrome::ClientEdges>,
         ),
     >,
     /// Live skin chrome tokens (settings-derived); changes repaint all frames.
@@ -668,6 +660,7 @@ mod counters;
 mod desktop_mode;
 mod drag_edge;
 mod effects;
+mod event_errors;
 mod event_loop;
 mod events;
 mod focus_guard;

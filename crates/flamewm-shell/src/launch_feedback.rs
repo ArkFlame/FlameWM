@@ -491,6 +491,7 @@ impl LaunchFeedback {
                 initially_visible: false,
                 x: 0,
                 y: 0,
+                identity: None,
             },
         )?;
         self.surface = Some(surface);

@@ -8,8 +8,8 @@ Rules: no behaviour or visual change; at most 6 production edits plus tests. Cit
 ## Result
 | file:line | finding | change | risk |
 | --- | --- | --- | --- |
-| `Cargo.toml:68-73` | Release profile already size-tuned: `lto="fat"`, `codegen-units=1`, `panic="abort"`, `strip="symbols"`; `opt-level=3` is locked by `docs/OPT_LEVEL_PLAN.md`. | None (UNBUILT). | None; changing locked opt-level or LTO/panic/strip would alter behaviour. |
-| `Cargo.toml:75-128` | Resident UI bins already use `s`/`z`; hot render crates stay at 3. | None (UNBUILT). | None. |
+| `Cargo.toml:75-80` | Release profile already size-tuned: `lto="fat"`, `codegen-units=1`, `panic="abort"`, `strip="symbols"`; `opt-level=3` is locked by `docs/OPT_LEVEL_PLAN.md`. | None (UNBUILT). | None; changing locked opt-level or LTO/panic/strip would alter behaviour. |
+| `Cargo.toml:75-130` | Resident UI bins already use `s` (no `z` override); hot render crates stay at 3. | None (UNBUILT). | None. |
 | `docs/swarm/wave13/h07-binary-size-levers.md:8` | Unit result tracking. | Appended `STARTED`, then replaced it with these rows (UNBUILT). | Docs only. |
 | `docs/BINARY_SIZE_LEVERS.md:1` | No findings file existed. | Created audit with `stat`-verified byte sizes, sha256 duplicate table, vendor citation and `wc -l` measurement (UNBUILT). | Docs only. |
 | Duplicates reviewed | Wordmark PNG pair 681,415 B (`3de9b2c...`) is on disk only and contract-retained; icon SVG pair 985 B (`3ff460d...`) embeds in two different binaries; spinner PNG trio 19 B (`0eb2b80...`) is runtime-only; second `.ttf` site is `#[cfg(test)]`. | No dedupe edit applied (UNBUILT). | Dedupe would break a contract, need two owners plus a pixel check, or yield no per-binary size win. |

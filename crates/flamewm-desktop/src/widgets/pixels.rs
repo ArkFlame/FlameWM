@@ -111,9 +111,12 @@ pub(crate) fn analog_face_pixels(size: u32, time: WallTime, hands: Rgb, accent: 
     // Tick and hand endpoints depend only on time and geometry, never on the pixel, so they are
     // resolved once per face instead of once per pixel (60 ticks x sin/cos over the whole face
     // was the dominant cost of a seconds clock).
-    let ring_min = radius * 0.82 - 1.0;
+    // Each tick is a radial capsule: every point on it lies between `inner` and `radius` from the
+    // centre. A pixel whose centre is outside `[near, far]` is at least `half + 0.5` from the tick,
+    // so its coverage is zero and the evaluation is skipped. The 1.5 px margin (instead of 0.5)
+    // keeps the cull conservative under f32 rounding; it never changes a visible pixel.
     #[allow(clippy::type_complexity)]
-    let ticks: Vec<((f32, f32), (f32, f32), f32)> = (0..60)
+    let ticks: Vec<((f32, f32), (f32, f32), f32, f32, f32)> = (0..60)
         .map(|minute| {
             let turn = minute as f32 / 60.0;
             let (inner, half) = if minute % 5 == 0 {
@@ -121,9 +124,20 @@ pub(crate) fn analog_face_pixels(size: u32, time: WallTime, hands: Rgb, accent: 
             } else {
                 (radius * 0.95, minute_half)
             };
-            (point(turn, inner), point(turn, radius), half)
+            (
+                point(turn, inner),
+                point(turn, radius),
+                half,
+                inner - half - 1.5,
+                radius + half + 1.5,
+            )
         })
         .collect();
+    // Pixels at or inside every tick's `near` bound are culled before the tick loop. The gate is
+    // the smallest `near`, so it can never skip a pixel that some tick would still evaluate.
+    let ring_min = ticks
+        .iter()
+        .fold(f32::INFINITY, |min, tick| min.min(tick.3));
     #[allow(clippy::type_complexity)]
     let hands_geom: Vec<(Rgb, (f32, f32), (f32, f32), f32)> = hand_specs
         .iter()
@@ -140,9 +154,12 @@ pub(crate) fn analog_face_pixels(size: u32, time: WallTime, hands: Rgb, accent: 
         for x in 0..size {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
             let pixel = &mut pixels[(y * size + x) as usize];
-            if (px - center).hypot(py - center) >= ring_min {
-                for &(from, to, half) in &ticks {
-                    over(pixel, hands, segment_coverage(px, py, from, to, half));
+            let dist = (px - center).hypot(py - center);
+            if dist >= ring_min {
+                for &(from, to, half, near, far) in &ticks {
+                    if dist > near && dist < far {
+                        over(pixel, hands, segment_coverage(px, py, from, to, half));
+                    }
                 }
             }
             for &(color, from, to, half) in &hands_geom {
@@ -152,17 +169,18 @@ pub(crate) fn analog_face_pixels(size: u32, time: WallTime, hands: Rgb, accent: 
             over(pixel, hands, hub);
         }
     }
-    pixels
-        .iter()
-        .flat_map(|pixel| {
-            [
-                pixel[0].round() as u8,
-                pixel[1].round() as u8,
-                pixel[2].round() as u8,
-                (pixel[3] * 255.0).round() as u8,
-            ]
-        })
-        .collect()
+    // Pre-sized: a `flat_map` collect has no exact size hint and grew the buffer several times per
+    // one-second face refresh.
+    let mut bytes = Vec::with_capacity(pixels.len() * 4);
+    for pixel in &pixels {
+        bytes.extend([
+            pixel[0].round() as u8,
+            pixel[1].round() as u8,
+            pixel[2].round() as u8,
+            (pixel[3] * 255.0).round() as u8,
+        ]);
+    }
+    bytes
 }
 
 pub(super) fn color(rgb: Rgb, alpha: u8) -> UiColor {

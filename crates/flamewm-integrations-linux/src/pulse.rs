@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flamewm_api::system::{
     AudioDefaultInputAction, AudioDefaultOutputAction, AudioEndpointKind, AudioEndpointSnapshot,
@@ -58,10 +58,11 @@ enum ObjectKind {
     Stream,
 }
 
-/// Channel count of each listed sink, source and sink input. A volume write must carry the
-/// object's own count: the server rejects a `ChannelVolumes` whose count differs from the object's
-/// sample spec.
-type ChannelMap = BTreeMap<(ObjectKind, u32), u8>;
+/// Channel volumes of each listed sink, source and sink input, kept as the balance a write scales.
+/// A write must carry the object's own channel count, which the stored volumes supply. The entry is
+/// the last listing that was audible: a listing at zero keeps the balance it had, so a level set
+/// from zero restores the left/right split instead of collapsing it.
+type ChannelMap = BTreeMap<(ObjectKind, u32), ChannelVolumes>;
 
 /// Lists gathered by one full enumeration, filled by its list callbacks.
 #[derive(Default)]
@@ -269,13 +270,13 @@ impl PulseAdapter {
         lock(&self.hub.controller).generation()
     }
 
-    /// Channel count of a listed object. `NotFound` until a listing has reported it, rather than a
+    /// Channel volumes of a listed object. `NotFound` until a listing has reported it, rather than a
     /// guessed layout that the server would refuse.
-    fn channel_count(&self, (kind, index): (ObjectKind, u32)) -> FlameResult<u8> {
+    fn cached_volumes(&self, (kind, index): (ObjectKind, u32)) -> FlameResult<ChannelVolumes> {
         lock(&self.hub.channels)
             .get(&(kind, index))
             .copied()
-            .ok_or_else(|| FlameError::not_found("PulseAudio object channel count is unknown"))
+            .ok_or_else(|| FlameError::not_found("PulseAudio object channel layout is unknown"))
     }
 
     /// Queue one real `PulseAudio` object mutation. Snapshot publication waits for the matching
@@ -283,7 +284,7 @@ impl PulseAdapter {
     pub fn set_volume(&self, action: AudioVolumeAction) -> FlameResult<()> {
         // Checked before the controller records the write, so a refused write leaves no pending
         // state.
-        let channels = self.channel_count(target_object(action.target))?;
+        let shape = self.cached_volumes(target_object(action.target))?;
         let intent = lock(&self.hub.controller).set_volume(action)?;
         let PulseIntent::SetVolume(action) = intent else {
             return Err(FlameError::new(
@@ -291,7 +292,7 @@ impl PulseAdapter {
                 "unexpected PulseAudio volume intent",
             ));
         };
-        let target = channel_volumes(channels, action.percent);
+        let target = scaled_volumes(&shape, action.percent);
         self.with_ready_context(|context| {
             let mut introspector = context.introspect();
             match action.target {
@@ -791,7 +792,7 @@ fn context_state_changed(
     let state = context_slot.borrow().as_ref().map(Context::get_state);
     match state {
         Some(ContextState::Ready) => {
-            let became_ready = lock(&hub.controller).ready(generation);
+            let became_ready = lock(&hub.controller).ready(generation, Instant::now());
             if !became_ready {
                 return;
             }
@@ -1086,12 +1087,7 @@ fn request_sink_list(
 ) {
     let _operation = introspector.get_sink_info_list(move |result| match result {
         ListResult::Item(info) => {
-            record_channels(
-                &pass.hub,
-                ObjectKind::Sink,
-                info.index,
-                info.sample_spec.channels,
-            );
+            record_volumes(&pass.hub, ObjectKind::Sink, info.index, &info.volume);
             let mut endpoint = sink_endpoint(info);
             endpoint.is_default = lock(&state).default_sink_name == endpoint.name;
             lock(&state).endpoints.push(endpoint);
@@ -1108,12 +1104,7 @@ fn request_source_list(
 ) {
     let _operation = introspector.get_source_info_list(move |result| match result {
         ListResult::Item(info) => {
-            record_channels(
-                &pass.hub,
-                ObjectKind::Source,
-                info.index,
-                info.sample_spec.channels,
-            );
+            record_volumes(&pass.hub, ObjectKind::Source, info.index, &info.volume);
             let mut endpoint = source_endpoint(info);
             endpoint.is_default = lock(&state).default_source_name == endpoint.name;
             lock(&state).endpoints.push(endpoint);
@@ -1130,12 +1121,7 @@ fn request_stream_list(
 ) {
     let _operation = introspector.get_sink_input_info_list(move |result| match result {
         ListResult::Item(info) => {
-            record_channels(
-                &pass.hub,
-                ObjectKind::Stream,
-                info.index,
-                info.sample_spec.channels,
-            );
+            record_volumes(&pass.hub, ObjectKind::Stream, info.index, &info.volume);
             lock(&state).streams.push(stream_from_info(info));
         }
         ListResult::End => complete_audio_list(&state, &pass, false),
@@ -1297,12 +1283,7 @@ fn query_sink(introspector: &Introspector, pass: &PatchRef, index: u32) {
         answered = true;
         let answer = match result {
             ListResult::Item(info) => {
-                record_channels(
-                    &pass.hub,
-                    ObjectKind::Sink,
-                    index,
-                    info.sample_spec.channels,
-                );
+                record_volumes(&pass.hub, ObjectKind::Sink, index, &info.volume);
                 Some(PatchEntry::Sink(index, Some(sink_endpoint(info))))
             }
             ListResult::End => Some(PatchEntry::Sink(index, None)),
@@ -1322,12 +1303,7 @@ fn query_source(introspector: &Introspector, pass: &PatchRef, index: u32) {
         answered = true;
         let answer = match result {
             ListResult::Item(info) => {
-                record_channels(
-                    &pass.hub,
-                    ObjectKind::Source,
-                    index,
-                    info.sample_spec.channels,
-                );
+                record_volumes(&pass.hub, ObjectKind::Source, index, &info.volume);
                 Some(PatchEntry::Source(index, Some(source_endpoint(info))))
             }
             ListResult::End => Some(PatchEntry::Source(index, None)),
@@ -1347,12 +1323,7 @@ fn query_stream(introspector: &Introspector, pass: &PatchRef, index: u32) {
         answered = true;
         let answer = match result {
             ListResult::Item(info) => {
-                record_channels(
-                    &pass.hub,
-                    ObjectKind::Stream,
-                    index,
-                    info.sample_spec.channels,
-                );
+                record_volumes(&pass.hub, ObjectKind::Stream, index, &info.volume);
                 Some(PatchEntry::Stream(index, Some(stream_from_info(info))))
             }
             ListResult::End => Some(PatchEntry::Stream(index, None)),
@@ -1490,22 +1461,20 @@ fn retry_connection(mainloop: &Rc<RefCell<Mainloop>>, hub: &Hub) {
 }
 
 fn mark_disconnected(hub: &Hub, generation: u64) {
-    let retry_delay = {
+    // Fast reconnects while their budget lasts, then the slow retry. One lock covers both reads.
+    let delay_ms = {
         let mut controller = lock(&hub.controller);
         if controller.generation() != generation {
             return;
         }
-        controller.server_restarted();
-        controller.next_reconnect_delay_ms()
+        controller.server_restarted(Instant::now());
+        controller
+            .next_reconnect_delay_ms()
+            .unwrap_or_else(|| controller.next_slow_retry_delay_ms())
     };
     reset_connection(hub);
     emit_snapshot(hub);
-    if let Some(delay) = retry_delay {
-        restart_timer(&hub.timer, Duration::from_millis(delay));
-    } else {
-        let delay = lock(&hub.controller).next_slow_retry_delay_ms();
-        restart_timer(&hub.timer, Duration::from_millis(delay));
-    }
+    restart_timer(&hub.timer, Duration::from_millis(delay_ms));
 }
 
 fn emit_snapshot(hub: &Hub) {
@@ -1601,11 +1570,20 @@ fn sanitize_stream_text(raw: Option<String>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.chars().take(STREAM_TEXT_MAX_CHARS).collect())
 }
 
-/// Keeps the channel count of an object each listing reports. A zero count is not a layout, so it is
-/// not recorded.
-fn record_channels(hub: &Hub, kind: ObjectKind, index: u32, channels: u8) {
-    if channels > 0 {
-        lock(&hub.channels).insert((kind, index), channels);
+/// Keeps the channel volumes each listing reports. A listing with no channels is not a layout, so it
+/// is not recorded. A silent listing keeps the audible balance already held for the same channel
+/// count: the balance is what a later level restores.
+fn record_volumes(hub: &Hub, kind: ObjectKind, index: u32, listed: &ChannelVolumes) {
+    if listed.len() == 0 {
+        return;
+    }
+    let mut map = lock(&hub.channels);
+    let keep_balance = listed.avg().0 == 0
+        && map
+            .get(&(kind, index))
+            .is_some_and(|held| held.len() == listed.len() && held.avg().0 > 0);
+    if !keep_balance {
+        map.insert((kind, index), *listed);
     }
 }
 
@@ -1636,11 +1614,26 @@ fn target_object(target: AudioTarget) -> (ObjectKind, u32) {
     }
 }
 
-/// One volume entry per channel, as the set-volume commands require for the object's sample spec.
-fn channel_volumes(channels: u8, percent: u8) -> ChannelVolumes {
-    let mut volumes = ChannelVolumes::default();
-    volumes.set(channels, pulse_volume(percent));
-    volumes
+/// Volumes for `percent` that keep the channel proportions of `shape`. The level is the channel
+/// average, the same figure the listing reports, so a written level reads back unchanged. This is
+/// `pa_cvolume_scale` with the average as the anchor: scaling by the maximum would show a different
+/// level after the write-ack whenever the channels differ. A shape with no audible channel gets
+/// `percent` on every channel, since it has no proportions to keep.
+fn scaled_volumes(shape: &ChannelVolumes, percent: u8) -> ChannelVolumes {
+    let target = pulse_volume(percent);
+    let mut scaled = ChannelVolumes::default();
+    let average = u64::from(shape.avg().0);
+    if average == 0 {
+        scaled.set(shape.len(), target);
+        return scaled;
+    }
+    scaled.set_len(shape.len());
+    for (out, source) in scaled.get_mut().iter_mut().zip(shape.get()) {
+        // Rounded to the nearest unit; the clamp keeps an extreme ratio inside `Volume`.
+        let value = (u64::from(source.0) * u64::from(target.0) + average / 2) / average;
+        *out = Volume(value.min(u64::from(Volume::MAX.0)) as u32);
+    }
+    scaled
 }
 
 fn pulse_volume(percent: u8) -> Volume {
@@ -1775,25 +1768,103 @@ mod tests {
         assert_eq!(ids, vec![1, 9]);
     }
 
+    fn volumes_of(levels: &[u32]) -> ChannelVolumes {
+        let mut volumes = ChannelVolumes::default();
+        volumes.set_len(levels.len() as u8);
+        for (out, level) in volumes.get_mut().iter_mut().zip(levels) {
+            *out = Volume(*level);
+        }
+        volumes
+    }
+
+    fn raw(volumes: &ChannelVolumes) -> Vec<u32> {
+        volumes.get().iter().map(|volume| volume.0).collect()
+    }
+
     #[test]
-    fn channel_volumes_carry_one_entry_per_object_channel() {
+    fn flat_shape_gets_the_target_on_every_channel() {
         for channels in [1_u8, 2, 6, 8] {
-            let volumes = channel_volumes(channels, 40);
-            assert_eq!(volumes.len(), channels);
+            let mut flat = ChannelVolumes::default();
+            flat.set(channels, pulse_volume(70));
+            let scaled = scaled_volumes(&flat, 40);
+            assert_eq!(scaled.len(), channels);
             assert!(
-                volumes
+                scaled
                     .get()
                     .iter()
                     .all(|volume| volume.0 == pulse_volume(40).0),
-                "every channel of a {channels}-channel object gets the same volume"
+                "every channel of a {channels}-channel flat object gets the target"
             );
         }
     }
 
     #[test]
-    fn prune_drops_counts_of_objects_no_longer_listed() {
+    fn scaled_shape_keeps_balance_and_reads_back_at_the_target_average() {
+        // Left at 100 %, right at 50 %: average 75 %. Writing 50 % keeps the 2:1 split.
+        let shape = volumes_of(&[Volume::NORMAL.0, Volume::NORMAL.0 / 2]);
+        let scaled = raw(&scaled_volumes(&shape, 50));
+        let target = pulse_volume(50).0;
+        // 65536 * 32768 / 49152 = 43690.67 and 32768 * 32768 / 49152 = 21845.33 (rounded to nearest).
+        assert_eq!(scaled, vec![43_691, 21_845]);
+        let average = u32::midpoint(scaled[0], scaled[1]);
+        assert!(
+            average.abs_diff(target) <= 1,
+            "average {average} must read back as the target {target}"
+        );
+    }
+
+    #[test]
+    fn level_set_from_zero_restores_the_balance_held_before_silence() {
+        let hub = test_hub();
+        record_volumes(&hub, ObjectKind::Stream, 1, &volumes_of(&[65_536, 32_768]));
+        record_volumes(&hub, ObjectKind::Stream, 1, &volumes_of(&[0, 0]));
+        let held = lock(&hub.channels)[&(ObjectKind::Stream, 1)];
+        // 65536 * 65536 / 49152 = 87381.33 and 32768 * 65536 / 49152 = 43690.67, to nearest.
+        assert_eq!(raw(&scaled_volumes(&held, 100)), vec![87_381, 43_691]);
+    }
+
+    #[test]
+    fn zero_target_silences_every_channel_and_keeps_the_count() {
+        let shape = volumes_of(&[Volume::NORMAL.0, Volume::NORMAL.0 / 2, Volume::NORMAL.0 / 4]);
+        let scaled = scaled_volumes(&shape, 0);
+        assert_eq!(scaled.len(), 3);
+        assert_eq!(raw(&scaled), vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn record_keeps_the_audible_balance_across_a_silent_listing() {
+        let hub = test_hub();
+        record_volumes(&hub, ObjectKind::Sink, 5, &volumes_of(&[60_000, 30_000]));
+        record_volumes(&hub, ObjectKind::Sink, 5, &volumes_of(&[0, 0]));
+        assert_eq!(
+            raw(&lock(&hub.channels)[&(ObjectKind::Sink, 5)]),
+            vec![60_000, 30_000],
+            "a silent listing keeps the balance"
+        );
+        record_volumes(&hub, ObjectKind::Sink, 5, &volumes_of(&[10_000, 5_000]));
+        assert_eq!(
+            raw(&lock(&hub.channels)[&(ObjectKind::Sink, 5)]),
+            vec![10_000, 5_000],
+            "an audible listing replaces the balance"
+        );
+        record_volumes(&hub, ObjectKind::Sink, 5, &volumes_of(&[0, 0, 0, 0]));
+        assert_eq!(
+            lock(&hub.channels)[&(ObjectKind::Sink, 5)].len(),
+            4,
+            "a changed channel count is a new layout, even when silent"
+        );
+    }
+
+    #[test]
+    fn record_skips_listings_without_channels() {
+        let hub = test_hub();
+        record_volumes(&hub, ObjectKind::Stream, 9, &ChannelVolumes::default());
+        assert!(lock(&hub.channels).is_empty());
+    }
+
+    fn test_hub() -> Hub {
         let on_snapshot: Arc<Mutex<Box<SnapshotCallback>>> = Arc::new(Mutex::new(Box::new(|_| {})));
-        let hub = Hub {
+        Hub {
             context: Weak::new(),
             controller: Arc::new(Mutex::new(PulseController::default())),
             on_snapshot,
@@ -1802,14 +1873,24 @@ mod tests {
             coalesce: Weak::new(),
             dirty: Arc::new(Mutex::new(Dirty::default())),
             channels: Arc::default(),
-        };
-        record_channels(&hub, ObjectKind::Sink, 3, 1);
-        record_channels(&hub, ObjectKind::Stream, 7, 6);
-        record_channels(&hub, ObjectKind::Stream, 8, 0);
+        }
+    }
+
+    #[test]
+    fn prune_drops_counts_of_objects_no_longer_listed() {
+        let hub = test_hub();
+        record_volumes(&hub, ObjectKind::Sink, 3, &volumes_of(&[65_536]));
+        record_volumes(
+            &hub,
+            ObjectKind::Stream,
+            7,
+            &volumes_of(&[1, 2, 3, 4, 5, 6]),
+        );
+        record_volumes(&hub, ObjectKind::Stream, 8, &ChannelVolumes::default());
         assert_eq!(
             lock(&hub.channels).len(),
             2,
-            "zero channel counts are not kept"
+            "listings without channels are not kept"
         );
         let cache = ListCache {
             sinks: vec![AudioEndpointSnapshot {
@@ -1825,10 +1906,12 @@ mod tests {
         };
         prune_channels(&hub, &cache);
         assert_eq!(
-            lock(&hub.channels).get(&(ObjectKind::Sink, 3)).copied(),
+            lock(&hub.channels)
+                .get(&(ObjectKind::Sink, 3))
+                .map(ChannelVolumes::len),
             Some(1)
         );
-        assert_eq!(lock(&hub.channels).get(&(ObjectKind::Stream, 7)), None);
+        assert!(lock(&hub.channels).get(&(ObjectKind::Stream, 7)).is_none());
     }
 
     #[test]

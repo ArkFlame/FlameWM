@@ -300,14 +300,11 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 #[must_use]
 pub fn header_dimensions(bytes: &[u8], format: ImageSourceFormat) -> Option<(u32, u32)> {
     match format {
-        ImageSourceFormat::Png if bytes.get(12..16)? == b"IHDR" => Some((
-            read_uint(bytes, 16, 4, true)?,
-            read_uint(bytes, 20, 4, true)?,
-        )),
-        ImageSourceFormat::Gif => Some((
-            read_uint(bytes, 6, 2, false)?,
-            read_uint(bytes, 8, 2, false)?,
-        )),
+        // The shared PNG probe accepts any signed file; the IHDR tag stays required here.
+        ImageSourceFormat::Png if bytes.get(12..16)? == b"IHDR" => {
+            flamewm_image_core::png::header_size(bytes)
+        }
+        ImageSourceFormat::Gif => flamewm_image_core::gif_frame::header_size(bytes),
         ImageSourceFormat::Jpeg => jpeg_dimensions(bytes),
         ImageSourceFormat::Webp => webp_dimensions(bytes),
         _ => None,

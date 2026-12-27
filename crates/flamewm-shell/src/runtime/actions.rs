@@ -35,6 +35,13 @@ impl ShellRuntime {
         crate::taskbar::workspaces::control_request_for_click(Some(snapshot), index)
     }
 
+    /// Switch a file drag held over pager cell `cell` (1-based) requests, against the live
+    /// snapshot. `None` when the cell is empty or already the active workspace.
+    #[must_use]
+    pub fn workspace_hover_request(&self, cell: usize) -> Option<ControlRequest> {
+        crate::taskbar::workspaces::hover_request_for_cell(self.snapshot.workspaces.as_ref(), cell)
+    }
+
     /// Map a stable context-menu row action (`task.menu.<row>` /
     /// `workspace.menu.<row>`) plus the open menu state to a typed control.
     /// Row identity is the row id, never the label. Pinned task entries
@@ -122,8 +129,19 @@ impl ShellRuntime {
                     .any(|snapshot| snapshot.reference == window)
                     .then_some(ControlRequest::ActivateWindow(window))
             }
-            ContextMenuKind::Taskbar
-            | ContextMenuKind::StatusIndicator { .. }
+            // The taskbar menu keeps the panels revision, not the workspace one, so its row is
+            // built from the live workspace snapshot; the platform refuses a stale revision.
+            ContextMenuKind::Taskbar => {
+                if action != crate::taskbar::context_menu::TASKBAR_NEW_WORKSPACE_ACTION {
+                    return None;
+                }
+                self.snapshot
+                    .workspaces
+                    .as_ref()
+                    .and_then(crate::taskbar::context_menu::taskbar_new_workspace_action)
+                    .map(crate::taskbar::context_menu::ContextAction::into_control_request)
+            }
+            ContextMenuKind::StatusIndicator { .. }
             | ContextMenuKind::StatusDisableConfirm { .. }
             | ContextMenuKind::StartApp(_)
             | ContextMenuKind::TrayItem { .. } => None,

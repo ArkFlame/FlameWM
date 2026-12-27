@@ -1,6 +1,6 @@
 use super::*;
 use crate::dmabuf::ScanoutOutput;
-use flamewm_wm_wayland::output_power::{Capability, HwWrite, PowerProperty};
+use flamewm_wm_wayland::output_power::{Apply, Capability, HwWrite, PowerMode, PowerProperty};
 use smithay::backend::allocator::Modifier;
 use smithay::reexports::drm::control::{AtomicCommitFlags, ResourceHandle, atomic, property};
 
@@ -357,18 +357,28 @@ impl State {
 /// `finish_apply` may queue a follow-up (the target moved while the commit was in flight), so the
 /// loop runs until nothing is pending. Each outcome goes to the wlr protocol objects: `mode` on
 /// success, `failed` otherwise. Called at the top of `Drm::paint`.
-pub(super) fn commit_power(drm: &mut Drm, state: &mut State) {
+///
+/// A DPMS wake while the session is locked is held so the panel never lights up showing the desktop
+/// it went dark with. `covered: None` (input, top of paint) holds it. `Some(crtcs)` (after the paint's
+/// draw pass) commits it once the lock cover is in KMS on that CRTC; see [`lock_wake_may_commit`].
+pub(super) fn commit_power(drm: &mut Drm, state: &mut State, covered: Option<&[u32]>) {
     // Paused or inactive: the DRM writes would hit a device we do not own. Requests stay queued
     // and run on the first paint after resume, so nothing is failed or lost.
     if !power_writes_allowed(drm.paused, drm.session.is_active()) {
         return;
     }
+    // Held applies leave the queue for the drain, so the loop cannot take them again.
+    let mut held = Vec::new();
     loop {
         let batch = state.output_power.take_pending();
         if batch.is_empty() {
             break;
         }
         for apply in batch {
+            if !lock_wake_may_commit(drm, state, &apply, covered) {
+                held.push(apply);
+                continue;
+            }
             // DPMS 0 is On; ACTIVE 1 is On.
             let wake = match apply.write.property {
                 PowerProperty::ConnectorDpms => apply.write.value == 0,
@@ -414,9 +424,45 @@ pub(super) fn commit_power(drm: &mut Drm, state: &mut State) {
             }
         }
     }
+    if !held.is_empty() {
+        state.output_power.enqueue(held);
+    }
     // A failed transition restores its prior registry state. Re-arm here so a failed
     // wake/off does not leave an otherwise-idle output waiting for unrelated input.
     state.arm_idle_timer();
+}
+
+/// Whether the paint must draw `name` while it is dark: its DPMS wake is held for the lock (see
+/// [`commit_power`]), so the lock cover has to reach the scanout before the panel lights up.
+pub(super) fn lock_wake_held(state: &State, name: &str) -> bool {
+    state.session_locked
+        && state.output_power.applied_mode(name) == Some(PowerMode::Off)
+        && state.output_power.target_mode(name) == Some(PowerMode::On)
+}
+
+/// Whether `apply` may be written now. Only a DPMS wake of a locked session waits, and only while its
+/// output is still meant to be on (a moved target commits at once). Before the draw (`covered: None`)
+/// it waits. After the draw it goes when the lock cover flip is queued on its CRTC, or when nothing is
+/// in flight there: drawing failed, and the wake must land rather than leave the panel dark.
+fn lock_wake_may_commit(drm: &Drm, state: &State, apply: &Apply, covered: Option<&[u32]>) -> bool {
+    let holds_for_lock = state.session_locked
+        && apply.mode == PowerMode::On
+        && apply.write.property == PowerProperty::ConnectorDpms
+        && state.output_power.target_mode(&apply.output) == Some(PowerMode::On);
+    if !holds_for_lock {
+        return true;
+    }
+    match drm
+        .surfaces
+        .iter()
+        .find(|out| out.output.name() == apply.output)
+    {
+        None => true,
+        Some(out) => match covered {
+            None => false,
+            Some(crtcs) => crtcs.contains(&u32::from(out.crtc)) || !out.frames.queued,
+        },
+    }
 }
 
 /// Reports one connector that was left out, as `stage=outputs status=skip detail=<connector> <why>`.
@@ -469,6 +515,8 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
         // A real unplug forgets the output's power state; a re-plug starts on again.
         state.output_power_objects.forget(&gone.output.name());
         state.output_power.disconnect(&gone.output.name());
+        // A replugged monitor may come back on another DDC bus: resolve it again on its next paint.
+        state.output_brightness.forget(&gone.output.name());
         if let Some(global) = gone.global {
             state.display.remove_global::<State>(global);
         }
@@ -1616,6 +1664,18 @@ pub(super) fn push_layout_row(
     }
 }
 
+/// Logical size of a driven output at its exact advertised scale, or `None` without a mode. The
+/// exact fraction, not a percent rounded to an integer: the hit rect must match the grid the cursor
+/// and renderer use, or the far edge drops points.
+fn driven_logical_size(out: &smithay::output::Output) -> Option<(i32, i32)> {
+    let mode = out.current_mode()?;
+    let scale = out.current_scale().fractional_scale();
+    Some(crate::output_layout::logical_size_at_scale(
+        (mode.size.w, mode.size.h),
+        scale,
+    ))
+}
+
 /// Rebuilds `State::pointer_layout` from the outputs the DRM backend drives: each logical rect at
 /// its current origin. `on_motion` clamps the pointer to this union.
 pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
@@ -1631,11 +1691,12 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     // `Output::name` builds a fresh `String` each call.
     let handle_names: Vec<String> = handles.iter().map(smithay::output::Output::name).collect();
     // An unplugged anchor hands over first, so it is retired like any other output.
+    // The removed anchor's size is wrong for the survivor: take the new anchor's own mode at its scale.
     if !handle_names.contains(&state.output.name())
         && let Some(next) = handles.first()
+        && let Some(size) = driven_logical_size(next)
     {
-        let size = state.output_size;
-        state.adopt_anchor(next.clone(), (size.w, size.h));
+        state.adopt_anchor(next.clone(), size);
     }
     let primary = state.output.name();
     let gone: Vec<smithay::output::Output> = state
@@ -1663,11 +1724,7 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     for out in &d.surfaces {
         let name = out.output.name();
         let scale = out.output.current_scale().fractional_scale();
-        let rect = out.output.current_mode().map(|mode| {
-            // The exact advertised scale, not a percent rounded to an integer: the hit rect must
-            // match the grid the cursor and renderer use, or the far edge drops points.
-            let (w, h) =
-                crate::output_layout::logical_size_at_scale((mode.size.w, mode.size.h), scale);
+        let rect = driven_logical_size(&out.output).map(|(w, h)| {
             let origin = out.output.current_location();
             crate::model::Rect::new(origin.x, origin.y, w, h)
         });
@@ -1722,6 +1779,8 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
     // Toplevels on a removed output were dropped to the primary above; re-home them by rect so the
     // enter/leave they get matches the output they now sit on.
     state.refresh_window_outputs();
+    // A new anchor can change the size a lock surface is configured to; resends only on a change.
+    state.resize_lock_surfaces();
     presentation_scale::notify_scale_change(state, &before);
 }
 
@@ -1796,6 +1855,9 @@ pub(super) fn reflow_after_scale_change(d: &Drm, state: &mut State) {
             relocated.push(id);
         }
     }
+    // The largest output scale may have changed (a 125% output plugged in beside a 100% one). Sync
+    // the XWayland client scale now that the outputs and model rects are final.
+    state.sync_xwayland_client_scale();
     sync_pointer_layout(d, state);
     state.resize_lock_surfaces();
     state.mark_layer_layout_dirty();

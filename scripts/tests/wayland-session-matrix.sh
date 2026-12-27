@@ -129,12 +129,21 @@ case "${STUB_RUN:-exit0}" in
         ;;
     queued)
         # The reported hardware case: a flip was queued to KMS and never presented, so the panel is
-        # black while the compositor holds DRM master. Readiness must never be reached.
+        # black while the compositor holds DRM master. Readiness must never be reached. The wrapper never
+        # kills a slow start, so the compositor own first-frame deadline (30 s) is emulated: it exits.
         printf "FLAMEWM-WAYLAND-STARTUP stage=ready status=ok code=6 detail=backend_init t=30ms\n"
         printf "FLAMEWM-WAYLAND-STARTUP stage=firstframe status=ok code=7 detail=card0 t=32ms\n"
         printf "flamewm-wayland: first frame queued on card0 crtc=63 detail=not_presented\n"
-        trap "printf \"got TERM\\n\" >> \"\$record\"; exit 143" TERM
-        while :; do sleep 0.05; done
+        sleep "${STUB_RUN_SLEEP:-0.4}"
+        printf "FLAMEWM-WAYLAND-STARTUP stage=firstframe status=fail code=7 detail=pageflip_timeout\n"
+        exit "${STUB_RUN_RC:-1}"
+        ;;
+    unqueued)
+        # Nothing was queued: the compositor reports its event loop and then exits on its own deadline
+        # with no flip in flight, so the report must say no_frame_queued, not a black panel.
+        printf "FLAMEWM-WAYLAND-STARTUP stage=ready status=ok code=6 detail=backend_init t=30ms\n"
+        sleep "${STUB_RUN_SLEEP:-0.4}"
+        exit "${STUB_RUN_RC:-1}"
         ;;
     term)
         trap "printf \"got TERM\\n\" >> \"\$record\"; printf \"flamewm-wayland: terminated by TERM\\n\"; exit 143" TERM
@@ -581,19 +590,21 @@ check_file_has "presented-timing" "$LOG" "timing: compositor presented its first
 check_file_lacks "no-timeout" "$LOG" "no_first_frame_timeout"
 
 # --- 20. The reported black-panel case: the flip is queued (`stage=firstframe code=7`) and never
-#        presented. That must never satisfy readiness: the wrapper stops the compositor (TERM, then
-#        KILL) and its report says reason=no_first_frame_timeout detail=queued_but_not_presented.
+#        presented. That must never satisfy readiness. The wrapper does not kill for slowness: the
+#        compositor's own first-frame deadline exits it (here the stub, non-zero), the presentation gate
+#        records that it exited before presenting, and the report says reason=died_before_ready
+#        detail=queued_but_not_presented.
 start_case queued-not-presented
 add_env STUB_RUN "queued"
 add_env STUB_DBUS_RESTORE_RC "7"
 add_env FLAMEWM_WAYLAND_READY_TIMEOUT_MS "1500"
 run_wrapper
-check_eq "exit" 143 "$RUN_RC"
+check_eq "exit" 1 "$RUN_RC"
 check_file_has "compositor-queued" "$LOG" "FLAMEWM-WAYLAND-STARTUP stage=firstframe status=ok code=7"
-check_file_has "gate-failed" "$LOG" "stage=presented status=fail code=0 detail=no_first_frame_timeout"
+check_file_has "gate-skipped-exited" "$LOG" "stage=presented status=skip code=0 detail=compositor_exited_before_presented_frame"
+check_file_has "compositor-exit-named" "$LOG" "watchdog: flamewm-wayland exited exit=1"
 check_file_has "black-panel-detail" "$LOG" "detail=queued_but_not_presented"
-check_file_has "report-reason" "$LOG" "reason=no_first_frame_timeout detail=queued_but_not_presented"
-check_file_has "got-term" "$RECORD" "got TERM"
+check_file_has "report-reason" "$LOG" "reason=died_before_ready detail=queued_but_not_presented"
 check_file_lacks "never-ready" "$LOG" "stage=presented status=ok code=0"
 # 5.5: a compositor that never presented must not publish the environment, so there is nothing to restore.
 check_file_has "envsync-not-published" "$LOG" "stage=envsync status=skip code=0 detail=compositor_not_ready,not_published"
@@ -601,17 +612,17 @@ check_file_lacks "no-activation-sync-on-failed-start" "$RECORD" "dbus-update --s
 check_file_has "envsync-not-published" "$LOG" "stage=envsync status=skip code=0 detail=compositor_not_ready,not_published"
 check_file_lacks "no-activation-sync-on-failed-start" "$RECORD" "dbus-update --systemd"
 
-# --- 21. Nothing was ever queued either: the same timeout, but the report must not claim a flip was
-#        in flight (detail=no_frame_queued), which is a different failure from the black panel.
+# --- 21. Nothing was ever queued either: the compositor exits on its own deadline, but the report must
+#        not claim a flip was in flight (detail=no_frame_queued), a different failure from the black panel.
 start_case no-frame-queued
-add_env STUB_RUN "term"
+add_env STUB_RUN "unqueued"
 add_env FLAMEWM_WAYLAND_READY_TIMEOUT_MS "1500"
 run_wrapper
-check_eq "exit" 143 "$RUN_RC"
-check_file_has "gate-failed" "$LOG" "stage=presented status=fail code=0 detail=no_first_frame_timeout"
+check_eq "exit" 1 "$RUN_RC"
+check_file_has "gate-skipped-exited" "$LOG" "stage=presented status=skip code=0 detail=compositor_exited_before_presented_frame"
+check_file_has "compositor-exit-named" "$LOG" "watchdog: flamewm-wayland exited exit=1"
 check_file_has "no-frame-queued-detail" "$LOG" "detail=no_frame_queued"
-check_file_has "report-reason" "$LOG" "reason=no_first_frame_timeout detail=no_frame_queued"
-check_file_has "got-term" "$RECORD" "got TERM"
+check_file_has "report-reason" "$LOG" "reason=died_before_ready detail=no_frame_queued"
 no_leftover_process "no-zombie-compositor" "$BIN/flamewm-wayland"
 
 # --- 22. Restoration failures fail a successful session and are visible in its final status.

@@ -1092,20 +1092,6 @@ fn draw_bar<C: Connection>(conn: &C, window: u32, gc: u32, tool: Tool, color: u3
 /// Margin around a stroke's points: half the 12 px redaction width plus arrow-head reach.
 const STROKE_PAD: i32 = 16;
 
-/// Smallest rectangle covering both `a` and `b`.
-fn union(a: Rect, b: Rect) -> Rect {
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = (a.x + a.w as i32).max(b.x + b.w as i32);
-    let y1 = (a.y + a.h as i32).max(b.y + b.h as i32);
-    Rect {
-        x: x0,
-        y: y0,
-        w: (x1 - x0) as u32,
-        h: (y1 - y0) as u32,
-    }
-}
-
 /// Pixels a stroke can paint, or `None` for a stroke with no points yet.
 fn stroke_bounds(s: &Stroke) -> Option<Rect> {
     let mut bounds: Option<Rect> = None;
@@ -1116,7 +1102,7 @@ fn stroke_bounds(s: &Stroke) -> Option<Rect> {
             w: 1,
             h: 1,
         };
-        bounds = Some(bounds.map_or(point, |b| union(b, point)));
+        bounds = Some(bounds.map_or(point, |b| b.union(point)));
     }
     bounds.map(|b| Rect {
         x: b.x - STROKE_PAD,
@@ -1129,7 +1115,7 @@ fn stroke_bounds(s: &Stroke) -> Option<Rect> {
 /// Grows the pending repaint area by `r`, if any.
 fn add_damage(damage: &mut Option<Rect>, r: Option<Rect>) {
     if let Some(r) = r {
-        *damage = Some(damage.map_or(r, |d| union(d, r)));
+        *damage = Some(damage.map_or(r, |d| d.union(r)));
     }
 }
 

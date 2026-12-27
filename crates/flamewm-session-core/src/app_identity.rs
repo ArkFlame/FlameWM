@@ -9,6 +9,9 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
+/// The desktop name FlameWM's own session environment gives its children.
+const SESSION_DESKTOP: &str = "FlameWM";
+
 /// Startup notification identifier supplied by the desktop launcher.
 pub const DESKTOP_STARTUP_ID_ENV: &str = "DESKTOP_STARTUP_ID";
 
@@ -56,9 +59,12 @@ fn apply(command: &mut Command, identity: Option<[(&'static str, &'static str); 
         .file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|name| name.starts_with("flamewm"));
-    let named = command
-        .get_envs()
-        .any(|(key, value)| key == "XDG_CURRENT_DESKTOP" && value.is_some());
+    // FlameWM's own session environment names FlameWM on every child it starts, autostart included.
+    // That is the session's identity, not a choice the launch made, so it must not suppress the identity.
+    let named = command.get_envs().any(|(key, value)| {
+        key == "XDG_CURRENT_DESKTOP"
+            && value.is_some_and(|value| value != OsStr::new(SESSION_DESKTOP))
+    });
     if own || named {
         return;
     }
@@ -110,6 +116,15 @@ mod tests {
         named.env("XDG_CURRENT_DESKTOP", "GNOME");
         apply(&mut named, identity_for((true, true)));
         assert_eq!(identity(&named).len(), 1);
+
+        // Autostart and other session children carry FlameWM's own session desktop; they still get Plasma's.
+        let mut session_child = Command::new("app");
+        session_child.env("XDG_CURRENT_DESKTOP", "FlameWM");
+        apply(&mut session_child, identity_for((true, true)));
+        assert!(
+            identity(&session_child)
+                .contains(&("XDG_CURRENT_DESKTOP".to_owned(), "KDE".to_owned()))
+        );
 
         let mut walletless = Command::new("app");
         apply(&mut walletless, identity_for((false, false)));

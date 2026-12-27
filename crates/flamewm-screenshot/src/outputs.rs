@@ -9,21 +9,40 @@ use crate::region::scale_rect;
 use std::cmp::Reverse;
 use std::time::Instant;
 
-/// One advertised output. `rect` is its logical position and size in root space. `scale` is the
-/// integer `wl_output` scale, which rounds a fractional scale up: it picks the canvas density only,
-/// and the real frame size always comes from the capture.
+/// One advertised output. `rect` is its logical position and size in root space. `px` is its
+/// physical mode size, which is the size of the frame a screencopy returns. The density comes from
+/// `px / rect`, so a fractional scale (1.25, 1.5) keeps its exact density. The integer
+/// `wl_output.scale` rounds those up and would double a 1.25 output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Output {
     pub rect: Rect,
-    pub scale: u32,
+    pub px: (u32, u32),
 }
 
 impl Output {
-    /// True until the compositor has reported this output's mode.
+    /// True until the compositor has reported both this output's logical rectangle and its mode.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.rect.w == 0 || self.rect.h == 0
+        self.rect.w == 0 || self.rect.h == 0 || self.px.0 == 0 || self.px.1 == 0
     }
+}
+
+/// The denser of two pixel densities, each `(pixels, logical units)`, compared by
+/// cross-multiplication. A candidate with no logical units is ignored.
+fn denser(current: (u64, u64), candidate: (u64, u64)) -> (u64, u64) {
+    if candidate.1 != 0 && candidate.0 * current.1 > current.0 * candidate.1 {
+        candidate
+    } else {
+        current
+    }
+}
+
+/// Pixels that `len` logical units take at `density`, rounded up. `None` on overflow.
+fn px_for(len: u32, (px, logical): (u64, u64)) -> Option<u32> {
+    if logical == 0 {
+        return None;
+    }
+    u32::try_from((u64::from(len) * px).div_ceil(logical)).ok()
 }
 
 /// A pixel grid covering `rect` of root space. `px` is the size of the frame that holds it.
@@ -33,13 +52,13 @@ pub struct Grid {
     pub px: (u32, u32),
 }
 
-/// The grid covering every non-empty output, at the densest output's scale so that no output is
-/// downsampled. `None` when no output reported a mode.
+/// The grid covering every non-empty output, at the densest output's density on each axis so that
+/// no output is downsampled. `None` when no output reported a mode.
 #[must_use]
 pub fn canvas(outputs: &[Output]) -> Option<Grid> {
     // Edges as (left, top, right, bottom) in i64 so that far-apart outputs cannot overflow.
     let mut edges: Option<(i64, i64, i64, i64)> = None;
-    let mut scale = 1;
+    let (mut density_w, mut density_h) = ((0_u64, 1_u64), (0_u64, 1_u64));
     for output in outputs.iter().filter(|output| !output.is_empty()) {
         let rect = output.rect;
         let (left, top) = (i64::from(rect.x), i64::from(rect.y));
@@ -49,7 +68,8 @@ pub fn canvas(outputs: &[Output]) -> Option<Grid> {
             None => (left, top, right, bottom),
             Some((l, t, r, b)) => (l.min(left), t.min(top), r.max(right), b.max(bottom)),
         });
-        scale = scale.max(output.scale.max(1));
+        density_w = denser(density_w, (u64::from(output.px.0), u64::from(rect.w)));
+        density_h = denser(density_h, (u64::from(output.px.1), u64::from(rect.h)));
     }
     let (left, top, right, bottom) = edges?;
     let w = u32::try_from(right - left).ok()?;
@@ -61,7 +81,7 @@ pub fn canvas(outputs: &[Output]) -> Option<Grid> {
             w,
             h,
         },
-        px: (w.checked_mul(scale)?, h.checked_mul(scale)?),
+        px: (px_for(w, density_w)?, px_for(h, density_h)?),
     })
 }
 
@@ -116,22 +136,12 @@ pub fn px_to_root(grid: Grid, px: Rect) -> Rect {
 /// overflow.
 #[must_use]
 pub fn joined_px(region: Rect, touched: &[(usize, Grid)]) -> Option<(u32, u32)> {
-    // Densities as (pixels, logical units), compared by cross-multiplication.
     let (mut densest_w, mut densest_h) = ((0_u64, 1_u64), (0_u64, 1_u64));
     for (_, grid) in touched {
-        let (px_w, px_h) = (u64::from(grid.px.0), u64::from(grid.px.1));
-        let (log_w, log_h) = (u64::from(grid.rect.w), u64::from(grid.rect.h));
-        if px_w * densest_w.1 > densest_w.0 * log_w {
-            densest_w = (px_w, log_w);
-        }
-        if px_h * densest_h.1 > densest_h.0 * log_h {
-            densest_h = (px_h, log_h);
-        }
+        densest_w = denser(densest_w, (u64::from(grid.px.0), u64::from(grid.rect.w)));
+        densest_h = denser(densest_h, (u64::from(grid.px.1), u64::from(grid.rect.h)));
     }
-    let scale = |len: u32, (px, logical): (u64, u64)| {
-        u32::try_from((u64::from(len) * px).div_ceil(logical)).ok()
-    };
-    Some((scale(region.w, densest_w)?, scale(region.h, densest_h)?))
+    Some((px_for(region.w, densest_w)?, px_for(region.h, densest_h)?))
 }
 
 /// The part of root-space `region` that `output` shows: the shared rectangle in root space, and
@@ -155,19 +165,54 @@ pub fn part_of(output: Grid, region: Rect) -> Option<(Rect, Rect)> {
 /// nearest-neighbour. `None` when the canvas exceeds the raw-frame size limit.
 #[must_use]
 pub fn compose(canvas: Grid, parts: &[(Grid, Image)]) -> Option<Image> {
-    let (width, height) = canvas.px;
-    let stride = (width as usize).checked_mul(4)?;
-    let len = bounded_frame_len(stride, height).ok()?;
-    let mut rgba = [0_u8, 0, 0, 0xff].repeat(len / 4);
+    let mut joiner = Joiner::new(canvas)?;
     for (grid, image) in parts {
-        blit(&mut rgba, canvas.px, root_to_px(canvas, grid.rect), image);
+        joiner.push(*grid, image);
     }
-    Some(Image {
-        width,
-        height,
-        rgba,
-        captured_at: Instant::now(),
-    })
+    Some(joiner.finish())
+}
+
+/// A canvas that parts are joined into as each one is captured, so a part can be released as soon as
+/// it is written. Parts land in the order they are pushed, exactly as [`compose`] places them.
+pub struct Joiner {
+    canvas: Grid,
+    rgba: Vec<u8>,
+}
+
+impl Joiner {
+    /// A black canvas of `canvas.px`. `None` when it exceeds the raw-frame size limit.
+    #[must_use]
+    pub fn new(canvas: Grid) -> Option<Self> {
+        let (width, height) = canvas.px;
+        let stride = (width as usize).checked_mul(4)?;
+        let len = bounded_frame_len(stride, height).ok()?;
+        Some(Self {
+            canvas,
+            rgba: [0_u8, 0, 0, 0xff].repeat(len / 4),
+        })
+    }
+
+    /// Writes `image`, captured for `grid`, into its place on the canvas.
+    pub fn push(&mut self, grid: Grid, image: &Image) {
+        blit(
+            &mut self.rgba,
+            self.canvas.px,
+            root_to_px(self.canvas, grid.rect),
+            image,
+        );
+    }
+
+    /// The joined frame.
+    #[must_use]
+    pub fn finish(self) -> Image {
+        let (width, height) = self.canvas.px;
+        Image {
+            width,
+            height,
+            rgba: self.rgba,
+            captured_at: Instant::now(),
+        }
+    }
 }
 
 /// Writes `src` into the `slot` of an RGBA canvas of `canvas_px`. A slot that leaves the canvas is
@@ -209,10 +254,11 @@ mod tests {
         Rect { x, y, w, h }
     }
 
+    /// An output of `w` by `h` logical units at an integer `scale`: its mode is `scale` times that.
     fn output(x: i32, y: i32, w: u32, h: u32, scale: u32) -> Output {
         Output {
             rect: rect(x, y, w, h),
-            scale,
+            px: (w * scale, h * scale),
         }
     }
 
@@ -287,6 +333,30 @@ mod tests {
         );
     }
 
+    /// A 1.25x output (1536x864 logical, 1920x1080 physical) beside a 1x output keeps its own
+    /// density. The canvas is 1.25x on both axes, not the rounded-up integer scale's 2x.
+    #[test]
+    fn canvas_keeps_a_fractional_scale_density() {
+        let outputs = [
+            Output {
+                rect: rect(0, 0, 1536, 864),
+                px: (1920, 1080),
+            },
+            Output {
+                rect: rect(1536, 0, 1920, 1080),
+                px: (1920, 1080),
+            },
+        ];
+        let canvas = canvas(&outputs).unwrap();
+        assert_eq!(canvas.rect, rect(0, 0, 3456, 1080));
+        assert_eq!(canvas.px, (4320, 1350));
+        assert_eq!(root_to_px(canvas, outputs[0].rect), rect(0, 0, 1920, 1080));
+        assert_eq!(
+            root_to_px(canvas, outputs[1].rect),
+            rect(1920, 0, 2400, 1350)
+        );
+    }
+
     #[test]
     fn canvas_ignores_outputs_without_a_mode() {
         let outputs = [output(0, 0, 0, 0, 1), output(0, 0, 4, 3, 1)];
@@ -354,6 +424,20 @@ mod tests {
             Some((rect(1920, 0, 1080, 500), rect(0, 0, 1620, 750)))
         );
         assert_eq!(part_of(second, rect(0, 0, 1000, 500)), None);
+    }
+
+    /// A window that straddles the right edge of a 2x output is cut at that edge: only the overlap
+    /// maps, and it stays inside the output's frame instead of running past it.
+    #[test]
+    fn window_spanning_two_outputs_crops_to_the_output_it_is_taken_from() {
+        let left = Grid {
+            rect: rect(1000, 0, 1000, 500),
+            px: (2000, 1000),
+        };
+        let (_, px) = part_of(left, rect(1500, 100, 1000, 200)).unwrap();
+        assert_eq!(px, rect(1000, 200, 1000, 400));
+        assert_eq!(px.intersect(rect(0, 0, 2000, 1000)), Some(px));
+        assert_eq!(part_of(left, rect(2000, 0, 100, 100)), None);
     }
 
     /// A 1x1 frame in a 2x-scaled slot is sampled into both pixels of that slot.

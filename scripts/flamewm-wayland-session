@@ -36,8 +36,8 @@
 # `flamewm-session --log-cap`, which caps each file at 10 MiB, rotates it to `.1`..`.4` while the session
 # runs (a runaway message cannot fill the disk), and collapses consecutive identical lines into a count.
 # Startup runs `flamewm-session --log-prune` first: the newest 5 session files are kept, and the
-# single-file logs (session-chain.log, session.log) rotate once full. Without the helper the output goes to
-# the file directly (no cap). Output goes to the inherited streams if the log cannot be created; a log
+# single-file logs (session-chain.log, session.log) rotate once full. Without the helper a built-in reader
+# keeps the same 10 MiB bound with one rotation (`flamewm_log_fallback_cap`). Output goes to the inherited streams if the log cannot be created; a log
 # failure never prevents startup. Structured lines:
 #   FLAMEWM-WAYLAND-STARTUP stage=<session|runtime|log|capabilities|probe|socket|xwayland|ready|presented|exit>
 #       status=<ok|fail|skip> code=<n> detail=<token,token> ms=<n>
@@ -49,20 +49,22 @@
 # `code=` values tell the compositor's lines apart from this wrapper's stages of the same name.
 # The D-Bus address, the full environment, browser arguments and tokens are never logged.
 #
-# Readiness gate: `stage=presented status=ok code=8` must appear within READY_TIMEOUT_MS (default
-# 25000, counted from the compositor start). A queued flip is not a presented frame, so
-# `stage=firstframe status=ok code=7` is logged as a timing diagnostic only and never satisfies this
-# gate, and neither does `stage=ready status=ok code=6` (the event loop started, `detail=backend_init`).
-# The gate is what makes the black-panel case fail instead of hanging: a compositor that queues a flip
-# nobody ever sees holds DRM master and (before presentation) does not grab the seat. A compositor
-# that does not print the presented line in the budget is stopped here — TERM, a 2 s grace, then KILL
-# to that one pid only — and reported as `reason=no_first_frame_timeout`, so the session fails back to
-# the greeter instead of leaving the VT black. When a queued flip was seen but never presented, the
-# report also carries `detail=queued_but_not_presented`, which is exactly the black-panel symptom.
+# Readiness: `stage=presented status=ok code=8` is what a started session waits for. A queued flip is not a
+# presented frame, so `stage=firstframe status=ok code=7` is a timing diagnostic only, and so is
+# `stage=ready status=ok code=6` (the event loop started, `detail=backend_init`). READY_TIMEOUT_MS (default
+# 90000, counted from the compositor start) is a SLOW threshold and never a kill: past it the wrapper logs
+# `stage=presented status=fail detail=slow_not_presented,continuing` once and keeps waiting, because a start
+# on a loaded machine is still a start. A flip that is queued and never completes is still named: the
+# compositor's own first-frame deadline (30 s after backend init, `stage=firstframe status=fail` with
+# `detail=no_first_queue` or `detail=pageflip_timeout`) exits it non-zero, and the failure report carries
+# `detail=queued_but_not_presented` for the black-panel case.
 #
-# The wrapper cannot see inside the compositor, so it is a backstop: the compositor's own bounded
-# deadline (8 s after backend init) reports `stage=firstframe status=fail` with `detail=no_first_queue`
-# or `detail=pageflip_timeout` and exits non-zero first, and that line reaches the failure report.
+# Responsiveness: a stalled main loop is never killed on its first missed beat. The compositor's freeze
+# watchdog declares it "not responding" after its limit (15 s) and writes a health file named by
+# $FLAMEWM_SESSION_HEALTH_FILE; this wrapper draws "FlameWM has not responded. Restarting in N s" on the VT
+# from that file, and logs it. A loop that catches up clears the declaration and the countdown. Only a loop
+# still stalled after the 30 s wait aborts itself (SIGABRT, core dump kept), and the runtime-restart budget
+# below restarts it: 3 retries, then the session ends.
 #
 # The compositor's lines carry the codes above; this wrapper's own `stage=presented` line carries
 # `code=0` on success and failure details instead, so the two can never be confused.
@@ -88,10 +90,11 @@
 #
 # Test-only knobs (scripts/tests/wayland-session-matrix.sh; they do not change a real session):
 #   FLAMEWM_WAYLAND_BINARY               compositor path (default <prefix>/bin/flamewm-wayland, or /usr/bin when not installed under a prefix)
-#   FLAMEWM_WAYLAND_STARTUP_TIMEOUT_MS   socket/XWayland wait budget (default 5000)
+#   FLAMEWM_WAYLAND_STARTUP_TIMEOUT_MS   socket/XWayland slow threshold (default 90000): logged once, the wait goes on
+#                                        while the compositor is alive (an explicit XWayland failure still ends it)
 #   FLAMEWM_WAYLAND_SHUTDOWN_TIMEOUT_MS  TERM->KILL grace for compositor and bridge (default 10000)
-#   FLAMEWM_WAYLAND_READY_TIMEOUT_MS     budget for the compositor's `stage=presented status=ok
-#                                        code=8` (default 25000, counted from the compositor start)
+#   FLAMEWM_WAYLAND_READY_TIMEOUT_MS     slow threshold for the compositor's `stage=presented status=ok
+#                                        code=8` (default 90000, counted from the compositor start; logged, never a kill)
 #
 # Session startup fallback chain (display-manager sessions only): drm -> nested winit -> X11
 # session -> minimal safe mode. Each stage re-enters this script or the X11 wrapper with
@@ -101,8 +104,14 @@
 # session-chain.log; only an exhausted chain returns non-zero. A time-boxed state file stops a
 # display manager that keeps restarting a crashing session from looping through the chain forever.
 # Runtime crashes: a drm compositor that dies by signal (134/135/139) after `stage=presented` is restarted
-# up to 2 times per 10 minutes (`stage=drm status=restart cause=runtime_crash`), only after the old
-# process is reaped. A healthy run that ends on an ordinary code is `status=ok cause=ran_then_exit`.
+# at once (`stage=drm status=restart cause=runtime_crash`), after the old compositor and its XWayland and
+# FlameWM helpers are reaped. Third-party applications keep running and reconnect to the same socket
+# name (QT_WAYLAND_RECONNECT=1). A hang (see Responsiveness above) reaches this path as SIGABRT after its 30 s
+# wait and restarts at once. A restarted compositor that fails before `presented` is retried every 5 s;
+# at most 3 restarts per 10 minutes (3 retries), then the session ends (display manager takes over, no
+# recovery screen). A session that was locked when the compositor died is never restarted: the compositor keeps
+# FLAMEWM_SESSION_LOCK_MARKER present while locked, and that ends the session instead.
+# A healthy run that ends on an ordinary code is `status=ok cause=ran_then_exit`.
 # UNBUILT: no cargo/build/test was run in this unit; verification belongs to the orchestrator.
 #
 # POSIX entry guard: `sh <script>` (dash on Ubuntu/Debian/antiX/MX) must not run bash-only syntax.
@@ -188,19 +197,86 @@ else
 fi
 unset FLAMEWM_CHAIN_OWNER
 export FLAMEWM_SESSION_TOKEN
+# Qt clients reconnect to a restarted compositor on the same socket instead of exiting (Plasma's
+# startplasma sets the same variable for KWin restarts). A value the user set is kept.
+export QT_WAYLAND_RECONNECT="${QT_WAYLAND_RECONNECT:-1}"
 CHAIN_BINDIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# Directory of the FlameWM binaries. Installed at <prefix>/libexec/flamewm with the binaries at <prefix>/bin,
+# so a --prefix install (e.g. /usr/local, ~/.local) does not look in /usr/bin. A checkout run from scripts/
+# must not resolve ../../bin (e.g. ~/bin). FLAMEWM_BINDIR overrides.
+flamewm_bindir() {
+    if [[ -n "${FLAMEWM_BINDIR:-}" ]]; then printf '%s' "$FLAMEWM_BINDIR"; return 0; fi
+    if [[ "$CHAIN_BINDIR" == */libexec/flamewm && -x "$CHAIN_BINDIR/../../bin/flamewm-wayland" ]]; then
+        readlink -f "$CHAIN_BINDIR/../../bin"
+        return 0
+    fi
+    printf '%s' /usr/bin
+}
+
+# Private per-user runtime dir when the session has none (no logind/elogind/pam_systemd: sysvinit, runit,
+# bare startx, some lightdm setups). Only a dir this uid owns with mode 0700 is accepted, never a
+# symlink and never another user's directory in the shared temp root. Prints the path or returns 1.
+make_private_runtime_dir() {
+    local dir mode
+    dir="${TMPDIR:-/tmp}/flamewm-runtime-$EUID"
+    if [[ ! -e "$dir" && ! -L "$dir" ]]; then mkdir -m 700 "$dir" 2>/dev/null || return 1; fi
+    [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 1
+    mode="$(stat -c %a "$dir" 2>/dev/null)" || return 1
+    if (( 8#$mode & 077 )); then chmod 700 "$dir" 2>/dev/null || return 1; fi
+    printf '%s' "$dir"
+}
+
+# Directory for the logout marker: XDG_RUNTIME_DIR when it is this uid's directory with no group or other
+# access, otherwise the private per-user fallback. Prints the path or returns 1; never a shared temp dir.
+logout_marker_dir() {
+    local dir="${XDG_RUNTIME_DIR:-}" mode
+    if [[ -n "$dir" && -d "$dir" && ! -L "$dir" && -O "$dir" ]]; then
+        mode="$(stat -c %a "$dir" 2>/dev/null)"
+        if [[ "$mode" =~ ^[0-7]+$ ]] && (( (8#$mode & 077) == 0 )); then
+            printf '%s' "$dir"
+            return 0
+        fi
+    fi
+    make_private_runtime_dir
+}
 
 # Deliberate-logout marker: the compositor writes this file before it stops its loop, so the chain
 # can tell a requested logout from a crash even when teardown ends with a non-zero code. The path is
 # fresh per session (pid + random) and exported, so stage re-execs share it and a stale file from an
-# earlier login can never be mistaken for this one.
+# earlier login can never be mistaken for this one. No private directory means no marker.
 if [[ -z "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" ]]; then
-    _logout_dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
-    [[ -d "$_logout_dir" && -w "$_logout_dir" ]] || _logout_dir="${TMPDIR:-/tmp}"
-    FLAMEWM_SESSION_LOGOUT_MARKER="$_logout_dir/flamewm-logout-$$-${RANDOM}${RANDOM}"
+    if _logout_dir="$(logout_marker_dir)"; then
+        FLAMEWM_SESSION_LOGOUT_MARKER="$_logout_dir/flamewm-logout-$$-${RANDOM}${RANDOM}"
+    fi
 fi
 export FLAMEWM_SESSION_LOGOUT_MARKER
 unset _logout_dir
+
+# Lock marker: the compositor keeps this file present exactly while the session is locked (session_lock.rs).
+# The supervisor reads it before any restart, so a locked session that crashes ends instead of coming back
+# unlocked. Minted fresh by the supervisor; a chain child keeps the supervisor's path. A non-chain run that
+# inherits another session's path mints its own, so it never touches that session's marker.
+if [[ "$CHAIN_IS_CHILD" != 1 || -z "${FLAMEWM_SESSION_LOCK_MARKER:-}" ]]; then
+    unset FLAMEWM_SESSION_LOCK_MARKER
+    if _lock_dir="$(logout_marker_dir)"; then
+        FLAMEWM_SESSION_LOCK_MARKER="$_lock_dir/flamewm-locked-$$-${RANDOM}${RANDOM}"
+    fi
+fi
+[[ -n "${FLAMEWM_SESSION_LOCK_MARKER:-}" ]] && export FLAMEWM_SESSION_LOCK_MARKER
+unset _lock_dir
+
+# Responsiveness file: the compositor's freeze watchdog writes `not_responding deadline_uptime_ms=N ...` here
+# while its main loop is stalled, and removes it when the loop recovers or just before it aborts. The stage
+# that owns the compositor draws the countdown from it (hang_tick). Minted like the lock marker: a chain child
+# keeps the path its supervisor minted, anything else mints its own.
+if [[ "$CHAIN_IS_CHILD" != 1 || -z "${FLAMEWM_SESSION_HEALTH_FILE:-}" ]]; then
+    unset FLAMEWM_SESSION_HEALTH_FILE
+    if _health_dir="$(logout_marker_dir)"; then
+        FLAMEWM_SESSION_HEALTH_FILE="$_health_dir/flamewm-health-$$-${RANDOM}${RANDOM}"
+    fi
+fi
+[[ -n "${FLAMEWM_SESSION_HEALTH_FILE:-}" ]] && export FLAMEWM_SESSION_HEALTH_FILE
+unset _health_dir
 
 chain_now_ms() {
     local value sec frac
@@ -255,21 +331,28 @@ chain_clear_guard() { [[ -n "$CHAIN_STATE" ]] && rm -f "$CHAIN_STATE" 2>/dev/nul
 # extracted by scripts/tests/session-runtime-restart.sh; keep its markers.
 # BEGIN runtime-restart-decision
 RESTART_WINDOW_S=600
-RESTART_MAX=2
+RESTART_MAX=3
 RESTART_HEALTHY_S=600
+RESTART_RETRY_S=5
 RESTART_CRASH_RCS=" 134 135 139 "
 # Pure decision. Args: stage rc presented(0|1) logout(0|1) stage_elapsed_s window_start count now.
 # Prints `restart <window_start> <count>` (exit 0) or `stop <reason>` (exit 1).
+# A crash after `presented` restarts at once. Inside a restart chain (count > 0) a failed attempt that
+# never presented is retried too, with any non-zero code; the caller waits RESTART_RETRY_S first. A failure
+# before presented with no restart in progress is the startup path and is never restarted here.
 runtime_restart_decision() {
     local stage="$1" rc="$2" presented="$3" logout="$4" elapsed="$5" wstart="$6" count="$7" now="$8"
     [[ "$stage" == drm ]] || { printf 'stop not_drm'; return 1; }
     [[ "$logout" == 1 ]] && { printf 'stop logout'; return 1; }
-    [[ "$RESTART_CRASH_RCS" == *" $rc "* ]] || { printf 'stop not_crash rc=%s' "$rc"; return 1; }
-    [[ "$presented" == 1 ]] || { printf 'stop before_presented'; return 1; }
+    (( rc != 0 )) || { printf 'stop not_crash rc=%s' "$rc"; return 1; }
+    if [[ "$presented" == 1 ]]; then
+        [[ "$RESTART_CRASH_RCS" == *" $rc "* ]] || { printf 'stop not_crash rc=%s' "$rc"; return 1; }
+    fi
     # A stage that stayed up for the healthy span, or a window that expired, starts a fresh budget.
     if (( elapsed >= RESTART_HEALTHY_S || now - wstart > RESTART_WINDOW_S )); then
         wstart="$now"; count=0
     fi
+    if [[ "$presented" != 1 ]] && (( count == 0 )); then printf 'stop before_presented'; return 1; fi
     if (( count >= RESTART_MAX )); then printf 'stop budget_exhausted count=%s' "$count"; return 1; fi
     printf 'restart %s %s' "$wstart" "$(( count + 1 ))"
 }
@@ -292,44 +375,90 @@ chain_stage_presented() {
     grep -aqF 'FLAMEWM-WAYLAND-STARTUP stage=presented status=ok code=8' "$CHAIN_CACHE_DIR/wayland-session.log"
 }
 
-# Bounded reap of every owned descendant (the crashed compositor included). A restart is only
-# allowed when none is left, so the old process never shares DRM master or the VT with the new one.
-chain_reap_owned() {
-    local i pid left
-    local -a pids=()
-    chain_cleanup "${FLAMEWM_SESSION_CLEANUP_GRACE_S:-1}"
-    # chain_descendants walks every /proc entry, so re-scan every 0.5 s and only check
-    # the known pids in between: the same 5 s bound, a fraction of the /proc reads.
+# Set when a restart was refused for a reason that must end the session (budget spent, session locked,
+# state or reap failure). The chain then returns 0 without the recovery screen or the nested stage.
+CHAIN_END_SESSION=0
+chain_restart_refused() { # reason rc
+    CHAIN_END_SESSION=1
+    chain_record drm fail "restart_refused" "$2" "$(chain_works drm)" "$(chain_degraded drm)" \
+        "reason=$1,next=session_end"
+}
+
+# Stops only what the crashed compositor leaves that a new one must not share: its XWayland server and
+# FlameWM's own helper programs (`flamewm-*` in the FlameWM bin directory; the new compositor starts those
+# services again, so an old copy would be a duplicate). Other applications are left running: they hold no
+# DRM master and reconnect to the socket. Candidates are this run's token-tagged processes only
+# (chain_descendants). Returns 1 if a victim is still alive after SIGKILL: the caller ends the session.
+chain_restart_reap() {
+    local pid exe i left bindir
+    local -a victims=() pids=()
+    bindir="$(flamewm_bindir)"
+    mapfile -t pids < <(chain_descendants | sort -un)
+    for pid in "${pids[@]}"; do
+        [[ -n "$pid" && "$pid" != "$$" && "$pid" != "$CHAIN_WATCHDOG_PID" ]] || continue
+        exe="$(readlink "/proc/$pid/exe" 2>/dev/null)" || continue
+        exe="${exe% (deleted)}"
+        case "$exe" in
+            */Xwayland) victims+=("$pid") ;;
+            "$bindir"/flamewm-*) victims+=("$pid") ;;
+        esac
+    done
+    chain_lifecycle restart_reap "victims=${#victims[@]}"
+    for pid in "${victims[@]}"; do kill -TERM "$pid" 2>/dev/null || :; done
     for (( i = 0; i < 50; i++ )); do
-        if (( i % 5 == 0 )); then
-            mapfile -t pids < <(chain_descendants | sort -un)
-        fi
         left=0
-        for pid in "${pids[@]}"; do
-            if [[ -n "$pid" && "$pid" != "$$" ]] && kill -s 0 "$pid" 2>/dev/null; then left=1; break; fi
+        for pid in "${victims[@]}"; do
+            if kill -s 0 "$pid" 2>/dev/null; then left=1; break; fi
         done
         (( left == 0 )) && return 0
         chain_pause 0.1
     done
-    return 1
+    for pid in "${victims[@]}"; do kill -KILL "$pid" 2>/dev/null || :; done
+    chain_pause 0.2
+    for pid in "${victims[@]}"; do
+        kill -s 0 "$pid" 2>/dev/null && return 1
+    done
+    return 0
 }
 
-# Called after a DRM stage exits non-zero. Returns 0 when the stage should be relaunched (the old
-# compositor is reaped and the budget is recorded), 1 otherwise. Args: rc stage_elapsed_s.
+# Called after a DRM stage exits non-zero. Returns 0 when the stage should be relaunched, 1 otherwise.
+# Sets CHAIN_END_SESSION when the restart is refused for a reason that ends the session. Args: rc
+# stage_elapsed_s. The relaunch waits RESTART_RETRY_S only after a failure before presented, never after a
+# crash that had presented, so a healthy compositor restarts at once.
 runtime_restart_try() {
-    local rc="$1" elapsed="$2" presented=0 decision verb new_start new_count now
+    local rc="$1" elapsed="$2" presented=0 decision drc verb new_start new_count now sock
     chain_stage_presented && presented=1
     chain_restart_state_read
     now="$(date +%s)"
-    decision="$(runtime_restart_decision drm "$rc" "$presented" 0 "$elapsed" "$RESTART_WSTART" "$RESTART_COUNT" "$now")" \
-        || return 1
+    decision="$(runtime_restart_decision drm "$rc" "$presented" 0 "$elapsed" "$RESTART_WSTART" "$RESTART_COUNT" "$now")"
+    drc=$?
+    if (( drc != 0 )); then
+        [[ "$decision" == "stop budget_exhausted"* ]] && chain_restart_refused budget_exhausted "$rc"
+        return 1
+    fi
     read -r verb new_start new_count <<< "$decision"
     [[ "$verb" == restart ]] || return 1
+    # A locked session is never brought back by a restart: the new compositor would start unlocked. With no
+    # marker path the lock state cannot be known, so that case refuses too.
+    if [[ -z "${FLAMEWM_SESSION_LOCK_MARKER:-}" ]]; then
+        chain_restart_refused lock_guard_unavailable "$rc"
+        return 1
+    fi
+    if [[ -e "$FLAMEWM_SESSION_LOCK_MARKER" ]]; then
+        chain_restart_refused session_locked "$rc"
+        return 1
+    fi
     # Persist the budget before relaunching: a state write failure must not allow an unbounded loop.
-    ( umask 077; printf '%s %s\n' "$new_start" "$new_count" > "$CHAIN_RESTART_STATE" ) 2>/dev/null || return 1
-    chain_reap_owned || return 1
+    ( umask 077; printf '%s %s\n' "$new_start" "$new_count" > "$CHAIN_RESTART_STATE" ) 2>/dev/null \
+        || { chain_restart_refused state_unwritable "$rc"; return 1; }
+    chain_restart_reap || { chain_restart_refused reap_failed "$rc"; return 1; }
+    # The dead compositor's socket file is ours alone (the name carries this run's token) and no listener
+    # is left on it; removing it lets the new compositor bind the same name whatever the libwayland version.
+    sock="${XDG_RUNTIME_DIR:-}/wayland-flame-${FLAMEWM_SESSION_TOKEN:-}"
+    if [[ -n "${XDG_RUNTIME_DIR:-}" && -e "$sock" ]]; then rm -f "$sock" 2>/dev/null || :; fi
+    if (( presented == 0 )); then chain_pause "$RESTART_RETRY_S"; fi
     chain_record drm restart runtime_crash "$rc" "$(chain_works drm)" "$(chain_degraded drm)" \
-        "attempt=$new_count,of=$RESTART_MAX,window_s=$RESTART_WINDOW_S"
+        "attempt=$new_count,of=$RESTART_MAX,window_s=$RESTART_WINDOW_S,presented=$presented"
     return 0
 }
 
@@ -473,7 +602,13 @@ flamewm_foreign_drm_master_active() {
 
 # ---- Recovery, cleanup and exit: the path from "every stage failed" to the display manager ----------
 # Every wait below is bounded and polls with `read -t` on a private pipe (no sleep, no unbounded wait).
-chain_pause() { read -r -t "$1" <> <(:) 2>/dev/null || :; }
+# Fork-free bounded pause: `read -t` on a pipe whose write end this shell holds, opened once on first use.
+# The read waits the full interval because nothing ever closes that write end (no EOF, no external sleep).
+_chain_pause_fd=""
+chain_pause() {
+    if [[ -z "$_chain_pause_fd" ]]; then exec {_chain_pause_fd}<> <(:); fi
+    read -r -t "$1" -u "$_chain_pause_fd" 2>/dev/null || :
+}
 
 # Run a command with a hard bound. Without `timeout`, poll the pid with `read -t` and escalate
 # TERM then KILL, so a stuck loginctl can never hold the logout forever.
@@ -512,7 +647,8 @@ chain_logout_requested() {
 # bookkeeping failure (systemd activation environment restore during session teardown) must not
 # turn a clean compositor exit into a session failure screen.
 logout_marker_present() {
-    [[ -n "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" && -e "$FLAMEWM_SESSION_LOGOUT_MARKER" ]]
+    [[ -n "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" && -f "$FLAMEWM_SESSION_LOGOUT_MARKER" \
+        && ! -L "$FLAMEWM_SESSION_LOGOUT_MARKER" ]]
 }
 
 # True once a logout was recorded, even after the one-shot marker has been consumed. SDDM's helper
@@ -614,8 +750,9 @@ CHAIN_PHASE="stages"
 chain_on_signal() { # signal
     local sig="$1"
     if [[ "$CHAIN_PHASE" == stages ]]; then
-        # A stage is running: forward, its exit status ends the loop like a requested logout.
-        chain_forward "$sig"
+        # A stage is running: forward, its exit status ends the loop like a requested logout. Between two
+        # stages (the restart retry pause) there is no child yet: remember the request so no relaunch follows.
+        if [[ -n "$CHAIN_CHILD" ]]; then chain_forward "$sig"; else CHAIN_SIGNALED="$sig"; fi
         return 0
     fi
     # Recovery or teardown: end the helper and go straight to cleanup. Never re-enter the stages.
@@ -676,7 +813,7 @@ chain_finish() { # rc
         CHAIN_WATCHDOG_PID=""
     fi
     logout_marker_present && FLAMEWM_LOGOUT_REQUESTED=1
-    rm -f "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" 2>/dev/null || :
+    rm -f "${FLAMEWM_SESSION_LOGOUT_MARKER:-}" "${FLAMEWM_SESSION_LOCK_MARKER:-}" "${FLAMEWM_SESSION_HEALTH_FILE:-}" 2>/dev/null || :
     chain_release_session
     chain_lifecycle session_exit "rc=$1"
 }
@@ -761,6 +898,8 @@ chain_supervisor_stages() {
         # Relaunch loop: only a DRM stage that crashed by signal after `presented` is re-entered
         # (runtime_restart_try decides, and reaps the old compositor first). Everything else breaks out.
         while :; do
+            # A logout that arrived while no child ran (the restart retry pause) ends the chain here.
+            if [[ -n "$CHAIN_SIGNALED" ]]; then return 0; fi
             stage_t0_ms="$(chain_now_ms)"
             env FLAMEWM_SESSION_ATTEMPT="$stage" FLAMEWM_CHAIN_OWNER="$$" "$0" ${base_args[@]+"${base_args[@]}"} --backend="$stage" & CHAIN_CHILD=$!
             chain_wait "$CHAIN_CHILD"; rc=$?
@@ -795,6 +934,12 @@ chain_supervisor_stages() {
             fi
             break
         done
+        # A refused restart ends the session: the display manager shows its login screen again. No recovery
+        # screen and no nested attempt, so nothing is started on a VT whose compositor just failed.
+        if (( CHAIN_END_SESSION )); then
+            chain_record "$stage" ok restart_refused_session_end 0 "$(chain_works "$stage")" "none" "chain_stopped"
+            return 0
+        fi
         if [[ "$stage" == drm ]] && (( rc == 9 )); then
             chain_record drm skip drm_master_busy "$rc" "$(chain_works drm)" "$(chain_degraded drm)" "next=nested"
             continue
@@ -836,12 +981,12 @@ trap 'preflight_signal TERM 143' TERM
 trap 'preflight_signal INT 130' INT
 trap 'preflight_signal HUP 129' HUP
 
-STARTUP_TIMEOUT_MS="${FLAMEWM_WAYLAND_STARTUP_TIMEOUT_MS:-5000}"
+STARTUP_TIMEOUT_MS="${FLAMEWM_WAYLAND_STARTUP_TIMEOUT_MS:-90000}"
 SHUTDOWN_TIMEOUT_MS="${FLAMEWM_WAYLAND_SHUTDOWN_TIMEOUT_MS:-10000}"
-READY_TIMEOUT_MS="${FLAMEWM_WAYLAND_READY_TIMEOUT_MS:-25000}"
-[[ "$STARTUP_TIMEOUT_MS" =~ ^[0-9]+$ ]] || STARTUP_TIMEOUT_MS=5000
+READY_TIMEOUT_MS="${FLAMEWM_WAYLAND_READY_TIMEOUT_MS:-90000}"
+[[ "$STARTUP_TIMEOUT_MS" =~ ^[0-9]+$ ]] || STARTUP_TIMEOUT_MS=90000
 [[ "$SHUTDOWN_TIMEOUT_MS" =~ ^[0-9]+$ ]] || SHUTDOWN_TIMEOUT_MS=10000
-[[ "$READY_TIMEOUT_MS" =~ ^[0-9]+$ ]] || READY_TIMEOUT_MS=25000
+[[ "$READY_TIMEOUT_MS" =~ ^[0-9]+$ ]] || READY_TIMEOUT_MS=90000
 # Per-session socket name: two sessions of one UID share $XDG_RUNTIME_DIR, so a fixed name let one session
 # validate and export another session's compositor. The compositor reads this name from the environment.
 # An inherited socket name is honoured only for a chain child: a session started inside another session
@@ -1095,16 +1240,7 @@ if [[ "${XDG_CURRENT_DESKTOP:-}" != "FlameWM" ]]; then
     export XDG_CURRENT_DESKTOP=FlameWM
 fi
 export XDG_MENU_PREFIX=flamewm-
-# Installed at <prefix>/libexec/flamewm with the binaries at <prefix>/bin: derive BINDIR from
-# CHAIN_BINDIR so a --prefix install (e.g. /usr/local, ~/.local) does not look in /usr/bin.
-BINDIR="${FLAMEWM_BINDIR:-}"
-if [[ -z "$BINDIR" ]]; then
-    BINDIR=/usr/bin
-    # Only an installed copy (libexec/flamewm). A checkout run from scripts/ must not resolve ../../bin (e.g. ~/bin).
-    if [[ "$CHAIN_BINDIR" == */libexec/flamewm && -x "$CHAIN_BINDIR/../../bin/flamewm-wayland" ]]; then
-        BINDIR="$(readlink -f "$CHAIN_BINDIR/../../bin")"
-    fi
-fi
+BINDIR="$(flamewm_bindir)"
 SESSION="${FLAMEWM_WAYLAND_BINARY:-$BINDIR/flamewm-wayland}"
 # Shell and desktop are the same X11 clients the X11 session starts; flamewm-wayland runs them on
 # the XWayland DISPLAY once XWayland is ready. The X11 WM (flamewm-wm) is not started here: its
@@ -1112,6 +1248,28 @@ SESSION="${FLAMEWM_WAYLAND_BINARY:-$BINDIR/flamewm-wayland}"
 BRIDGE="${FLAMEWM_SERVICES_BINARY:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-desktop-services}"
 export FLAMEWM_WAYLAND_SESSION=1
 export FLAMEWM_WAYLAND_AUTOSTART="${FLAMEWM_WAYLAND_AUTOSTART:-$BINDIR/flamewm-desktop:$BINDIR/flamewm-shell}"
+
+# Built-in stand-in for `flamewm-session --log-cap`, used only when that helper is missing. It keeps
+# "$1" at most FALLBACK_LOG_CAP_BYTES: a full file moves to "$1.1" (one rotation, not the helper's four).
+# Lines longer than 8 KiB are split rather than held in memory. Byte counting uses LC_ALL=C so the
+# cap is in bytes. It only runs in the forked output child, never in the session shell itself.
+FALLBACK_LOG_CAP_BYTES=$((10 * 1024 * 1024))
+flamewm_log_fallback_cap() {
+    local LC_ALL=C file="$1" line="" need size
+    size="$(stat -c %s -- "$file" 2>/dev/null)" || size=0
+    exec 8>>"$file" || exec 8>/dev/null
+    while IFS= read -r -n 8192 line || [[ -n "$line" ]]; do
+        need=$(( ${#line} + 1 ))
+        if (( size + need > FALLBACK_LOG_CAP_BYTES )); then
+            exec 8>&-
+            mv -f -- "$file" "$file.1" 2>/dev/null || :
+            exec 8>>"$file" || exec 8>/dev/null
+            size=0
+        fi
+        printf '%s\n' "$line" >&8 2>/dev/null || :
+        size=$(( size + need ))
+    done
+}
 
 # Log setup. The log and its directory are private (umask 077 + chmod 600) and LOG_FILE stays empty
 # when the log cannot be written, in which case the inherited streams are used.
@@ -1138,26 +1296,27 @@ if [[ -n "${HOME:-}${XDG_CACHE_HOME:-}" ]] && mkdir -p "$LOG_DIR" 2>/dev/null &&
             # stop signals the session forwards and keeps no activation-environment lock (fd 9).
             exec > >(trap '' INT TERM HUP; exec "$LOG_HELPER" --log-cap="$LOG_FILE" 9>&- >/dev/null 2>&1) 2>&1
         else
-            exec >>"$LOG_FILE" 2>&1
+            # Helper missing (partial install): keep the same bound with the built-in reader. It never
+            # exits while the session writes, so a failing log cannot send SIGPIPE to the session.
+            printf '%s flamewm-wayland-session: log helper missing (%s); built-in %s-byte cap in use\n' \
+                "$(date '+%F %T' 2>/dev/null)" "$LOG_HELPER" "$FALLBACK_LOG_CAP_BYTES" >>"$LOG_FILE" 2>/dev/null || :
+            exec > >(trap '' INT TERM HUP; flamewm_log_fallback_cap "$LOG_FILE" 9>&- >/dev/null 2>&1) 2>&1
         fi
     fi
 fi
 
-# Private per-user runtime dir when the session has none (no logind/elogind/pam_systemd: sysvinit, runit,
-# bare startx, some lightdm setups). Only a dir this uid owns with mode 0700 is accepted, never a
-# symlink and never another user's directory in the shared temp root. Prints the path or returns 1.
-make_private_runtime_dir() {
-    local uid dir mode
-    uid="$(id -u 2>/dev/null)" || return 1
-    dir="${TMPDIR:-/tmp}/flamewm-runtime-$uid"
-    if [[ ! -e "$dir" && ! -L "$dir" ]]; then mkdir -m 700 "$dir" 2>/dev/null || return 1; fi
-    [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 1
-    mode="$(stat -c %a "$dir" 2>/dev/null)" || return 1
-    if (( 8#$mode & 077 )); then chmod 700 "$dir" 2>/dev/null || return 1; fi
-    printf '%s' "$dir"
-}
-
 pid_alive() { [[ -n "${1:-}" ]] && kill -s 0 "$1" 2>/dev/null; }
+# BEGIN pid-running (pure; scripts/tests/session-runtime-restart.sh extracts this block)
+# Liveness that a zombie does not pass: `kill -s 0` still succeeds on an exited child nobody has waited for yet,
+# so a poll loop that must end when the compositor exits asks /proc for the state letter as well.
+pid_running() {
+    local stat="" rest
+    [[ -n "${1:-}" ]] && kill -s 0 "$1" 2>/dev/null || return 1
+    { read -r stat < "/proc/$1/stat"; } 2>/dev/null || return 0
+    rest="${stat##*) }"
+    [[ "${rest%% *}" != Z && "${rest%% *}" != X ]]
+}
+# END pid-running
 run_bounded() {
     local seconds="$1"; shift
     # 9>&- : a bounded child never inherits the activation-environment lock (see activation-lock).
@@ -1401,6 +1560,67 @@ compositor_presented() {
     [[ -n "${compositor_presented_ms:-}" ]]
 }
 
+# ---- Responsiveness countdown ---------------------------------------------------------------------
+# A frozen compositor owns the VT (DRM master, graphics mode), so nothing else can paint over its last frame:
+# the countdown below reaches the screen only where the VT is in text mode, and it always reaches the log.
+# That is the honest limit; a compositor that is slow but still looping can draw its own overlay instead.
+# BEGIN responsiveness-overlay (pure; scripts/tests/session-runtime-restart.sh extracts this block)
+# Deadline (uptime ms) from a health file body, printed only when present and numeric.
+health_deadline_ms() {
+    local -a fields=()
+    local field
+    read -r -a fields <<< "${1:-}"
+    for field in ${fields[@]+"${fields[@]}"}; do
+        case "$field" in
+            deadline_uptime_ms=*)
+                field="${field#deadline_uptime_ms=}"
+                [[ "$field" =~ ^[0-9]+$ ]] && printf '%s' "$field"
+                return 0
+                ;;
+        esac
+    done
+    return 0
+}
+# Whole seconds left for the countdown, rounded up; 0 once the deadline has passed.
+countdown_seconds() { # remaining_ms
+    local ms="$1"
+    if (( ms <= 0 )); then printf '0'; else printf '%s' "$(( (ms + 999) / 1000 ))"; fi
+}
+# The overlay line. Plain text, so it reads the same on a text VT and in the log.
+countdown_text() { # remaining_ms
+    printf 'FlameWM has not responded. Restarting in %s s' "$(countdown_seconds "$1")"
+}
+# END responsiveness-overlay
+
+# Last countdown second drawn ("" when no countdown is on screen); the line is repainted once a second.
+HANG_SHOWN=""
+# One poll of the health file. Declared stall: draw or refresh the countdown. No declaration: clear it once.
+hang_tick() {
+    local file="${FLAMEWM_SESSION_HEALTH_FILE:-}" body="" deadline="" left secs
+    if [[ -n "$file" && -f "$file" && ! -L "$file" ]]; then
+        read -r body < "$file" 2>/dev/null || body=""
+    fi
+    deadline="$(health_deadline_ms "$body")"
+    if [[ -z "$deadline" ]]; then
+        if [[ -n "$HANG_SHOWN" ]]; then
+            HANG_SHOWN=""
+            log "FLAMEWM-WAYLAND-HEALTH countdown cleared"
+            printf '\r\033[2K' 2>/dev/null >/dev/tty || :
+        fi
+        return 0
+    fi
+    left=$(( deadline - $(uptime_ms) ))
+    secs="$(countdown_seconds "$left")"
+    if [[ -z "$HANG_SHOWN" ]]; then
+        log "FLAMEWM-WAYLAND-HEALTH flamewm has not responded; restarting in ${secs}s unless its loop recovers"
+    fi
+    if [[ "$secs" != "$HANG_SHOWN" ]]; then
+        HANG_SHOWN="$secs"
+        printf '\r\033[2K%s' "$(countdown_text "$left")" 2>/dev/null >/dev/tty || :
+    fi
+    return 0
+}
+
 # Signal handling: forward the signal we received (not always TERM), then KILL only that pid after the
 # grace period. The watchdog polls instead of sleeping once, so it exits as soon as the child is gone.
 on_signal() {
@@ -1420,7 +1640,7 @@ on_signal() {
             remaining=$(( SHUTDOWN_TIMEOUT_MS / 100 ))
             while (( remaining-- > 0 )); do
                 kill -s 0 "$session_pid" 2>/dev/null || exit 0
-                sleep 0.1
+                chain_pause 0.1
             done
             printf '%s flamewm-wayland-session: flamewm-wayland pid=%s ignored SIG%s; sending SIGKILL\n' \
                 "$(date '+%F %T' 2>/dev/null)" "$session_pid" "$sig"
@@ -1453,7 +1673,9 @@ fi
 # (crates/flamewm-wm-wayland/src/control.rs:managed_logout), which otherwise reads as
 # "logout unavailable" and hides the entry from the session menu.
 # Both are scoped to the compositor command: they describe this one child, not the session.
-compositor_env=(FLAMEWM_SESSION_LOGOUT_OWNER=1 "FLAMEWM_SESSION_SUPERVISOR_PID=$$" "FLAMEWM_SESSION_LOGOUT_MARKER=$FLAMEWM_SESSION_LOGOUT_MARKER")
+# A health file left by an earlier compositor (an abort clears its own, a kill may not) must not draw a countdown.
+rm -f "${FLAMEWM_SESSION_HEALTH_FILE:-}" 2>/dev/null || :
+compositor_env=(FLAMEWM_SESSION_LOGOUT_OWNER=1 "FLAMEWM_SESSION_SUPERVISOR_PID=$$" "FLAMEWM_SESSION_LOGOUT_MARKER=${FLAMEWM_SESSION_LOGOUT_MARKER:-}")
 if (( ${#compositor_args[@]} > 0 )); then
     env "${compositor_env[@]}" "$SESSION" "${compositor_args[@]}" & session_pid=$!
 else
@@ -1506,11 +1728,17 @@ socket_validate() { # path
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     socket_path="$XDG_RUNTIME_DIR/$SOCKET_NAME"
     waited=0
-    while (( waited < STARTUP_TIMEOUT_MS )); do
+    slow_logged=0
+    while :; do
         if socket_validate "$socket_path"; then socket_ok=1; break; fi
         scan_compositor
         pid_alive "$session_pid" || break
-        sleep 0.1
+        if (( slow_logged == 0 && waited >= STARTUP_TIMEOUT_MS )); then
+            slow_logged=1
+            log "socket not validated after ${STARTUP_TIMEOUT_MS}ms; a slow start is not stopped"
+        fi
+        hang_tick
+        chain_pause 0.1
         waited=$(( waited + 100 ))
     done
     # One last probe at the end of the budget: the throttle must not hide a socket
@@ -1535,7 +1763,8 @@ fi
 xwayland_display=""
 if (( socket_ok )) && [[ -n "$LOG_FILE" ]]; then
     waited=0
-    while (( waited < STARTUP_TIMEOUT_MS )); do
+    slow_logged=0
+    while :; do
         # Grep the log only every 300 ms: the announcement is a one-line event and a
         # sub-second detection delay is irrelevant next to the socket/XWayland budget.
         if (( waited % 300 == 0 )); then
@@ -1546,7 +1775,13 @@ if (( socket_ok )) && [[ -n "$LOG_FILE" ]]; then
         fi
         scan_compositor
         pid_alive "$session_pid" || break
-        sleep 0.1
+        if (( slow_logged == 0 && waited >= STARTUP_TIMEOUT_MS )); then
+            slow_logged=1
+            log "XWayland has not announced its display after ${STARTUP_TIMEOUT_MS}ms; waiting on, a slow start is not stopped"
+            stage xwayland fail 0 "slow_not_announced,timeout_ms=$STARTUP_TIMEOUT_MS,continuing"
+        fi
+        hang_tick
+        chain_pause 0.1
         waited=$(( waited + 100 ))
     done
     # Final look after the budget: the 300 ms cadence must not miss a line that
@@ -1583,7 +1818,7 @@ if [[ "$backend" == drm ]] && (( socket_ok )) && [[ -n "$LOG_FILE" && -z "$xwayl
     stage exit fail 3 "xwayland_unavailable,$xwayland_why"
     kill -TERM "$session_pid" 2>/dev/null || :
     remaining=20
-    while (( remaining-- > 0 )) && pid_alive "$session_pid"; do sleep 0.1; done
+    while (( remaining-- > 0 )) && pid_alive "$session_pid"; do chain_pause 0.1; done
     pid_alive "$session_pid" && kill -KILL "$session_pid" 2>/dev/null
     elapsed_ms=$(( $(now_ms) - start_ms ))
     report_failure xwayland_unavailable 3 none "$xwayland_why"
@@ -1789,61 +2024,29 @@ envsync_publish() {
 # event loop started) nor `stage=firstframe status=ok code=7` (a flip was queued) is evidence of that,
 # and the difference is the reported hardware bug: a queued flip that never completes leaves a black
 # panel under a compositor that owns DRM master. `firstframe` is still read, but only to name that case
-# in the report (`detail=queued_but_not_presented`). Bounded, measured from the compositor start: TERM,
-# a 2 s grace, then KILL to that one pid only (the same shape as the signal path above). The failure
-# report names reason=no_first_frame_timeout, and the session exit is non-zero.
-first_frame_timed_out=0
-failure_reported=0
+# in the report (`detail=queued_but_not_presented`). Not a kill: past READY_TIMEOUT_MS the wait is logged as
+# slow once and continues while the compositor is alive. The compositor's own first-frame deadline and the
+# freeze path end a dead start; this wrapper never stops a compositor for being slow.
 if [[ -z "$LOG_FILE" ]]; then
     # Without a log the compositor's lines cannot be observed: never kill a compositor we cannot see.
     stage presented skip 0 "no_log,continuing"
 else
+    slow_logged=0
     while :; do
         scan_compositor
         compositor_presented && break
         pid_alive "$session_pid" || break
-        (( $(now_ms) - start_ms < READY_TIMEOUT_MS )) || break
-        sleep 0.1
+        if (( slow_logged == 0 && $(now_ms) - start_ms >= READY_TIMEOUT_MS )); then
+            slow_logged=1
+            log "still starting: flamewm-wayland has not reported stage=presented status=ok code=8 after ${READY_TIMEOUT_MS}ms; a slow start is not stopped"
+            stage presented fail 0 "slow_not_presented,timeout_ms=$READY_TIMEOUT_MS,continuing"
+        fi
+        hang_tick
+        chain_pause 0.1
     done
-    # Throttled scans may have missed a `presented` line written in the last interval:
-    # read the log once more before deciding to stop a compositor that did present.
+    # Throttled scans may have missed a `presented` line written in the last interval: read the log once more.
     scan_compositor force
-    if ! compositor_presented && pid_alive "$session_pid"; then
-        first_frame_timed_out=1
-        missing=""
-        [[ -z "${compositor_ready_ms:-}" ]] && missing+="no_ready,"
-        [[ -z "${compositor_firstframe_ms:-}" ]] && missing+="no_firstframe,"
-        missing+="no_presented,"
-        # The black-panel case is the one where the flip was queued and never came back; a compositor
-        # that never queued anything is a different failure and must not be described as one.
-        if [[ -n "${compositor_firstframe_ms:-}" ]]; then
-            gate_detail="queued_but_not_presented"
-        else
-            gate_detail="no_frame_queued"
-        fi
-        log "FAILED: flamewm-wayland did not report stage=presented status=ok code=8 within ${READY_TIMEOUT_MS}ms (missing ${missing%,}, detail=${gate_detail}); stopping it"
-        stage presented fail 0 "no_first_frame_timeout,timeout_ms=$READY_TIMEOUT_MS,missing=${missing%,},detail=${gate_detail},continuing"
-        kill -TERM "$session_pid" 2>/dev/null || :
-        # 2 s grace, then SIGKILL: a compositor wedged in a modeset or a fence ignores TERM, and the
-        # user is staring at a black VT while we wait. Bounded on both sides, that one pid only.
-        grace_ms=2000
-        (( SHUTDOWN_TIMEOUT_MS < grace_ms )) && grace_ms="$SHUTDOWN_TIMEOUT_MS"
-        remaining=$(( grace_ms / 100 ))
-        (( remaining > 0 )) || remaining=1
-        while (( remaining-- > 0 )) && pid_alive "$session_pid"; do sleep 0.1; done
-        if pid_alive "$session_pid"; then
-            log "flamewm-wayland pid=$session_pid ignored SIGTERM after the presentation timeout; sending SIGKILL"
-            kill -KILL "$session_pid" 2>/dev/null || :
-            # Never wait forever for the corpse either.
-            remaining=$(( grace_ms / 100 ))
-            (( remaining > 0 )) || remaining=1
-            while (( remaining-- > 0 )) && pid_alive "$session_pid"; do sleep 0.1; done
-        fi
-        # The report runs before the exit bookkeeping below, so it is given the elapsed time itself.
-        elapsed_ms=$(( $(now_ms) - start_ms ))
-        report_failure no_first_frame_timeout "timeout" "TERM" "$gate_detail"
-        failure_reported=1
-    elif compositor_presented; then
+    if compositor_presented; then
         stage presented ok 0 "presented,ready_ms=${compositor_ready_ms:-0},firstframe_ms=${compositor_firstframe_ms:-0},presented_ms=${compositor_presented_ms:-0},elapsed_ms=$(now_ms)"
         if (( socket_ok )); then
             stage ready ok 0 "validated,socket=$SOCKET_NAME,presented"
@@ -1857,7 +2060,7 @@ else
 fi
 # Environment sync is published only once the compositor presented a frame (5.5). Liveness is NOT the
 # test: a compositor that presented and then exited quickly was ready, and the exit path restores the env.
-if (( ! first_frame_timed_out )) && { [[ -z "$LOG_FILE" ]] || compositor_presented; }; then
+if [[ -z "$LOG_FILE" ]] || compositor_presented; then
     envsync_publish
 else
     stage envsync skip 0 "compositor_not_ready,not_published"
@@ -1884,12 +2087,15 @@ else
     stage probe skip 0 "healthy_startup,set_FLAMEWM_WAYLAND_PROBE=1_to_run"
 fi
 
-# Wait for the compositor. A forwarded signal interrupts `wait`; loop until the child is really gone.
+# Wait for the compositor. Polled rather than blocked in `wait`, so the responsiveness countdown can be drawn
+# while the compositor is stalled. A zombie ends the poll; the `wait` after it reaps the status.
 result=0
-while :; do
-    wait "$session_pid"; result=$?
-    pid_alive "$session_pid" || break
+while pid_running "$session_pid"; do
+    hang_tick
+    chain_pause 0.25
 done
+wait "$session_pid"; result=$?
+rm -f "${FLAMEWM_SESSION_HEALTH_FILE:-}" 2>/dev/null || :
 scan_compositor force
 elapsed_ms=$(( $(now_ms) - start_ms ))
 elapsed_s=$(( elapsed_ms / 1000 ))
@@ -1904,7 +2110,7 @@ if [[ -n "$bridge_pid" ]]; then
     if pid_alive "$bridge_pid"; then
         kill -TERM "$bridge_pid" 2>/dev/null || :
         remaining=$(( SHUTDOWN_TIMEOUT_MS / 100 ))
-        while (( remaining-- > 0 )) && pid_alive "$bridge_pid"; do sleep 0.1; done
+        while (( remaining-- > 0 )) && pid_alive "$bridge_pid"; do chain_pause 0.1; done
         if pid_alive "$bridge_pid"; then
             log "service bridge pid=$bridge_pid ignored SIGTERM; sending SIGKILL"
             kill -KILL "$bridge_pid" 2>/dev/null || :
@@ -1946,9 +2152,8 @@ if (( result != 0 && elapsed_ms < 5000 )) && [[ -z "$pending_signal" ]]; then
 fi
 
 # The block the user sees on the VT (and finds later in the cache file). A signal we forwarded
-# ourselves is a requested logout, not a diagnosed failure. The presentation gate above already
-# reported its own reason, so this cannot report the same death twice.
-if (( result != 0 )) && [[ -z "$pending_signal" ]] && (( ! failure_reported )) && ! logout_requested; then
+# ourselves is a requested logout, not a diagnosed failure. Each death is reported once, here.
+if (( result != 0 )) && [[ -z "$pending_signal" ]] && ! logout_requested; then
     if (( died_before_ready )); then
         report_failure died_before_ready "$result" "$exit_signal" "${gate_detail:-}"
     else
@@ -1977,9 +2182,6 @@ fi
 # A session without XWayland never showed its shell: fail it with its own code.
 if (( xwayland_failed )); then result=3; fi
 
-# A timed-out compositor that then managed to exit 0 is still a failed session start.
-if (( first_frame_timed_out )) && (( result == 0 )); then result=124; fi
-
 # A requested logout is decided by the marker, not by teardown noise. SDDM's helper reaps this
 # process and exits with the same status; only 0 restarts the greeter instead of showing the
 # failure screen. A stage re-exec leaves the marker for its supervisor to consume; a direct run
@@ -1994,7 +2196,6 @@ fi
 
 exit_detail="elapsed=${elapsed_ms}ms,elapsed_s=${elapsed_s},backend=$backend,signal=${pending_signal:-none},compositor_signal=${exit_signal}"
 (( died_before_ready )) && exit_detail+=",died_before_ready"
-(( first_frame_timed_out )) && exit_detail+=",no_first_frame_timeout"
 if (( result == 0 )); then
     stage exit ok 0 "$exit_detail"
 else

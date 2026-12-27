@@ -31,15 +31,6 @@ pub const OUTSIDE_RELEASE_ACTION: &str = "surface.outside.release";
 /// closed. Trade-off: a bell click within this window after an outside close is swallowed too.
 pub const CLOSE_LATCH_TTL: Duration = Duration::from_secs(1);
 
-/// True when a secondary-button release on a notification card dismisses it instead of invoking
-/// the body action. Primary and other buttons keep their existing behaviour.
-#[must_use]
-pub fn is_secondary_dismiss(action: &str, button: u32) -> bool {
-    action == DISMISS_ACTION
-        && flamewm_ui_x11::PointerButton::from_raw_x(button)
-            == flamewm_ui_x11::PointerButton::Secondary
-}
-
 /// True when a release on the bell opens the centre. Only non-secondary buttons do: a secondary
 /// release belongs to the tray context menu (the shared "Disable icon" row).
 #[must_use]
@@ -48,9 +39,6 @@ pub fn opens_center_on_release(action: &str, button: u32) -> bool {
         && flamewm_ui_x11::PointerButton::from_raw_x(button)
             != flamewm_ui_x11::PointerButton::Secondary
 }
-
-/// Body action of a toast card; a primary release invokes `default` or dismisses.
-pub const DISMISS_ACTION: &str = "notification.dismiss";
 
 /// True when an outside-press release closes the open center. Matches the quick popups' rule.
 #[must_use]
@@ -238,7 +226,7 @@ pub fn view(history: &NotificationHistory) -> CenterView {
                 });
                 groups.len() - 1
             }
-            // Beyond the visible slots: still counted by nothing shown, so skip the work.
+            // No slot is left for this source: its rows are neither shown nor counted.
             None => continue,
         };
         let group = &mut groups[slot];
@@ -278,20 +266,6 @@ pub fn view(history: &NotificationHistory) -> CenterView {
         dnd: history.dnd(),
         groups,
         muted_apps,
-    }
-}
-
-/// Drops action buttons of items whose notification is no longer active, since the client can
-/// no longer be answered for them.
-pub fn hide_inactive_actions(view: &mut CenterView, is_active: impl Fn(u32) -> bool) {
-    for item in view
-        .groups
-        .iter_mut()
-        .flat_map(|group| group.items.iter_mut())
-    {
-        if !is_active(item.notification_id) {
-            item.actions.clear();
-        }
     }
 }
 
@@ -574,8 +548,8 @@ fn project(
                 item.is_some() && focus == Some(base + item_slot),
             ));
             if let Some(item) = item {
-                out.push(text(item_ids.summary.as_str(), item.summary.clone()));
-                out.push(text(item_ids.body.as_str(), item.body.clone()));
+                out.push(text(item_ids.summary.as_str(), item.summary.as_str()));
+                out.push(text(item_ids.body.as_str(), item.body.as_str()));
             }
             // The row wrapper is toggled as a whole: a leaf button hidden under a visible row
             // is not repainted by the document, so the wrapper carries the transition.
@@ -769,8 +743,8 @@ pub fn key_action(payload: &str, focus: Option<usize>, view: &CenterView) -> Opt
     }
     let (modifiers, key) = crate::launcher::parse_typed_key(payload)?;
     if key == "Delete"
-        && modifiers.split('+').any(|modifier| modifier == "Ctrl")
-        && modifiers.split('+').any(|modifier| modifier == "Shift")
+        && flamewm_api::chord::chord_tokens(modifiers).any(|modifier| modifier == "Ctrl")
+        && flamewm_api::chord::chord_tokens(modifiers).any(|modifier| modifier == "Shift")
     {
         return Some(KeyAction::ClearAll);
     }
@@ -868,20 +842,11 @@ mod tests {
     }
 
     #[test]
-    fn secondary_release_on_a_card_dismisses_and_primary_is_unchanged() {
-        assert!(is_secondary_dismiss(DISMISS_ACTION, 3));
-        assert!(!is_secondary_dismiss(DISMISS_ACTION, 1));
-        assert!(!is_secondary_dismiss(DISMISS_ACTION, 2));
-        assert!(!is_secondary_dismiss("notification.action.1", 3));
-        assert!(!is_secondary_dismiss(OPEN_ACTION, 3));
-    }
-
-    #[test]
     fn bell_release_opens_the_centre_except_on_secondary() {
         assert!(opens_center_on_release(OPEN_ACTION, 1));
         assert!(opens_center_on_release(OPEN_ACTION, 0));
         assert!(!opens_center_on_release(OPEN_ACTION, 3));
-        assert!(!opens_center_on_release(DISMISS_ACTION, 1));
+        assert!(!opens_center_on_release("keyboard.input", 1));
     }
 
     #[test]
@@ -1029,7 +994,7 @@ mod tests {
             },
             0,
         );
-        let mut center = view(&history);
+        let center = view(&history);
         assert_eq!(center.groups[0].items[0].notification_id, 7);
         assert_eq!(
             center.groups[0].items[0].actions.len(),
@@ -1042,10 +1007,11 @@ mod tests {
         assert!(projected.contains(&visible("nc-item-1-1-actions", true)));
         assert!(projected.contains(&visible("nc-item-1-2-action-1", false)));
 
-        hide_inactive_actions(&mut center, |_| false);
-        assert_eq!(center.groups[0].items[0].actions.len(), 0);
-        assert!(nodes_with_focus(&center, None).contains(&visible("nc-item-1-1-action-1", false)));
-        assert!(nodes_with_focus(&center, None).contains(&visible("nc-item-1-1-actions", false)));
+        // No live controls: the toast is gone, so its buttons hide while the row text stays.
+        let gone = nodes_with_actions(&center, None, &[]);
+        assert!(gone.contains(&visible("nc-item-1-1-action-1", false)));
+        assert!(gone.contains(&visible("nc-item-1-1-actions", false)));
+        assert!(gone.contains(&text("nc-item-1-1-summary", "hi")));
     }
 
     #[test]

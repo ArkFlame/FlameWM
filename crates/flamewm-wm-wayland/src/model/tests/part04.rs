@@ -102,6 +102,16 @@ fn reveal_restores_a_minimised_window_and_switches_to_its_workspace() {
     assert!(!model.reveal(9), "unknown window is refused");
 }
 
+#[test]
+fn unknown_window_is_never_shown_even_though_it_is_not_hidden() {
+    let mut model = model_with(&[1, 2]);
+    assert!(model.is_shown(1));
+    assert!(!model.is_shown(9), "unknown id shows nothing");
+    assert!(!model.is_hidden(9));
+    model.switch_workspace(1);
+    assert!(!model.is_shown(1), "other workspace is not shown");
+}
+
 /// Two outputs: a titlebar toggle reflows each maximized window inside its own output's work area.
 /// The window laid out last must not pull the other output's window into its area.
 #[test]

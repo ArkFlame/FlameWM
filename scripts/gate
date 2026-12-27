@@ -12,6 +12,8 @@
 set -uo pipefail
 [ "$#" -ge 1 ] || { echo "usage: scripts/gate <crate> [crate...]" >&2; exit 2; }
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+# Same cargo defaults as dev/check.sh (shared target dir, mold, nice): one cache, no RUSTFLAGS flip-flop.
+. "$ROOT/scripts/dev/env.sh"
 LOG="${GATE_LOG:-/tmp/flamewm-gate-$$.log}"
 LOCK="${GATE_LOCK:-/tmp/opencode/flamewm-terra-cargo.lock}"
 mkdir -p "$(dirname "$LOCK")"
@@ -19,18 +21,24 @@ PKGS=(); for c in "$@"; do PKGS+=(-p "$c"); done
 export GATE_ROOT="$ROOT" GATE_LOG_FILE="$LOG"
 : >"$LOG"
 echo "gate: queued, log $LOG"
-exec flock "$LOCK" bash -c '
+# The exit status is the gate's: 0 only when every step passed (callers and scripts rely on it).
+"${FLAME_NICE[@]}" flock "$LOCK" bash -c '
   cd "$GATE_ROOT"; exec >>"$GATE_LOG_FILE" 2>&1
   [ -n "${FLAMEWM_TOOLCHAIN_BIN:-}" ] && export PATH="$FLAMEWM_TOOLCHAIN_BIN:$PATH"
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
-  T="${GATE_TARGET:-/run/media/linsaftw/SDD/target-shared}"; C="${GATE_CLIPPY_TARGET:-/run/media/linsaftw/SDD/target-clippy189}"
+  T="${GATE_TARGET:-$CARGO_TARGET_DIR}"; C="${GATE_CLIPPY_TARGET:-$PWD/.target/clippy189}"
   all=0
   python3 -I tools/architecture_guard.py; g=$?; echo "EXIT_GUARD=$g"
   cargo fmt --all -- --check; f=$?; echo "EXIT_FMT=$f"
   # Fail fast: clippy first (compile errors + lints on the cheap check build); tests only if it passes.
   CARGO_TARGET_DIR="$C" cargo clippy "$@" --all-features --all-targets -- -D warnings; c=$?; echo "EXIT_CLIPPY=$c"
-  if [ $((g+f+c)) -eq 0 ]; then CARGO_TARGET_DIR="$T" cargo test "$@" --all-features --all-targets; t=$?; else t=skipped; echo "EXIT_TEST=skipped (earlier step failed)"; fi
-  [ "$t" = skipped ] && t=1; [ "$t" = 1 ] || echo "EXIT_TEST=$t"
-  [ $((g+f+t+c)) -eq 0 ] || all=1
+  if [ $((g+f+c)) -eq 0 ]; then
+    CARGO_TARGET_DIR="$T" cargo test "$@" --all-features --all-targets; t=$?
+  else
+    t=skipped; echo "EXIT_TEST=skipped (earlier step failed)"
+  fi
+  [ "$t" = skipped ] || echo "EXIT_TEST=$t"
+  if [ $((g+f+c)) -ne 0 ] || [ "$t" != 0 ]; then all=1; fi
   echo "GATE_DONE all=$all"
+  exit "$all"
 ' _ "${PKGS[@]}"

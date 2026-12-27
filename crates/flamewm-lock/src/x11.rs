@@ -4,11 +4,13 @@
 use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
 use std::os::fd::RawFd;
 use std::ptr;
+use std::sync::Once;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use flamewm_api::keysym::keysym_char;
 
+use crate::secret::push_key;
 use crate::state::Key;
 
 const CURRENT_TIME: c_ulong = 0;
@@ -126,10 +128,14 @@ struct XIEventMask {
     mask: *const u8,
 }
 
+/// Xlib's `XErrorHandler`: `int (*)(Display *, XErrorEvent *)`.
+type XErrorHandlerFn = unsafe extern "C" fn(*mut Display, *mut c_void) -> c_int;
+
 #[link(name = "X11")]
 unsafe extern "C" {
     fn XOpenDisplay(name: *const c_char) -> *mut Display;
     fn XCloseDisplay(display: *mut Display) -> c_int;
+    fn XSetErrorHandler(handler: Option<XErrorHandlerFn>) -> Option<XErrorHandlerFn>;
     fn XDefaultRootWindow(display: *mut Display) -> c_ulong;
     fn XConnectionNumber(display: *mut Display) -> c_int;
     fn XPending(display: *mut Display) -> c_int;
@@ -268,9 +274,35 @@ fn load_xi_select_events() -> Option<XiSelectEventsFn> {
         }
         let symbol = dlsym(handle, c"XISelectEvents".as_ptr());
         if symbol.is_null() {
+            // Nothing will use the handle: release it, as `Dpms::load` does.
+            // SAFETY: `handle` came from a successful dlopen and is not used after this.
+            dlclose(handle);
             return None;
         }
         Some(std::mem::transmute::<*mut c_void, XiSelectEventsFn>(symbol))
+    }
+}
+
+/// Installed once per process, before the lock's first request. Xlib's default handler exits on
+/// any protocol error, and selection errors such as `BadAccess` arrive asynchronously.
+static X_ERROR_HANDLER: Once = Once::new();
+
+/// Swallows an X protocol error: the failed request has no effect and the lock keeps running.
+/// Xlib requires that an error handler return, so it must not call back into Xlib.
+unsafe extern "C" fn survive_x_error(_display: *mut Display, _event: *mut c_void) -> c_int {
+    0
+}
+
+/// Root-window event mask for the lock. Core `ButtonPress` is exclusive on any window (the server
+/// answers a second client's selection with `BadAccess`), so it is taken only when XI2 raw button
+/// presses are not selected; those presses wake the lock without the exclusive bit.
+#[must_use]
+fn root_event_mask(raw_buttons: bool) -> c_long {
+    let base = FOCUS_CHANGE_MASK | KEYMAP_STATE_MASK | POINTER_MOTION_MASK | BUTTON_RELEASE_MASK;
+    if raw_buttons {
+        base
+    } else {
+        base | BUTTON_PRESS_MASK
     }
 }
 
@@ -382,28 +414,24 @@ impl Session {
         if display.is_null() {
             return Err("cannot open X display".to_string());
         }
+        // Before the first request below, so a refused selection cannot exit the lock.
+        X_ERROR_HANDLER.call_once(|| {
+            // SAFETY: `survive_x_error` has the XErrorHandler signature and touches no Xlib state.
+            unsafe { XSetErrorHandler(Some(survive_x_error)) };
+        });
         // SAFETY: `display` is a live connection checked non-null above.
         let root = unsafe { XDefaultRootWindow(display) };
+        let xi_select = load_xi_select_events();
         // SAFETY: display and root are live. Focus and keymap changes on the root tell the lock
-        // that the server may have dropped its grab; pointer and button events turn pointer
-        // activity into a reactor wake instead of a per-tick XQueryPointer round trip.
-        unsafe {
-            XSelectInput(
-                display,
-                root,
-                FOCUS_CHANGE_MASK
-                    | KEYMAP_STATE_MASK
-                    | POINTER_MOTION_MASK
-                    | BUTTON_PRESS_MASK
-                    | BUTTON_RELEASE_MASK,
-            );
-        }
+        // that the server may have dropped its grab; pointer motion turns pointer activity into a
+        // reactor wake instead of a per-tick XQueryPointer round trip.
+        unsafe { XSelectInput(display, root, root_event_mask(xi_select.is_some())) };
         let mut session = Self {
             display,
             root,
             grabbed: false,
             dpms: Dpms::load(),
-            xi_select: load_xi_select_events(),
+            xi_select,
             last_regrab: None,
         };
         session.select_raw_input();
@@ -484,8 +512,10 @@ impl Session {
                         // key consumption in tick) is unchanged. Only pointer and raw activity
                         // ignore synthetic events.
                         batch.keys.presses += 1;
-                        let key = &*(event.0.as_ptr().cast::<XKeyEvent>());
-                        batch.keys.keys.extend(decode_key(self.display, key));
+                        let press = &*(event.0.as_ptr().cast::<XKeyEvent>());
+                        if let Some(key) = decode_key(self.display, press) {
+                            push_key(&mut batch.keys.keys, key);
+                        }
                     }
                     MAPPING_NOTIFY => {
                         // Xlib requires the keyboard map refreshed before keycodes decode again.
@@ -507,6 +537,10 @@ impl Session {
                     GENERIC_EVENT if !synthetic => batch.raw_input = true,
                     _ => {}
                 }
+                // The stack copy still holds the raw press (keycode and modifiers) until the next
+                // read. Zero it here; a `[c_long; 24]` cannot go through the u8 `wipe_bytes` helper.
+                event.0 = [0; 24];
+                std::hint::black_box(&event);
             }
         }
         let now = Instant::now();
@@ -905,5 +939,17 @@ mod tests {
         set_xi_mask_bit(&mut mask, XI_RAW_BUTTON_PRESS);
         set_xi_mask_bit(&mut mask, XI_RAW_MOTION);
         assert_eq!(mask, [0x00, 0xa0, 0x02, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn exclusive_root_button_press_is_taken_only_without_raw_input() {
+        assert_eq!(root_event_mask(true) & BUTTON_PRESS_MASK, 0);
+        assert_ne!(root_event_mask(false) & BUTTON_PRESS_MASK, 0);
+        for raw in [true, false] {
+            let mask = root_event_mask(raw);
+            assert_ne!(mask & POINTER_MOTION_MASK, 0);
+            assert_ne!(mask & BUTTON_RELEASE_MASK, 0);
+            assert_ne!(mask & FOCUS_CHANGE_MASK, 0);
+        }
     }
 }
