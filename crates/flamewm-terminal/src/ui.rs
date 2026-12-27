@@ -510,6 +510,32 @@ mod tests {
     }
 
     #[test]
+    fn wide_block_rows_keep_every_shape_run_on_the_largest_tier() {
+        // A 240-column window (wider than the old 192-run tier) alternating colour and box/block glyphs: each cell is a
+        // rectangle, so the largest tier must hold every one of them without a merged text tail.
+        use crate::glyphs::Arm;
+        let runs: Vec<Run> = (0..240)
+            .map(|i| Run {
+                col: i,
+                cells: 1,
+                text: ["█", "▌", "▐"][i % 3].into(),
+                fg: (i % 2) as u32,
+                bg: None,
+                bold: false,
+                shape: Some(Arm {
+                    x0: 0.0,
+                    x1: 1.0,
+                    y0: 0.0,
+                    y1: 1.0,
+                }),
+            })
+            .collect();
+        let largest = crate::pool::TIERS[crate::pool::TIERS.len() - 1].runs;
+        let fitted = fit(&runs, largest);
+        assert_eq!(&*fitted, runs.as_slice());
+    }
+
+    #[test]
     fn overflowing_rows_merge_their_tail_without_losing_cells() {
         let runs: Vec<Run> = (0..5).map(|i| run(i, "x")).collect();
         let fitted = fit(&runs, 3);

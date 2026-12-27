@@ -44,20 +44,29 @@ pub struct OutputBacklog {
     /// Something the window shows may differ from the last committed frame, and no commit has covered it yet.
     /// Set by applied events and by the caller's `changed`; cleared only by a commit.
     dirty: bool,
+    /// The pending change answers input, settings or a resize, so it must not wait for a frame boundary.
+    immediate: bool,
+    /// The last commit answered such a change. The echo of a keystroke follows it, so that echo is not held either.
+    last_immediate: bool,
     /// When the last commit ran. `None` until the first one, so a quiet terminal commits at once.
     last_commit: Option<Instant>,
+    /// The wake armed to commit a coalesced frame at its boundary, if one is pending.
+    trailing_at: Option<Instant>,
 }
 
 impl OutputBacklog {
-    /// A frame projected outside the wake path covers all events applied so far.
+    /// A frame projected outside the wake path covers all events applied so far. Its change came from input.
     pub fn projected(&mut self) {
         self.dirty = false;
+        self.immediate = false;
+        self.last_immediate = true;
         self.last_commit = Some(Instant::now());
     }
 
-    /// A change the window shows was held back rather than projected: the next commit must cover it.
+    /// An input change was held back rather than projected: the next commit must cover it, and must not wait.
     pub fn defer(&mut self) {
         self.dirty = true;
+        self.immediate = true;
     }
 
     /// Moves every event waiting on the channel into its tab's queue.
@@ -120,13 +129,39 @@ impl OutputBacklog {
     }
 }
 
-/// Whether this dispatch commits a frame. Nothing pending means no commit. A drained backlog commits at once, so the
-/// final state of a flood is always shown and a quiet terminal's keystroke echo is never held. While output is still
-/// queued, a commit waits for one `FRAME` after the previous commit; the queued rest re-arms the wake, so later
-/// dispatches keep parsing and the first dispatch past the frame boundary commits.
+/// Whether this dispatch commits a frame. Nothing pending means no commit. A commit that answers input, settings or a
+/// resize (now, or the previous commit did) is never held: a drained backlog shows it at once, so a keystroke's echo
+/// lands in the dispatch that parses it. Output alone is coalesced: a drained backlog waits for one `FRAME` after the
+/// previous commit, so several sessions flooding at once share one commit per frame. While output is still queued, a
+/// commit waits for that boundary; the queued rest re-arms the wake, so later dispatches keep parsing and the first
+/// dispatch past the boundary commits. A held drained frame gets its wake from `drain_and_commit`.
 #[must_use]
-pub fn commit_due(drained: bool, dirty: bool, since_last_commit: Option<Duration>) -> bool {
-    dirty && (drained || since_last_commit.is_none_or(|elapsed| elapsed >= FRAME))
+pub fn commit_due(
+    drained: bool,
+    dirty: bool,
+    since_last_commit: Option<Duration>,
+    immediate: bool,
+    last_immediate: bool,
+) -> bool {
+    dirty
+        && (since_last_commit.is_none_or(|elapsed| elapsed >= FRAME)
+            || (drained && (immediate || last_immediate)))
+}
+
+/// Makes sure one wake arrives at `at`, unless a wake already armed in `(now, at]` covers it. Returns `false` when no
+/// wake can be armed, so the caller commits now rather than hold a frame that nothing will wake for.
+fn ensure_wake_at(app: &mut App, backlog: &mut OutputBacklog, at: Instant, now: Instant) -> bool {
+    if backlog
+        .trailing_at
+        .is_some_and(|armed| armed > now && armed <= at)
+    {
+        return true;
+    }
+    if !app.arm_wake(at) {
+        return false;
+    }
+    backlog.trailing_at = Some(at);
+    true
 }
 
 /// Parses queued session events until the backlog is empty or `OUTPUT_BUDGET` bytes are parsed, then calls `commit`
@@ -158,6 +193,7 @@ fn drain_and_commit_within(
     let mut served = 0_usize;
     backlog.fill(events);
     backlog.dirty |= changed;
+    backlog.immediate |= changed;
     while parsed < OUTPUT_BUDGET {
         // Byte and time budgets both yield to the event loop; the first event is always applied so the backlog advances.
         if served > 0 && started.elapsed() >= time_budget {
@@ -191,10 +227,26 @@ fn drain_and_commit_within(
     let since_last = backlog
         .last_commit
         .map(|at| now.saturating_duration_since(at));
-    if !commit_due(drained, backlog.dirty, since_last) {
+    let mut due = commit_due(
+        drained,
+        backlog.dirty,
+        since_last,
+        backlog.immediate,
+        backlog.last_immediate,
+    );
+    if !due
+        && drained
+        && backlog.dirty
+        && let Some(last) = backlog.last_commit
+    {
+        // A coalesced frame: the wake at its boundary commits it, even with no output left to parse.
+        due = !ensure_wake_at(app, backlog, last + FRAME, now);
+    }
+    if !due {
         return Ok(());
     }
     backlog.dirty = false;
+    backlog.last_immediate = std::mem::take(&mut backlog.immediate);
     backlog.last_commit = Some(now);
     commit(app)
 }
@@ -423,42 +475,59 @@ mod tests {
     }
 
     #[test]
-    fn a_drained_backlog_commits_whatever_the_last_commit_time() {
-        let just = Some(Duration::ZERO);
+    fn a_frame_answering_input_is_never_held() {
         assert!(
-            commit_due(true, true, just),
-            "a quiet terminal shows its echo at once"
+            commit_due(true, true, Some(Duration::ZERO), true, false),
+            "a keystroke is shown in the dispatch that sees it"
         );
-        assert!(commit_due(true, true, Some(FRAME * 10)));
-        assert!(commit_due(true, true, None));
+        assert!(
+            commit_due(true, true, Some(Duration::ZERO), false, true),
+            "the echo of a keystroke is shown at once"
+        );
+        assert!(commit_due(true, true, None, false, false));
+    }
+
+    #[test]
+    fn a_drained_output_frame_waits_for_the_frame_boundary() {
+        assert!(!commit_due(true, true, Some(Duration::ZERO), false, false));
+        assert!(!commit_due(true, true, Some(FRAME / 2), false, false));
+        assert!(commit_due(true, true, Some(FRAME), false, false));
     }
 
     #[test]
     fn nothing_dirty_never_commits() {
-        assert!(!commit_due(true, false, None));
-        assert!(!commit_due(false, false, None));
-        assert!(!commit_due(false, false, Some(FRAME * 10)));
+        assert!(!commit_due(true, false, None, true, true));
+        assert!(!commit_due(false, false, None, false, false));
+        assert!(!commit_due(false, false, Some(FRAME * 10), true, false));
     }
 
     #[test]
     fn a_first_commit_while_queued_is_not_held() {
-        assert!(commit_due(false, true, None));
+        assert!(commit_due(false, true, None, false, false));
     }
 
     #[test]
     fn queued_output_commits_at_most_once_per_frame() {
-        assert!(!commit_due(false, true, Some(Duration::ZERO)));
-        assert!(!commit_due(false, true, Some(FRAME / 2)));
+        assert!(!commit_due(false, true, Some(Duration::ZERO), false, false));
+        assert!(!commit_due(false, true, Some(FRAME / 2), false, false));
         assert!(!commit_due(
             false,
             true,
-            Some(FRAME.checked_sub(Duration::from_micros(1)).unwrap())
+            Some(FRAME.checked_sub(Duration::from_micros(1)).unwrap()),
+            false,
+            false
         ));
         assert!(
-            commit_due(false, true, Some(FRAME)),
+            commit_due(false, true, Some(FRAME), false, false),
             "one full frame allows the next commit"
         );
-        assert!(commit_due(false, true, Some(FRAME * 3)));
+        assert!(commit_due(false, true, Some(FRAME * 3), false, false));
+    }
+
+    #[test]
+    fn a_change_with_output_still_queued_keeps_the_frame_pacing() {
+        // Only a drained backlog skips the frame boundary; a queued one already paces its commits.
+        assert!(!commit_due(false, true, Some(Duration::ZERO), true, true));
     }
 
     #[test]
@@ -556,5 +625,68 @@ mod tests {
         })
         .unwrap();
         assert_eq!(frames.get(), 1, "a held change is not lost");
+    }
+
+    #[test]
+    fn output_after_an_output_frame_waits_for_the_boundary_and_a_wake_commits_it() {
+        let (mut app, tx, rx, mut peer, id) = app_with_tab();
+        let frames = Cell::new(0);
+        let mut backlog = OutputBacklog::default();
+        let commit = |_: &mut App| -> Result<(), String> {
+            frames.set(frames.get() + 1);
+            Ok(())
+        };
+        tx.send(output(id, b"a")).unwrap();
+        drain_and_commit(&mut app, &mut backlog, &rx, false, commit).unwrap();
+        tx.send(output(id, b"b")).unwrap();
+        drain_and_commit(&mut app, &mut backlog, &rx, false, commit).unwrap();
+        assert_eq!(
+            frames.get(),
+            1,
+            "the second batch waits for the frame boundary"
+        );
+        assert_eq!(screen_text(&app, id), "ab", "but is parsed at once");
+        let mut byte = [0_u8; 1];
+        peer.read_exact(&mut byte)
+            .expect("a trailing wake arrives at the frame boundary");
+        drain_and_commit(&mut app, &mut backlog, &rx, false, commit).unwrap();
+        assert_eq!(
+            frames.get(),
+            2,
+            "the trailing dispatch commits the held frame"
+        );
+    }
+
+    #[test]
+    fn the_echo_of_a_keystroke_after_a_frame_is_not_held() {
+        let (mut app, tx, rx, _peer, id) = app_with_tab();
+        let frames = Cell::new(0);
+        let mut backlog = OutputBacklog::default();
+        let commit = |_: &mut App| -> Result<(), String> {
+            frames.set(frames.get() + 1);
+            Ok(())
+        };
+        tx.send(output(id, b"a")).unwrap();
+        drain_and_commit(&mut app, &mut backlog, &rx, false, commit).unwrap();
+        // The event path projected the keystroke itself, so the echo that follows answers input.
+        backlog.projected();
+        tx.send(output(id, b"b")).unwrap();
+        drain_and_commit(&mut app, &mut backlog, &rx, false, commit).unwrap();
+        assert_eq!(frames.get(), 2, "the echo commits in its own dispatch");
+    }
+
+    #[test]
+    fn a_settings_change_after_an_output_frame_is_not_held() {
+        let (mut app, tx, rx, _peer, id) = app_with_tab();
+        let frames = Cell::new(0);
+        let mut backlog = OutputBacklog::default();
+        let commit = |_: &mut App| -> Result<(), String> {
+            frames.set(frames.get() + 1);
+            Ok(())
+        };
+        tx.send(output(id, b"a")).unwrap();
+        drain_and_commit(&mut app, &mut backlog, &rx, false, commit).unwrap();
+        drain_and_commit(&mut app, &mut backlog, &rx, true, commit).unwrap();
+        assert_eq!(frames.get(), 2, "a settings change commits at once");
     }
 }

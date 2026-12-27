@@ -15,6 +15,8 @@ rustix.workspace = true
 wayland-client.workspace = true
 # `staging` and `unstable` gate fractional-scale, cursor-shape and xdg-decoration.
 wayland-protocols = { workspace = true, features = ["client", "staging", "unstable"] }
+# Key decoding: a client compiles the keymap the seat sends (the same crate the lock uses).
+xkbcommon = "0.8"
 
 [lints]
 workspace = true

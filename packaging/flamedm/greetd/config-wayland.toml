@@ -1,0 +1,14 @@
+# /etc/greetd/config.toml while FlameDM is enabled (Wayland FlameGreet). Written by flamedm-switch;
+# the distro file is kept at /var/lib/flamedm/greetd-config.toml.distro and restored on revert.
+# Schema: greetd(5).
+
+[terminal]
+# VT 7 is greetd's own VT in the distro package (its unit conflicts with getty@tty7).
+vt = 7
+switch = true
+
+[default_session]
+# FlameGreet: the FlameWM compositor in greeter mode (no shell, XWayland, blur, animations or audio).
+command = "/usr/bin/flamewm-wayland --greeter"
+# The distro greetd creates this account. It runs the greeter; it never runs a user session.
+user = "_greetd"

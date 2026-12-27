@@ -1,8 +1,9 @@
 //! The connection and the calloop loop that drives the window.
 //!
 //! The loop has two halves. The calloop source only reads the socket, which wakes the loop. The
-//! loop body then dispatches queued events, repaints if the window is dirty, flushes requests, and
-//! blocks again. Event handling therefore never runs inside a socket callback.
+//! loop body then dispatches queued events, hands queued key presses to the owner, repaints if the
+//! window is dirty, flushes requests, and blocks again. Event handling therefore never runs inside a
+//! socket callback, and the owner's key callback never runs inside a protocol callback either.
 
 use std::time::Duration;
 
@@ -12,16 +13,21 @@ use wayland_client::Connection;
 use wayland_client::globals::registry_queue_init;
 
 use crate::window::Client;
-use crate::{PaintFn, WindowError, WindowSpec};
+use crate::{PaintFn, WindowError, WindowOptions, WindowSpec};
 
-/// Connects, creates the window, and dispatches events until the compositor closes it.
-pub(crate) fn run(spec: WindowSpec, paint: PaintFn) -> Result<(), WindowError> {
+/// Connects, creates the window, and dispatches events until the compositor closes it or the key
+/// callback asks for the close.
+pub(crate) fn run(
+    spec: WindowSpec,
+    paint: PaintFn,
+    options: WindowOptions,
+) -> Result<(), WindowError> {
     let connection =
         Connection::connect_to_env().map_err(|error| WindowError::Connect(error.to_string()))?;
     let (globals, mut queue) = registry_queue_init::<Client>(&connection)
         .map_err(|error| WindowError::Connect(error.to_string()))?;
     let qh = queue.handle();
-    let mut client = Client::new(&globals, &qh, spec, paint)?;
+    let mut client = Client::new(&globals, &qh, spec, paint, options)?;
 
     let mut event_loop: EventLoop<Client> =
         EventLoop::try_new().map_err(|error| WindowError::Protocol(error.to_string()))?;
@@ -46,6 +52,7 @@ pub(crate) fn run(spec: WindowSpec, paint: PaintFn) -> Result<(), WindowError> {
         queue
             .dispatch_pending(&mut client)
             .map_err(|error| WindowError::Protocol(error.to_string()))?;
+        client.deliver_keys();
         if let Some(message) = client.failure.take() {
             return Err(WindowError::Protocol(message));
         }

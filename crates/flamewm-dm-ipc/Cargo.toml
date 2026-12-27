@@ -1,0 +1,10 @@
+[package]
+name = "flamewm-dm-ipc"
+version = "0.0.0"
+edition = "2024"
+license = "LGPL-2.0-only"
+description = "Own greetd IPC client for the FlameDM greeter (no greetd_ipc GPL dependency)"
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }

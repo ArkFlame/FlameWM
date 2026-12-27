@@ -28,10 +28,11 @@ use flamewm_terminal::theme;
 use flamewm_terminal::wake::{self, ALL_TABS_CLOSED};
 
 /// Compiled UI per pool tier, smallest first (see `pool.rs`). A window keeps the tier its grid needs.
-const UI: [&[u8]; 3] = [
+const UI: [&[u8]; 4] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-terminal-0.rwr")),
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-terminal-1.rwr")),
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-terminal-2.rwr")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-terminal-3.rwr")),
 ];
 const _: () = assert!(UI.len() == flamewm_terminal::pool::TIERS.len());
 const DEFAULT_WINDOW: (u32, u32) = (880, 540);

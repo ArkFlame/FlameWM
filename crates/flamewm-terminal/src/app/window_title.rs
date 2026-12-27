@@ -6,11 +6,30 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use super::App;
 
 /// Application part of the window title, after the em dash (Konsole's `— Konsole`).
 pub(super) const APP_NAME: &str = "FlameWM Terminal";
+
+/// Shortest gap between two `/proc` probes of the focused pane's foreground job while output or keys keep the title
+/// due. A `cd` shows its directory at the next gap at most, so the title lags by this much and no more.
+const PROBE_GAP: Duration = Duration::from_millis(250);
+
+/// When a probe must wait, given the last probe time: `Some(at)` for the instant the gap ends, or `None` to probe now.
+/// A `forced` probe (focus or the OSC title moved) never waits.
+pub(super) fn probe_wait(
+    now: Instant,
+    last_probe: Option<Instant>,
+    forced: bool,
+) -> Option<Instant> {
+    if forced {
+        return None;
+    }
+    let at = last_probe? + PROBE_GAP;
+    (at > now).then_some(at)
+}
 
 /// The window title for the focused pane of the active tab.
 ///
@@ -50,23 +69,50 @@ fn short_dir(dir: &Path, home: Option<&Path>) -> String {
 impl App {
     /// The title to show when it changed since the last call, else `None`, so the caller writes the
     /// window property only on a real change. Reads the focused pane's foreground job from `/proc`, and only when
-    /// the focus moved or a key press or focused-pane output made the title's sources possibly change.
+    /// the focus moved or a key press or focused-pane output made the title's sources possibly change. Those reads
+    /// run at most once per `PROBE_GAP`, except when the focus or the OSC title moved; a held probe arms one wake
+    /// for the gap's end, so the title still follows an idle terminal.
     pub(crate) fn take_window_title(&mut self) -> Option<String> {
         let focus = self
             .tabs
             .get(self.active)
             .map(|tab| (self.active, tab.focused));
-        if !self.window_title_due && focus == self.window_title_focus {
+        let focus_moved = focus != self.window_title_focus;
+        if !self.window_title_due && !focus_moved {
             return None;
+        }
+        let osc_moved = self.focused_osc_title() != self.window_title_osc.as_deref();
+        let now = Instant::now();
+        if let Some(at) = probe_wait(now, self.window_title_probed, focus_moved || osc_moved) {
+            let covered = self
+                .window_title_timer_at
+                .is_some_and(|armed| armed > now && armed <= at);
+            if covered {
+                return None;
+            }
+            if self.wake_timer.arm(at, &self.wake) {
+                self.window_title_timer_at = Some(at);
+                return None;
+            }
+            // No timer thread could start: probe now rather than hold the title for a wake that cannot come.
         }
         self.window_title_due = false;
         self.window_title_focus = focus;
+        self.window_title_probed = Some(now);
+        self.window_title_osc = self.focused_osc_title().map(str::to_owned);
         let title = self.current_window_title();
         if title == self.window_title {
             return None;
         }
         self.window_title.clone_from(&title);
         Some(title)
+    }
+
+    /// The OSC title of the focused pane of the active tab; cheap, so it is read on every request.
+    fn focused_osc_title(&self) -> Option<&str> {
+        let tab = self.tabs.get(self.active)?;
+        let pane = tab.root.pane(tab.focused).or_else(|| tab.root.leaf())?;
+        pane.session.screen.title.as_deref()
     }
 
     fn current_window_title(&self) -> String {
@@ -167,6 +213,38 @@ mod tests {
             Some(Path::new(HOME)),
         );
         assert_eq!(title, "work : bash — FlameWM Terminal");
+    }
+
+    #[test]
+    fn a_probe_with_no_earlier_probe_runs_now() {
+        assert_eq!(probe_wait(Instant::now(), None, false), None);
+    }
+
+    #[test]
+    fn a_forced_probe_runs_now_even_inside_the_gap() {
+        let last = Instant::now();
+        assert_eq!(probe_wait(last, Some(last), true), None);
+    }
+
+    #[test]
+    fn a_probe_inside_the_gap_waits_for_its_end() {
+        let last = Instant::now();
+        let now = last + Duration::from_millis(100);
+        assert_eq!(probe_wait(now, Some(last), false), Some(last + PROBE_GAP));
+    }
+
+    #[test]
+    fn a_probe_at_or_after_the_gap_end_runs_now() {
+        let last = Instant::now();
+        assert_eq!(probe_wait(last + PROBE_GAP, Some(last), false), None);
+        assert_eq!(
+            probe_wait(
+                last + PROBE_GAP + Duration::from_millis(1),
+                Some(last),
+                false
+            ),
+            None
+        );
     }
 
     #[test]

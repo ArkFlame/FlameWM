@@ -673,8 +673,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e0f1c7c3a72c66fd80abe965175f7523475c0489a87d3ff9d6e8c87d87a9d2d"
 
 [[package]]
+name = "flamegreet-export"
+version = "0.2.80"
+dependencies = [
+ "image",
+ "rustix 1.1.6",
+ "toml",
+]
+
+[[package]]
 name = "flamewm-api"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "rustix 1.1.6",
  "serde",
@@ -683,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-applications"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-dbus-reactor",
@@ -695,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-apps"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-desktop",
  "flamewm-explorer",
@@ -709,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-archiver"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "bzip2",
  "flate2",
@@ -722,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-archiver-app"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-archiver",
@@ -737,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-assistant"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-assistant-core",
@@ -753,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-assistant-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "rustix 1.1.6",
@@ -762,7 +771,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-audio-helper"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-equalizer",
@@ -772,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-clipboard"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "rustix 1.1.6",
@@ -781,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-control-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-platform",
@@ -789,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-control-dbus"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "dbus",
  "flamewm-api",
@@ -801,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-control-wire"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-control-core",
@@ -810,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-conversion-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-desktop-core",
  "rustix 1.1.6",
@@ -818,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-dbus-reactor"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "dbus",
  "flamewm-api",
@@ -829,11 +838,11 @@ dependencies = [
 
 [[package]]
 name = "flamewm-debug"
-version = "0.2.79"
+version = "0.2.80"
 
 [[package]]
 name = "flamewm-desktop"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "calloop 0.14.4",
  "chrono",
@@ -865,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-desktop-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-applications",
@@ -874,19 +883,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "flamewm-dm-ipc"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "flamewm-dm-sessions"
+version = "0.0.0"
+
+[[package]]
 name = "flamewm-downloads-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "rustix 1.1.6",
 ]
 
 [[package]]
 name = "flamewm-equalizer"
-version = "0.2.79"
+version = "0.2.80"
 
 [[package]]
 name = "flamewm-explorer"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "chrono",
  "flamewm-api",
@@ -915,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-finder"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "calloop 0.14.4",
  "flamewm-api",
@@ -934,15 +955,15 @@ dependencies = [
 
 [[package]]
 name = "flamewm-frame-source"
-version = "0.2.79"
+version = "0.2.80"
 
 [[package]]
 name = "flamewm-gpu-backend"
-version = "0.2.79"
+version = "0.2.80"
 
 [[package]]
 name = "flamewm-image-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "gif",
@@ -953,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-imageviewer"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-control-dbus",
@@ -966,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-integrations-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "rustix 1.1.6",
@@ -974,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-integrations-linux"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "dbus",
  "flamewm-api",
@@ -993,13 +1014,15 @@ dependencies = [
 
 [[package]]
 name = "flamewm-lock"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "calloop 0.14.4",
  "flamewm-api",
  "flamewm-control-core",
  "flamewm-control-dbus",
  "flamewm-dbus-reactor",
+ "flamewm-dm-ipc",
+ "flamewm-dm-sessions",
  "flamewm-image-core",
  "flamewm-reactor",
  "flamewm-render-compiler",
@@ -1018,11 +1041,11 @@ dependencies = [
 
 [[package]]
 name = "flamewm-pipewire"
-version = "0.2.79"
+version = "0.2.80"
 
 [[package]]
 name = "flamewm-platform"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-reactor",
@@ -1032,14 +1055,14 @@ dependencies = [
 
 [[package]]
 name = "flamewm-profiler"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "rustix 1.1.6",
 ]
 
 [[package]]
 name = "flamewm-reactor"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "calloop 0.14.4",
  "rustix 1.1.6",
@@ -1047,14 +1070,14 @@ dependencies = [
 
 [[package]]
 name = "flamewm-remote-fs"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
 ]
 
 [[package]]
 name = "flamewm-render-compiler"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-image-core",
@@ -1063,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-render-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-image-core",
@@ -1074,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-render-x11"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "calloop 0.14.4",
  "flamewm-api",
@@ -1089,11 +1112,11 @@ dependencies = [
 
 [[package]]
 name = "flamewm-ribbons"
-version = "0.2.79"
+version = "0.2.80"
 
 [[package]]
 name = "flamewm-screenshot"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-clipboard",
@@ -1110,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-session-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "rustix 1.1.6",
@@ -1118,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-settings"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-control-core",
@@ -1137,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-settings-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-applications",
@@ -1148,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-shell"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "calloop 0.14.4",
  "chrono",
@@ -1181,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-shell-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-platform",
@@ -1190,15 +1213,15 @@ dependencies = [
 
 [[package]]
 name = "flamewm-skin"
-version = "0.2.79"
+version = "0.2.80"
 
 [[package]]
 name = "flamewm-space"
-version = "0.2.79"
+version = "0.2.80"
 
 [[package]]
 name = "flamewm-task-manager"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-control-dbus",
@@ -1211,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-terminal"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-clipboard",
@@ -1231,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-tray"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-dbus-reactor",
@@ -1239,21 +1262,21 @@ dependencies = [
 
 [[package]]
 name = "flamewm-ui"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-ui-core",
 ]
 
 [[package]]
 name = "flamewm-ui-backend"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-ui-document",
 ]
 
 [[package]]
 name = "flamewm-ui-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-skin",
@@ -1262,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-ui-document"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-image-core",
@@ -1273,25 +1296,26 @@ dependencies = [
 
 [[package]]
 name = "flamewm-ui-layout-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
 ]
 
 [[package]]
 name = "flamewm-ui-wayland"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "calloop 0.14.4",
  "flamewm-render-core",
  "rustix 1.1.6",
  "wayland-client",
  "wayland-protocols",
+ "xkbcommon",
 ]
 
 [[package]]
 name = "flamewm-ui-x11"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-reactor",
@@ -1307,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-usage"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "serde_json",
@@ -1315,21 +1339,21 @@ dependencies = [
 
 [[package]]
 name = "flamewm-vulkan-sys"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "libloading",
 ]
 
 [[package]]
 name = "flamewm-weather"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
 ]
 
 [[package]]
 name = "flamewm-widgets-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-desktop-core",
@@ -1337,7 +1361,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-window-core"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-platform",
@@ -1345,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-wm"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-control-core",
@@ -1364,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-wm-wayland"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "calloop 0.14.4",
  "chrono",
@@ -1402,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-wm-x11"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "calloop 0.14.4",
  "chrono",
@@ -1429,14 +1453,14 @@ dependencies = [
 
 [[package]]
 name = "flamewm-x11-canary"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "x11rb 0.14.0",
 ]
 
 [[package]]
 name = "flamewm-x11-desktop"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "flamewm-session-core",
@@ -1446,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "flamewm-xsettings"
-version = "0.2.79"
+version = "0.2.80"
 dependencies = [
  "flamewm-api",
  "x11rb 0.14.0",
@@ -1707,6 +1731,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "image"
+version = "0.25.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
+dependencies = [
+ "bytemuck",
+ "byteorder-lite",
+ "moxcms",
+ "num-traits",
+ "png",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2073,6 +2112,16 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "moxcms"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191"
+dependencies = [
+ "num-traits",
+ "pxfm",
 ]
 
 [[package]]
@@ -2525,6 +2574,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "pxfm"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
 
 [[package]]
 name = "quick-error"

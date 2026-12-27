@@ -1,0 +1,8 @@
+[package]
+name = "flamewm-dm-sessions"
+version = "0.0.0"
+edition = "2024"
+license = "LGPL-2.0-only"
+description = "Wayland/X11 session discovery for the FlameDM greeter (std only)"
+
+[dependencies]

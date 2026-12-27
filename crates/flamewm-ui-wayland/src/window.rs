@@ -6,6 +6,7 @@
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
@@ -31,8 +32,11 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
+use crate::keyboard::{
+    CapabilityChange, Key, Keyboard, UiKeys, advertises_keyboard, capability_change,
+};
 use crate::shm::{BufferCache, paintable};
-use crate::{PaintFn, WindowError, WindowSpec};
+use crate::{KeyFlow, KeyFn, PaintFn, WindowError, WindowOptions, WindowSpec};
 
 /// `wp_fractional_scale_v1` sends scales in 120ths: 120 is 1x, 180 is 1.5x.
 const SCALE_ONE: u32 = 120;
@@ -44,10 +48,16 @@ pub(crate) struct Client {
     cursor_manager: Option<WpCursorShapeManagerV1>,
     pointer: Option<WlPointer>,
     pointer_shape: Option<WpCursorShapeDeviceV1>,
-    /// Set when the compositor closes the window; the loop returns after the current turn.
+    /// Set when the compositor closes the window or the key callback asks for it; the loop returns
+    /// after the current turn.
     pub(crate) exit: bool,
     /// A read failure from the event-source callback, reported by the loop.
     pub(crate) failure: Option<String>,
+    /// The seat's keyboard: keymap, modifiers, and the object the window holds.
+    keyboard: Keyboard<UiKeys>,
+    /// Key presses decoded by the protocol callbacks, handed to `on_key` by the loop.
+    pending_keys: Vec<Key>,
+    on_key: Option<KeyFn>,
 }
 
 /// The toplevel surface and the pixels presented on it.
@@ -78,7 +88,9 @@ impl Client {
         qh: &QueueHandle<Self>,
         spec: WindowSpec,
         paint: PaintFn,
+        options: WindowOptions,
     ) -> Result<Self, WindowError> {
+        let WindowOptions { fullscreen, on_key } = options;
         let compositor: WlCompositor = globals
             .bind(qh, 4..=6, ())
             .map_err(|_| WindowError::MissingGlobal("wl_compositor"))?;
@@ -100,6 +112,10 @@ impl Client {
         let toplevel = xdg.get_toplevel(qh, ());
         toplevel.set_title(spec.title);
         toplevel.set_app_id(spec.app_id);
+        if fullscreen {
+            // Before the first commit, so the compositor sizes the first configure to its output.
+            toplevel.set_fullscreen(None);
+        }
         let decoration = decoration_manager.map(|manager| {
             let decoration = manager.get_toplevel_decoration(&toplevel, qh, ());
             decoration.set_mode(DecorationMode::ServerSide);
@@ -138,7 +154,39 @@ impl Client {
             pointer_shape: None,
             exit: false,
             failure: None,
+            keyboard: Keyboard::default(),
+            pending_keys: Vec::new(),
+            on_key,
         })
+    }
+
+    /// Hands the key presses queued since the last turn to the owner, in order, then marks the window
+    /// for a repaint. A `Close` stops the loop after this turn; keys after it are dropped.
+    pub(crate) fn deliver_keys(&mut self) {
+        let keys = std::mem::take(&mut self.pending_keys);
+        let Some(on_key) = self.on_key.as_mut() else {
+            return;
+        };
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            if on_key(key) == KeyFlow::Close {
+                self.exit = true;
+                break;
+            }
+        }
+        self.window.dirty = true;
+    }
+
+    /// Releases the keyboard the seat withdrew. Keys queued for it are dropped with it.
+    fn release_keyboard(&mut self) {
+        self.pending_keys.clear();
+        if let Some(keyboard) = self.keyboard.drop_keyboard()
+            && keyboard.version() >= 3
+        {
+            keyboard.release();
+        }
     }
 
     /// Drops the pointer and its cursor device when the seat withdraws the pointer capability.
@@ -355,6 +403,42 @@ impl Dispatch<WlSeat, ()> for Client {
                 .map(|manager| manager.get_pointer(&pointer, qh, ()));
             state.pointer = Some(pointer);
         }
+        // The keyboard follows the same rule as the pointer: acquired when advertised, released when
+        // withdrawn, so a replugged keyboard gets a fresh object.
+        match capability_change(
+            advertises_keyboard(capabilities),
+            state.keyboard.has_keyboard(),
+        ) {
+            CapabilityChange::Acquire => {
+                state.keyboard.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+            CapabilityChange::Release => state.release_keyboard(),
+            CapabilityChange::Keep => {}
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for Client {
+    fn event(
+        state: &mut Self,
+        keyboard: &WlKeyboard,
+        event: wl_keyboard::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Only the keyboard the window holds may feed it. A released keyboard can still send events on
+        // a seat older than version 3, which has no release request to stop them.
+        if !state
+            .keyboard
+            .keyboard
+            .as_ref()
+            .is_some_and(|held| held.id() == keyboard.id())
+        {
+            return;
+        }
+        let pending = &mut state.pending_keys;
+        state.keyboard.handle(event, |key| pending.push(key));
     }
 }
 

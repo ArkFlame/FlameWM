@@ -1,0 +1,44 @@
+#!/bin/sh
+# flamedm-fallback: OnFailure= target of greetd.service. Runs after greetd hit its start limit.
+# Starts SDDM, or a text login on VT1, for this boot only.
+# It never edits the switch (enable links, /etc/X11/default-display-manager): the next boot
+# still tries FlameDM first. Once per boot, so a broken fallback cannot loop.
+# FLAMEDM_ROOT and FLAMEDM_SYSTEMCTL exist for the fake-root tests only.
+set -eu
+
+ROOT="${FLAMEDM_ROOT:-}"
+SYSTEMCTL="${FLAMEDM_SYSTEMCTL:-systemctl}"
+RUN_DIR="$ROOT/run/flamedm"
+DROPIN_DIR="$ROOT/run/systemd/system/sddm.service.d"
+
+log() {
+    echo "flamedm-fallback: $*" >&2
+}
+
+mkdir -p "$RUN_DIR"
+if [ -e "$RUN_DIR/fallback.done" ]; then
+    log "already ran this boot; nothing to do"
+    exit 0
+fi
+: > "$RUN_DIR/fallback.done"
+
+if "$SYSTEMCTL" cat sddm.service >/dev/null 2>&1; then
+    # SDDM's unit refuses to start unless default-display-manager is /usr/bin/sddm, and it is
+    # FlameDM here. A runtime-only drop-in (in /run, cleared at reboot) clears that one check
+    # for this boot. The switch file is not touched.
+    mkdir -p "$DROPIN_DIR"
+    printf '[Service]\nExecStartPre=\n' > "$DROPIN_DIR/50-flamedm-fallback.conf"
+    "$SYSTEMCTL" daemon-reload
+    if "$SYSTEMCTL" start sddm.service; then
+        log "started sddm.service"
+        exit 0
+    fi
+    log "sddm.service did not start"
+fi
+
+if "$SYSTEMCTL" start getty@tty1.service; then
+    log "started text login on tty1"
+    exit 0
+fi
+log "getty@tty1.service did not start; trying tty2"
+"$SYSTEMCTL" start getty@tty2.service

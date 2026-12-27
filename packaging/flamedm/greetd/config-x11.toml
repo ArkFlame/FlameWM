@@ -1,0 +1,12 @@
+# /etc/greetd/config.toml while FlameDM is enabled (X11 FlameGreet). Written by flamedm-switch;
+# the distro file is kept at /var/lib/flamedm/greetd-config.toml.distro and restored on revert.
+# Schema: greetd(5).
+
+[terminal]
+vt = 7
+switch = true
+
+[default_session]
+# FlameGreet on the minimal X server (not the default; chosen with flamedm-switch enable x11).
+command = "/usr/bin/flamewm --greeter --variant x11"
+user = "_greetd"

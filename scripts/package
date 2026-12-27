@@ -91,7 +91,7 @@ if [[ -z "$STAGE_ONLY" ]]; then
     rm -rf "$SOURCE_ARCHIVE" "$LINUX_ARCHIVE" "$DEB" "$DIST/flamewm-$PKG_VERSION.tar.gz" "$DIST/SHA256SUMS" "$DIST/flamewm-$PKG_VERSION"
 fi
 
-for binary in flamewm-apps flamewm-assistant flamewm-audio-helper flamewm-gpu-helper flamewm-session flamewm-screenshot flamewm-imageviewer flamewm-archiver flamewm-render-x11 flamewm-render-compile flamewm-render-inspect flamewm-lock flamewm-wayland; do
+for binary in flamewm-apps flamewm-assistant flamewm-audio-helper flamewm-gpu-helper flamewm-session flamewm-screenshot flamewm-imageviewer flamewm-archiver flamewm-render-x11 flamewm-render-compile flamewm-render-inspect flamewm-lock FlameGreet flamewm-wayland; do
     [[ -x "$BUILD_DIR/$binary" ]] || fail "missing $PROFILE binary: $BUILD_DIR/$binary"
 done
 # Fail-closed capability gate, applied to every artifact path (.deb, tarball, --stage): a Wayland
@@ -131,7 +131,18 @@ for source in \
     "$ROOT/packaging/debian/copyright" \
     "$ROOT/packaging/xdg-desktop-portal/flamewm-portals.conf" \
     "$ROOT/packaging/xdg-desktop-portal/flamewm.portal" \
-    "$ROOT/packaging/dbus-1/org.freedesktop.impl.portal.desktop.flamewm.service"; do
+    "$ROOT/packaging/dbus-1/org.freedesktop.impl.portal.desktop.flamewm.service" \
+    "$ROOT/packaging/flamedm/bin/flamedm-switch" \
+    "$ROOT/packaging/flamedm/libexec/flamedm-fallback" \
+    "$ROOT/packaging/flamedm/systemd/flamedm-fallback.service" \
+    "$ROOT/packaging/flamedm/systemd/greetd.service.d/flamedm.conf" \
+    "$ROOT/packaging/flamedm/greetd/config-wayland.toml" \
+    "$ROOT/packaging/flamedm/greetd/config-x11.toml" \
+    "$ROOT/packaging/flamedm/tmpfiles.d/flamedm.conf" \
+    "$ROOT/packaging/flamedm/doc/RECOVERY.md" \
+    "$ROOT/packaging/flamedm/debian/config" \
+    "$ROOT/packaging/flamedm/debian/templates" \
+    "$ROOT/packaging/flamedm/debian/flamedm-postinst.sh"; do
     [[ -f "$source" ]] || fail "missing packaging source: $source"
 done
 [[ -d "$ROOT/LICENSES" ]] || fail "missing packaging source directory: $ROOT/LICENSES"
@@ -151,7 +162,7 @@ fi
 mkdir -p "$STAGE/usr/bin" "$STAGE/usr/share/flamewm" "$STAGE/etc/pam.d" \
     "$STAGE/usr/share/applications" "$STAGE/usr/share/xsessions" "$STAGE/usr/share/wayland-sessions" "$STAGE/usr/share/doc/flamewm"
 
-for binary in flamewm-apps flamewm-assistant flamewm-audio-helper flamewm-gpu-helper flamewm-session flamewm-screenshot flamewm-imageviewer flamewm-archiver flamewm-render-x11 flamewm-render-compile flamewm-render-inspect flamewm-lock flamewm-wayland; do
+for binary in flamewm-apps flamewm-assistant flamewm-audio-helper flamewm-gpu-helper flamewm-session flamewm-screenshot flamewm-imageviewer flamewm-archiver flamewm-render-x11 flamewm-render-compile flamewm-render-inspect flamewm-lock FlameGreet flamewm-wayland; do
     install -m 0755 "$BUILD_DIR/$binary" "$STAGE/usr/bin/$binary"
 done
 # The WM, desktop, shell, settings, explorer and terminal are one multi-call executable
@@ -214,6 +225,18 @@ install -m 0644 "$ROOT/packaging/dbus-1/org.freedesktop.impl.portal.desktop.flam
 install -d -m 0755 "$STAGE/usr/lib/systemd/user"
 install -m 0644 "$ROOT/packaging/systemd/user/flamewm-session.target" \
     "$STAGE/usr/lib/systemd/user/flamewm-session.target"
+# FlameDM (display-manager wiring, packaging/flamedm/). greetd is the distro package (Depends: greetd):
+# nothing here ships greetd, its unit, its account or its PAM stack. Drop-ins and templates only.
+install -Dm 0755 "$ROOT/packaging/flamedm/bin/flamedm-switch" "$STAGE/usr/bin/flamedm-switch"
+install -Dm 0755 "$ROOT/packaging/flamedm/libexec/flamedm-fallback" "$STAGE/usr/libexec/flamedm/flamedm-fallback"
+install -Dm 0755 "$BUILD_DIR/flamegreet-export" "$STAGE/usr/libexec/flamedm/flamegreet-export"
+install -Dm 0755 "$BUILD_DIR/flamegreet-decode" "$STAGE/usr/lib/flamedm/flamegreet-decode"
+install -Dm 0644 "$ROOT/packaging/flamedm/systemd/flamedm-fallback.service" "$STAGE/usr/lib/systemd/system/flamedm-fallback.service"
+install -Dm 0644 "$ROOT/packaging/flamedm/systemd/greetd.service.d/flamedm.conf" "$STAGE/usr/lib/systemd/system/greetd.service.d/flamedm.conf"
+install -Dm 0644 "$ROOT/packaging/flamedm/greetd/config-wayland.toml" "$STAGE/usr/share/flamedm/greetd-wayland.toml"
+install -Dm 0644 "$ROOT/packaging/flamedm/greetd/config-x11.toml" "$STAGE/usr/share/flamedm/greetd-x11.toml"
+install -Dm 0644 "$ROOT/packaging/flamedm/tmpfiles.d/flamedm.conf" "$STAGE/usr/lib/tmpfiles.d/flamedm.conf"
+install -Dm 0644 "$ROOT/packaging/flamedm/doc/RECOVERY.md" "$STAGE/usr/share/doc/flamedm/RECOVERY.md"
 install -m 0644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/flamewm/LICENSE"
 install -m 0644 "$ROOT/README.md" "$STAGE/usr/share/doc/flamewm/README.md"
 cp -a "$ROOT/LICENSES" "$STAGE/usr/share/doc/flamewm/LICENSES"
@@ -279,14 +302,22 @@ if command -v dpkg-deb >/dev/null 2>&1; then
             || fail 'development package label missing from control file'
     fi
     printf '%s\n' /etc/pam.d/flamewm-lock /etc/xdg/menus/flamewm-applications.menu > "$STAGE/DEBIAN/conffiles"
+    # FlameDM debconf question (config and templates); the choice is shared/default-x-display-manager.
+    install -m 0755 "$ROOT/packaging/flamedm/debian/config" "$STAGE/DEBIAN/config"
+    install -m 0644 "$ROOT/packaging/flamedm/debian/templates" "$STAGE/DEBIAN/templates"
     chmod 0644 "$STAGE/DEBIAN/conffiles"
     # Maintainer scripts: sources stay non-executable in git (no @exec registry
     # needed); rendered with the libexec path and installed as 0755 in DEBIAN/.
     for script in postinst prerm postrm; do
-        sed -e "s#@LIBEXECDIR@#$LIBEXECDIR#g" "$ROOT/packaging/debian/$script" > "$STAGE/DEBIAN/$script"
+        # The @FLAMEDM_FRAGMENT@ line becomes the FlameDM functions (defined before the calls at the end).
+        sed -e "s#@LIBEXECDIR@#$LIBEXECDIR#g" \
+            -e "/^@FLAMEDM_FRAGMENT@\$/{r $ROOT/packaging/flamedm/debian/flamedm-postinst.sh" -e "d}" \
+            "$ROOT/packaging/debian/$script" > "$STAGE/DEBIAN/$script"
         chmod 0755 "$STAGE/DEBIAN/$script"
         ! grep -Fq '@LIBEXECDIR@' "$STAGE/DEBIAN/$script" \
             || fail "unrendered @LIBEXECDIR@ placeholder in DEBIAN/$script"
+        ! grep -Fq '@FLAMEDM_FRAGMENT@' "$STAGE/DEBIAN/$script" \
+            || fail "unrendered @FLAMEDM_FRAGMENT@ placeholder in DEBIAN/$script"
         sh -n "$STAGE/DEBIAN/$script" || fail "DEBIAN/$script has a shell syntax error"
     done
     install -m 0644 "$ROOT/packaging/debian/copyright" "$STAGE/usr/share/doc/flamewm/copyright"

@@ -140,6 +140,11 @@ pub struct App {
     /// Set by a key press or by output from the focused pane, the only events that move the foreground job, its
     /// directory or the program title. Cleared by the probe, so other events read no `/proc`.
     window_title_due: bool,
+    /// When the focused pane's foreground job was last probed, and the OSC title seen at that probe.
+    window_title_probed: Option<Instant>,
+    window_title_osc: Option<String>,
+    /// The wake armed to probe the title once the probe gap ends, if one is pending.
+    window_title_timer_at: Option<Instant>,
     next_id: u64,
     pub cols: usize,
     pub grid_rows: usize,
@@ -242,6 +247,9 @@ impl App {
             window_title: String::new(),
             window_title_focus: None,
             window_title_due: true,
+            window_title_probed: None,
+            window_title_osc: None,
+            window_title_timer_at: None,
             next_id: 1,
             cols: 80,
             grid_rows: 24,
@@ -410,6 +418,12 @@ impl App {
         };
         self.last_window_layout = Some(Instant::now());
         self.set_window(width, height)
+    }
+
+    /// Arranges one wake byte on the wake socket at `at` through the shared timer. Returns `false` when no timer could
+    /// start, so the caller must not hold anything for that wake.
+    pub(crate) fn arm_wake(&mut self, at: Instant) -> bool {
+        self.wake_timer.arm(at, &self.wake)
     }
 
     /// Starts a one-shot timer that writes the wake byte after `wait`, unless a timer already fires at or after that

@@ -11,6 +11,8 @@ calloop.workspace = true
 flamewm-api = { path = "../flamewm-api" }
 flamewm-control-core = { path = "../flamewm-control-core" }
 flamewm-control-dbus = { path = "../flamewm-control-dbus" }
+flamewm-dm-ipc = { path = "../flamewm-dm-ipc" }
+flamewm-dm-sessions = { path = "../flamewm-dm-sessions" }
 flamewm-dbus-reactor = { path = "../flamewm-dbus-reactor" }
 flamewm-image-core = { path = "../flamewm-image-core" }
 flamewm-reactor = { path = "../flamewm-reactor" }
@@ -60,6 +62,11 @@ name = "flamewm-lock"
 path = "src/main.rs"
 # Either backend can serve the session: X11 paints with XRender, Wayland takes the lock protocol.
 required-features = []
+
+# FlameGreet, the login screen. greetd starts it with no arguments and GREETD_SOCK set.
+[[bin]]
+name = "FlameGreet"
+path = "src/bin/FlameGreet.rs"
 
 [lints.rust]
 unsafe_code = "allow"

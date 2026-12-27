@@ -197,3 +197,5 @@ ui/
 @exec scripts/tests/wayland-prefix-bindir.sh
 @exec scripts/wayland-check
 @exec scripts/bench-wayland-hotspots
+@exec packaging/flamedm/bin/flamedm-switch
+@exec packaging/flamedm/libexec/flamedm-fallback

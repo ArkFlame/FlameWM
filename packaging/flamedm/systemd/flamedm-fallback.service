@@ -1,0 +1,10 @@
+[Unit]
+Description=FlameDM fallback: start SDDM (or a text login) after greetd failed
+Documentation=file:///usr/share/doc/flamedm/RECOVERY.md
+After=systemd-logind.service systemd-user-sessions.service
+# Started only by OnFailure= of greetd.service. Has no [Install]: it is never enabled.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/flamedm/flamedm-fallback
+TimeoutStartSec=90s

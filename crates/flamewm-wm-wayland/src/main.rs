@@ -28,6 +28,9 @@
 //! - `--capabilities`: machine-readable build facts on stdout, exit 0. Touches no bus, no `/dev`
 //!   and nothing on `PATH`, so the packaging gate can run it before installing dependencies.
 //! - `--probe`: read-only prerequisite report, exit 0 when every required prerequisite exists.
+//! - `--greeter [--variant wayland] [--config <path>]`: greetd greeter host only. Runs the greeter
+//!   client, no XWayland, shell, control API or user-config reads; exits with the client's status
+//!   (0 after a started session). Refuses to start unless `GREETD_SOCK` is reachable (exit 1).
 //!
 //! Startup diagnostics: every stage writes
 //! `FLAMEWM-WAYLAND-STARTUP stage=<name> status=<ok|fail|skip> code=<0..8> detail=<tokens> t=<ms>ms`
@@ -91,6 +94,7 @@ mod drm;
 mod fatal_signal;
 mod font;
 mod geometry_hold;
+mod greeter;
 mod handlers;
 mod input;
 mod launch_badge;
@@ -150,7 +154,7 @@ mod backend_fallback_tests;
 pub(crate) use backend::*;
 pub(crate) use startup_diag::*;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::env;
 use std::error::Error;
 use std::path::PathBuf;
@@ -187,6 +191,20 @@ fn main() {
         flamewm_api::diag_print!("{}", capabilities_text());
         return;
     }
+    // Greeter mode is checked before any log, signal or allocator setup: a refused start touches nothing.
+    let greeter = match greeter::parse(&env::args().skip(1).collect::<Vec<_>>()) {
+        Ok(greeter) => greeter,
+        Err(error) => {
+            flamewm_api::diag_eprintln!("flamewm-wayland: {error}");
+            std::process::exit(2);
+        }
+    };
+    if greeter.is_some()
+        && let Err(error) = greeter::check_socket()
+    {
+        flamewm_api::diag_eprintln!("flamewm-wayland: {error}");
+        std::process::exit(1);
+    }
     let fallback = fallback_log_path(getuid().as_raw());
     let home = env::var_os("HOME").map(PathBuf::from);
     let log_path = session_log_path(
@@ -209,7 +227,7 @@ fn main() {
     if probe {
         std::process::exit(probe::run());
     }
-    match run() {
+    match run(greeter) {
         Ok(0) => flamewm_api::diag_eprintln!("{}", startup_diag::exit_text(0, "event_loop_ended")),
         Ok(code) => {
             flamewm_api::diag_eprintln!("{}", startup_diag::exit_text(code, "startup_code"));
@@ -371,7 +389,7 @@ fn parse_script_spec(value: &str) -> Option<[f64; 7]> {
 }
 
 /// Runs the compositor and returns its exit code.
-fn run() -> Result<i32, Box<dyn Error>> {
+fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
     // Before any thread or child exists: XWayland, the session clients and the compositor's own
     // pointer read the theme from this process's environment.
     let graphics_request = flamewm_api::graphics::provider_request(
@@ -394,11 +412,14 @@ fn run() -> Result<i32, Box<dyn Error>> {
         "FLAMEWM_RENDER_PROVIDER {} (real GL driver reported as FLAMEWM_GL_RENDERER)",
         graphics.name()
     );
-    let _ = guard_startup("render-acceleration", report_render_acceleration);
-    let _ = guard_startup("cursor-theme", || {
-        let (theme, size) = cursor::saved_appearance();
-        cursor::export_session_theme(theme.as_deref(), size);
-    });
+    // Greeter mode reads no user configuration: these two steps read the saved appearance.
+    if greeter.is_none() {
+        let _ = guard_startup("render-acceleration", report_render_acceleration);
+        let _ = guard_startup("cursor-theme", || {
+            let (theme, size) = cursor::saved_appearance();
+            cursor::export_session_theme(theme.as_deref(), size);
+        });
+    }
     let explicit = std::env::var("FLAMEWM_WAYLAND_BACKEND").ok();
     // Trim once: the selection and the warning below used to classify the same value twice.
     let requested = explicit
@@ -486,7 +507,12 @@ fn run() -> Result<i32, Box<dyn Error>> {
     });
     // Adaptive resource feed: no emitter, and no snapshot work, while the preference is off. It is
     // created before the control service so the service can read its status source.
-    let mut resource = resource_emit::ResourceEmitter::start(&resource_emit::startup_prefs());
+    // Greeter mode has no shell: no resource feed and no control API, and their prefs are user config.
+    let mut resource = if greeter.is_some() {
+        None
+    } else {
+        resource_emit::ResourceEmitter::start(&resource_emit::startup_prefs())
+    };
     let status_publisher = resource
         .as_ref()
         .map(resource_emit::ResourceEmitter::status_publisher);
@@ -494,9 +520,12 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // usable without the shell API.
     // Non-fatal and classified: the compositor keeps windows, keys and the socket; only the shell
     // control API (D-Bus) is missing until the session restarts.
-    if let Some(Err(error)) =
+    let control_result = if greeter.is_some() {
+        None
+    } else {
         guard_startup("control", || control::install(&mut state, status_publisher))
-    {
+    };
+    if let Some(Err(error)) = control_result {
         flamewm_api::diag_eprintln!(
             "FLAMEWM-WAYLAND-DEGRADED stage=control cause={error} blast_radius=shell control API unavailable; windows, keys and the socket keep working"
         );
@@ -591,6 +620,16 @@ fn run() -> Result<i32, Box<dyn Error>> {
             flamewm_api::diag_eprintln!("flamewm-wayland: client rejected: {error}");
         }
     })?;
+    // Greeter mode: the client is started once the socket exists; its exit stops the loop below.
+    let greeter_exit: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+    if let Some(options) = &greeter {
+        greeter::start_client(
+            options,
+            &handle,
+            event_loop.get_signal(),
+            Rc::clone(&greeter_exit),
+        )?;
+    }
     let display = Rc::new(RefCell::new(display));
     let dispatch_display = Rc::clone(&display);
     handle.insert_source(
@@ -611,28 +650,35 @@ fn run() -> Result<i32, Box<dyn Error>> {
     // reported and survived instead of aborting a compositor that already owns the seat. Autostart
     // lives in the XWayland ready handler (`State::xwayland_ready`), which can never run without a
     // client, so the list is dropped here to make the skip explicit.
-    let xwayland_client = match guard_startup("xwayland", || {
-        xwayland::spawn_xwayland(&xwayland_dh, &handle)
-    }) {
-        Some(Ok(client)) => {
-            stage_line(Stage::Xwayland, StageStatus::Ok, "spawned");
-            Some(client)
-        }
-        Some(Err(error)) => {
-            let detail = xwayland_unavailable_detail(&error);
-            stage_line(Stage::Xwayland, StageStatus::Fail, &detail);
-            append_xwayland_unavailable_record(&backend_failure_log_path(), &detail);
-            flamewm_api::diag_eprintln!(
-                "flamewm-wayland: XWayland unavailable ({error}); continuing without X11 clients"
-            );
-            state.autostart.clear();
-            None
-        }
-        None => {
-            stage_line(Stage::Xwayland, StageStatus::Fail, "panic");
-            append_xwayland_unavailable_record(&backend_failure_log_path(), "panic");
-            state.autostart.clear();
-            None
+    // Greeter mode never starts X11 or the shell: the greeter client is the only program it runs.
+    let xwayland_client = if greeter.is_some() {
+        stage_line(Stage::Xwayland, StageStatus::Skip, "greeter");
+        state.autostart.clear();
+        None
+    } else {
+        match guard_startup("xwayland", || {
+            xwayland::spawn_xwayland(&xwayland_dh, &handle)
+        }) {
+            Some(Ok(client)) => {
+                stage_line(Stage::Xwayland, StageStatus::Ok, "spawned");
+                Some(client)
+            }
+            Some(Err(error)) => {
+                let detail = xwayland_unavailable_detail(&error);
+                stage_line(Stage::Xwayland, StageStatus::Fail, &detail);
+                append_xwayland_unavailable_record(&backend_failure_log_path(), &detail);
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: XWayland unavailable ({error}); continuing without X11 clients"
+                );
+                state.autostart.clear();
+                None
+            }
+            None => {
+                stage_line(Stage::Xwayland, StageStatus::Fail, "panic");
+                append_xwayland_unavailable_record(&backend_failure_log_path(), "panic");
+                state.autostart.clear();
+                None
+            }
         }
     };
 
@@ -915,7 +961,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
     if let Some(reason) = startup_failure {
         return Err(format!("startup failed: {reason}").into());
     }
-    Ok(0)
+    Ok(greeter_exit.get().unwrap_or(0))
 }
 
 #[cfg(test)]

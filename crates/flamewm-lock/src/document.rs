@@ -16,6 +16,7 @@ pub use wallpaper::{
 
 use pixels::{avatar_runtime, svg_image};
 
+use crate::greeter::GreeterModel;
 use crate::layout::{self, LockLayout, Placed, RefRect};
 use crate::power::{POWER_ORDER, PowerView};
 use crate::settings::LockSettings;
@@ -230,6 +231,12 @@ pub fn apply_document<V: UiDocumentAccess>(
         ("lock-other", layout::OTHER_LIST, 0),
         ("lock-other-logout", layout::OTHER_LOGOUT, label_px),
         ("lock-other-cancel", layout::OTHER_CANCEL, label_px),
+        ("lock-user-prev", layout::USER_PREV, label_px),
+        ("lock-user-name", layout::USER_NAME, label_px),
+        ("lock-user-next", layout::USER_NEXT, label_px),
+        ("lock-session-prev", layout::SESSION_PREV, label_px),
+        ("lock-session-name", layout::SESSION_NAME, label_px),
+        ("lock-session-next", layout::SESSION_NEXT, label_px),
     ] {
         place(
             view,
@@ -244,6 +251,23 @@ pub fn apply_document<V: UiDocumentAccess>(
     view.text("lock-confirm-cancel", "Cancel".to_string())?;
     view.text("lock-other-logout", "Log out".to_string())?;
     view.text("lock-other-cancel", "Cancel".to_string())?;
+    Ok(())
+}
+
+/// FlameGreet labels: fills the selector slots that `apply_document` placed. Call only in
+/// `LockMode::Greeter`; in lock mode the slots stay empty and draw nothing.
+pub fn apply_greeter<V: UiDocumentAccess>(
+    view: &mut V,
+    model: &GreeterModel,
+) -> Result<(), String> {
+    let user = model.user().map_or("", |user| user.display_name.as_str());
+    let session = model.session().map_or("", |session| session.name.as_str());
+    view.text("lock-user-prev", "\u{2039}".to_string())?;
+    view.text("lock-user-next", "\u{203A}".to_string())?;
+    view.text("lock-user-name", user.to_string())?;
+    view.text("lock-session-prev", "\u{2039}".to_string())?;
+    view.text("lock-session-next", "\u{203A}".to_string())?;
+    view.text("lock-session-name", session.to_string())?;
     Ok(())
 }
 

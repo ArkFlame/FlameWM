@@ -1,0 +1,28 @@
+[package]
+name = "flamegreet-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Root helper: copies allowlisted lock settings and lock/wallpaper images into the FlameGreet export directory"
+
+[dependencies]
+rustix.workspace = true
+toml = "1.2"
+# Decoder only (src/bin/flamegreet-decode.rs). The root helper never links it.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[lib]
+name = "flamegreet_export"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flamegreet-export"
+path = "src/main.rs"
+
+[[bin]]
+name = "flamegreet-decode"
+path = "src/bin/flamegreet-decode.rs"
+
+[lints]
+workspace = true

@@ -112,6 +112,15 @@ pub const OTHER_CANCEL: RefRect = RefRect::new(401.0, 316.0, 108.0, 14.0);
 pub const FOOTER_BASELINE: f64 = 432.0;
 pub const FOOTER: RefRect = RefRect::new(4.0, FOOTER_BASELINE - FOOTER_FONT, 300.0, 10.0);
 
+/// FlameGreet user selector: chevrons either side of the username slot (same box as USERNAME).
+pub const USER_PREV: RefRect = RefRect::new(246.0, 229.0, 14.0, 16.0);
+pub const USER_NAME: RefRect = RefRect::centred(350.0, 233.0, 160.0, 12.0);
+pub const USER_NEXT: RefRect = RefRect::new(440.0, 229.0, 14.0, 16.0);
+/// FlameGreet session selector: a row at the bottom left, clear of the footer and the confirm strip.
+pub const SESSION_PREV: RefRect = RefRect::new(6.0, 396.0, 12.0, 14.0);
+pub const SESSION_NAME: RefRect = RefRect::new(18.0, 396.0, 180.0, 14.0);
+pub const SESSION_NEXT: RefRect = RefRect::new(200.0, 396.0, 12.0, 14.0);
+
 /// The chevron glyph's ink centre sits 0.17 em below and 0.07 em left of its line box centre
 /// (measured on the submit circle, LK12, scale 1.826): the glyph box moves up and right by these.
 pub const CHEVRON_LIFT_EM: f64 = 0.17;

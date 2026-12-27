@@ -1,5 +1,11 @@
 ## Unreleased
 
+## 0.2.80
+
+- Added: FlameDM, an optional login screen built on greetd that looks like the lock screen. It is off until you run `sudo flamedm-switch enable`. Wayland only; new, so keep your current login screen as the fallback.
+- Changed: FlameWM Terminal uses less CPU for window titles and bursts of output, and keeps more scrollback geometry on wide windows.
+- Changed: the package now depends on `greetd`.
+
 ## 0.2.79
 
 - Fixed: the lock screen checks its login setup before it locks, so a session is never locked without a working way to unlock it.

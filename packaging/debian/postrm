@@ -5,6 +5,9 @@
 FLAMEWM_LIBEXECDIR='@LIBEXECDIR@'
 SESSION_WRAPPER="$FLAMEWM_LIBEXECDIR/flamewm-session-wrapper"
 
+# FlameDM functions (packaging/flamedm/debian/flamedm-postinst.sh) are inserted here by scripts/package.
+@FLAMEDM_FRAGMENT@
+
 refresh_caches() {
     if command -v update-desktop-database >/dev/null 2>&1 && [ -d /usr/share/applications ]; then
         update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || :
@@ -50,5 +53,7 @@ case "${1:-}" in
     *)
         ;;
 esac
+
+flamedm_postrm "${1:-}" || :
 
 exit 0

@@ -1,0 +1,10 @@
+Template: shared/default-x-display-manager
+Type: select
+__Choices: /usr/bin/sddm, /usr/sbin/greetd
+Default: /usr/bin/sddm
+Description: Default display manager:
+ Choose which login screen starts at the next boot: /usr/bin/sddm is SDDM (the
+ current default, nothing changes), /usr/sbin/greetd is FlameGreet, the FlameWM login
+ screen with a user list and a session list. FlameGreet only
+ takes effect at the next boot; the display manager running now is not stopped.
+ SDDM stays installed as the fallback if FlameGreet fails.

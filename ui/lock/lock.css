@@ -91,6 +91,18 @@ body.lock-body {
   align-items: center;
   white-space: nowrap;
 }
+/* FlameGreet selectors: no background or border, so the empty slots draw nothing in lock mode. */
+.lock-select {
+  color: #F6F8FF;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  white-space: nowrap;
+}
+.lock-select-glyph {
+  color: #E4E9FC;
+  opacity: 0.7;
+}
 .lock-power-label {
   color: #E4E9FC;
   display: flex;

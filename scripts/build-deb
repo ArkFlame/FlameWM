@@ -247,7 +247,7 @@ deb_contents="$(dpkg-deb --contents "$DEB")"
 # Whole-path match: a substring hit (e.g. flamewm-terminal vs flamewm-terminal-old) must not pass.
 # Listing fields end with the path, or with "path -> target" for a symlink.
 deb_has_path() {
-    awk -v p="$1" '$NF == p || ($(NF-1) == "->" && $(NF-2) == p) { found = 1 } END { exit !found }' <<<"$deb_contents"
+    awk -v p="$1" '$NF == p || ($(NF-2) == "link" && $(NF-1) == "to" && $(NF-3) == p) || ($(NF-1) == "->" && $(NF-2) == p) { found = 1 } END { exit !found }' <<<"$deb_contents"
 }
 deb_has_path ./usr/share/xsessions/flamewm.desktop \
     || fail 'X11 SDDM session entry missing from package'
@@ -261,6 +261,13 @@ for required in './usr/bin/flamewm-terminal' './usr/share/applications/flamewm-t
     './etc/pam.d/flamewm-lock' './usr/share/flamewm/flamewm-mimeapps.list'; do
     deb_has_path "$required" \
         || fail "native Terminal payload missing from package: $required"
+done
+# FlameDM payload: switch, fallback, greeter templates, greetd drop-in and export helper must all ship.
+for required in './usr/bin/flamedm-switch' './usr/libexec/flamedm/flamedm-fallback' \
+    './usr/libexec/flamedm/flamegreet-export' './usr/lib/flamedm/flamegreet-decode' './usr/share/flamedm/greetd-wayland.toml' \
+    './usr/share/flamedm/greetd-x11.toml' './usr/lib/systemd/system/greetd.service.d/flamedm.conf'; do
+    deb_has_path "$required" \
+        || fail "FlameDM payload missing from package: $required"
 done
 
 printf '\nFLAMEWM-DEB-READY: %s\n' "$DEB"

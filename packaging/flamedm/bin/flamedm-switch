@@ -1,0 +1,163 @@
+#!/bin/sh
+# flamedm-switch: choose the display manager that starts at the NEXT boot (root only).
+# Usage: flamedm-switch status | enable [wayland] | revert
+#
+# greetd is the distro package (Depends: greetd). Its user (_greetd), unit and config are
+# used as shipped; the only change here is /etc/greetd/config.toml, which is replaced by a
+# FlameGreet template while FlameDM is enabled. The distro file is kept and put back on revert.
+# Only enable links, /etc/X11/default-display-manager and that config change. Nothing here starts,
+# stops, restarts, reloads or kills a display manager, so the running login screen and session survive.
+# FLAMEDM_ROOT and FLAMEDM_SYSTEMCTL exist for the fake-root tests only.
+# Exit codes: 0 done, 1 refused or failed, 2 usage.
+set -eu
+
+ROOT="${FLAMEDM_ROOT:-}"
+SYSTEMCTL="${FLAMEDM_SYSTEMCTL:-systemctl}"
+DM_FILE="$ROOT/etc/X11/default-display-manager"
+ALIAS="$ROOT/etc/systemd/system/display-manager.service"
+SELFTEST="$ROOT/var/lib/flamedm/selftest.ok"
+FALLBACK_MARK="$ROOT/run/flamedm/fallback.done"
+GREETD_CONF="$ROOT/etc/greetd/config.toml"
+DISTRO_CONF="$ROOT/var/lib/flamedm/greetd-config.toml.distro"
+TEMPLATE_DIR="$ROOT/usr/share/flamedm"
+FLAMEDM_BIN=/usr/sbin/greetd
+SDDM_BIN=/usr/bin/sddm
+FLAMEDM_UNIT=greetd.service
+SDDM_UNIT=sddm.service
+
+die() {
+    echo "flamedm-switch: $*" >&2
+    exit 1
+}
+
+need_root() {
+    [ -n "$ROOT" ] || [ "$(id -u)" -eq 0 ] || die "must run as root"
+}
+
+unit_installed() {
+    "$SYSTEMCTL" cat "$1" >/dev/null 2>&1
+}
+
+current_dm() {
+    cat "$DM_FILE" 2>/dev/null || true
+}
+
+set_dm_file() {
+    mkdir -p "$(dirname "$DM_FILE")"
+    printf '%s\n' "$1" > "$DM_FILE.tmp"
+    mv -f "$DM_FILE.tmp" "$DM_FILE"
+}
+
+# install_config TEMPLATE: keep the distro's greetd config once, then put the template in place.
+install_config() {
+    if [ ! -e "$DISTRO_CONF" ] && [ -e "$GREETD_CONF" ]; then
+        mkdir -p "$(dirname "$DISTRO_CONF")"
+        cp -p "$GREETD_CONF" "$DISTRO_CONF"
+    fi
+    mkdir -p "$(dirname "$GREETD_CONF")"
+    cp "$1" "$GREETD_CONF.tmp"
+    mv -f "$GREETD_CONF.tmp" "$GREETD_CONF"
+}
+
+# restore_config: put the distro's greetd config back, if the switch replaced it.
+restore_config() {
+    if [ -e "$DISTRO_CONF" ]; then
+        cp -p "$DISTRO_CONF" "$GREETD_CONF.tmp"
+        mv -f "$GREETD_CONF.tmp" "$GREETD_CONF"
+        rm -f "$DISTRO_CONF"
+    fi
+}
+
+# rollback OUTGOING OLD_DM: undo a failed swap. Restores the old default-display-manager file and
+# re-enables the outgoing unit. Fails loudly when nothing is enabled any more.
+rollback() {
+    if [ -n "$2" ]; then
+        printf '%s\n' "$2" > "$DM_FILE.tmp" && mv -f "$DM_FILE.tmp" "$DM_FILE" || true
+    else
+        rm -f "$DM_FILE"
+    fi
+    if "$SYSTEMCTL" enable "$1" >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "flamedm-switch: WARNING: $1 could not be re-enabled; no display manager is enabled. Run: systemctl enable $1" >&2
+    return 1
+}
+
+# swap OUTGOING INCOMING DM_BINARY
+# Disable the outgoing unit (removes its display-manager.service link; a disabled unit keeps
+# running), write the default-display-manager file, enable the incoming unit. Any failure after
+# the disable is rolled back, so a unit is always the next-boot manager. The file is written before
+# the enable: a file that disagrees with the enabled unit makes that unit's ExecStartPre guard refuse.
+swap() {
+    old_dm=$(current_dm)
+    if ! "$SYSTEMCTL" disable "$1" >/dev/null 2>&1; then
+        unit_installed "$1" && die "could not disable $1; nothing changed"
+    fi
+    if set_dm_file "$3" && "$SYSTEMCTL" enable "$2" >/dev/null 2>&1; then
+        return 0
+    fi
+    if rollback "$1" "$old_dm"; then
+        die "could not enable $2; $1 is the next-boot manager again"
+    fi
+    die "could not enable $2, and $1 could not be re-enabled; see the warning above"
+}
+
+cmd_status() {
+    link=$(readlink "$ALIAS" 2>/dev/null || true)
+    if [ -n "$link" ]; then next=$(basename "$link"); else next='unset'; fi
+    running=$("$SYSTEMCTL" is-active display-manager.service 2>/dev/null || true)
+    dm=$(current_dm)
+    greeter=$(sed -n 's/^command = "\(.*\)"$/\1/p' "$GREETD_CONF" 2>/dev/null | head -n 1 || true)
+    echo "display-manager.service (next boot): $next"
+    echo "running now: ${running:-unknown}"
+    echo "default-display-manager: ${dm:-unset}"
+    echo "greetd greeter command: ${greeter:-unset}"
+    echo "selftest marker: $([ -e "$SELFTEST" ] && echo present || echo missing)"
+    echo "fallback used this boot: $([ -e "$FALLBACK_MARK" ] && echo yes || echo no)"
+}
+
+cmd_enable() {
+    variant="${1:-wayland}"
+    case "$variant" in
+    wayland) ;;
+    x11) die "the X11 greeter is not available yet; use: flamedm-switch enable wayland" ;;
+    *) die "unknown variant: $variant (expected wayland)" ;;
+    esac
+    need_root
+    [ -e "$SELFTEST" ] || die "no FlameDM self-test marker ($SELFTEST); nothing changed"
+    unit_installed "$FLAMEDM_UNIT" || die "$FLAMEDM_UNIT is not installed; nothing changed"
+    unit_installed "$SDDM_UNIT" || die "$SDDM_UNIT is not installed; it is the fallback, nothing changed"
+    [ -x "$ROOT$FLAMEDM_BIN" ] || die "$FLAMEDM_BIN is missing; nothing changed"
+    template="$TEMPLATE_DIR/greetd-$variant.toml"
+    [ -r "$template" ] || die "$template is missing; nothing changed"
+    # The greeter binary must exist, or greetd fails at the next boot and the fallback takes over.
+    greeter_bin=$(sed -n 's/^command = "\([^ "]*\).*$/\1/p' "$template" | head -n 1)
+    [ -n "$greeter_bin" ] && [ -x "$ROOT$greeter_bin" ] || die "$greeter_bin is missing; nothing changed"
+    install_config "$template"
+    swap "$SDDM_UNIT" "$FLAMEDM_UNIT" "$FLAMEDM_BIN"
+    echo "flamedm: FlameGreet ($variant) starts at the next boot. The running display manager was not touched."
+}
+
+cmd_revert() {
+    need_root
+    unit_installed "$SDDM_UNIT" || die "$SDDM_UNIT is not installed; refusing to leave no display manager"
+    swap "$FLAMEDM_UNIT" "$SDDM_UNIT" "$SDDM_BIN"
+    restore_config
+    echo "flamedm: SDDM starts at the next boot. The running display manager was not touched."
+}
+
+case "${1:-status}" in
+status)
+    cmd_status
+    ;;
+enable)
+    cmd_enable "${2:-wayland}"
+    ;;
+revert)
+    cmd_revert
+    ;;
+*)
+    echo "usage: flamedm-switch status|enable [wayland]|revert" >&2
+    exit 2
+    ;;
+esac
