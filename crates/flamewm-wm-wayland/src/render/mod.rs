@@ -578,6 +578,30 @@ fn surface_elements(
     )
 }
 
+/// An `XWayland` surface at logical `(x, y)` on an output at `scale`. Its buffer is drawn at
+/// `client_scale` device pixels per logical pixel (`XWayland` renders at the largest output scale),
+/// so the element is scaled by `scale / client_scale`: one device pixel per X pixel when the output
+/// runs at the client scale, and the logical size on any other output. Equal to [`surface_elements`]
+/// when the client scale is 1.0. Using `scale` here would apply the output scale to a buffer that
+/// already holds device pixels, so the surface came out 1.25x too large and resampled.
+fn x11_surface_elements(
+    renderer: &mut GlowRenderer,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    x: i32,
+    y: i32,
+    scale: f64,
+    client_scale: f64,
+) -> Vec<Elem> {
+    render_elements_from_surface_tree::<_, Elem>(
+        renderer,
+        surface,
+        physical_point(x, y, scale),
+        smithay::utils::Scale::from(scale / client_scale),
+        1.0,
+        Kind::Unspecified,
+    )
+}
+
 /// The logical size smithay draws for a surface tree's root: the `wp_viewport` destination when one is
 /// set, else the buffer size. Smithay's element geometry is `view.dst * scale`, so this is the only
 /// size a stretch has to be measured against. `None` before the first buffer (no view yet).
@@ -654,17 +678,17 @@ fn managed_client_elements(
 ) -> Vec<Elem> {
     let Some((sx, sy)) = client_stretch(state, id, surface, rect) else {
         let (gx, gy) = crate::handlers::xdg_window_geometry_offset(surface);
-        if state.xwayland_client_scale() != 1.0 && state.is_x11_surface(surface) {
-            // XWayland runs at the output scale (client scale == output scale), so each X pixel is one
-            // device pixel. Draw the buffer 1:1 at the physical origin instead of resampling it.
-            let location = physical_point(rect.x - gx, rect.y - gy, scale);
-            return render_elements_from_surface_tree::<_, Elem>(
+        let client_scale = state.xwayland_client_scale();
+        if client_scale != 1.0 && state.is_x11_surface(surface) {
+            // XWayland buffers are device pixels: draw them at `scale / client_scale`, 1:1 on the
+            // output that runs at the client scale, never resampled.
+            return x11_surface_elements(
                 renderer,
                 surface,
-                location,
-                smithay::utils::Scale::from(1.0),
-                1.0,
-                Kind::Unspecified,
+                rect.x - gx,
+                rect.y - gy,
+                scale,
+                client_scale,
             );
         }
         return surface_elements(renderer, surface, rect.x - gx, rect.y - gy, scale);
@@ -1688,6 +1712,9 @@ fn scene_elements_with(
                             // A fullscreen override-redirect game is placed on its output and
                             // stretched once (same rule as `managed_client_elements`).
                             let geometry = entry.placed_geometry();
+                            // Every unmanaged entry is an XWayland surface, so its buffer is in device pixels
+                            // at the client scale; `scale / client_scale` draws it once, not twice.
+                            let client_scale = state.xwayland_client_scale();
                             let elements = match entry.placed_stretch() {
                                 // Straight into `Elem` (the same `From` that `surface_elements` uses), so the
                                 // stretched game path builds one Vec instead of a tree Vec plus a mapped copy.
@@ -1695,16 +1722,20 @@ fn scene_elements_with(
                                     renderer,
                                     &surface,
                                     physical_point(geometry.loc.x, geometry.loc.y, scale),
-                                    smithay::utils::Scale::from((scale * sx, scale * sy)),
+                                    smithay::utils::Scale::from((
+                                        scale * sx / client_scale,
+                                        scale * sy / client_scale,
+                                    )),
                                     1.0,
                                     Kind::Unspecified,
                                 ),
-                                None => surface_elements(
+                                None => x11_surface_elements(
                                     renderer,
                                     &surface,
                                     geometry.loc.x,
                                     geometry.loc.y,
                                     scale,
+                                    client_scale,
                                 ),
                             };
                             // A Dock's published pill radius clips its corners in the shader. The X11 buffer

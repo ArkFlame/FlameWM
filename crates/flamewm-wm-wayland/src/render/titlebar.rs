@@ -176,8 +176,7 @@ fn feedback_damage(
 /// `None` when nothing on this bar changed (or every changed control lies outside it).
 fn repaint_feedback_into(
     out: &mut [u8],
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     rounded: bool,
     previous: Feedback,
     feedback: Feedback,
@@ -230,7 +229,7 @@ impl ChromeBuffer {
         // so a draw per button would only add bookkeeping around the same single update.
         let mut damage: Option<Rectangle<i32, Buffer>> = None;
         let _ = ctx.draw(|mem| {
-            damage = repaint_feedback_into(mem, w, h, rounded, previous, feedback, &slots, edge);
+            damage = repaint_feedback_into(mem, (w, h), rounded, previous, feedback, &slots, edge);
             Ok::<_, std::convert::Infallible>(damage.iter().copied().collect())
         });
         drop(ctx);
@@ -1223,6 +1222,8 @@ pub(super) fn chrome_pixels(
 /// blurred desktop beneath) the translucent fill composes over it, so the bar is opaque inside
 /// its rounded shape and matches the X11 baked titlebar. `maximized` picks the control glyph,
 /// `rounded` the corner arc: both come from the window's placement mode, never from each other.
+/// Test-only: the live path draws through [`chrome_pixels_into`].
+#[cfg(test)]
 pub(super) fn chrome_pixels_over(
     width: i32,
     active: bool,
@@ -1275,7 +1276,7 @@ pub(super) fn device_px(logical: i32, scale: f64) -> i32 {
 }
 
 /// Titlebar pixels written into `out`, a `width` x [`TITLEBAR_HEIGHT`] ARGB buffer. `out` is zeroed
-/// first, so a reused buffer yields the same bytes as [`chrome_pixels_over`].
+/// first, so a reused buffer yields the same bytes as `chrome_pixels_over` (test-only).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn chrome_pixels_into(
     out: &mut [u8],
@@ -1474,8 +1475,7 @@ mod hover_repaint_tests {
         };
         let first = repaint_feedback_into(
             &mut pixels,
-            W as usize,
-            H,
+            (W as usize, H),
             false,
             Feedback::default(),
             min,
@@ -1485,8 +1485,7 @@ mod hover_repaint_tests {
         .expect("entering minimize damages its control");
         let second = repaint_feedback_into(
             &mut pixels,
-            W as usize,
-            H,
+            (W as usize, H),
             false,
             min,
             close,
@@ -1525,8 +1524,7 @@ mod hover_repaint_tests {
         assert!(
             repaint_feedback_into(
                 &mut pixels,
-                W as usize,
-                H,
+                (W as usize, H),
                 false,
                 rest,
                 rest,
