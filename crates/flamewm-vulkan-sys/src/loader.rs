@@ -3,7 +3,7 @@
 //! Only `vkGetInstanceProcAddr` is looked up by name in the shared object; every other entry point
 //! is resolved through it, as the Vulkan loader specifies.
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{c_void, CStr};
 use std::marker::PhantomData;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -11,18 +11,19 @@ use std::ptr::{null, null_mut};
 use libloading::Library;
 
 use crate::ffi::{
-    EXT_PHYSICAL_DEVICE_DRM, KHR_DRIVER_PROPERTIES, PfnCreateInstance, PfnDestroyInstance,
-    PfnEnumerateDeviceExtensionProperties, PfnEnumeratePhysicalDevices, PfnGetInstanceProcAddr,
-    PfnGetPhysicalDeviceProperties2, PfnGetPhysicalDeviceQueueFamilyProperties, PfnVoidFunction,
-    VK_API_VERSION_1_1, VK_INCOMPLETE, VK_QUEUE_GRAPHICS_BIT, VK_STRUCTURE_TYPE_APPLICATION_INFO,
-    VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, VK_SUCCESS, VkApplicationInfo,
+    PfnCreateInstance, PfnDestroyInstance, PfnEnumerateDeviceExtensionProperties,
+    PfnEnumeratePhysicalDevices, PfnGetInstanceProcAddr, PfnGetPhysicalDeviceProperties2,
+    PfnGetPhysicalDeviceQueueFamilyProperties, PfnVoidFunction, VkApplicationInfo,
     VkExtensionProperties, VkInstance, VkInstanceCreateInfo, VkPhysicalDevice,
     VkPhysicalDeviceDriverProperties, VkPhysicalDeviceDrmPropertiesEXT,
-    VkPhysicalDeviceProperties2, VkQueueFamilyProperties, VkResult,
+    VkPhysicalDeviceProperties2, VkQueueFamilyProperties, VkResult, EXT_PHYSICAL_DEVICE_DRM,
+    KHR_DRIVER_PROPERTIES, VK_API_VERSION_1_1, VK_INCOMPLETE, VK_QUEUE_GRAPHICS_BIT,
+    VK_STRUCTURE_TYPE_APPLICATION_INFO, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, VK_SUCCESS,
 };
-use crate::{DeviceType, DrmIds, PhysicalDeviceInfo, VkError, c_array_to_string, check};
+use crate::{c_array_to_string, check, DeviceType, DrmIds, PhysicalDeviceInfo, VkError};
 
 const LIBRARY_CANDIDATES: [&str; 2] = ["libvulkan.so.1", "libvulkan.so"];
 /// Bounded retries for `VK_INCOMPLETE`. A device list that keeps changing is an error, not a spin.
@@ -88,15 +89,17 @@ fn resolve<T: Copy>(
     instance: VkInstance,
     name: &'static CStr,
 ) -> Result<T, VkError> {
-    debug_assert_eq!(size_of::<T>(), size_of::<PfnVoidFunction>());
+    // Checked at compile time for every `T` this function is instantiated with, in all profiles.
+    const { assert!(size_of::<T>() == size_of::<PfnVoidFunction>()) };
     // SAFETY: `name` is NUL-terminated (it is a `CStr`). `instance` is null for global
     // entry points or a handle this module created and still owns.
     let found = unsafe { get(instance, name.as_ptr()) };
     let Some(function) = found else {
         return Err(VkError::MissingEntry(name.to_string_lossy().into_owned()));
     };
-    // SAFETY: `T` is a Vulkan function-pointer typedef from `ffi`, the same width as the erased
-    // pointer (asserted above in debug builds). The loader returned this pointer for `name`.
+    // SAFETY: `T` is a Vulkan function-pointer typedef from `ffi`. The const check above proves it
+    // has the same width as the erased pointer, so `transmute_copy` reads only the pointer bytes.
+    // The loader returned this pointer for `name`.
     Ok(unsafe { std::mem::transmute_copy::<unsafe extern "C" fn(), T>(&function) })
 }
 
@@ -190,7 +193,8 @@ impl<'loader> Instance<'loader> {
     }
 
     /// Enumerates physical devices and reads each one's properties, DRM ids and queue support.
-    pub fn physical_devices(&self) -> Result<Vec<PhysicalDeviceInfo>, VkError> {
+    /// The returned infos borrow `self`, so they cannot outlive this instance.
+    pub fn physical_devices(&self) -> Result<Vec<PhysicalDeviceInfo<'_>>, VkError> {
         let handle = self.handle;
         let enumerate = self.fns.enumerate_physical_devices;
         let devices: Vec<VkPhysicalDevice> =
@@ -211,7 +215,7 @@ impl<'loader> Instance<'loader> {
         &self,
         index: usize,
         device: VkPhysicalDevice,
-    ) -> Result<PhysicalDeviceInfo, VkError> {
+    ) -> Result<PhysicalDeviceInfo<'_>, VkError> {
         let extensions = self.device_extensions(device)?;
         let has_drm = extensions
             .iter()
@@ -267,6 +271,7 @@ impl<'loader> Instance<'loader> {
                     .then_some((drm.render_major as u32, drm.render_minor as u32)),
             }),
             handle: device,
+            _instance: PhantomData,
         })
     }
 
@@ -314,8 +319,8 @@ impl<'loader> Instance<'loader> {
 impl Drop for Instance<'_> {
     fn drop(&mut self) {
         // SAFETY: `handle` was created by `create` and is destroyed only here. No child handles
-        // are kept alive past this point: `PhysicalDeviceInfo::handle` is documented as invalid
-        // after the instance is dropped.
+        // are kept alive past this point: every `PhysicalDeviceInfo<'_>` borrows this instance, so
+        // the borrow checker keeps it from outliving the drop.
         unsafe { (self.fns.destroy)(self.handle, null()) };
     }
 }

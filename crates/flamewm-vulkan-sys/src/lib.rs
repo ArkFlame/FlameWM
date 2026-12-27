@@ -16,6 +16,7 @@ mod ffi;
 mod loader;
 
 use std::ffi::c_char;
+use std::marker::PhantomData;
 
 pub use drm::{make_dev_t, match_drm_node, split_dev_t};
 pub use ffi::VkPhysicalDevice;
@@ -60,8 +61,20 @@ pub struct DrmIds {
 }
 
 /// What the probe learned about one physical device.
+///
+/// The `'instance` lifetime borrows the [`Instance`] that enumerated the device, so the raw
+/// `handle` cannot outlive the instance that owns it:
+///
+/// ```compile_fail
+/// let devices = {
+///     let loader = flamewm_vulkan_sys::VulkanLoader::open().unwrap();
+///     let instance = flamewm_vulkan_sys::Instance::create(&loader, c"probe").unwrap();
+///     instance.physical_devices().unwrap()
+/// };
+/// drop(devices);
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PhysicalDeviceInfo {
+pub struct PhysicalDeviceInfo<'instance> {
     /// Position in `vkEnumeratePhysicalDevices` order.
     pub index: usize,
     pub name: String,
@@ -76,11 +89,12 @@ pub struct PhysicalDeviceInfo {
     /// `Some` only when the device advertises `VK_EXT_physical_device_drm`.
     pub drm: Option<DrmIds>,
     /// Raw handle for the next slice (device creation). Valid only while the producing
-    /// [`Instance`] is alive.
+    /// [`Instance`] is alive, which the `'instance` borrow enforces for safe callers.
     pub handle: VkPhysicalDevice,
+    _instance: PhantomData<&'instance ()>,
 }
 
-impl PhysicalDeviceInfo {
+impl PhysicalDeviceInfo<'_> {
     #[must_use]
     pub fn has_extension(&self, name: &str) -> bool {
         self.extensions.iter().any(|extension| extension == name)
@@ -171,7 +185,7 @@ pub(crate) fn c_array_to_string(chars: &[c_char]) -> String {
 mod tests {
     use super::*;
 
-    fn info(extensions: &[&str], graphics: bool) -> PhysicalDeviceInfo {
+    fn info(extensions: &[&str], graphics: bool) -> PhysicalDeviceInfo<'static> {
         PhysicalDeviceInfo {
             index: 0,
             name: String::from("test"),
@@ -184,6 +198,7 @@ mod tests {
             has_graphics_queue: graphics,
             drm: None,
             handle: std::ptr::null_mut(),
+            _instance: PhantomData,
         }
     }
 

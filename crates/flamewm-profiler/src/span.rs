@@ -3,10 +3,10 @@
 //! Fixed-size static registry keyed by `&'static str` labels. Steady-state
 //! `start`/`stop` performs no allocation and spawns no thread.
 
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 
-use crate::slots::{LabelCache, OVERFLOW_LABEL, cached_slot, claim};
+use crate::slots::{cached_slot, claim, LabelCache, EMPTY_LABEL_CACHE, OVERFLOW_LABEL};
 
 pub(crate) const MAX_SPANS: usize = 128;
 /// Reserved bucket for labels that arrive after the registry is full. Never claimed by a real label.
@@ -87,7 +87,7 @@ thread_local! {
     /// Resolved label -> slot pairs for this thread. The registry scan below is
     /// 128 lock reads and spans start many times per frame, so each label
     /// resolves once per thread and every later start compares one pointer.
-    static LABEL_SLOTS: LabelCache = const { std::cell::RefCell::new(Vec::new()) };
+    static LABEL_SLOTS: LabelCache = const { std::cell::RefCell::new(EMPTY_LABEL_CACHE) };
 }
 
 /// Resolve a static label to a registry slot, claiming an empty slot once.

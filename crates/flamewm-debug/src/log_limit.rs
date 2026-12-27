@@ -5,12 +5,13 @@
 //! flooding the log.
 //!
 //! Repeated failures take a thread-local fast path: a key cached as silent at the current
-//! print epoch is skipped without locking the shared map or reading the clock. Each fast-path
-//! repeat is one relaxed add to the key's shared counter, which every thread caches by
-//! reference, so the reported total stays exact across threads, including threads that exit.
-//! A bounded periodic recheck still observes cooldown expiry even when a key is silent forever.
+//! print epoch, and before its cached `silent_until` instant, is skipped without locking the
+//! shared map. Each fast-path repeat is one relaxed add to the key's shared counter, which every
+//! thread caches by reference, so the reported total stays exact across threads, including
+//! threads that exit. Cooldown expiry is decided by time, so the first occurrence after the
+//! window prints even when the key was silent before.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,11 +19,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const WINDOW: Duration = Duration::from_secs(60);
-
-/// One slow-path recheck per this many fast-path repeats of a key on a thread bounds how long
-/// an expired cooldown can stay hidden by the fast path. Counted per key, so a key is rechecked
-/// even when the thread alternates between keys.
-const REFRESH_EMITS: u64 = 64;
 
 struct Slot {
     last: Instant,
@@ -38,8 +34,8 @@ static PRINT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 struct Cached {
     epoch: u64,
-    /// Fast-path repeats of this key since its last slow path on this thread.
-    fast_hits: Cell<u64>,
+    /// Last print of this key plus `WINDOW`. Before this instant the key stays silent.
+    silent_until: Instant,
     suppressed: Arc<AtomicU64>,
 }
 
@@ -47,11 +43,12 @@ thread_local! {
     static QUIET: RefCell<HashMap<&'static str, Cached>> = RefCell::new(HashMap::new());
 }
 
-/// Returns the key's shared suppressed counter (cached by the caller) and `Some(n)` when this
-/// occurrence should print, with `n` repeats suppressed since the last print; `None` when it is
-/// inside the window and must stay silent. Every suppressed repeat is one add to the counter, so
-/// no repeat is lost whichever thread observed it.
-fn admit(key: &'static str, now: Instant) -> (Arc<AtomicU64>, Option<u64>) {
+/// Returns the key's shared suppressed counter (cached by the caller), the instant before which
+/// the key stays silent, and `Some(n)` when this occurrence should print, with `n` repeats
+/// suppressed since the last print; `None` when it is inside the window and must stay silent.
+/// Every suppressed repeat is one add to the counter, so no repeat is lost whichever thread
+/// observed it.
+fn admit(key: &'static str, now: Instant) -> (Arc<AtomicU64>, Instant, Option<u64>) {
     let mut guard = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
     let map = guard.get_or_insert_with(HashMap::new);
     match map.get_mut(key) {
@@ -65,49 +62,46 @@ fn admit(key: &'static str, now: Instant) -> (Arc<AtomicU64>, Option<u64>) {
                 },
             );
             PRINT_EPOCH.fetch_add(1, Ordering::Relaxed);
-            (suppressed, Some(0))
+            (suppressed, now + WINDOW, Some(0))
         }
         Some(slot) if now.saturating_duration_since(slot.last) >= WINDOW => {
             let taken = slot.suppressed.swap(0, Ordering::Relaxed);
             slot.last = now;
             PRINT_EPOCH.fetch_add(1, Ordering::Relaxed);
-            (Arc::clone(&slot.suppressed), Some(taken))
+            (Arc::clone(&slot.suppressed), now + WINDOW, Some(taken))
         }
         Some(slot) => {
             slot.suppressed.fetch_add(1, Ordering::Relaxed);
-            (Arc::clone(&slot.suppressed), None)
+            (Arc::clone(&slot.suppressed), slot.last + WINDOW, None)
         }
     }
 }
 
-/// Fast-path wrapper. `now` is called only on a slow path, so a suppressed repeat does no
-/// lock and no clock work. Every `REFRESH_EMITS`-th repeat of a key takes the slow path.
-fn admit_cached(key: &'static str, now: impl FnOnce() -> Instant) -> Option<u64> {
+/// Fast-path wrapper. A repeat inside a cached silence takes no lock; it reads the caller's
+/// clock once so that an expired cooldown is seen on the first occurrence after the window.
+fn admit_cached(key: &'static str, now: Instant) -> Option<u64> {
     let epoch = PRINT_EPOCH.load(Ordering::Relaxed);
     let hit = QUIET.with(|quiet| match quiet.borrow().get(key) {
-        Some(cached) if cached.epoch == epoch => {
-            let hits = cached.fast_hits.get().wrapping_add(1);
-            cached.fast_hits.set(hits);
-            if hits.is_multiple_of(REFRESH_EMITS) {
-                false
-            } else {
-                cached.suppressed.fetch_add(1, Ordering::Relaxed);
-                true
-            }
+        Some(cached) if cached.epoch == epoch && now < cached.silent_until => {
+            cached.suppressed.fetch_add(1, Ordering::Relaxed);
+            true
         }
         _ => false,
     });
     if hit {
         return None;
     }
-    let (suppressed, result) = admit(key, now());
+    let (suppressed, silent_until, result) = admit(key, now);
+    // Loaded after `admit`: a print that raced in bumps the epoch and drops this entry at once.
+    // `silent_until` is taken from the slot as this thread saw it, which is never later than the
+    // true cooldown end, so a stale entry can only send a repeat to the slow path early.
     let epoch = PRINT_EPOCH.load(Ordering::Relaxed);
     QUIET.with(|quiet| {
         quiet.borrow_mut().insert(
             key,
             Cached {
                 epoch,
-                fast_hits: Cell::new(0),
+                silent_until,
                 suppressed,
             },
         );
@@ -117,7 +111,7 @@ fn admit_cached(key: &'static str, now: impl FnOnce() -> Instant) -> Option<u64>
 
 /// Prints `message` to stderr subject to the per-`key` window.
 pub fn emit(key: &'static str, message: std::fmt::Arguments<'_>) {
-    let line = match admit_cached(key, Instant::now) {
+    let line = match admit_cached(key, Instant::now()) {
         Some(0) => message.to_string(),
         Some(suppressed) => format!("{message} (+{suppressed} repeats suppressed)"),
         None => return,
@@ -173,78 +167,64 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         let base = Instant::now();
         let key = "log-limit-test-window";
-        assert_eq!(admit(key, base).1, Some(0));
-        assert_eq!(admit(key, base + Duration::from_secs(1)).1, None);
-        assert_eq!(admit(key, base + Duration::from_secs(2)).1, None);
-        assert_eq!(admit(key, base + WINDOW).1, Some(2));
-        assert_eq!(admit(key, base + WINDOW + Duration::from_secs(1)).1, None);
+        assert_eq!(admit(key, base).2, Some(0));
+        assert_eq!(admit(key, base + Duration::from_secs(1)).2, None);
+        assert_eq!(admit(key, base + Duration::from_secs(2)).2, None);
+        assert_eq!(admit(key, base + WINDOW).2, Some(2));
+        assert_eq!(admit(key, base + WINDOW + Duration::from_secs(1)).2, None);
     }
 
     #[test]
     fn keys_are_independent() {
         let _guard = TEST_LOCK.lock().unwrap();
         let base = Instant::now();
-        assert_eq!(admit("log-limit-test-a", base).1, Some(0));
-        assert_eq!(admit("log-limit-test-b", base).1, Some(0));
+        assert_eq!(admit("log-limit-test-a", base).2, Some(0));
+        assert_eq!(admit("log-limit-test-b", base).2, Some(0));
     }
 
     #[test]
-    fn fast_path_avoids_clock_for_repeated_suppressed_emits() {
+    fn cached_silence_repeats_take_no_lock_and_read_the_clock_once_each() {
         let _guard = TEST_LOCK.lock().unwrap();
         let clock = TestClock::new(Instant::now());
         let key = "log-limit-test-fast-path";
-        assert_eq!(admit_cached(key, || clock.now()), Some(0));
-        assert_eq!(clock.reads(), 1);
-        for _ in 1..REFRESH_EMITS {
-            assert_eq!(admit_cached(key, || clock.now()), None);
+        assert_eq!(admit_cached(key, clock.now()), Some(0));
+        for _ in 0..10 {
+            assert_eq!(admit_cached(key, clock.now()), None);
         }
-        assert_eq!(
-            clock.reads(),
-            1,
-            "a fast-path repeat must not read the clock"
-        );
-        // The REFRESH_EMITS-th repeat is the periodic recheck, the only slow repeat.
-        assert_eq!(admit_cached(key, || clock.now()), None);
-        assert_eq!(
-            clock.reads(),
-            2,
-            "the periodic recheck is the only slow repeat"
-        );
+        assert_eq!(clock.reads(), 11);
+        assert_eq!(admit(key, clock.now()).2, None);
         clock.advance(WINDOW);
-        // The recheck restarts the count, so the expired cooldown is seen by the next recheck.
-        for _ in 1..REFRESH_EMITS {
-            assert_eq!(admit_cached(key, || clock.now()), None);
-        }
-        assert_eq!(
-            admit_cached(key, || clock.now()),
-            Some(2 * REFRESH_EMITS - 1)
-        );
-        assert_eq!(clock.reads(), 3);
+        assert_eq!(admit(key, clock.now()).2, Some(11));
     }
 
-    /// A key is rechecked on its own repeat count, so alternating with another key cannot
-    /// hide an expired cooldown.
     #[test]
-    fn periodic_recheck_is_per_key_not_per_thread() {
+    fn cached_silence_expires_on_the_first_occurrence_after_the_window() {
         let _guard = TEST_LOCK.lock().unwrap();
         let clock = TestClock::new(Instant::now());
-        let (quiet, other) = ("log-limit-test-alt-quiet", "log-limit-test-alt-other");
-        assert_eq!(admit_cached(quiet, || clock.now()), Some(0));
-        assert_eq!(admit_cached(other, || clock.now()), Some(0));
-        clock.advance(WINDOW);
-        let mut printed = None;
-        for _ in 0..REFRESH_EMITS {
-            // Interleave a second key; the quiet key's own repeat count still reaches REFRESH_EMITS.
-            let _ = admit_cached(other, || clock.now());
-            if let Some(n) = admit_cached(quiet, || clock.now()) {
-                printed = Some(n);
-                break;
-            }
+        let key = "log-limit-test-expiry";
+        assert_eq!(admit_cached(key, clock.now()), Some(0));
+        for _ in 0..3 {
+            assert_eq!(admit_cached(key, clock.now()), None);
         }
-        assert!(
-            printed.is_some(),
-            "the quiet key must observe its expired cooldown"
-        );
+        clock.advance(WINDOW);
+        assert_eq!(admit_cached(key, clock.now()), Some(3));
+    }
+
+    /// One key with an event every 30 s over five minutes prints at each window end (about every
+    /// 60 s), not once per 64 occurrences.
+    #[test]
+    fn periodic_key_prints_at_each_window_end() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let clock = TestClock::new(Instant::now());
+        let key = "log-limit-test-30s-cadence";
+        let mut printed_at = Vec::new();
+        for step in 0..=10u64 {
+            if admit_cached(key, clock.now()).is_some() {
+                printed_at.push(step * 30);
+            }
+            clock.advance(Duration::from_secs(30));
+        }
+        assert_eq!(printed_at, vec![0, 60, 120, 180, 240, 300]);
     }
 
     #[test]
@@ -259,7 +239,7 @@ mod tests {
                 let barrier = barrier.clone();
                 thread::spawn(move || {
                     barrier.wait();
-                    admit_cached(key, || clock.now())
+                    admit_cached(key, clock.now())
                 })
             })
             .collect();
@@ -270,7 +250,7 @@ mod tests {
         assert_eq!(results.iter().filter(|result| result.is_some()).count(), 1);
         assert_eq!(results.iter().filter(|result| result.is_none()).count(), 3);
         clock.advance(WINDOW);
-        assert_eq!(admit(key, clock.now()).1, Some(3));
+        assert_eq!(admit(key, clock.now()).2, Some(3));
     }
 
     /// Repeats seen on short-lived threads (fast path, then thread exit) must all reach the
@@ -280,13 +260,13 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         let clock = TestClock::new(Instant::now());
         let key = "log-limit-test-sum-across-threads";
-        assert_eq!(admit_cached(key, || clock.now()), Some(0));
+        assert_eq!(admit_cached(key, clock.now()), Some(0));
         let handles: Vec<_> = (0..2)
             .map(|_| {
                 let clock = clock.clone();
                 thread::spawn(move || {
                     for _ in 0..5 {
-                        assert_eq!(admit_cached(key, || clock.now()), None);
+                        assert_eq!(admit_cached(key, clock.now()), None);
                     }
                 })
             })
@@ -295,7 +275,6 @@ mod tests {
             handle.join().unwrap();
         }
         clock.advance(WINDOW);
-        // The main thread's cache may still hold silence, so the printing call takes the slow path.
-        assert_eq!(admit(key, clock.now()).1, Some(10));
+        assert_eq!(admit(key, clock.now()).2, Some(10));
     }
 }

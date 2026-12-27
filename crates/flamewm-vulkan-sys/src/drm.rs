@@ -28,7 +28,7 @@ pub fn make_dev_t(major: u32, minor: u32) -> u64 {
 /// device on the same platform bus; this crate does not, so the caller must treat `None` as a
 /// probe failure and fall back, not guess.
 #[must_use]
-pub fn match_drm_node(devices: &[PhysicalDeviceInfo], st_rdev: u64) -> Option<usize> {
+pub fn match_drm_node(devices: &[PhysicalDeviceInfo<'_>], st_rdev: u64) -> Option<usize> {
     let target = split_dev_t(st_rdev);
     devices.iter().position(|device| {
         device
@@ -42,8 +42,9 @@ pub fn match_drm_node(devices: &[PhysicalDeviceInfo], st_rdev: u64) -> Option<us
 mod tests {
     use super::*;
     use crate::{DeviceType, DrmIds};
+    use std::marker::PhantomData;
 
-    fn device(index: usize, drm: Option<DrmIds>) -> PhysicalDeviceInfo {
+    fn device(index: usize, drm: Option<DrmIds>) -> PhysicalDeviceInfo<'static> {
         PhysicalDeviceInfo {
             index,
             name: format!("gpu{index}"),
@@ -56,6 +57,7 @@ mod tests {
             has_graphics_queue: true,
             drm,
             handle: std::ptr::null_mut(),
+            _instance: PhantomData,
         }
     }
 

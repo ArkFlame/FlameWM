@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
-use crate::slots::{LabelCache, OVERFLOW_LABEL, cached_slot, claim};
+use crate::slots::{cached_slot, claim, LabelCache, EMPTY_LABEL_CACHE, OVERFLOW_LABEL};
 use crate::span as registry;
 use crate::{enabled, nearest_rank, now_cpu_ns, now_mono_ns};
 
@@ -261,7 +261,7 @@ static COUNTERS: [CounterSlot; MAX_COUNTERS] = counter_slots!(
 thread_local! {
     /// Resolved counter label -> slot pairs for this thread, so rebinding a
     /// counter skips the 128-slot registry scan.
-    static COUNTER_SLOTS: LabelCache = const { std::cell::RefCell::new(Vec::new()) };
+    static COUNTER_SLOTS: LabelCache = const { std::cell::RefCell::new(EMPTY_LABEL_CACHE) };
 }
 
 fn counter_slot(label: &'static str) -> usize {
@@ -402,11 +402,9 @@ mod tests {
         let c = CounterPoint::new("t_ctr_inert");
         assert!(c.slot.is_none());
         c.increment_by(5);
-        assert!(
-            !counter_snapshot_and_reset()
-                .iter()
-                .any(|(l, _)| *l == "t_ctr_inert")
-        );
+        assert!(!counter_snapshot_and_reset()
+            .iter()
+            .any(|(l, _)| *l == "t_ctr_inert"));
     }
 
     #[test]

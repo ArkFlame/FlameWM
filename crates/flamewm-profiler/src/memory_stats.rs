@@ -1,10 +1,10 @@
 //! Memory gauges and `/proc/self/smaps` parser.
 
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 
 use crate::enabled;
-use crate::slots::{LabelCache, OVERFLOW_LABEL, cached_slot, claim};
+use crate::slots::{cached_slot, claim, LabelCache, EMPTY_LABEL_CACHE, OVERFLOW_LABEL};
 
 const MAX_GAUGES: usize = 32;
 
@@ -38,7 +38,7 @@ static GAUGES: [GaugeSlot; MAX_GAUGES] = gauge_slots!(
 thread_local! {
     /// Resolved gauge label -> slot pairs for this thread. Gauges are rebound
     /// from allocation-heavy paths, so the registry scan must not repeat.
-    static GAUGE_SLOTS: LabelCache = const { std::cell::RefCell::new(Vec::new()) };
+    static GAUGE_SLOTS: LabelCache = const { std::cell::RefCell::new(EMPTY_LABEL_CACHE) };
 }
 
 fn gauge_slot(label: &'static str) -> usize {

@@ -12,30 +12,33 @@ use crate::read_label;
 /// Name of the reserved bucket that absorbs labels arriving after a registry is full.
 pub(crate) const OVERFLOW_LABEL: &str = "profiler.overflow";
 
-/// Per-thread cache of resolved `(label, slot)` pairs.
-pub(crate) type LabelCache = RefCell<Vec<(&'static str, usize)>>;
+/// Entries in each thread's label cache. A power of two, so the bucket is a mask.
+const CACHE_LEN: usize = 64;
 
-/// Resolves `label` through this thread's `cache`, calling `resolve` only the first time the thread
-/// sees the label. Entries match on pointer and length: an equal label at another address costs one
-/// extra resolve, never a wrong slot.
+/// Per-thread cache of resolved `(label, slot)` pairs, direct-mapped by the label's address.
+pub(crate) type LabelCache = RefCell<[Option<(&'static str, usize)>; CACHE_LEN]>;
+
+/// Empty initial value for a [`LabelCache`] thread-local.
+pub(crate) const EMPTY_LABEL_CACHE: [Option<(&'static str, usize)>; CACHE_LEN] = [None; CACHE_LEN];
+
+/// Resolves `label` through this thread's `cache`, calling `resolve` only when the thread's bucket
+/// for the label does not hold it. A lookup is one index and one compare. Entries match on pointer
+/// and length: an equal label at another address costs one extra resolve, never a wrong slot, and
+/// a bucket collision evicts the older entry, which costs one resolve on its next use.
 pub(crate) fn cached_slot(
     cache: &'static LocalKey<LabelCache>,
     label: &'static str,
     resolve: fn(&'static str) -> usize,
 ) -> usize {
-    let cached = cache.with(|entries| {
-        entries
-            .borrow()
-            .iter()
-            .find(|(known, _)| known.as_ptr() == label.as_ptr() && known.len() == label.len())
-            .map(|(_, idx)| *idx)
-    });
-    if let Some(idx) = cached {
-        return idx;
+    let bucket = ((label.as_ptr() as usize) >> 4) & (CACHE_LEN - 1);
+    match cache.with(|entries| entries.borrow()[bucket]) {
+        Some((known, idx)) if known.as_ptr() == label.as_ptr() && known.len() == label.len() => idx,
+        _ => {
+            let idx = resolve(label);
+            cache.with(|entries| entries.borrow_mut()[bucket] = Some((label, idx)));
+            idx
+        }
     }
-    let idx = resolve(label);
-    cache.with(|entries| entries.borrow_mut().push((label, idx)));
-    idx
 }
 
 /// Finds or claims the slot for `label` among `slots[..overflow]`. A label that is already claimed
