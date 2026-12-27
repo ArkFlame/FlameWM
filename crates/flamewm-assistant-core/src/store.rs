@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::safe_config::O_NOFOLLOW;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::AssistantError;
 
@@ -283,6 +283,14 @@ impl ChatStore {
     /// The newest `limit` messages, oldest first.
     pub fn tail(&mut self, limit: usize) -> Result<Vec<Message>, AssistantError> {
         self.load_page(None, limit)
+    }
+
+    /// The newest `limit` messages, oldest first, without moving the eviction anchor. A request
+    /// window read must not evict the pages a scrolled-up viewport is showing.
+    pub fn recent(&mut self, limit: usize) -> Result<Vec<Message>, AssistantError> {
+        let total = self.entries.len() as u64;
+        let start = total.saturating_sub(limit as u64);
+        (start..total).map(|seq| self.get(seq)).collect()
     }
 
     #[must_use]
@@ -604,6 +612,23 @@ mod tests {
         assert_eq!(texts(&first), vec!["n0", "n1", "n2", "n3"]);
         assert!(store.cached() <= 3);
         assert_eq!(texts(&store.load_page(None, 2).unwrap()), vec!["n8", "n9"]);
+    }
+
+    #[test]
+    fn recent_read_does_not_move_the_eviction_anchor() {
+        let dir = test_dir("store-recent");
+        let mut store = ChatStore::open_with_cache(&dir, 3).unwrap();
+        for i in 0..10 {
+            store
+                .append(Role::User, &format!("n{i}"), None, None, MsgState::Complete)
+                .unwrap();
+        }
+        // The scrolled-up page is cached around seq 0..=2 and the anchor sits there.
+        store.load_page(Some(3), 3).unwrap();
+        let (anchor, cached) = (store.anchor, store.cached());
+        assert_eq!(texts(&store.recent(2).unwrap()), vec!["n8", "n9"]);
+        assert_eq!(store.anchor, anchor);
+        assert_eq!(store.cached(), cached);
     }
 
     #[test]

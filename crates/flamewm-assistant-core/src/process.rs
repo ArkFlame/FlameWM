@@ -7,15 +7,15 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc, Mutex, PoisonError,
     mpsc::{self, Receiver, RecvTimeoutError},
+    Arc, Mutex, PoisonError,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{AssistantError, CancelToken};
 use flamewm_api::child_wait;
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{kill_process_group, Pid, Signal};
 
 /// Longest a pipe reader may keep draining after its child has exited or been killed. Output the
 /// child wrote before exiting is already in the kernel pipe buffer and drains in microseconds, so a
@@ -45,6 +45,20 @@ pub trait ProcessRunner: Send {
         _max_stdout: u64,
     ) -> Result<Vec<u8>, AssistantError> {
         self.run(argv, stdin, cancel)
+    }
+
+    /// [`run_capped`](Self::run_capped) that gives up once `limit` has passed: the process tree is
+    /// killed and `AssistantError::Timeout` returned. The default ignores the limit, for runners
+    /// that cannot time out.
+    fn run_capped_timed(
+        &mut self,
+        argv: &[String],
+        stdin: &[u8],
+        cancel: &CancelToken,
+        max_stdout: u64,
+        _limit: Duration,
+    ) -> Result<Vec<u8>, AssistantError> {
+        self.run_capped(argv, stdin, cancel, max_stdout)
     }
 }
 
@@ -95,52 +109,76 @@ impl ProcessRunner for SystemRunner {
         cancel: &CancelToken,
         max_stdout: u64,
     ) -> Result<Vec<u8>, AssistantError> {
-        let program = argv
-            .first()
-            .ok_or_else(|| AssistantError::NotConfigured("empty command".into()))?;
-        if cancel.is_cancelled() {
-            return Err(AssistantError::Cancelled);
-        }
-        let mut child = spawn(argv)?;
-        if let Some(mut pipe) = child.stdin.take() {
-            // The writer is detached: a child that exits early or is killed breaks the pipe.
-            let payload = stdin.to_vec();
-            thread::spawn(move || {
-                let _ = pipe.write_all(&payload);
-            });
-        }
-        let (stdout, stdout_done) = spawn_reader(child.stdout.take(), max_stdout);
-        let (stderr, stderr_done) = spawn_reader(child.stderr.take(), MAX_STDERR_BYTES);
-        let status = wait_or_cancel(&mut child, cancel)?;
-        if !drained(&stdout_done) {
-            // The grace ran out with the pipe still open, so a descendant of the group holds it.
-            kill_group(&child);
-            return Err(AssistantError::Io(format!(
-                "{program} left its output open after exiting"
-            )));
-        }
-        let bytes = take_kept(&stdout);
-        if status.success() {
-            // Stderr is only needed for the failure message, so a success never waits on it: a
-            // background job that inherited stderr would otherwise add the full grace to every call.
-            return Ok(bytes);
-        }
-        // A stuck stderr keeps whatever it has read so far; its holder is killed with the group.
-        if !drained(&stderr_done) {
-            kill_group(&child);
-        }
-        let message = String::from_utf8_lossy(&take_kept(&stderr))
-            .trim()
-            .to_owned();
-        let detail = if message.is_empty() {
-            String::new()
-        } else {
-            format!(": {message}")
-        };
-        Err(AssistantError::Io(format!(
-            "{program} exited with {status}{detail}"
-        )))
+        run_bounded(argv, stdin, cancel, max_stdout, None)
     }
+
+    fn run_capped_timed(
+        &mut self,
+        argv: &[String],
+        stdin: &[u8],
+        cancel: &CancelToken,
+        max_stdout: u64,
+        limit: Duration,
+    ) -> Result<Vec<u8>, AssistantError> {
+        run_bounded(argv, stdin, cancel, max_stdout, Some(limit))
+    }
+}
+
+/// Runs `argv` with `stdin` and keeps at most `max_stdout` bytes of its stdout. With a `limit`, the
+/// process tree is killed and `Timeout` returned when the limit passes before the process exits.
+fn run_bounded(
+    argv: &[String],
+    stdin: &[u8],
+    cancel: &CancelToken,
+    max_stdout: u64,
+    limit: Option<Duration>,
+) -> Result<Vec<u8>, AssistantError> {
+    let program = argv
+        .first()
+        .ok_or_else(|| AssistantError::NotConfigured("empty command".into()))?;
+    if cancel.is_cancelled() {
+        return Err(AssistantError::Cancelled);
+    }
+    let mut child = spawn(argv)?;
+    if let Some(mut pipe) = child.stdin.take() {
+        // The writer is detached: a child that exits early or is killed breaks the pipe.
+        let payload = stdin.to_vec();
+        thread::spawn(move || {
+            let _ = pipe.write_all(&payload);
+        });
+    }
+    let (stdout, stdout_done) = spawn_reader(child.stdout.take(), max_stdout);
+    let (stderr, stderr_done) = spawn_reader(child.stderr.take(), MAX_STDERR_BYTES);
+    let deadline = limit.map(|limit| Instant::now() + limit);
+    let status = wait_or_cancel(&mut child, cancel, deadline)?;
+    if !drained(&stdout_done) {
+        // The grace ran out with the pipe still open, so a descendant of the group holds it.
+        kill_group(&child);
+        return Err(AssistantError::Io(format!(
+            "{program} left its output open after exiting"
+        )));
+    }
+    let bytes = take_kept(&stdout);
+    if status.success() {
+        // Stderr is only needed for the failure message, so a success never waits on it: a
+        // background job that inherited stderr would otherwise add the full grace to every call.
+        return Ok(bytes);
+    }
+    // A stuck stderr keeps whatever it has read so far; its holder is killed with the group.
+    if !drained(&stderr_done) {
+        kill_group(&child);
+    }
+    let message = String::from_utf8_lossy(&take_kept(&stderr))
+        .trim()
+        .to_owned();
+    let detail = if message.is_empty() {
+        String::new()
+    } else {
+        format!(": {message}")
+    };
+    Err(AssistantError::Io(format!(
+        "{program} exited with {status}{detail}"
+    )))
 }
 
 /// Starts `argv` as the leader of its own process group, so a cancel can kill the whole tree: a
@@ -244,9 +282,11 @@ fn read_capped(pipe: Option<impl Read>, cap: u64, kept: &Mutex<Vec<u8>>) {
     }
 }
 
+/// Waits for `child` and returns its status. A cancel or a passed `deadline` kills the tree first.
 fn wait_or_cancel(
     child: &mut Child,
     cancel: &CancelToken,
+    deadline: Option<Instant>,
 ) -> Result<std::process::ExitStatus, AssistantError> {
     // Exponential backoff from the first probe to a coarse cap: a long-running
     // command costs a few wakes per second instead of fifty, and a cancel is
@@ -267,6 +307,10 @@ fn wait_or_cancel(
         if cancel.is_cancelled() {
             kill_tree(child);
             return Err(AssistantError::Cancelled);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            kill_tree(child);
+            return Err(AssistantError::Timeout);
         }
         child_wait::park(pidfd.as_ref(), pause);
         pause = (pause * 2).min(Duration::from_millis(50));
@@ -478,6 +522,21 @@ mod tests {
         canceller.join().unwrap();
         assert_eq!(result, Err(AssistantError::Cancelled));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn timed_run_kills_a_command_that_outlives_its_limit() {
+        let argv = vec!["sleep".to_owned(), "30".to_owned()];
+        let started = std::time::Instant::now();
+        let result = SystemRunner.run_capped_timed(
+            &argv,
+            b"",
+            &CancelToken::new(),
+            1024,
+            Duration::from_millis(200),
+        );
+        assert_eq!(result, Err(AssistantError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

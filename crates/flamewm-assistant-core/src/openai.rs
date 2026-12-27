@@ -265,7 +265,8 @@ impl OpenAiClient {
                 code => curl_error(self.endpoint.label, code),
             });
         };
-        if matches!(exit, Some(code) if code != 0) {
+        // `None` means a signal stopped curl, so the body may be cut short: never a complete reply.
+        if exit != Some(0) {
             return Err(curl_error(self.endpoint.label, exit));
         }
         if current.status != 200 {

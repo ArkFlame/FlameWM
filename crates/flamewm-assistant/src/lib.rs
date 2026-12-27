@@ -117,6 +117,9 @@ struct Assistant {
     voice_turn: bool,
     speaking: bool,
     speech_stop: Option<Stopper>,
+    /// Cancel handle of the transcription in flight. Stop, close and clear take it, and a transcript
+    /// that arrives without it is dropped.
+    transcribe_cancel: Option<CancelToken>,
     /// The header's clear-chat confirmation row is showing.
     clear_confirm: bool,
     /// The window is fully covered. The working ticker stops and repaints wait for the uncover event.
@@ -183,6 +186,7 @@ impl Assistant {
             voice_turn: false,
             speaking: false,
             speech_stop: None,
+            transcribe_cancel: None,
             clear_confirm: false,
             obscured: false,
             opened_links: Vec::new(),
@@ -265,7 +269,7 @@ impl Assistant {
     /// window would drop the message just sent and cut the window short. If the store cannot be
     /// read, the request still carries the message just sent.
     fn recent_turns(&mut self, just_sent: &str) -> Vec<Turn> {
-        match self.store.load_page(None, HISTORY_TURNS) {
+        match self.store.recent(HISTORY_TURNS) {
             Ok(messages) => chat_turns(&messages),
             Err(_) => vec![Turn {
                 role: "user",
@@ -425,9 +429,23 @@ impl Assistant {
                 self.history.clear();
                 self.notice.clear();
                 self.speech_stop = None;
+                self.stop_transcription();
             }
             Err(error) => self.notice = format!("Could not clear the chat: {error}"),
         }
+    }
+
+    /// Stops the transcription in flight, if any. Its transcript is dropped when it arrives. The OSD
+    /// hides unless a turn runs, since the turn owns the OSD until it ends. Returns whether one ran.
+    fn stop_transcription(&mut self) -> bool {
+        let Some(token) = self.transcribe_cancel.take() else {
+            return false;
+        };
+        token.cancel();
+        if !self.working {
+            self.set_osd(OsdState::Hidden);
+        }
+        true
     }
 
     fn cancel(&mut self) {
@@ -440,6 +458,9 @@ impl Assistant {
         }
         if self.osd.input(OsdInput::Escape) == Some(OsdEvent::CancelListening) {
             self.sync_osd();
+        }
+        if self.stop_transcription() {
+            self.notice = "Transcription stopped.".into();
         }
         if let Some(recording) = self.recording.take() {
             // Stopping waits on the capture process, so the discard runs off the window thread.
@@ -460,6 +481,7 @@ impl Assistant {
         self.cancel.cancel();
         self.stop_ticker();
         self.stop_speech();
+        self.stop_transcription();
     }
 
     /// Mic press: start recording, or stop and transcribe. Downloads the STT model first if absent.
@@ -514,6 +536,8 @@ impl Assistant {
             self.notice = "Voice is not set up. Press the mic to set it up.".into();
             return;
         };
+        let token = CancelToken::new();
+        self.transcribe_cancel = Some(token.clone());
         self.notice = "Transcribing...".into();
         self.set_osd(OsdState::Working);
         let bus = self.bus.clone();
@@ -522,9 +546,13 @@ impl Assistant {
                 Box::new(SystemRunner),
                 &template,
                 model,
-                CancelToken::new(),
+                token.clone(),
             );
-            bus.send(Msg::Heard(stt.transcribe(&samples)));
+            let result = stt.transcribe(&samples);
+            // A transcript that lands after the user stopped this job is not delivered.
+            if !token.is_cancelled() {
+                bus.send(Msg::Heard(result));
+            }
         });
     }
 
@@ -538,6 +566,10 @@ impl Assistant {
     }
 
     fn heard(&mut self, result: Result<String, AssistantError>) {
+        // Only the job in flight may deliver a transcript; a stopped one has already taken its handle.
+        if self.transcribe_cancel.take().is_none() {
+            return;
+        }
         self.set_osd(OsdState::Hidden);
         match result {
             Ok(text) if text.trim().is_empty() => self.notice = "No speech was recognized.".into(),
@@ -545,6 +577,9 @@ impl Assistant {
                 model::insert_text(&mut self.input, text.trim());
                 self.notice.clear();
                 self.voice_turn = true;
+            }
+            Err(AssistantError::Timeout) => {
+                self.notice = "Speech-to-text timed out. Try again.".into();
             }
             Err(error) => self.notice = error.to_string(),
         }

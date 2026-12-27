@@ -8,8 +8,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use crate::process::{ProcessRunner, expand};
+use crate::process::{expand, ProcessRunner};
 use crate::{AssistantError, CancelToken};
 
 /// Manifest placeholder for values not verified offline. Never downloaded.
@@ -159,6 +160,8 @@ pub fn encode_wav(pcm: &[i16]) -> Vec<u8> {
 const MAX_TRANSCRIPT_BYTES: u64 = 4 * 1024 * 1024;
 /// Most stdout kept from a play command. Players print nothing useful on success.
 const MAX_PLAY_OUTPUT_BYTES: u64 = 64 * 1024;
+/// Longest a transcribe command may run before it is killed and reported as a timeout.
+pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Transcribes by sending a WAV file on stdin to the configured command. `{model}` is the
 /// verified model path; the transcript is read from stdout.
@@ -191,9 +194,13 @@ impl Transcriber for CommandTranscriber {
         let model = self.model.to_string_lossy().into_owned();
         let argv = expand(&self.template, &[("model", &model)])?;
         let wav = encode_wav(pcm16_mono_16k);
-        let stdout = self
-            .runner
-            .run_capped(&argv, &wav, &self.cancel, MAX_TRANSCRIPT_BYTES)?;
+        let stdout = self.runner.run_capped_timed(
+            &argv,
+            &wav,
+            &self.cancel,
+            MAX_TRANSCRIPT_BYTES,
+            TRANSCRIBE_TIMEOUT,
+        )?;
         Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
     }
 }
