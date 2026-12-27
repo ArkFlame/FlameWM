@@ -109,13 +109,7 @@ impl<C: Connection> Wm<'_, C> {
             return Ok(());
         }
         let delivery = self.focus_delivery_for(client)?;
-        if delivery.set_input_focus {
-            self.conn
-                .set_input_focus(FOCUS_REVERT_TO, client, CURRENT_TIME)?;
-        } else if delivery.send_take_focus {
-            self.send_protocol(client, self.atoms.wm_take_focus)?;
-        }
-        Ok(())
+        self.deliver_focus_request(client, delivery)
     }
 
     /// ICCCM 4.1.7 focus delivery for `client`, from the cached `WM_PROTOCOLS`
@@ -128,6 +122,23 @@ impl<C: Connection> Wm<'_, C> {
             self.read_input_hint(client),
             has_take_focus,
         ))
+    }
+
+    /// Sends the two independent ICCCM 4.1.7 steps a delivery asks for. A client
+    /// with Input=True and WM_TAKE_FOCUS gets both `SetInputFocus` and the message.
+    fn deliver_focus_request(
+        &self,
+        client: Window,
+        delivery: take_focus::FocusDelivery,
+    ) -> Result<(), ReplyError> {
+        if delivery.set_input_focus {
+            self.conn
+                .set_input_focus(FOCUS_REVERT_TO, client, CURRENT_TIME)?;
+        }
+        if delivery.send_take_focus {
+            self.send_protocol(client, self.atoms.wm_take_focus)?;
+        }
+        Ok(())
     }
 
     pub(super) fn focus_with_stacking(
@@ -175,12 +186,7 @@ impl<C: Connection> Wm<'_, C> {
         // WM_TAKE_FOCUS delivery, so only that part runs again.
         if !raise && self.active == Some(client) {
             let delivery = self.focus_delivery_for(client)?;
-            if delivery.set_input_focus {
-                self.conn
-                    .set_input_focus(FOCUS_REVERT_TO, client, CURRENT_TIME)?;
-            } else if delivery.send_take_focus {
-                self.send_protocol(client, self.atoms.wm_take_focus)?;
-            }
+            self.deliver_focus_request(client, delivery)?;
             self.raise_reveal_strips_for(Some(client))?;
             return Ok(());
         }
