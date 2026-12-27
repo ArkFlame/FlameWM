@@ -191,6 +191,44 @@ pub fn dwindle(work_area: Rect, n: usize, split_ratio: f32, gap: i32) -> Vec<Rec
         .collect()
 }
 
+/// Automatic layout a workspace applies to its windows. `Floating` tiles nothing: windows keep
+/// the rects they were placed at, so existing users see no change by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Layout {
+    #[default]
+    Floating,
+    MasterStack,
+    Columns(usize),
+    Monocle,
+    Dwindle,
+}
+
+/// Master windows `MasterStack` uses: one master on the left, the rest stacked on the right.
+pub const DEFAULT_MASTER_COUNT: usize = 1;
+/// Share of the work area the master column takes in `MasterStack`.
+pub const DEFAULT_MASTER_FACTOR: f32 = 0.5;
+/// Split ratio `Dwindle` uses at every step.
+pub const DEFAULT_DWINDLE_RATIO: f32 = 0.5;
+
+/// Tiles for `n` windows under `layout`, in window order. `None` for [`Layout::Floating`], which
+/// places nothing, so the caller keeps the windows' own rects.
+#[must_use]
+pub fn tile(layout: Layout, work_area: Rect, n: usize, gap: i32) -> Option<Vec<Rect>> {
+    match layout {
+        Layout::Floating => None,
+        Layout::MasterStack => Some(master_stack(
+            work_area,
+            n,
+            DEFAULT_MASTER_COUNT,
+            DEFAULT_MASTER_FACTOR,
+            gap,
+        )),
+        Layout::Columns(count) => Some(columns(work_area, n, count, gap)),
+        Layout::Monocle => Some(monocle(work_area, n, gap)),
+        Layout::Dwindle => Some(dwindle(work_area, n, DEFAULT_DWINDLE_RATIO, gap)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +278,33 @@ mod tests {
     }
 
     // ------------------------------------------------------------------ master_stack
+
+    #[test]
+    fn tile_dispatch_insets_four_tiles_per_tiling_layout_and_none_when_floating() {
+        let area = Rect::new(0, 0, 800, 600);
+        assert_eq!(tile(Layout::Floating, area, 4, 8), None);
+        for layout in [Layout::MasterStack, Layout::Columns(2), Layout::Dwindle] {
+            let tiles = tile(layout, area, 4, 8).expect("a tiling layout places windows");
+            assert_eq!(tiles.len(), 4, "{layout:?}");
+            assert_no_overlap(&tiles);
+            assert_inside_inset(&tiles, area, 8);
+        }
+        // Monocle stacks every window on the same inset rect by design, so it has no overlap test.
+        let monocle = tile(Layout::Monocle, area, 4, 8).expect("a tiling layout places windows");
+        assert_eq!(monocle.len(), 4);
+        assert!(monocle.iter().all(|rect| *rect == monocle[0]));
+        assert_inside_inset(&monocle, area, 8);
+    }
+
+    #[test]
+    fn tile_dispatch_zero_gap_fills_the_area_for_each_partitioning_layout() {
+        let area = Rect::new(0, 0, 800, 600);
+        for layout in [Layout::MasterStack, Layout::Columns(2), Layout::Dwindle] {
+            let tiles = tile(layout, area, 4, 0).expect("a tiling layout places windows");
+            assert_no_overlap(&tiles);
+            assert_fills_area(&tiles, area);
+        }
+    }
 
     #[test]
     fn master_stack_zero_gap_never_overlaps_and_fills_area() {

@@ -173,6 +173,8 @@ pub struct RuleActions {
     pub floating: Option<Set<bool>>,
     pub workspace: Option<Set<u32>>,
     pub size: Option<Set<Size>>,
+    /// `true` maximizes the window once it is mapped (`open_maximized`).
+    pub maximize: Option<Set<bool>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -187,6 +189,7 @@ pub struct Resolved {
     pub floating: Option<bool>,
     pub workspace: Option<u32>,
     pub size: Option<Size>,
+    pub maximize: Option<bool>,
 }
 
 /// Every rule whose matcher holds, in declaration order (`KWin` `RuleBook::find`).
@@ -257,8 +260,7 @@ fn window_type(spec: config::WindowTypeSpec) -> WindowType {
 /// Maps one `[[window_rule]]` entry onto the resolver's types.
 ///
 /// Fails instead of guessing when a value cannot be applied as written, so a broken entry is
-/// reported rather than silently matching more windows than intended. `open_maximized` is not
-/// mapped yet: the resolver has no maximize action.
+/// reported rather than silently matching more windows than intended.
 pub fn from_config(rule: &config::WindowRule) -> Result<WindowRule, RuleError> {
     let text = |pattern: &Option<String>| {
         pattern
@@ -299,6 +301,7 @@ pub fn from_config(rule: &config::WindowRule) -> Result<WindowRule, RuleError> {
             floating: rule.is_floating.map(|floating| set(rule.policy, floating)),
             workspace,
             size,
+            maximize: rule.open_maximized.map(|maximized| set(rule.policy, maximized)),
         },
     })
 }
@@ -333,6 +336,13 @@ pub fn resolve(rules: &[WindowRule], facts: &WindowFacts<'_>, init: bool) -> Res
                 .iter()
                 .copied()
                 .map(|rule| rule.actions.size.as_ref()),
+            init,
+        ),
+        maximize: first_decision(
+            matching
+                .iter()
+                .copied()
+                .map(|rule| rule.actions.maximize.as_ref()),
             init,
         ),
     }
@@ -425,6 +435,22 @@ mod tests {
         assert!(matcher.matches(&facts("", "", "pop-up")));
         assert!(!matcher.matches(&facts("", "", "")));
         assert!(!matcher.matches(&facts("", "", "pop-up-2")));
+    }
+
+    #[test]
+    fn open_maximized_resolves_to_the_maximize_action_at_init_only_for_apply() {
+        let rule = from_config(&config::WindowRule {
+            app_id: Some("chromium".into()),
+            open_maximized: Some(true),
+            policy: config::SetPolicy::Apply,
+            ..config::WindowRule::default()
+        })
+        .expect("a maximize-only rule is valid");
+        let rules = std::slice::from_ref(&rule);
+        let window = facts("chromium", "", "");
+        assert_eq!(resolve(rules, &window, true).maximize, Some(true));
+        assert_eq!(resolve(rules, &window, false).maximize, None);
+        assert_eq!(resolve(rules, &facts("firefox", "", ""), true).maximize, None);
     }
 
     #[test]
