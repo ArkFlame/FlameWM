@@ -306,7 +306,8 @@ impl PowerProfilesSnapshot {
     }
 }
 
-/// One `BlueZ` write on a device: `Pair`, `Trusted` property, or `Adapter1.RemoveDevice`.
+/// One `BlueZ` write on a device: `Pair`, `Connect`, `Disconnect`, `Trusted` property, or
+/// `Adapter1.RemoveDevice`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BluetoothDeviceOp {
     Pair,

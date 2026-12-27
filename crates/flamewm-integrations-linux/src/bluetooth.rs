@@ -1,7 +1,7 @@
 //! `BlueZ` device-control facade on the system bus (`org.bluez`).
 //!
-//! Typed write operations: `Pair` and the `Trusted` property on `org.bluez.Device1`, and
-//! `RemoveDevice` on `org.bluez.Adapter1`. Requests go out through the reactor-owned `BusPump`;
+//! Typed write operations: `Pair`, `Connect`, `Disconnect` and the `Trusted` property on
+//! `org.bluez.Device1`, and `RemoveDevice` on `org.bluez.Adapter1`. Requests go out through the reactor-owned `BusPump`;
 //! this module adds no event source and no polling. Message builders are pure and unit-tested
 //! without a bus. Reply tracking is in `on_ready`; the device list and adapter `Powered` state
 //! come from one `GetManagedObjects` call plus `PropertiesChanged` and `InterfacesAdded` /
@@ -1581,6 +1581,22 @@ mod tests {
         assert_eq!(message.member().as_deref(), Some("Pair"));
         assert_eq!(message.msg_type(), MessageType::MethodCall);
         assert_eq!(message.get_items().len(), 0);
+    }
+
+    #[test]
+    fn connect_and_disconnect_are_device_method_calls_without_arguments() {
+        let cases = [(DeviceOp::Connect, "Connect"), (DeviceOp::Disconnect, "Disconnect")];
+        for (op, member) in cases {
+            let message = device_op_message(op, DEFAULT_ADAPTER, MAC).expect("connect op");
+            assert_eq!(
+                message.path().as_deref(),
+                Some("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+            );
+            assert_eq!(message.interface().as_deref(), Some(DEVICE_INTERFACE));
+            assert_eq!(message.member().as_deref(), Some(member));
+            assert_eq!(message.msg_type(), MessageType::MethodCall);
+            assert_eq!(message.get_items().len(), 0);
+        }
     }
 
     #[test]
