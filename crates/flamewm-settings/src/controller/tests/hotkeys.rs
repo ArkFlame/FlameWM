@@ -80,6 +80,28 @@ fn backspace_restores_the_default_hotkey_and_ends_capture() {
 }
 
 #[test]
+fn hotkey_none_button_clears_without_starting_capture() {
+    let (requests, mut transport) = recording_transport();
+    transport.responses.extend([
+        Ok(ControlResponse::Unit),
+        Ok(ControlResponse::Shortcuts(shortcut_snapshot_with(&[]))),
+        Ok(ControlResponse::Settings(SettingsSnapshot::new(3))),
+    ]);
+    let mut application = SettingsApplication::new(transport);
+    application
+        .handle_action(
+            &release("settings.hotkey.left.clear"),
+            &mut ProbeDocument::default(),
+        )
+        .expect("clear left");
+    assert!(matches!(
+        requests.borrow().first(),
+        Some(ControlRequest::ClearShortcut { action, .. }) if action == "WorkspaceLeft"
+    ));
+    assert_eq!(requests.borrow().len(), 3);
+}
+
+#[test]
 fn hotkey_reset_button_restores_default_through_the_service() {
     let (requests, mut transport) = recording_transport();
     transport.responses.extend([
