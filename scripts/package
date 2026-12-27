@@ -225,6 +225,8 @@ install -m 0644 "$ROOT/packaging/dbus-1/org.freedesktop.impl.portal.desktop.flam
 install -d -m 0755 "$STAGE/usr/lib/systemd/user"
 install -m 0644 "$ROOT/packaging/systemd/user/flamewm-session.target" \
     "$STAGE/usr/lib/systemd/user/flamewm-session.target"
+# FlameDM is wired up by the Debian maintainer scripts only, so the relocated (Arch) layout leaves it out.
+if [[ "$LIBEXECDIR" == /usr/libexec/flamewm ]]; then
 # FlameDM (display-manager wiring, packaging/flamedm/). greetd is the distro package (Depends: greetd):
 # nothing here ships greetd, its unit, its account or its PAM stack. Drop-ins and templates only.
 install -Dm 0755 "$ROOT/packaging/flamedm/bin/flamedm-switch" "$STAGE/usr/bin/flamedm-switch"
@@ -237,6 +239,7 @@ install -Dm 0644 "$ROOT/packaging/flamedm/greetd/config-wayland.toml" "$STAGE/us
 install -Dm 0644 "$ROOT/packaging/flamedm/greetd/config-x11.toml" "$STAGE/usr/share/flamedm/greetd-x11.toml"
 install -Dm 0644 "$ROOT/packaging/flamedm/tmpfiles.d/flamedm.conf" "$STAGE/usr/lib/tmpfiles.d/flamedm.conf"
 install -Dm 0644 "$ROOT/packaging/flamedm/doc/RECOVERY.md" "$STAGE/usr/share/doc/flamedm/RECOVERY.md"
+fi
 install -m 0644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/flamewm/LICENSE"
 install -m 0644 "$ROOT/README.md" "$STAGE/usr/share/doc/flamewm/README.md"
 cp -a "$ROOT/LICENSES" "$STAGE/usr/share/doc/flamewm/LICENSES"
