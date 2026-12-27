@@ -4,8 +4,8 @@
 #   sh install.sh [--prefix DIR] [--ref TAG|BRANCH] [--dry-run] [--uninstall] [--yes] [-h]
 #
 # Debian/Ubuntu/Mint/Pop with a published release: installs the release .deb (checked against
-# SHA256SUMS when published). Everything else: clones --ref, builds with the same cargo command as
-# scripts/build-deb, and installs the files listed in packaging/install-manifest.txt.
+# SHA256SUMS when published). Everything else: clones --ref, builds with the same cargo flags and capability
+# gate as scripts/build-deb, and installs the files listed in packaging/install-manifest.txt.
 # Both routes build a staging tree laid out like the .deb (usr/..., etc/...), then copy it to PREFIX.
 # Plain POSIX sh. Prompts read /dev/tty; without a terminal the install runs as --yes.
 set -eu
@@ -13,9 +13,11 @@ set -eu
 REPO=https://github.com/ArkFlame/FlameWM
 API=https://api.github.com/repos/ArkFlame/FlameWM
 OS_RELEASE=${FLAMEWM_OS_RELEASE:-/etc/os-release}
-ARCH_DEPS='base-devel git rustup pkgconf python libx11 libxi libxft libxrender libxext libxcursor libxcomposite fontconfig dbus libpulse pam libinput seatd libdrm mesa libglvnd systemd-libs libxkbcommon wayland xorg-xwayland hicolor-icon-theme shared-mime-info xdg-utils bash glibc libgcc pambase xkeyboard-config'
-APT_DEPS='build-essential pkg-config python3 git curl ca-certificates libseat-dev libsystemd-dev libx11-dev libxi-dev libxft-dev libxrender-dev libxext-dev libxcursor-dev libxcomposite-dev libfontconfig-dev libdbus-1-dev libpam0g-dev libpulse-dev libinput-dev libdrm-dev libgbm-dev libudev-dev libegl-dev libgles-dev libxkbcommon-dev libwayland-dev xwayland'
-DNF_DEPS='gcc gcc-c++ make pkgconf-pkg-config python3 git curl ca-certificates libseat-devel libX11-devel libXi-devel libXft-devel libXrender-devel libXext-devel libXcursor-devel libXcomposite-devel fontconfig-devel dbus-devel pam-devel pulseaudio-libs-devel libinput-devel libdrm-devel mesa-libgbm-devel systemd-devel mesa-libEGL-devel mesa-libGLES-devel libxkbcommon-devel wayland-devel xorg-x11-server-Xwayland'
+# Runtime packages the .deb declares (packaging/debian/control.in Depends) are listed here too, so a source install
+# gets the same doctor-required tools (fontconfig, hicolor icon theme, MIME database, xdg-utils, xclip).
+ARCH_DEPS='base-devel git rustup pkgconf python libx11 libxi libxft libxrender libxext libxcursor libxcomposite fontconfig dbus libpulse pam libinput seatd libdrm mesa libglvnd systemd-libs libxkbcommon wayland xorg-xwayland hicolor-icon-theme shared-mime-info xdg-utils xclip bash glibc libgcc pambase xkeyboard-config'
+APT_DEPS='build-essential pkg-config python3 git curl ca-certificates libseat-dev libsystemd-dev libx11-dev libxi-dev libxft-dev libxrender-dev libxext-dev libxcursor-dev libxcomposite-dev libfontconfig-dev libdbus-1-dev libpam0g-dev libpulse-dev libinput-dev libdrm-dev libgbm-dev libudev-dev libegl-dev libgles-dev libxkbcommon-dev libwayland-dev xwayland fontconfig hicolor-icon-theme shared-mime-info xdg-utils xclip'
+DNF_DEPS='gcc gcc-c++ make pkgconf-pkg-config python3 git curl ca-certificates libseat-devel libX11-devel libXi-devel libXft-devel libXrender-devel libXext-devel libXcursor-devel libXcomposite-devel fontconfig-devel dbus-devel pam-devel pulseaudio-libs-devel libinput-devel libdrm-devel mesa-libgbm-devel systemd-devel mesa-libEGL-devel mesa-libGLES-devel libxkbcommon-devel wayland-devel xorg-x11-server-Xwayland fontconfig hicolor-icon-theme shared-mime-info xdg-utils xclip'
 
 PREFIX=
 REF=
@@ -145,9 +147,26 @@ fetch_release() {
     fi
 }
 
+# Package names from a Depends field on stdin, one per line: the first alternative of each "a | b" group,
+# without versions, arch qualifiers or :any. apt-get install cannot take "|" as a package name.
+deb_depends_packages() {
+    awk '{
+        n = split($0, groups, ",")
+        for (i = 1; i <= n; i++) {
+            split(groups[i], alts, "|")
+            p = alts[1]
+            gsub(/\([^)]*\)/, "", p)
+            gsub(/\[[^]]*\]/, "", p)
+            gsub(/:any/, "", p)
+            gsub(/[ \t]/, "", p)
+            if (p != "") print p
+        }
+    }'
+}
+
 install_deb_deps() {
     if [ "$DRY_RUN" = 1 ]; then apt_install "<Depends of $DEB>"; return; fi
-    deps=$(dpkg-deb -f "$1" Depends | sed 's/([^)]*)//g; s/,/ /g')
+    deps=$(dpkg-deb -f "$1" Depends | deb_depends_packages | tr '\n' ' ')
     # shellcheck disable=SC2086
     # fontconfig (font picker, fc-list) and hicolor-icon-theme (icon fallback) are Recommends in the .deb but the doctor FAILs without them
     apt_install $deps fontconfig hicolor-icon-theme
@@ -156,7 +175,14 @@ install_deb_deps() {
 build_checkout() {
     run git clone --depth 1 --branch "$REF" "$REPO.git" "$TMP/src"
     if [ "$DRY_RUN" = 0 ]; then cd "$TMP/src"; fi
-    run env CARGO_TARGET_DIR="$TMP/target" cargo build --release --workspace --locked --features flamewm-wm-wayland/drm
+    # Same cargo flags as scripts/build-deb: the dev-only canary is not shipped, so it is not built.
+    run env CARGO_TARGET_DIR="$TMP/target" cargo build --release --workspace --exclude flamewm-x11-canary --locked --features flamewm-wm-wayland/drm
+    # Same capability gate as scripts/build-deb and packaging/arch/PKGBUILD: no Wayland login entry without DRM.
+    if [ "$DRY_RUN" = 0 ]; then
+        _caps=$("$TMP/target/release/flamewm-wayland" --capabilities 2>/dev/null || :)
+        printf '%s\n' "$_caps" | grep -Fxq 'drm_compiled=true' \
+            || die "release flamewm-wayland does not report drm_compiled=true from --capabilities; rebuild with the drm feature"
+    fi
 }
 
 # Copy each source listed in packaging/install-manifest.txt into the staging tree.
@@ -293,6 +319,23 @@ activate() {
     fi
 }
 
+# Remove what an earlier run recorded under PREFIX but this stage no longer writes (an old binary, an old desktop
+# entry). Left in place they would keep running after an upgrade, and once dropped from the manifest --uninstall
+# could no longer find them. Runs after the copy loop and before activate/refresh_caches, which recreate their links and caches.
+remove_stale() {
+    : >"$TMP/stale"
+    while IFS= read -r _old; do
+        case $_old in "$PREFIX"/*) ;; *) continue ;; esac
+        grep -qxF "$_old" "$TMP/written" && continue
+        printf '%s\n' "$_old" >>"$TMP/stale"
+        if [ -f "$_old" ] || [ -L "$_old" ]; then priv rm -f "$_old"; fi
+    done <"$TMP/old-manifest"
+    if [ -s "$TMP/stale" ]; then
+        grep -vxF -f "$TMP/stale" "$TMP/installed" >"$TMP/installed.kept" || :
+        mv "$TMP/installed.kept" "$TMP/installed"
+    fi
+}
+
 # Copy the staging tree under PREFIX and record every written path in the manifest.
 install_stage() {
     if [ "$DRY_RUN" = 1 ]; then
@@ -310,8 +353,10 @@ install_stage() {
     : >"$TMP/system"
     : >"$TMP/created-dirs"
     : >"$TMP/alternatives"
-    # Keep what an earlier run recorded: a reinstall stays removable by --uninstall.
-    if [ -f "$MANIFEST" ]; then cat "$MANIFEST" >>"$TMP/installed"; fi
+    : >"$TMP/written"
+    # Keep what an earlier run recorded: a reinstall stays removable by --uninstall. remove_stale checks it later.
+    : >"$TMP/old-manifest"
+    if [ -f "$MANIFEST" ]; then cp "$MANIFEST" "$TMP/old-manifest"; cat "$MANIFEST" >>"$TMP/installed"; fi
     if [ -f "$SYSTEM_MANIFEST" ]; then cat "$SYSTEM_MANIFEST" >>"$TMP/system"; fi
     if [ -f "$DIRS_MANIFEST" ]; then cat "$DIRS_MANIFEST" >>"$TMP/created-dirs"; fi
     if [ -f "$ALT_MANIFEST" ]; then cat "$ALT_MANIFEST" >>"$TMP/alternatives"; fi
@@ -345,6 +390,7 @@ install_stage() {
         priv install -m "$mode" "$f" "$dst"
         case $dst in
             "$PREFIX"/*)
+                printf '%s\n' "$dst" >>"$TMP/written"
                 # Record only paths this run created; entries from an earlier run are already in $TMP/installed.
                 # An overwritten file that no earlier run recorded is not ours, so --uninstall must leave it.
                 if [ "$dst_exists" = 0 ]; then
@@ -357,6 +403,7 @@ install_stage() {
                 say "installed $dst (system config; --uninstall removes it)" ;;
         esac
     done <"$TMP/files"
+    remove_stale
     activate
     refresh_caches install
     save_manifests
