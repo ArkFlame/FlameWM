@@ -144,6 +144,7 @@ mod transient;
 mod virtual_output;
 mod watchdog;
 mod xwayland;
+mod xwayland_xsettings;
 
 // Fault-injection tests for the backend fallback decision; the file exists before this declaration.
 #[cfg(test)]

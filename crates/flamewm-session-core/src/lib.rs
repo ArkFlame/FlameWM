@@ -12,6 +12,7 @@ use flamewm_api::settings::AppearanceMode;
 
 pub mod appearance;
 pub mod component_reload;
+pub mod cursor_fallback;
 pub mod diagnostics;
 pub mod display_layout;
 pub mod display_order;
@@ -23,6 +24,7 @@ pub use appearance::{
     kde_platform_theme_installed, materialize_owned_files, owned_appearance_root, plan_appearance,
     resolve_startup_appearance,
 };
+use cursor_fallback::{cursor_fallback_root, fallback_theme_valid};
 mod app_identity;
 pub use app_identity::{
     DESKTOP_STARTUP_ID_ENV, apply_app_identity, desktop_startup_id, identity_variables,
@@ -730,12 +732,16 @@ pub fn cursor_environment(
             }
         }
     }
-    let combined_cursor_path = cursor_roots.join(":");
-    environment.insert(
-        "XCURSOR_THEME".to_owned(),
-        resolve_cursor_theme(requested_theme, &combined_cursor_path),
-    );
-    environment.insert("XCURSOR_PATH".to_owned(), combined_cursor_path);
+    let resolved_theme = resolve_cursor_theme(requested_theme, &cursor_roots.join(":"));
+    // The runtime `default` theme goes first so a fallback to `default` inherits the selection.
+    // An explicit FlameWM cursor path stays isolated and gets no fallback root.
+    if explicit_cursor_path.is_none() && fallback_theme_valid(&resolved_theme) {
+        if let Some(root) = cursor_fallback_root(non_empty("XDG_RUNTIME_DIR").map(String::as_str)) {
+            cursor_roots.insert(0, root.display().to_string());
+        }
+    }
+    environment.insert("XCURSOR_THEME".to_owned(), resolved_theme);
+    environment.insert("XCURSOR_PATH".to_owned(), cursor_roots.join(":"));
     environment
 }
 

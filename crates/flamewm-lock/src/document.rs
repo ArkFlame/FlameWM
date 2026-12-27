@@ -19,6 +19,7 @@ use pixels::{avatar_runtime, svg_image};
 
 use crate::greeter::GreeterModel;
 use crate::layout::{self, LockLayout, Placed, RefRect};
+use crate::osk::{self, Action, Osk};
 use crate::power::{POWER_ORDER, PowerView};
 use crate::settings::{LockSettings, accent_rgb, parse_hex_rgb};
 use crate::view::LockView;
@@ -31,6 +32,7 @@ const POWER_ICONS: [&[u8]; 4] = [
     include_bytes!("../../../assets/web/breeze/lock/system-shutdown.svg"),
     include_bytes!("../../../assets/web/breeze/lock/system-switch-user.svg"),
 ];
+const OSK_ICON_SVG: &[u8] = include_bytes!("../../../assets/web/breeze/lock/input-keyboard.svg");
 /// Light rim of the dialog strips and the Other rows: the FlameWM rim at 38%.
 const RIM: UiColor = UiColor {
     r: 255,
@@ -124,6 +126,29 @@ const INPUT_LINE_H: f64 = 20.0;
 /// Opacity kept by a disabled power icon (the 38% dim).
 const DISABLED_OPACITY: f64 = 0.38;
 const CONFIRM_PROMPT: &str = "Are you sure?";
+/// Masked dots are drawn at this multiple of the input size, as Breeze's password glyphs are.
+const MASK_SCALE: f64 = 1.6;
+/// The vertical text caret drawn after the masked dots.
+const CARET_GLYPH: char = '|';
+/// Breeze's keyboard button label, bottom-left in the footer row.
+const OSK_LABEL: &str = "Virtual Keyboard";
+/// Reference-canvas font of the on-screen keyboard keys.
+const OSK_KEY_FONT: f64 = 14.0;
+/// Key slots in the template: the largest `osk` page has 35 keys.
+const OSK_SLOTS: usize = 36;
+const KEY_FILL: UiColor = UiColor {
+    r: 255,
+    g: 255,
+    b: 255,
+    a: 36,
+};
+/// Modifier and page keys: a little brighter than the letters.
+const KEY_SPECIAL_FILL: UiColor = UiColor {
+    r: 255,
+    g: 255,
+    b: 255,
+    a: 72,
+};
 
 /// Builds the compiled lock template.
 pub fn template() -> Result<UiTemplate, String> {
@@ -199,28 +224,46 @@ pub fn apply_document<V: UiDocumentAccess>(
 
     let field = layout.password.rect;
     let inset = FIELD_INSET * s;
+    let caret_w = (1.5 * s).max(1.0);
     place(view, "lock-field", layout.password)?;
+    let text_box = RefRect {
+        x: field.x + inset,
+        y: field.y,
+        w: field.w - 2.0 * inset,
+        h: field.h,
+    };
+    // The masked dots take the larger glyph size; the placeholder keeps the input size and
+    // starts after the caret, which sits at the field's start while it is empty.
     place(
         view,
         "lock-dots",
         Placed {
+            rect: text_box,
+            font_px: scaled(layout::INPUT_FONT * MASK_SCALE, s),
+        },
+    )?;
+    view.foreground("lock-dots", WHITE)?;
+    place(
+        view,
+        "lock-placeholder",
+        Placed {
             rect: RefRect {
-                x: field.x + inset,
-                y: field.y,
-                w: field.w - 2.0 * inset,
-                h: field.h,
+                x: text_box.x + caret_w,
+                ..text_box
             },
             font_px: scaled(layout::INPUT_FONT, s),
         },
     )?;
+    view.foreground("lock-placeholder", PLACEHOLDER)?;
+    view.text("lock-placeholder", PLACEHOLDER_TEXT.to_string())?;
     place(
         view,
         "lock-caret",
         Placed {
             rect: RefRect {
-                x: field.x + inset,
+                x: text_box.x,
                 y: field.y + (field.h - INPUT_LINE_H * s) / 2.0,
-                w: (1.5 * s).max(1.0),
+                w: caret_w,
                 h: INPUT_LINE_H * s,
             },
             font_px: 0,
@@ -239,6 +282,21 @@ pub fn apply_document<V: UiDocumentAccess>(
     // The status line sits above the password row, where Breeze's notification label does.
     for id in ["lock-message", "lock-power-message"] {
         place(view, id, layout.message)?;
+    }
+
+    // The keyboard button: icon and label in the footer row, the whole box is the hit area in
+    // `hit_test`. The panel and its keys start hidden; `apply_keyboard` shows them.
+    let osk_icon = snapped(layout.osk_icon);
+    view.image_rgba8("lock-osk-icon", svg_image(OSK_ICON_SVG, px(osk_icon))?)?;
+    place(view, "lock-osk-icon", osk_icon)?;
+    place(view, "lock-osk-label", layout.osk_label)?;
+    view.text("lock-osk-label", OSK_LABEL.to_string())?;
+    place(view, "lock-osk-panel", layout.osk_panel)?;
+    view.background("lock-osk-panel", surface())?;
+    view.border("lock-osk-panel", RIM)?;
+    view.visible("lock-osk-panel", false)?;
+    for index in 0..OSK_SLOTS {
+        view.visible(&osk_key_id(index), false)?;
     }
 
     for (index, button) in POWER_ORDER.iter().enumerate() {
@@ -499,7 +557,7 @@ pub fn set_background_shared<V: UiDocumentAccess>(
 
 /// Every lock UI node except the root and the background. Hidden nodes are neither drawn
 /// nor hit-testable, so the Ribbons screensaver shows no widget and takes no click.
-const LOCK_UI_IDS: [&str; 34] = [
+const LOCK_UI_IDS: [&str; 37] = [
     "lock-avatar",
     "lock-avatar-initial",
     "lock-caret",
@@ -516,6 +574,7 @@ const LOCK_UI_IDS: [&str; 34] = [
     "lock-other",
     "lock-other-cancel",
     "lock-other-logout",
+    "lock-placeholder",
     "lock-power-0",
     "lock-power-1",
     "lock-power-2",
@@ -527,6 +586,8 @@ const LOCK_UI_IDS: [&str; 34] = [
     "lock-power-message",
     "lock-submit",
     "lock-submit-glyph",
+    "lock-osk-icon",
+    "lock-osk-label",
     "lock-session-name",
     "lock-session-next",
     "lock-session-prev",
@@ -536,11 +597,24 @@ const LOCK_UI_IDS: [&str; 34] = [
     "lock-username",
 ];
 
-/// Shows or hides every lock UI node. Restoring is followed by a full [`apply_view`] and
-/// [`apply_power`], which re-apply the per-state visibility of dates, power rows and dialogs.
+/// The template's key slot for `index`, `lock-osk-key-0` to `lock-osk-key-35`.
+fn osk_key_id(index: usize) -> String {
+    format!("lock-osk-key-{index}")
+}
+
+/// Shows or hides every lock UI node. Restoring is followed by a full [`apply_view`],
+/// [`apply_power`] and [`apply_keyboard`], which re-apply the per-state visibility of dates,
+/// power rows, dialogs and the keyboard. The keyboard panel and keys are only hidden here, never
+/// shown: `apply_keyboard` owns their visibility while the lock is shown.
 pub fn set_lock_ui_shown<V: UiDocumentAccess>(view: &mut V, shown: bool) -> Result<(), String> {
     for id in LOCK_UI_IDS {
         view.visible(id, shown)?;
+    }
+    if !shown {
+        view.visible("lock-osk-panel", false)?;
+        for index in 0..OSK_SLOTS {
+            view.visible(&osk_key_id(index), false)?;
+        }
     }
     Ok(())
 }
@@ -556,15 +630,115 @@ pub fn apply_view<V: UiDocumentAccess>(view: &mut V, lock: &LockView) -> Result<
     view.visible("lock-username", lock.show_username)?;
     apply_field_colours(view, lock.failed, lock.accent)?;
     if lock.mask.is_empty() {
-        view.foreground("lock-dots", PLACEHOLDER)?;
-        view.text("lock-dots", PLACEHOLDER_TEXT.to_string())?;
+        view.text("lock-dots", String::new())?;
     } else {
-        view.foreground("lock-dots", WHITE)?;
-        view.text("lock-dots", lock.mask.clone())?;
+        // The caret glyph follows the last dot, so it sits right after the typed characters.
+        let mut text = lock.mask.clone();
+        text.push(CARET_GLYPH);
+        view.text("lock-dots", text)?;
     }
+    view.visible("lock-placeholder", lock.mask.is_empty())?;
     view.visible("lock-caret", lock.mask.is_empty())?;
     view.text("lock-message", lock.status.to_string())?;
     Ok(())
+}
+
+/// What a click or touch on the lock screen landed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Submit,
+    KeyboardButton,
+    Key(Action),
+}
+
+/// Draws the on-screen keyboard from `lock.keyboard`: the panel, the keys of the current page
+/// and shift state, and the power row, which the open panel covers. Call it after
+/// [`apply_view`] and, when the power row is also applied, after [`apply_power`], so the
+/// hidden row wins while the keyboard is open.
+pub fn apply_keyboard<V: UiDocumentAccess>(
+    view: &mut V,
+    width: u32,
+    height: u32,
+    lock: &LockView,
+) -> Result<(), String> {
+    let layout = LockLayout::for_output(width, height);
+    let keyboard = &lock.keyboard;
+    let open = keyboard.is_visible();
+    view.visible("lock-osk-panel", open)?;
+    let keys = keyboard.keys(to_osk(layout.osk_panel.rect));
+    let accent = accent_colour(lock.accent);
+    let font_px = scaled(OSK_KEY_FONT, layout.fit.s);
+    for index in 0..OSK_SLOTS {
+        let id = osk_key_id(index);
+        let Some(key) = keys.get(index) else {
+            view.visible(&id, false)?;
+            continue;
+        };
+        place(
+            view,
+            &id,
+            Placed {
+                rect: to_ref(key.rect),
+                font_px,
+            },
+        )?;
+        view.text(&id, key.label.clone())?;
+        view.background(&id, key_fill(key.action, keyboard.shifted(), accent))?;
+        view.foreground(&id, WHITE)?;
+        view.visible(&id, true)?;
+    }
+    if open {
+        for index in 0..POWER_ORDER.len() {
+            view.visible(&format!("lock-power-{index}"), false)?;
+            view.visible(&format!("lock-power-label-{index}"), false)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fill of one key: letters plain, Enter and an active Shift in the accent, the rest brighter.
+fn key_fill(action: Action, shifted: bool, accent: UiColor) -> UiColor {
+    match action {
+        Action::Char(_) => KEY_FILL,
+        Action::Enter => accent,
+        Action::Shift if shifted => accent,
+        Action::Shift | Action::Backspace | Action::Page(_) | Action::Hide => KEY_SPECIAL_FILL,
+    }
+}
+
+/// The control under output pixel `(x, y)`, checked in draw order: a key of the open keyboard,
+/// the keyboard button, then Submit. Pure geometry: the caller decides what the hit does.
+#[must_use]
+pub fn hit_test(keyboard: &Osk, width: u32, height: u32, x: f64, y: f64) -> Option<Hit> {
+    let layout = LockLayout::for_output(width, height);
+    if let Some(action) = keyboard.hit(to_osk(layout.osk_panel.rect), x, y) {
+        return Some(Hit::Key(action));
+    }
+    if to_osk(layout.osk_button.rect).contains(x, y) {
+        return Some(Hit::KeyboardButton);
+    }
+    if to_osk(layout.submit.rect).contains(x, y) {
+        return Some(Hit::Submit);
+    }
+    None
+}
+
+fn to_osk(rect: RefRect) -> osk::Rect {
+    osk::Rect {
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+    }
+}
+
+fn to_ref(rect: osk::Rect) -> RefRect {
+    RefRect {
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+    }
 }
 
 /// Sets a node's absolute geometry and, for text, its font size.
@@ -744,6 +918,10 @@ mod tests {
 
     fn project(settings: &LockSettings, password: &PasswordBuffer, status: Status) -> Recorder {
         let mut recorder = Recorder::default();
+        // The static document first, as the paint paths do: it places the nodes and sets the
+        // placeholder and the dots' colour that the view then shows or hides.
+        apply_document(&mut recorder, settings, 1600, 900, &background(1600, 900))
+            .expect("apply document");
         let view = LockView::project(
             settings,
             Some(sample_time()),
@@ -778,8 +956,13 @@ mod tests {
             recorder.text["lock-avatar-initial"], "",
             "avatar shows no letter"
         );
-        assert_eq!(recorder.text["lock-dots"], "Password", "Breeze placeholder");
-        assert_eq!(recorder.foregrounds["lock-dots"], PLACEHOLDER);
+        assert_eq!(recorder.text["lock-dots"], "", "no dots while empty");
+        assert_eq!(
+            recorder.text["lock-placeholder"], "Password",
+            "Breeze placeholder"
+        );
+        assert_eq!(recorder.foregrounds["lock-placeholder"], PLACEHOLDER);
+        assert!(recorder.visible["lock-placeholder"]);
         assert_eq!(recorder.text["lock-message"], "");
         assert!(recorder.visible["lock-date"] && recorder.visible["lock-username"]);
         assert!(
@@ -828,14 +1011,71 @@ mod tests {
         // The error state keeps the glass but tints it red.
         assert_eq!(recorder.fills["lock-field"].r, 255);
         assert!(recorder.fills["lock-field"].g < 128 && recorder.rims["lock-field"].g < 128);
-        assert_eq!(recorder.text["lock-dots"], "\u{2022}\u{2022}\u{2022}");
+        assert_eq!(
+            recorder.text["lock-dots"], "\u{2022}\u{2022}\u{2022}|",
+            "the caret glyph follows the last dot"
+        );
         assert_eq!(
             recorder.foregrounds["lock-dots"], WHITE,
             "typed dots are white"
         );
+        assert!(!recorder.visible["lock-placeholder"]);
         assert!(
             !recorder.visible["lock-caret"],
             "caret hides once dots are shown"
+        );
+    }
+
+    #[test]
+    fn masked_dots_are_larger_than_the_placeholder() {
+        let mut recorder = Recorder::default();
+        apply_document(
+            &mut recorder,
+            &LockSettings::default(),
+            1600,
+            900,
+            &background(1600, 900),
+        )
+        .expect("apply document");
+        assert!(recorder.font["lock-dots"] > recorder.font["lock-placeholder"]);
+    }
+
+    #[test]
+    fn hit_test_finds_submit_keyboard_button_and_open_keys() {
+        let (width, height) = (1280, 720);
+        let layout = LockLayout::for_output(width, height);
+        let centre = |r: RefRect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let closed = Osk::new();
+        let (sx, sy) = centre(layout.submit.rect);
+        assert_eq!(hit_test(&closed, width, height, sx, sy), Some(Hit::Submit));
+        let (bx, by) = centre(layout.osk_button.rect);
+        assert_eq!(
+            hit_test(&closed, width, height, bx, by),
+            Some(Hit::KeyboardButton)
+        );
+        let mut open = Osk::new();
+        open.toggle();
+        let key = open.keys(to_osk(layout.osk_panel.rect))[0].rect;
+        assert!(matches!(
+            hit_test(
+                &open,
+                width,
+                height,
+                key.x + key.w / 2.0,
+                key.y + key.h / 2.0
+            ),
+            Some(Hit::Key(_))
+        ));
+        assert_eq!(
+            hit_test(
+                &closed,
+                width,
+                height,
+                key.x + key.w / 2.0,
+                key.y + key.h / 2.0
+            ),
+            None,
+            "a closed keyboard has no keys to hit"
         );
     }
 
@@ -881,6 +1121,8 @@ mod tests {
             "lock-avatar-initial",
             "lock-username",
             "lock-dots",
+            "lock-placeholder",
+            "lock-osk-label",
             "lock-message",
             "lock-submit",
             "lock-submit-glyph",
@@ -928,6 +1170,7 @@ mod tests {
             ("lock-submit", layout.submit),
             ("lock-power-label-0", layout.power_labels[0]),
             ("lock-footer", layout.footer),
+            ("lock-osk-label", layout.osk_label),
         ] {
             let (x, y, w, h) = document
                 .layout_box_by_id(id, (width as f32, height as f32))
@@ -948,15 +1191,19 @@ mod tests {
     #[test]
     fn saver_hides_every_lock_widget_except_root_and_background() {
         let html = include_str!("../../../ui/lock/lock.html");
-        let mut ids: Vec<&str> = html
+        let mut ids: Vec<String> = html
             .split("id=\"")
             .skip(1)
             .filter_map(|rest| rest.split('"').next())
             .filter(|id| id.starts_with("lock-") && *id != "lock-root" && *id != "lock-bg")
+            .map(str::to_string)
             .collect();
         ids.sort_unstable();
         ids.dedup();
-        let mut hidden = LOCK_UI_IDS.to_vec();
+        // The keyboard panel and its key slots are hidden by `set_lock_ui_shown(false)` too.
+        let mut hidden: Vec<String> = LOCK_UI_IDS.iter().map(|id| id.to_string()).collect();
+        hidden.push("lock-osk-panel".to_string());
+        hidden.extend((0..OSK_SLOTS).map(osk_key_id));
         hidden.sort_unstable();
         assert_eq!(hidden, ids);
     }

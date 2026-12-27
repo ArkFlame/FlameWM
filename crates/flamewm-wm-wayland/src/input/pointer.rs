@@ -474,7 +474,14 @@ impl State {
     /// device report, while leaving persistent constraints available after the grab.
     pub(crate) fn begin_pointer_grab(&mut self, grab: Grab) {
         self.flush_relative_motion();
+        let client_owned = grab.client_owned();
         self.grab = Some(grab);
+        if client_owned {
+            // Protocol (KWin, Mutter, anvil MoveSurfaceGrab): a client-driven move or resize takes the
+            // pointer away from the client. It gets a leave now, and no motion or release until the
+            // grab ends; `deliver_pointer_focus` keeps focus empty while the grab is held.
+            self.update_pointer_focus(self.pointer, None, monotonic_msec());
+        }
         self.release_unwanted_pointer_constraint();
         // A client may destroy its now-inactive persistent lock during the grab. Its
         // previous hint must not warp the compositor's pointer when that happens.
@@ -974,6 +981,12 @@ impl State {
             return;
         };
         let previous = pointer.current_focus();
+        // A client-driven move or resize owns the pointer: no surface gets focus until it ends.
+        let focus = if self.grab.is_some_and(|grab| grab.client_owned()) {
+            None
+        } else {
+            focus
+        };
         let client_location = client.unwrap_or(location);
         let same_surface = previous.as_ref() == focus.as_ref().map(|(surface, _)| surface);
         if !same_surface && crate::input_trace::enabled() {

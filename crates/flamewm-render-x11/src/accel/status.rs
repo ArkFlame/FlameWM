@@ -91,19 +91,6 @@ pub(crate) fn record_fallback(reason: FallbackReason) {
     }
 }
 
-/// The single greppable line emitted for a failed GPU init stage: stage, concrete cause and what
-/// still works afterwards. Kept pure so a fault test can assert its exact shape.
-pub(crate) fn gpu_failure_line(stage: &str, cause: &str, blast_radius: &str) -> String {
-    format!(
-        "FLAMEWM-GPU-FALLBACK stage={stage} status=fail cause={cause} blast_radius={blast_radius}"
-    )
-}
-
-/// Emits one failure record for a GPU init stage.
-pub(crate) fn gpu_failure_record(stage: &str, cause: &str, blast_radius: &str) {
-    eprintln!("{}", gpu_failure_line(stage, cause, blast_radius));
-}
-
 /// CPU mode skips the GL chain before any probe, so a default session needs one explicit record too.
 pub(crate) static CPU_SKIP_RECORDED: AtomicU8 = AtomicU8::new(0);
 
@@ -118,17 +105,7 @@ pub(crate) fn record_cpu_skip_once() {
         #[cfg(test)]
         CPU_SKIP_RECORDS.with(|records| records.set(records.get() + 1));
         eprintln!(
-            "FLAMEWM-GPU-FALLBACK stage=cpu-default status=skip cause=render-acceleration-cpu blast_radius=works:cpu-raster|degraded:hardware-gl,software-gl"
+            "FLAMEWM-GPU-FALLBACK stage=cpu-default status=skip cause=render-acceleration-cpu blast_radius=works:cpu-raster|degraded:hardware-gl"
         );
-    }
-}
-
-/// Records a usable software-GL device: the GPU path is active, but the fallback reason records
-/// why it is not hardware acceleration.
-pub(crate) fn record_software(kind: RenderBackend, device: &str) {
-    if let Ok(mut status) = STATUS.lock() {
-        status.active = kind;
-        status.device = Some(device.to_owned());
-        status.fallback = Some(FallbackReason::SoftwareDevice(device.to_owned()));
     }
 }

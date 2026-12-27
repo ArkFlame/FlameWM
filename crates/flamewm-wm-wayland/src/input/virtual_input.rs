@@ -1,10 +1,13 @@
 //! Server side of the private virtual-input protocols: `zwlr_virtual_pointer_manager_v1` and
-//! `zwp_virtual_keyboard_manager_v1`. Only `tools/flamewm-proof` uses them, against a nested compositor.
+//! `zwp_virtual_keyboard_manager_v1`. `tools/flamewm-proof` uses both against a nested compositor, and
+//! `flamewm-osk` (the on-screen keyboard) uses the keyboard.
 //!
-//! The policy (enable switch, sandbox and lock gates) lives in
-//! `flamewm_wm_wayland::protocols::virtual_input`. The globals exist only when
-//! `FLAMEWM_ENABLE_VIRTUAL_INPUT=1` was set at startup. Events enter the same cores as libinput:
-//! `on_motion`, `on_button_raw` and `on_key_raw`.
+//! The policy (enable switch, on-screen keyboard identity, sandbox and lock gates) lives in
+//! `flamewm_wm_wayland::protocols::virtual_input`. The pointer global exists only when
+//! `FLAMEWM_ENABLE_VIRTUAL_INPUT=1` was set at startup. The keyboard global is always advertised, but
+//! `create_virtual_keyboard` grants a keyboard only to the on-screen keyboard, or to any unsandboxed
+//! client when that switch is set. Events enter the same cores as libinput: `on_motion`,
+//! `on_button_raw` and `on_key_raw`.
 //!
 //! Keycodes: the virtual keyboard sends evdev codes, as the protocol requires, and they become xkb
 //! keycodes by adding 8. The keymap fd is accepted and dropped: the compositor keeps its own xkb keymap.
@@ -13,7 +16,7 @@
 
 use flamewm_wm_wayland::protocols::security_context::ClientKind;
 use flamewm_wm_wayland::protocols::virtual_input::{
-    self as policy, ENABLE_ENV, enabled_from_env, may_bind,
+    self as policy, ENABLE_ENV, enabled_from_env, is_osk_executable, may_bind, may_create_keyboard,
 };
 use smithay::backend::input::{AxisSource, KeyState};
 use smithay::input::keyboard::Keycode;
@@ -46,19 +49,28 @@ pub const KEYBOARD_MANAGER_VERSION: u32 = 1;
 const MAX_EVDEV_KEY: u32 = 247;
 
 impl State {
-    /// Creates both virtual-input globals when `FLAMEWM_ENABLE_VIRTUAL_INPUT=1` is set. Without it
-    /// nothing is advertised, so no client can bind them. Call once at startup.
+    /// Creates the virtual-input globals. The pointer global is created only when
+    /// `FLAMEWM_ENABLE_VIRTUAL_INPUT=1` is set, so without it no client can bind it. The keyboard
+    /// global is always created (the on-screen keyboard needs it), and `create_virtual_keyboard`
+    /// refuses everyone but that keyboard. Call once at startup.
     pub fn init_virtual_input(&mut self) {
-        if !enabled_from_env(std::env::var(ENABLE_ENV).ok().as_deref()) {
-            return;
+        if env_enabled() {
+            let _ = self
+                .display
+                .create_global::<State, ZwlrVirtualPointerManagerV1, ()>(
+                    POINTER_MANAGER_VERSION,
+                    (),
+                );
         }
-        let _ = self
-            .display
-            .create_global::<State, ZwlrVirtualPointerManagerV1, ()>(POINTER_MANAGER_VERSION, ());
         let _ = self
             .display
             .create_global::<State, ZwpVirtualKeyboardManagerV1, ()>(KEYBOARD_MANAGER_VERSION, ());
     }
+}
+
+/// Whether the environment switch is set. Read where it is needed: it cannot change while running.
+fn env_enabled() -> bool {
+    enabled_from_env(std::env::var(ENABLE_ENV).ok().as_deref())
 }
 
 /// Whether the client arrived through a security context.
@@ -66,7 +78,20 @@ fn sandboxed(client: &Client) -> bool {
     matches!(crate::compat::client_kind(client), ClientKind::Sandboxed(_))
 }
 
-/// Whether requests from `client` may act now. Globals exist only when enabled, so `enabled` is true.
+/// Whether the client is the on-screen keyboard: its executable is `flamewm-osk` beside this
+/// compositor. Any failure to read the peer's pid or executable answers no.
+fn is_osk(client: &Client, handle: &DisplayHandle) -> bool {
+    let Ok(credentials) = client.get_credentials(handle) else {
+        return false;
+    };
+    let Ok(exe) = std::fs::read_link(format!("/proc/{}/exe", credentials.pid)) else {
+        return false;
+    };
+    std::env::current_exe().is_ok_and(|compositor| is_osk_executable(&exe, &compositor))
+}
+
+/// Whether pointer requests from `client` may act now. The pointer global exists only when enabled,
+/// so `enabled` is true here.
 fn allowed(state: &State, client: &Client) -> bool {
     may_bind(true, sandboxed(client), state.session_locked)
 }
@@ -243,35 +268,43 @@ impl GlobalDispatch<ZwpVirtualKeyboardManagerV1, ()> for State {
 
 impl Dispatch<ZwpVirtualKeyboardManagerV1, ()> for State {
     fn request(
-        _state: &mut Self,
-        _client: &Client,
+        state: &mut Self,
+        client: &Client,
         _manager: &ZwpVirtualKeyboardManagerV1,
         request: zwp_virtual_keyboard_manager_v1::Request,
         _data: &(),
-        _handle: &DisplayHandle,
+        handle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         if let zwp_virtual_keyboard_manager_v1::Request::CreateVirtualKeyboard { id, .. } = request
         {
-            let _ = data_init.init(id, ());
+            // The grant is decided once, here, and the keyboard keeps it for its whole life.
+            let granted = may_create_keyboard(
+                env_enabled(),
+                is_osk(client, handle),
+                sandboxed(client),
+                state.session_locked,
+            );
+            let _ = data_init.init(id, granted);
         }
     }
 }
 
-impl Dispatch<ZwpVirtualKeyboardV1, ()> for State {
+impl Dispatch<ZwpVirtualKeyboardV1, bool> for State {
     fn request(
         state: &mut Self,
-        client: &Client,
+        _client: &Client,
         _keyboard: &ZwpVirtualKeyboardV1,
         request: zwp_virtual_keyboard_v1::Request,
-        _data: &(),
+        granted: &bool,
         _handle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
         if matches!(request, zwp_virtual_keyboard_v1::Request::Destroy) {
             return;
         }
-        if !allowed(state, client) {
+        // Granted at creation (see the manager); a lock that starts later still stops it.
+        if !*granted || state.session_locked {
             return;
         }
         // Keymap: the fd is dropped unread, the compositor's own xkb keymap stays in force.

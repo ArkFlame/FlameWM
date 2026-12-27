@@ -1,4 +1,4 @@
-//! GPU device init, the per-thread slot and its generation, and the fallback chain's tier choice.
+//! GPU device init, the per-thread slot and its generation, and the hardware start decision.
 
 use super::*;
 
@@ -86,9 +86,9 @@ impl PixelBackend for gles::GpuBlur {
     }
 }
 
-/// Opens a GPU device through the fallback chain: hardware GL, then software GL (llvmpipe on the
-/// child), then `Failed` so the caller runs the CPU raster. Every failed stage emits one failure
-/// record; the first usable device is kept, with software devices marked as degraded.
+/// Opens the GPU device for the OpenGL request: one hardware GL start in the helper child. A usable
+/// device becomes `Ready`; a missing library, a failed context, a software rasteriser or a driver
+/// that reports no renderer leaves the slot `Failed`, so the caller runs the CPU raster.
 pub(crate) fn open_gpu() -> GpuSlot {
     let (sender, receiver) = std::sync::mpsc::channel();
     let started = std::thread::Builder::new()
@@ -104,16 +104,17 @@ pub(crate) fn open_gpu() -> GpuSlot {
     match started {
         Ok(_) => GpuSlot::Opening(receiver),
         Err(error) => {
-            let error = format!("failed to start the GPU open thread: {error}");
-            gpu_failure_record("hardware-gl", &error, "works:render|degraded:cpu-raster");
-            record_fallback(FallbackReason::InitFailed(error));
+            let reason =
+                FallbackReason::InitFailed(format!("failed to start the GPU open thread: {error}"));
+            eprintln!("{}", choice_line(RenderBackend::Cpu, None, Some(&reason)));
+            record_fallback(reason);
             GpuSlot::Failed
         }
     }
 }
 
 /// The chain with the helper spawn injectable, run to completion on the calling thread. Fault tests
-/// fail each tier without a GPU child; production runs [`open_chain`] on a worker via [`open_gpu`].
+/// fail each start without a GPU child; production runs [`open_chain`] on a worker via [`open_gpu`].
 #[cfg(test)]
 pub(crate) fn open_gpu_with(
     spawn: &dyn Fn(helper::GpuMode) -> Result<OpenedGpu, String>,
@@ -124,52 +125,40 @@ pub(crate) fn open_gpu_with(
     }
 }
 
-/// Walks the fallback chain: hardware GL, then software GL, then `None` (the CPU raster). Records the
-/// outcome of each stage. Pure with respect to the UI thread, so it may run on a worker.
+/// One hardware GL start, retried once when it only timed out. Keeps the device when it is usable
+/// hardware; otherwise drops it (which kills the helper child) and returns `None` for the CPU
+/// raster. Logs exactly one choice line. Pure with respect to the UI thread, so it may run on a
+/// worker.
 fn open_chain(spawn: &dyn Fn(helper::GpuMode) -> Result<OpenedGpu, String>) -> Option<OpenedGpu> {
     let hardware = match spawn(helper::GpuMode::Hardware) {
-        // A cold driver start can outlast the startup deadline. One more hardware start is tried
-        // before the software tier; any other failure (missing binary, GL init error) is final.
+        // A cold driver start can outlast the startup deadline. One retry; any other failure
+        // (missing library, context error) is final.
         Err(error) if error == helper::REPLY_TIMEOUT => {
             eprintln!("flamewm-render-x11: hardware GL helper was slow to start, retrying once");
             spawn(helper::GpuMode::Hardware)
         }
         result => result,
     };
-    match hardware {
-        Ok(gpu) if !is_software_renderer(gpu.device()) => {
-            eprintln!("flamewm-render-x11: GPU acceleration on {}", gpu.device());
-            record_ready(gpu.kind(), gpu.device());
-            return Some(gpu);
-        }
-        Ok(gpu) => {
-            // A hardware request that resolves to llvmpipe has already reached the software-GL
-            // stage; keep that device instead of launching a second software child for it.
-            gpu_failure_record(
-                "hardware-gl",
-                &format!("software renderer {}", gpu.device()),
-                "works:gpu-raster|degraded:hardware-accel",
-            );
-            record_software(gpu.kind(), gpu.device());
-            return Some(gpu);
-        }
-        Err(error) => gpu_failure_record(
-            "hardware-gl",
-            &error,
-            "works:render|degraded:next=software-gl",
-        ),
-    }
-    match spawn(helper::GpuMode::Software) {
-        Ok(gpu) => {
-            record_software(gpu.kind(), gpu.device());
-            Some(gpu)
-        }
-        Err(error) => {
-            gpu_failure_record("software-gl", &error, "works:render|degraded:cpu-raster");
-            record_fallback(FallbackReason::InitFailed(error));
-            None
-        }
-    }
+    let (device, reason) = match hardware {
+        Ok(gpu) => match unusable_device(gpu.device()) {
+            None => {
+                eprintln!(
+                    "{}",
+                    choice_line(RenderBackend::OpenGl, Some(gpu.device()), None)
+                );
+                record_ready(gpu.kind(), gpu.device());
+                return Some(gpu);
+            }
+            Some(reason) => (Some(gpu.device().to_owned()), reason),
+        },
+        Err(error) => (None, FallbackReason::InitFailed(error)),
+    };
+    eprintln!(
+        "{}",
+        choice_line(RenderBackend::Cpu, device.as_deref(), Some(&reason))
+    );
+    record_fallback(reason);
+    None
 }
 
 /// Runs one pixel operation on the GPU when `renderAcceleration` is `gpu` and the GPU is healthy.

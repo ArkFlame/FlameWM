@@ -54,6 +54,7 @@ pub(super) const GL_PACK_ALIGNMENT: GlEnum = 0x0D05;
 pub(super) const GL_UNPACK_ALIGNMENT: GlEnum = 0x0CF5;
 pub(super) const GL_MAX_TEXTURE_SIZE: GlEnum = 0x0D33;
 pub(super) const GL_RENDERER: GlEnum = 0x1F01;
+pub(super) const GL_VERSION: GlEnum = 0x1F02;
 pub(super) const GL_TEXTURE0: GlEnum = 0x84C0;
 pub(super) const GL_BLEND: GlEnum = 0x0BE2;
 pub(super) const GL_SCISSOR_TEST: GlEnum = 0x0C11;

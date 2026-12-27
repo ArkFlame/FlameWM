@@ -554,8 +554,15 @@ impl Service {
         let cursor_path = std::env::var("XCURSOR_PATH").unwrap_or_default();
         if state.cursors.sync_theme(&cursor_theme, &cursor_path) {
             state.request_cursor_paint();
+            crate::cursor::refresh_fallback_theme(state.cursors.theme_name());
         }
         state.configure_cursor_size(flamewm_api::settings::cursor_size_px(&snapshot));
+        // XWayland clients follow the same theme and size through XSETTINGS (no-op without a claim).
+        // The published size is the nominal setting, not a transient shake-to-locate enlargement.
+        crate::xwayland_xsettings::publish(
+            state.cursors.theme_name(),
+            flamewm_api::settings::cursor_size_px(&snapshot).clamp(8, 256),
+        );
         // The titlebar font re-resolves only when `fontFamily` actually changes, so this stays cheap per sync.
         if crate::font::set_family(font_family(&snapshot).as_deref()) {
             crate::font::warm();

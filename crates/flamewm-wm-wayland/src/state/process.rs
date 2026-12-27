@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_applications::launch_feedback::{MessageKind, StartupMessage};
 use flamewm_platform::subprocess::{KILL_REAP_LIMIT, reap_after_kill, wait_bounded};
 use std::process::ExitStatus;
 use std::sync::OnceLock;
@@ -185,6 +186,39 @@ impl State {
             still,
         );
         self.request_cursor_paint();
+    }
+
+    /// Shows or withdraws the badge for a startup-notification message from the `XWayland` root.
+    /// Desktop, explorer and other X11 launchers announce their launches there and the compositor
+    /// never spawns them. A launch the compositor spawned already has its badge, and `start`
+    /// ignores a repeated ID.
+    pub(crate) fn apply_startup_message(&self, launch: &StartupMessage) {
+        let Some(id) = launch.values.get("ID") else {
+            return;
+        };
+        match launch.kind {
+            MessageKind::New => {
+                if launch
+                    .values
+                    .get("SILENT")
+                    .is_some_and(|silent| silent == "1")
+                {
+                    return;
+                }
+                let icon = launch
+                    .values
+                    .get("ICON")
+                    .filter(|icon| !icon.is_empty())
+                    .or_else(|| launch.values.get("WMCLASS"))
+                    .map_or("", String::as_str);
+                self.show_launch_badge(id, icon);
+            }
+            MessageKind::Remove => {
+                self.launch_badge.borrow_mut().finish(id);
+                self.request_cursor_paint();
+            }
+            MessageKind::Change => {}
+        }
     }
 
     /// Starts a program. Once `XWayland` runs, children get `DISPLAY` and no `WAYLAND_DISPLAY`,

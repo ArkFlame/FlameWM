@@ -28,12 +28,11 @@ const STARTUP_DEADLINE: Duration = Duration::from_millis(3000);
 /// a hardware start that was only slow.
 pub(super) const REPLY_TIMEOUT: &str = "helper reply timed out";
 
-/// Which GL device the helper child opens. `Software` asks Mesa for an llvmpipe context and is the
-/// second stage of the fallback chain when hardware GL cannot start.
+/// Which GL device the helper child opens. Only hardware GL is started: a software rasteriser
+/// (llvmpipe) is never used, so the child never runs a second software context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GpuMode {
     Hardware,
-    Software,
 }
 
 const TAG_FILL: u8 = 0;
@@ -57,22 +56,12 @@ pub(super) struct RemoteGpu {
 
 impl RemoteGpu {
     pub(super) fn spawn(mode: GpuMode) -> Result<Self, String> {
+        let GpuMode::Hardware = mode;
         let program = helper_path()?;
-        let mut command = Command::new(&program);
-        command
+        let mut child = Command::new(&program)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        if mode == GpuMode::Software {
-            // Software GL is requested on the child only: the parent never loads a GL driver and
-            // its environment stays untouched, so a later hardware attempt is still possible.
-            command
-                .env("LIBGL_ALWAYS_SOFTWARE", "1")
-                .env("MESA_LOADER_DRIVER_OVERRIDE", "llvmpipe")
-                .env("GALLIUM_DRIVER", "llvmpipe")
-                .env("EGL_PLATFORM", "surfaceless");
-        }
-        let mut child = command
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(|error| format!("failed to start {}: {error}", program.display()))?;
         let stdin = child.stdin.take().ok_or("helper stdin is missing")?;
@@ -317,7 +306,7 @@ pub fn serve_gpu_helper() -> Result<(), String> {
         Ok(gpu) => gpu,
         Err(error) => {
             // The first reply carries the failure reason; returning Ok exits this helper cleanly so
-            // no child abort reaches the parent. The parent degrades through software GL to CPU.
+            // no child abort reaches the parent. The parent degrades to CPU.
             write_message(&mut output, &reply_error(&error))?;
             eprintln!("flamewm-gpu-helper: GL init failed: {error}");
             return Ok(());

@@ -5,6 +5,8 @@
 //! [`crate::run_window`]. The objects a window creates carry its key as user data, so an event finds
 //! its window directly. A buffer release goes to the window whose cache owns that buffer.
 
+use std::time::{Duration, Instant};
+
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -16,6 +18,7 @@ use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     Shape, WpCursorShapeDeviceV1,
@@ -41,7 +44,7 @@ use crate::keyboard::{
 use crate::shm::{BufferCache, paintable};
 use crate::{
     ClickFn, Frame, HitFn, KeyFlow, KeyFn, OutputId, OutputPaintFn, OutputWindowOptions,
-    PointerPoint, WindowError, WindowSpec,
+    PointerPoint, ReleaseFn, Tick, TimerFn, WindowError, WindowSpec,
 };
 
 /// `wp_fractional_scale_v1` sends scales in 120ths: 120 is 1x, 180 is 1.5x.
@@ -101,10 +104,22 @@ pub(crate) struct Client {
     keyboard: Keyboard<UiKeys>,
     /// Key presses decoded by the protocol callbacks, handed to `on_key` by the loop.
     pending_keys: Vec<Key>,
-    /// Left-button presses over a window, handed to `on_click` by the loop.
+    /// The held key that repeats: its keycode, the key, and when it is next due.
+    held: Option<(u32, Key, Instant)>,
+    /// Keys per second and the delay before the first repeat, as the compositor asks.
+    repeat: (i32, i32),
+    /// Left-button presses and touch-downs over a window, handed to `on_click` by the loop.
     pending_clicks: Vec<PointerPoint>,
+    /// Left-button releases and touch-ups since the last turn, handed to `on_release` by the loop.
+    pending_releases: u32,
+    /// The seat's touch device, acquired when advertised like the pointer.
+    touch: Option<WlTouch>,
+    /// When `on_timer` next needs a call, as its last [`Tick`] said.
+    timer_next: Option<Instant>,
     on_key: Option<KeyFn>,
     on_click: Option<ClickFn>,
+    on_release: Option<ReleaseFn>,
+    on_timer: Option<TimerFn>,
     is_clickable: Option<HitFn>,
 }
 
@@ -145,6 +160,8 @@ impl Client {
             fullscreen,
             on_key,
             on_click,
+            on_release,
+            on_timer,
             is_clickable,
         } = options;
         let bound = Globals {
@@ -181,9 +198,16 @@ impl Client {
             failure: None,
             keyboard: Keyboard::default(),
             pending_keys: Vec::new(),
+            held: None,
+            repeat: (25, 600),
             pending_clicks: Vec::new(),
+            pending_releases: 0,
+            touch: None,
+            timer_next: None,
             on_key,
             on_click,
+            on_release,
+            on_timer,
             is_clickable,
         };
         if per_output {
@@ -266,6 +290,7 @@ impl Client {
     pub(crate) fn deliver_input(&mut self) {
         let keys = std::mem::take(&mut self.pending_keys);
         let clicks = std::mem::take(&mut self.pending_clicks);
+        let releases = std::mem::take(&mut self.pending_releases);
         let mut delivered = false;
         if let Some(on_key) = self.on_key.as_mut()
             && !keys.is_empty()
@@ -283,13 +308,71 @@ impl Client {
         {
             delivered = true;
             for click in clicks {
-                on_click(click);
+                if on_click(click) == KeyFlow::Close {
+                    self.exit = true;
+                    break;
+                }
+            }
+        }
+        // Releases follow the presses they end, so a press and its release in one turn stay in order.
+        if let Some(on_release) = self.on_release.as_mut()
+            && releases > 0
+        {
+            delivered = true;
+            for _ in 0..releases {
+                on_release();
             }
         }
         if delivered {
             for window in &mut self.windows {
                 window.dirty = true;
             }
+        }
+    }
+
+    /// How long the loop may block before the held key is due again.
+    pub(crate) fn repeat_timeout(&self) -> Option<Duration> {
+        self.held
+            .as_ref()
+            .map(|(_, _, due)| due.saturating_duration_since(Instant::now()))
+    }
+
+    /// Calls `on_timer` once per turn, after the turn's input, and keeps the time it asked for.
+    /// A changed state repaints every window in this turn.
+    pub(crate) fn tick_timer(&mut self, now: Instant) {
+        let Some(on_timer) = self.on_timer.as_mut() else {
+            return;
+        };
+        let Tick { next, changed } = on_timer(now);
+        self.timer_next = next;
+        if changed {
+            for window in &mut self.windows {
+                window.dirty = true;
+            }
+        }
+    }
+
+    /// How long the loop may block: until the held key or the timer is due, whichever is first.
+    pub(crate) fn wait_timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let timer = self
+            .timer_next
+            .map(|due| due.saturating_duration_since(now));
+        match (self.repeat_timeout(), timer) {
+            (Some(repeat), Some(timer)) => Some(repeat.min(timer)),
+            (repeat, timer) => repeat.or(timer),
+        }
+    }
+
+    /// Queues the held key once it is due. A rate of zero means repeat is disabled.
+    pub(crate) fn fire_repeat(&mut self) {
+        let now = Instant::now();
+        if let Some((_, key, due)) = self.held.as_mut()
+            && now >= *due
+            && self.repeat.0 > 0
+        {
+            self.pending_keys.push(*key);
+            *due = now + Duration::from_secs(1) / self.repeat.0.unsigned_abs();
         }
     }
 
@@ -301,9 +384,20 @@ impl Client {
         Ok(())
     }
 
+    /// Releases the touch device the seat withdrew. A touch still down is ended by the compositor's
+    /// cancel, so no release is queued here.
+    fn release_touch(&mut self) {
+        if let Some(touch) = self.touch.take()
+            && touch.version() >= 3
+        {
+            touch.release();
+        }
+    }
+
     /// Releases the keyboard the seat withdrew. Keys queued for it are dropped with it.
     fn release_keyboard(&mut self) {
         self.pending_keys.clear();
+        self.held = None;
         if let Some(keyboard) = self.keyboard.drop_keyboard()
             && keyboard.version() >= 3
         {
@@ -672,6 +766,12 @@ impl Dispatch<WlSeat, ()> for Client {
                 .map(|manager| manager.get_pointer(&pointer, qh, ()));
             state.pointer = Some(pointer);
         }
+        // Touch follows the pointer's rule: acquired when advertised, released when withdrawn.
+        if !capabilities.contains(Capability::Touch) {
+            state.release_touch();
+        } else if state.touch.is_none() {
+            state.touch = Some(seat.get_touch(qh, ()));
+        }
         // The keyboard follows the same rule as the pointer: acquired when advertised, released when
         // withdrawn, so a replugged keyboard gets a fresh object.
         match capability_change(
@@ -706,8 +806,35 @@ impl Dispatch<WlKeyboard, ()> for Client {
         {
             return;
         }
+        let mut pressed = None;
+        match &event {
+            wl_keyboard::Event::RepeatInfo { rate, delay } => state.repeat = (*rate, *delay),
+            wl_keyboard::Event::Leave { .. } => state.held = None,
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => pressed = Some(*key),
+            wl_keyboard::Event::Key { key, .. }
+                if state.held.is_some_and(|(code, ..)| code == *key) =>
+            {
+                state.held = None;
+            }
+            _ => {}
+        }
         let pending = &mut state.pending_keys;
-        state.keyboard.handle(event, |key| pending.push(key));
+        let held = &mut state.held;
+        let (rate, delay) = state.repeat;
+        state.keyboard.handle(event, |key| {
+            pending.push(key);
+            // Only editing keys repeat: a held Enter or Escape must act once.
+            if let Some(code) = pressed {
+                *held = (rate > 0 && matches!(key, Key::Char(_) | Key::Backspace)).then(|| {
+                    let wait = Duration::from_millis(u64::from(delay.unsigned_abs()));
+                    (code, key, Instant::now() + wait)
+                });
+            }
+        });
     }
 }
 
@@ -772,7 +899,51 @@ impl Dispatch<WlPointer, ()> for Client {
                 {
                     state.pending_clicks.push(point);
                 }
+                if button == BTN_LEFT && matches!(button_state, WEnum::Value(ButtonState::Released))
+                {
+                    state.pending_releases += 1;
+                }
             }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlTouch, ()> for Client {
+    fn event(
+        state: &mut Self,
+        _: &WlTouch,
+        event: wl_touch::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // The first touch point acts as the left button: a down is a press at its position, an up or
+        // a cancel is the release. Further points are not tracked.
+        match event {
+            wl_touch::Event::Down { surface, x, y, .. } => {
+                state.hover = state
+                    .windows
+                    .iter()
+                    .find(|window| window.surface.id() == surface.id())
+                    .map(|window| Hover {
+                        key: window.key,
+                        x,
+                        y,
+                    });
+                if state.on_click.is_some()
+                    && let Some(point) = state.hover_point()
+                {
+                    state.pending_clicks.push(point);
+                }
+            }
+            wl_touch::Event::Motion { x, y, .. } => {
+                if let Some(hover) = state.hover.as_mut() {
+                    hover.x = x;
+                    hover.y = y;
+                }
+            }
+            wl_touch::Event::Up { .. } | wl_touch::Event::Cancel => state.pending_releases += 1,
             _ => {}
         }
     }

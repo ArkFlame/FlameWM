@@ -1,0 +1,14 @@
+<svg viewBox="0 0 22 22" xmlns="http://www.w3.org/2000/svg">
+    <g fill="#eaf0ff">
+        <path fill-rule="evenodd" d="M4 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2zM4 7.2a.8.8 0 0 0-.8.8v8c0 .44.36.8.8.8h14a.8.8 0 0 0 .8-.8V8a.8.8 0 0 0-.8-.8z"/>
+        <rect x="5" y="8" width="2" height="2" rx=".4"/>
+        <rect x="8.5" y="8" width="2" height="2" rx=".4"/>
+        <rect x="12" y="8" width="2" height="2" rx=".4"/>
+        <rect x="15.5" y="8" width="2" height="2" rx=".4"/>
+        <rect x="5" y="11.5" width="2" height="2" rx=".4"/>
+        <rect x="8.5" y="11.5" width="2" height="2" rx=".4"/>
+        <rect x="12" y="11.5" width="2" height="2" rx=".4"/>
+        <rect x="15.5" y="11.5" width="2" height="2" rx=".4"/>
+        <rect x="7" y="14.8" width="8" height="1.6" rx=".4"/>
+    </g>
+</svg>

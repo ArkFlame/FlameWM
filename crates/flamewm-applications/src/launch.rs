@@ -235,6 +235,18 @@ pub fn spawn_reaped(command: &mut Command) -> FlameResult<u32> {
     spawn_reaped_with_id(command, None, None)
 }
 
+/// [`spawn_reaped`] for an application the user opened, so it gets the same launch feedback as a
+/// desktop entry: a startup ID is announced and the badge follows the pointer until a window opens.
+pub fn spawn_reaped_with_feedback(command: &mut Command) -> FlameResult<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let icon = std::path::Path::new(&program)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(&program)
+        .to_owned();
+    spawn_with_startup(command, &program, &icon, "", true, false)
+}
+
 /// Spawns `command` and gives the child to a detached waiter thread that calls
 /// `wait()`, so the child is reaped when it exits. Returns the child pid.
 ///

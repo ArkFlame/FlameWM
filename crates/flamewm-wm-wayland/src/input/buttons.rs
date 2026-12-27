@@ -291,7 +291,13 @@ impl State {
             } else if self.grab.is_some() {
                 self.last_title_click = None;
             }
+            // A client-driven grab kept the client's focus empty (see `begin_pointer_grab`): hover goes
+            // back to whatever is under the cursor now, so that window gets its enter.
+            let ended_client_grab = self.grab.is_some_and(|grab| grab.client_owned());
             self.grab = None;
+            if ended_client_grab {
+                self.resolve_pointer_hover();
+            }
             self.refresh_cursor_status();
         }
         // Super+left moves and Ctrl+Super+right resizes from anywhere on the frame or client, the

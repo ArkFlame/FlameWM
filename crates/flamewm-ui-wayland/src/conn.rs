@@ -5,7 +5,7 @@
 //! window is dirty, flushes requests, and blocks again. Event handling therefore never runs inside a
 //! socket callback, and the owner's key callback never runs inside a protocol callback either.
 
-use std::time::Duration;
+use std::time::Instant;
 
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, Mode, PostAction};
@@ -47,13 +47,13 @@ pub(crate) fn run(
         })
         .map_err(|error| WindowError::Protocol(error.error.to_string()))?;
 
-    // Blocks until the socket is readable: there are no timers in the window yet.
-    let timeout: Option<Duration> = None;
+    // Blocks until the socket is readable, or until a held key or the owner's timer is due.
     loop {
         queue
             .dispatch_pending(&mut client)
             .map_err(|error| WindowError::Protocol(error.to_string()))?;
         client.deliver_input();
+        client.tick_timer(Instant::now());
         if let Some(message) = client.failure.take() {
             return Err(WindowError::Protocol(message));
         }
@@ -65,7 +65,8 @@ pub(crate) fn run(
             .flush()
             .map_err(|error| WindowError::Protocol(error.to_string()))?;
         event_loop
-            .dispatch(timeout, &mut client)
+            .dispatch(client.wait_timeout(), &mut client)
             .map_err(|error| WindowError::Protocol(error.to_string()))?;
+        client.fire_repeat();
     }
 }

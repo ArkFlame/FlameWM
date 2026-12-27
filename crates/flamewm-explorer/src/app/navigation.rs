@@ -673,7 +673,7 @@ impl ExplorerApp {
         if is_archive(path) {
             let mut command = Command::new("ark");
             command.arg(path);
-            if flamewm_applications::spawn_reaped(&mut command).is_ok() {
+            if flamewm_applications::spawn_reaped_with_feedback(&mut command).is_ok() {
                 return;
             }
         }
@@ -681,7 +681,7 @@ impl ExplorerApp {
         if flamewm_image_core::ImageSourceFormat::from_extension(path).is_some() {
             let mut command = Command::new("flamewm-imageviewer");
             command.arg(path);
-            if flamewm_applications::spawn_reaped(&mut command).is_ok() {
+            if flamewm_applications::spawn_reaped_with_feedback(&mut command).is_ok() {
                 return;
             }
         }

@@ -70,7 +70,8 @@ for required in \
     usr/lib/flamewm/flamewm-session-concurrency.sh usr/lib/flamewm/flamewm-session-systemd.sh \
     usr/lib/flamewm/flamewm-desktop-services etc/pam.d/flamewm-lock \
     usr/share/xsessions/flamewm.desktop usr/share/wayland-sessions/flamewm-wayland.desktop \
-    usr/share/applications/flamewm-terminal.desktop; do
+    usr/share/applications/flamewm-terminal.desktop \
+    usr/bin/flamewm-osk usr/share/applications/flamewm-osk.desktop; do
     grep -Fxq "$required" <<<"$contents" || fail "package is missing $required"
 done
 ! grep -q '^usr/libexec/' <<<"$contents" || fail 'package installs into /usr/libexec; Arch helpers belong in /usr/lib/flamewm'

@@ -256,6 +256,7 @@ deb_has_path ./usr/share/wayland-sessions/flamewm-wayland.desktop \
 # The native Terminal payload must ship in the .deb: a nested Xephyr entry in
 # scripts/xephyr hides this, so assert both the binary and its launcher here.
 for required in './usr/bin/flamewm-terminal' './usr/share/applications/flamewm-terminal.desktop' \
+    './usr/bin/flamewm-osk' './usr/share/applications/flamewm-osk.desktop' \
     './usr/bin/flamewm-doctor' './usr/bin/flamewm-startx' './usr/bin/flamewm-gpu-helper' \
     './usr/libexec/flamewm/flamewm-session-wrapper' './usr/libexec/flamewm/flamewm-wayland-session' './usr/libexec/flamewm/flamewm-session-recovery' './usr/libexec/flamewm/flamewm-session-concurrency.sh' './usr/libexec/flamewm/flamewm-session-systemd.sh' \
     './etc/pam.d/flamewm-lock' './usr/share/flamewm/flamewm-mimeapps.list'; do

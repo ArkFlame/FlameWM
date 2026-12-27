@@ -1,19 +1,29 @@
 //! Policy for the private virtual-input protocols (`zwlr_virtual_pointer_manager_v1`,
-//! `zwp_virtual_keyboard_manager_v1`) used by the runtime proof tool against a nested compositor.
+//! `zwp_virtual_keyboard_manager_v1`).
 //!
-//! Off by default. The compositor only advertises these globals when `FLAMEWM_ENABLE_VIRTUAL_INPUT=1`
-//! is set in its environment, and never to a sandboxed client or while the session is locked. Both
-//! interface names are also in `security_context::PRIVILEGED_INTERFACES`, so a security-context
-//! client never sees them.
+//! The virtual pointer is off by default: its global exists only when `FLAMEWM_ENABLE_VIRTUAL_INPUT=1`
+//! is set in the compositor's environment (the runtime proof tool's nested setup). The virtual
+//! keyboard global is always advertised to unsandboxed clients, because the on-screen keyboard
+//! (`flamewm-osk`) needs it, but a keyboard is granted only to that executable, or to any unsandboxed
+//! client when the environment switch is set. Nothing is granted to a sandboxed client or while the
+//! session is locked. Both interface names are also in `security_context::PRIVILEGED_INTERFACES`, so a
+//! security-context client never sees them.
 //!
 //! The protocol wiring (global creation, `Dispatch` impls against the compositor state, and the
 //! injection into `input::pointer` / `input::keyboard`) lives in the compositor binary. These units
 //! decide, so they can be tested without a display.
 
+use std::path::Path;
+
 use super::security_context::is_privileged_interface;
 
-/// Environment switch that creates the virtual-input globals. Never set by default.
+/// Environment switch that enables the virtual pointer and lets any client create a virtual keyboard.
+/// Never set by default.
 pub const ENABLE_ENV: &str = "FLAMEWM_ENABLE_VIRTUAL_INPUT";
+
+/// Executable name of the on-screen keyboard. Only this binary, installed beside the compositor, is
+/// granted a virtual keyboard without [`ENABLE_ENV`].
+pub const OSK_BINARY_NAME: &str = "flamewm-osk";
 
 /// Interface name of the virtual pointer manager global.
 pub const VIRTUAL_POINTER_MANAGER_INTERFACE: &str = "zwlr_virtual_pointer_manager_v1";
@@ -27,7 +37,7 @@ pub fn enabled_from_env(value: Option<&str>) -> bool {
     matches!(value.map(str::trim), Some("1"))
 }
 
-/// Whether the virtual-input globals may be offered to a client.
+/// Whether the virtual pointer may be offered to a client.
 ///
 /// `enabled` is the result of [`enabled_from_env`] evaluated once at startup. A sandboxed client
 /// (one that arrived through a security context) and any client while the session is locked are
@@ -35,6 +45,29 @@ pub fn enabled_from_env(value: Option<&str>) -> bool {
 #[must_use]
 pub const fn may_bind(enabled: bool, client_is_sandboxed: bool, session_locked: bool) -> bool {
     enabled && !client_is_sandboxed && !session_locked
+}
+
+/// Whether a client may create a virtual keyboard. The on-screen keyboard always may; any other
+/// unsandboxed client only when `enabled` (the environment switch). Sandboxed clients and every
+/// client while locked never may.
+#[must_use]
+pub const fn may_create_keyboard(
+    enabled: bool,
+    client_is_osk: bool,
+    client_is_sandboxed: bool,
+    session_locked: bool,
+) -> bool {
+    !client_is_sandboxed && !session_locked && (enabled || client_is_osk)
+}
+
+/// Whether `exe` (a client's `/proc/<pid>/exe` target) is the on-screen keyboard installed beside
+/// `compositor_exe`. A relinked or replaced binary reads back with a `(deleted)` suffix and does not
+/// match.
+#[must_use]
+pub fn is_osk_executable(exe: &Path, compositor_exe: &Path) -> bool {
+    compositor_exe
+        .parent()
+        .is_some_and(|dir| exe == dir.join(OSK_BINARY_NAME))
 }
 
 /// Whether `interface` is one of the two virtual-input manager globals.
@@ -94,6 +127,48 @@ mod tests {
     #[test]
     fn disabled_by_default_offers_nothing() {
         assert!(!may_bind(enabled_from_env(None), false, false));
+    }
+
+    #[test]
+    fn keyboard_is_granted_only_to_the_osk_unless_the_switch_is_set() {
+        // Default: the on-screen keyboard only.
+        assert!(may_create_keyboard(false, true, false, false));
+        assert!(!may_create_keyboard(false, false, false, false));
+        // Switch set: any unsandboxed client, as the proof tool needs.
+        assert!(may_create_keyboard(true, false, false, false));
+        assert!(may_create_keyboard(true, true, false, false));
+    }
+
+    #[test]
+    fn keyboard_is_never_granted_to_sandboxed_or_locked_clients() {
+        for enabled in [false, true] {
+            for osk in [false, true] {
+                assert!(!may_create_keyboard(enabled, osk, true, false));
+                assert!(!may_create_keyboard(enabled, osk, false, true));
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_osk_binary_beside_the_compositor_matches() {
+        let compositor = Path::new("/usr/bin/flamewm-wayland");
+        assert!(is_osk_executable(
+            Path::new("/usr/bin/flamewm-osk"),
+            compositor
+        ));
+        assert!(!is_osk_executable(
+            Path::new("/usr/bin/flamewm-osk (deleted)"),
+            compositor
+        ));
+        assert!(!is_osk_executable(
+            Path::new("/tmp/flamewm-osk"),
+            compositor
+        ));
+        assert!(!is_osk_executable(Path::new("/usr/bin/xterm"), compositor));
+        assert!(!is_osk_executable(
+            Path::new("/usr/bin/flamewm-osk"),
+            Path::new("")
+        ));
     }
 
     #[test]

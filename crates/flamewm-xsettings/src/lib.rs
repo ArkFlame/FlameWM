@@ -218,7 +218,7 @@ pub use manager::{
     ManagerOwnership, ManagerPort, SelectionClear, XSettingsManager, acquire_manager,
     ownership_after_clear,
 };
-pub use x11::{X11ManagerPort, X11XSettingsManager, claim_x11_manager};
+pub use x11::{X11ManagerPort, X11XSettingsManager, claim_x11_manager, claim_x11_manager_on};
 
 #[cfg(test)]
 mod tests {

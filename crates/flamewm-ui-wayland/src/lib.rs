@@ -12,7 +12,8 @@
 //!
 //! [`run_per_output`] opens one fullscreen window per connected output, each painted at its own size
 //! and scale, and follows outputs as they are plugged in and removed. Its pointer input is the left
-//! button only, with a hand cursor over the spots the owner names clickable.
+//! button and touch, with a hand cursor over the spots the owner names clickable. Releases and a
+//! per-turn timer let the owner end a press and time a hold, such as a key that repeats.
 //!
 //! Not here yet: right and middle buttons, scrolling, text input (IME), drag and drop, popups, layer
 //! shell, key repeat, and cursor themes (cursor-shape only).
@@ -27,6 +28,8 @@ mod window;
 pub use keyboard::Key;
 pub use paint::Frame;
 pub use shm::ShmError;
+
+use std::time::Instant;
 
 /// What the window asks the compositor for. Sizes are logical; the compositor may override them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,21 +119,42 @@ pub struct PointerPoint {
 }
 
 /// Receives each left-button press on an output's window, in order.
-pub type ClickFn = Box<dyn FnMut(PointerPoint)>;
+pub type ClickFn = Box<dyn FnMut(PointerPoint) -> KeyFlow>;
 
 /// Answers whether a position is over something clickable. A `true` shows the hand cursor there.
 pub type HitFn = Box<dyn FnMut(PointerPoint) -> bool>;
 
+/// Receives each left-button release and each touch lift, in order. It ends a press that
+/// [`ClickFn`] answered, so the owner can stop a hold it started.
+pub type ReleaseFn = Box<dyn FnMut()>;
+
+/// What a [`TimerFn`] call reports: when the window should call again, and whether the owner's
+/// state changed, so every window repaints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tick {
+    /// The next call is due then. `None` waits for input.
+    pub next: Option<Instant>,
+    pub changed: bool,
+}
+
+/// Called once per turn of the loop, after that turn's input. It advances timed state, such as a
+/// held key's repeat, and says when it next needs a call.
+pub type TimerFn = Box<dyn FnMut(Instant) -> Tick>;
+
 /// Options for [`run_per_output`]: the same key and fullscreen rules as [`WindowOptions`], plus the
-/// pointer.
+/// pointer, touch, and the timer.
 #[derive(Default)]
 pub struct OutputWindowOptions {
     /// Ask each window for fullscreen on its own output.
     pub fullscreen: bool,
     /// Where key presses go, shared by every window.
     pub on_key: Option<KeyFn>,
-    /// Where left-button presses go, shared by every window.
+    /// Where left-button presses and touch-downs go, shared by every window.
     pub on_click: Option<ClickFn>,
+    /// Where left-button releases and touch-ups go, shared by every window.
+    pub on_release: Option<ReleaseFn>,
+    /// Advances timed state once per loop turn, shared by every window.
+    pub on_timer: Option<TimerFn>,
     /// Decides the cursor shape over a window. Without it the cursor stays the default arrow.
     pub is_clickable: Option<HitFn>,
 }

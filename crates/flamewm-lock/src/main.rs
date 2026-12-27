@@ -270,6 +270,7 @@ fn present_wayland(username: &str) -> ExitCode {
             )
             .view();
             document::apply_power(&mut access, width, height, &power)?;
+            document::apply_keyboard(&mut access, width, height, view)?;
         }
         paint_document(&runtime, width, height, 1.0)
     });

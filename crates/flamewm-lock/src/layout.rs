@@ -159,10 +159,19 @@ pub const FOOTER: RefRect = RefRect::new(8.0, 868.0, 260.0, 24.0);
 pub const USER_PREV: RefRect = RefRect::new(668.0, 459.0, 16.0, 29.0);
 pub const USER_NAME: RefRect = USERNAME;
 pub const USER_NEXT: RefRect = RefRect::new(916.0, 459.0, 16.0, 29.0);
-/// FlameGreet session selector: in the footer row, where Breeze shows its session button.
-pub const SESSION_PREV: RefRect = RefRect::new(6.0, 868.0, 12.0, 24.0);
-pub const SESSION_NAME: RefRect = RefRect::new(20.0, 868.0, 262.0, 24.0);
-pub const SESSION_NEXT: RefRect = RefRect::new(284.0, 868.0, 12.0, 24.0);
+/// On-screen keyboard button, bottom-left in the footer row where Breeze shows "Virtual Keyboard":
+/// the icon and the label sit inside the box, and the whole box is the hit area.
+pub const OSK_BUTTON: RefRect = RefRect::new(8.0, 868.0, 136.0, 24.0);
+pub const OSK_ICON: RefRect = RefRect::new(10.0, 872.0, 16.0, 16.0);
+pub const OSK_LABEL: RefRect = RefRect::new(30.0, 868.0, 112.0, 24.0);
+/// On-screen keyboard panel: bottom centre, above the footer. It is drawn over the power row,
+/// which the keyboard hides from view while it is up.
+pub const OSK_PANEL: RefRect = RefRect::new(320.0, 584.0, 960.0, 248.0);
+/// FlameGreet session selector: in the footer row, after the keyboard button (Breeze shows its session
+/// button there).
+pub const SESSION_PREV: RefRect = RefRect::new(150.0, 868.0, 12.0, 24.0);
+pub const SESSION_NAME: RefRect = RefRect::new(164.0, 868.0, 262.0, 24.0);
+pub const SESSION_NEXT: RefRect = RefRect::new(428.0, 868.0, 12.0, 24.0);
 
 /// The chevron glyph's ink centre sits 0.17 em below and 0.07 em left of its line box centre
 /// (measured on the submit circle, LK12, scale 1.826): the glyph box moves up and right by these.
@@ -200,6 +209,10 @@ pub struct LockLayout {
     pub power_icons: [Placed; 4],
     pub power_labels: [Placed; 4],
     pub footer: Placed,
+    pub osk_button: Placed,
+    pub osk_icon: Placed,
+    pub osk_label: Placed,
+    pub osk_panel: Placed,
 }
 
 impl LockLayout {
@@ -231,6 +244,10 @@ impl LockLayout {
             power_icons: POWER_CENTRES_X.map(|cx| place(icon(cx), 0.0)),
             power_labels: POWER_CENTRES_X.map(|cx| place(label(cx), LABEL_FONT)),
             footer: place(FOOTER, FOOTER_FONT),
+            osk_button: place(OSK_BUTTON, 0.0),
+            osk_icon: place(OSK_ICON, 0.0),
+            osk_label: place(OSK_LABEL, FOOTER_FONT),
+            osk_panel: place(OSK_PANEL, 0.0),
         }
     }
 }
@@ -481,5 +498,15 @@ mod tests {
         }
         // The footer selector sits below the power row and the confirm strip.
         assert!(SESSION_PREV.y > CONFIRM.bottom());
+    }
+
+    #[test]
+    fn keyboard_button_and_panel_stay_on_the_canvas() {
+        for rect in [OSK_BUTTON, OSK_ICON, OSK_LABEL, OSK_PANEL] {
+            assert!(rect.x >= 0.0 && rect.y >= 0.0);
+            assert!(rect.x + rect.w <= REF_W && rect.bottom() <= REF_H);
+        }
+        // The button shares the footer row with the session selector and must not cover it.
+        assert!(OSK_BUTTON.x + OSK_BUTTON.w <= SESSION_PREV.x);
     }
 }

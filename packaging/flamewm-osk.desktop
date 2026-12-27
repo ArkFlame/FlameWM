@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=FlameWM Keyboard
+GenericName=On-Screen Keyboard
+Comment=Type into the focused window with the mouse or a touchscreen
+Exec=flamewm-osk
+TryExec=flamewm-osk
+Icon=input-keyboard
+Terminal=false
+StartupNotify=false
+Categories=Utility;Accessibility;
+Keywords=keyboard;osk;onscreen;virtual;touch;

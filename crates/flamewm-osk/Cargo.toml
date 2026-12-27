@@ -1,0 +1,29 @@
+[package]
+name = "flamewm-osk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "FlameWM Keyboard: on-screen keyboard for the FlameWM Wayland session. Types through the compositor's virtual keyboard into the focused window."
+
+[dependencies]
+calloop.workspace = true
+# The shared layout, key state and painter: the same look and keys as the lock screen's keyboard.
+flamewm-lock = { path = "../flamewm-lock", default-features = false, features = ["wayland"] }
+# The shared wl_shm presenter (BufferCache) and the RGBA frame type.
+flamewm-ui-wayland = { path = "../flamewm-ui-wayland" }
+rustix = { workspace = true, features = ["fs"] }
+wayland-client.workspace = true
+wayland-protocols-misc = { workspace = true, features = ["client"] }
+wayland-protocols-wlr = { workspace = true, features = ["client"] }
+# Builds the keymap the protocol requires before the first key (the same crate the Wayland UI uses).
+xkbcommon = "0.8"
+
+[[bin]]
+name = "flamewm-osk"
+path = "src/main.rs"
+
+[lints]
+workspace = true

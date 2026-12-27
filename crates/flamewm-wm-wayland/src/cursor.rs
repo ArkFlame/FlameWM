@@ -712,6 +712,46 @@ pub fn export_session_theme(saved_theme: Option<&str>, saved_size: u32) {
         environment.get("XCURSOR_SIZE").map_or("", String::as_str)
     );
     flamewm_session_core::apply_current_process_env(&environment);
+    sync_fallback_theme(environment.get("XCURSOR_THEME").map_or("", String::as_str));
+}
+
+/// Keeps the runtime `default` cursor theme pointing at `theme` and, at startup only, puts its root
+/// on the process `XCURSOR_PATH` when the session began without it. Startup runs before the
+/// compositor spawns threads, the one place `apply_current_process_env` may change the environment.
+/// Apps that fall back to `default` (Electron/Chromium, some Qt paths) then get the selected theme.
+pub fn sync_fallback_theme(theme: &str) {
+    if let Some(new_path) = write_fallback_theme(theme) {
+        flamewm_session_core::apply_current_process_env(&BTreeMap::from([(
+            "XCURSOR_PATH".to_owned(),
+            new_path,
+        )]));
+    }
+}
+
+/// Live-change variant: rewrites the fallback file for `theme` and leaves the environment alone.
+/// Later launches already see the root on `XCURSOR_PATH`, because startup put it there.
+pub fn refresh_fallback_theme(theme: &str) {
+    let _ = write_fallback_theme(theme);
+}
+
+fn write_fallback_theme(theme: &str) -> Option<String> {
+    let runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+    let explicit = std::env::var_os("FLAMEWM_CURSOR_PATH").is_some_and(|value| !value.is_empty());
+    let path = std::env::var("XCURSOR_PATH").unwrap_or_default();
+    match flamewm_session_core::cursor_fallback::sync_session_fallback(
+        runtime.as_deref(),
+        explicit,
+        theme,
+        &path,
+    ) {
+        Ok(new_path) => new_path,
+        Err(error) => {
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: cursor fallback theme not written: {error}"
+            );
+            None
+        }
+    }
 }
 
 /// The cursor environment this session exports, computed without touching the process env so it can

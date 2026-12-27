@@ -1,6 +1,7 @@
 //! Pure projection from lock state and settings to the text shown on screen.
 use crate::clock::{format_clock, format_date};
 use crate::native_time::LocalTime;
+use crate::osk::Osk;
 use crate::secret::PasswordBuffer;
 use crate::settings::LockSettings;
 use crate::state::Status;
@@ -21,6 +22,9 @@ pub struct LockView {
     pub failed: bool,
     /// The accent (`accent` setting): the focus border and the submit button.
     pub accent: [u8; 3],
+    /// The on-screen keyboard state. The projection leaves it closed; the owner of the input
+    /// sets it, so a change repaints like any other view field.
+    pub keyboard: Osk,
 }
 
 impl LockView {
@@ -60,6 +64,7 @@ impl LockView {
             },
             failed: status == Status::Failed,
             accent: crate::settings::accent_rgb(settings),
+            keyboard: Osk::new(),
         }
     }
 }

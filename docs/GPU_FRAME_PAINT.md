@@ -2,8 +2,12 @@
 
 ## Status and default
 
-- Default stays `cpu`. GPU is opt-in: setting `renderAcceleration=gpu`, or env `FLAMEWM_GPU=1`.
-  Env `FLAMEWM_GPU=0` forces the CPU path and wins over the setting.
+- **Default stays `cpu` (user decision, 2026-12-27).** GPU is opt-in: choosing `opengl` in
+  `renderBackend`, setting `renderAcceleration=gpu`, or env `FLAMEWM_GPU=1`. Env `FLAMEWM_GPU=0`
+  forces the CPU path and wins over the setting.
+- When OpenGL is chosen but unusable (no libEGL/GLES, context error, missing GLES 2 API, software
+  renderer such as llvmpipe, SwiftShader or an unknown renderer, GL error), flamewm uses CPU and logs
+  one line: `FLAMEWM_RENDER_BACKEND requested=opengl active=cpu device=… reason=…`.
 - Decision (2026-11-07): the default flip to `gpu` was reverted. Measured on the RTX 3050 Ti:
   GPU-on adds about 143 MB PSS to the desktop process (168.9 MB vs 25.7 MB), and GPU-on live use
   only engages the GPU in the desktop process. The WM, explorer, terminal and settings never load
@@ -18,10 +22,14 @@
 
 ## Fallback rules (`accel/mod.rs::try_gpu`)
 
-- GPU init fails (EGL/GLES load, context, shader): one `eprintln` line, CPU path for the rest of the
-  process. Retried only after `set_render_acceleration` changes mode.
-- Software GL renderer (renderer string contains `llvmpipe`, `softpipe` or `swrast`): treated as an
-  init failure, one log line, CPU path.
+- GPU init fails (EGL/GLES load, context, shader, non-GLES version): one choice line, CPU path for
+  the rest of the process. Retried only after `set_render_acceleration` changes mode. There is no
+  software-GL second tier: a helper that starts on llvmpipe is dropped, which kills the child.
+- Software GL renderer (renderer string contains `llvmpipe`, `softpipe`, `swrast` or `swiftshader`):
+  rejected as an init failure, one choice line, CPU path. Pure decision: `accel/classifier.rs`
+  `unusable_device`.
+- Extensions are not checked. The ops use core GLES 2 entry points; a missing symbol fails the
+  load, and a shader or GL error falls back on first use (not audited against every driver).
 - Any GL error (`glGetError` checked after each stage, including context loss) or op error: one log
   line, slot becomes `Failed`, the op runs on the CPU. The GPU contract leaves the frame untouched on
   error, so the CPU sees the original pixels. No panic path.

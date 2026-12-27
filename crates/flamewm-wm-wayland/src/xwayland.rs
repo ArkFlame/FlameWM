@@ -17,6 +17,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use flamewm_applications::launch_feedback::{Fragments, StartupMessage};
 use flamewm_profiler::CounterPoint;
 use flamewm_space::{PxRect, Scale};
 use smithay::delegate_xwayland_shell;
@@ -196,6 +197,13 @@ pub struct Props {
     gtk_extents: std::cell::RefCell<HashMap<X11Window, bool>>,
     /// When the polling-fallback Dock read last ran; see [`dock_poll_due`].
     last_dock_poll: std::cell::Cell<Option<Instant>>,
+    /// `_NET_STARTUP_INFO_BEGIN` and `_NET_STARTUP_INFO`: the startup-notification messages that desktop,
+    /// explorer and other X11 launchers broadcast on the root. They are reassembled into `startup_messages`.
+    startup_begin: Atom,
+    startup_cont: Atom,
+    startup_fragments: Fragments,
+    /// Complete startup messages drained since the last [`Props::take_startup_messages`].
+    startup_messages: Vec<StartupMessage>,
 }
 
 /// Minimum gap between polling-fallback Dock reads (only used while the event source is down).
@@ -280,6 +288,8 @@ impl Props {
             combo,
             dnd,
             notification,
+            startup_begin,
+            startup_cont,
         ] = intern_atoms(
             &conn,
             [
@@ -305,8 +315,18 @@ impl Props {
                 "_NET_WM_WINDOW_TYPE_COMBO",
                 "_NET_WM_WINDOW_TYPE_DND",
                 "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+                "_NET_STARTUP_INFO_BEGIN",
+                "_NET_STARTUP_INFO",
             ],
         )?;
+        // Startup messages arrive on the root as client messages, and only a client that selected
+        // property events on the root receives them.
+        let root = conn.setup().roots[0].root;
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )?;
+        conn.flush()?;
         let menu_types = [
             menu,
             dropdown_menu,
@@ -348,6 +368,10 @@ impl Props {
             state_dirty: HashSet::new(),
             gtk_extents: std::cell::RefCell::new(HashMap::new()),
             last_dock_poll: std::cell::Cell::new(None),
+            startup_begin,
+            startup_cont,
+            startup_fragments: Fragments::default(),
+            startup_messages: Vec::new(),
             conn,
         };
         Ok(props)
@@ -510,6 +534,20 @@ impl Props {
                 break;
             };
             drained += 1;
+            if let X11Event::ClientMessage(message) = &event {
+                let startup = message.format == 8
+                    && (message.type_ == self.startup_begin || message.type_ == self.startup_cont);
+                if startup
+                    && let Some(launch) = self.startup_fragments.push(
+                        message.window,
+                        message.type_ == self.startup_begin,
+                        message.data.as_data8(),
+                    )
+                {
+                    self.startup_messages.push(launch);
+                }
+                continue;
+            }
             if let X11Event::PropertyNotify(event) = event
                 && self.watched_docks.contains(&event.window)
             {
@@ -529,6 +567,11 @@ impl Props {
             }
         }
         Ok(affected.unwrap_or_default())
+    }
+
+    /// Removes and returns the startup-notification messages drained since the last call.
+    fn take_startup_messages(&mut self) -> Vec<StartupMessage> {
+        std::mem::take(&mut self.startup_messages)
     }
 
     /// Removes and returns the XIDs whose `_NET_WM_STATE` changed since the last call.
@@ -1391,6 +1434,13 @@ pub fn spawn_xwayland(
                 for pid in flamewm_integrations_linux::realtime::child_pids_named("Xwayland") {
                     flamewm_integrations_linux::realtime::boost_process_threads(pid);
                 }
+                // GTK and Qt xcb read the selected cursor theme from XSETTINGS; claim it if nothing else does.
+                crate::xwayland_xsettings::claim(
+                    &wm_handle,
+                    display_number,
+                    state.cursors.theme_name(),
+                    state.cursors.size(),
+                );
                 match X11Wm::start_wm(wm_handle.clone(), x11_socket, wm_client.clone()) {
                     Ok(wm) => state.xwayland_ready(wm, display_number),
                     Err(error) => state.xwayland_unavailable(error),
@@ -1941,8 +1991,21 @@ impl State {
                             }
                             None => return Ok(PostAction::Remove),
                         };
-                        state.refresh_window_material_ids(affected.iter().copied());
-                        state.refresh_dock_strut_ids(affected);
+                        // The root now wakes this source too (startup messages), so an empty set costs nothing.
+                        if !affected.is_empty() {
+                            state.refresh_window_material_ids(affected.iter().copied());
+                            state.refresh_dock_strut_ids(affected);
+                        }
+                        // Launches from desktop, explorer and other X11 clients: the compositor never spawns
+                        // them, so their launch badge is shown here from the root's startup message.
+                        let launches = state
+                            .props
+                            .as_mut()
+                            .map(Props::take_startup_messages)
+                            .unwrap_or_default();
+                        for launch in &launches {
+                            state.apply_startup_message(launch);
+                        }
                         // `_NET_WM_STATE` changed behind the client message path: re-decide those
                         // override-redirect windows now, so their next same-geometry configure
                         // needs no property read of its own.

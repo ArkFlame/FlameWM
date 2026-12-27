@@ -13,14 +13,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::Instant;
 
 use flamewm_api::session::SessionCapabilities;
 use flamewm_dm_ipc as ipc;
-use flamewm_lock::document::{self, SharedBackground};
+use flamewm_lock::document::{self, Hit, SharedBackground};
 use flamewm_lock::greeter::{self, GreeterAction, GreeterModel};
 use flamewm_lock::greeter_login::{self, GreeterKey, KeyOutcome};
 use flamewm_lock::layout::{self, LockLayout, RefRect};
 use flamewm_lock::native_time::local_now;
+use flamewm_lock::osk::{Action, Effect, Osk, Repeat};
 use flamewm_lock::power::{POWER_ORDER, PowerUi};
 use flamewm_lock::present::{Frame, paint_document};
 use flamewm_lock::secret::PasswordBuffer;
@@ -30,7 +32,7 @@ use flamewm_lock::view::LockView;
 use flamewm_render_core::RuntimeDocument;
 use flamewm_ui_document::{UiDocumentAccess, UiDocumentView};
 use flamewm_ui_wayland::{
-    Key, KeyFlow, OutputId, OutputWindowOptions, PointerPoint, WindowSpec, run_per_output,
+    Key, KeyFlow, OutputId, OutputWindowOptions, PointerPoint, Tick, WindowSpec, run_per_output,
 };
 
 /// Size requested before the compositor makes each window fullscreen on its output.
@@ -48,6 +50,10 @@ struct Greeter {
     status: Status,
     /// Set only when greetd accepted the session start. Decides the exit code.
     logged_in: bool,
+    /// The on-screen keyboard: hidden until its button is pressed.
+    keyboard: Osk,
+    /// The held on-screen Backspace, which repeats until its release.
+    repeat: Repeat,
 }
 
 /// Most cached entries kept per map. Each output size adds one background and one document per
@@ -89,7 +95,7 @@ impl Painter {
         let mut runtime = sized.clone();
         {
             let mut access = UiDocumentView::from_runtime(&mut runtime, None);
-            let view = LockView::project(
+            let mut view = LockView::project(
                 &state.settings,
                 local_now(),
                 "",
@@ -97,6 +103,7 @@ impl Painter {
                 state.status,
                 false,
             );
+            view.keyboard = state.keyboard;
             document::apply_view(&mut access, &view)?;
             // The greeter has no power row: the idle view keeps the lock's dialogs hidden, then the
             // icons and labels are hidden as well.
@@ -107,6 +114,7 @@ impl Painter {
                 access.visible(&format!("lock-power-label-{index}"), false)?;
             }
             document::apply_greeter(&mut access, &state.model)?;
+            document::apply_keyboard(&mut access, width, height, &view)?;
         }
         paint_document(&runtime, width, height, scale)
     }
@@ -156,17 +164,17 @@ fn greeter_key(key: Key) -> Option<GreeterKey> {
     })
 }
 
+/// Whether the pointer is over `rect`, a reference box, on this output.
+fn over(point: PointerPoint, rect: RefRect) -> bool {
+    let rect = LockLayout::for_output(point.width, point.height)
+        .fit
+        .map_rect(rect);
+    point.x >= rect.x && point.x < rect.x + rect.w && point.y >= rect.y && point.y < rect.y + rect.h
+}
+
 /// The selector glyph under a pointer press or hover, if any. The boxes are the ones the document
 /// paints the glyphs in: the layout for this output's physical size, mapped through its fit.
 fn selector_action_at(point: PointerPoint) -> Option<GreeterAction> {
-    let layout = LockLayout::for_output(point.width, point.height);
-    let inside = |rect: RefRect| {
-        let rect = layout.fit.map_rect(rect);
-        point.x >= rect.x
-            && point.x < rect.x + rect.w
-            && point.y >= rect.y
-            && point.y < rect.y + rect.h
-    };
     [
         (layout::USER_PREV, GreeterAction::CycleUser(-1)),
         (layout::USER_NEXT, GreeterAction::CycleUser(1)),
@@ -174,15 +182,29 @@ fn selector_action_at(point: PointerPoint) -> Option<GreeterAction> {
         (layout::SESSION_NEXT, GreeterAction::CycleSession(1)),
     ]
     .into_iter()
-    .find(|(rect, _)| inside(*rect))
+    .find(|(rect, _)| over(point, *rect))
     .map(|(_, action)| action)
 }
 
-/// Applies one left-button press. A press on a selector glyph acts like its key: cycling the user
-/// clears the password, as Up and Down do.
-fn handle_click(shared: &RefCell<Greeter>, point: PointerPoint) {
+/// Applies one left-button press or touch-down. The keyboard button toggles the on-screen keyboard,
+/// its keys type like the physical keys, and Submit logs in. A press on a selector glyph acts like
+/// its key: cycling the user clears the password, as Up and Down do.
+fn handle_click(shared: &RefCell<Greeter>, point: PointerPoint) -> KeyFlow {
+    let hit = {
+        let state = shared.borrow();
+        document::hit_test(&state.keyboard, point.width, point.height, point.x, point.y)
+    };
+    match hit {
+        Some(Hit::Submit) => return handle_window_key(shared, Key::Enter),
+        Some(Hit::KeyboardButton) => {
+            shared.borrow_mut().keyboard.toggle();
+            return KeyFlow::Continue;
+        }
+        Some(Hit::Key(action)) => return press_key(shared, action),
+        None => {}
+    }
     let Some(action) = selector_action_at(point) else {
-        return;
+        return KeyFlow::Continue;
     };
     let mut guard = shared.borrow_mut();
     let state = &mut *guard;
@@ -190,6 +212,40 @@ fn handle_click(shared: &RefCell<Greeter>, point: PointerPoint) {
         state.password.clear();
     }
     state.model.apply(&action);
+    KeyFlow::Continue
+}
+
+/// Applies one on-screen key press. The keyboard's own state decides what the key means; the
+/// result goes through the same path as a physical key. A Backspace starts its repeat.
+fn press_key(shared: &RefCell<Greeter>, action: Action) -> KeyFlow {
+    let effect = {
+        let mut guard = shared.borrow_mut();
+        let state = &mut *guard;
+        if Repeat::repeats(action) {
+            state.repeat.start(Instant::now());
+        }
+        state.keyboard.press(action)
+    };
+    let key = match effect {
+        Effect::None => return KeyFlow::Continue,
+        Effect::Char(c) => Key::Char(c),
+        Effect::Backspace => Key::Backspace,
+        Effect::Enter => Key::Enter,
+    };
+    handle_window_key(shared, key)
+}
+
+/// Called once per loop turn: applies the Backspace presses the held key has earned since the last
+/// turn, and reports when the next one is due.
+fn tick(shared: &RefCell<Greeter>, now: Instant) -> Tick {
+    let presses = shared.borrow_mut().repeat.due(now);
+    for _ in 0..presses {
+        handle_window_key(shared, Key::Backspace);
+    }
+    Tick {
+        next: shared.borrow().repeat.next_at(),
+        changed: presses > 0,
+    }
 }
 
 /// Applies one key press. Enter runs the login; success closes the window, a refusal clears the
@@ -260,6 +316,8 @@ fn main() -> ExitCode {
         settings: greeter::lock_settings(&greeter::load_settings()),
         status: Status::Idle,
         logged_in: false,
+        keyboard: Osk::new(),
+        repeat: Repeat::default(),
     }));
     let mut painter = Painter {
         template,
@@ -269,6 +327,9 @@ fn main() -> ExitCode {
     let paint_state = Rc::clone(&shared);
     let key_state = Rc::clone(&shared);
     let click_state = Rc::clone(&shared);
+    let release_state = Rc::clone(&shared);
+    let timer_state = Rc::clone(&shared);
+    let hit_state = Rc::clone(&shared);
     let spec = WindowSpec {
         title: "FlameGreet".to_string(),
         app_id: "flamegreet".to_string(),
@@ -279,10 +340,15 @@ fn main() -> ExitCode {
         fullscreen: true,
         on_key: Some(Box::new(move |key: Key| handle_window_key(&key_state, key))),
         on_click: Some(Box::new(move |point: PointerPoint| {
-            handle_click(&click_state, point);
+            handle_click(&click_state, point)
         })),
-        is_clickable: Some(Box::new(|point: PointerPoint| {
-            selector_action_at(point).is_some()
+        on_release: Some(Box::new(move || release_state.borrow_mut().repeat.stop())),
+        on_timer: Some(Box::new(move |now: Instant| tick(&timer_state, now))),
+        is_clickable: Some(Box::new(move |point: PointerPoint| {
+            let state = hit_state.borrow();
+            document::hit_test(&state.keyboard, point.width, point.height, point.x, point.y)
+                .is_some()
+                || selector_action_at(point).is_some()
         })),
     };
     let result = run_per_output(

@@ -503,8 +503,24 @@ fn cursor_only_observer() -> SettingsObserver {
 /// exports the same pair so applications launched later inherit it. Returns the
 /// per-owner failures.
 fn apply_live_cursor(input: &XSettingsInput) -> Vec<String> {
-    let errors = apply_cursor_appearance(&input.cursor_theme, Some(input.cursor_size));
-    flamewm_session_core::apply_current_process_env(&cursor_environment(input));
+    let mut errors = apply_cursor_appearance(&input.cursor_theme, Some(input.cursor_size));
+    let environment = cursor_environment(input);
+    flamewm_session_core::apply_current_process_env(&environment);
+    // Rewrites the runtime `default` theme so launches that fall back to `default` get the selection.
+    if let Some(theme) = environment.get("XCURSOR_THEME") {
+        let runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+        let explicit =
+            std::env::var_os("FLAMEWM_CURSOR_PATH").is_some_and(|value| !value.is_empty());
+        let path = std::env::var("XCURSOR_PATH").unwrap_or_default();
+        if let Err(error) = flamewm_session_core::cursor_fallback::sync_session_fallback(
+            runtime.as_deref(),
+            explicit,
+            theme,
+            &path,
+        ) {
+            errors.push(format!("cursor fallback theme not written: {error}"));
+        }
+    }
     // Settings sync points re-run this on every change; a persisting failure logs once.
     let mut log = CURSOR_RELOAD_LOG
         .lock()

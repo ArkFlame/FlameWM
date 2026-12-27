@@ -73,12 +73,20 @@ impl LockLoop {
                         if view_changed {
                             document::apply_view(document_view, &view)?;
                         }
-                        if power_changed {
+                        // The open keyboard covers the power row, so both follow any view change:
+                        // closing the keyboard must bring the row back.
+                        if view_changed || power_changed {
                             document::apply_power(
                                 document_view,
                                 surface.rect.width.max(1) as u32,
                                 surface.rect.height.max(1) as u32,
                                 &power,
+                            )?;
+                            document::apply_keyboard(
+                                document_view,
+                                surface.rect.width.max(1) as u32,
+                                surface.rect.height.max(1) as u32,
+                                &view,
                             )?;
                         }
                         Ok(())
@@ -94,12 +102,20 @@ impl LockLoop {
                         if view_changed {
                             document::apply_view(document_view, &view)?;
                         }
-                        if power_changed {
+                        // The open keyboard covers the power row, so both follow any view change:
+                        // closing the keyboard must bring the row back.
+                        if view_changed || power_changed {
                             document::apply_power(
                                 document_view,
                                 surface.rect.width.max(1) as u32,
                                 surface.rect.height.max(1) as u32,
                                 &power,
+                            )?;
+                            document::apply_keyboard(
+                                document_view,
+                                surface.rect.width.max(1) as u32,
+                                surface.rect.height.max(1) as u32,
+                                &view,
                             )?;
                         }
                         Ok(())

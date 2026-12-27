@@ -35,6 +35,12 @@ use crate::seat::{CapabilityChange, advertises_keyboard, capability_change};
 use crate::secret::{push_key, wipe_keys};
 use flamewm_ui_wayland::shm::{BufferCache, ShmError, paintable};
 
+use crate::document::{self, Hit};
+use crate::osk::{Osk, Repeat};
+
+/// `BTN_LEFT` from linux/input-event-codes.h: the only button the lock acts on.
+const BTN_LEFT: u32 = 0x110;
+
 /// A lock surface the compositor configured, and the size it asked for.
 pub struct ConfiguredSurface {
     pub surface: WlSurface,
@@ -92,6 +98,15 @@ pub struct LockClient {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     pointer: Option<wayland_client::protocol::wl_pointer::WlPointer>,
+    /// The seat's touch device, acquired when advertised like the pointer.
+    touch: Option<wayland_client::protocol::wl_touch::WlTouch>,
+    /// Where the pointer is over a lock surface: the surface and its position in logical pixels.
+    /// The lock paints at scale 1, so these are the frame's pixels.
+    pointer_at: Option<(ObjectId, f64, f64)>,
+    /// The on-screen keyboard: hidden until its button is pressed.
+    pub(crate) keyboard: Osk,
+    /// The held on-screen Backspace, which repeats until its release.
+    repeat: Repeat,
     pub lock: Option<ExtSessionLockV1>,
     /// Lock surfaces created but not yet configured.
     pending: Vec<(WlSurface, ExtSessionLockSurfaceV1, WlOutput)>,
@@ -149,6 +164,10 @@ impl LockClient {
             compositor: None,
             shm: None,
             pointer: None,
+            touch: None,
+            pointer_at: None,
+            keyboard: Osk::new(),
+            repeat: Repeat::default(),
             lock: None,
             pending: Vec::new(),
             outputs: Vec::new(),
@@ -734,6 +753,7 @@ where
         client.poll_outcome();
         client.tick_clock();
         client.advance_saver(Instant::now());
+        client.tick_repeat(Instant::now());
         if client.dirty && !client.configured.is_empty() {
             client.dirty = false;
             client.repaint(&queue.handle());
@@ -797,6 +817,14 @@ impl Dispatch<WlSeat, ()> for LockClient {
             CapabilityChange::Release => state.release_keyboard(),
             CapabilityChange::Keep => {}
         }
+        match capability_change(
+            capabilities.contains(wayland_client::protocol::wl_seat::Capability::Touch),
+            state.touch.is_some(),
+        ) {
+            CapabilityChange::Acquire => state.touch = Some(seat.get_touch(qh, ())),
+            CapabilityChange::Release => state.release_touch(),
+            CapabilityChange::Keep => {}
+        }
     }
 }
 
@@ -856,7 +884,7 @@ impl Dispatch<wayland_client::protocol::wl_pointer::WlPointer, ()> for LockClien
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        use wayland_client::protocol::wl_pointer::Event;
+        use wayland_client::protocol::wl_pointer::{ButtonState, Event};
         // Only the pointer the lock holds may wake the saver. A released pointer can still deliver
         // events on a seat older than version 3, which has no release request to stop them.
         if !state
@@ -866,11 +894,80 @@ impl Dispatch<wayland_client::protocol::wl_pointer::WlPointer, ()> for LockClien
         {
             return;
         }
-        if matches!(
-            event,
-            Event::Motion { .. } | Event::Button { .. } | Event::Axis { .. }
-        ) {
-            state.activity(Instant::now());
+        match event {
+            Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => state.pointer_at = Some((surface.id(), surface_x, surface_y)),
+            Event::Leave { .. } => state.pointer_at = None,
+            Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.activity(Instant::now());
+                if let Some(at) = state.pointer_at.as_mut() {
+                    at.1 = surface_x;
+                    at.2 = surface_y;
+                }
+            }
+            Event::Button {
+                button,
+                state: button_state,
+                ..
+            } => {
+                // The press that wakes the saver is consumed, as the keyboard's first press is: it
+                // must not also press a key or the button under it.
+                let woke = state.activity(Instant::now());
+                match button_state {
+                    WEnum::Value(ButtonState::Pressed) if button == BTN_LEFT && !woke => {
+                        if let Some((surface, x, y)) = state.pointer_at.clone() {
+                            state.press_at(&surface, x, y);
+                        }
+                    }
+                    WEnum::Value(ButtonState::Released) if button == BTN_LEFT => {
+                        state.release_press();
+                    }
+                    _ => {}
+                }
+            }
+            Event::Axis { .. } => {
+                state.activity(Instant::now());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wayland_client::protocol::wl_touch::WlTouch, ()> for LockClient {
+    fn event(
+        state: &mut Self,
+        touch: &wayland_client::protocol::wl_touch::WlTouch,
+        event: wayland_client::protocol::wl_touch::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_client::protocol::wl_touch::Event;
+        // Only the touch device the lock holds may act, as for the pointer.
+        if !state
+            .touch
+            .as_ref()
+            .is_some_and(|held| held.id() == touch.id())
+        {
+            return;
+        }
+        // The first touch point acts as the left button. The down that wakes the saver is consumed.
+        match event {
+            Event::Down { surface, x, y, .. } => {
+                if !state.activity(Instant::now()) {
+                    state.press_at(&surface.id(), x, y);
+                }
+            }
+            Event::Up { .. } | Event::Cancel => state.release_press(),
+            _ => {}
         }
     }
 }
@@ -945,10 +1042,16 @@ impl LockClient {
     }
 
     fn wait_duration(&self, now: Instant) -> Option<Duration> {
-        [wait_for(self.outcomes.is_some()), self.saver_wait(now)]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            wait_for(self.outcomes.is_some()),
+            self.saver_wait(now),
+            self.repeat
+                .next_at()
+                .map(|at| at.saturating_duration_since(now)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Releases the keyboard the seat withdrew. The password typed so far stays in the lock state.
@@ -972,6 +1075,66 @@ impl LockClient {
             && pointer.version() >= 3
         {
             pointer.release();
+        }
+    }
+
+    /// Releases the touch device the seat withdrew, with the same protocol release as the pointer.
+    fn release_touch(&mut self) {
+        if let Some(touch) = self.touch.take()
+            && touch.version() >= 3
+        {
+            touch.release();
+        }
+    }
+
+    /// A press at `(x, y)` on `surface`, in logical pixels: the control under it acts. Submit logs
+    /// in, the keyboard button opens or closes the keyboard, and a key types. Nothing else on the
+    /// lock takes a press.
+    fn press_at(&mut self, surface: &ObjectId, x: f64, y: f64) {
+        let Some(configured) = self
+            .configured
+            .iter()
+            .find(|configured| configured.surface.id() == *surface)
+        else {
+            return;
+        };
+        let hit = document::hit_test(&self.keyboard, configured.width, configured.height, x, y);
+        match hit {
+            Some(Hit::Submit) => self.apply_key(crate::state::Key::Enter),
+            Some(Hit::KeyboardButton) => {
+                self.keyboard.toggle();
+                self.dirty = true;
+            }
+            Some(Hit::Key(action)) => self.press_key(action),
+            None => {}
+        }
+    }
+
+    /// Applies one on-screen key. The keyboard's state decides what it means; the result goes through
+    /// the same path as a physical key. A Backspace starts its repeat.
+    fn press_key(&mut self, action: crate::osk::Action) {
+        if Repeat::repeats(action) {
+            self.repeat.start(Instant::now());
+        }
+        self.dirty = true;
+        let key = match self.keyboard.press(action) {
+            crate::osk::Effect::None => return,
+            crate::osk::Effect::Char(c) => crate::state::Key::Char(c),
+            crate::osk::Effect::Backspace => crate::state::Key::Backspace,
+            crate::osk::Effect::Enter => crate::state::Key::Enter,
+        };
+        self.apply_key(key);
+    }
+
+    /// Ends a press: stops any on-screen key repeat.
+    fn release_press(&mut self) {
+        self.repeat.stop();
+    }
+
+    /// Applies the Backspace presses a held on-screen key has earned since the last loop turn.
+    fn tick_repeat(&mut self, now: Instant) {
+        for _ in 0..self.repeat.due(now) {
+            self.apply_key(crate::state::Key::Backspace);
         }
     }
 
@@ -1083,6 +1246,7 @@ impl LockClient {
             self.state.status(),
             self.input.caps_lock(),
         );
+        self.view.keyboard = self.keyboard;
         let surfaces = std::mem::take(&mut self.configured);
         for surface in &surfaces {
             if let Err(error) = self.present(surface, qh) {

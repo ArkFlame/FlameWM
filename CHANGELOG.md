@@ -1,4 +1,11 @@
-## Unreleased
+## 0.2.83
+
+- Added: an on-screen keyboard (FlameWM Keyboard), also on the lock and login screens.
+- Fixed: the login arrow button submits, held Backspace repeats, and the password field shows a text cursor.
+- Changed: client titlebar drags release the pointer from the app until the drag ends.
+
+- Changed: when the OpenGL render backend is chosen on X11 but unusable (no GL, software renderer, or a driver failure), flamewm uses CPU and logs one line saying why.
+- Fixed: opening an app from the desktop, Explorer or the Start menu shows the launch icon beside the pointer again in a Wayland session.
 
 ## 0.2.82
 

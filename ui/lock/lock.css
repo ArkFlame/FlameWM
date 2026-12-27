@@ -135,3 +135,25 @@ body.lock-body {
   color: #FFFFFF;
   white-space: nowrap;
 }
+/* Breeze "Virtual Keyboard" button: label beside the keyboard icon. */
+.lock-osk-label {
+  color: #FFFFFF;
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+}
+/* On-screen keyboard panel: dark glass with the same rim as the strips. Key fills come from Rust. */
+.lock-osk-panel {
+  background-color: rgba(0, 0, 0, 0.75);
+  border: 1px solid var(--rim);
+  border-radius: 6px;
+}
+.lock-osk-key {
+  color: #FFFFFF;
+  background-color: rgba(255, 255, 255, 0.14);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  white-space: nowrap;
+}

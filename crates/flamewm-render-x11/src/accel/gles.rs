@@ -184,7 +184,7 @@ impl GpuBlur {
         let renderer = unsafe {
             let raw = (gl.get_string)(GL_RENDERER);
             if raw.is_null() {
-                "unknown OpenGL ES renderer".to_owned()
+                super::classifier::UNKNOWN_RENDERER.to_owned()
             } else {
                 CStr::from_ptr(raw.cast()).to_string_lossy().into_owned()
             }
@@ -211,6 +211,20 @@ impl GpuBlur {
             context,
             surface,
         };
+        // The context is requested as GLES 2 (`EGL_CONTEXT_CLIENT_VERSION` 2). A driver that reports
+        // any other API is refused here; `gpu` drops, which releases the context.
+        // SAFETY: the context owned by `gpu` is current on this thread.
+        let version = unsafe {
+            let raw = (gpu.gl.get_string)(GL_VERSION);
+            if raw.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(raw.cast()).to_string_lossy().into_owned()
+            }
+        };
+        if !version.starts_with("OpenGL ES") {
+            return Err(format!("unsupported GL version {version:?}"));
+        }
         // SAFETY: the context owned by `gpu` is current on this thread.
         unsafe { gpu.build()? };
         Ok(gpu)

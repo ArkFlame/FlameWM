@@ -12,6 +12,7 @@ pub mod instance;
 pub mod keys;
 pub mod layout;
 pub mod native_time;
+pub mod osk;
 pub mod pam;
 pub mod power;
 pub mod present;
@@ -46,3 +47,4 @@ pub enum LockMode {
     Lock,
     Greeter,
 }
+pub mod osk_paint;

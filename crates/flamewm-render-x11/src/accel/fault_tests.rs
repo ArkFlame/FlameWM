@@ -1,4 +1,4 @@
-//! Fault-injection coverage for the hardware -> software -> CPU fallback chain. No helper binary is
+//! Fault-injection coverage for the hardware -> CPU fallback decision. No helper binary is
 //! spawned and no GL driver is loaded: the injected seams drive the real tier selection, failure
 //! recording and CPU hand-off instead.
 
@@ -147,21 +147,6 @@ fn an_open_whose_worker_died_fails_the_slot_without_blocking() {
 }
 
 #[test]
-fn gpu_failure_line_names_stage_cause_and_blast_radius() {
-    let line = gpu_failure_line(
-        "hardware",
-        "helper exited with status 1",
-        "works:software-gl,cpu-raster",
-    );
-    assert_eq!(
-        line,
-        "FLAMEWM-GPU-FALLBACK stage=hardware status=fail cause=helper exited with status 1 \
-         blast_radius=works:software-gl,cpu-raster"
-    );
-    assert!(line.contains("status=fail"), "{line}");
-}
-
-#[test]
 fn cpu_default_mode_skips_gl_probe_and_records_once() {
     let _guard = STATUS_LOCK
         .lock()
@@ -193,7 +178,7 @@ fn cpu_default_mode_skips_gl_probe_and_records_once() {
 }
 
 #[test]
-fn missing_helper_binary_falls_through_both_tiers_to_cpu() {
+fn missing_helper_binary_falls_back_to_cpu() {
     let _guard = STATUS_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -204,13 +189,9 @@ fn missing_helper_binary_falls_through_both_tiers_to_cpu() {
         Err("flamewm-gpu-helper not found next to this binary".to_owned())
     };
 
-    // A missing program is an Err at both stages; selection must reach the software tier and then
-    // fail the slot rather than unwind.
+    // A missing program is an Err at the only start; the slot must fail rather than unwind.
     let slot = open_gpu_with(&spawn);
-    assert_eq!(
-        *attempted.borrow(),
-        vec![helper::GpuMode::Hardware, helper::GpuMode::Software]
-    );
+    assert_eq!(*attempted.borrow(), vec![helper::GpuMode::Hardware]);
     assert!(
         matches!(slot, GpuSlot::Failed),
         "a missing helper must leave no usable slot"
@@ -227,7 +208,7 @@ fn missing_helper_binary_falls_through_both_tiers_to_cpu() {
 }
 
 #[test]
-fn helper_exiting_nonzero_at_start_fails_hardware_then_keeps_software_device() {
+fn helper_exiting_nonzero_at_start_falls_back_to_cpu() {
     let _guard = STATUS_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -235,28 +216,49 @@ fn helper_exiting_nonzero_at_start_fails_hardware_then_keeps_software_device() {
     let attempted = RefCell::new(Vec::new());
     let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels + Send>, String> {
         attempted.borrow_mut().push(mode);
-        match mode {
-            helper::GpuMode::Hardware => Err("helper exited with status 1 at start".to_owned()),
-            helper::GpuMode::Software => Ok(Box::new(FakeHelper {
-                device: "llvmpipe (LLVM 17.0.6, 256 bits)",
-                op_error: None,
-            })),
-        }
+        Err("helper exited with status 1 at start".to_owned())
     };
 
     let slot = open_gpu_with(&spawn);
-    assert_eq!(
-        *attempted.borrow(),
-        vec![helper::GpuMode::Hardware, helper::GpuMode::Software]
-    );
-    let GpuSlot::Ready(gpu) = slot else {
-        panic!("the software tier must be kept when it starts");
-    };
-    let device = "llvmpipe (LLVM 17.0.6, 256 bits)";
-    assert_eq!(gpu.device(), device);
+    assert_eq!(*attempted.borrow(), vec![helper::GpuMode::Hardware]);
+    assert!(matches!(slot, GpuSlot::Failed));
     let status = render_backend_status();
-    assert_eq!(status.active, RenderBackend::OpenGl);
-    assert_eq!(status.device.as_deref(), Some(device));
+    assert_eq!(status.active, RenderBackend::Cpu);
+    assert_eq!(status.device, None);
+    assert_eq!(
+        status.fallback,
+        Some(FallbackReason::InitFailed(
+            "helper exited with status 1 at start".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn software_rasteriser_at_hardware_start_is_rejected_and_the_helper_is_dropped() {
+    let _guard = STATUS_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    reset_slot();
+    let attempted = RefCell::new(Vec::new());
+    let device = "llvmpipe (LLVM 17.0.6, 256 bits)";
+    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels + Send>, String> {
+        attempted.borrow_mut().push(mode);
+        Ok(Box::new(FakeHelper {
+            device,
+            op_error: None,
+        }))
+    };
+
+    let slot = open_gpu_with(&spawn);
+    // One start only: no second software child is launched.
+    assert_eq!(*attempted.borrow(), vec![helper::GpuMode::Hardware]);
+    assert!(
+        matches!(slot, GpuSlot::Failed),
+        "a software rasteriser must never become the active device"
+    );
+    let status = render_backend_status();
+    assert_eq!(status.active, RenderBackend::Cpu);
+    assert_eq!(status.device, None);
     assert_eq!(
         status.fallback,
         Some(FallbackReason::SoftwareDevice(device.to_owned()))
@@ -264,7 +266,7 @@ fn helper_exiting_nonzero_at_start_fails_hardware_then_keeps_software_device() {
 }
 
 #[test]
-fn slow_hardware_start_is_retried_once_before_software() {
+fn slow_hardware_start_is_retried_once() {
     let _guard = STATUS_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -280,7 +282,6 @@ fn slow_hardware_start_is_retried_once_before_software() {
                 device: "fake hardware GPU",
                 op_error: None,
             })),
-            (helper::GpuMode::Software, _) => Err("software start must not run".to_owned()),
         }
     };
 
@@ -296,7 +297,7 @@ fn slow_hardware_start_is_retried_once_before_software() {
 }
 
 #[test]
-fn hardware_start_that_times_out_twice_then_falls_to_software() {
+fn hardware_start_that_times_out_twice_falls_back_to_cpu() {
     let _guard = STATUS_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -304,25 +305,21 @@ fn hardware_start_that_times_out_twice_then_falls_to_software() {
     let attempted = RefCell::new(Vec::new());
     let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels + Send>, String> {
         attempted.borrow_mut().push(mode);
-        match mode {
-            helper::GpuMode::Hardware => Err(helper::REPLY_TIMEOUT.to_owned()),
-            helper::GpuMode::Software => Ok(Box::new(FakeHelper {
-                device: "llvmpipe (LLVM 17.0.6, 256 bits)",
-                op_error: None,
-            })),
-        }
+        Err(helper::REPLY_TIMEOUT.to_owned())
     };
 
     let slot = open_gpu_with(&spawn);
     assert_eq!(
         *attempted.borrow(),
-        vec![
-            helper::GpuMode::Hardware,
-            helper::GpuMode::Hardware,
-            helper::GpuMode::Software
-        ]
+        vec![helper::GpuMode::Hardware, helper::GpuMode::Hardware]
     );
-    assert!(matches!(slot, GpuSlot::Ready(_)));
+    assert!(matches!(slot, GpuSlot::Failed));
+    let status = render_backend_status();
+    assert_eq!(status.active, RenderBackend::Cpu);
+    assert_eq!(
+        status.fallback,
+        Some(FallbackReason::InitFailed(helper::REPLY_TIMEOUT.to_owned()))
+    );
 }
 
 #[test]
