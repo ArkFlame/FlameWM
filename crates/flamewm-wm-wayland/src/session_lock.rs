@@ -353,6 +353,9 @@ impl SessionLockHandler for State {
         // launcher on a release after unlock. Release what the seat holds while the previous
         // window is still focused, so the lock client's first `enter` carries clean state.
         self.release_all_pressed_keys();
+        // Held buttons are released the same way, so the previous window's implicit grab and smithay's
+        // pressed-button list end before the lock surface takes focus.
+        self.release_all_pressed_buttons();
         // Lock cancels an open switcher (`cancel_switcher`, which does not repaint by itself): the
         // covered frame must be recomposed so no switcher overlay or stale scanout survives (G28).
         self.request_redraw();
@@ -363,7 +366,7 @@ impl SessionLockHandler for State {
         // computed, and the old owner's cursor image and lock hint are dropped. Runs from the lock
         // protocol request, never inside smithay pointer dispatch.
         self.capture_owner_transition();
-        // A press held across the lock may lose its release to the lock; drop the implicit-grab mirror.
+        // Every held button was released above; this drops the remaining mirror and press grant.
         State::clear_forwarded_buttons();
         // Copies queued before the lock must never be served once the screen is covered.
         drain_pending_copies(&mut self.screencopy_pending, crate::screencopy::fail);
