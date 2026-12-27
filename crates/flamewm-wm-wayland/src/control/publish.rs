@@ -128,7 +128,10 @@ impl Service {
                 }
             }
         }
-        panels_moved |= self.publish_workspaces();
+        // A workspace switch does not move the panels: the task strip reconciles against every live
+        // window, and the shell filters tasks by the active workspace itself. So it does not force the
+        // panels publish (and the window refresh behind it).
+        self.publish_workspaces();
         if panels_moved {
             self.publish_panels();
         } else {
@@ -288,13 +291,12 @@ impl Service {
     /// Without this the pager keeps the snapshot it read at bootstrap: clicking a workspace queues a
     /// switch, the compositor switches, and no client is ever told, so the click looks like a no-op.
     /// `last_index` is `None` because the compositor has no "previous workspace" source of its own.
-    /// Returns whether the snapshot moved (so the caller reconciles the panels once).
-    pub(super) fn publish_workspaces(&self) -> bool {
+    pub(super) fn publish_workspaces(&self) {
         // Every workspace field is derived from the mirror, so a cache that matched this generation
         // needs no occupancy pass (one `Vec` per turn) and no field comparison.
         let generation = self.mirror_generation.get();
         if self.published_workspaces_generation.get() == Some(generation) {
-            return false;
+            return;
         }
         let (revision, count, active_index, occupancy) = {
             let mirror = self.mirror.borrow();
@@ -320,8 +322,19 @@ impl Service {
             });
         if unchanged {
             self.published_workspaces_generation.set(Some(generation));
-            return false;
+            return;
         }
+        // The cache keeps only the fields the comparison reads. Names follow from `count` and are
+        // never compared, so the cache holds none: copying them would allocate one `String` per
+        // workspace a second time on every change. The emitted snapshot still carries them.
+        let cached = WorkspaceSnapshot {
+            revision,
+            count,
+            active_index,
+            last_index: None,
+            names: Vec::new(),
+            occupancy: occupancy.clone(),
+        };
         let snapshot = WorkspaceSnapshot {
             revision,
             count,
@@ -330,14 +343,9 @@ impl Service {
             names: (1..=count).map(|index| index.to_string()).collect(),
             occupancy,
         };
-        // Move the previous snapshot out instead of deep-cloning it: it is only needed to
-        // restore the cache when a signal fails.
-        let before = {
-            let mut slot = self.published_workspaces.borrow_mut();
-            slot.replace(snapshot.clone())
-        };
-        // Move the snapshot into its signal instead of cloning it a second time: the published
-        // copy above is the only duplicate the comparison needs.
+        // The previous cache entry comes back by move when a signal fails: no deep clone.
+        let before = self.published_workspaces.borrow_mut().replace(cached);
+        // The snapshot moves into its signal; nothing else needs a copy of it.
         let mut sent = true;
         if let Err(error) = self
             .server
@@ -357,9 +365,6 @@ impl Service {
         if sent {
             self.published_workspaces_generation.set(Some(generation));
         }
-        // The task strip shows the active workspace's windows, so it moves with the pager; the
-        // caller reconciles the panels once for this turn.
-        true
     }
 
     /// The taskbar task strip is reconciled from the platform window cache. The X11 runtime refreshes

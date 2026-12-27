@@ -73,6 +73,26 @@ impl Default for SaverConfig {
 pub const DEFAULT_BACKGROUND: [u8; 3] = [0x23, 0x26, 0x29];
 /// Shared product default accent (one owner: `flamewm_api::settings`).
 pub const DEFAULT_ACCENT: &str = flamewm_api::settings::DEFAULT_ACCENT;
+
+/// Parses a `#RRGGBB` colour; `None` for any other form.
+#[must_use]
+pub fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let packed = u32::from_str_radix(hex, 16).ok()?;
+    Some([(packed >> 16) as u8, (packed >> 8) as u8, packed as u8])
+}
+
+/// The accent as RGB: the `accent` setting, or the shared default when it is not `#RRGGBB`.
+#[must_use]
+pub fn accent_rgb(settings: &LockSettings) -> [u8; 3] {
+    // `DEFAULT_ACCENT` is a constant `#RRGGBB`, so the fallback always parses.
+    parse_hex_rgb(&settings.accent)
+        .or_else(|| parse_hex_rgb(DEFAULT_ACCENT))
+        .unwrap_or_default()
+}
 pub const DEFAULT_FONT_FAMILY: &str = "Noto Sans";
 
 impl Default for LockSettings {

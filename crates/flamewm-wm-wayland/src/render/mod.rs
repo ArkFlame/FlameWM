@@ -1602,9 +1602,10 @@ fn scene_elements_with(
     use crate::scene::SceneItem;
 
     let scale = target.map_or_else(|| state.output_scale(), |(_, _, scale)| scale);
-    // Docks and window backdrops sample the primary-only dock pipeline, so only the primary's scene
-    // reads them. Titlebars and popup tiles sample their own output's desktop capture (see
-    // `Decorations::desktops`), so every output's scene reads those.
+    // The Dock strip samples the primary-only Dock pipeline, so only the primary's scene reads it.
+    // Window backdrops are cut from the layout-space dock capture at the primary's scale and drawn
+    // at each output's own scale, so every output's scene reads them. Titlebars and popup tiles
+    // sample their own output's desktop capture (see `Decorations::desktops`).
     let sampled_backdrops = target.is_none();
     let mut hovered_button = None;
     // Physical area this output shows. A managed window whose whole frame misses it (another
@@ -1614,6 +1615,14 @@ fn scene_elements_with(
         target.map_or_else(|| state.output_rect(), |(_, rect, _)| rect),
         scale,
     );
+    // A capture (dock, window or occluder scene) is laid out in layout space and must hold the
+    // windows beneath a backdrop wherever they sit, including on another output. The primary's
+    // frame keeps `visible`.
+    let admitted = if target.is_none() && capture {
+        client_backdrop_rect(state.move_bounds(), scale)
+    } else {
+        visible
+    };
     let output = target.map_or(&state.output, |(output, _, _)| output);
     // The capture this scene's translucent tiles sample: named by its output, absent while capturing
     // (a capture never samples a capture).
@@ -1887,7 +1896,7 @@ fn scene_elements_with(
                         // `frame_rect` is exactly `client_backdrop_rect(frame, scale)`: reuse it instead
                         // of letting `frame_reaches_output` recompute the same mapping.
                         let frame_model = physical_rect(frame_rect);
-                        if !frame_rect.overlaps(visible)
+                        if !frame_rect.overlaps(admitted)
                             || occluders
                                 .iter()
                                 .any(|outer| physical_rect(*outer).covers(frame_model))
@@ -1895,7 +1904,6 @@ fn scene_elements_with(
                             return;
                         }
                         let window_backdrop = !capture
-                            && sampled_backdrops
                             && window_needs_backdrop(
                                 true,
                                 false,

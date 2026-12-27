@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use flamewm_api::settings_groups::{DEFAULT_SURFACE_COLOR, DEFAULT_SURFACE_OPACITY};
 use flamewm_ui_document::{RuntimeImage, UiColor, UiDocumentAccess, UiTemplate, decode_document};
 
 mod pixels;
@@ -19,7 +20,7 @@ use pixels::{avatar_runtime, svg_image};
 use crate::greeter::GreeterModel;
 use crate::layout::{self, LockLayout, Placed, RefRect};
 use crate::power::{POWER_ORDER, PowerView};
-use crate::settings::LockSettings;
+use crate::settings::{LockSettings, accent_rgb, parse_hex_rgb};
 use crate::view::LockView;
 
 const LOCK_ARTIFACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-lock.rwr"));
@@ -30,19 +31,28 @@ const POWER_ICONS: [&[u8]; 4] = [
     include_bytes!("../../../assets/web/breeze/lock/system-shutdown.svg"),
     include_bytes!("../../../assets/web/breeze/lock/system-switch-user.svg"),
 ];
-/// Liquid-glass password field: a translucent white fill and a lighter rim (iOS style).
-const FIELD_GLASS: UiColor = UiColor {
-    r: 255,
-    g: 255,
-    b: 255,
-    a: 46,
-};
-const FIELD_RIM: UiColor = UiColor {
+/// Light rim of the dialog strips and the Other rows: the FlameWM rim at 38%.
+const RIM: UiColor = UiColor {
     r: 255,
     g: 255,
     b: 255,
     a: 97,
 };
+const WHITE: UiColor = UiColor {
+    r: 255,
+    g: 255,
+    b: 255,
+    a: 255,
+};
+/// Breeze's placeholder is the text colour at half strength.
+const PLACEHOLDER: UiColor = UiColor {
+    r: 255,
+    g: 255,
+    b: 255,
+    a: 128,
+};
+/// Shown in the empty password field, as Breeze does.
+const PLACEHOLDER_TEXT: &str = "Password";
 /// The error state keeps the glass but tints it red.
 const FIELD_FAILED_GLASS: UiColor = UiColor {
     r: 255,
@@ -57,16 +67,60 @@ const FIELD_FAILED_RIM: UiColor = UiColor {
     a: 140,
 };
 
+/// The FlameWM surface: the default `surfaceColor` at its default `surfaceOpacity`, the owner in
+/// `flamewm_api::settings_groups`. The password field, the strips and the Other rows take it.
+fn surface() -> UiColor {
+    let [r, g, b] = parse_hex_rgb(DEFAULT_SURFACE_COLOR).unwrap_or([0, 0, 0]);
+    UiColor {
+        r,
+        g,
+        b,
+        a: (u16::from(DEFAULT_SURFACE_OPACITY) * 255 / 100) as u8,
+    }
+}
+
+fn accent_colour(rgb: [u8; 3]) -> UiColor {
+    UiColor {
+        r: rgb[0],
+        g: rgb[1],
+        b: rgb[2],
+        a: 255,
+    }
+}
+
+/// The password field's fill and focus border: the FlameWM surface with the accent border, or
+/// the red-tinted glass when the last attempt failed.
+fn apply_field_colours<V: UiDocumentAccess>(
+    view: &mut V,
+    failed: bool,
+    accent: [u8; 3],
+) -> Result<(), String> {
+    view.background(
+        "lock-field",
+        if failed {
+            FIELD_FAILED_GLASS
+        } else {
+            surface()
+        },
+    )?;
+    view.border(
+        "lock-field",
+        if failed {
+            FIELD_FAILED_RIM
+        } else {
+            accent_colour(accent)
+        },
+    )
+}
+
 /// Reference-canvas font sizes for elements the shared layout does not size.
 const INITIAL_FONT: f64 = 20.0;
-const DOTS_FONT: f64 = 14.0;
-const CHEVRON_FONT: f64 = 16.0;
-const MESSAGE_FONT: f64 = 11.0;
-/// Reference-canvas inset of the masked dots from the field edge.
-const FIELD_INSET: f64 = 10.0;
-/// Reference-canvas gap between the password field and the status message.
-const MESSAGE_GAP: f64 = 8.0;
-const MESSAGE_H: f64 = 14.0;
+/// The submit chevron: Breeze's go-next glyph at its icon size.
+const CHEVRON_FONT: f64 = 18.0;
+/// Reference-canvas inset of the text from the field edge: Breeze's `leftPadding`.
+const FIELD_INSET: f64 = 7.0;
+/// Reference-canvas height of one input text line (the 11 pt Noto Sans line box).
+const INPUT_LINE_H: f64 = 20.0;
 /// Opacity kept by a disabled power icon (the 38% dim).
 const DISABLED_OPACITY: f64 = 0.38;
 const CONFIRM_PROMPT: &str = "Are you sure?";
@@ -145,18 +199,6 @@ pub fn apply_document<V: UiDocumentAccess>(
 
     let field = layout.password.rect;
     let inset = FIELD_INSET * s;
-    // The lower edge: a darker node one reference px below the glass, drawn under it.
-    place(
-        view,
-        "lock-field-shade",
-        Placed {
-            rect: RefRect {
-                y: field.y + s,
-                ..field
-            },
-            font_px: 0,
-        },
-    )?;
     place(view, "lock-field", layout.password)?;
     place(
         view,
@@ -168,7 +210,7 @@ pub fn apply_document<V: UiDocumentAccess>(
                 w: field.w - 2.0 * inset,
                 h: field.h,
             },
-            font_px: scaled(DOTS_FONT, s),
+            font_px: scaled(layout::INPUT_FONT, s),
         },
     )?;
     place(
@@ -177,9 +219,9 @@ pub fn apply_document<V: UiDocumentAccess>(
         Placed {
             rect: RefRect {
                 x: field.x + inset,
-                y: field.y + field.h * 0.25,
+                y: field.y + (field.h - INPUT_LINE_H * s) / 2.0,
                 w: (1.5 * s).max(1.0),
-                h: field.h * 0.5,
+                h: INPUT_LINE_H * s,
             },
             font_px: 0,
         },
@@ -194,21 +236,9 @@ pub fn apply_document<V: UiDocumentAccess>(
             font_px: scaled(CHEVRON_FONT, s),
         },
     )?;
-    let message = RefRect {
-        x: field.x,
-        y: field.y + field.h + MESSAGE_GAP * s,
-        w: field.w,
-        h: MESSAGE_H * s,
-    };
+    // The status line sits above the password row, where Breeze's notification label does.
     for id in ["lock-message", "lock-power-message"] {
-        place(
-            view,
-            id,
-            Placed {
-                rect: message,
-                font_px: scaled(MESSAGE_FONT, s),
-            },
-        )?;
+        place(view, id, layout.message)?;
     }
 
     for (index, button) in POWER_ORDER.iter().enumerate() {
@@ -251,6 +281,20 @@ pub fn apply_document<V: UiDocumentAccess>(
     view.text("lock-confirm-cancel", "Cancel".to_string())?;
     view.text("lock-other-logout", "Log out".to_string())?;
     view.text("lock-other-cancel", "Cancel".to_string())?;
+
+    // The FlameWM surface and rim take the dialog containers. The accent fills the two primary
+    // buttons (submit and confirm), with white glyph and text on them.
+    let accent = accent_colour(accent_rgb(settings));
+    for id in ["lock-confirm", "lock-other"] {
+        view.background(id, surface())?;
+        view.border(id, RIM)?;
+    }
+    for id in ["lock-submit", "lock-confirm-ok"] {
+        view.background(id, accent)?;
+    }
+    for id in ["lock-submit-glyph", "lock-confirm-ok"] {
+        view.foreground(id, WHITE)?;
+    }
     Ok(())
 }
 
@@ -267,7 +311,7 @@ pub fn apply_greeter<V: UiDocumentAccess>(
     view.text("lock-user-name", user.to_string())?;
     view.text("lock-session-prev", "\u{2039}".to_string())?;
     view.text("lock-session-next", "\u{203A}".to_string())?;
-    view.text("lock-session-name", session.to_string())?;
+    view.text("lock-session-name", format!("Desktop Session: {session}"))?;
     Ok(())
 }
 
@@ -455,7 +499,7 @@ pub fn set_background_shared<V: UiDocumentAccess>(
 
 /// Every lock UI node except the root and the background. Hidden nodes are neither drawn
 /// nor hit-testable, so the Ribbons screensaver shows no widget and takes no click.
-const LOCK_UI_IDS: [&str; 29] = [
+const LOCK_UI_IDS: [&str; 34] = [
     "lock-avatar",
     "lock-avatar-initial",
     "lock-caret",
@@ -467,7 +511,6 @@ const LOCK_UI_IDS: [&str; 29] = [
     "lock-date",
     "lock-dots",
     "lock-field",
-    "lock-field-shade",
     "lock-footer",
     "lock-message",
     "lock-other",
@@ -484,6 +527,12 @@ const LOCK_UI_IDS: [&str; 29] = [
     "lock-power-message",
     "lock-submit",
     "lock-submit-glyph",
+    "lock-session-name",
+    "lock-session-next",
+    "lock-session-prev",
+    "lock-user-name",
+    "lock-user-next",
+    "lock-user-prev",
     "lock-username",
 ];
 
@@ -505,23 +554,14 @@ pub fn apply_view<V: UiDocumentAccess>(view: &mut V, lock: &LockView) -> Result<
     view.text("lock-avatar-initial", String::new())?;
     view.text("lock-username", lock.username.clone())?;
     view.visible("lock-username", lock.show_username)?;
-    view.background(
-        "lock-field",
-        if lock.failed {
-            FIELD_FAILED_GLASS
-        } else {
-            FIELD_GLASS
-        },
-    )?;
-    view.border(
-        "lock-field",
-        if lock.failed {
-            FIELD_FAILED_RIM
-        } else {
-            FIELD_RIM
-        },
-    )?;
-    view.text("lock-dots", lock.mask.clone())?;
+    apply_field_colours(view, lock.failed, lock.accent)?;
+    if lock.mask.is_empty() {
+        view.foreground("lock-dots", PLACEHOLDER)?;
+        view.text("lock-dots", PLACEHOLDER_TEXT.to_string())?;
+    } else {
+        view.foreground("lock-dots", WHITE)?;
+        view.text("lock-dots", lock.mask.clone())?;
+    }
     view.visible("lock-caret", lock.mask.is_empty())?;
     view.text("lock-message", lock.status.to_string())?;
     Ok(())
@@ -595,6 +635,7 @@ mod tests {
         images: HashMap<String, (u32, u32)>,
         fills: HashMap<String, UiColor>,
         rims: HashMap<String, UiColor>,
+        foregrounds: HashMap<String, UiColor>,
     }
 
     impl UiDocumentAccess for Recorder {
@@ -633,7 +674,8 @@ mod tests {
             self.rims.insert(id.to_string(), color);
             Ok(())
         }
-        fn foreground(&mut self, _: &str, _: UiColor) -> Result<(), String> {
+        fn foreground(&mut self, id: &str, color: UiColor) -> Result<(), String> {
+            self.foregrounds.insert(id.to_string(), color);
             Ok(())
         }
         fn background_clear(&mut self, _: &str) -> Result<(), String> {
@@ -736,12 +778,32 @@ mod tests {
             recorder.text["lock-avatar-initial"], "",
             "avatar shows no letter"
         );
-        assert_eq!(recorder.text["lock-dots"], "");
+        assert_eq!(recorder.text["lock-dots"], "Password", "Breeze placeholder");
+        assert_eq!(recorder.foregrounds["lock-dots"], PLACEHOLDER);
         assert_eq!(recorder.text["lock-message"], "");
         assert!(recorder.visible["lock-date"] && recorder.visible["lock-username"]);
         assert!(
             recorder.visible["lock-caret"],
             "caret shows while the field is empty"
+        );
+        // Default accent #D32F2F sets the focus border; the surface is #000000 at 75% (191/255).
+        assert_eq!(
+            recorder.rims["lock-field"],
+            UiColor {
+                r: 0xD3,
+                g: 0x2F,
+                b: 0x2F,
+                a: 255
+            }
+        );
+        assert_eq!(
+            recorder.fills["lock-field"],
+            UiColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 191
+            }
         );
     }
 
@@ -767,6 +829,10 @@ mod tests {
         assert_eq!(recorder.fills["lock-field"].r, 255);
         assert!(recorder.fills["lock-field"].g < 128 && recorder.rims["lock-field"].g < 128);
         assert_eq!(recorder.text["lock-dots"], "\u{2022}\u{2022}\u{2022}");
+        assert_eq!(
+            recorder.foregrounds["lock-dots"], WHITE,
+            "typed dots are white"
+        );
         assert!(
             !recorder.visible["lock-caret"],
             "caret hides once dots are shown"

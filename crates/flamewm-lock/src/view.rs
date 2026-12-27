@@ -19,6 +19,8 @@ pub struct LockView {
     pub status: &'static str,
     /// The last attempt failed: the password field takes the red-tinted glass.
     pub failed: bool,
+    /// The accent (`accent` setting): the focus border and the submit button.
+    pub accent: [u8; 3],
 }
 
 impl LockView {
@@ -57,6 +59,7 @@ impl LockView {
                 status.text()
             },
             failed: status == Status::Failed,
+            accent: crate::settings::accent_rgb(settings),
         }
     }
 }

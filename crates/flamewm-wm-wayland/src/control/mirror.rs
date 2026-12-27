@@ -214,12 +214,39 @@ pub(super) fn invalidate_mirror_generation(generation: &Cell<u64>, pending: &Cel
     pending.set(true);
 }
 
+/// The title and app id of window `id`. The matching `previous` snapshot gives its strings up by
+/// move when the live metadata still equals them, so an unchanged name costs no allocation; only a
+/// changed or new name is read from the compositor.
+fn window_names(
+    state: &State,
+    x11: &HashMap<WindowId, usize>,
+    id: WindowId,
+    previous: Option<&mut WindowSnapshot>,
+) -> (String, DesktopAppId) {
+    if let Some(previous) = previous.filter(|old| {
+        old.reference.id == id
+            && toplevel_metadata_matches(state, x11, id, &old.title, old.app_id.as_str())
+    }) {
+        return (
+            std::mem::take(&mut previous.title),
+            std::mem::take(&mut previous.app_id),
+        );
+    }
+    let (title, app_id) = toplevel_metadata(state, x11, id);
+    (title, DesktopAppId::new(app_id))
+}
+
 /// Reads the compositor state into the engine's mirror.
 ///
 /// `workspace_revision` is passed in (not derived) so the engine can advance it when the topology
 /// changes; deriving it here would make the value depend on the observation
-/// point instead of the change.
-pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
+/// point instead of the change. `recycled` is the previous window list, handed over by value so
+/// unchanged titles and app ids move into the new snapshots instead of being read again.
+pub(super) fn build_mirror(
+    state: &State,
+    workspace_revision: u64,
+    mut recycled: Vec<WindowSnapshot>,
+) -> Mirror {
     let outputs = display_outputs(state);
     let work_areas = display_work_areas(state, &outputs);
     let focused = state.focused;
@@ -228,8 +255,10 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
         .model
         .managed()
         .iter()
-        .map(|window| {
-            let (title, app_id) = toplevel_metadata(state, &x11, window.id);
+        .enumerate()
+        .map(|(index, window)| {
+            // Managed order is stable between rebuilds, so the same index usually holds this window.
+            let (title, app_id) = window_names(state, &x11, window.id, recycled.get_mut(index));
             let window_state = window_state_of(window.minimized, window.mode);
             WindowSnapshot {
                 reference: WindowRef {
@@ -237,7 +266,7 @@ pub(super) fn build_mirror(state: &State, workspace_revision: u64) -> Mirror {
                     generation: 1,
                 },
                 title,
-                app_id: DesktopAppId::new(app_id),
+                app_id,
                 outer_geometry: to_api_rect(window.frame()),
                 restore_geometry: to_api_rect(window.restore),
                 state: window_state,
@@ -293,7 +322,7 @@ fn output_levels(state: &State, outputs: &[OutputSnapshot]) -> Vec<OutputBrightn
 const WORKSPACE_COUNT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl Service {
-    /// Refreshes the mirror from `state` and reports whether it changed.
+    /// Refreshes the mirror from `state` and reports whether it was rebuilt (and so may have changed).
     ///
     /// The workspace revision advances here, in the same place the visible workspace and the
     /// topology are observed: a switch, a count change, or a plan that moves windows between
@@ -320,9 +349,12 @@ impl Service {
         if plan != MirrorPlan::Rebuild {
             return false;
         }
+        // The previous window list moves into the rebuild, so unchanged titles and app ids keep their
+        // allocations. The list is empty until the rebuilt mirror is stored below.
+        let recycled = std::mem::take(&mut self.mirror.borrow_mut().windows);
         // Compare the two workspace fields the revision tracks without cloning every window
         // snapshot, and patch the revision into the one built mirror instead of building twice.
-        let mut next = build_mirror(state, self.workspace_revision.get());
+        let mut next = build_mirror(state, self.workspace_revision.get(), recycled);
         {
             let previous = self.mirror.borrow();
             next.display_revision = if previous.outputs == next.outputs
@@ -343,12 +375,13 @@ impl Service {
         };
         self.workspace_revision.set(revision);
         next.workspace_revision = revision;
-        let changed = *self.mirror.borrow() != next;
-        if changed {
-            *self.mirror.borrow_mut() = next;
-            invalidate_mirror_generation(&self.mirror_generation, &self.publish_pending);
-        }
-        changed
+        // The cheap comparison above already found a difference. The field-by-field compare that
+        // used to follow cannot see the old windows now (they moved into `next`), so the rebuilt
+        // mirror is stored and the generation advances. The publish side compares the bus view itself
+        // and emits nothing when it is identical.
+        *self.mirror.borrow_mut() = next;
+        invalidate_mirror_generation(&self.mirror_generation, &self.publish_pending);
+        true
     }
 
     /// Arms one timer for the next Night Shift boundary. An idle Wayland loop has no timer of its

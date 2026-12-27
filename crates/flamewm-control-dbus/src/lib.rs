@@ -902,6 +902,12 @@ impl ControlClient {
         append_wire_values(&mut message, std::mem::take(&mut call.args))?;
         self.pump
             .send(message)
+            .map_err(control_error_from_transport)?;
+        // libdbus only queues a send; the bytes leave on a read/write pass. This connection is not
+        // registered with any reactor, so nothing else would write them: one bounded pass here
+        // delivers the message now. A broken socket is reported as a refused send.
+        self.pump
+            .flush_outgoing(Duration::ZERO)
             .map(|_| ())
             .map_err(control_error_from_transport)
     }

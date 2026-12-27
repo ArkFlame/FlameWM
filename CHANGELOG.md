@@ -1,5 +1,12 @@
 ## Unreleased
 
+## 0.2.81
+
+- Changed: the lock screen and login screen follow the SDDM Breeze layout.
+- Changed: workspace switching does less work.
+- Fixed: windows on a second monitor get their blurred backdrop at the right scale.
+- Fixed: a new desktop selection rectangle shows as soon as the drag starts.
+
 ## 0.2.80
 
 - Added: FlameDM, an optional login screen built on greetd that looks like the lock screen. It is off until you run `sudo flamedm-switch enable`. Wayland only; new, so keep your current login screen as the fallback.

@@ -79,7 +79,7 @@ impl Service {
             Some(publisher) => server.with_resource_status(publisher),
             None => server,
         };
-        let mirror = Rc::new(RefCell::new(build_mirror(state, 1)));
+        let mirror = Rc::new(RefCell::new(build_mirror(state, 1, Vec::new())));
         let commands = Rc::new(RefCell::new(Vec::new()));
         let catalog = match flamewm_applications::ApplicationCatalog::discover() {
             Ok(catalog) => Some(catalog),
@@ -536,6 +536,7 @@ impl Service {
             busy = true;
             let output = crate::marquee::layout_rect(state);
             let desktop = crate::marquee::desktop_origin(state);
+            let was_shown = state.desktop_marquee.is_visible();
             let damage = match change {
                 Some(marquee) => {
                     let rect = crate::model::Rect {
@@ -552,8 +553,11 @@ impl Service {
             // outline scopes the paint to each changed outline piece; an unknown one (first frame,
             // output or desktop-origin change) keeps the whole-ring cursor repaint. The band lives in
             // the cursor slice, so no `mirror_dirty` is owed: it is not part of the shell snapshot.
+            // A band that was hidden has no cached slice, and the cursor-only paint cannot place one
+            // (`RingPlan::Full`): the first show of a drag needs a full scene build.
             match marquee_repaint(damage) {
                 MarqueeRepaint::None => {}
+                MarqueeRepaint::Cursor if !was_shown => state.request_paint(),
                 MarqueeRepaint::Cursor => state.request_cursor_paint(),
                 MarqueeRepaint::Scoped(pieces) => state.request_paint_in_rects(&pieces),
             }

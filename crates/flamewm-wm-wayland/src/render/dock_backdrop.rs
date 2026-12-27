@@ -106,6 +106,41 @@ pub(super) fn window_needs_backdrop(
     visible && !covered && material.needs_backdrop() && !flat
 }
 
+thread_local! {
+    /// The gate each window last reported, so [`log_window_gate`] prints only on a change.
+    static WINDOW_GATE_LOG: RefCell<HashMap<WindowId, &'static str>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Diagnostic: one line when a window's backdrop gate changes, naming the output its centre is on,
+/// its layout rect, its physical region at the primary scale, and the gate that decided it
+/// (`site` = a backdrop site was built). Silent while the gate is unchanged, so never per frame.
+fn log_window_gate(state: &State, id: WindowId, rect: Rect, gate: &'static str) {
+    let changed = WINDOW_GATE_LOG.with_borrow_mut(|last| last.insert(id, gate) != Some(gate));
+    if !changed {
+        return;
+    }
+    let (cx, cy) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+    let output = state
+        .layout_outputs
+        .iter()
+        .zip(state.pointer_layout.iter())
+        .find(|(_, r)| cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h)
+        .map_or("none", |(name, _)| name.as_str());
+    let region = client_backdrop_rect(rect, state.output_scale());
+    flamewm_api::diag_eprintln!(
+        "flamewm-wayland: backdrop window={id} output={output} rect={},{} {}x{} region={},{} {}x{} gate={gate}",
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        region.loc.x,
+        region.loc.y,
+        region.size.w,
+        region.size.h
+    );
+}
+
 /// What a scene item above a window can contribute to covering it, judged from its bounds alone.
 #[derive(Clone, Copy)]
 pub(super) enum OccluderBound {
@@ -1120,7 +1155,9 @@ pub(crate) fn refresh_dock_backdrops(
     }
     if !glass_flat() {
         let scale = state.output_scale();
-        let visible = client_backdrop_rect(state.output_rect(), scale);
+        // Layout-wide: the capture is laid out in layout space at the primary's scale, so a window on
+        // any output gets its backing. Its own output draws it at that output's scale.
+        let visible = client_backdrop_rect(state.move_bounds(), scale);
         let mut managed_positions =
             MANAGED_POSITIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         let mut positions_built = false;
@@ -1134,13 +1171,17 @@ pub(crate) fn refresh_dock_backdrops(
                 opacity: managed.material.0,
                 blur: managed.material.1,
             };
-            if !window_needs_backdrop(
-                client_backdrop_rect(managed.rect, scale).overlaps(visible),
-                false,
-                material,
-                false,
-            ) || state.window_wl_surface(id).is_none()
-            {
+            let reaches = client_backdrop_rect(managed.rect, scale).overlaps(visible);
+            let needs = window_needs_backdrop(reaches, false, material, false);
+            if !needs || state.window_wl_surface(id).is_none() {
+                let gate = if !reaches {
+                    "off-layout"
+                } else if !needs {
+                    "no-material"
+                } else {
+                    "no-surface"
+                };
+                log_window_gate(state, id, managed.rect, gate);
                 continue;
             }
             if !positions_built {
@@ -1153,6 +1194,7 @@ pub(crate) fn refresh_dock_backdrops(
                 positions_built = true;
             }
             let Some(index) = managed_positions.get(&id).copied() else {
+                log_window_gate(state, id, managed.rect, "no-position");
                 continue;
             };
             let client = client_backdrop_rect(managed.rect, scale);
@@ -1181,9 +1223,11 @@ pub(crate) fn refresh_dock_backdrops(
                     .iter()
                     .any(|outer| super::physical_rect(*outer).covers(client_rect))
                 {
+                    log_window_gate(state, id, managed.rect, "occluded");
                     continue;
                 }
             }
+            log_window_gate(state, id, managed.rect, "site");
             let rect = managed.rect;
             let rect = (rect.x, rect.y, rect.w, rect.h);
             // Resolve the four corner radii once: the key needs their maximum and the capture
@@ -1419,6 +1463,9 @@ impl Decorations {
                 .map(|radius| super::physical_radius(radius, scale)),
         };
         let origin = physical_point(rect.0, rect.1, scale);
+        // The texels were captured at the primary's scale, whichever output draws them. Sampling
+        // them at the drawing output's scale shrank or stretched the blur on a secondary.
+        let capture_scale = f64::from(backing.key.scale_milli) / 1000.0;
         let inner = MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             Point::from((f64::from(origin.x), f64::from(origin.y))),
@@ -1428,7 +1475,7 @@ impl Decorations {
                 (0, 0),
                 w,
                 h,
-                scale,
+                capture_scale,
                 DESKTOP_SCALE,
             )),
             Some(Size::from((w as i32, h as i32))),

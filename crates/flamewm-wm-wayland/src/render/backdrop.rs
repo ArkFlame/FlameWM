@@ -1290,6 +1290,7 @@ fn pending_for(name: &str) -> bool {
 
 /// Whether a capture drew the scene `stamp` describes now: the same surfaces at the same rects and
 /// commits, in the same order. A moved, committed, added or removed surface makes the capture stale.
+#[cfg(test)]
 fn stamp_describes(recorded: &[StampEntry], stamp: &[DesktopStampEntry]) -> bool {
     recorded.len() == stamp.len()
         && recorded
@@ -2172,21 +2173,13 @@ fn refresh_capture(
         cancel_pending_capture(name);
         return Ok(());
     }
-    // A capture is already in flight for this output. The stale desktop stays on screen until it lands,
-    // unless the scene has moved on since that capture drew: its result would install out of date and
-    // cost one more full cycle, so it is superseded now by a capture of this frame's scene.
+    // A capture is already in flight for this output. It is never restarted here: a burst of scene
+    // changes (workspace switches) would otherwise render the whole scene synchronously on every
+    // frame. The previous desktop stays on screen; the in-flight result installs when its fence
+    // and blur finish, and that install requests a redraw. The next frame then captures the scene
+    // as it stands, once, if it still differs.
     if pending_for(name) {
-        let current = DESKTOP_STAMP.with_borrow(|stamp| {
-            PENDING_CAPTURE.with_borrow(|slots| {
-                slots.iter().all(|slot| {
-                    slot.meta().name != name || stamp_describes(&slot.meta().commits, stamp)
-                })
-            })
-        });
-        if current {
-            return Ok(());
-        }
-        cancel_pending_capture(name);
+        return Ok(());
     }
     if let Err(error) = start_capture(renderer, state, target, dims, blur_percent, &mut clock) {
         defer_failed_desktop_capture(error);

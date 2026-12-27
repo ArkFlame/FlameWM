@@ -1,4 +1,4 @@
-:root { --rim:#ffffff7f; }
+:root { --rim:#ffffff61; }
 body.lock-body {
   margin: 0;
   width: 100%;
@@ -6,7 +6,8 @@ body.lock-body {
   background-color: #232629;
   color: #FFFFFF;
 }
-/* Geometry, fonts and icon pixels are set at runtime from LockLayout (document.rs). */
+/* Geometry, fonts, surface and accent colours are set at runtime from LockLayout and the
+   settings (document.rs). The values here are fallbacks for the first frame only. */
 .lock-root {
   position: absolute;
   left: 0;
@@ -19,8 +20,10 @@ body.lock-body {
   position: absolute;
   box-sizing: border-box;
 }
+/* Breeze: the clock is DemiBold, the date and username sit at the same weight in the reference. */
 .lock-clock {
   color: #FFFFFF;
+  font-weight: 600;
   display: flex;
   justify-content: center;
   align-items: center;
@@ -28,6 +31,7 @@ body.lock-body {
 }
 .lock-date {
   color: #FFFFFF;
+  font-weight: 600;
   display: flex;
   justify-content: center;
   align-items: center;
@@ -40,22 +44,19 @@ body.lock-body {
   justify-content: center;
 }
 .lock-username {
-  color: #F6F8FF;
+  color: #FFFFFF;
+  font-weight: 600;
   display: flex;
   justify-content: center;
   align-items: center;
   white-space: nowrap;
 }
-/* Liquid glass: translucent white over the blurred background, pill-shaped (radius clamps to half height). */
+/* Breeze password field: 2px focus border in the accent, 4px corners, the FlameWM surface inside. */
 .lock-field {
-  background-color: rgba(255, 255, 255, 0.18);
-  border-width: 1px;
-  border-color: var(--rim);
-  border-radius: 999px;
-}
-.lock-field-shade {
-  background-color: rgba(0, 0, 0, 0.18);
-  border-radius: 999px;
+  background-color: rgba(0, 0, 0, 0.75);
+  border-width: 2px;
+  border-color: #D32F2F;
+  border-radius: 4px;
 }
 .lock-dots {
   color: #FFFFFF;
@@ -67,25 +68,21 @@ body.lock-body {
 .lock-caret {
   background-color: #FFFFFF;
 }
-/* Circular glass button with a white chevron, same layering as the field. */
+/* Breeze submit button: a square accent button with a white go-next chevron. */
+.lock-submit {
+  background-color: #D32F2F;
+  border-width: 0;
+  border-radius: 4px;
+}
 .lock-submit-glyph {
   color: #FFFFFF;
   display: flex;
   align-items: center;
   justify-content: center;
 }
-.lock-submit {
-  background-color: rgba(255, 255, 255, 0.18);
-  border-width: 1px;
-  border-color: var(--rim);
-  color: #FFFFFF;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 999px;
-}
+/* Breeze notification line: upright here (the renderer has no italic). */
 .lock-message {
-  color: #E4E9FC;
+  color: #FFFFFF;
   display: flex;
   justify-content: center;
   align-items: center;
@@ -93,30 +90,34 @@ body.lock-body {
 }
 /* FlameGreet selectors: no background or border, so the empty slots draw nothing in lock mode. */
 .lock-select {
-  color: #F6F8FF;
+  color: #FFFFFF;
   display: flex;
   justify-content: center;
   align-items: center;
   white-space: nowrap;
 }
+.lock-select-left {
+  justify-content: flex-start;
+}
 .lock-select-glyph {
-  color: #E4E9FC;
+  color: #FFFFFF;
   opacity: 0.7;
 }
 .lock-power-label {
-  color: #E4E9FC;
+  color: #FFFFFF;
+  font-weight: 600;
   display: flex;
   justify-content: center;
   align-items: center;
   white-space: nowrap;
 }
 .lock-strip {
-  background-color: #2A2E32;
+  background-color: rgba(0, 0, 0, 0.75);
   border: 1px solid var(--rim);
   border-radius: 4px;
 }
 .lock-strip-text {
-  color: #E4E9FC;
+  color: #FFFFFF;
   display: flex;
   align-items: center;
   white-space: nowrap;
@@ -127,10 +128,10 @@ body.lock-body {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 3px;
+  border-radius: 4px;
   white-space: nowrap;
 }
 .lock-footer {
-  color: #E4E9FC;
+  color: #FFFFFF;
   white-space: nowrap;
 }
