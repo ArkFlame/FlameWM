@@ -183,10 +183,37 @@ pub(super) fn in_top_grip(frame: Rect, px: f64, py: f64) -> bool {
     frame.contains(px, py) && py < f64::from(frame.y + RESIZE_GRIP)
 }
 
+/// Edges of a frame-less window's outside resize ring around `rect` that holds `(px, py)`.
+/// `None` inside the client rect (the client owns it) and beyond [`FRAMELESS_RING`].
+pub(super) fn ring_edge_at(rect: Rect, px: f64, py: f64) -> Option<ResizeEdge> {
+    let ring = f64::from(FRAMELESS_RING);
+    let (x0, y0) = (f64::from(rect.x), f64::from(rect.y));
+    let (x1, y1) = (x0 + f64::from(rect.w), y0 + f64::from(rect.h));
+    if px < x0 - ring || px >= x1 + ring || py < y0 - ring || py >= y1 + ring {
+        return None;
+    }
+    let edge = ResizeEdge {
+        left: px < x0,
+        right: px >= x1,
+        top: py < y0,
+        bottom: py >= y1,
+    };
+    edge.any().then_some(edge)
+}
+
 /// Resize edges for a press on `frame`, whose client rect is `rect`: a frame corner square wins
 /// over the client grip band, so a corner drag from the titlebar resizes both axes. The top
 /// handle lives in the titlebar band, so it is read from the frame, not the client rect.
+/// A frame-less window (`frame == rect`) resizes only from its outside ring, never its content.
 pub fn resize_edge_at(frame: Rect, rect: Rect, px: f64, py: f64) -> ResizeEdge {
+    if frame == rect {
+        return ring_edge_at(rect, px, py).unwrap_or(ResizeEdge {
+            left: false,
+            right: false,
+            top: false,
+            bottom: false,
+        });
+    }
     corner_at(frame, px, py).unwrap_or_else(|| {
         let mut edge = ResizeEdge::at(rect, px, py);
         // The band under a titlebar is not a top handle; only the titlebar's own top rows are.

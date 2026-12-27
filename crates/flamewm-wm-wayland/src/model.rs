@@ -38,6 +38,10 @@ pub const RESIZE_EDGE_RB: i32 = 2;
 /// no resize-only borders (`.vendor/breeze-main/kdecoration/breezedecoration.cpp:429-441`), so
 /// the handles stay inside the frame.
 pub const RESIZE_OUTSIDE: i32 = 0;
+/// Outside width of a frame-less window's resize ring (client-side or no-frame windows). Their
+/// resize bands sit wholly outside the client rect, so the client's own controls (a Qt skin's
+/// close button, a scrollbar, a bottom-right grip) never start a resize.
+pub const FRAMELESS_RING: i32 = RESIZE_GRIP;
 /// Logical corner zone length at 100 %: `2 * gridUnit` (`.vendor/kdecoration-master/src/decoration.cpp:215`).
 /// A corner is the side band meeting the top or bottom band; it never spans the titlebar buttons,
 /// and [`Model::hit`] tests the buttons before any corner.
@@ -803,21 +807,31 @@ impl WindowModel {
             if window.workspace != self.current || window.minimized {
                 continue;
             }
+            // A maximized or fullscreen window cannot be resized from its edges, so its frame
+            // corners, handles and client-edge grips are not resize zones: the press falls
+            // through to the client or to whatever lies beneath (#547).
+            let resizable = !matches!(window.mode, Mode::Maximized | Mode::Fullscreen);
+            // A frame-less window (client-side or no titlebar) has no frame band. Its content is
+            // never a resize zone, so the client's own corners, scrollbars and buttons get the
+            // press; resize starts only on the outside ring around the client rect.
+            if !window.decorated() {
+                if window.rect.contains(px, py) {
+                    return Some(Hit::Client(window.id));
+                }
+                if resizable && geometry::ring_edge_at(window.rect, px, py).is_some() {
+                    return Some(Hit::Resize(window.id));
+                }
+                continue;
+            }
             let frame = window.frame();
             if !geometry::handle_reach(frame).contains(px, py) {
                 continue;
             }
             // Titlebar buttons win over every resize zone (KWin tests the titlebar before any border:
             // `.vendor/kdecoration-master/src/decoration.cpp:209-212`).
-            if window.decorated()
-                && let Some(button) = button_at(frame, px, py)
-            {
+            if let Some(button) = button_at(frame, px, py) {
                 return Some(Hit::Button(window.id, button));
             }
-            // A maximized or fullscreen window cannot be resized from its edges, so its frame
-            // corners, handles and client-edge grips are not resize zones: the press falls
-            // through to the client or to whatever lies beneath (#547).
-            let resizable = !matches!(window.mode, Mode::Maximized | Mode::Fullscreen);
             // A frame corner resizes: it wins over the titlebar drag. The reach was just checked,
             // so the corner test does not repeat it.
             if resizable && geometry::corner_at_reached(frame, px, py).is_some() {

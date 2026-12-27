@@ -25,8 +25,8 @@ use std::cell::RefCell;
 use smithay::utils::{Logical, Point};
 
 use crate::model::{
-    BUTTON_GAP, BUTTON_SIZE, CORNER_GRIP, Hit, Managed, Mode, RESIZE_EDGE_RB, RESIZE_GRIP,
-    RESIZE_OUTSIDE, TITLEBAR_HEIGHT, WindowId, WindowModel,
+    BUTTON_GAP, BUTTON_SIZE, CORNER_GRIP, FRAMELESS_RING, Hit, Managed, Mode, RESIZE_EDGE_RB,
+    RESIZE_GRIP, RESIZE_OUTSIDE, TITLEBAR_HEIGHT, WindowId, WindowModel,
 };
 
 /// Identity of one model state. Two lookups with equal generations see the same stack and geometry.
@@ -236,6 +236,9 @@ fn narrow_by_window(region: &mut HitRegion, window: &Managed, px: f64, py: f64) 
         rect_right,
         rect.x + RESIZE_GRIP,
         rect_right - RESIZE_EDGE_RB,
+        // Frame-less outside resize ring.
+        rect.x - FRAMELESS_RING,
+        rect_right + FRAMELESS_RING,
     ] {
         region.narrow_x(px, f64::from(x));
     }
@@ -260,6 +263,9 @@ fn narrow_by_window(region: &mut HitRegion, window: &Managed, px: f64, py: f64) 
         rect_bottom,
         rect.y + RESIZE_GRIP,
         rect_bottom - RESIZE_EDGE_RB,
+        // Frame-less outside resize ring.
+        rect.y - FRAMELESS_RING,
+        rect_bottom + FRAMELESS_RING,
     ] {
         region.narrow_y(py, f64::from(y));
     }

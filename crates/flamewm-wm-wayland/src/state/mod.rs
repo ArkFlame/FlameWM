@@ -1346,8 +1346,8 @@ impl State {
     /// The client's declared `xdg_toplevel` `(min, max)` sizes, `(0, 0)` per axis when it set none.
     /// Windows without a toplevel (`XWayland`) report no limits.
     pub(crate) fn client_size_limits(&self, id: WindowId) -> ((i32, i32), (i32, i32)) {
-        self.toplevel(id).map_or(((0, 0), (0, 0)), |surface| {
-            smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {
+        if let Some(surface) = self.toplevel(id) {
+            return smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {
                 let mut cached = states
                     .cached_state
                     .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
@@ -1356,7 +1356,14 @@ impl State {
                     (current.min_size.w, current.min_size.h),
                     (current.max_size.w, current.max_size.h),
                 )
-            })
+            });
+        }
+        // XWayland: the ICCCM `WM_NORMAL_HINTS` minimum and maximum, parsed by smithay.
+        self.x11_window(id).map_or(((0, 0), (0, 0)), |window| {
+            let size = |s: Option<smithay::utils::Size<i32, smithay::utils::Logical>>| {
+                s.map_or((0, 0), |s| (s.w, s.h))
+            };
+            (size(window.min_size()), size(window.max_size()))
         })
     }
 
