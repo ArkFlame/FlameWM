@@ -38,7 +38,6 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .settings-card > .display-output-selector { padding:10px 14px; }
 .lock-stacked .segment-control { justify-content:flex-start; }
 .page-title { font-size:26px; font-weight:700; }
-.page-subtitle { color:var(--text-secondary); font-size:var(--font-base); }
 .page-scroll > .setting-note { color:var(--text-secondary); }
 .settings-card { width:100%; min-height:58px; background:var(--card); border-width:0; border-radius:16px; display:flex; flex-direction:column; overflow:hidden; }
 .setting-group-title { min-height:31px; padding:9px 16px 6px 16px; color:var(--text); font-size:var(--font-md); font-weight:700; }
@@ -47,6 +46,7 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .setting-copy { width:0; flex-grow:1; min-width:96px; display:flex; flex-direction:column; gap:3px; }
 .setting-title { font-weight:500; }
 .setting-note { color:var(--text-secondary); font-size:var(--font-sm); white-space:normal; }
+.setting-warning { color:var(--text-secondary); font-size:var(--font-sm); white-space:normal; }
 /* Some notes are interactive rows (Default Apps MIME selectors): keyboard focus must be visible
    without shifting layout, so it paints the shared hover fill instead of a border. */
 .setting-note:focus-visible { background:var(--hover-fill); border-radius:4px; }
