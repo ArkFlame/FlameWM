@@ -93,9 +93,15 @@ Defaults come from `crates/flamewm-platform/src/shortcuts.rs`. All bindings can 
 | Close window | `Super+Q` or `Ctrl+Q` (`Alt+F4` fallback) |
 | Explorer: close tab | `Ctrl+W` (the last tab closes the window) |
 | Lock session | `Super+L` |
-| Screenshot, all screens | `Print` |
-| Screenshot, region with annotation | `Shift+Print` |
-| Screenshot, active window | `Ctrl+Print` |
+| Screenshot, region (copy) | `Print` (older settings are migrated to this) |
+| Screenshot, all screens (copy) | `Shift+Print` |
+| Screenshot, active window (copy) | `Ctrl+Print` |
+| Switch window | `Alt+Tab` (previous: `Alt+Shift+Tab`) |
+| Show desktop | `Super+D` or `Ctrl+Alt+D` |
+| Toggle dock auto-hide | `Super+Alt+D` |
+| Zoom in / out / reset | `Super+Alt+=` / `Super+Alt+-` / `Super+Alt+0` |
+| Activate workspace 1-9 | `Super+1` ... `Super+9` |
+| Move window to workspace 1-9 | `Super+Shift+1` ... `Super+Shift+9` |
 | Volume up / down / mute | `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` / `XF86AudioMute` |
 | Minimize window | `Super+M` |
 | Maximize window | unassigned |
@@ -112,7 +118,7 @@ Defaults come from `crates/flamewm-platform/src/shortcuts.rs`. All bindings can 
 
 ## Install
 
-## Recommended distros
+### Recommended distros
 
 Ubuntu, Kubuntu and Lubuntu.
 
@@ -131,7 +137,7 @@ sh install.sh --dry-run    # prints every action, changes nothing
 sh install.sh              # as root: /usr/local; otherwise ~/.local
 ```
 
-`--prefix DIR`, `--ref TAG|BRANCH`, `--yes` and `--uninstall` are also available. Debian-family systems install the published `.deb` when the release has one; other systems build the latest release tag from source. The script never touches `~/.config`. Session entries are installed with the prefix written into them, The lock-screen PAM file and the XDG menu under `/etc` are installed to the system whatever the prefix, but only when the script runs as root; otherwise it warns and skips them.
+`--prefix DIR`, `--ref TAG|BRANCH`, `--yes` and `--uninstall` are also available. Debian-family systems install the published `.deb` when the release has one; other systems build the latest release tag from source. The script never touches `~/.config`. Session entries are installed with the prefix written into them. The lock-screen PAM file and the XDG menu under `/etc` are installed to the system whatever the prefix, but only when the script runs as root; otherwise it warns and skips them.
 
 Tagged versions attach the Arch package and the `.deb` to the [GitHub releases](https://github.com/ArkFlame/FlameWM/releases). To build your own package, see [Packaging](#packaging).
 
@@ -220,13 +226,17 @@ Method, scope and full tables: [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md#bench
 
 ## Architecture
 
-FlameWM is a Cargo workspace of about 57 crates. The main groups:
+FlameWM is a Cargo workspace of 70 crates, one per directory under `crates/`. The main groups:
 
 - **Window managers:** `flamewm-wm-x11`, `flamewm-wm-wayland`, `flamewm-wm`.
 - **Shell and UI:** `flamewm-shell`, `flamewm-shell-core`, `flamewm-ui`, `flamewm-ui-core`, `flamewm-widgets-core`.
 - **Rendering:** `flamewm-render-core`, `flamewm-render-x11`, `flamewm-render-compiler`.
 - **Desktop apps:** `flamewm-desktop`, `flamewm-explorer`, `flamewm-terminal`, `flamewm-settings`, `flamewm-task-manager`, `flamewm-screenshot`, `flamewm-lock`.
 - **Platform and events:** `flamewm-platform`, `flamewm-reactor`, `flamewm-integrations-linux`.
+- **GPU and frames:** `flamewm-gpu-backend`, `flamewm-vulkan-sys`, `flamewm-frame-source`, `flamewm-ui-backend`, `flamewm-ui-wayland`, `flamewm-osk`.
+- **Media:** `flamewm-pipewire`, `flamewm-equalizer`.
+- **Session and greeter:** `flamegreet-export`, `flamewm-dm-ipc`, `flamewm-dm-sessions`.
+- **Usage:** `flamewm-usage`.
 
 The ownership rules (one owner per mechanism, typed facades, no UI authority over the window manager) are in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 

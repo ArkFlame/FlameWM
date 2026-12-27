@@ -20,6 +20,18 @@ crates/flamewm-space          pixel spaces (Logical/Device/X11), Scale, the one 
 crates/flamewm-shell          V8 shell controller
 crates/flamewm-finder          file finder window (Super+F, Ctrl+Alt+F), bounded filename index
 crates/flamewm-render-*       compiled HTML/CSS renderer
+crates/flamewm-gpu-backend    backend-neutral GPU capability and fallback model
+crates/flamewm-vulkan-sys     Vulkan physical-device probe over a dlopen'd loader, picks the GPU that owns the DRM node
+crates/flamewm-frame-source   frame producer seam shared by the compositor (exporter) and the screenshot portal consumer
+crates/flamewm-ui-backend     X11/Wayland UI backend selection
+crates/flamewm-ui-wayland     wl_shm presenter window shared with flamewm-lock
+crates/flamewm-osk            on-screen keyboard for the Wayland session
+crates/flamewm-pipewire       PipeWire native-protocol codec for the ScreenCast producer (no libpipewire link)
+crates/flamewm-equalizer      global desktop equalizer with a PipeWire filter-chain graph
+crates/flamewm-usage          AI subscription usage model and parsers
+crates/flamewm-dm-ipc         greetd IPC client for the FlameDM greeter
+crates/flamewm-dm-sessions    Wayland/X11 session discovery for FlameDM
+crates/flamegreet-export      root helper copying allowlisted lock settings and images for FlameGreet
 ```
 
 No active crate may include/link/load `.vendor/**`.
