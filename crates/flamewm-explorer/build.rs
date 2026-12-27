@@ -47,8 +47,11 @@ fn main() {
     );
     // explorer.html links the shared context-menu sheet as `../shared/menu.css`.
     fs::create_dir_all(dest.join("shared")).expect("stage shared dir");
-    fs::copy(root.join("ui/shared/menu.css"), dest.join("shared/menu.css"))
-        .expect("stage shared menu CSS");
+    fs::copy(
+        root.join("ui/shared/menu.css"),
+        dest.join("shared/menu.css"),
+    )
+    .expect("stage shared menu CSS");
     println!(
         "cargo:rerun-if-changed={}",
         root.join("ui/shared/menu.css").display()

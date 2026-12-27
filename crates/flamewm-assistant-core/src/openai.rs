@@ -841,7 +841,11 @@ mod tests {
         };
         // Two half-budget turns fit exactly; a third older one would exceed the budget.
         let half = HISTORY_BYTES / 2;
-        let history = vec![turn("user", half), turn("assistant", half), turn("user", half)];
+        let history = vec![
+            turn("user", half),
+            turn("assistant", half),
+            turn("user", half),
+        ];
         assert_eq!(recent_turns(&history).len(), 2);
         assert_eq!(recent_turns(&history)[1].content.len(), half);
         // The newest turn is sent even when it alone is over the budget.

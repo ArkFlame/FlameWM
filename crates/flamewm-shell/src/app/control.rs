@@ -491,9 +491,7 @@ impl ShellLoop {
                         },
                         Instant::now(),
                     );
-                    if decision
-                        == flamewm_shell::taskbar::popup_machine::PopupOutcome::CloseMenu
-                    {
+                    if decision == flamewm_shell::taskbar::popup_machine::PopupOutcome::CloseMenu {
                         self.close_transients(runtime)?;
                         continue;
                     }

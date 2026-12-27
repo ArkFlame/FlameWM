@@ -1062,7 +1062,10 @@ mod tests {
             ),
             vec![IMAGE_PNG]
         );
-        assert_eq!(wanted_targets(SelectionTarget::Clipboard, &mimes(&["text/html"])), [] as [&str; 0]);
+        assert_eq!(
+            wanted_targets(SelectionTarget::Clipboard, &mimes(&["text/html"])),
+            [] as [&str; 0]
+        );
         assert_eq!(
             wanted_targets(SelectionTarget::Primary, &all),
             vec!["text/plain"]
@@ -1109,8 +1112,14 @@ mod tests {
     #[test]
     fn a_locked_session_reads_no_client_selection() {
         let plain = mimes(&["text/plain"]);
-        assert_eq!(targets_to_read(SelectionTarget::Clipboard, &plain, true), [] as [&str; 0]);
-        assert_eq!(targets_to_read(SelectionTarget::Primary, &plain, true), [] as [&str; 0]);
+        assert_eq!(
+            targets_to_read(SelectionTarget::Clipboard, &plain, true),
+            [] as [&str; 0]
+        );
+        assert_eq!(
+            targets_to_read(SelectionTarget::Primary, &plain, true),
+            [] as [&str; 0]
+        );
         assert_eq!(
             targets_to_read(SelectionTarget::Clipboard, &plain, false),
             vec!["text/plain"]
@@ -1124,7 +1133,10 @@ mod tests {
     #[test]
     fn a_secret_is_never_read_even_unlocked() {
         let secret = mimes(&["text/plain", PASSWORD_HINT]);
-        assert_eq!(targets_to_read(SelectionTarget::Clipboard, &secret, false), [] as [&str; 0]);
+        assert_eq!(
+            targets_to_read(SelectionTarget::Clipboard, &secret, false),
+            [] as [&str; 0]
+        );
     }
 
     #[test]

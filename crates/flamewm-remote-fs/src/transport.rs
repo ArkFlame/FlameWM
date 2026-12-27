@@ -1234,8 +1234,17 @@ mod tests {
 
     #[test]
     fn handshake_bound_follows_connect_timeout_and_is_capped_by_idle() {
-        assert_eq!(handshake_bound(10, Duration::from_secs(60)), Duration::from_secs(15));
-        assert_eq!(handshake_bound(10, Duration::from_secs(4)), Duration::from_secs(4));
-        assert_eq!(handshake_bound(0, Duration::from_secs(60)), Duration::from_secs(6));
+        assert_eq!(
+            handshake_bound(10, Duration::from_secs(60)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            handshake_bound(10, Duration::from_secs(4)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            handshake_bound(0, Duration::from_secs(60)),
+            Duration::from_secs(6)
+        );
     }
 }

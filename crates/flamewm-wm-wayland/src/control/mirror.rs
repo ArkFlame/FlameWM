@@ -452,7 +452,10 @@ impl Service {
         if let Some(last) = self.workspace_count_checked_at.get() {
             let since = now.duration_since(last);
             if since < WORKSPACE_COUNT_CHECK_INTERVAL {
-                self.arm_workspace_count_recheck(state, WORKSPACE_COUNT_CHECK_INTERVAL.checked_sub(since).unwrap());
+                self.arm_workspace_count_recheck(
+                    state,
+                    WORKSPACE_COUNT_CHECK_INTERVAL.checked_sub(since).unwrap(),
+                );
                 return None;
             }
         }

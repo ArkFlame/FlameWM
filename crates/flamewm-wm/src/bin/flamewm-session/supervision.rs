@@ -1252,7 +1252,9 @@ mod revival_tests {
             step(&mut state, true, start),
             RevivalStep::Scheduled { attempt: 1 }
         );
-        let almost = (start + REVIVE_QUIET).checked_sub(Duration::from_millis(1)).unwrap();
+        let almost = (start + REVIVE_QUIET)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
         assert_eq!(step(&mut state, true, almost), RevivalStep::Idle);
         assert_eq!(
             step(&mut state, true, start + REVIVE_QUIET),

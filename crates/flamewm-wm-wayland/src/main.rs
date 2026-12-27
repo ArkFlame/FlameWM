@@ -828,7 +828,11 @@ fn run() -> Result<i32, Box<dyn Error>> {
             Timer::from_duration(Duration::from_millis(CONTENT_DEADLINE_MS)),
             |_, (), state| {
                 if state.desktop_pending() {
-                    stage_line(Stage::Xwayland, StageStatus::Fail, "slow_no_desktop,continuing");
+                    stage_line(
+                        Stage::Xwayland,
+                        StageStatus::Fail,
+                        "slow_no_desktop,continuing",
+                    );
                     flamewm_api::diag_eprintln!(
                         "flamewm-wayland: no desktop after {CONTENT_DEADLINE_MS}ms \
                          (XWayland still starting); continuing, a slow start is not a failure"

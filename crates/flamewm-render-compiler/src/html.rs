@@ -581,9 +581,12 @@ mod tests {
     fn style_body_is_raw_text_kept_as_written() {
         // CSS is not HTML: `&amp;`, `<` and runs of whitespace inside <style> reach the stylesheet
         // parser unchanged.
-        let parsed = parse_html("<style>\n  a > b { content: \"&amp; <x>\"; }\n</style><p>1 < 2</p>")
-            .unwrap();
-        assert!(parsed.embedded_css.contains("\n  a > b { content: \"&amp; <x>\"; }\n"));
+        let parsed =
+            parse_html("<style>\n  a > b { content: \"&amp; <x>\"; }\n</style><p>1 < 2</p>")
+                .unwrap();
+        assert!(parsed
+            .embedded_css
+            .contains("\n  a > b { content: \"&amp; <x>\"; }\n"));
         assert_eq!(text_nodes(&parsed).last(), Some(&"1 < 2"));
     }
 

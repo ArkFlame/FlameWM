@@ -117,7 +117,8 @@ pub(crate) fn persist_settings(path: &Path, snapshot: &ProductSettings) -> Persi
 #[cfg_attr(test, allow(dead_code))] // the only caller (host.rs) is compiled out under `cfg(test)`
 pub(crate) fn cleanup_own_temps(path: &Path, self_pid: u32) {
     // Best effort: the removed count is not needed at startup.
-    let _removed = flamewm_api::safe_config::sweep_orphaned_temps(path, self_pid, SystemTime::now());
+    let _removed =
+        flamewm_api::safe_config::sweep_orphaned_temps(path, self_pid, SystemTime::now());
 }
 
 #[cfg(test)]

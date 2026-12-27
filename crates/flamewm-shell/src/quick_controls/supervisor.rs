@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::protocol::{Command, OpenRequest, OpenResult, OpenScope, encode_command};
+use super::protocol::{encode_command, Command, OpenRequest, OpenResult, OpenScope};
 use flamewm_api::child_wait;
 use flamewm_weather::weather::{WeatherFeed, WeatherLocation};
 

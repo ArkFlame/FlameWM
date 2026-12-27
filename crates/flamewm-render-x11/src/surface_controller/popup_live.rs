@@ -53,9 +53,9 @@ impl SurfaceController {
                 return Ok(None);
             };
             e.insert(PopupLive {
-                    scene,
-                    refresh: Refresh::new(Instant::now()),
-                });
+                scene,
+                refresh: Refresh::new(Instant::now()),
+            });
         }
         let popup = self.popup_live.get_mut(&id).expect("popup scene inserted");
         // SAFETY: the display and this surface's window are live.

@@ -10,8 +10,8 @@ use crate::popup_role::PopupRole;
 use crate::quick_controls::QuickControlKind;
 use flamewm_api::{PanelEdge, Rect, Size};
 use flamewm_shell_core::popup::{
-    PopupRefusal, StartPlacement, bounded_start_placement, fitted_start_placement,
-    measured_popup_rect,
+    bounded_start_placement, fitted_start_placement, measured_popup_rect, PopupRefusal,
+    StartPlacement,
 };
 use flamewm_ui_core::popover::{PopoverAlign, PopoverEdge};
 use flamewm_ui_x11::{SurfaceHandle, SurfaceRuntime};

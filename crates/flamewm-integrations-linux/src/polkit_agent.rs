@@ -922,7 +922,9 @@ impl PolkitAgent {
                 }
             }
         }
-        let (failed, lapsed) = if let Some(accepted) = replied { (!accepted, false) } else {
+        let (failed, lapsed) = if let Some(accepted) = replied {
+            (!accepted, false)
+        } else {
             // A lapse from before a restart is superseded by the registration sent above, so
             // it must not withdraw that new call.
             let lapsed = (timed_out && !owner_gained) || registration.expire(now);
@@ -1598,7 +1600,9 @@ mod tests {
         let since = Instant::now();
         let mut state = awaiting(3, since);
         assert_eq!(state.deadline(), Some(since + AUTHORITY_REPLY_TIMEOUT));
-        let just_before = (since + AUTHORITY_REPLY_TIMEOUT).checked_sub(Duration::from_millis(1)).unwrap();
+        let just_before = (since + AUTHORITY_REPLY_TIMEOUT)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
         assert!(!state.expire(just_before));
         assert!(state.expire(since + AUTHORITY_REPLY_TIMEOUT));
         assert_eq!(state, Registration::Failed);

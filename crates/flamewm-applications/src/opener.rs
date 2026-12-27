@@ -208,8 +208,7 @@ const DEFAULT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 /// Rows kept in [`DEFAULTS`]. Keys include `x-scheme-handler/<scheme>` taken from opened URIs,
 /// so the map cannot be left to grow with every distinct scheme a session opens.
 const DEFAULTS_LIMIT: usize = 128;
-type DefaultHandlers =
-    std::collections::BTreeMap<String, (Option<String>, std::time::Instant)>;
+type DefaultHandlers = std::collections::BTreeMap<String, (Option<String>, std::time::Instant)>;
 /// MIME type to its default desktop id, and when `xdg-mime` was asked. Bounded by
 /// [`remember_default`].
 static DEFAULTS: std::sync::Mutex<Option<DefaultHandlers>> = std::sync::Mutex::new(None);
@@ -280,11 +279,11 @@ pub(super) fn startup_identity_for_target(
     };
     let now = std::time::Instant::now();
     let cached = {
-        let guard = DEFAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = DEFAULTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.as_ref().and_then(|map| match map.get(&mime) {
-            Some((id, at)) if now.saturating_duration_since(*at) < DEFAULT_TTL => {
-                Some(id.clone())
-            }
+            Some((id, at)) if now.saturating_duration_since(*at) < DEFAULT_TTL => Some(id.clone()),
             _ => None,
         })
     };
@@ -300,8 +299,15 @@ pub(super) fn startup_identity_for_target(
                 std::ffi::OsStr::new(&mime),
             ],
         );
-        let mut guard = DEFAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        remember_default(guard.get_or_insert_with(Default::default), mime, id.clone(), now);
+        let mut guard = DEFAULTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        remember_default(
+            guard.get_or_insert_with(Default::default),
+            mime,
+            id.clone(),
+            now,
+        );
         id
     }?;
     let id = DesktopAppId::new(desktop_id);
@@ -360,7 +366,12 @@ mod default_handler_cache_tests {
 
         // Every row is past its TTL, so the next insert at the cap prunes all of them.
         let later = start + DEFAULT_TTL + Duration::from_secs(1);
-        remember_default(&mut defaults, "x-scheme-handler/new".to_owned(), None, later);
+        remember_default(
+            &mut defaults,
+            "x-scheme-handler/new".to_owned(),
+            None,
+            later,
+        );
         assert_eq!(defaults.len(), 1);
 
         // Rows that are all still fresh cannot be pruned, so the cap clears the map instead.

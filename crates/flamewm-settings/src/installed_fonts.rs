@@ -738,7 +738,10 @@ pub(crate) fn picker_page(fonts: &[InstalledFont], query: &str, page: usize) -> 
             rows.push(PickerRow::Heading { group, count });
         }
         position += 1;
-        for (_, name) in matched.iter().filter(|(found_group, _)| *found_group == group) {
+        for (_, name) in matched
+            .iter()
+            .filter(|(found_group, _)| *found_group == group)
+        {
             if on_page(position) {
                 rows.push(PickerRow::Family((*name).to_owned()));
             }

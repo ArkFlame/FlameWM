@@ -304,7 +304,6 @@ impl BufferCache {
         let id = buffer.id();
         self.arenas.iter_mut().any(|arena| arena.slots.release(&id))
     }
-
 }
 
 /// Stack staging size for the channel swap in `BufferCache::write`. A multiple of four.
@@ -328,7 +327,7 @@ pub fn rgba_to_argb8888(src: &[u8], dst: &mut [u8]) {
 /// the shared temp directory: no name for another local user to pre-create or race, and nothing
 /// is left behind on a crash. The descriptor is close-on-exec.
 fn shm_file(len: usize) -> std::io::Result<std::fs::File> {
-    let fd = rustix::fs::memfd_create(c"flamewm-shm",rustix::fs::MemfdFlags::CLOEXEC)
+    let fd = rustix::fs::memfd_create(c"flamewm-shm", rustix::fs::MemfdFlags::CLOEXEC)
         .map_err(std::io::Error::from)?;
     let file = std::fs::File::from(fd);
     file.set_len(len as u64)?;

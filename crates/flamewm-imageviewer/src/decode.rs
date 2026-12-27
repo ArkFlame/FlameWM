@@ -295,10 +295,8 @@ fn declared_dimensions(bytes: &[u8], format: ImageSourceFormat) -> Option<(u64, 
         // size feeds the same pixel-bomb and prefetch gates as a raster header, and a reduced target
         // renders directly at that size instead of at the natural one. A tree with no intrinsic size
         // stays `None` and takes the natural path.
-        ImageSourceFormat::Ppm | ImageSourceFormat::Svg => {
-            header_dimensions(bytes, format)
-                .map(|(width, height)| (u64::from(width), u64::from(height)))
-        }
+        ImageSourceFormat::Ppm | ImageSourceFormat::Svg => header_dimensions(bytes, format)
+            .map(|(width, height)| (u64::from(width), u64::from(height))),
     }
 }
 

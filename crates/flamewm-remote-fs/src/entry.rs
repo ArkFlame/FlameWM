@@ -172,7 +172,9 @@ fn parse_numeric(line: &str, listing: bool) -> Option<Entry> {
     let (size, r) = next_field(r)?;
     let (when, r) = next_field(r)?;
     let size: u64 = size.parse().ok()?;
-    let (mtime, name) = if let Ok(epoch) = when.parse::<i64>() { (epoch, r.strip_prefix(' ')?) } else {
+    let (mtime, name) = if let Ok(epoch) = when.parse::<i64>() {
+        (epoch, r.strip_prefix(' ')?)
+    } else {
         // POSIX date: no epoch is printed, so the mtime is unknown (0).
         if !MONTHS.contains(&when) {
             return None;

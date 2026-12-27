@@ -903,7 +903,10 @@ pub(super) fn sync_unit_identity() -> Option<thread::JoinHandle<()>> {
 fn spawn_user_manager_reload() -> Option<thread::JoinHandle<()>> {
     if let Ok(handle) = thread::Builder::new()
         .name("user-manager-reload".to_owned())
-        .spawn(reload_user_manager) { Some(handle) } else {
+        .spawn(reload_user_manager)
+    {
+        Some(handle)
+    } else {
         reload_user_manager();
         None
     }

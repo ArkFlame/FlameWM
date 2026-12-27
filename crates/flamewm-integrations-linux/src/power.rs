@@ -1375,7 +1375,11 @@ mod tests {
         };
         assert_eq!(provider.next_deadline(), Some(sent + REPLY_TIMEOUT));
         // Not yet due: the pending read stays in flight.
-        provider.tick((sent + REPLY_TIMEOUT).checked_sub(Duration::from_millis(1)).unwrap());
+        provider.tick(
+            (sent + REPLY_TIMEOUT)
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
+        );
         assert!(matches!(provider.request, RequestState::Pending { .. }));
         // The deadline wake alone abandons it, so the next read is no longer wedged.
         provider.tick(sent + REPLY_TIMEOUT);
@@ -1389,7 +1393,11 @@ mod tests {
         let sent = Instant::now();
         provider.lid_request = Some((7, sent));
         assert_eq!(provider.next_deadline(), Some(sent + REPLY_TIMEOUT));
-        provider.tick((sent + REPLY_TIMEOUT).checked_sub(Duration::from_millis(1)).unwrap());
+        provider.tick(
+            (sent + REPLY_TIMEOUT)
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
+        );
         assert_eq!(provider.lid_request, Some((7, sent)), "not yet due");
         provider.tick(sent + REPLY_TIMEOUT);
         assert_eq!(provider.lid_request, None);

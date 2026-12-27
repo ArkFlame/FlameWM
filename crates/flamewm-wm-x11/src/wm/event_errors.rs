@@ -239,7 +239,9 @@ mod tests {
         assert_eq!(log.admit(start), Some(0));
         assert_eq!(log.admit(start), None);
         assert_eq!(log.admit(start + Duration::from_millis(1)), None);
-        let just_before = (start + SURVIVED_ERROR_LOG_INTERVAL).checked_sub(Duration::from_millis(1)).unwrap();
+        let just_before = (start + SURVIVED_ERROR_LOG_INTERVAL)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
         assert_eq!(log.admit(just_before), None);
     }
 

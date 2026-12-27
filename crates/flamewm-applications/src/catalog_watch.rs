@@ -21,9 +21,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
-use crate::app_catalog::{
-    CatalogWatchInvalidation, ready_shared_application_catalog,
-};
+use crate::app_catalog::{CatalogWatchInvalidation, ready_shared_application_catalog};
 use crate::desktop_entry::MAX_DESKTOP_SCAN_DEPTH;
 
 /// Read buffer. The kernel never splits an event across `read` calls as long as the buffer holds

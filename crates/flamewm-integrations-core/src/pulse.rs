@@ -374,7 +374,9 @@ mod tests {
         let mut pulse = PulseController::default();
         let base = Instant::now();
         drop_cycles(&mut pulse, base, &[Duration::from_millis(20); 2]);
-        let almost = STABLE_CONNECTION.checked_sub(Duration::from_millis(1)).unwrap();
+        let almost = STABLE_CONNECTION
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
         assert_eq!(drop_cycles(&mut pulse, base, &[almost]), [1_200]);
     }
 

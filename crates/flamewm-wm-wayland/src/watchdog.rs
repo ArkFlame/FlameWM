@@ -359,7 +359,9 @@ fn run_checks(limit: u64) {
         }
         holding = false;
         if let Some(stale_ms) = stale {
-            let since = if let Some(since) = stalled_since { since } else {
+            let since = if let Some(since) = stalled_since {
+                since
+            } else {
                 let now = elapsed_ms();
                 declare_not_responding(stale_ms, limit);
                 stalled_since = Some(now);

@@ -467,7 +467,13 @@ mod tests {
     fn held_double_click_expires_after_its_wait_limit() {
         let now = Instant::now();
         assert!(!deferred_open_expired(now, now));
-        assert!(!deferred_open_expired(now.checked_sub(Duration::from_secs(1)).unwrap(), now));
-        assert!(deferred_open_expired(now.checked_sub(Duration::from_secs(6)).unwrap(), now));
+        assert!(!deferred_open_expired(
+            now.checked_sub(Duration::from_secs(1)).unwrap(),
+            now
+        ));
+        assert!(deferred_open_expired(
+            now.checked_sub(Duration::from_secs(6)).unwrap(),
+            now
+        ));
     }
 }

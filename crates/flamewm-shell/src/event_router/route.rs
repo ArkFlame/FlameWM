@@ -455,7 +455,9 @@ impl ShellLoop {
         );
         if event.action.phase == ActionPhase::Release
             && event.action.inside
-            && self.popup_machine.handle(PopupEvent::OpenerRelease { action }, Instant::now())
+            && self
+                .popup_machine
+                .handle(PopupEvent::OpenerRelease { action }, Instant::now())
                 == PopupOutcome::Consumed
         {
             return Ok(());

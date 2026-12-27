@@ -196,7 +196,7 @@ pub fn rail_step_category(
 
 #[cfg(test)]
 mod rail_step_tests {
-    use super::{StartCategory, rail_step_category};
+    use super::{rail_step_category, StartCategory};
 
     const RAIL: [StartCategory; 3] = [
         StartCategory::Favorites,

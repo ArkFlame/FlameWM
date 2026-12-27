@@ -56,7 +56,9 @@ mod tests {
     fn the_hold_ends_at_the_timeout_without_any_publish() {
         let t0 = Instant::now();
         let hold = OutputHold::new(String::from("DP-1"), Some(100u16), 110u16, t0);
-        let just_before = (t0 + OUTPUT_HOLD_TIMEOUT).checked_sub(Duration::from_millis(1)).unwrap();
+        let just_before = (t0 + OUTPUT_HOLD_TIMEOUT)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
         assert_eq!(hold.shown(Some(100), just_before), Some(110));
         assert_eq!(hold.shown(Some(100), t0 + OUTPUT_HOLD_TIMEOUT), None);
     }

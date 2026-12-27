@@ -416,18 +416,16 @@ impl Index {
     pub(super) fn same_content(&self, other: &Index) -> bool {
         self.entries.len() == other.entries.len()
             && self.positions.len() == other.positions.len()
-            && self
-                .positions
-                .iter()
-                .zip(other.positions.iter())
-                .all(|((path, &at), (other_path, &other_at))| {
+            && self.positions.iter().zip(other.positions.iter()).all(
+                |((path, &at), (other_path, &other_at))| {
                     path == other_path
                         && self
                             .entries
                             .get(at)
                             .zip(other.entries.get(other_at))
                             .is_some_and(|(mine, theirs)| mine == theirs)
-                })
+                },
+            )
     }
 }
 
@@ -923,7 +921,10 @@ mod tests {
     fn duplicate_groups_match_the_reference_on_crowded_indexes() {
         for seed in 1..=8 {
             let index = crowded_index(400, seed);
-            assert_ne!(reference_groups(&index, usize::MAX), [] as [std::vec::Vec<usize>; 0]);
+            assert_ne!(
+                reference_groups(&index, usize::MAX),
+                [] as [std::vec::Vec<usize>; 0]
+            );
             for limit in [0, 1, 3, 6, usize::MAX] {
                 assert_eq!(
                     duplicate_groups(&index, limit),

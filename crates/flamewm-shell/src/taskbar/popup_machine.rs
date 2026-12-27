@@ -212,7 +212,8 @@ mod tests {
             let group = quick_popup_group(kind);
             let opener = POPUPS
                 .iter()
-                .find(|(g, _)| *g == group).map_or_else(|| panic!("no opener for {group}"), |(_, action)| *action);
+                .find(|(g, _)| *g == group)
+                .map_or_else(|| panic!("no opener for {group}"), |(_, action)| *action);
             assert_eq!(opener_group(opener), Some(group), "{opener}");
         }
     }
@@ -321,11 +322,23 @@ mod tests {
     #[test]
     fn a_held_opener_inside_the_ttl_is_still_the_same_click() {
         let now = Instant::now();
-        let inside = (now + DISMISS_LATCH_TTL).checked_sub(Duration::from_millis(1)).unwrap();
+        let inside = (now + DISMISS_LATCH_TTL)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
         let mut machine = PopupMachine::default();
-        machine.handle(PopupEvent::Dismissed { group: Some("start") }, now);
+        machine.handle(
+            PopupEvent::Dismissed {
+                group: Some("start"),
+            },
+            now,
+        );
         assert_eq!(
-            machine.handle(PopupEvent::OpenerRelease { action: "start.toggle" }, inside),
+            machine.handle(
+                PopupEvent::OpenerRelease {
+                    action: "start.toggle"
+                },
+                inside
+            ),
             PopupOutcome::Consumed
         );
         assert_eq!(machine.latch(), None);

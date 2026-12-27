@@ -1114,7 +1114,13 @@ fn probe_host_key(sh: &Shared, url: &Url, cancel: &Cancel) -> Result<HostKeyProm
     let mut cmd = std::process::Command::new(&sh.keyscan);
     cmd.args(["-T", "10", "-p", &port.to_string(), &host]);
     let bound = handshake_bound(sh.transport.connect_timeout_secs, sh.idle);
-    let out = collect(Proc::spawn(cmd, false)?, &host, bound, cancel, MAX_COLLECTED)?;
+    let out = collect(
+        Proc::spawn(cmd, false)?,
+        &host,
+        bound,
+        cancel,
+        MAX_COLLECTED,
+    )?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let (key_type, line) =
         pick_host_key(&text).ok_or_else(|| Error::ConnectionLost("no host key offered".into()))?;

@@ -1419,7 +1419,9 @@ mod tests {
         let since = Instant::now();
         let mut state = awaiting(Step::Register, 3, since);
         assert_eq!(state.deadline(), Some(since + REPLY_TIMEOUT));
-        let just_before = (since + REPLY_TIMEOUT).checked_sub(Duration::from_millis(1)).unwrap();
+        let just_before = (since + REPLY_TIMEOUT)
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
         assert_eq!(state.expire(just_before), None);
         assert_eq!(
             state.expire(since + REPLY_TIMEOUT),

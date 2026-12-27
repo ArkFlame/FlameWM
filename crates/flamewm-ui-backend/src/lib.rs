@@ -213,7 +213,11 @@ mod tests {
     ];
 
     fn with(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
-        SESSION.iter().copied().chain(extra.iter().copied()).collect()
+        SESSION
+            .iter()
+            .copied()
+            .chain(extra.iter().copied())
+            .collect()
     }
 
     fn env_of(pairs: &[(&str, &str)], accepts: impl Fn(&Path) -> bool) -> Environment {
@@ -320,7 +324,10 @@ mod tests {
 
     #[test]
     fn hint_is_used_when_wayland_display_is_unset_or_empty() {
-        let unset = [("XDG_RUNTIME_DIR", "/run/user/1000"), (WAYLAND_HINT_ENV, "wayland-2")];
+        let unset = [
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            (WAYLAND_HINT_ENV, "wayland-2"),
+        ];
         assert_eq!(
             find_wayland_socket(vars(&unset), live),
             Some(PathBuf::from("/run/user/1000/wayland-2"))

@@ -1145,7 +1145,10 @@ mod lock_start_tests {
             delays,
             vec![LOCK_STATE_CLEAR_DELAY, LOCK_STATE_CLEAR_DELAY * 2]
         );
-        assert_eq!(records, [] as [flamewm_api::failure_record::FailureRecord; 0]);
+        assert_eq!(
+            records,
+            [] as [flamewm_api::failure_record::FailureRecord; 0]
+        );
     }
 
     #[test]
