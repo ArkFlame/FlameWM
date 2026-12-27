@@ -1,5 +1,11 @@
 ## Unreleased
 
+## 0.2.78
+
+- Fixed: with sharp XWayland scaling (the default) above 100%, the taskbar and other popup surfaces were scaled twice and drawn too large.
+- Fixed: returning to 100% scale no longer leaves apps at the larger text size.
+- If the desktop looks blurry and apps stay small, remove `FLAMEWM_XWAYLAND_SHARP=0` from your environment.
+
 ## 0.2.77
 
 - Fixed: apps that draw their own window frame (such as qmmp) get their close button and corners back; resize starts just outside the window, and size limits are respected.
