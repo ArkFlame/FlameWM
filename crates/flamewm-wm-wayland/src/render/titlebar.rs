@@ -114,6 +114,8 @@ pub(super) struct DesktopUpload {
 pub(super) struct ChromeBuffer {
     pub(super) origin: (i32, i32),
     pub(super) width: i32,
+    /// Device scale the cached pixels were rasterised at: the buffer is `device_bar_size(width, scale)`.
+    pub(super) scale: f64,
     pub(super) active: bool,
     pub(super) maximized: bool,
     /// Corner-radius eligibility of the window's placement mode (see `Mode::rounded_frame`).
@@ -180,6 +182,7 @@ fn repaint_feedback_into(
     previous: Feedback,
     feedback: Feedback,
     slots: &[ControlSlot],
+    edge: u32,
 ) -> Option<Rectangle<i32, Buffer>> {
     let (x0, x1) = feedback_damage(previous, feedback, slots, w as i32)?;
     for slot in slots {
@@ -194,7 +197,7 @@ fn repaint_feedback_into(
         let mut clipped = *slot;
         clipped.x0 = sx0;
         clipped.x1 = sx1;
-        repaint_slot(out, w, h, rounded, None, &clipped, cell, feedback);
+        repaint_slot(out, w, h, rounded, None, &clipped, cell, feedback, edge);
     }
     Some(Rectangle::new(
         (x0, 0).into(),
@@ -211,11 +214,9 @@ impl ChromeBuffer {
         if previous == feedback {
             return false;
         }
-        let (w, h) = (
-            self.width.max(1).min(32767) as usize,
-            TITLEBAR_HEIGHT as usize,
-        );
-        let slots = control_slots(self.width, self.maximized);
+        let (w, h) = device_bar_size(self.width, self.scale);
+        let edge = device_px(chrome_buttons::glyph_edge() as i32, self.scale) as u32;
+        let slots = device_slots(control_slots(self.width, self.maximized), self.scale);
         // No control on this bar changed (or every changed one lies outside it): store the new
         // state without opening the buffer, so its commit and cached element stay untouched.
         if feedback_damage(previous, feedback, &slots, w as i32).is_none() {
@@ -229,7 +230,7 @@ impl ChromeBuffer {
         // so a draw per button would only add bookkeeping around the same single update.
         let mut damage: Option<Rectangle<i32, Buffer>> = None;
         let _ = ctx.draw(|mem| {
-            damage = repaint_feedback_into(mem, w, h, rounded, previous, feedback, &slots);
+            damage = repaint_feedback_into(mem, w, h, rounded, previous, feedback, &slots, edge);
             Ok::<_, std::convert::Infallible>(damage.iter().copied().collect())
         });
         drop(ctx);
@@ -249,12 +250,14 @@ fn paint_bar_into(
     rounded: bool,
     feedback: Feedback,
     title: &str,
+    scale: f64,
 ) {
-    let full = Rectangle::<i32, Buffer>::from_size(Size::from((width, TITLEBAR_HEIGHT)));
+    let (w, h) = device_bar_size(width, scale);
+    let full = Rectangle::<i32, Buffer>::from_size(Size::from((w as i32, h as i32)));
     let mut ctx = buffer.render();
     let _ = ctx.draw(|mem| {
         chrome_pixels_into(
-            mem, width, active, maximized, rounded, feedback, title, None,
+            mem, width, active, maximized, rounded, feedback, title, None, scale,
         );
         Ok::<_, std::convert::Infallible>(vec![full])
     });
@@ -274,6 +277,15 @@ pub(super) struct ControlSlot {
     role: WindowControlRole,
     x0: i32,
     x1: i32,
+}
+
+/// The control spans of [`control_slots`] in device pixels at `scale`.
+pub(super) fn device_slots(slots: [ControlSlot; 3], scale: f64) -> [ControlSlot; 3] {
+    slots.map(|slot| ControlSlot {
+        x0: (f64::from(slot.x0) * scale).round() as i32,
+        x1: (f64::from(slot.x1) * scale).round() as i32,
+        ..slot
+    })
 }
 
 pub(super) fn control_slots(width: i32, maximized: bool) -> [ControlSlot; 3] {
@@ -358,6 +370,7 @@ fn repaint_slot(
     slot: &ControlSlot,
     cell: (i32, i32),
     feedback: Feedback,
+    edge: u32,
 ) {
     for y in 0..h {
         let row = y * w * 4;
@@ -369,7 +382,7 @@ fn repaint_slot(
         w,
         h,
         cell,
-        chrome_buttons::glyph_edge(),
+        edge,
         slot.role,
         slot.button,
         feedback,
@@ -584,8 +597,10 @@ impl Decorations {
         }
         let origin = (rect.x, rect.y);
         // A moved bar is the same pixels at a new place; only its content or size rebuilds it.
+        // A scale change re-rasterises the bar at the new device density, as a new width does.
         let same = self.parts.get(&window).is_some_and(|part| {
             part.width == rect.w
+                && part.scale == scale
                 && part.active == active
                 && part.maximized == maximized
                 && part.rounded == rounded
@@ -600,7 +615,9 @@ impl Decorations {
         } else if let Some(part) = self
             .parts
             .get_mut(&window)
-            .filter(|part| super::dock_backdrop::same_size(part.width, rect.w))
+            .filter(|part| {
+                super::dock_backdrop::same_size(part.width, rect.w) && part.scale == scale
+            })
         {
             // Same bar width: repaint the existing texture in place. The buffer and its element id
             // survive the title or state change, and no pixel Vec is allocated.
@@ -612,6 +629,7 @@ impl Decorations {
                 rounded,
                 feedback,
                 title,
+                scale,
             );
             part.origin = origin;
             part.active = active;
@@ -622,11 +640,12 @@ impl Decorations {
             part.title.push_str(title);
         } else {
             let pixels =
-                chrome_pixels_over(rect.w, active, maximized, rounded, feedback, title, None);
+                chrome_pixels_device(rect.w, active, maximized, rounded, feedback, title, scale);
+            let (dw, dh) = device_bar_size(rect.w, scale);
             let buffer = MemoryRenderBuffer::from_slice(
                 &pixels,
                 Fourcc::Argb8888,
-                (rect.w, TITLEBAR_HEIGHT),
+                (dw as i32, dh as i32),
                 1,
                 Transform::Normal,
                 None,
@@ -636,6 +655,7 @@ impl Decorations {
             if let Some(part) = self.parts.get_mut(&window) {
                 part.origin = origin;
                 part.width = rect.w;
+                part.scale = scale;
                 part.active = active;
                 part.maximized = maximized;
                 part.rounded = rounded;
@@ -649,6 +669,7 @@ impl Decorations {
                     ChromeBuffer {
                         origin,
                         width: rect.w,
+                        scale,
                         active,
                         maximized,
                         rounded,
@@ -660,13 +681,16 @@ impl Decorations {
                 );
             }
         }
+        // The buffer is device px; its logical size keeps the output scale from applying twice, and
+        // the origin is a whole device pixel so the draw is not sub-pixel resampled.
+        let location = super::physical_point(rect.x, rect.y, scale).to_f64();
         MemoryRenderBufferRenderElement::from_buffer(
             renderer,
-            Point::from((f64::from(rect.x) * scale, f64::from(rect.y) * scale)),
+            location,
             &self.parts.get(&window)?.buffer,
             None,
             None,
-            None,
+            Some(Size::from((rect.w, TITLEBAR_HEIGHT))),
             Kind::Unspecified,
         )
         .ok()
@@ -1216,9 +1240,42 @@ pub(super) fn chrome_pixels_over(
     let h = TITLEBAR_HEIGHT as usize;
     let mut out = vec![0u8; w * h * 4];
     chrome_pixels_into(
-        &mut out, width, active, maximized, rounded, feedback, title, backdrop,
+        &mut out, width, active, maximized, rounded, feedback, title, backdrop, 1.0,
     );
     out
+}
+
+/// Titlebar pixels at the output's device scale: a `device_px(width)` x `device_px(TITLEBAR_HEIGHT)`
+/// ARGB buffer, so the compositor draws it 1:1 instead of resampling a logical-size raster.
+pub(super) fn chrome_pixels_device(
+    width: i32,
+    active: bool,
+    maximized: bool,
+    rounded: bool,
+    feedback: Feedback,
+    title: &str,
+    scale: f64,
+) -> Vec<u8> {
+    let (w, h) = device_bar_size(width, scale);
+    let mut out = vec![0u8; w * h * 4];
+    chrome_pixels_into(
+        &mut out, width, active, maximized, rounded, feedback, title, None, scale,
+    );
+    out
+}
+
+/// Device size of a `width` x [`TITLEBAR_HEIGHT`] bar at `scale`, as buffer dimensions.
+pub(super) fn device_bar_size(width: i32, scale: f64) -> (usize, usize) {
+    let w = width.max(1).min(32767);
+    (
+        device_px(w, scale) as usize,
+        device_px(TITLEBAR_HEIGHT, scale) as usize,
+    )
+}
+
+/// A logical extent in device pixels at `scale`, never below one pixel.
+pub(super) fn device_px(logical: i32, scale: f64) -> i32 {
+    ((f64::from(logical) * scale).round() as i32).max(1)
 }
 
 /// Titlebar pixels written into `out`, a `width` x [`TITLEBAR_HEIGHT`] ARGB buffer. `out` is zeroed
@@ -1233,18 +1290,23 @@ pub(super) fn chrome_pixels_into(
     feedback: Feedback,
     title: &str,
     backdrop: Option<&[u8]>,
+    scale: f64,
 ) {
-    let w = width.max(1).min(32767) as usize;
-    let h = TITLEBAR_HEIGHT as usize;
+    // Layout runs in logical units; the painter gets device units. Every logical extent (control
+    // cells, glyph edge, title padding and font size) is scaled once here, so a 1.25 bar is painted
+    // at 1.25 density and the compositor draws the buffer 1:1.
+    let (w, h) = device_bar_size(width, scale);
+    let (w_i, h_i) = (w as i32, h as i32);
     out.fill(0);
-    paint_background(out, w, h, rounded, backdrop, 0, w as i32);
-    for slot in control_slots(width, maximized) {
+    paint_background(out, w, h, rounded, backdrop, 0, w_i);
+    let glyph_edge = device_px(chrome_buttons::glyph_edge() as i32, scale) as u32;
+    for slot in device_slots(control_slots(width, maximized), scale) {
         chrome_buttons::paint_control(
             out,
             w,
             h,
             (slot.x0, slot.x1),
-            chrome_buttons::glyph_edge(),
+            glyph_edge,
             slot.role,
             slot.button,
             feedback,
@@ -1253,19 +1315,19 @@ pub(super) fn chrome_pixels_into(
     }
     // Stable, centered title, ellipsized before reaching the controls. Rasterised only when
     // text/size changes. The source atlas is deliberately tiny for safe nested startup.
-    let slot = chrome::controls_width();
-    let right_occupied = width.saturating_sub(slot);
-    let available = chrome::title_available_width(0, right_occupied, chrome::TITLE_PAD);
+    let slot = device_px(chrome::controls_width(), scale);
+    let pad = device_px(chrome::TITLE_PAD, scale);
+    let right_occupied = w_i.saturating_sub(slot);
+    let available = chrome::title_available_width(0, right_occupied, pad);
     let alpha = if active { 230 } else { 166 };
     let ink_rgb = titlebar_ink().text.0;
-    let px = (TITLEBAR_HEIGHT as f32 * 0.42).max(8.0);
+    let px = (TITLEBAR_HEIGHT as f32 * 0.42).max(8.0) * scale as f32;
     let drawn = crate::font::with_glyphs(px, |glyph_of| {
         let visible = chrome::elide_title(title, available, |c| glyph_of(c).advance);
         let text_width: i32 = visible.chars().map(|c| glyph_of(c).advance).sum();
-        let start_x =
-            chrome::center_title_x(width, text_width, 0, right_occupied, chrome::TITLE_PAD);
+        let start_x = chrome::center_title_x(w_i, text_width, 0, right_occupied, pad);
         // Baseline places the x-height optically centred in the bar.
-        let baseline = TITLEBAR_HEIGHT / 2 + (px * 0.36).round() as i32;
+        let baseline = h_i / 2 + (px * 0.36).round() as i32;
         let mut pen = start_x;
         for c in visible.chars() {
             let glyph = glyph_of(c);
@@ -1285,12 +1347,14 @@ pub(super) fn chrome_pixels_into(
         }
     });
     if drawn.is_none() {
-        let visible_title = chrome::elide_title(title, available, |_| 6);
+        // Bitmap fallback: one device pixel per glyph bit, advances scaled with the bar.
+        let adv = device_px(6, scale);
+        let visible_title = chrome::elide_title(title, available, |_| adv);
         let chars: Vec<char> = visible_title.chars().collect();
-        let text_width = chars.len() as i32 * 6;
+        let text_width = chars.len() as i32 * adv;
         let start_x =
-            chrome::center_title_x(width, text_width, 0, right_occupied, chrome::TITLE_PAD);
-        let baseline = (TITLEBAR_HEIGHT - 7) / 2;
+            chrome::center_title_x(w_i, text_width, 0, right_occupied, pad);
+        let baseline = device_px((TITLEBAR_HEIGHT - 7) / 2, scale);
         for (i, c) in chars.into_iter().enumerate() {
             for (y, row) in glyph(c).into_iter().enumerate() {
                 for x in 0..5 {
@@ -1299,7 +1363,7 @@ pub(super) fn chrome_pixels_into(
                             out,
                             w,
                             h,
-                            start_x + i as i32 * 6 + x,
+                            start_x + i as i32 * adv + x,
                             baseline + y as i32,
                             ink_rgb,
                             alpha,
@@ -1335,6 +1399,7 @@ mod in_place_paint_tests {
             Feedback::default(),
             "A",
             None,
+            1.0,
         );
         assert_eq!(reused, fresh);
     }
@@ -1376,6 +1441,7 @@ mod hover_repaint_tests {
             &slot,
             (slot.x0, slot.x1),
             hover,
+            chrome_buttons::glyph_edge(),
         );
 
         // Same result as a full rebuild with the hover state...
@@ -1419,9 +1485,10 @@ mod hover_repaint_tests {
             Feedback::default(),
             min,
             &slots,
+            chrome_buttons::glyph_edge(),
         )
         .expect("entering minimize damages its control");
-        let second = repaint_feedback_into(&mut pixels, W as usize, H, false, min, close, &slots)
+        let second = repaint_feedback_into(&mut pixels, W as usize, H, false, min, close, &slots, chrome_buttons::glyph_edge())
             .expect("moving to close damages both controls");
         // The incremental path lands on exactly the full rebuild's pixels.
         assert_eq!(pixels, bar(close));
@@ -1460,6 +1527,7 @@ mod hover_repaint_tests {
                 rest,
                 rest,
                 &control_slots(W, false),
+                chrome_buttons::glyph_edge(),
             )
             .is_none()
         );
@@ -1475,6 +1543,7 @@ mod hover_repaint_tests {
         let mut buffer = ChromeBuffer {
             origin: (0, 0),
             width: W,
+            scale: 1.0,
             active: true,
             maximized: false,
             rounded: false,
@@ -1599,6 +1668,7 @@ mod hover_repaint_tests {
         let mut buffer = ChromeBuffer {
             origin: (0, 0),
             width: narrow,
+            scale: 1.0,
             active: true,
             maximized: false,
             rounded: false,
@@ -1640,6 +1710,7 @@ mod hover_repaint_tests {
         let mut buffer = ChromeBuffer {
             origin: (0, 0),
             width: narrow,
+            scale: 1.0,
             active: true,
             maximized: false,
             rounded: false,

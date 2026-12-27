@@ -341,6 +341,7 @@ fn dropping_the_capture_keeps_cached_bars() {
         ChromeBuffer {
             origin: (0, 0),
             width: 10,
+            scale: 1.0,
             active: true,
             maximized: false,
             rounded: false,
