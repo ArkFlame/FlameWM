@@ -293,7 +293,7 @@ pub fn decode_bytes(bytes: &[u8], format: ImageSourceFormat) -> Result<RgbaImage
 ///
 /// The target is gated first, then — for raster formats — the source header is
 /// gated against [`MAX_DECODE_PIXELS`] before any pixel buffer is allocated.
-/// The pinned decoders have no scaled-decode API (tiny-skia PNG, image-webp and
+/// The pinned decoders have no scaled-decode API (png, image-webp and
 /// gif always produce the natural raster; zune-jpeg has no downscale-by-factor
 /// decode), so PNG/WebP/GIF still decode at natural size internally; the gate
 /// keeps that transient inside the shared pixel budget instead of whatever the

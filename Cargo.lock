@@ -893,6 +893,9 @@ dependencies = [
 [[package]]
 name = "flamewm-dm-sessions"
 version = "0.0.0"
+dependencies = [
+ "flamewm-session-core",
+]
 
 [[package]]
 name = "flamewm-downloads-core"
@@ -968,6 +971,7 @@ dependencies = [
  "flamewm-api",
  "gif",
  "image-webp",
+ "png",
  "resvg",
  "zune-jpeg",
 ]

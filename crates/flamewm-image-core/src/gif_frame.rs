@@ -1,7 +1,9 @@
 //! Bounded GIF decode of the first frame into the shared straight-alpha RGBA8
 //! image contract. The frame is placed on a transparent logical-screen canvas.
 
-use crate::{RgbaImage, check_size_limits};
+use std::num::NonZeroU64;
+
+use crate::{check_size_limits, RgbaImage, MAX_DECODE_PIXELS};
 
 /// Logical-screen size from the GIF header alone; `None` when the bytes are not a GIF header.
 #[must_use]
@@ -20,6 +22,12 @@ pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
 pub fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
+    // The crate's 50 MB per-frame default refuses frames the shared pixel budget allows. The
+    // limit is checked before the frame buffer is allocated. Options are consumed by `read_info`,
+    // so it is set here. The fallback is a 1-byte limit, which fails closed.
+    options.set_memory_limit(gif::MemoryLimit::Bytes(
+        NonZeroU64::new(MAX_DECODE_PIXELS * 4).unwrap_or(NonZeroU64::MIN),
+    ));
     let mut decoder = options
         .read_info(bytes)
         .map_err(|error| error.to_string())?;
@@ -76,5 +84,47 @@ mod tests {
     fn rejects_invalid_and_truncated_gif() {
         assert!(decode(b"not gif").is_err());
         assert!(decode(&include_bytes!("../tests/fixtures/first-frame-4x4.gif")[..20]).is_err());
+    }
+
+    /// Single-frame GIF, solid index 0 (red), with the frame the same size as the screen.
+    fn solid_gif(width: u16, height: u16) -> Vec<u8> {
+        let indices = vec![0_u8; usize::from(width) * usize::from(height)];
+        let palette: [u8; 6] = [255, 0, 0, 0, 0, 255];
+        let mut bytes = Vec::new();
+        {
+            let mut encoder =
+                gif::Encoder::new(&mut bytes, width, height, &palette).expect("GIF encoder");
+            let frame = gif::Frame {
+                width,
+                height,
+                buffer: std::borrow::Cow::Borrowed(indices.as_slice()),
+                ..gif::Frame::default()
+            };
+            encoder.write_frame(&frame).expect("GIF frame");
+        }
+        bytes
+    }
+
+    #[test]
+    fn decodes_frame_above_the_crate_default_memory_limit() {
+        // 4000x4000 RGBA is 64 MB: above gif's 50 MB default, inside the 100 MP shared budget.
+        let bytes = solid_gif(4000, 4000);
+        let image = decode(&bytes).expect("4000x4000 frame within the shared budget");
+        assert_eq!((image.width, image.height), (4000, 4000));
+        assert_eq!(&image.pixels[..4], &[255, 0, 0, 255]);
+        assert_eq!(&image.pixels[image.pixels.len() - 4..], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn refuses_frame_over_the_byte_budget_before_allocating() {
+        // A 1x1 screen with a 65535x65535 frame and no pixel data. The limit check runs before the
+        // frame buffer exists, so this is refused without allocating about 17 GB.
+        let mut bytes = b"GIF89a".to_vec();
+        bytes.extend_from_slice(&[1, 0, 1, 0, 0x80, 0, 0]); // 1x1 screen, 2-colour global table
+        bytes.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        bytes.push(0x2c); // image descriptor
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0]);
+        bytes.extend_from_slice(&[2, 0, 0x3b]); // LZW min code size, empty data, trailer
+        assert!(decode(&bytes).is_err());
     }
 }
