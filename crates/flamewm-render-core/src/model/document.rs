@@ -456,6 +456,9 @@ pub struct RuntimeDocument {
     pub(super) style_overrides: FastMap<u32, RuntimeStyleOverride>,
     /// Subtree alpha per node (see `set_group_opacity`); absent means 1.0.
     pub(super) group_opacity: FastMap<u32, f32>,
+    /// Product of `group_opacity` over each node and its ancestors, one entry per node. Rebuilt by
+    /// `set_group_opacity`; empty when no group opacity is set.
+    pub(super) group_factors: Vec<f32>,
     pub(super) node_backdrops: FastMap<u32, u8>,
     /// The visual surface inside an HTML body, when explicitly projected.
     pub(super) surface_root: Option<u32>,
@@ -600,6 +603,7 @@ impl RuntimeDocument {
             geometry_overrides: FastMap::default(),
             style_overrides: FastMap::default(),
             group_opacity: FastMap::default(),
+            group_factors: Vec::new(),
             node_backdrops: FastMap::default(),
             surface_root: None,
             progress_fills: FastMap::default(),

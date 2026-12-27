@@ -401,9 +401,52 @@ impl RuntimeDocument {
         // Opacity multiplies paint alpha of the subtree only: no box or layout input changes, so
         // damage exactly the subtree's boxes (see `touch_subtree_paint`, which falls back to full).
         if changed {
+            self.rebuild_group_factors();
             self.touch_subtree_paint(index);
         }
         Ok(())
+    }
+
+    /// Resolves [`Self::group_opacity_factor`] for every node in one pass. Each ancestor chain is
+    /// climbed until it reaches a node already resolved, then its factors are filled top-down, so
+    /// each node is visited once. Parents never change after compile, so the table only goes stale
+    /// when `group_opacity` changes, and `set_group_opacity` is the only writer of that map.
+    fn rebuild_group_factors(&mut self) {
+        if self.group_opacity.is_empty() {
+            self.group_factors.clear();
+            return;
+        }
+        let nodes = &self.document.nodes;
+        // Factors are products of finite values in 0..=1, so NaN marks a node not yet resolved.
+        let mut factors = vec![f32::NAN; nodes.len()];
+        let mut chain: Vec<u32> = Vec::new();
+        for start in 0..nodes.len() as u32 {
+            if !factors[start as usize].is_nan() {
+                continue;
+            }
+            let mut index = start;
+            // Factor of the parent of the chain's top node: 1.0 at a root.
+            let mut above = 1.0_f32;
+            loop {
+                let resolved = factors[index as usize];
+                if !resolved.is_nan() {
+                    above = resolved;
+                    break;
+                }
+                chain.push(index);
+                match nodes[index as usize].parent {
+                    // The length check stops a malformed parent cycle from climbing forever.
+                    Some(parent) if chain.len() <= nodes.len() => index = parent,
+                    _ => break,
+                }
+            }
+            for &node in chain.iter().rev() {
+                above *= self.group_opacity.get(&node).copied().unwrap_or(1.0);
+                factors[node as usize] = above;
+            }
+            chain.clear();
+        }
+        self.group_factors = factors;
     }
 
     /// Product of the group opacities of `index` and its ancestors. Cheap when none are set.
@@ -411,6 +454,15 @@ impl RuntimeDocument {
         if self.group_opacity.is_empty() {
             return 1.0;
         }
+        if self.group_factors.len() == self.document.nodes.len() {
+            return self.group_factors[index as usize];
+        }
+        self.walk_group_opacity(index)
+    }
+
+    /// The ancestor walk behind [`Self::group_opacity_factor`], used only when the table is not
+    /// built for the current nodes.
+    fn walk_group_opacity(&self, index: u32) -> f32 {
         let mut factor = 1.0;
         let mut node = Some(index);
         while let Some(current) = node {

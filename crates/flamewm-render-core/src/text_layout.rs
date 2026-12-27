@@ -215,10 +215,14 @@ pub fn layout_text_weighted(
     )
 }
 
-/// Entries kept per thread in the layout cache. Paint re-lays every text node each frame, so the
-/// working set is the visible text of one frame plus recent edits; 256 covers a full desktop.
-pub const LAYOUT_CACHE_CAPACITY: usize = 256;
-const LAYOUT_CACHE_TEXT_CAP: usize = 16 * 1024;
+/// Entries kept per thread in the layout cache. Paint re-lays every text node each frame. Under LRU
+/// a cyclic pass over more keys than the capacity misses on every key, so the cap must cover every
+/// text node a frame paints: 4096 holds a 300-row list with room for a large document.
+pub const LAYOUT_CACHE_CAPACITY: usize = 4096;
+/// Largest text (bytes) stored in the cache. Longer text is laid out every call.
+const LAYOUT_CACHE_TEXT_CAP: usize = 1024 * 1024;
+/// Total key-text bytes the cache may hold per thread; the oldest entries go first.
+const LAYOUT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LayoutKey {
@@ -366,6 +370,8 @@ struct LayoutCache {
     /// are already hashes, so [`BucketBuildHasher`] replaces `SipHash` with one multiply-xor.
     entries: std::collections::HashMap<u64, Vec<CacheEntry>, BucketBuildHasher>,
     len: usize,
+    /// Key-text bytes held by `entries`, bounded by [`LAYOUT_CACHE_BYTES`].
+    bytes: usize,
     clock: u64,
 }
 
@@ -384,9 +390,13 @@ impl LayoutCache {
     }
 
     fn insert(&mut self, key: LayoutKey, hash: u64, layout: Rc<TextLayout>, now: u64) {
-        if self.len >= LAYOUT_CACHE_CAPACITY {
+        let size = key.text.len();
+        while self.len > 0
+            && (self.len >= LAYOUT_CACHE_CAPACITY || self.bytes + size > LAYOUT_CACHE_BYTES)
+        {
             self.evict_oldest();
         }
+        self.bytes += size;
         self.entries.entry(hash).or_default().push(CacheEntry {
             key,
             stamp: now,
@@ -395,33 +405,31 @@ impl LayoutCache {
         self.len += 1;
     }
 
-    /// Removes the least recently used entry. Stamps come from a strictly increasing clock and each
-    /// stamp belongs to one entry, so the minimum names the victim. This scans the at most
-    /// [`LAYOUT_CACHE_CAPACITY`] stored entries, but only on a miss, which already pays for a full
-    /// layout pass; a hit never reaches it.
+    /// Removes the least recently used quarter of the entries in one pass. Stamps come from a
+    /// strictly increasing clock and each stamp belongs to one event, so they are unique and the
+    /// cutoff removes exactly the chosen count. The scan is O(len) but runs once per `len / 4`
+    /// evictions, so each eviction is O(1) amortized. A hit never reaches it.
     fn evict_oldest(&mut self) {
-        let mut oldest: Option<(u64, u64)> = None;
-        for (&hash, bucket) in &self.entries {
-            for entry in bucket {
-                if oldest.is_none_or(|(stamp, _)| entry.stamp < stamp) {
-                    oldest = Some((entry.stamp, hash));
-                }
+        let drop_count = (self.len / 4).max(1);
+        let mut stamps: Vec<u64> = self
+            .entries
+            .values()
+            .flatten()
+            .map(|entry| entry.stamp)
+            .collect();
+        let (_, cutoff, _) = stamps.select_nth_unstable(drop_count - 1);
+        let cutoff = *cutoff;
+        let (mut len, mut bytes) = (0usize, 0usize);
+        self.entries.retain(|_, bucket| {
+            bucket.retain(|entry| entry.stamp > cutoff);
+            for entry in bucket.iter() {
+                len += 1;
+                bytes += entry.key.text.len();
             }
-        }
-        let Some((stamp, hash)) = oldest else {
-            return;
-        };
-        let Some(bucket) = self.entries.get_mut(&hash) else {
-            return;
-        };
-        let Some(position) = bucket.iter().position(|entry| entry.stamp == stamp) else {
-            return;
-        };
-        bucket.swap_remove(position);
-        self.len -= 1;
-        if bucket.is_empty() {
-            self.entries.remove(&hash);
-        }
+            !bucket.is_empty()
+        });
+        self.len = len;
+        self.bytes = bytes;
     }
 }
 
@@ -725,10 +733,10 @@ fn push_chunks<'a>(
     // shrink-wrapped box is re-laid at exactly the width it was measured with, so a caret that
     // claims the last glyph does not fit would drop it onto a second line even though the
     // measured line fits. With a backend installed, measure the exact candidate string instead.
-    let has_backend = measure_hook().is_some();
-    let boundaries = (!has_backend)
-        .then(|| glyphs::shared_caret_positions(text, font_size))
-        .flatten();
+    if measure_hook().is_some() {
+        return push_chunks_measured(lines, text, family, font_size, avail_width, weight);
+    }
+    let boundaries = glyphs::shared_caret_positions(text, font_size);
     let usable = avail_width.is_finite() && avail_width > 0.0;
     // The walk itself carries the byte offset of the current grapheme, so no boundary table is
     // collected: `start`/`start_byte` describe the chunk being filled and slicing stays O(1).
@@ -753,9 +761,6 @@ fn push_chunks<'a>(
                 low = low.min(boundaries[end]);
                 high = high.max(boundaries[end]);
                 high - low
-            }
-            None if has_backend => {
-                text_width(&text[start_byte..end_byte], family, font_size, weight)
             }
             None => end as f32 * estimate - start as f32 * estimate,
         };
@@ -786,6 +791,91 @@ fn push_chunks<'a>(
     }
     // The tail is empty exactly when the last grapheme stood alone as too wide.
     &text[start_byte..]
+}
+
+/// [`push_chunks`] with a backend measure. A chunk is the longest run of graphemes whose measured
+/// width fits, found by a bracket search seeded from the per-char estimate and then a bisection. That
+/// takes O(log L) measures per line, where the linear walk measured every grapheme of a line. Same
+/// breaks as the walk whenever width grows with length (within [`FIT_EPSILON_PX`]). A degenerate
+/// avail pushes one grapheme per line, as the walk does.
+fn push_chunks_measured<'a>(
+    lines: &mut Vec<TextLine>,
+    text: &'a str,
+    family: Option<&str>,
+    font_size: f32,
+    avail_width: f32,
+    weight: u16,
+) -> &'a str {
+    // Byte offset of every grapheme, then the end of the text, so grapheme `i` is
+    // `starts[i]..starts[i + 1]` and a run of graphemes `a..b` is `starts[a]..starts[b]`.
+    let mut starts: Vec<usize> = text.grapheme_indices(true).map(|(byte, _)| byte).collect();
+    let count = starts.len();
+    if count == 0 {
+        return text;
+    }
+    starts.push(text.len());
+    if !(avail_width.is_finite() && avail_width > 0.0) {
+        for pair in starts.windows(2) {
+            push_measured(lines, &text[pair[0]..pair[1]], family, font_size, weight);
+        }
+        return "";
+    }
+    let fits_run = |from: usize, to: usize| {
+        fits(
+            text_width(&text[starts[from]..starts[to]], family, font_size, weight),
+            avail_width,
+        )
+    };
+    let estimate = char_width(font_size);
+    let guess = if estimate > 0.0 && estimate.is_finite() {
+        (avail_width / estimate) as usize
+    } else {
+        1
+    };
+    let mut start = 0usize;
+    while start < count {
+        // `lo` is the largest end known to fit (`start` when none does) and `hi` the smallest end
+        // known not to fit (`count + 1` when none does). Each probe narrows the bracket strictly.
+        let (mut lo, mut hi) = (start, count + 1);
+        let mut probe = start.saturating_add(guess.max(1)).clamp(start + 1, count);
+        let mut step = 1usize;
+        loop {
+            if fits_run(start, probe) {
+                lo = probe;
+            } else {
+                hi = probe;
+            }
+            if hi - lo <= 1 {
+                break;
+            }
+            probe = if lo > start && hi <= count {
+                lo + (hi - lo) / 2
+            } else if lo > start {
+                lo.saturating_add(step).min(count)
+            } else {
+                hi.saturating_sub(step).max(start + 1)
+            };
+            step = step.saturating_mul(2);
+        }
+        if lo == start {
+            // One grapheme wider than the available width still gets its own line.
+            let grapheme = &text[starts[start]..starts[start + 1]];
+            push_measured(lines, grapheme, family, font_size, weight);
+            start += 1;
+        } else if lo == count {
+            return &text[starts[start]..];
+        } else {
+            push_measured(
+                lines,
+                &text[starts[start]..starts[lo]],
+                family,
+                font_size,
+                weight,
+            );
+            start = lo;
+        }
+    }
+    ""
 }
 
 /// Greedy word wrap of one paragraph, fed its text in pieces.
@@ -980,11 +1070,9 @@ mod tests {
         assert_eq!(texts(&layout), vec!["aa bb", "cc"]);
         assert!((layout.line_height - 13.0).abs() < 0.01);
         assert!((layout.height - 26.0).abs() < 0.01);
-        assert!(
-            widths(&layout)
-                .iter()
-                .all(|&w| w <= 5.0 * 10.0 * 0.58 + 0.01)
-        );
+        assert!(widths(&layout)
+            .iter()
+            .all(|&w| w <= 5.0 * 10.0 * 0.58 + 0.01));
     }
 
     #[test]
@@ -1016,11 +1104,9 @@ mod tests {
         let layout = layout_text("abcdefgh", 10.0, 3.0 * 10.0 * 0.58, TextWrap::Wrap, false);
         assert!(layout.lines.len() > 1);
         assert_eq!(layout.lines.iter().map(|l| l.text.len()).sum::<usize>(), 8);
-        assert!(
-            widths(&layout)
-                .iter()
-                .all(|&w| w <= 3.0 * 10.0 * 0.58 + 0.01)
-        );
+        assert!(widths(&layout)
+            .iter()
+            .all(|&w| w <= 3.0 * 10.0 * 0.58 + 0.01));
     }
 
     #[test]
@@ -1515,20 +1601,115 @@ mod tests {
         assert_eq!(stored, len);
     }
 
-    /// After a stream of distinct inserts the cache holds exactly its capacity, and the stored
-    /// entries agree with the counter, so every eviction removes exactly one entry.
+    /// After a stream of distinct inserts the cache stays within its capacity, and the stored
+    /// entries agree with the counter, so every batch eviction keeps the counters exact.
     #[test]
     fn stored_entries_match_len_after_inserts() {
         clear_layout_cache();
         for i in 0..(LAYOUT_CACHE_CAPACITY * 4) {
             let _ = layout_text(&format!("fill {i}"), 13.0, 1000.0, TextWrap::NoWrap, false);
         }
-        let (len, stored) = LAYOUT_CACHE.with(|cache| {
+        let (len, stored, bytes, real_bytes) = LAYOUT_CACHE.with(|cache| {
             let cache = cache.borrow();
-            (cache.len, stored_entries(&cache))
+            let real: usize = cache
+                .entries
+                .values()
+                .flatten()
+                .map(|entry| entry.key.text.len())
+                .sum();
+            (cache.len, stored_entries(&cache), cache.bytes, real)
         });
-        assert_eq!(len, LAYOUT_CACHE_CAPACITY);
+        assert!(len <= LAYOUT_CACHE_CAPACITY);
+        // A batch eviction drops a quarter, so the cache refills from three quarters.
+        assert!(len > LAYOUT_CACHE_CAPACITY * 3 / 4, "len {len}");
         assert_eq!(stored, len);
+        assert_eq!(bytes, real_bytes);
+    }
+
+    /// 300 distinct text nodes painted ten times each lay out once per node: the cache holds the
+    /// whole frame, so no node evicts another.
+    #[test]
+    fn frame_of_300_text_nodes_lays_out_once_each() {
+        clear_layout_cache();
+        let before = layout_pass_count();
+        for _ in 0..10 {
+            for index in 0..300 {
+                let _ = layout_text(
+                    &format!("row {index}"),
+                    13.0,
+                    1000.0,
+                    TextWrap::NoWrap,
+                    false,
+                );
+            }
+        }
+        assert_eq!(layout_pass_count() - before, 300);
+    }
+
+    /// Text above the old 16 KiB guard is cached: five repaints of a 64 KiB node lay out once.
+    #[test]
+    fn large_text_node_is_cached() {
+        clear_layout_cache();
+        let text = "lorem ipsum ".repeat(64 * 1024 / 12);
+        let before = layout_pass_count();
+        for _ in 0..5 {
+            let _ = layout_text(&text, 13.0, 1000.0, TextWrap::NoWrap, false);
+        }
+        assert_eq!(layout_pass_count() - before, 1);
+    }
+
+    /// Two keys in one bucket: the lookup verifies the full key, so a hash collision returns the
+    /// layout stored for the same key and never another key's layout.
+    #[test]
+    fn same_hash_different_key_is_a_miss() {
+        let key = |text: &str| LayoutKey {
+            family: None,
+            text: text.to_owned(),
+            size_bits: 13f32.to_bits(),
+            weight: REGULAR_WEIGHT,
+            avail_bits: 1000f32.to_bits(),
+            wrap: TextWrap::NoWrap,
+            break_anywhere: false,
+            overflow: TextOverflow::Clip,
+            measure: MeasureSource::Fontdue,
+        };
+        let layout = |width: f32| {
+            Rc::new(TextLayout {
+                lines: Vec::new(),
+                width,
+                height: 0.0,
+                line_height: 0.0,
+            })
+        };
+        let mut cache = LayoutCache::default();
+        let stored = key("alpha");
+        let probe = key("beta");
+        let hash = 42;
+        cache.insert(stored.clone(), hash, layout(1.0), 1);
+        let probe_ref = LayoutKeyRef {
+            family: probe.family.as_deref(),
+            text: &probe.text,
+            size_bits: probe.size_bits,
+            weight: probe.weight,
+            avail_bits: probe.avail_bits,
+            wrap: probe.wrap,
+            break_anywhere: probe.break_anywhere,
+            overflow: probe.overflow,
+            measure: probe.measure,
+        };
+        assert!(cache.get(&probe_ref, hash, 2).is_none());
+        let stored_ref = LayoutKeyRef {
+            family: stored.family.as_deref(),
+            text: &stored.text,
+            size_bits: stored.size_bits,
+            weight: stored.weight,
+            avail_bits: stored.avail_bits,
+            wrap: stored.wrap,
+            break_anywhere: stored.break_anywhere,
+            overflow: stored.overflow,
+            measure: stored.measure,
+        };
+        assert_eq!(cache.get(&stored_ref, hash, 3).map(|l| l.width), Some(1.0));
     }
 
     /// A hit moves an entry to the most recently used end, so the next eviction takes its
@@ -1549,10 +1730,8 @@ mod tests {
             TextWrap::NoWrap,
             false,
         );
-        assert_eq!(
-            LAYOUT_CACHE.with(|cache| cache.borrow().len),
-            LAYOUT_CACHE_CAPACITY
-        );
+        let len = LAYOUT_CACHE.with(|cache| cache.borrow().len);
+        assert!(len <= LAYOUT_CACHE_CAPACITY, "cache over capacity: {len}");
         let before = layout_pass_count();
         let _ = layout_text(&key(0), 13.0, 1000.0, TextWrap::NoWrap, false);
         assert_eq!(

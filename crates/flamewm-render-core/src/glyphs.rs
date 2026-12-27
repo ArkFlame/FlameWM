@@ -185,6 +185,9 @@ const SHAPED_SLOTS: u64 = 256;
 const SHAPED_WAYS: u64 = 2;
 const SHAPED_SETS: u64 = SHAPED_SLOTS / SHAPED_WAYS;
 const SHAPED_TEXT_CAP: usize = 512;
+/// Longest text whose stitched run (see `shape_long`) is stored in the shaped table. Longer runs
+/// are stitched on every call, as before.
+const SHAPED_LONG_CAP: usize = 4 * 1024;
 const SHAPED_MASK_CAP: usize = 16 * 1024;
 const FALLBACK_FACE_CAP: usize = 32;
 /// Most font-file bytes the open fallback faces may hold together. fontdue keeps every glyph outline
@@ -1101,7 +1104,25 @@ impl Run<'_> {
         if text.len() <= SHAPED_TEXT_CAP {
             return Some(self.shape_chunk(text));
         }
-        self.shape_long(text)
+        if text.len() > SHAPED_LONG_CAP {
+            return self.shape_long(text);
+        }
+        // A stitched run is stored under the whole text, so a repeat call is one hash and a clone.
+        let key = &self.style.key;
+        let hash = self.cache.shaped.hash(key, text);
+        if let Some(run) = self.cache.shaped.get(hash, key, text) {
+            return Some(run);
+        }
+        let run = self.shape_long(text)?;
+        self.cache.shaped.insert(
+            hash,
+            ShapedEntry {
+                key: self.style.key.clone(),
+                text: text.into(),
+                run: Arc::clone(&run),
+            },
+        );
+        Some(run)
     }
 
     /// One cached shaped run for `text`, which must fit [`SHAPED_TEXT_CAP`].
