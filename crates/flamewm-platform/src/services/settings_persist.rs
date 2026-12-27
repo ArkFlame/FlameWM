@@ -137,13 +137,8 @@ impl Shared {
         })
     }
 
-    /// Queues the write for `due`. Runs inline on the caller only when the `disk_io` queue is full.
-    fn schedule_at(self: &Arc<Self>, due: Instant) {
-        disk_io::submit_at(due, self.key.clone(), OWNER, self.job());
-    }
-
-    /// Queues a retry for `due`. Never runs inline, so a full queue cannot recurse: the state then
-    /// stays pending until the next schedule or flush.
+    /// Queues a write (debounced or retry) for `due`. Never runs inline, so a full queue cannot
+    /// recurse or block the caller: the state then stays pending until the next schedule or flush.
     fn arm_retry(self: &Arc<Self>, due: Instant) {
         let _ = disk_io::try_submit_at(due, self.key.clone(), OWNER, self.job());
     }
@@ -266,7 +261,8 @@ impl SettingsWriter {
         }
     }
 
-    /// Queues serialized `text` for a debounced write. Never blocks on disk.
+    /// Queues serialized `text` for a debounced write. Never blocks on disk and never writes on the
+    /// caller: if the background queue is full, the text stays pending for the next schedule or flush.
     pub fn schedule(&self, text: String) {
         self.schedule_payload(PersistPayload::Text(text));
     }
@@ -296,7 +292,14 @@ impl SettingsWriter {
         let mut guard = shared.lock_sink();
         let taken = shared.lock_state().pending.take();
         let result = match taken {
-            Some(payload) => shared.write_or_keep(&mut guard, payload),
+            Some(payload) => {
+                let outcome = shared.write_or_keep(&mut guard, payload);
+                // A successful write supersedes any background failure stored before it.
+                if outcome.is_ok() {
+                    shared.lock_state().background_error = None;
+                }
+                outcome
+            }
             None => Ok(()),
         };
         let background = shared.lock_state().background_error.take();
@@ -324,7 +327,7 @@ impl SettingsWriter {
             state.pending = Some(payload);
             state.deadline(shared.windows)
         };
-        shared.schedule_at(due);
+        shared.arm_retry(due);
     }
 
     fn write_now_payload(&self, payload: PersistPayload) -> FlameResult<()> {
@@ -770,11 +773,9 @@ mod tests {
     #[test]
     fn strict_file_load_still_rejects_out_of_range_values() {
         let text = "revision=2\ntaskbarHeight=200\n";
-        assert!(
-            crate::settings::ConfigStore::default()
-                .parse_snapshot(text)
-                .is_err()
-        );
+        assert!(crate::settings::ConfigStore::default()
+            .parse_snapshot(text)
+            .is_err());
         let (snapshot, clamped) = crate::settings::ConfigStore::default()
             .parse_snapshot_clamped(text)
             .expect("clamped reparse");

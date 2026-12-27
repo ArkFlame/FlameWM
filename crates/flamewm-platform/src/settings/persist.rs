@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::SystemTime;
 
 use flamewm_api::safe_config::quarantine_before_save;
@@ -28,19 +28,6 @@ pub(crate) enum PersistOutcome {
 /// Pure check that `path` can be handed to the atomic writer.
 pub(crate) fn is_writable_target(path: &Path) -> bool {
     !path.as_os_str().is_empty() && path.file_name().is_some()
-}
-
-/// Pure sibling temp name used for a write attempt, mirroring the atomic writer's scheme.
-#[allow(dead_code)] // clippy: no caller yet; the atomic writer does not call it
-pub(crate) fn temp_name(path: &Path, pid: u32, sequence: u64) -> Option<PathBuf> {
-    let file_name = path.file_name()?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut name = file_name.to_os_string();
-    name.push(format!(".{pid}.{sequence}.tmp"));
-    Some(parent.join(name))
 }
 
 /// Build the single-line notice for a failed write. Pure: no printing, no IO.
@@ -131,23 +118,6 @@ mod tests {
         assert!(!is_writable_target(Path::new("/")));
         assert!(is_writable_target(Path::new("settings")));
         assert!(is_writable_target(Path::new("/tmp/flamewm/settings")));
-    }
-
-    #[test]
-    fn temp_name_is_a_sibling_with_pid_and_sequence() {
-        let path = Path::new("/home/user/.config/flamewm/settings");
-        assert_eq!(
-            temp_name(path, 4242, 7),
-            Some(PathBuf::from(
-                "/home/user/.config/flamewm/settings.4242.7.tmp"
-            ))
-        );
-    }
-
-    #[test]
-    fn temp_name_rejects_path_without_file_name() {
-        assert_eq!(temp_name(Path::new(""), 1, 0), None);
-        assert_eq!(temp_name(Path::new("/"), 1, 0), None);
     }
 
     #[test]

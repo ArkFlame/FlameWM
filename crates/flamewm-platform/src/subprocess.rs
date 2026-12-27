@@ -7,12 +7,14 @@
 
 use std::io::{self, ErrorKind, Read};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use flamewm_reactor::pidfd;
+use rustix::process::{kill_process_group, Pid, Signal};
 
 /// How long a child may linger after `SIGKILL` before it is abandoned (logged, never waited on).
 pub const KILL_REAP_LIMIT: Duration = Duration::from_secs(2);
@@ -27,10 +29,12 @@ const MAX_CAPTURE: usize = 1 << 20;
 /// Time allowed, after the child exits, to collect output from both pipes combined.
 const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 
-/// `Command::output` with a deadline. The child is killed at `limit` and the call returns a
+/// `Command::output` with a deadline. The child runs in its own process group; at `limit` that
+/// group is killed, so grandchildren that inherited the pipes die too, and the call returns a
 /// `TimedOut` error. Output is drained on reader threads and collected for at most one extra
 /// second after the child exits, because a daemonizing child (gnome-keyring-daemon) can keep the
-/// pipes open; whatever was read by then is returned.
+/// pipes open; whatever was read by then is returned. Such a daemon is left running after a
+/// normal exit, since it has not outlived the deadline.
 ///
 /// # Errors
 /// Returns the spawn error, the wait error, or `TimedOut` when the child outlives `limit`.
@@ -39,13 +43,14 @@ pub fn output_bounded(command: &mut Command, limit: Duration) -> io::Result<Outp
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()?;
     let stdout = drain(child.stdout.take().map(boxed_reader));
     let stderr = drain(child.stderr.take().map(boxed_reader));
     let status = match wait_bounded(&mut child, limit) {
         Ok(Some(status)) => status,
         Ok(None) => {
-            let reaped = reap_after_kill(&mut child, KILL_REAP_LIMIT);
+            let reaped = kill_group_and_reap(&mut child);
             return Err(io::Error::new(
                 ErrorKind::TimedOut,
                 format!(
@@ -68,6 +73,14 @@ pub fn output_bounded(command: &mut Command, limit: Duration) -> io::Result<Outp
         stdout: collect(&stdout, deadline),
         stderr: collect(&stderr, deadline),
     })
+}
+
+/// Kills the process group of a still-running child spawned with `process_group(0)`, then reaps
+/// the child. The group is signalled before the child is reaped: while the group exists its id stays
+/// reserved, so the signal cannot reach a reused pid. Returns [`reap_after_kill`]'s result.
+fn kill_group_and_reap(child: &mut Child) -> bool {
+    let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    reap_after_kill(child, KILL_REAP_LIMIT)
 }
 
 fn boxed_reader<R: Read + Send + 'static>(stream: R) -> Box<dyn Read + Send> {
