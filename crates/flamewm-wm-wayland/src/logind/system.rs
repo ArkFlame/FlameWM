@@ -2,8 +2,8 @@ use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::time::Duration;
 
 use dbus::arg::OwnedFd as DbusFd;
-use dbus::blocking::Connection;
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+use dbus::blocking::Connection;
 use dbus::channel::{BusType, Channel};
 use dbus::message::MatchRule;
 
@@ -192,18 +192,18 @@ impl Bus for SystemBus {
 
     fn session_seat(&self, session_path: &str) -> Result<(String, String), LogindError> {
         let (name, path): (String, dbus::Path<'static>) =
-            self.session_property(session_path, "Seat", CallKind::Method)?;
+            self.session_property(session_path, "Seat", CallKind::Property)?;
         Ok((name, path.to_string()))
     }
 
     fn session_uid(&self, session_path: &str) -> Result<u32, LogindError> {
         let (uid, _path): (u32, dbus::Path<'static>) =
-            self.session_property(session_path, "User", CallKind::Method)?;
+            self.session_property(session_path, "User", CallKind::Property)?;
         Ok(uid)
     }
 
     fn session_class(&self, session_path: &str) -> Result<String, LogindError> {
-        self.session_property(session_path, "Class", CallKind::Method)
+        self.session_property(session_path, "Class", CallKind::Property)
     }
 
     fn session_active(&self, session_path: &str) -> Result<bool, LogindError> {

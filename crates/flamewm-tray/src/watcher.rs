@@ -59,6 +59,9 @@ const MAX_THEME_CACHE_ENTRIES: usize = 64;
 const MAX_THEME_CACHE_DIRS: usize = 64;
 /// Age every listed directory must reach before its walk is cached. See `ThemeIconCache::settle`.
 const THEME_MTIME_SETTLE: Duration = Duration::from_secs(2);
+/// How long a walk that cannot be cached (too recent, too many directories, unreadable) answers
+/// for the same name, so one refresh burst walks the theme once instead of once per reply.
+const THEME_UNCACHED_TTL: Duration = Duration::from_secs(1);
 /// How long a request to an item may go unanswered before it is treated as failed. A hung
 /// application then cannot hold its layout or refresh slot forever.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -239,10 +242,20 @@ struct ThemeLookup {
     found: Option<PathBuf>,
 }
 
+/// A walk that was not stored in [`ThemeLookup`] form, kept for [`THEME_UNCACHED_TTL`] only.
+struct UncachedLookup {
+    /// The canonical directory the walk started from, as for [`ThemeLookup::dir`].
+    dir: PathBuf,
+    at: Instant,
+    found: Option<PathBuf>,
+}
+
 /// Memoised `IconName` lookups, keyed by the raw `IconThemePath` and `IconName`. A stored answer is
 /// reused only while every directory its walk listed still has the mtime it had then.
 struct ThemeIconCache {
     lookups: HashMap<(String, String), ThemeLookup>,
+    /// Walks that could not be stored in `lookups`, reused for a short time only.
+    uncached: HashMap<(String, String), UncachedLookup>,
     /// A walk is stored only when every directory it listed is at least this old. Filesystems stamp
     /// mtimes coarsely, so a change made in the same stamp as the listing would look like no change.
     settle: Duration,
@@ -252,6 +265,7 @@ impl Default for ThemeIconCache {
     fn default() -> Self {
         Self {
             lookups: HashMap::new(),
+            uncached: HashMap::new(),
             settle: THEME_MTIME_SETTLE,
         }
     }
@@ -319,6 +333,21 @@ impl TrayWatcher {
         let visited = visited?;
         match_acks(matches, Instant::now())?;
         Ok(visited)
+    }
+
+    /// Earliest instant an in-flight request times out, or `None` when none is pending. The shell
+    /// arms a one-shot wake for it and calls [`Self::expire_timeouts`] when the wake fires.
+    #[must_use]
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.state.next_expiry()
+    }
+
+    /// Settles the requests that timed out with no bus traffic, then sends what they left queued
+    /// (an owner lookup that is retried). Same order as the tail of [`Self::on_ready`].
+    pub fn expire_timeouts(&mut self) {
+        let Self { pump, state, .. } = self;
+        state.expire_pending(pump, Instant::now());
+        state.flush_dirty(pump);
     }
 
     /// Current items in key order with their reduced properties.
@@ -678,6 +707,16 @@ impl WatcherState {
                 self.pending.remove(&serial)
             })
             .collect()
+    }
+
+    /// Earliest timeout among requests still in flight. A reply that already settled its request
+    /// leaves only a stale `sent_at` entry, which is skipped here and dropped by `take_expired`.
+    fn next_expiry(&self) -> Option<Instant> {
+        self.sent_at
+            .iter()
+            .filter(|(serial, _)| self.pending.contains_key(serial))
+            .filter_map(|(_, sent)| sent.checked_add(REQUEST_TIMEOUT))
+            .min()
     }
 
     /// Records `pending` as sent under `serial`, so `take_expired` can time it out.
@@ -1415,6 +1454,7 @@ impl ThemeIconCache {
         }
         let dir = theme_root_dir(root)?;
         let key = (root.to_owned(), name.to_owned());
+        let now = Instant::now();
         if let Some(lookup) = self.lookups.get(&key)
             && lookup.dir == dir
             && lookup
@@ -1424,13 +1464,20 @@ impl ThemeIconCache {
         {
             return lookup.found.as_deref().and_then(sized_icon_path);
         }
+        if let Some(lookup) = self.uncached.get(&key)
+            && lookup.dir == dir
+            && now.duration_since(lookup.at) < THEME_UNCACHED_TTL
+        {
+            return lookup.found.as_deref().and_then(sized_icon_path);
+        }
         let mut walk = WalkLog::default();
         let mut budget = MAX_THEME_SCAN_ENTRIES;
         let found = find_named_icon(&dir, name, MAX_THEME_SCAN_DEPTH, &mut budget, &mut walk);
         let answer = found.as_deref().and_then(sized_icon_path);
-        let now = SystemTime::now();
+        let wall_now = SystemTime::now();
         let settled = walk.listed.iter().all(|(_, modified)| {
-            now.duration_since(*modified)
+            wall_now
+                .duration_since(*modified)
                 .is_ok_and(|age| age >= self.settle)
         });
         if !walk.unreplayable && settled && walk.listed.len() <= MAX_THEME_CACHE_DIRS {
@@ -1442,6 +1489,18 @@ impl ThemeIconCache {
                 ThemeLookup {
                     dir,
                     listed: walk.listed,
+                    found,
+                },
+            );
+        } else {
+            if self.uncached.len() >= MAX_THEME_CACHE_ENTRIES {
+                self.uncached.clear();
+            }
+            self.uncached.insert(
+                key,
+                UncachedLookup {
+                    dir,
+                    at: now,
                     found,
                 },
             );
@@ -1972,6 +2031,18 @@ mod request_timeout_tests {
     }
 
     #[test]
+    fn next_expiry_is_the_earliest_in_flight_timeout() {
+        let mut state = WatcherState::default();
+        assert_eq!(state.next_expiry(), None);
+        state.track(60, Pending::Layout(item(":1.9")));
+        let sent = state.sent_at[&60];
+        assert_eq!(state.next_expiry(), Some(sent + REQUEST_TIMEOUT));
+        // A settled request no longer holds the wake, even though its timestamp remains.
+        state.pending.remove(&60);
+        assert_eq!(state.next_expiry(), None);
+    }
+
+    #[test]
     fn match_acks_fail_only_when_the_bus_refused_or_never_answered() {
         assert_eq!(match_failure(MatchCallOutcome::Ready), None);
         assert_eq!(match_failure(MatchCallOutcome::Pending), None);
@@ -2223,6 +2294,21 @@ mod tests {
             cache.resolve(&root, "app-status"),
             Some(second.to_str().expect("utf-8 path").to_owned())
         );
+    }
+
+    #[test]
+    fn walk_too_recent_to_cache_is_reused_for_a_short_ttl() {
+        let scratch = ScratchDir::new("uncached-ttl");
+        let root = scratch.0.to_str().expect("utf-8 root").to_owned();
+        let first = scratch.touch("app-status.png");
+        // The directory was written just now, so the walk sits inside the settle window and is not
+        // stored. A repeat lookup within the TTL must reuse the answer instead of walking again.
+        let mut cache = ThemeIconCache::default();
+        let first_text = first.to_str().expect("utf-8 path").to_owned();
+        assert_eq!(cache.resolve(&root, "app-status"), Some(first_text.clone()));
+        assert!(cache.lookups.is_empty());
+        std::fs::remove_file(&first).expect("remove icon");
+        assert_eq!(cache.resolve(&root, "app-status"), Some(first_text));
     }
 
     #[test]
