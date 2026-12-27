@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_integrations_core::pulse::{PulseController, PulseIntent};
 use libpulse_binding as pulse;
 use pulse::callbacks::ListResult;
+use pulse::context::ext_stream_restore::{Info as StreamRestoreInfo, StreamRestore};
 use pulse::context::introspect::{Introspector, SinkInfo, SinkInputInfo, SourceInfo};
 use pulse::context::subscribe::{Facility, InterestMaskSet, Operation as SubscribeOperation};
 use pulse::context::{Context, FlagSet as ContextFlagSet, State as ContextState};
@@ -529,30 +531,23 @@ fn select_default_device(context: &mut Context, role: DefaultRole, name: &str, h
             return;
         };
         let restore_target = target.clone();
+        let restore_hub = hub.clone();
+        let mut rewrites: Vec<StreamRestoreInfo<'static>> = Vec::new();
         let _restore = restore_reader.read(move |result| match result {
-            ListResult::Item(info)
-                if info
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with(role.restore_prefix())) =>
-            {
-                let mut entry = info.to_owned();
-                entry.device = Some(Cow::Owned(restore_target.clone()));
-                let _write = restore_writer.write(
-                    pulse::proplist::UpdateMode::Replace,
-                    &[&entry],
-                    true,
-                    |ok| {
-                        if !ok {
-                            eprintln!("flamewm-integrations-linux: stream restore update rejected");
-                        }
-                    },
-                );
+            ListResult::Item(info) => {
+                if let Some(entry) = restore_rewrite(role, info, &restore_target) {
+                    rewrites.push(entry);
+                }
+            }
+            ListResult::End => {
+                let batch = std::mem::take(&mut rewrites);
+                write_restore_batch(&mut restore_writer, &restore_hub, batch);
             }
             ListResult::Error => {
-                eprintln!("flamewm-integrations-linux: stream restore unavailable");
+                if !STREAM_RESTORE_UNAVAILABLE_LOGGED.swap(true, Ordering::Relaxed) {
+                    eprintln!("flamewm-integrations-linux: stream restore unavailable");
+                }
             }
-            _ => {}
         });
         let stream_target = target.clone();
         let _streams: Box<dyn std::any::Any> = match role {
@@ -586,6 +581,76 @@ fn select_default_device(context: &mut Context, role: DefaultRole, name: &str, h
         DefaultRole::Sink => context.set_default_sink(name, on_set),
         DefaultRole::Source => context.set_default_source(name, on_set),
     };
+}
+
+/// Set once the server reports the stream-restore extension missing, so the notice is logged once
+/// per process rather than on every default change.
+static STREAM_RESTORE_UNAVAILABLE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// The stream-restore entry to write back for one stored entry, or `None` when the entry is not an
+/// app stream of this role, already targets `target`, or (for an input) is a recorder of a monitor
+/// source, which must keep its monitor. The monitor test is `is_monitor_source_name`, the same rule
+/// the stream-move branch applies to live source outputs.
+fn restore_rewrite(
+    role: DefaultRole,
+    entry: &StreamRestoreInfo<'_>,
+    target: &str,
+) -> Option<StreamRestoreInfo<'static>> {
+    let is_app_entry = entry
+        .name
+        .as_deref()
+        .is_some_and(|name| name.starts_with(role.restore_prefix()));
+    if !is_app_entry {
+        return None;
+    }
+    let device = entry.device.as_deref();
+    if device == Some(target) {
+        return None;
+    }
+    if matches!(role, DefaultRole::Source) && device.is_some_and(is_monitor_source_name) {
+        return None;
+    }
+    let mut rewritten = entry.to_owned();
+    rewritten.device = Some(Cow::Owned(target.to_owned()));
+    Some(rewritten)
+}
+
+/// Writes every rewritten stream-restore entry of one read in a single call. A rejection names the
+/// entries and the context's last error code.
+fn write_restore_batch(
+    writer: &mut StreamRestore,
+    hub: &Hub,
+    batch: Vec<StreamRestoreInfo<'static>>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let names: Vec<String> = batch
+        .iter()
+        .filter_map(|entry| entry.name.as_deref().map(str::to_owned))
+        .collect();
+    let refs: Vec<&StreamRestoreInfo<'_>> = batch.iter().collect();
+    let hub = hub.clone();
+    let _write = writer.write(
+        pulse::proplist::UpdateMode::Replace,
+        &refs,
+        true,
+        move |ok| {
+            if !ok {
+                let errno = hub
+                    .context
+                    .upgrade()
+                    .and_then(|slot| {
+                        let context = slot.try_borrow().ok()?;
+                        context.as_ref().map(|c| c.errno().to_string())
+                    })
+                    .unwrap_or_else(|| "unavailable".to_owned());
+                eprintln!(
+                    "flamewm-integrations-linux: stream restore update rejected for {names:?} (errno: {errno})"
+                );
+            }
+        },
+    );
 }
 
 fn report_stream_move(ok: bool) {
