@@ -718,6 +718,30 @@ fn set_shortcut_persists_binding_across_restart() {
 }
 
 #[test]
+fn transferred_shortcut_keeps_the_previous_owner_unassigned_after_restart() {
+    let path = fixture_path("hotkey-transfer");
+    let mut host = started_hotkey_host(&path);
+    let revision = host.shortcut_revision();
+    host.set_shortcut(ACTION_WINDOW_CLOSE, "Super+F8", revision)
+        .expect("assign first owner");
+    let revision = host.shortcut_revision();
+    host.set_shortcut(ACTION_TOGGLE_START_MENU, "Super+F8", revision)
+        .expect("transfer to second owner");
+    let live = host.shortcut_snapshot().bindings;
+    assert_eq!(
+        live.get(ACTION_WINDOW_CLOSE),
+        Some(&KeyBinding::unassigned())
+    );
+    assert_eq!(
+        live.get(ACTION_TOGGLE_START_MENU),
+        Some(&KeyBinding::assigned("Super+F8"))
+    );
+    let reloaded = started_hotkey_host(&path);
+    assert_eq!(reloaded.shortcut_snapshot().bindings, live);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn reset_shortcut_removes_persisted_override_and_restores_default() {
     let path = fixture_path("hotkey-reset");
     std::fs::write(&path, "hotkey.WindowClose=Super+F8\n").expect("write override fixture");

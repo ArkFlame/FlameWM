@@ -147,7 +147,7 @@ use output_layout::{
     subtract_panel_strip,
 };
 use rubber::{
-    RubberItem, apply_rubber_hits, drop_missing_selected, end_rubber_gesture,
+    RubberItem, apply_rubber_hits, drop_missing_selected, end_rubber_gesture, flush_band,
     normalized_selection_rect, rubber_bounds, rubber_snapshot, set_selection_overlay,
     sync_selection_visuals, take_due_point,
 };
@@ -713,8 +713,10 @@ pub fn main() -> Result<(), String> {
                     // rect exists exactly when `next_flush_at` is armed, and a rubber point is
                     // only meaningful while one is pending, so an ordinary motion flush skips
                     // both clock reads instead of paying them for nothing.
-                    if state.marquee.next_flush_at().is_some() {
-                        state.marquee.flush_pending();
+                    if state.marquee.next_flush_at().is_some()
+                        && let Err(error) = flush_band(document, &mut state)
+                    {
+                        eprintln!("desktop: band flush failed (continuing): {error}");
                     }
                     if state.rubber_pending.is_some()
                         && let Err(error) = apply_pending_rubber(document, &mut state)

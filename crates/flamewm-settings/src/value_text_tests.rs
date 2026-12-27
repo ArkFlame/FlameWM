@@ -208,10 +208,7 @@ fn appearance_actions_parse_to_their_exact_typed_targets() {
         "settings.accent-opacity.down",
         Ok(SettingsAction::PercentStep("accentOpacity", -1))
     );
-    assert_action!(
-        "settings.toggle.maximizeAnimationEnabled",
-        Ok(SettingsAction::Toggle("maximizeAnimationEnabled"))
-    );
+    assert!(parse_action("settings.toggle.maximizeAnimationEnabled").is_err());
     assert_action!(
         "settings.titlebar.button-style.square",
         Ok(SettingsAction::TextSelect {

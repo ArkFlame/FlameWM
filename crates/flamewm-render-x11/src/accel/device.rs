@@ -8,8 +8,14 @@ pub(crate) trait GpuPixels: PixelBackend {
     fn device(&self) -> &str;
 }
 
+/// One opened device, as the fallback chain returns it from whichever thread ran the open.
+pub(crate) type OpenedGpu = Box<dyn GpuPixels + Send>;
+
 pub(crate) enum GpuSlot {
     Untried,
+    /// The open runs on a worker thread (it spawns the helper and waits for its handshake, which
+    /// can take seconds under load). Pixel ops paint on the CPU until the result arrives.
+    Opening(std::sync::mpsc::Receiver<Option<OpenedGpu>>),
     Ready(Box<dyn GpuPixels>),
     Failed,
 }
@@ -84,16 +90,43 @@ impl PixelBackend for gles::GpuBlur {
 /// child), then `Failed` so the caller runs the CPU raster. Every failed stage emits one failure
 /// record; the first usable device is kept, with software devices marked as degraded.
 pub(crate) fn open_gpu() -> GpuSlot {
-    open_gpu_with(&|mode| {
-        helper::RemoteGpu::spawn(mode).map(|gpu| Box::new(gpu) as Box<dyn GpuPixels>)
-    })
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new()
+        .name("flamewm-gpu-open".to_owned())
+        .spawn(move || {
+            let opened = open_chain(&|mode| {
+                helper::RemoteGpu::spawn(mode).map(|gpu| Box::new(gpu) as OpenedGpu)
+            });
+            // A receiver dropped with its thread means nobody wants the device: dropping `opened`
+            // here kills the helper child.
+            let _ = sender.send(opened);
+        });
+    match started {
+        Ok(_) => GpuSlot::Opening(receiver),
+        Err(error) => {
+            let error = format!("failed to start the GPU open thread: {error}");
+            gpu_failure_record("hardware-gl", &error, "works:render|degraded:cpu-raster");
+            record_fallback(FallbackReason::InitFailed(error));
+            GpuSlot::Failed
+        }
+    }
 }
 
-/// Chain body with the helper spawn injectable. Fault tests fail each tier without a GPU child;
-/// production passes the real spawn and behaves exactly as before.
+/// The chain with the helper spawn injectable, run to completion on the calling thread. Fault tests
+/// fail each tier without a GPU child; production runs [`open_chain`] on a worker via [`open_gpu`].
+#[cfg(test)]
 pub(crate) fn open_gpu_with(
-    spawn: &dyn Fn(helper::GpuMode) -> Result<Box<dyn GpuPixels>, String>,
+    spawn: &dyn Fn(helper::GpuMode) -> Result<OpenedGpu, String>,
 ) -> GpuSlot {
+    match open_chain(spawn) {
+        Some(gpu) => GpuSlot::Ready(gpu),
+        None => GpuSlot::Failed,
+    }
+}
+
+/// Walks the fallback chain: hardware GL, then software GL, then `None` (the CPU raster). Records the
+/// outcome of each stage. Pure with respect to the UI thread, so it may run on a worker.
+fn open_chain(spawn: &dyn Fn(helper::GpuMode) -> Result<OpenedGpu, String>) -> Option<OpenedGpu> {
     let hardware = match spawn(helper::GpuMode::Hardware) {
         // A cold driver start can outlast the startup deadline. One more hardware start is tried
         // before the software tier; any other failure (missing binary, GL init error) is final.
@@ -107,7 +140,7 @@ pub(crate) fn open_gpu_with(
         Ok(gpu) if !is_software_renderer(gpu.device()) => {
             eprintln!("flamewm-render-x11: GPU acceleration on {}", gpu.device());
             record_ready(gpu.kind(), gpu.device());
-            return GpuSlot::Ready(gpu);
+            return Some(gpu);
         }
         Ok(gpu) => {
             // A hardware request that resolves to llvmpipe has already reached the software-GL
@@ -118,7 +151,7 @@ pub(crate) fn open_gpu_with(
                 "works:gpu-raster|degraded:hardware-accel",
             );
             record_software(gpu.kind(), gpu.device());
-            return GpuSlot::Ready(gpu);
+            return Some(gpu);
         }
         Err(error) => gpu_failure_record(
             "hardware-gl",
@@ -129,12 +162,12 @@ pub(crate) fn open_gpu_with(
     match spawn(helper::GpuMode::Software) {
         Ok(gpu) => {
             record_software(gpu.kind(), gpu.device());
-            GpuSlot::Ready(gpu)
+            Some(gpu)
         }
         Err(error) => {
             gpu_failure_record("software-gl", &error, "works:render|degraded:cpu-raster");
             record_fallback(FallbackReason::InitFailed(error));
-            GpuSlot::Failed
+            None
         }
     }
 }
@@ -165,6 +198,20 @@ pub(crate) fn try_gpu_with(
             #[cfg(test)]
             INIT_CALLS.with(|calls| calls.set(calls.get() + 1));
             *slot = open();
+        }
+        // An open still running on its worker never blocks this call: the op paints on the CPU and
+        // the device is picked up by a later op.
+        let polled = match &*slot {
+            GpuSlot::Opening(receiver) => Some(receiver.try_recv()),
+            _ => None,
+        };
+        match polled {
+            None => {}
+            Some(Ok(Some(gpu))) => *slot = GpuSlot::Ready(gpu),
+            Some(Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                *slot = GpuSlot::Failed;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return false,
         }
         let GpuSlot::Ready(gpu) = &mut *slot else {
             return false;

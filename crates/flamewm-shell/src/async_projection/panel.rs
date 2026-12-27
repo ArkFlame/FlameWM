@@ -910,12 +910,11 @@ mod tests {
         assert_eq!(doc.visible.get("tray-battery-050"), Some(&true));
         assert_eq!(doc.visible.get("tray-battery-caution"), Some(&false));
 
-        // Unknown (plugged in, not charging) stays shown by default; only the
-        // battery-only-when-relevant setting hides it.
+        // Unknown (plugged in, not charging) is hidden by default.
         std::rc::Rc::make_mut(&mut snapshot.system).power.percent = 87;
         std::rc::Rc::make_mut(&mut snapshot.system).power.state = PowerState::Unknown;
         let doc = project_changed(PanelView::first(&snapshot), changed);
-        assert_eq!(doc.visible.get("tray-battery"), Some(&true));
+        assert_eq!(doc.visible.get("tray-battery"), Some(&false));
         let relevant_only = TaskbarItems {
             battery_only_when_relevant: true,
             ..TaskbarItems::default()

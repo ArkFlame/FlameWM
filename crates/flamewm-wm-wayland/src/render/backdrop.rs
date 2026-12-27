@@ -253,23 +253,6 @@ impl smithay::backend::renderer::element::RenderElement<GlowRenderer> for Transl
     }
 }
 
-/// and a rubber-band drag commits the desktop surface on every motion; the trailing wake
-/// ([`schedule_desktop_wake`]) recaptures the final state once the burst settles.
-pub(super) const DESKTOP_RECAPTURE_INTERVAL: Duration = Duration::from_millis(100);
-/// Duty-cycle cap for the recapture: after a capture that took `cost` on the render thread, the next
-/// one waits `cost * DESKTOP_CAPTURE_DUTY_DIVISOR`, so under a commit storm captures take at most
-/// 1/DIVISOR of the render thread. A cheap capture keeps the [`DESKTOP_RECAPTURE_INTERVAL`] cadence.
-pub(super) const DESKTOP_CAPTURE_DUTY_DIVISOR: u32 = 10;
-/// Upper bound on the cadence, so a slow capture never leaves the chrome tint stale for long.
-pub(super) const DESKTOP_RECAPTURE_MAX_INTERVAL: Duration = Duration::from_millis(400);
-
-/// Minimum time between two desktop captures, given how long the previous one took.
-pub(super) fn recapture_interval(last_cost: Duration) -> Duration {
-    last_cost
-        .saturating_mul(DESKTOP_CAPTURE_DUTY_DIVISOR)
-        .clamp(DESKTOP_RECAPTURE_INTERVAL, DESKTOP_RECAPTURE_MAX_INTERVAL)
-}
-
 /// Physical rect of one stamp entry, `(x, y, w, h)`.
 pub(super) type StampRect = (i32, i32, i32, i32);
 
@@ -745,10 +728,6 @@ pub(super) struct DesktopBackdrop {
     pub(super) pixels: Vec<u8>,
     /// Bumped by every capture, so a titlebar knows its uploaded copy is stale.
     pub(super) generation: u64,
-    pub(super) captured_at: Instant,
-    /// Render-thread time the capture took (element build, scene render, readback, blur). Sets the
-    /// next recapture cadence via [`recapture_interval`].
-    pub(super) capture_cost: Duration,
 }
 
 /// Samples a reduced capture of a `src` physical-pixel region into a `w` x `h` logical buffer. The
@@ -959,10 +938,7 @@ fn readback_state(issued: Instant, now: Instant, ready: impl FnOnce() -> bool) -
 
 #[cfg(test)]
 mod readback_deadline_tests {
-    use super::{
-        DESKTOP_RETRY_AFTER, DESKTOP_SCALE, READBACK_TIMEOUT, ReadbackState, can_reduce_gpu,
-        desktop_retry_wait, readback_state,
-    };
+    use super::{DESKTOP_SCALE, READBACK_TIMEOUT, ReadbackState, can_reduce_gpu, readback_state};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -971,15 +947,6 @@ mod readback_deadline_tests {
         assert!(!can_reduce_gpu((DESKTOP_SCALE, DESKTOP_SCALE - 1)));
         assert!(can_reduce_gpu((DESKTOP_SCALE, DESKTOP_SCALE)));
         assert!(can_reduce_gpu((DESKTOP_SCALE + 1, DESKTOP_SCALE + 2)));
-    }
-
-    #[test]
-    fn desktop_retry_wait_expires_at_its_deadline() {
-        let now = Instant::now();
-        let previous = DESKTOP_RETRY_AFTER.replace(Some(now + Duration::from_secs(5)));
-        assert_eq!(desktop_retry_wait(now), Some(Duration::from_secs(5)));
-        assert_eq!(desktop_retry_wait(now + Duration::from_secs(6)), None);
-        DESKTOP_RETRY_AFTER.set(previous);
     }
 
     #[test]
@@ -1262,8 +1229,6 @@ struct CaptureMeta {
     blur_percent: u8,
     /// Stamp of the scene the capture drew, so a later commit that changed it still forces a recapture.
     commits: Vec<StampEntry>,
-    /// Render-thread time spent on this capture so far. Sets the next recapture cadence.
-    cost: Duration,
 }
 
 /// A capture in flight, one per output. The desktop it replaces stays on screen until it is installed.
@@ -1296,66 +1261,18 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// Whether a fence-poll timer is armed, so a pending readback has at most one.
     static FENCE_POLL_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Suppress new GPU captures briefly after a stalled fence, across desktop and dock.
-    static CAPTURE_RETRY_AFTER: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-    /// Desktop-only failures must not delay independent dock captures.
-    static DESKTOP_RETRY_AFTER: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// Poll at most once per half-frame, and abandon readbacks that cannot complete promptly.
+/// Poll a queued readback's fence at this interval, so it maps as soon as the GPU has finished. Nothing
+/// waits on the timer once the fence has signalled.
 const FENCE_POLL_INTERVAL: Duration = Duration::from_millis(8);
+/// Hang safety only: a readback whose fence has not signalled by then is abandoned, never waited on.
 const READBACK_TIMEOUT: Duration = Duration::from_secs(1);
-const CAPTURE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
-pub(super) fn capture_retry_wait(now: Instant) -> Option<Duration> {
-    CAPTURE_RETRY_AFTER
-        .get()
-        .and_then(|until| until.checked_duration_since(now))
-}
-
-fn desktop_retry_wait(now: Instant) -> Option<Duration> {
-    DESKTOP_RETRY_AFTER
-        .get()
-        .and_then(|until| until.checked_duration_since(now))
-}
-
-/// Keep the previous desktop backing and retry later without delaying dock captures.
-fn defer_failed_desktop_capture(state: &State, error: impl std::fmt::Display) {
-    if desktop_retry_wait(Instant::now()).is_some() {
-        return;
-    }
+/// A failed capture keeps the previous backing on screen. Nothing is armed: the next redraw captures
+/// again at once, and a failure costs one log line.
+fn defer_failed_desktop_capture(error: impl std::fmt::Display) {
     flamewm_api::diag_eprintln!("flamewm-wayland: desktop backdrop capture failed: {error}");
-    DESKTOP_RETRY_AFTER.set(Some(Instant::now() + CAPTURE_RETRY_DELAY));
-    let armed = state.loop_handle.insert_source(
-        smithay::reexports::calloop::timer::Timer::from_duration(CAPTURE_RETRY_DELAY),
-        |_, (), state| {
-            DESKTOP_RETRY_AFTER.set(None);
-            state.request_redraw();
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        },
-    );
-    if armed.is_err() {
-        DESKTOP_RETRY_AFTER.set(None);
-    }
-}
-
-/// Retain the previous backdrop and wake the loop after the cooldown even when idle.
-pub(super) fn defer_stalled_capture(state: &State) {
-    if capture_retry_wait(Instant::now()).is_some() {
-        return;
-    }
-    CAPTURE_RETRY_AFTER.set(Some(Instant::now() + CAPTURE_RETRY_DELAY));
-    let armed = state.loop_handle.insert_source(
-        smithay::reexports::calloop::timer::Timer::from_duration(CAPTURE_RETRY_DELAY),
-        |_, (), state| {
-            CAPTURE_RETRY_AFTER.set(None);
-            state.request_redraw();
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        },
-    );
-    if armed.is_err() {
-        CAPTURE_RETRY_AFTER.set(None);
-    }
 }
 
 /// Whether the desktop capture of `output` may be taken and shown at all right now.
@@ -1369,12 +1286,6 @@ fn capture_permitted(state: &State, output: &smithay::output::Output) -> bool {
 /// Whether a capture is in flight for the output `name`.
 fn pending_for(name: &str) -> bool {
     PENDING_CAPTURE.with_borrow(|slots| slots.iter().any(|slot| slot.meta().name == name))
-}
-
-/// Whether a desktop capture of any output is queued or blurring, so the translucent titlebars may
-/// still show the desktop from before the latest change beneath them.
-pub(super) fn desktop_capture_in_flight() -> bool {
-    PENDING_CAPTURE.with_borrow(|slots| !slots.is_empty())
 }
 
 /// Drops the capture in flight for the output `name`. A queued readback's mapping is released by its own
@@ -1392,7 +1303,6 @@ fn install_capture(state: &State, meta: CaptureMeta, pixels: Vec<u8>) {
         desktop
             .pending_damage
             .set_capture_key(meta.scale, meta.blur_percent);
-        desktop.capture_cost = meta.cost;
     }
 }
 
@@ -1449,7 +1359,7 @@ fn finish_pending_capture(state: &mut State) {
         }
     }
     if lost {
-        defer_failed_desktop_capture(state, "blur worker disconnected");
+        defer_failed_desktop_capture("blur worker disconnected");
     }
     state.request_redraw();
 }
@@ -1515,7 +1425,7 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State, name: &str) {
         Some(ReadbackState::Expired) => {
             // GlesMapping releases its PBO through Smithay's renderer cleanup queue on drop.
             cancel_pending_capture(name);
-            defer_failed_desktop_capture(state, "readback fence expired");
+            defer_failed_desktop_capture("readback fence expired");
             return;
         }
         Some(ReadbackState::Pending) => {
@@ -1530,25 +1440,20 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State, name: &str) {
         )?;
         Some(slots.swap_remove(index))
     });
-    let Some(PendingCapture::Readback { readback, mut meta }) = taken else {
+    let Some(PendingCapture::Readback { readback, meta }) = taken else {
         return;
     };
-    let started = Instant::now();
     let parts = read_back_reduced(renderer, &readback);
     drop(readback);
     let outcome =
         parts.and_then(|parts| start_blur(state, meta.dims, meta.scale, meta.blur_percent, parts));
     match outcome {
-        Ok(BlurOutcome::Done(pixels)) => {
-            meta.cost += started.elapsed();
-            install_capture(state, meta, pixels);
-        }
+        Ok(BlurOutcome::Done(pixels)) => install_capture(state, meta, pixels),
         Ok(BlurOutcome::Queued(result)) => {
-            meta.cost += started.elapsed();
             PENDING_CAPTURE
                 .with_borrow_mut(|slots| slots.push(PendingCapture::Blur { result, meta }));
         }
-        Err(error) => defer_failed_desktop_capture(state, error),
+        Err(error) => defer_failed_desktop_capture(error),
     }
 }
 
@@ -1797,29 +1702,6 @@ pub(super) fn take_scratch<T>(
     match slot.take() {
         Some((size, texture)) if size == dims => Some(texture),
         _ => None,
-    }
-}
-
-/// Arms one calloop timer that requests a redraw when the recapture throttle reopens. Idempotent
-/// while armed, so a burst of throttled frames costs one timer.
-pub(super) fn schedule_desktop_wake(state: &State, wait: Duration) {
-    {
-        let mut decorations = state.decorations.borrow_mut();
-        if decorations.desktop_wake_armed {
-            return;
-        }
-        decorations.desktop_wake_armed = true;
-    }
-    let armed = state.loop_handle.insert_source(
-        smithay::reexports::calloop::timer::Timer::from_duration(wait),
-        |_, (), state| {
-            state.decorations.borrow_mut().desktop_wake_armed = false;
-            state.request_redraw();
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        },
-    );
-    if armed.is_err() {
-        state.decorations.borrow_mut().desktop_wake_armed = false;
     }
 }
 
@@ -2271,21 +2153,8 @@ fn refresh_capture(
     if pending_for(name) {
         return Ok(());
     }
-    if capture_retry_wait(Instant::now()).is_some() || desktop_retry_wait(Instant::now()).is_some()
-    {
-        return Ok(());
-    }
-    // Throttled: keep the stale capture and wake once the window reopens, so the final state lands.
-    let wait = state
-        .decorations
-        .borrow()
-        .recapture_wait(name, dims, Instant::now());
-    if let Some(wait) = wait {
-        schedule_desktop_wake(state, wait);
-        return Ok(());
-    }
     if let Err(error) = start_capture(renderer, state, target, dims, blur_percent, &mut clock) {
-        defer_failed_desktop_capture(state, error);
+        defer_failed_desktop_capture(error);
     }
     clock.report(dims.1);
     Ok(())
@@ -2301,7 +2170,6 @@ fn start_capture(
     blur_percent: u8,
     clock: &mut PhaseClock,
 ) -> Result<(), Box<dyn Error>> {
-    let started = Instant::now();
     let name = target.name.as_str();
     // The scene is in layout space, so it is shifted by the output's origin: the texture is that output,
     // and texel (0, 0) is its top-left. Same relocation the DRM path applies per output.
@@ -2365,7 +2233,7 @@ fn start_capture(
             (tracker_key, target.output.clone(), tracker),
         );
     });
-    let mut meta = CaptureMeta {
+    let meta = CaptureMeta {
         name: name.to_owned(),
         output: target.output.clone(),
         dims,
@@ -2373,7 +2241,6 @@ fn start_capture(
         origin,
         blur_percent,
         commits,
-        cost: Duration::ZERO,
     };
     let readback = issue_reduced_gpu(renderer, &mut texture, dims);
     // GL orders queued readbacks ahead of later renders into this texture.
@@ -2384,7 +2251,6 @@ fn start_capture(
         .insert(name.to_owned(), (dims, texture));
     match readback {
         Ok(readback) => {
-            meta.cost = started.elapsed();
             let ready = readback.ready();
             PENDING_CAPTURE.with_borrow_mut(|slots| {
                 slots.push(PendingCapture::Readback { readback, meta });
@@ -2396,7 +2262,7 @@ fn start_capture(
             }
         }
         Err(error) => {
-            defer_failed_desktop_capture(state, error);
+            defer_failed_desktop_capture(error);
         }
     }
     clock.split("store");
@@ -3019,80 +2885,6 @@ mod consumer_region_tests {
         assert_eq!(desktop_blur_radius(50, 2.0), at_one);
         assert!(desktop_blur_margin_px(2.0) > desktop_blur_margin_px(1.0));
         assert!(desktop_blur_margin_px(1.25) > desktop_blur_margin_px(1.0));
-    }
-}
-
-/// Scoped benchmark of the desktop recapture cadence: the render-thread share spent capturing during a
-/// commit storm, composed from the capture cadence alone (no GPU, no frame content). Run with
-/// `cargo test -p flamewm-wm-wayland recapture_cadence -- --nocapture`.
-#[cfg(test)]
-mod recapture_cadence_tests {
-    use super::*;
-
-    /// One simulated second of a 60 Hz commit storm in which every frame wants a recapture. A capture
-    /// starts on a due frame and takes `cost`, and the next one is due after `interval(cost)`.
-    /// Returns `(captures, busy)`.
-    fn storm(cost: Duration, interval: impl Fn(Duration) -> Duration) -> (u32, Duration) {
-        let frame = Duration::from_micros(16_667);
-        let mut next_due = Duration::ZERO;
-        let (mut captures, mut busy) = (0u32, Duration::ZERO);
-        for n in 0..60u32 {
-            let now = frame * n;
-            if now < next_due {
-                continue;
-            }
-            captures += 1;
-            busy += cost;
-            next_due = now + cost + interval(cost);
-        }
-        (captures, busy)
-    }
-
-    #[test]
-    fn recapture_cadence_caps_capture_share_under_a_commit_storm() {
-        let fixed = |_: Duration| DESKTOP_RECAPTURE_INTERVAL;
-        for cost_ms in [2u64, 10, 20, 40, 80] {
-            let cost = Duration::from_millis(cost_ms);
-            let (before, before_busy) = storm(cost, fixed);
-            let (after, after_busy) = storm(cost, recapture_interval);
-            flamewm_api::diag_eprintln!(
-                "RECAPTURE_CADENCE cost_ms={cost_ms} before_captures_per_s={before} before_busy_share={:.0}% \
-                 after_captures_per_s={after} after_busy_share={:.0}%",
-                before_busy.as_secs_f64() * 100.0,
-                after_busy.as_secs_f64() * 100.0,
-            );
-            assert!(after <= before, "cost {cost_ms} ms");
-            // The cadence never lets captures exceed ~1/DIVISOR of the thread unless the 400 ms bound applies.
-            if cost * DESKTOP_CAPTURE_DUTY_DIVISOR <= DESKTOP_RECAPTURE_MAX_INTERVAL {
-                assert!(
-                    after_busy.as_secs_f64()
-                        <= 1.0 / f64::from(DESKTOP_CAPTURE_DUTY_DIVISOR)
-                            + 0.001
-                            + cost.as_secs_f64(),
-                    "cost {cost_ms} ms: busy {after_busy:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_cheap_capture_keeps_the_base_cadence_and_a_slow_one_is_bounded() {
-        assert_eq!(
-            recapture_interval(Duration::ZERO),
-            DESKTOP_RECAPTURE_INTERVAL
-        );
-        assert_eq!(
-            recapture_interval(Duration::from_millis(3)),
-            DESKTOP_RECAPTURE_INTERVAL
-        );
-        assert_eq!(
-            recapture_interval(Duration::from_millis(25)),
-            Duration::from_millis(250)
-        );
-        assert_eq!(
-            recapture_interval(Duration::from_secs(60)),
-            DESKTOP_RECAPTURE_MAX_INTERVAL
-        );
     }
 }
 

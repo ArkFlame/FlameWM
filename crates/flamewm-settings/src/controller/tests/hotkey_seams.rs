@@ -44,13 +44,22 @@ fn hotkey_controller_seam_preserves_escape_as_clear_binding() {
 }
 
 #[test]
-fn hotkey_reset_buttons_are_present_for_every_hotkey_row() {
+fn hotkey_rows_expose_capture_none_and_default_actions() {
     let actions = markup_actions();
-    for slot in ["start", "left", "right", "up", "down"] {
-        let action = format!("settings.hotkey.{slot}.reset");
-        assert!(
-            actions.contains(&action.as_str()),
-            "missing hotkey reset markup action: {action}"
-        );
+    for row in &crate::HOTKEY_ROWS {
+        for (suffix, operation) in [
+            ("", crate::HotkeyOperation::Capture),
+            (".clear", crate::HotkeyOperation::Clear),
+            (".reset", crate::HotkeyOperation::Reset),
+        ] {
+            let action = format!("settings.hotkey.{}{suffix}", row.slot);
+            assert!(actions.contains(&action.as_str()), "missing {action}");
+            let parsed = crate::parse_action(&action).expect("valid hotkey action");
+            assert!(
+                matches!(parsed, crate::SettingsAction::Hotkey(target, actual)
+                if target == row.action && std::mem::discriminant(&actual) == std::mem::discriminant(&operation)),
+                "incorrect hotkey action: {action}"
+            );
+        }
     }
 }

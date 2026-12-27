@@ -46,59 +46,71 @@ fn animation_snapshot(revision: u64, key: &str, value: &str) -> SettingsSnapshot
     snapshot
 }
 
-fn animations_enabled_snapshot(revision: u64, enabled: bool) -> SettingsSnapshot {
-    let mut snapshot = SettingsSnapshot::new(revision);
-    snapshot.values.insert(
-        "animationsEnabled".to_owned(),
-        SettingValue::Boolean(enabled),
-    );
-    snapshot
-}
-
 #[test]
-fn global_animation_switch_hides_subordinate_settings_but_stays_visible() {
+fn legacy_global_off_shows_none_and_selecting_a_style_enables_only_that_effect() {
     let (requests, mut transport) = recording_transport();
+    let mut initial = animation_snapshot(1, "startAnimation", "fade");
+    initial
+        .values
+        .insert("animationsEnabled".into(), SettingValue::Boolean(false));
+    initial.values.insert(
+        "windowCloseAnimation".into(),
+        SettingValue::Text("fade".into()),
+    );
+    let mut accepted = initial.clone();
+    accepted.revision = 2;
+    accepted
+        .values
+        .insert("animationsEnabled".into(), SettingValue::Boolean(true));
+    accepted
+        .values
+        .insert("startAnimation".into(), SettingValue::Text("slide".into()));
+    accepted.values.insert(
+        "windowCloseAnimation".into(),
+        SettingValue::Text("none".into()),
+    );
     transport.responses.extend([
-        Ok(ControlResponse::Settings(animations_enabled_snapshot(
-            1, false,
-        ))),
-        Ok(ControlResponse::Settings(animations_enabled_snapshot(
-            2, true,
-        ))),
+        Ok(ControlResponse::Settings(initial)),
+        Ok(ControlResponse::Settings(accepted)),
     ]);
     let mut application = settings_application(transport);
     let mut document = ProbeDocument::default();
-    let subordinate = [
-        "animation-speed-setting",
-        "animation-start-settings",
-        "animation-window-settings",
-        "animation-minmax-settings",
-    ];
-
+    application.sync(&mut document).expect("legacy snapshot");
+    assert!(document.highlighted["start-style-none"]);
+    assert!(document.highlighted["window-close-style-none"]);
     application
-        .sync(&mut document)
-        .expect("sync animations disabled");
-    assert!(document.visible["anim-global-off"]);
-    assert!(!document.visible["anim-global-on"]);
-    for id in subordinate {
-        assert!(
-            !document.visible[id],
-            "{id} is hidden while animations are off"
-        );
-    }
-
-    application
-        .handle_action(&release("settings.toggle.animationsEnabled"), &mut document)
-        .expect("enable animations");
-    assert!(document.visible["anim-global-on"]);
-    assert!(!document.visible["anim-global-off"]);
-    for id in subordinate {
-        assert!(document.visible[id], "{id} returns when animations are on");
-    }
+        .handle_action(&release("settings.startAnimation.slide"), &mut document)
+        .expect("select start slide");
+    let requests = requests.borrow();
+    let transaction = requests
+        .iter()
+        .find_map(|request| match request {
+            ControlRequest::ApplySettings(transaction) => Some(transaction),
+            _ => None,
+        })
+        .expect("settings transaction");
+    let value = |key| {
+        transaction
+            .changes
+            .iter()
+            .find(|change| change.key == key)
+            .and_then(|change| change.value.as_ref())
+    };
     assert_eq!(
-        written_values(&requests, "animationsEnabled"),
-        vec![SettingValue::Boolean(true)]
+        value("animationsEnabled"),
+        Some(&SettingValue::Boolean(true))
     );
+    assert_eq!(
+        value("startAnimation"),
+        Some(&SettingValue::Text("slide".into()))
+    );
+    assert_eq!(
+        value("windowCloseAnimation"),
+        Some(&SettingValue::Text("none".into()))
+    );
+    assert!(document.highlighted["start-style-slide"]);
+    assert!(document.highlighted["window-close-style-none"]);
+    assert!(crate::parse_action("settings.toggle.animationsEnabled").is_err());
 }
 
 #[test]
@@ -169,6 +181,78 @@ fn animation_style_segments_write_exact_values_and_highlight_the_snapshot() {
         .expect("sync external snapshot");
     assert!(document.highlighted[&crate::animation_style_node("startAnimation", "fade")]);
     assert!(!document.highlighted[&crate::animation_style_node("startAnimation", "none")]);
+}
+
+#[test]
+fn legacy_disabled_animation_is_none_and_selecting_a_style_enables_only_that_effect() {
+    let (requests, mut transport) = recording_transport();
+    let mut initial = animation_snapshot(1, "minimizeAnimation", "fade");
+    initial.values.insert(
+        "maximizeAnimation".into(),
+        SettingValue::Text("scale".into()),
+    );
+    initial.values.insert(
+        "minimizeMaximizeCustom".into(),
+        SettingValue::Boolean(false),
+    );
+    initial.values.insert(
+        "minimizeAnimationEnabled".into(),
+        SettingValue::Boolean(true),
+    );
+    initial.values.insert(
+        "maximizeAnimationEnabled".into(),
+        SettingValue::Boolean(true),
+    );
+    let mut accepted = initial.clone();
+    accepted.revision = 2;
+    accepted
+        .values
+        .insert("minimizeMaximizeCustom".into(), SettingValue::Boolean(true));
+    accepted.values.insert(
+        "maximizeAnimationEnabled".into(),
+        SettingValue::Boolean(false),
+    );
+    transport.responses.extend([
+        Ok(ControlResponse::Settings(initial)),
+        Ok(ControlResponse::Settings(accepted)),
+    ]);
+    let mut application = settings_application(transport);
+    let mut document = ProbeDocument::default();
+    application.sync(&mut document).expect("legacy snapshot");
+    assert!(document.highlighted["minimize-style-none"]);
+    assert!(document.highlighted["maximize-style-none"]);
+    application
+        .handle_action(&release("settings.minimizeAnimation.fade"), &mut document)
+        .expect("select fade");
+    let requests = requests.borrow();
+    let transaction = requests
+        .iter()
+        .find_map(|request| match request {
+            ControlRequest::ApplySettings(transaction) => Some(transaction),
+            _ => None,
+        })
+        .expect("one settings transaction");
+    let value = |key| {
+        transaction
+            .changes
+            .iter()
+            .find(|change| change.key == key)
+            .and_then(|change| change.value.as_ref())
+    };
+    assert_eq!(
+        value("minimizeAnimation"),
+        Some(&SettingValue::Text("fade".into()))
+    );
+    assert_eq!(
+        value("minimizeMaximizeCustom"),
+        Some(&SettingValue::Boolean(true))
+    );
+    assert_eq!(
+        value("maximizeAnimationEnabled"),
+        Some(&SettingValue::Boolean(false))
+    );
+    assert!(document.highlighted["minimize-style-fade"]);
+    assert!(document.highlighted["maximize-style-none"]);
 }
 
 #[test]

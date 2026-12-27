@@ -12,8 +12,8 @@
 //! the element stamp remains the authority. Opaque material captures nothing.
 
 use super::backdrop::{
-    BlurOutcome, ReadbackState, ReducedReadback, capture_retry_wait, defer_stalled_capture,
-    issue_reduced_gpu, read_back_reduced, schedule_fence_poll, start_blur,
+    BlurOutcome, ReadbackState, ReducedReadback, issue_reduced_gpu, read_back_reduced,
+    schedule_fence_poll, start_blur,
 };
 use super::backing_element::RoundedMemoryElement;
 use super::*;
@@ -176,8 +176,6 @@ pub(super) struct DockBacking {
     pub(super) captured_at: Instant,
     /// Consecutive frames this capture was reused while its window moved.
     pub(super) reused: std::cell::Cell<u8>,
-    /// Wall time the capture took; a content-only refresh waits a multiple of it (see `refresh_due`).
-    pub(super) cost: std::time::Duration,
 }
 
 /// Dock material from the committed settings, packed as `opacity << 8 | blur`. The default is
@@ -285,55 +283,6 @@ fn reuse_decision(
         Reuse::SkipBuild
     } else {
         Reuse::NeedElements
-    }
-}
-
-/// A capture whose window did not move but whose scene beneath changed (a terminal printing, a
-/// video) is refreshed at most once per `CONTENT_REFRESH_FACTOR` x its own capture cost, so capture
-/// work stays under about a third of wall time at any speed (a CPU-blurred capture is the most
-/// expensive stage of a frame). The caller requests another frame while it waits, so the latest
-/// scene is always captured once the interval has passed.
-const CONTENT_REFRESH_FACTOR: u32 = 2;
-/// Longest wait however slow a capture was.
-const CONTENT_REFRESH_CAP: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// Whether a content-only refresh is due now. The paths use `refresh_wait`; this names the test contract.
-#[cfg(test)]
-fn refresh_due(captured_at: Instant, cost: std::time::Duration, now: Instant) -> bool {
-    refresh_wait(captured_at, cost, now).is_zero()
-}
-
-/// Time left before a content-only refresh of a capture is due; zero when it is due now.
-fn refresh_wait(
-    captured_at: Instant,
-    cost: std::time::Duration,
-    now: Instant,
-) -> std::time::Duration {
-    // `Duration * u32` panics on overflow, which aborts the compositor (panic = "abort").
-    let wait = cost
-        .saturating_mul(CONTENT_REFRESH_FACTOR)
-        .min(CONTENT_REFRESH_CAP);
-    wait.saturating_sub(now.saturating_duration_since(captured_at))
-}
-
-/// Arms one timer that paints again when a Dock capture's refresh budget reopens, so the trailing
-/// refresh lands without a redraw every frame while the scene beneath keeps changing. The paint is a full
-/// scene build, which is what runs the refresh path. Idempotent while armed.
-fn schedule_dock_refresh(state: &State, decorations: &mut Decorations, wait: std::time::Duration) {
-    if decorations.dock_wake_armed {
-        return;
-    }
-    decorations.dock_wake_armed = true;
-    let armed = state.loop_handle.insert_source(
-        smithay::reexports::calloop::timer::Timer::from_duration(wait),
-        |_, (), state| {
-            state.decorations.borrow_mut().dock_wake_armed = false;
-            state.request_redraw();
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        },
-    );
-    if armed.is_err() {
-        decorations.dock_wake_armed = false;
     }
 }
 
@@ -795,8 +744,6 @@ struct DockCapture {
     dims: (usize, usize),
     /// Cheap stamp recorded with the capture, so later frames can skip the element build.
     cheap: Option<Vec<CheapEntry>>,
-    /// Render-thread time spent issuing the capture. Sets the next recapture cadence, as the desktop does.
-    cost: std::time::Duration,
 }
 
 /// Where a dock capture is. A queued readback waits for its fence; a blur runs on the worker.
@@ -952,7 +899,6 @@ fn install_dock(state: &State, capture: DockCapture, blurred: Vec<u8>) {
         key,
         dims,
         cheap,
-        cost,
     } = capture;
     // The blurred capture stays at its reduced size: the GPU upscales it to the element size and the
     // `clip` program rounds the silhouette (see `backing_element`), so no full-size copy is written.
@@ -971,7 +917,6 @@ fn install_dock(state: &State, capture: DockCapture, blurred: Vec<u8>) {
             buffer,
             reduced,
             captured_at: Instant::now(),
-            cost,
             reused: std::cell::Cell::new(0),
         },
     );
@@ -984,7 +929,6 @@ fn advance_dock_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(
         Some(ReadbackState::Expired) => {
             // Dropping the mapping queues PBO cleanup on the renderer's owner thread.
             DOCK_PENDING.with_borrow_mut(|slot| *slot = None);
-            defer_stalled_capture(state);
             return Ok(());
         }
         Some(ReadbackState::Pending) => schedule_fence_poll(state),
@@ -1323,20 +1267,6 @@ pub(crate) fn refresh_dock_backdrops(
             live.push(site.site);
             continue;
         }
-        // The scene beneath changed, the window is unchanged and the capture is inside its cost budget: keep
-        // the stale capture without building the scene beneath. The trailing refresh is a timer, so the
-        // element build runs only on the paint that refreshes.
-        let stale_wait = decorations
-            .docks
-            .get(&site.site)
-            .filter(|backing| same_visual_fields(&backing.key, &wanted))
-            .map(|backing| refresh_wait(backing.captured_at, backing.cost, Instant::now()));
-        if let Some(wait) = stale_wait.filter(|wait| !wait.is_zero()) {
-            schedule_dock_refresh(state, &mut decorations, wait);
-            CHEAP_STAMP.with(|slot| *slot.borrow_mut() = probes);
-            live.push(site.site);
-            continue;
-        }
         // One dock capture at a time: while another is in flight this site keeps its stale backdrop and
         // builds no scene. The in-flight capture's completion wakes the loop, which then runs this site.
         if dock_capture_in_flight() {
@@ -1382,19 +1312,16 @@ pub(crate) fn refresh_dock_backdrops(
             scene: scene_stamp(&elements, region, scale),
             ..wanted
         };
-        if capture_retry_wait(Instant::now()).is_none()
-            && needs_capture(
-                &key,
-                decorations
-                    .docks
-                    .get(&site.site)
-                    .map(|backing| &backing.key),
-            )
-        {
+        if needs_capture(
+            &key,
+            decorations
+                .docks
+                .get(&site.site)
+                .map(|backing| &backing.key),
+        ) {
             // The render is queued now and blurred once its fence signals; the site's previous backing
             // stays on screen until that result is installed.
             let dims = (region.size.w.max(1) as usize, region.size.h.max(1) as usize);
-            let started = Instant::now();
             let readback = match issue_dock_capture(
                 renderer,
                 &mut decorations,
@@ -1414,7 +1341,6 @@ pub(crate) fn refresh_dock_backdrops(
                 key,
                 dims,
                 cheap: cheap_known.then(|| probes.iter().map(CheapProbe::entry).collect()),
-                cost: started.elapsed(),
             };
             DOCK_PENDING.with_borrow_mut(|slot| {
                 *slot = Some(DockPending {
@@ -1462,12 +1388,6 @@ impl Decorations {
         scale: f64,
     ) -> Option<Elem> {
         self.backing_element(BackdropSite::Window(id), renderer, rect, scale)
-    }
-
-    /// Whether a window has a captured backing at all. The refresh replaces it in place, so a present
-    /// backing may be stale; a missing one means the window's first backdrop is still to land.
-    pub(super) fn window_backing_present(&self, id: WindowId) -> bool {
-        self.docks.contains_key(&BackdropSite::Window(id))
     }
 
     /// The reduced capture drawn at `rect`'s size: the GPU filter upscales it and the clip program
@@ -1606,7 +1526,6 @@ mod tests {
                 None,
             ),
             captured_at: now,
-            cost: std::time::Duration::ZERO,
             reused: std::cell::Cell::new(0),
         };
         let mut cached = key((10, 20, 300, 40), 20, 80, 50, &[]);
@@ -1712,7 +1631,6 @@ mod tests {
                 None,
             ),
             captured_at: now,
-            cost: std::time::Duration::ZERO,
             reused: std::cell::Cell::new(0),
         };
         let mut wanted = cached.clone();
@@ -1779,42 +1697,6 @@ mod tests {
     }
 
     #[test]
-    fn content_refresh_waits_twice_the_capture_cost_up_to_the_cap() {
-        let at = Instant::now();
-        let cost = std::time::Duration::from_millis(30);
-        assert!(!refresh_due(
-            at,
-            cost,
-            at + std::time::Duration::from_millis(59)
-        ));
-        assert!(refresh_due(
-            at,
-            cost,
-            at + std::time::Duration::from_millis(60)
-        ));
-        // A slow capture never waits past the cap.
-        let slow = std::time::Duration::from_secs(2);
-        assert!(refresh_due(
-            at,
-            slow,
-            at + std::time::Duration::from_millis(250)
-        ));
-        // A free capture (cost 0) refreshes at once; a backwards clock never counts as due.
-        assert!(refresh_due(at, std::time::Duration::ZERO, at));
-        assert!(!refresh_due(
-            at + std::time::Duration::from_secs(1),
-            cost,
-            at
-        ));
-        // The remaining wait counts down to zero at the same point the due check flips.
-        assert_eq!(
-            refresh_wait(at, cost, at + std::time::Duration::from_millis(20)),
-            std::time::Duration::from_millis(40)
-        );
-        assert!(refresh_wait(at, cost, at + std::time::Duration::from_millis(60)).is_zero());
-    }
-
-    #[test]
     fn locked_session_blocks_dock_backdrop_refresh() {
         // The lock client owns the screen: no Dock or glass capture is read while locked.
         assert!(dock_backdrop_blocked(true, false));
@@ -1838,7 +1720,6 @@ mod tests {
                 None,
             ),
             captured_at,
-            cost: std::time::Duration::ZERO,
             reused: std::cell::Cell::new(0),
         }
     }

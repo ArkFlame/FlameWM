@@ -9,11 +9,6 @@ pub struct Decorations {
     /// Blurred desktop layer per output (straight RGBA, output-sized), keyed by the output's name.
     /// Translucent chrome on an output blends over that output's entry only.
     pub(super) desktops: HashMap<String, DesktopBackdrop>,
-    /// True while a one-shot wake timer is armed to recapture the desktop after the throttle window.
-    /// One flag serves every output: the wake only requests a redraw, and each frame refreshes them all.
-    pub(super) desktop_wake_armed: bool,
-    /// True while a one-shot wake timer is armed to refresh a Dock capture once its cost budget reopens.
-    pub(super) dock_wake_armed: bool,
     /// Per-output GL textures the desktop captures render into, kept between captures and replaced
     /// only when that output's size changes. About 4 bytes per output pixel while resident.
     pub(super) scratch: HashMap<String, ((usize, usize), GlesTexture)>,
@@ -528,28 +523,8 @@ impl Decorations {
                 pending_damage: PendingDamage::default(),
                 generation,
                 pixels,
-                captured_at: Instant::now(),
-                capture_cost: Duration::ZERO,
             },
         );
-    }
-
-    /// Time left before the cached capture of output `name` may be replaced, or `None` when a
-    /// recapture may run now (no capture, output resized, or the capture is at least
-    /// [`recapture_interval`] old).
-    pub(super) fn recapture_wait(
-        &self,
-        name: &str,
-        size: (usize, usize),
-        now: Instant,
-    ) -> Option<Duration> {
-        let desktop = self.desktops.get(name)?;
-        if (desktop.width, desktop.height) != size {
-            return None;
-        }
-        recapture_interval(desktop.capture_cost)
-            .checked_sub(now.duration_since(desktop.captured_at))
-            .filter(|wait| !wait.is_zero())
     }
 
     /// Blurred desktop of output `name` under a `w` x `h` titlebar at `origin`, clamped to the output

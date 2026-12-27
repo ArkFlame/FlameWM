@@ -13,15 +13,8 @@ cd "$ROOT"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
 
-if [ -n "${FLAMEWM_TOOLCHAIN_BIN:-}" ]; then
-  [ -x "$FLAMEWM_TOOLCHAIN_BIN/cargo" ] || { echo "lint: no cargo in FLAMEWM_TOOLCHAIN_BIN=$FLAMEWM_TOOLCHAIN_BIN" >&2; exit 1; }
-  export PATH="$FLAMEWM_TOOLCHAIN_BIN:$PATH"
-elif command -v rustup >/dev/null 2>&1 && rustup which --toolchain nightly cargo >/dev/null 2>&1; then
-  TC_BIN="$(dirname "$(rustup which --toolchain nightly cargo)")"
-  export PATH="$TC_BIN:$PATH"
-else
-  echo "lint: WARNING Rust nightly not found; using system toolchain ($(cargo --version))" >&2
-fi
+. "$ROOT/scripts/lib/rust-toolchain.sh"
+flamewm_select_toolchain lint
 echo "lint: $(cargo --version) | $(rustc --version)"
 
 echo "lint: [1/5] architecture boundary guard"

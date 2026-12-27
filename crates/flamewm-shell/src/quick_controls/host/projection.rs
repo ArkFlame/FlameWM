@@ -2,7 +2,7 @@ use super::*;
 
 /// Width of the battery menu progress track: `.battery-track` is `width:260px`
 /// in `ui/shell/battery.html`. The fill height is [`crate::projection::BATTERY_PROGRESS_HEIGHT`].
-const BATTERY_TRACK_WIDTH: f32 = 260.0;
+const BATTERY_TRACK_WIDTH: f32 = 272.0;
 
 thread_local! {
     /// Projection-local drag state. `latest` is the single owner of the newest user drag

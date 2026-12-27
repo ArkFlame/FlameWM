@@ -67,6 +67,85 @@ fn reset_slot() {
     GPU.with(|cell| cell.borrow_mut().slot = GpuSlot::Untried);
 }
 
+/// Installs `slot` under the current generation, so `release_if_stale` keeps it for this test.
+fn install_slot(slot: GpuSlot) {
+    GPU.with(|cell| {
+        let mut thread = cell.borrow_mut();
+        thread.generation = GENERATION.load(Ordering::Relaxed);
+        thread.slot = slot;
+    });
+}
+
+#[test]
+fn an_opening_device_never_blocks_a_pixel_op() {
+    let _guard = STATUS_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    reset_slot();
+    let (sender, receiver) = std::sync::mpsc::channel::<Option<Box<dyn GpuPixels + Send>>>();
+    install_slot(GpuSlot::Opening(receiver));
+    // The open is already running: a second open must never start while the first is pending.
+    let open = || -> GpuSlot { panic!("an opening slot must not be opened again") };
+    let ran = Cell::new(0);
+    let mut op = |_: &mut dyn PixelBackend| -> Result<(), String> {
+        ran.set(ran.get() + 1);
+        Ok(())
+    };
+    assert!(
+        !try_gpu_with(&mut op, RenderAcceleration::Gpu, &open),
+        "a pending open paints this op on the CPU"
+    );
+    assert_eq!(ran.get(), 0);
+    sender
+        .send(Some(Box::new(FakeHelper {
+            device: "NVIDIA test device",
+            op_error: None,
+        }) as Box<dyn GpuPixels + Send>))
+        .expect("the slot still listens");
+    assert!(
+        try_gpu_with(&mut op, RenderAcceleration::Gpu, &open),
+        "the arrived device runs the op"
+    );
+    assert_eq!(ran.get(), 1);
+    GPU.with(|cell| assert!(matches!(cell.borrow().slot, GpuSlot::Ready(_))));
+    reset_slot();
+}
+
+#[test]
+fn an_open_that_reports_no_device_fails_once_and_is_not_retried() {
+    let _guard = STATUS_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    reset_slot();
+    let (sender, receiver) = std::sync::mpsc::channel::<Option<Box<dyn GpuPixels + Send>>>();
+    install_slot(GpuSlot::Opening(receiver));
+    sender.send(None).expect("the slot still listens");
+    let open = || -> GpuSlot { panic!("a failed slot is not opened again") };
+    let mut op =
+        |_: &mut dyn PixelBackend| -> Result<(), String> { panic!("a failed slot runs no GPU op") };
+    assert!(!try_gpu_with(&mut op, RenderAcceleration::Gpu, &open));
+    GPU.with(|cell| assert!(matches!(cell.borrow().slot, GpuSlot::Failed)));
+    assert!(!try_gpu_with(&mut op, RenderAcceleration::Gpu, &open));
+    reset_slot();
+}
+
+#[test]
+fn an_open_whose_worker_died_fails_the_slot_without_blocking() {
+    let _guard = STATUS_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    reset_slot();
+    let (sender, receiver) = std::sync::mpsc::channel::<Option<Box<dyn GpuPixels + Send>>>();
+    drop(sender);
+    install_slot(GpuSlot::Opening(receiver));
+    let open = || -> GpuSlot { panic!("a dead open is not retried on the paint path") };
+    let mut op =
+        |_: &mut dyn PixelBackend| -> Result<(), String> { panic!("a dead open runs no GPU op") };
+    assert!(!try_gpu_with(&mut op, RenderAcceleration::Gpu, &open));
+    GPU.with(|cell| assert!(matches!(cell.borrow().slot, GpuSlot::Failed)));
+    reset_slot();
+}
+
 #[test]
 fn gpu_failure_line_names_stage_cause_and_blast_radius() {
     let line = gpu_failure_line(
@@ -120,7 +199,7 @@ fn missing_helper_binary_falls_through_both_tiers_to_cpu() {
         .unwrap_or_else(|error| error.into_inner());
     reset_slot();
     let attempted = RefCell::new(Vec::new());
-    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels>, String> {
+    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels + Send>, String> {
         attempted.borrow_mut().push(mode);
         Err("flamewm-gpu-helper not found next to this binary".to_owned())
     };
@@ -154,7 +233,7 @@ fn helper_exiting_nonzero_at_start_fails_hardware_then_keeps_software_device() {
         .unwrap_or_else(|error| error.into_inner());
     reset_slot();
     let attempted = RefCell::new(Vec::new());
-    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels>, String> {
+    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels + Send>, String> {
         attempted.borrow_mut().push(mode);
         match mode {
             helper::GpuMode::Hardware => Err("helper exited with status 1 at start".to_owned()),
@@ -191,7 +270,7 @@ fn slow_hardware_start_is_retried_once_before_software() {
         .unwrap_or_else(|error| error.into_inner());
     reset_slot();
     let attempted = RefCell::new(Vec::new());
-    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels>, String> {
+    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels + Send>, String> {
         let mut attempts = attempted.borrow_mut();
         attempts.push(mode);
         match (mode, attempts.len()) {
@@ -223,7 +302,7 @@ fn hardware_start_that_times_out_twice_then_falls_to_software() {
         .unwrap_or_else(|error| error.into_inner());
     reset_slot();
     let attempted = RefCell::new(Vec::new());
-    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels>, String> {
+    let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels + Send>, String> {
         attempted.borrow_mut().push(mode);
         match mode {
             helper::GpuMode::Hardware => Err(helper::REPLY_TIMEOUT.to_owned()),
@@ -254,7 +333,7 @@ fn helper_timeout_or_death_mid_session_falls_back_to_cpu() {
     for error in ["helper reply timed out", "helper exited mid-session"] {
         reset_slot();
         let attempted = RefCell::new(Vec::new());
-        let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels>, String> {
+        let spawn = |mode: helper::GpuMode| -> Result<Box<dyn GpuPixels + Send>, String> {
             attempted.borrow_mut().push(mode);
             Ok(Box::new(FakeHelper {
                 device: "fake hardware GPU",

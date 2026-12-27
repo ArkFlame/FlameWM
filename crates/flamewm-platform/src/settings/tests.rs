@@ -1538,7 +1538,7 @@ fn taskbar_widget_defaults_match_contract_and_write_nothing() {
     assert!(defaults.taskbar_show_battery_percentage);
     assert!(defaults.taskbar_show_clock);
     assert!(defaults.taskbar_show_workspaces);
-    assert!(!defaults.taskbar_battery_only_when_relevant);
+    assert!(defaults.taskbar_battery_only_when_relevant);
     assert!(defaults.taskbar_hide_battery_percentage_when_idle);
     let text = ConfigStore::serialize(&defaults);
     for key in [
@@ -1562,7 +1562,7 @@ fn taskbar_widget_keys_round_trip_off_and_on_defaults() {
         "revision=2\ntaskbarShowWeather=false\ntaskbarShowVolume=false\n\
              taskbarShowNetwork=false\ntaskbarShowBattery=false\ntaskbarShowBatteryPercentage=false\n\
              taskbarShowClock=false\ntaskbarShowWorkspaces=false\n\
-             taskbarBatteryOnlyWhenRelevant=true\ntaskbarHideBatteryPercentageWhenIdle=false\n",
+             taskbarBatteryOnlyWhenRelevant=false\ntaskbarHideBatteryPercentageWhenIdle=false\n",
     )
     .expect("valid taskbar widget settings");
     assert!(!parsed.taskbar_hide_battery_percentage_when_idle);
@@ -1573,12 +1573,12 @@ fn taskbar_widget_keys_round_trip_off_and_on_defaults() {
     assert!(!parsed.taskbar_show_battery_percentage);
     assert!(!parsed.taskbar_show_clock);
     assert!(!parsed.taskbar_show_workspaces);
-    assert!(parsed.taskbar_battery_only_when_relevant);
+    assert!(!parsed.taskbar_battery_only_when_relevant);
     let text = assert_round_trip(&parsed);
     assert!(text.contains("taskbarShowWeather=false\n"));
     assert!(text.contains("taskbarShowBatteryPercentage=false\n"));
     assert!(text.contains("taskbarShowClock=false\n"));
-    assert!(text.contains("taskbarBatteryOnlyWhenRelevant=true\n"));
+    assert!(text.contains("taskbarBatteryOnlyWhenRelevant=false\n"));
     assert!(text.contains("taskbarHideBatteryPercentageWhenIdle=false\n"));
 
     let explicit_on = load("revision=2\ntaskbarShowWeather=true\ntaskbarShowClock=true\n")
@@ -1665,7 +1665,7 @@ fn legacy_file_without_taskbar_widget_keys_loads_defaults() {
     assert!(parsed.taskbar_show_battery);
     assert!(parsed.taskbar_show_clock);
     assert!(parsed.taskbar_show_workspaces);
-    assert!(!parsed.taskbar_battery_only_when_relevant);
+    assert!(parsed.taskbar_battery_only_when_relevant);
 }
 
 #[test]

@@ -97,13 +97,13 @@ fn battery_popup_brightness_row_fits_the_popup_and_is_wired() {
     assert!(html.contains("data-action=\"brightness.down\""));
     assert!(html.contains("data-action=\"brightness.up\""));
     assert!(html.contains("id=\"battery-brightness-value\""));
-    // Root height is 216px (shared 32px header + 184px card), matching `popup_role`'s battery size.
+    // Root height is 230px (title at 14px, content from 46px), matching `popup_role`'s battery size.
     assert!(
-        html.contains("height:216px"),
+        html.contains("height:230px"),
         "popup root matches its native size"
     );
     // Brightness row spans top 136..154 inside the 184px card, which sits 32px below the header.
-    assert!(html.contains("top:136px; width:260px; height:18px"));
+    assert!(html.contains("top:136px; width:272px; height:18px"));
 }
 
 // REGRESSION: the battery card carries no microphone control and no CPU readout; only the

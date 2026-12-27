@@ -70,14 +70,14 @@ impl ShellLoop {
     pub(crate) fn refresh_dynamic(
         &mut self,
         runtime: &mut SurfaceRuntime,
-        now: std::time::Instant,
+        _now: std::time::Instant,
     ) -> flamewm_shell::runtime::ChangedDomains {
         use flamewm_shell::runtime::ProjectionKind;
         let changed = self.shell.reconcile_dirty();
         if changed.panels {
             self.refresh_task_progress();
         }
-        let progress_changed = self.take_task_progress_due(now);
+        let progress_changed = self.take_task_progress_due();
         let mut projection_changed = changed;
         if progress_changed || changed.panels || changed.applications {
             projection_changed.windows = true;

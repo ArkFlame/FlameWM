@@ -1,5 +1,18 @@
 ## Unreleased
 
+## 0.2.75
+
+- Settings: redundant subtitles removed.
+- Settings: animation styles use "None" in place of separate on/off switches.
+- Settings: each shortcut row has direct None and Default actions.
+
+- The battery taskbar icon hides when the battery is full or not charging (on by default; Settings, Taskbar).
+- Fixed: the battery popup title uses the same margins as the other tray popups.
+- Fixed: the desktop could freeze when starting a selection rectangle.
+- Faster window backdrop blur.
+- Less idle CPU use: removed timed throttles and idle wakeups, including in the audio helper.
+- Fixed: wheel scrolling stopping while the pointer moves. A relative-motion batch and the absolute motion of the same input report now share one `wl_pointer` frame, as KWin sends them, so Xwayland no longer switches devices (and sends `DeviceChanged`) on every motion.
+
 ## 0.2.73
 
 - Desktop equalizer in the volume popup: the qmmp presets (including earphones), ten sliders and custom presets.

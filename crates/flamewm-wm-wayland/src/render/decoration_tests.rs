@@ -268,8 +268,6 @@ fn desktop_capture_replaces_the_stamp_and_clears_pending_damage() {
         PendingDamage::default(),
         "a capture consumes the damage ignored since the last one"
     );
-    // Output resized: the next wait check drops the throttle and recaptures.
-    assert_eq!(cache.recapture_wait("A", (5, 3), Instant::now()), None);
 }
 
 #[test]
@@ -288,11 +286,6 @@ fn idle_desktop_drops_the_output_sized_capture() {
         cache.desktops.is_empty(),
         "idle capture must not stay resident"
     );
-    assert_eq!(
-        cache.recapture_wait("A", (4, 3), Instant::now()),
-        None,
-        "next use recaptures"
-    );
 }
 
 #[test]
@@ -308,8 +301,6 @@ fn each_output_keeps_its_own_capture() {
     assert!(cache.desktops.contains_key("A"));
     assert_eq!(cache.desktops["A"].generation, a);
     assert!(!cache.desktops.contains_key("B"));
-    // With no capture left for B, its next use recaptures at once.
-    assert_eq!(cache.recapture_wait("B", (2, 2), Instant::now()), None);
 }
 
 #[test]
@@ -371,34 +362,6 @@ fn dropping_the_capture_keeps_cached_bars() {
         cache.parts.contains_key(&1),
         "bar pixels are independent of the capture and must be reused"
     );
-}
-
-#[test]
-fn desktop_recapture_is_throttled_for_one_interval_then_allowed() {
-    let mut cache = Decorations::default();
-    let now = Instant::now();
-    assert_eq!(
-        cache.recapture_wait("A", (4, 3), now),
-        None,
-        "no capture yet"
-    );
-    cache.set_desktop("A", (4, 3), (0, 0).into(), Vec::new(), vec![0; 4]);
-    let captured = cache.desktops["A"].captured_at;
-    let early = captured + Duration::from_millis(40);
-    assert_eq!(
-        cache.recapture_wait("A", (4, 3), early),
-        Some(
-            DESKTOP_RECAPTURE_INTERVAL
-                .checked_sub(Duration::from_millis(40))
-                .unwrap()
-        )
-    );
-    assert_eq!(
-        cache.recapture_wait("A", (4, 3), captured + DESKTOP_RECAPTURE_INTERVAL),
-        None
-    );
-    // A resized output is never throttled: the old capture cannot be shown at the new size.
-    assert_eq!(cache.recapture_wait("A", (5, 3), early), None);
 }
 
 #[test]

@@ -733,9 +733,6 @@ impl ShellLoop {
         // - `switcher`: `tick_switcher` runs `advance_show`, clearing
         //   `show_at` when due (or `apply` resets on close). Cannot stay past.
         // - `zone_settle_at`: cleared above when due.
-        // - `task_progress_deadline`: `refresh_dynamic` calls
-        //   `take_task_progress_due`; the gate returns `Now` (clears) once
-        //   due, else `Wait(last + MIN_INTERVAL)` in the future.
         // - `drag_hover_at`: `tick_drag_hover` polls when due; a fired hold
         //   reports no wait, so the deadline clears instead of re-arming past.
         // - `clock_next_at`: clamped to `now` like `osd` (E337), so there is no
@@ -806,9 +803,6 @@ impl ShellLoop {
             self.osd.deadline().map(|at| at.max(now)),
             self.switcher.deadline(),
             self.zone_settle_at,
-            // A held progress change owns the deadline only while it is pending.
-            self.task_progress_deadline
-                .filter(|_| self.task_progress_pending),
             self.drag_hover_at,
             self.clock_next_at.map(|at| at.max(now)),
             // Game mode suspends the weather and usage schedulers (their ticks do not run), so a

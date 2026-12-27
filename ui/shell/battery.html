@@ -7,20 +7,20 @@
   <link rel="stylesheet" href="flamewm.css">
   <style>
     body { margin:0px; }
-    .tray-popup.battery-popup { position:absolute; left:0px; top:0px; width:300px; height:216px; box-sizing:border-box; padding:0px; gap:0px; display:flex; flex-direction:column; border-radius:var(--r-md); background:transparent; }
-    .battery-popup .popup-header { height:32px; }
+    .tray-popup.battery-popup { position:absolute; left:0px; top:0px; width:300px; height:230px; box-sizing:border-box; padding:0px; gap:0px; display:flex; flex-direction:column; border-radius:24px; background:transparent; }
+    .battery-popup .popup-header { position:absolute; left:14px; top:14px; width:272px; height:32px; }
     /* The 184 px card below the shared 32 px header; its rows keep their own coordinates. */
-    .battery-body { position:absolute; left:0px; top:32px; width:300px; height:184px; }
-    .battery-icon { position:absolute; left:20px; top:20px; width:32px; height:32px; }
-    .battery-percent { position:absolute; left:64px; top:6px; height:52px; font-size:44px; font-weight:400; color:var(--text); }
-    .battery-track { position:absolute; left:20px; top:76px; width:260px; height:8px; border-radius:var(--r-sm); background:#3a3d40; }
+    .battery-body { position:absolute; left:0px; top:46px; width:300px; height:184px; }
+    .battery-icon { position:absolute; left:14px; top:20px; width:32px; height:32px; }
+    .battery-percent { position:absolute; left:58px; top:6px; height:52px; font-size:44px; font-weight:400; color:var(--text); }
+    .battery-track { position:absolute; left:14px; top:76px; width:272px; height:8px; border-radius:var(--r-sm); background:#3a3d40; }
     .battery-progress-fill { position:absolute; left:0px; top:0px; width:0px; height:8px; border-radius:var(--r-sm); background:var(--accent); }
-    .battery-status-row { position:absolute; left:20px; top:92px; width:260px; height:18px; display:flex; justify-content:space-between; }
+    .battery-status-row { position:absolute; left:14px; top:92px; width:272px; height:18px; display:flex; justify-content:space-between; }
     .battery-state { width:100px; height:18px; font-size:14px; color:var(--text); }
     .battery-rate { width:90px; height:18px; font-size:14px; color:var(--muted); justify-content:flex-end; }
     .battery-time { width:64px; height:18px; font-size:14px; color:var(--muted); justify-content:flex-end; }
-    .battery-profile { position:absolute; left:180px; top:112px; width:100px; height:16px; font-size:var(--fs-sm); color:var(--muted); display:flex; justify-content:flex-end; }
-    .battery-brightness { position:absolute; left:20px; top:136px; width:260px; height:18px; display:flex; font-size:14px; color:var(--text); }
+    .battery-profile { position:absolute; left:186px; top:112px; width:100px; height:16px; font-size:var(--fs-sm); color:var(--muted); display:flex; justify-content:flex-end; }
+    .battery-brightness { position:absolute; left:14px; top:136px; width:272px; height:18px; display:flex; font-size:14px; color:var(--text); }
     .battery-brightness-label { width:110px; height:18px; color:var(--muted); }
     .battery-brightness-step { width:24px; height:18px; display:flex; justify-content:center; color:var(--text); }
     .battery-brightness-value { width:76px; height:18px; display:flex; justify-content:center; color:var(--text); }

@@ -41,7 +41,7 @@ Commit and push every verified slice automatically; do not leave work uncommitte
 
 ## Scripts and tooling (user order, permanent, all agents and subagents)
 
-Never run `python`, `python3`, `ctx_execute`, `/tmp/ctx-exec-*` scripts, or `sleep` polling loops: they overload the machine. Use `rg`, `fd`, `sed`, `jq` and the Edit tool. Anything repeated twice becomes a documented bash or Rust script in `./scripts/` that every agent reuses (`scripts/perf-loop status|wait|sync|check|built` already exists; read `ls scripts/` first). Details: `.agents/skills/no-adhoc-scripts/SKILL.md`, `.agents/NO-ADHOC-SCRIPTS.md`.
+Never run `python`, `python3`, `ctx_execute`, `/tmp/ctx-exec-*` scripts, or `sleep` polling loops: they overload the machine. Use `rg`, `fd`, `sed`, `jq` and the Edit tool. For Rust checks use `scripts/check-changed` (changed packages and their reverse dependencies only), not full-workspace `cargo test` or `scripts/lint`; CI runs the full gate. Anything repeated twice becomes a documented bash or Rust script in `./scripts/` that every agent reuses (`scripts/perf-loop status|wait|sync|check|built` already exists; read `ls scripts/` first). Details: `.agents/skills/no-adhoc-scripts/SKILL.md`, `.agents/NO-ADHOC-SCRIPTS.md`.
 
 ## Performance tests (user order, permanent)
 

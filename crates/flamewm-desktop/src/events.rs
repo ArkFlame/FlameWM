@@ -306,6 +306,8 @@ pub(crate) fn handle_surface(
             }
         }
         UiActionPhase::Release => {
+            // A slow release is reported in the session log, to find a stall that reading cannot.
+            let release_started = std::time::Instant::now();
             state.rubber_pending = None;
             if let Some(start) = state.selection_start {
                 let bounds = rubber_bounds(state);
@@ -324,6 +326,10 @@ pub(crate) fn handle_surface(
             end_rubber_gesture(state);
             selection_end_counter().increment();
             set_selection_overlay(document, state, None)?;
+            let took = release_started.elapsed();
+            if took >= std::time::Duration::from_millis(30) {
+                eprintln!("desktop: selection release took {took:?}");
+            }
         }
         UiActionPhase::Hover => {}
     }

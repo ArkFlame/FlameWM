@@ -3664,6 +3664,7 @@ impl Drm {
         }
         // One output-mode lookup serves both the backdrop capture and the screencopy readback.
         let output_size = state.physical_output_size();
+        #[allow(clippy::single_match_else)] // two large arms read better as a match
         let scene = match (
             scene_build(cached.is_some(), scene_dirty && !fast_used),
             cached,
@@ -3703,125 +3704,77 @@ impl Drm {
                 scene.cursor_len = count;
                 scene
             }
-            (_, stale) => {
-                // The full build is the expensive part of a paint: admit it against the rolling
-                // budget, and time the admitted ones so the next window sees their cost.
+            (_, _) => {
+                // The full build is the expensive part of a paint, and it is never refused: a scene
+                // change is built on the paint that sees it, so the screen never shows an older scene.
                 let started = Instant::now();
-                // A stale packed veil stamp bypasses the budget refusal: the defer arm would
-                // splice the cursor into the stale scene and draw the wrong veil colour for a
-                // paced cycle, and one over-budget build beats a wrong frame. The stamp
-                // changes only on an intensity write or a hardware-table flip, and the
-                // intensity source is binary at minute granularity (see the `veil_stale`
-                // derivation above), never a per-frame ramp, so this bypass cannot fire on
-                // consecutive paints without a settings change in between (V25-02y). It
-                // still goes through `admit` (refusal ignored) so the build takes a window slot
-                // and anchors/resets the window like any other build; skipping `admit` entirely
-                // left cheap bypassed builds uncounted by the count cap and recorded their cost
-                // into an expired window the next admission would silently discard. The build
-                // also records its cost below, so later admissions see the spent time. Over-cap
-                // bypasses stay uncounted only where a gate is already saturated.
-                let admitted = if veil_stale {
-                    let _ = state.build_budget.admit(started);
-                    Ok(())
-                } else {
-                    state.build_budget.admit(started)
-                };
-                match admitted {
-                    Ok(()) => {
-                        // Same blurred desktop capture as the winit path, so DRM menus and titlebars match.
-                        crate::pointer_stats::bump(crate::pointer_stats::Event::PaintFullScene);
-                        if state.snap_preview.is_visible() {
-                            crate::pointer_stats::bump(crate::pointer_stats::Event::RingFullScene);
-                        }
-                        state.snap_preview.clear_scrub();
-                        // The stale-surface sweep walks every tracked surface, so it runs only when the scene is
-                        // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
-                        sweep_dead_surface_outputs(|| state.prune_dead_surface_outputs());
-                        if let Err(error) =
-                            render::refresh_desktop_backdrop(state, &mut self.renderer, output_size)
-                        {
-                            flamewm_api::diag_eprintln!(
-                                "flamewm-wayland: desktop backdrop failed: {error}"
-                            );
-                        }
-                        // Each secondary output has its own capture, drawn from its own scene in the
-                        // draw pass. Outputs with no translucent reader drop theirs and cost nothing.
-                        for out in &self.surfaces {
-                            if out.output == state.output {
-                                continue;
-                            }
-                            if let Err(error) = render::refresh_output_backdrop(
-                                state,
-                                &mut self.renderer,
-                                &out.output,
-                            ) {
-                                flamewm_api::diag_eprintln!(
-                                    "flamewm-wayland: desktop backdrop failed on {}: {error}",
-                                    out.output.name()
-                                );
-                            }
-                        }
-                        if let Err(error) =
-                            render::refresh_dock_backdrops(state, &mut self.renderer)
-                        {
-                            flamewm_api::diag_eprintln!(
-                                "flamewm-wayland: dock backdrop failed: {error}"
-                            );
-                        }
-                        let cursor_len = cursor.len();
-                        let mut elements = cursor;
-                        let built = render::build_elements_recorded(
-                            state,
-                            &mut self.renderer,
-                            &mut elements,
-                            cursor_len,
+                // Same blurred desktop capture as the winit path, so DRM menus and titlebars match.
+                crate::pointer_stats::bump(crate::pointer_stats::Event::PaintFullScene);
+                if state.snap_preview.is_visible() {
+                    crate::pointer_stats::bump(crate::pointer_stats::Event::RingFullScene);
+                }
+                state.snap_preview.clear_scrub();
+                // The stale-surface sweep walks every tracked surface, so it runs only when the scene is
+                // rebuilt; a cursor-only paint draws the cached list and cannot see a dead key.
+                sweep_dead_surface_outputs(|| state.prune_dead_surface_outputs());
+                if let Err(error) =
+                    render::refresh_desktop_backdrop(state, &mut self.renderer, output_size)
+                {
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: desktop backdrop failed: {error}"
+                    );
+                }
+                // Each secondary output has its own capture, drawn from its own scene in the
+                // draw pass. Outputs with no translucent reader drop theirs and cost nothing.
+                for out in &self.surfaces {
+                    if out.output == state.output {
+                        continue;
+                    }
+                    if let Err(error) =
+                        render::refresh_output_backdrop(state, &mut self.renderer, &out.output)
+                    {
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-wayland: desktop backdrop failed on {}: {error}",
+                            out.output.name()
                         );
-                        state.build_budget.record(started.elapsed());
-                        state.game_note_full(started);
-                        SceneCache {
-                            elements,
-                            cursor_len,
-                            runs: built
-                                .runs
-                                .into_iter()
-                                .map(|run| render::relative_run(run, cursor_len))
-                                .collect(),
-                            sampled: built.sampled,
-                            samplers: built.samplers,
-                            size: output_size,
-                            scale: state.output_scale(),
-                            layout: scene_layout_snapshot(state),
-                            scales: state.output_scales.clone(),
-                            windows: scene_windows_snapshot(state),
-                            docks: scene_docks_snapshot(state),
-                            flat: render::glass_flat(),
-                            veil_stamp: drm_blue_light_stamp(state),
-                            generation: Cell::new(state.stamp_generation()),
-                            model_revision: Cell::new(state.model.revision()),
-                            ring: render::SceneRing {
-                                span: render::relative_span(built.ring, cursor_len),
-                                key: render::ring_key(state),
-                            },
-                        }
                     }
-                    Err(next) => {
-                        // Over budget: the scene change stays owed and the paced timer paints again at
-                        // `next`. Meanwhile the last scene is shown with its cursor, so the frame is
-                        // never blank; with no scene yet there is nothing to show, so the paint waits.
-                        state.defer_scene_build(next.saturating_duration_since(started));
-                        // A ring shown over a stale scene owes a full scrub when the build finally lands.
-                        state.snap_preview.defer_scrub();
-                        let Some(mut scene) = stale else {
-                            return;
-                        };
-                        let count = cursor.len();
-                        scene
-                            .elements
-                            .splice(0..scene.cursor_len, cursor)
-                            .for_each(drop);
-                        scene.cursor_len = count;
-                        scene
-                    }
+                }
+                if let Err(error) = render::refresh_dock_backdrops(state, &mut self.renderer) {
+                    flamewm_api::diag_eprintln!("flamewm-wayland: dock backdrop failed: {error}");
+                }
+                let cursor_len = cursor.len();
+                let mut elements = cursor;
+                let built = render::build_elements_recorded(
+                    state,
+                    &mut self.renderer,
+                    &mut elements,
+                    cursor_len,
+                );
+                state.game_note_full(started);
+                SceneCache {
+                    elements,
+                    cursor_len,
+                    runs: built
+                        .runs
+                        .into_iter()
+                        .map(|run| render::relative_run(run, cursor_len))
+                        .collect(),
+                    sampled: built.sampled,
+                    samplers: built.samplers,
+                    size: output_size,
+                    scale: state.output_scale(),
+                    layout: scene_layout_snapshot(state),
+                    scales: state.output_scales.clone(),
+                    windows: scene_windows_snapshot(state),
+                    docks: scene_docks_snapshot(state),
+                    flat: render::glass_flat(),
+                    veil_stamp: drm_blue_light_stamp(state),
+                    generation: Cell::new(state.stamp_generation()),
+                    model_revision: Cell::new(state.model.revision()),
+                    ring: render::SceneRing {
+                        span: render::relative_span(built.ring, cursor_len),
+                        key: render::ring_key(state),
+                    },
                 }
             }
         };
