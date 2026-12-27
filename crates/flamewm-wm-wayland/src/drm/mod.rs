@@ -2149,6 +2149,9 @@ pub struct Drm {
     /// Why the render gate was last logged as closed, so each transition is reported once.
     gate: Option<&'static str>,
     retry_scheduled: bool,
+    /// A connector rescan a hotplug settle owed while the seat was away (paused or inactive). The next
+    /// successful kept-fd resume or device rebuild runs it, since both rescan or resume the outputs.
+    rescan_owed: bool,
     /// Last full scene (cursor first), reused by cursor-only paints. `None` until the first paint and
     /// after a session pause, when its textures can no longer be trusted.
     scene: Option<SceneCache>,
@@ -2207,17 +2210,19 @@ pub struct Drm {
 pub struct DrmHandle(pub Rc<RefCell<Drm>>);
 
 thread_local! {
-    /// Whether the idle fallback for a failed retry-timer insert was already spent on the
-    /// current retry debt. The paint tail sets it when it queues the fallback and clears it
-    /// when the debt clears, a retry timer arms, or all timers are cancelled, so a persistent
-    /// insert failure queues at most one idle paint per debt generation instead of looping
-    /// idle -> paint -> failed insert -> idle within one dispatch.
-    static RETRY_IDLE_FALLBACK_USED: Cell<bool> = const { Cell::new(false) };
+    /// Idle repaints already queued to re-attempt a failed retry-timer insert on the current retry
+    /// debt. The paint tail increments it per fallback and clears it when the debt clears, a retry
+    /// timer arms, or all timers are cancelled. Each pass re-runs the insert, so a transient failure
+    /// recovers; a persistent one stops at `RETRY_IDLE_FALLBACK_LIMIT` passes instead of looping.
+    static RETRY_IDLE_FALLBACK_PASSES: Cell<u32> = const { Cell::new(0) };
 }
+
+/// Idle repaints a single retry debt may spend re-attempting a failed retry-timer insert.
+const RETRY_IDLE_FALLBACK_LIMIT: u32 = 64;
 
 /// Clears the spent retry idle fallback, so the next retry debt starts a fresh generation.
 fn reset_retry_idle_fallback() {
-    RETRY_IDLE_FALLBACK_USED.set(false);
+    RETRY_IDLE_FALLBACK_PASSES.set(0);
 }
 
 /// A closed render gate never reaches `settle_pending`, so queued native imports must be failed at
@@ -2263,7 +2268,7 @@ fn cancel_surface_timers(handle: &LoopHandle<'static, State>, out: &mut OutputSu
     // the next retry debt is a fresh generation, so it may spend its own idle fallback if its
     // timer insert fails. Without this, a flag spent on the dropped surfaces' debt survives the
     // rebuild and suppresses the one fallback the new debt is owed.
-    RETRY_IDLE_FALLBACK_USED.set(false);
+    RETRY_IDLE_FALLBACK_PASSES.set(0);
     if let Some(token) = out.stall_token.take() {
         handle.remove(token);
     }
@@ -2510,8 +2515,24 @@ fn escalation(
 /// list of its own pass, so no timer is armed for it. Without this wake nothing paints the output until
 /// unrelated input arrives: a black head. The wake spends budget, so a persistent failure escalates
 /// again (paced, and device resets stay under the cooldown) instead of stalling.
-fn escalated_retry_wake(now: Instant, crtc: u32, generation: u64) -> (Instant, u32, u64, bool) {
-    (now + FRAME_RETRY, crtc, generation, true)
+fn escalated_retry_wake(
+    now: Instant,
+    crtc: u32,
+    generation: u64,
+    interval: Duration,
+) -> (Instant, u32, u64, bool) {
+    (now + interval, crtc, generation, true)
+}
+
+/// The retry interval of one output: its real vblank once it has flipped, `FRAME_RETRY` before that.
+/// A 240 Hz output retries every 4.17 ms rather than every 16 ms.
+fn output_retry_interval(out: &OutputSurface) -> Duration {
+    let interval_ns = out.frame_clock.interval_ns();
+    if out.frame_clock.last_flip().is_some() && interval_ns > 0 {
+        Duration::from_nanos(interval_ns)
+    } else {
+        FRAME_RETRY
+    }
 }
 
 /// Arms the long-bound guard for a live fence watch. One guard per watch; the guard is removed when the
@@ -2789,7 +2810,7 @@ impl Drm {
             self.handle.remove(token);
         }
         self.retry_scheduled = false;
-        RETRY_IDLE_FALLBACK_USED.set(false);
+        RETRY_IDLE_FALLBACK_PASSES.set(0);
     }
 
     /// Cancels the render-fence watch of every output. A device-level reset invalidates each held
@@ -2831,7 +2852,7 @@ impl Drm {
         let out = &mut self.surfaces[index];
         // The device reset above wakes every output into a fresh retry debt; like a surface
         // teardown, it starts a new generation for the idle fallback (see `cancel_surface_timers`).
-        RETRY_IDLE_FALLBACK_USED.set(false);
+        RETRY_IDLE_FALLBACK_PASSES.set(0);
         // A rebuilt device re-probes in-fences; a refusal from the dead device must not keep the loop blocking.
         commit_errno::reset_fence_policy();
         out.escalated_generation = Some(generation);
@@ -2919,7 +2940,7 @@ impl Drm {
             self.handle.remove(token);
         }
         self.retry_scheduled = false;
-        RETRY_IDLE_FALLBACK_USED.set(false);
+        RETRY_IDLE_FALLBACK_PASSES.set(0);
         self.scene = None;
         #[cfg(feature = "multi-gpu")]
         {
@@ -3969,10 +3990,10 @@ impl Drm {
                 out.frame_target = target;
                 if out.retry_attempts < MAX_RETRIES {
                     // Clock first: render start for the next vblank the budget can make. Without a
-                    // real flip yet, the paced target, then the fixed fallback.
+                    // real flip yet, the paced target, then the fallback at this output's own interval.
                     let retry_at = clock_retry_at(out, now)
                         .or(target)
-                        .unwrap_or(now + FRAME_RETRY);
+                        .unwrap_or(now + output_retry_interval(out));
                     owed_targets.push((
                         retry_at,
                         u32::from(out.crtc),
@@ -3997,25 +4018,28 @@ impl Drm {
                 now,
                 u32::from(out.crtc),
                 out.generation,
+                output_retry_interval(out),
             ));
         }
         if escalated {
             state.request_full_redraw();
         }
-        // A clock-driven retry may sit up to one vblank out; the fallback keeps the 16 ms cap.
+        // A clock-driven retry may sit up to one vblank out. The cap is the slowest flipped output's
+        // real vblank (no 16 ms floor, so a 240 Hz panel is not held four frames); 1 ms is the clamp floor.
         let retry_cap = self
             .surfaces
             .iter()
             .filter(|out| out.frame_clock.last_flip().is_some())
-            .map(|out| Duration::from_nanos(out.frame_clock.interval_ns()))
+            .map(output_retry_interval)
             .max()
-            .map_or(FRAME_RETRY, |vblank| vblank.max(FRAME_RETRY));
+            .unwrap_or(FRAME_RETRY)
+            .max(Duration::from_millis(1));
         let retry_delay =
             retry_delay_from(owed_targets.iter().map(|(at, _, _, _)| *at), now, retry_cap);
         if owed_targets.is_empty() {
             // No debt remains (presented, or escalated above): the next debt is a new
             // generation and may spend its own idle fallback if its timer insert fails.
-            RETRY_IDLE_FALLBACK_USED.set(false);
+            RETRY_IDLE_FALLBACK_PASSES.set(0);
         }
         if !owed_targets.is_empty() && !self.retry_scheduled {
             self.retry_scheduled = true;
@@ -4055,24 +4079,44 @@ impl Drm {
                 Ok(token) => {
                     self.retry_token = Some(token);
                     // The timer owns the debt now; a later failed insert is a new generation.
-                    RETRY_IDLE_FALLBACK_USED.set(false);
+                    RETRY_IDLE_FALLBACK_PASSES.set(0);
                 }
                 Err(error) => {
                     flamewm_api::diag_eprintln!(
                         "flamewm-wayland: retry timer could not be armed: {error}"
                     );
                     self.retry_scheduled = false;
-                    // The debt is still owed but nothing is armed to repay it. Mirror the
-                    // fence-repaint fallback: an idle callback needs no new source and runs
-                    // one more `render_all` after this dispatch. The generation flag bounds
-                    // it: that idle paint's tail finds the flag already spent and does not
-                    // queue another idle, so a persistent insert failure cannot self-loop;
-                    // the debt then waits for the next paint-causing event to retry the
-                    // insert, exactly as it did with no fallback at all.
-                    if !RETRY_IDLE_FALLBACK_USED.replace(true) {
+                    // The debt is still owed but nothing is armed to repay it. An idle callback needs no
+                    // new source and runs one more `render_all` after this dispatch, which re-attempts
+                    // the insert. The pass count bounds the chain, so a persistent failure cannot spin.
+                    let passes = RETRY_IDLE_FALLBACK_PASSES.get();
+                    if passes < RETRY_IDLE_FALLBACK_LIMIT {
+                        RETRY_IDLE_FALLBACK_PASSES.set(passes + 1);
                         let idle_drm = Rc::clone(drm);
                         self.handle
                             .insert_idle(move |state| render_all(state, &idle_drm));
+                    } else if passes == RETRY_IDLE_FALLBACK_LIMIT {
+                        // Spent: no timer and no idle left. Log once, and reset the stuck outputs through the
+                        // escalation path so they are not left black. Later paint events still retry the insert.
+                        RETRY_IDLE_FALLBACK_PASSES.set(passes + 1);
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-wayland: ERROR retry timer unavailable after {RETRY_IDLE_FALLBACK_LIMIT} passes"
+                        );
+                        stage_line(Stage::Drm, StageStatus::Fail, "retry_timer_unavailable");
+                        let stuck: Vec<usize> = self
+                            .surfaces
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, out)| {
+                                owed_targets.iter().any(|(_, crtc, generation, _)| {
+                                    *crtc == u32::from(out.crtc) && *generation == out.generation
+                                })
+                            })
+                            .map(|(index, _)| index)
+                            .collect();
+                        for index in stuck {
+                            self.escalate_retry(index);
+                        }
                     }
                 }
             }
@@ -6566,13 +6610,22 @@ mod escalation_tests {
     #[test]
     fn escalated_output_is_rewoken_on_the_paced_retry_and_spends_budget() {
         let now = Instant::now();
-        let (at, crtc, generation, spends_budget) = escalated_retry_wake(now, 35, 7);
+        let (at, crtc, generation, spends_budget) =
+            escalated_retry_wake(now, 35, 7, FRAME_RETRY);
         assert_eq!(at, now + FRAME_RETRY);
         assert_eq!((crtc, generation), (35, 7));
         assert!(
             spends_budget,
             "a persistent failure must keep escalating, not stall"
         );
+    }
+
+    #[test]
+    fn escalated_wake_follows_the_output_vblank_not_a_fixed_16ms() {
+        let now = Instant::now();
+        let vblank_240 = Duration::from_nanos(4_166_667);
+        let (at, ..) = escalated_retry_wake(now, 35, 7, vblank_240);
+        assert_eq!(at, now + vblank_240);
     }
 
     #[test]

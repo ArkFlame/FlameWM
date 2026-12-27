@@ -237,6 +237,7 @@ pub(super) fn init_backend(
         paused: false,
         gate: None,
         retry_scheduled: false,
+        rescan_owed: false,
         scene: None,
         cursor_output: None,
         occluded: None,
@@ -409,6 +410,13 @@ pub(super) fn init_backend(
                 // settle window runs again (V16-063 item 10).
                 let scanned = match settle_drm.try_borrow_mut() {
                     Ok(mut d) => {
+                        if d.paused || !d.session.is_active() {
+                            // The seat is away, so the CRTCs may belong to another session. The rescan is
+                            // owed to the next kept-fd resume or rebuild; the pool change stays pending too.
+                            d.rescan_owed = true;
+                            settle_burst.borrow_mut().fire();
+                            return TimeoutAction::Drop;
+                        }
                         #[cfg(feature = "multi-gpu")]
                         if settle_pool_dirty.replace(false) {
                             d.gpu.invalidate();

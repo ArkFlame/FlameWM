@@ -21,6 +21,7 @@ pub(super) fn kept_fd_resume(
     d.cancel_all_fence_watches();
     super::commit_errno::reset_refusal_runs();
     super::commit_errno::reset_fence_policy();
+    let mut reset_failures = 0u32;
     for out in &mut d.surfaces {
         out.frames.wake(&mut out.flips);
         out.retry_attempts = 0;
@@ -28,6 +29,7 @@ pub(super) fn kept_fd_resume(
         // and give a previously failed output a fresh attempt.
         out.blue_light = super::gamma::BlueLightLut::default();
         if let Err(error) = out.compositor.reset_state() {
+            reset_failures += 1;
             flamewm_api::diag_eprintln!(
                 "flamewm-wayland: reset failed on {}: {error}",
                 out.output.name()
@@ -52,7 +54,18 @@ pub(super) fn kept_fd_resume(
             }
         }
     }
+    // A surface whose compositor failed to reset still holds stale state. Leave `paused` set and report it,
+    // so the caller takes the full rebuild instead of painting on that state.
+    if reset_failures > 0 {
+        return Err(format!("{reset_failures} compositor reset(s) failed").into());
+    }
     d.paused = false;
+    // A hotplug rescan owed while the seat was away runs now that the outputs are ours again.
+    if std::mem::take(&mut d.rescan_owed)
+        && let Err(error) = scan_connectors(d, state)
+    {
+        flamewm_api::diag_eprintln!("flamewm-wayland: owed connector rescan failed: {error}");
+    }
     // quiesce() clears `retry_scheduled` without removing the timer: a pre-pause retry would fire
     // after resume, clear the flag of a newer timer and spend budget. Remove it here.
     if let Some(token) = d.retry_token.take() {
@@ -214,6 +227,8 @@ fn rebuild_attempt(
         handle.remove(token);
         return Err(error);
     }
+    // The scan above covers any rescan owed while the seat was away.
+    d.rescan_owed = false;
     // The old notifier owns the old device descriptor: it goes only once the replacement holds.
     if let Some(old) = d.drm_event_token.take() {
         handle.remove(old);
