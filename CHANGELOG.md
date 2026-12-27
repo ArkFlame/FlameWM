@@ -1,6 +1,10 @@
 ## Unreleased
 
-## 0.2.74
+## 0.2.75
+
+- Settings: redundant subtitles removed.
+- Settings: animation styles use "None" in place of separate on/off switches.
+- Settings: each shortcut row has direct None and Default actions.
 
 - The battery taskbar icon hides when the battery is full or not charging (on by default; Settings, Taskbar).
 - Fixed: the battery popup title uses the same margins as the other tray popups.
