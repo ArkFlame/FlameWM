@@ -614,3 +614,10 @@ capability = "j11-g08-prefixed-env"
 reason = "`GREETD_SOCK` is the name greetd defines for its greeter socket; it cannot carry a FlameWM prefix."
 canonical_target = "crates/flamewm-wm-wayland/src/greeter.rs"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-lock/src/osk_paint.rs"
+capability = "renderer-symbol"
+reason = "The on-screen keyboard is painted with renderer-core primitives by both the greeter/lock screen and flamewm-osk; it lives beside them under the lock renderer-dependency exception."
+canonical_target = "crates/flamewm-render-core/src"
+remove_by = "0.3.0"

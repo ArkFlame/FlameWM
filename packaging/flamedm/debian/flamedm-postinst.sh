@@ -20,19 +20,47 @@ FLAMEDM_DISTRO_CONF=/var/lib/flamedm/greetd-config.toml.distro
 FLAMEDM_EXPORT_DIR=/var/lib/flamedm/export
 FLAMEDM_EXPORT_HELPER=/usr/libexec/flamedm/flamegreet-export
 
-# Prints the debconf answer for shared/default-x-display-manager, or nothing.
-flamedm_dm_answer() {
-    [ -r /usr/share/debconf/confmodule ] || return 0
+# FlameDM is greetd, and greetd (a dependency) owns shared/default-x-display-manager: its answer is
+# the package name, `greetd` or `sddm`. Debconf is loaded here, at top level, because it re-runs the
+# script with "$@" under its frontend; inside a function the arguments would be lost.
+if [ "${1:-}" = configure ] && [ "${DEBIAN_FRONTEND:-}" != noninteractive ] \
+    && [ -z "${FLAMEDM_ROOT:-}" ] && [ -r /usr/share/debconf/confmodule ]; then
     # shellcheck source=/dev/null
     . /usr/share/debconf/confmodule
-    if db_get shared/default-x-display-manager; then
-        printf '%s\n' "$RET"
-    fi
-    db_stop || true
-}
+    FLAMEDM_DEBCONF=1
+fi
 
 flamedm_dm_file() {
     echo "${FLAMEDM_ROOT:-}/etc/X11/default-display-manager"
+}
+
+# Asks which display manager to use, once: the first interactive install that offers FlameDM. Later
+# upgrades keep the choice (change it with flamedm-switch). Prints nothing; sets FLAMEDM_ANSWER.
+flamedm_ask() {
+    FLAMEDM_ANSWER=""
+    [ "${FLAMEDM_DEBCONF:-}" = 1 ] || return 0
+    asked=/var/lib/flamedm/dm-asked
+    [ ! -e "$asked" ] || return 0
+    db_metaget shared/default-x-display-manager owners || return 0
+    db_subst shared/default-x-display-manager choices "$RET" || return 0
+    current=$(cat "$(flamedm_dm_file)" 2>/dev/null || true)
+    [ -z "$current" ] || db_set shared/default-x-display-manager "${current##*/}" || :
+    db_fset shared/default-x-display-manager seen false || :
+    db_input high shared/default-x-display-manager || :
+    db_go || return 0
+    db_get shared/default-x-display-manager || return 0
+    FLAMEDM_ANSWER=$RET
+    mkdir -p "${asked%/*}" && : >"$asked" || :
+}
+
+# The switch refuses without this marker: written only when the greeter and its compositor exist and
+# every library they need resolves.
+flamedm_selftest() {
+    for bin in /usr/bin/FlameGreet /usr/bin/flamewm-wayland; do
+        [ -x "$bin" ] || return 1
+        ! ldd "$bin" 2>/dev/null | grep -q 'not found' || return 1
+    done
+    mkdir -p /var/lib/flamedm && : >/var/lib/flamedm/selftest.ok
 }
 
 flamedm_postinst() {
@@ -49,16 +77,16 @@ flamedm_postinst() {
         return 0
     fi
 
-    answer=$(flamedm_dm_answer) || answer=""
-    case "$answer" in
-    "$FLAMEDM_BIN")
-        if [ -x "$FLAMEDM_SWITCH" ] && "$FLAMEDM_SWITCH" enable; then
+    flamedm_ask
+    case "$FLAMEDM_ANSWER" in
+    greetd)
+        if flamedm_selftest && "$FLAMEDM_SWITCH" enable; then
             :
         else
             echo "flamedm: not switched (see the message above). SDDM stays the next-boot manager." >&2
         fi
         ;;
-    "$FLAMEDM_SDDM")
+    sddm)
         # Answer changed back to SDDM: undo a FlameDM switch made earlier.
         if [ "$(cat "$(flamedm_dm_file)" 2>/dev/null || true)" = "$FLAMEDM_BIN" ] && [ -x "$FLAMEDM_SWITCH" ]; then
             "$FLAMEDM_SWITCH" revert || echo "flamedm: could not revert to SDDM; see the message above." >&2

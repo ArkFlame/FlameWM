@@ -141,8 +141,6 @@ for source in \
     "$ROOT/packaging/flamedm/greetd/config-x11.toml" \
     "$ROOT/packaging/flamedm/tmpfiles.d/flamedm.conf" \
     "$ROOT/packaging/flamedm/doc/RECOVERY.md" \
-    "$ROOT/packaging/flamedm/debian/config" \
-    "$ROOT/packaging/flamedm/debian/templates" \
     "$ROOT/packaging/flamedm/debian/flamedm-postinst.sh"; do
     [[ -f "$source" ]] || fail "missing packaging source: $source"
 done
@@ -307,9 +305,6 @@ if command -v dpkg-deb >/dev/null 2>&1; then
             || fail 'development package label missing from control file'
     fi
     printf '%s\n' /etc/pam.d/flamewm-lock /etc/xdg/menus/flamewm-applications.menu > "$STAGE/DEBIAN/conffiles"
-    # FlameDM debconf question (config and templates); the choice is shared/default-x-display-manager.
-    install -m 0755 "$ROOT/packaging/flamedm/debian/config" "$STAGE/DEBIAN/config"
-    install -m 0644 "$ROOT/packaging/flamedm/debian/templates" "$STAGE/DEBIAN/templates"
     chmod 0644 "$STAGE/DEBIAN/conffiles"
     # Maintainer scripts: sources stay non-executable in git (no @exec registry
     # needed); rendered with the libexec path and installed as 0755 in DEBIAN/.
