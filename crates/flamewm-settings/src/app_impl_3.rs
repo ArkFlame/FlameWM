@@ -776,6 +776,12 @@ impl<T: ControlTransport> SettingsApplication<T> {
             "pointer-scroll-row",
             flamewm_session_core::is_wayland_session(),
         )?;
+        // The Wayland compositor has no frame-shadow path yet (the X11 window manager owns
+        // `windowShadows`), so the row is hidden there rather than offering a toggle that does nothing.
+        document.visible(
+            "window-shadows-row",
+            !flamewm_session_core::is_wayland_session(),
+        )?;
         let double_click = self.integer_setting("pointerDoubleClickMs").ok();
         for value in flamewm_api::settings::DOUBLE_CLICK_MS_CHOICES {
             highlight_segment(
