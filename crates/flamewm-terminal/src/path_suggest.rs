@@ -93,7 +93,6 @@ fn wants_package(line: &str) -> bool {
 struct Entry {
     name: String,
     is_dir: bool,
-    modified: SystemTime,
 }
 
 struct Listing {
@@ -137,7 +136,8 @@ impl PathSuggester {
                 deb(a)
                     .cmp(&deb(b))
                     .then_with(|| natural_cmp(&a.name, &b.name))
-                    .then_with(|| a.modified.cmp(&b.modified))
+                    // Only names that tie in natural order (`rel01`, `rel1`) reach the mtime, so stats stay rare.
+                    .then_with(|| modified_at(&dir, &a.name).cmp(&modified_at(&dir, &b.name)))
             })?;
         let slash = if best.is_dir { "/" } else { "" };
         let full = format!("{dir_text}{}{slash}", best.name);
@@ -196,20 +196,23 @@ fn read_entries(dir: &Path) -> Vec<Entry> {
         .filter_map(|item| {
             let item = item.ok()?;
             let name = item.file_name().into_string().ok()?;
-            let meta = item.metadata().ok();
-            // A symlink to a directory completes with a slash too.
-            let is_dir = item.file_type().is_ok_and(|kind| kind.is_dir())
-                || (item.file_type().is_ok_and(|kind| kind.is_symlink()) && item.path().is_dir());
-            let modified = meta
-                .and_then(|meta| meta.modified().ok())
-                .unwrap_or(UNIX_EPOCH);
-            Some(Entry {
-                name,
-                is_dir,
-                modified,
-            })
+            // The file type comes from the directory read itself; only a symlink needs a stat, to see whether it
+            // points at a directory. A symlink to a directory completes with a slash too.
+            let is_dir = match item.file_type() {
+                Ok(kind) if kind.is_dir() => true,
+                Ok(kind) if kind.is_symlink() => item.path().is_dir(),
+                _ => false,
+            };
+            Some(Entry { name, is_dir })
         })
         .collect()
+}
+
+/// Modification time of `dir/name`, read only when a name tie needs it. Unreadable entries sort as oldest.
+fn modified_at(dir: &Path, name: &str) -> SystemTime {
+    fs::symlink_metadata(dir.join(name))
+        .and_then(|meta| meta.modified())
+        .unwrap_or(UNIX_EPOCH)
 }
 
 /// Orders names so `pkg_0.2.10` sorts after `pkg_0.2.9`: runs of digits compare by value, the rest byte by byte.
@@ -438,6 +441,42 @@ mod completion_tests {
         assert_eq!(
             suffix, "ame_0.2.65.deb",
             "newest version wins by natural order"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_natural_name_tie_picks_the_newer_file() {
+        // `rel01` and `rel1` tie in natural order, so the modification time decides, in either direction.
+        let dir = dir_with("tie", &["rel01", "rel1"]);
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_000);
+        let new = UNIX_EPOCH + std::time::Duration::from_secs(2_000);
+        let set = |name: &str, when: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        };
+        let word = Word {
+            text: "./rel",
+            quote: None,
+        };
+        let mut paths = PathSuggester::default();
+        set("rel01", old);
+        set("rel1", new);
+        assert_eq!(
+            paths.complete(&dir, "cat ./rel", &word).as_deref(),
+            Some("./rel1")
+        );
+        set("rel01", new);
+        set("rel1", old);
+        // Rewriting file mtimes leaves the directory mtime alone, so the cached listing is reused; the tie-break stats
+        // the entries at compare time, so the new times still decide.
+        assert_eq!(
+            paths.complete(&dir, "cat ./rel", &word).as_deref(),
+            Some("./rel01")
         );
         let _ = fs::remove_dir_all(&dir);
     }

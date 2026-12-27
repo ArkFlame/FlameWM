@@ -92,36 +92,45 @@ impl FreeList {
 
     /// An empty string with room for `need` bytes, reused when a pooled one fits.
     fn text(&mut self, need: usize) -> String {
-        match self.texts.pop() {
-            Some(mut text) if fits(text.capacity(), need) => {
+        match take_fitting(&mut self.texts, need, |text| text.capacity()) {
+            Some(mut text) => {
                 text.clear();
                 text
             }
-            _ => String::with_capacity(need),
+            None => String::with_capacity(need),
         }
     }
 
     /// An empty run list with room for `need` runs, reused when a pooled one fits.
     fn runs(&mut self, need: usize) -> Vec<StyleRun> {
-        match self.runs.pop() {
-            Some(mut runs) if fits(runs.capacity(), need) => {
+        match take_fitting(&mut self.runs, need, |runs| runs.capacity()) {
+            Some(mut runs) => {
                 runs.clear();
                 runs
             }
-            _ => Vec::with_capacity(need),
+            None => Vec::with_capacity(need),
         }
     }
 
     /// An empty cell line with room for `need` cells, reused when a pooled one fits.
     fn cells(&mut self, need: usize) -> Line {
-        match self.cells.pop() {
-            Some(mut cells) if fits(cells.capacity(), need) => {
+        match take_fitting(&mut self.cells, need, |cells| cells.capacity()) {
+            Some(mut cells) => {
                 cells.clear();
                 cells
             }
-            _ => Vec::with_capacity(need),
+            None => Vec::with_capacity(need),
         }
     }
+}
+
+/// Removes the most recently pooled buffer that `fits` `need`, searching the whole pool. Buffers that do not fit stay
+/// pooled for a later, differently sized request. The pool holds at most `FREE_LIMIT` entries, so the scan is short.
+fn take_fitting<T>(pool: &mut Vec<T>, need: usize, capacity: impl Fn(&T) -> usize) -> Option<T> {
+    let index = pool
+        .iter()
+        .rposition(|buffer| fits(capacity(buffer), need))?;
+    Some(pool.swap_remove(index))
 }
 
 impl History {
@@ -413,6 +422,27 @@ mod tests {
             other => panic!("expected uniform, got {other:?}"),
         }
         assert_eq!(*reused.cells(), short);
+    }
+
+    #[test]
+    fn a_fitting_pool_entry_is_reused_past_entries_that_do_not_fit() {
+        // Pool order is [80, 20, 300]. The 80-byte buffer does not fit a 20-byte request and the 20-byte one must
+        // not be dropped to make room, so each request below takes its own buffer back.
+        let mut free = FreeList::default();
+        let eighty = String::with_capacity(80);
+        let twenty = String::with_capacity(20);
+        let three_hundred = String::with_capacity(300);
+        let eighty_ptr = eighty.as_ptr();
+        let twenty_ptr = twenty.as_ptr();
+        let three_hundred_ptr = three_hundred.as_ptr();
+        free.texts.extend([eighty, twenty, three_hundred]);
+        assert_eq!(free.text(20).as_ptr(), twenty_ptr);
+        assert_eq!(free.text(300).as_ptr(), three_hundred_ptr);
+        assert_eq!(free.text(80).as_ptr(), eighty_ptr);
+        assert!(
+            free.texts.is_empty(),
+            "all three pooled buffers were reused"
+        );
     }
 
     #[test]
