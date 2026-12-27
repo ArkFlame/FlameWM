@@ -24,6 +24,10 @@ const EXCHANGE_DEADLINE: Duration = Duration::from_millis(1000);
 /// and device init on a cold start can outlast a frame budget, so it gets its own, longer limit.
 /// Not measured on hardware yet; `helper startup` in the stderr log reports the time each start took.
 const STARTUP_DEADLINE: Duration = Duration::from_millis(3000);
+/// Largest device-name reply accepted during the startup handshake.
+const MAX_HANDSHAKE_REPLY: usize = 64 * 1024;
+/// Largest request body the helper accepts. A frame reply is never larger than its request frame.
+const MAX_HELPER_MESSAGE: usize = 1 << 30;
 /// The error text of a helper exchange that missed its deadline. `device.rs` matches it to retry
 /// a hardware start that was only slow.
 pub(super) const REPLY_TIMEOUT: &str = "helper reply timed out";
@@ -80,6 +84,7 @@ impl RemoteGpu {
             None,
             &mut remote.stdout,
             &mut remote.reply,
+            MAX_HANDSHAKE_REPLY,
             STARTUP_DEADLINE,
         )?;
         eprintln!(
@@ -91,12 +96,14 @@ impl RemoteGpu {
     }
 
     /// Sends `self.request` and reads the reply into `self.reply`, both under one deadline.
-    fn exchange(&mut self) -> Result<(), String> {
+    /// A reply longer than `max_reply` bytes is rejected before its buffer is sized.
+    fn exchange(&mut self, max_reply: usize) -> Result<(), String> {
         pipe_exchange_with_deadline(
             &mut self.child,
             Some((&mut self.stdin, self.request.as_slice())),
             &mut self.stdout,
             &mut self.reply,
+            max_reply,
             EXCHANGE_DEADLINE,
         )
     }
@@ -110,10 +117,11 @@ fn pipe_exchange_with_deadline(
     send: Option<(&mut ChildStdin, &[u8])>,
     stdout: &mut ChildStdout,
     reply: &mut Vec<u8>,
+    max_reply: usize,
     deadline: Duration,
 ) -> Result<(), String> {
     let until = Instant::now() + deadline;
-    let outcome = exchange_until(send, stdout, reply, until);
+    let outcome = exchange_until(send, stdout, reply, max_reply, until);
     if matches!(&outcome, Err(error) if error == REPLY_TIMEOUT) {
         let _ = child.kill();
     }
@@ -124,6 +132,7 @@ fn exchange_until(
     send: Option<(&mut ChildStdin, &[u8])>,
     stdout: &mut ChildStdout,
     reply: &mut Vec<u8>,
+    max_reply: usize,
     until: Instant,
 ) -> Result<(), String> {
     if let Some((stdin, request)) = send {
@@ -131,8 +140,13 @@ fn exchange_until(
     }
     let mut len = [0_u8; 4];
     read_until(stdout, &mut len, until)?;
-    reply.clear();
-    reply.resize(u32::from_le_bytes(len) as usize, 0);
+    let len = u32::from_le_bytes(len) as usize;
+    if len > max_reply {
+        return Err(format!("helper reply is too large: {len} bytes"));
+    }
+    // `read_until` fills every byte or fails, so the buffer needs no clear and no zero-fill of its
+    // existing bytes; `resize` only touches bytes beyond the current length.
+    reply.resize(len, 0);
     read_until(stdout, reply, until)
 }
 
@@ -287,7 +301,8 @@ impl PixelBackend for RemoteGpu {
     ) -> Result<(), String> {
         self.request.clear();
         encode_request_into(&mut self.request, width, height, pixels, ops)?;
-        self.exchange()?;
+        // A frame reply is the tag byte plus one frame; an error reply is always shorter.
+        self.exchange(pixels.len() + 1)?;
         let frame = reply_payload(&self.reply)?;
         if frame.len() != pixels.len() {
             return Err("helper returned a frame of the wrong size".to_owned());
@@ -341,8 +356,7 @@ fn serve_one(gpu: &mut gles::GpuBlur, body: &[u8], reply: &mut Vec<u8>) -> Resul
     let request = decode_request(body)?;
     reply.clear();
     reply.push(0);
-    reply.resize(request.frame.len() + 1, 0);
-    reply[1..].copy_from_slice(request.frame);
+    reply.extend_from_slice(request.frame);
     if let Err(error) =
         gpu.paint_batch(&mut reply[1..], request.width, request.height, &request.ops)
     {
@@ -385,7 +399,10 @@ fn read_message(input: &mut impl Read, body: &mut Vec<u8>) -> Result<(), String>
         .read_exact(&mut len)
         .map_err(io_error("helper read failed"))?;
     let len = u32::from_le_bytes(len) as usize;
-    body.clear();
+    if len > MAX_HELPER_MESSAGE {
+        return Err(format!("helper message is too large: {len} bytes"));
+    }
+    // `read_exact` fills every byte or fails, so no clear and no zero-fill of the existing bytes.
     body.resize(len, 0);
     input
         .read_exact(body.as_mut_slice())
@@ -824,12 +841,36 @@ mod tests {
             Some((&mut stdin, b"exchange")),
             &mut stdout,
             &mut reply,
+            64,
             Duration::from_secs(5),
         );
         let _ = child.kill();
         let _ = child.wait();
         outcome.unwrap();
         assert_eq!(reply, b"exchange");
+    }
+
+    #[test]
+    fn reply_longer_than_the_cap_is_rejected_before_it_is_sized() {
+        let mut child = spawn_piped("cat", &[]);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut reply = Vec::new();
+        let outcome = pipe_exchange_with_deadline(
+            &mut child,
+            Some((&mut stdin, b"exchange")),
+            &mut stdout,
+            &mut reply,
+            4,
+            Duration::from_secs(5),
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            outcome,
+            Err("helper reply is too large: 8 bytes".to_owned())
+        );
+        assert!(reply.is_empty());
     }
 
     #[test]
@@ -844,6 +885,7 @@ mod tests {
             Some((&mut stdin, b"ping")),
             &mut stdout,
             &mut reply,
+            64,
             Duration::from_millis(100),
         );
         assert_eq!(outcome, Err(REPLY_TIMEOUT.to_owned()));
@@ -862,6 +904,7 @@ mod tests {
             None,
             &mut stdout,
             &mut reply,
+            64,
             Duration::from_secs(5),
         );
         let _ = child.wait();

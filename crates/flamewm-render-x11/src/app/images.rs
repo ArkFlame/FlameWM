@@ -249,7 +249,7 @@ pub(crate) unsafe fn upload_opaque_argb32_image(
     if visual.is_null() {
         return Err(format!("no usable visual for core X11 depth {depth}"));
     }
-    let (ximage, _) = unsafe {
+    let (ximage, total) = unsafe {
         create_zeroed_ximage(
             display,
             visual,
@@ -260,20 +260,49 @@ pub(crate) unsafe fn upload_opaque_argb32_image(
         )?
     };
     let head = unsafe { &*(ximage as *const XImageHead) };
-    // The three channel geometries are constant for the whole image: resolve them once and
-    // walk rows so x/y come from the loop counters instead of a div/rem per pixel.
+    // The three channel geometries are constant for the whole image: resolve them once.
     let (red, green, blue) = (
         ChannelMask::new(head.red_mask as u64),
         ChannelMask::new(head.green_mask as u64),
         ChannelMask::new(head.blue_mask as u64),
     );
+    let color_of = |word: u32| -> u64 {
+        red.scale(((word >> 16) & 255) as u8)
+            | green.scale(((word >> 8) & 255) as u8)
+            | blue.scale((word & 255) as u8)
+    };
+    let bytes_per_line = head.bytes_per_line as usize;
+    // 32-bpp images with a word-aligned stride are written as words straight into the XImage
+    // data, the same layout `XPutPixel` produces: native order, byte-swapped when the image's
+    // byte order differs. Other depths keep the per-pixel `XPutPixel` path.
+    let word_swap = match (head.bits_per_pixel, image_needs_swap(head.byte_order)) {
+        (32, Ok(swap)) if bytes_per_line % 4 == 0 && bytes_per_line / 4 >= width as usize => {
+            Some(swap)
+        }
+        _ => None,
+    };
     if width > 0 {
-        for (y, row) in argb.chunks(width as usize).enumerate() {
-            for (x, &word) in row.iter().enumerate() {
-                let color = red.scale(((word >> 16) & 255) as u8)
-                    | green.scale(((word >> 8) & 255) as u8)
-                    | blue.scale((word & 255) as u8);
-                unsafe { XPutPixel(ximage, x as i32, y as i32, color as _) };
+        match word_swap {
+            Some(swap) => {
+                let stride = bytes_per_line / std::mem::size_of::<u32>();
+                let raw =
+                    unsafe { std::slice::from_raw_parts_mut(head.data as *mut u32, total / 4) };
+                for (row_out, row_in) in raw
+                    .chunks_mut(stride)
+                    .zip(argb.chunks_exact(width as usize))
+                {
+                    for (out, &word) in row_out[..width as usize].iter_mut().zip(row_in) {
+                        let color = color_of(word) as u32;
+                        *out = if swap { color.swap_bytes() } else { color };
+                    }
+                }
+            }
+            None => {
+                for (y, row) in argb.chunks(width as usize).enumerate() {
+                    for (x, &word) in row.iter().enumerate() {
+                        unsafe { XPutPixel(ximage, x as i32, y as i32, color_of(word) as _) };
+                    }
+                }
             }
         }
     }

@@ -72,14 +72,25 @@ impl PixelBackend for CpuPixels {
 /// Source-over `color` (straight, coverage `alpha`) onto every RGBA pixel of `span`, with the
 /// rounding of the single-pixel fill.
 pub(crate) fn blend_span(span: &mut [u8], color: [u8; 4], alpha: f32) {
-    let inverse = 1.0 - alpha;
-    let [cr, cg, cb, ca] = color.map(f32::from);
+    // The coverage is rounded to 0..=255 once per span. The per-channel math is integer-only:
+    // a baseline x86-64 build has no SSE4.1 `roundss`, so `f32::round` is a libm call per channel.
+    let coverage = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+    let inverse = 255 - coverage;
+    let [cr, cg, cb, ca] = color.map(u32::from);
     for pixel in span.as_chunks_mut::<4>().0 {
-        pixel[0] = (cr * alpha + f32::from(pixel[0]) * inverse).round() as u8;
-        pixel[1] = (cg * alpha + f32::from(pixel[1]) * inverse).round() as u8;
-        pixel[2] = (cb * alpha + f32::from(pixel[2]) * inverse).round() as u8;
-        pixel[3] = (ca + f32::from(pixel[3]) * inverse).round() as u8;
+        pixel[0] = source_over_channel(cr, coverage, pixel[0], inverse);
+        pixel[1] = source_over_channel(cg, coverage, pixel[1], inverse);
+        pixel[2] = source_over_channel(cb, coverage, pixel[2], inverse);
+        // Alpha is `ca + dst * (1 - a)`: the source term carries full weight, not coverage.
+        pixel[3] = source_over_channel(ca, 255, pixel[3], inverse);
     }
+}
+
+/// `round((src * src_weight + dst * dst_weight) / 255)`. Colour channels pass weights that sum to
+/// 255 (coverage and its inverse). Both products fit in `u32`, and the result is at most 255.
+#[inline]
+fn source_over_channel(src: u32, src_weight: u32, dst: u8, dst_weight: u32) -> u8 {
+    ((src * src_weight + u32::from(dst) * dst_weight + 127) / 255) as u8
 }
 
 thread_local! {

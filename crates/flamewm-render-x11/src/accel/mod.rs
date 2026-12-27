@@ -12,7 +12,7 @@ pub use device::release_if_stale;
 pub use fallback::{blur_rgba, fill_rounded_rect, paint_batch, stroke_rounded_rect};
 pub use helper::serve_gpu_helper;
 pub use status::{
-    AccelerationStatus, probe_gpu_renderer, render_acceleration_status, render_backend_status,
+    probe_gpu_renderer, render_acceleration_status, render_backend_status, AccelerationStatus,
 };
 
 pub(crate) use classifier::*;
@@ -23,8 +23,8 @@ pub(crate) use status::*;
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use crate::native::rounded::row_inset;
 use flamewm_api::render_backend::{FallbackReason, RenderBackend, RenderBackendStatus};
@@ -48,7 +48,12 @@ mod tests {
         hole: Option<RoundedRect>,
         color: [u8; 4],
     ) {
-        let alpha = f32::from(color[3]) / 255.0;
+        // Same integer source-over as `blend_span`: the coverage is `color[3]`, so it is exact.
+        let coverage = u32::from(color[3]);
+        let inverse = 255 - coverage;
+        let blend = |src: u8, weight: u32, dst: u8, dst_weight: u32| {
+            ((u32::from(src) * weight + u32::from(dst) * dst_weight + 127) / 255) as u8
+        };
         for y in 0..height as i32 {
             for x in 0..width as i32 {
                 let (Ok(row), Ok(col)) = (u32::try_from(y - outer.y), u32::try_from(x - outer.x))
@@ -70,13 +75,9 @@ mod tests {
                 }
                 let index = (y as usize * width as usize + x as usize) * 4;
                 for c in 0..3 {
-                    pixels[index + c] = (f32::from(color[c]) * alpha
-                        + f32::from(pixels[index + c]) * (1.0 - alpha))
-                        .round() as u8;
+                    pixels[index + c] = blend(color[c], coverage, pixels[index + c], inverse);
                 }
-                pixels[index + 3] = (f32::from(color[3])
-                    + f32::from(pixels[index + 3]) * (1.0 - alpha))
-                    .round() as u8;
+                pixels[index + 3] = blend(color[3], 255, pixels[index + 3], inverse);
             }
         }
     }
@@ -403,11 +404,9 @@ mod tests {
         let source = frame(width, height, 13);
         let mut pixels = source.clone();
         // `try_gpu` falls back to the CPU on this Err, so the frame must still be the source.
-        assert!(
-            FailingGpu
-                .blur_rgba(&mut pixels, width, height, 9.0)
-                .is_err()
-        );
+        assert!(FailingGpu
+            .blur_rgba(&mut pixels, width, height, 9.0)
+            .is_err());
         assert_eq!(pixels, source, "a failed GPU blur must not touch the frame");
         let rect = RoundedRect {
             x: 4,
@@ -416,11 +415,9 @@ mod tests {
             height: 30,
             radius: 8,
         };
-        assert!(
-            FailingGpu
-                .fill_rounded_rect(&mut pixels, width, height, rect, None, [9, 9, 9, 255])
-                .is_err()
-        );
+        assert!(FailingGpu
+            .fill_rounded_rect(&mut pixels, width, height, rect, None, [9, 9, 9, 255])
+            .is_err());
         assert_eq!(pixels, source, "a failed GPU fill must not touch the frame");
         CpuPixels::default()
             .blur_rgba(&mut pixels, width, height, 9.0)
@@ -536,11 +533,9 @@ mod tests {
         let (width, height) = (160_u32, 120_u32);
         let source = frame(width, height, 13);
         let mut pixels = source.clone();
-        assert!(
-            FailsOnBlur
-                .paint_batch(&mut pixels, width, height, &batch_ops(true))
-                .is_err()
-        );
+        assert!(FailsOnBlur
+            .paint_batch(&mut pixels, width, height, &batch_ops(true))
+            .is_err());
         assert_eq!(
             pixels, source,
             "a failed batch must not keep its earlier ops"
@@ -962,18 +957,16 @@ mod tests {
             height: 1,
             radius: 0,
         };
-        assert!(
-            PixelBackend::fill_rounded_rect(
-                &mut context,
-                &mut fill,
-                width,
-                1,
-                rect,
-                None,
-                [1, 2, 3, 255],
-            )
-            .is_err()
-        );
+        assert!(PixelBackend::fill_rounded_rect(
+            &mut context,
+            &mut fill,
+            width,
+            1,
+            rect,
+            None,
+            [1, 2, 3, 255],
+        )
+        .is_err());
         assert_eq!(fill, source);
     }
 
