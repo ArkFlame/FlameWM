@@ -589,14 +589,14 @@ canonical_target = "crates/flamewm-clipboard/src/owner.rs"
 remove_by = "0.3.0"
 
 [[exception]]
-path = "crates/flamewm-ui-wayland/Cargo.toml renderer-dependency"
-capability = ""
+path = "crates/flamewm-ui-wayland/Cargo.toml"
+capability = "renderer-dependency"
 reason = "The Wayland UI backend is a presenter: it turns renderer-core documents into wl_shm pixels, moved out of the lock screen so apps share it."
 canonical_target = "crates/flamewm-render-core/src"
 remove_by = "0.3.0"
 [[exception]]
-path = "crates/flamewm-ui-wayland/src/paint.rs renderer-symbol"
-capability = ""
+path = "crates/flamewm-ui-wayland/src/paint.rs"
+capability = "renderer-symbol"
 reason = "The Wayland UI backend is a presenter: it turns renderer-core documents into wl_shm pixels, moved out of the lock screen so apps share it."
 canonical_target = "crates/flamewm-render-core/src"
 remove_by = "0.3.0"
