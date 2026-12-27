@@ -9,7 +9,7 @@ use std::path::Path;
 use serde_json::Value;
 
 mod fetch;
-pub use fetch::{CLAUDE_BASE, CODEX_BASE, COMMANDCODE_BASE, TIMEOUT_SECS, fetch_snapshot};
+pub use fetch::{fetch_snapshot, CLAUDE_BASE, CODEX_BASE, COMMANDCODE_BASE, TIMEOUT_SECS};
 
 /// What the card shows for one provider. `Failed` carries a fixed, secret-free reason.
 #[derive(Clone, Debug, PartialEq)]
@@ -363,11 +363,32 @@ fn fixture_window(lane: &Value) -> Option<UsageWindow> {
     })
 }
 
-/// Unix seconds for an RFC 3339 timestamp such as `2026-11-12T10:00:00.123Z` or `...+02:00`.
+/// A non-empty all-ASCII-digit field as a number. Signs and spaces are rejected, unlike `parse`.
+fn digits(field: &str) -> Option<i64> {
+    if !field.is_empty() && field.bytes().all(|c| c.is_ascii_digit()) {
+        field.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
+
+/// Days in `month` (1-12) of `year`, Gregorian leap rule.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Unix seconds for an RFC 3339 timestamp such as `2026-11-12T10:00:00.123Z` or `...+02:00`
+/// (`+HHMM` too). Fields are digits only and range-checked, so malformed data yields `None`
+/// rather than a finite but wrong instant.
 #[must_use]
 pub fn rfc3339_unix(text: &str) -> Option<i64> {
     let b = text.as_bytes();
-    let num = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let num = |range: std::ops::Range<usize>| digits(text.get(range)?);
     if b.len() < 20
         || b[4] != b'-'
         || b[7] != b'-'
@@ -379,6 +400,14 @@ pub fn rfc3339_unix(text: &str) -> Option<i64> {
     }
     let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
     let mut rest = &text[19..];
     if let Some(frac) = rest.strip_prefix('.') {
         rest = frac.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -391,10 +420,18 @@ pub fn rfc3339_unix(text: &str) -> Option<i64> {
                 b'-' => -1,
                 _ => return None,
             };
-            let (oh, om) = (
-                rest.get(1..3)?.parse::<i64>().ok()?,
-                rest.get(4..6)?.parse::<i64>().ok()?,
-            );
+            // `rest` starts with an ASCII sign, so byte 1 is a char boundary.
+            let body = &rest[1..];
+            let (oh, om) = match body.len() {
+                5 if body.as_bytes()[2] == b':' => {
+                    (digits(body.get(0..2)?)?, digits(body.get(3..5)?)?)
+                }
+                4 => (digits(body.get(0..2)?)?, digits(body.get(2..4)?)?),
+                _ => return None,
+            };
+            if oh > 23 || om > 59 {
+                return None;
+            }
             sign * (oh * 3600 + om * 60)
         }
     };
@@ -676,6 +713,19 @@ mod tests {
         assert_eq!(rfc3339_unix("1970-01-01T01:00:00+01:00"), Some(0));
         assert_eq!(rfc3339_unix("2000-03-01T00:00:00.5Z"), Some(951_868_800));
         assert_eq!(rfc3339_unix("2026-13"), None);
+        assert_eq!(rfc3339_unix("2026-13-01T00:00:00Z"), None);
+        assert_eq!(rfc3339_unix("2026-02-30T00:00:00Z"), None);
+        assert_eq!(rfc3339_unix("2026-02-29T00:00:00Z"), None);
+        assert_eq!(rfc3339_unix("2024-02-29T00:00:00Z"), Some(1_709_164_800));
+        assert_eq!(rfc3339_unix("2026-11-12T24:00:00Z"), None);
+        assert_eq!(rfc3339_unix("2026-11-12T10:60:00Z"), None);
+        assert_eq!(rfc3339_unix("+026-11-12T10:00:00Z"), None);
+        assert_eq!(
+            rfc3339_unix("2026-11-12T10:00:00+0200"),
+            rfc3339_unix("2026-11-12T10:00:00+02:00")
+        );
+        assert_eq!(rfc3339_unix("2026-11-12T10:00:00+02:00:00"), None);
+        assert_eq!(rfc3339_unix("2026-11-12T10:00:00+24:00"), None);
     }
 
     const FIXTURE: &str = r#"{"plan_type":"plus","rate_limit":{

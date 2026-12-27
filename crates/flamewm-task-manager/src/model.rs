@@ -78,6 +78,10 @@ pub struct Sampler {
     tick: u64,
     page_bytes: u64,
     user_cache: Option<HashMap<u32, Arc<str>>>,
+    /// When `user_cache` was last read; the miss-driven refresh waits `USER_REFRESH` after it.
+    user_read_at: Option<Instant>,
+    /// Set when a sampled pid's uid is missing from `user_cache`; cleared by the next re-read.
+    user_miss: bool,
     prev_net: Option<(u64, u64, Instant)>,
     /// Highest-CPU processes of the last sample, ascending. Read `/proc/<pid>/stat` every tick.
     /// A sorted `Vec` is probed by the pid walk with one forward index and no hashing.
@@ -88,6 +92,8 @@ pub struct Sampler {
 /// schedule of one tick in `SLOW_TICKS`, and keep their last sample in between.
 pub const HOT_COUNT: usize = 64;
 pub const SLOW_TICKS: u64 = 4;
+/// Minimum gap between `/etc/passwd` re-reads triggered by a uid miss.
+const USER_REFRESH: Duration = Duration::from_secs(30);
 
 /// Whether a non-hot pid is due for its rotating `stat` read on this tick.
 pub fn slow_due(pid: u32, tick: u64) -> bool {
@@ -524,13 +530,20 @@ fn memory(text: &str) -> (u64, u64, u64, u64) {
         swap_total.saturating_sub(swap_free),
     )
 }
-/// Received and transmitted byte totals of every interface but loopback in `/proc/net/dev`.
+/// Whether an interface counts its own bytes. Wired (`eth*`, `en*`) and wireless (`wl*`) NICs do;
+/// loopback, bridges, veths and tunnels are left out because their bytes re-cross a physical NIC
+/// (or never leave the host). Virtual names outside these prefixes are excluded too.
+fn is_physical_interface(name: &str) -> bool {
+    ["eth", "en", "wl"].iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Received and transmitted byte totals of physical interfaces in `/proc/net/dev`.
 pub fn parse_net_dev(text: &str) -> (u64, u64) {
     text.lines()
         .skip(2)
         .filter_map(|line| {
             let (name, counters) = line.rsplit_once(':')?;
-            if name.trim() == "lo" {
+            if !is_physical_interface(name.trim()) {
                 return None;
             }
             let mut fields = counters.split_whitespace();
@@ -542,8 +555,10 @@ pub fn parse_net_dev(text: &str) -> (u64, u64) {
             (rx.saturating_add(r), tx.saturating_add(t))
         })
 }
+/// Uid to name from `/etc/passwd` only. Accounts served by NSS alone (SSSD, LDAP, systemd dynamic
+/// users) are not listed here and keep showing their number: a known limit, not a retry target.
 fn user_names() -> HashMap<u32, Arc<str>> {
-    // /etc/passwd is read once by the worker, not on each frame or in the UI callback. Every
+    // /etc/passwd is read by the worker, not on each frame or in the UI callback. Every
     // process of one uid shares the single `Arc<str>` name.
     fs::read_to_string("/etc/passwd")
         .unwrap_or_default()
@@ -594,6 +609,25 @@ impl Sampler {
         self.collect_gated(&|| false, &|_| true)
     }
 
+    /// Loads the uid table when missing, and re-reads it after a sample missed a uid, at most once
+    /// per `USER_REFRESH`. `read` is injected so the rate limit can be tested without `/etc/passwd`.
+    fn refresh_users_if_due(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce() -> HashMap<u32, Arc<str>>,
+    ) {
+        let due = self.user_cache.is_none()
+            || (self.user_miss
+                && self
+                    .user_read_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= USER_REFRESH));
+        if due {
+            self.user_cache = Some(read());
+            self.user_read_at = Some(now);
+            self.user_miss = false;
+        }
+    }
+
     /// Sample with visibility and viewport gates. `hidden` is checked before any `/proc` read
     /// and again per pid, so a hide landing mid-walk abandons the rest of the table instead of
     /// finishing a walk the caller will discard; an abandoned sample returns the default
@@ -608,9 +642,7 @@ impl Sampler {
         if hidden() {
             return Snapshot::default();
         }
-        if self.user_cache.is_none() {
-            self.user_cache = Some(user_names());
-        }
+        self.refresh_users_if_due(Instant::now(), user_names);
         let now = load_cpu_into(read_text(&mut self.text, "/proc/stat"), &mut self.cores);
         let (mem_total, mem_used, swap_total, swap_used) =
             memory(read_text(&mut self.text, "/proc/meminfo"));
@@ -803,18 +835,22 @@ impl Sampler {
                 let uid = status
                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
                     .map_or(u32::MAX, parse_uid);
-                cached.user = self
+                let known_user = self
                     .user_cache
                     .as_ref()
                     .and_then(|names| names.get(&uid))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if uid == u32::MAX {
-                            Arc::from("?")
-                        } else {
-                            Arc::from(uid.to_string())
-                        }
-                    });
+                    .cloned();
+                // An unreadable status (uid `u32::MAX`) is not a miss: there is no uid to look up.
+                if known_user.is_none() && uid != u32::MAX {
+                    self.user_miss = true;
+                }
+                cached.user = known_user.unwrap_or_else(|| {
+                    if uid == u32::MAX {
+                        Arc::from("?")
+                    } else {
+                        Arc::from(uid.to_string())
+                    }
+                });
                 cached.stat_mtime = mtime;
             }
             // exec can replace argv without changing PID/starttime or the inode mtime; a rename
@@ -1253,6 +1289,39 @@ mod tests {
         let text = "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes\n    lo: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0\n  eth0: 1000 10 0 0 0 0 0 0 250 3 0 0 0 0 0 0\n wlan0: 24 1 0 0 0 0 0 0 6 1 0 0 0 0 0 0\n";
         assert_eq!(parse_net_dev(text), (1024, 256));
         assert_eq!(parse_net_dev(""), (0, 0));
+    }
+    #[test]
+    fn net_dev_totals_count_only_physical_interfaces() {
+        let text = "Inter-|   Receive |  Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes\n    lo: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0\n docker0: 700 7 0 0 0 0 0 0 800 8 0 0 0 0 0 0\n  br-1f2e: 300 3 0 0 0 0 0 0 300 3 0 0 0 0 0 0\n veth1a2b: 200 2 0 0 0 0 0 0 200 2 0 0 0 0 0 0\n virbr0: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n     wg0: 900 9 0 0 0 0 0 0 900 9 0 0 0 0 0 0\n  enp3s0: 1000 10 0 0 0 0 0 0 250 3 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(text), (1000, 250));
+    }
+    #[test]
+    fn user_table_refresh_is_rate_limited_to_misses() {
+        let mut sampler = Sampler::default();
+        let start = Instant::now();
+        let mut reads = 0_u32;
+        sampler.refresh_users_if_due(start, || {
+            reads += 1;
+            HashMap::new()
+        });
+        assert_eq!(reads, 1, "the first sample loads the table");
+        sampler.refresh_users_if_due(start + Duration::from_secs(60), || {
+            reads += 1;
+            HashMap::new()
+        });
+        assert_eq!(reads, 1, "no miss means no re-read");
+        sampler.user_miss = true;
+        sampler.refresh_users_if_due(start + Duration::from_secs(10), || {
+            reads += 1;
+            HashMap::new()
+        });
+        assert_eq!(reads, 1, "a miss inside the 30 s window waits");
+        sampler.refresh_users_if_due(start + Duration::from_secs(30), || {
+            reads += 1;
+            HashMap::new()
+        });
+        assert_eq!(reads, 2, "a miss after 30 s re-reads once");
+        assert!(!sampler.user_miss);
     }
     #[test]
     fn load_summary_joins_the_three_averages_without_a_vec() {

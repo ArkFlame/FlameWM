@@ -779,6 +779,8 @@ pub fn run() -> Result<(), String> {
                     // the discovery scan and the pid in flight — never the
                     // whole per-pid walk, which the gate abandons at its next
                     // iteration.
+                    // Cadence is measured from the walk start, not from after it.
+                    let cycle_start = std::time::Instant::now();
                     let snapshot = sampler.collect_gated(
                         &|| {
                             worker_hidden.load(Ordering::Relaxed) || !active.load(Ordering::Relaxed)
@@ -837,7 +839,7 @@ pub fn run() -> Result<(), String> {
                         SAMPLE_INTERVAL
                     };
                     let interval = model::stretched_interval(base, pressured);
-                    let deadline = std::time::Instant::now() + interval;
+                    let deadline = cycle_start + interval;
                     loop {
                         if !active.load(Ordering::Relaxed) {
                             break;
