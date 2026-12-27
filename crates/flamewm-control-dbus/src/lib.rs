@@ -38,6 +38,11 @@ pub use flamewm_control_wire::ControlSignal;
 /// to [`PendingSession::start`].
 const STARTUP_NAME_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Bound on the `GetNameOwner` round trip a signal subscriber makes when it connects.
+const NAME_OWNER_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const NAME_HAS_NO_OWNER: &str = "org.freedesktop.DBus.Error.NameHasNoOwner";
+
 /// A session-bus control connection whose socket opens on a worker thread, so a hung bus cannot
 /// stall the reactor. The name claim still runs on the caller's thread, bounded by `name_timeout`.
 pub struct PendingSession {
@@ -605,6 +610,60 @@ fn name_owner_lost(message: &Message) -> Option<String> {
     }
 }
 
+/// `NameOwnerChanged` for `BUS_NAME` only; the daemon filters on the name argument.
+fn bus_name_owner_rule() -> String {
+    format!("{OWNER_CHANGED_RULE},arg0='{}'", flamewm_control_core::BUS_NAME)
+}
+
+/// Asks the bus daemon which connection owns `BUS_NAME` now. `None` when nobody owns it.
+fn current_bus_name_owner(pump: &BusPump) -> FlameResult<Option<String>> {
+    let call = Message::new_method_call(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetNameOwner",
+    )
+    .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
+    .append1(flamewm_control_core::BUS_NAME.to_owned());
+    match pump.call(call, NAME_OWNER_QUERY_TIMEOUT) {
+        Ok(reply) => {
+            let owner: String = reply.read1().map_err(|error| {
+                FlameError::unavailable(format!("D-Bus owner reply invalid: {error}"))
+            })?;
+            Ok(Some(owner))
+        }
+        Err(error) if error.name() == Some(NAME_HAS_NO_OWNER) => Ok(None),
+        Err(error) => Err(FlameError::unavailable(format!(
+            "D-Bus owner query failed: {error}"
+        ))),
+    }
+}
+
+/// The new owner of `BUS_NAME` from a `NameOwnerChanged` sent by the bus daemon; empty when the name
+/// lost its owner. `None` for every other message, including one a peer forged with the same body.
+fn bus_name_owner_change(message: &Message) -> Option<String> {
+    if !is_name_owner_changed(message) {
+        return None;
+    }
+    match message.get_items().as_slice() {
+        [
+            MessageItem::Str(name),
+            _,
+            MessageItem::Str(new_owner),
+        ] if name.as_str() == flamewm_control_core::BUS_NAME => Some(new_owner.clone()),
+        _ => None,
+    }
+}
+
+/// `true` when a Flame signal was sent by the connection that currently owns `BUS_NAME`.
+///
+/// The match rule only filters broadcasts, so a peer can address a signal with the Flame path,
+/// interface and member to a subscriber's unique name. The bus stamps that peer's own unique name in
+/// `sender`, which never equals the owner's. With no known owner nothing is trusted.
+fn sent_by_bus_name_owner(sender: Option<&str>, owner: Option<&str>) -> bool {
+    matches!((sender, owner), (Some(sender), Some(owner)) if sender == owner)
+}
+
 /// Snapshot payload signals are state; the final value of each kind is sufficient for one drain.
 fn is_snapshot_signal(signal: &ControlSignal) -> bool {
     matches!(
@@ -917,6 +976,8 @@ pub struct ControlSignalClient {
     pump: BusPump,
     /// Match rules owned by this connection. Dropping them queues each `RemoveMatch`.
     matches: Vec<MatchSubscription>,
+    /// Unique name of the connection that owns `BUS_NAME`; `None` while nobody owns it.
+    owner: RefCell<Option<String>>,
 }
 
 impl ControlSignalClient {
@@ -945,11 +1006,19 @@ impl ControlSignalClient {
         let pump = BusPump::connect(kind)?;
         // Queued rather than awaited, so connecting never blocks on the daemon's AddMatch reply.
         // `on_ready` reports a refused or unanswered rule. A failed rule drops the handles already made.
-        let matches = rules
+        let mut matches = rules
             .into_iter()
             .map(|rule| pump.add_match(&rule))
             .collect::<FlameResult<Vec<_>>>()?;
-        Ok(Self { pump, matches })
+        // The owner rule is queued before the owner query: an owner change the query does not see
+        // arrives afterwards as a signal, so the tracked owner cannot end up stale.
+        matches.push(pump.add_match(&bus_name_owner_rule())?);
+        let owner = current_bus_name_owner(&pump)?;
+        Ok(Self {
+            pump,
+            matches,
+            owner: RefCell::new(owner),
+        })
     }
 
     pub fn connect_session() -> FlameResult<Self> {
@@ -970,15 +1039,26 @@ impl ControlSignalClient {
     }
 
     pub fn on_ready(&self, mut handler: impl FnMut(ControlSignal)) -> FlameResult<usize> {
-        let visited = self
-            .pump
-            .on_ready(|message| match decode_bus_signal(message) {
+        let visited = self.pump.on_ready(|message| {
+            if let Some(new_owner) = bus_name_owner_change(message) {
+                *self.owner.borrow_mut() = (!new_owner.is_empty()).then_some(new_owner);
+                return MessageDisposition::Handled;
+            }
+            let trusted = sent_by_bus_name_owner(
+                message.sender().as_deref(),
+                self.owner.borrow().as_deref(),
+            );
+            if !trusted {
+                return MessageDisposition::Unhandled;
+            }
+            match decode_bus_signal(message) {
                 Some(signal) => {
                     handler(signal);
                     MessageDisposition::Handled
                 }
                 None => MessageDisposition::Unhandled,
-            })?;
+            }
+        })?;
         match_acks(&self.matches, Instant::now())?;
         Ok(visited)
     }
@@ -988,6 +1068,14 @@ impl ControlSignalClient {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.pump.is_connected()
+    }
+
+    /// Earliest deadline of a pending match call. A caller that arms a reactor wake from it must
+    /// call [`Self::on_ready`] when the wake fires, so [`match_acks`] reports an expiry even when
+    /// the bus is silent.
+    #[must_use]
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.pump.next_match_deadline()
     }
 }
 
@@ -1766,6 +1854,65 @@ mod tests {
         // The same body from a peer claims the same signal but carries its own sender.
         assert_eq!(lost(Some(":1.99")), (false, None));
         assert_eq!(lost(None), (false, None));
+    }
+
+    /// A peer can unicast a Flame signal to a subscriber; only the connection owning `BUS_NAME` may
+    /// deliver one.
+    #[test]
+    fn flame_signals_are_trusted_only_from_the_bus_name_owner() {
+        assert!(sent_by_bus_name_owner(Some(":1.7"), Some(":1.7")));
+        assert!(!sent_by_bus_name_owner(Some(":1.99"), Some(":1.7")));
+        assert!(!sent_by_bus_name_owner(Some("org.freedesktop.DBus"), Some(":1.7")));
+        assert!(!sent_by_bus_name_owner(None, Some(":1.7")));
+        // Before the owner is known nothing is trusted, even from a real unique name.
+        assert!(!sent_by_bus_name_owner(Some(":1.7"), None));
+        assert!(!sent_by_bus_name_owner(None, None));
+    }
+
+    /// Owner changes move the tracked owner only when the daemon reports them for `BUS_NAME`.
+    #[test]
+    fn bus_name_owner_change_is_read_only_from_the_daemon_for_our_name() {
+        let change = |sender: Option<&str>, name: &str, new_owner: &str| {
+            let mut message = Message::new_signal(
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+            )
+            .expect("owner change signal");
+            message.append_items(&[
+                MessageItem::Str(name.to_owned()),
+                MessageItem::Str(":1.7".to_owned()),
+                MessageItem::Str(new_owner.to_owned()),
+            ]);
+            if let Some(sender) = sender {
+                message.set_sender(Some(dbus::strings::BusName::new(sender).expect("bus name")));
+            }
+            bus_name_owner_change(&message)
+        };
+        let ours = flamewm_control_core::BUS_NAME;
+        assert_eq!(
+            change(Some("org.freedesktop.DBus"), ours, ":1.9"),
+            Some(":1.9".to_owned())
+        );
+        assert_eq!(
+            change(Some("org.freedesktop.DBus"), ours, ""),
+            Some(String::new())
+        );
+        // A peer's forged body, or a change for some other name, leaves the owner alone.
+        assert_eq!(change(Some(":1.99"), ours, ":1.99"), None);
+        assert_eq!(change(Some("org.freedesktop.DBus"), "org.example.Other", ":1.9"), None);
+        assert_eq!(change(None, ours, ":1.9"), None);
+    }
+
+    #[test]
+    fn bus_name_owner_rule_watches_only_the_flame_name() {
+        assert_eq!(
+            bus_name_owner_rule(),
+            format!(
+                "{OWNER_CHANGED_RULE},arg0='{}'",
+                flamewm_control_core::BUS_NAME
+            )
+        );
     }
 
     #[test]
