@@ -38,7 +38,7 @@ pub const RESIZE_EDGE_RB: i32 = 2;
 /// no resize-only borders (`.vendor/breeze-main/kdecoration/breezedecoration.cpp:429-441`), so
 /// the handles stay inside the frame.
 pub const RESIZE_OUTSIDE: i32 = 0;
-/// Outside width of a frame-less window's resize ring (client-side or no-frame windows). Their
+/// Outside width of a client-side window's resize ring (CSD or no-frame windows). Their
 /// resize bands sit wholly outside the client rect, so the client's own controls (a Qt skin's
 /// close button, a scrollbar, a bottom-right grip) never start a resize.
 pub const FRAMELESS_RING: i32 = RESIZE_GRIP;
@@ -811,10 +811,10 @@ impl WindowModel {
             // corners, handles and client-edge grips are not resize zones: the press falls
             // through to the client or to whatever lies beneath (#547).
             let resizable = !matches!(window.mode, Mode::Maximized | Mode::Fullscreen);
-            // A frame-less window (client-side or no titlebar) has no frame band. Its content is
+            // A client-side window (CSD or no-frame hint) draws its own controls. Its content is
             // never a resize zone, so the client's own corners, scrollbars and buttons get the
             // press; resize starts only on the outside ring around the client rect.
-            if !window.decorated() {
+            if window.client_side {
                 if window.rect.contains(px, py) {
                     return Some(Hit::Client(window.id));
                 }
@@ -829,7 +829,9 @@ impl WindowModel {
             }
             // Titlebar buttons win over every resize zone (KWin tests the titlebar before any border:
             // `.vendor/kdecoration-master/src/decoration.cpp:209-212`).
-            if let Some(button) = button_at(frame, px, py) {
+            if window.decorated()
+                && let Some(button) = button_at(frame, px, py)
+            {
                 return Some(Hit::Button(window.id, button));
             }
             // A frame corner resizes: it wins over the titlebar drag. The reach was just checked,

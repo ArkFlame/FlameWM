@@ -204,15 +204,11 @@ pub(super) fn ring_edge_at(rect: Rect, px: f64, py: f64) -> Option<ResizeEdge> {
 /// Resize edges for a press on `frame`, whose client rect is `rect`: a frame corner square wins
 /// over the client grip band, so a corner drag from the titlebar resizes both axes. The top
 /// handle lives in the titlebar band, so it is read from the frame, not the client rect.
-/// A frame-less window (`frame == rect`) resizes only from its outside ring, never its content.
 pub fn resize_edge_at(frame: Rect, rect: Rect, px: f64, py: f64) -> ResizeEdge {
-    if frame == rect {
-        return ring_edge_at(rect, px, py).unwrap_or(ResizeEdge {
-            left: false,
-            right: false,
-            top: false,
-            bottom: false,
-        });
+    if frame == rect
+        && let Some(edge) = ring_edge_at(rect, px, py)
+    {
+        return edge;
     }
     corner_at(frame, px, py).unwrap_or_else(|| {
         let mut edge = ResizeEdge::at(rect, px, py);

@@ -1,5 +1,11 @@
 ## Unreleased
 
+## 0.2.77
+
+- Fixed: apps that draw their own window frame (such as qmmp) get their close button and corners back; resize starts just outside the window, and size limits are respected.
+- Sharper window titlebars at scales above 100%.
+- Fixed: the Settings page was missing the battery percentage option and did not sync.
+
 ## 0.2.76
 
 - Fixed: the session could crash to a black screen with only a pointer when an app server fell behind during fast pointer movement. If that server ever exits now, the session returns to the login screen.

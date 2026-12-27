@@ -612,13 +612,9 @@ impl Decorations {
                 part.repaint_feedback(feedback);
                 part.origin = origin;
             }
-        } else if let Some(part) = self
-            .parts
-            .get_mut(&window)
-            .filter(|part| {
-                super::dock_backdrop::same_size(part.width, rect.w) && part.scale == scale
-            })
-        {
+        } else if let Some(part) = self.parts.get_mut(&window).filter(|part| {
+            super::dock_backdrop::same_size(part.width, rect.w) && part.scale == scale
+        }) {
             // Same bar width: repaint the existing texture in place. The buffer and its element id
             // survive the title or state change, and no pixel Vec is allocated.
             paint_bar_into(
@@ -1352,8 +1348,7 @@ pub(super) fn chrome_pixels_into(
         let visible_title = chrome::elide_title(title, available, |_| adv);
         let chars: Vec<char> = visible_title.chars().collect();
         let text_width = chars.len() as i32 * adv;
-        let start_x =
-            chrome::center_title_x(w_i, text_width, 0, right_occupied, pad);
+        let start_x = chrome::center_title_x(w_i, text_width, 0, right_occupied, pad);
         let baseline = device_px((TITLEBAR_HEIGHT - 7) / 2, scale);
         for (i, c) in chars.into_iter().enumerate() {
             for (y, row) in glyph(c).into_iter().enumerate() {
@@ -1488,8 +1483,17 @@ mod hover_repaint_tests {
             chrome_buttons::glyph_edge(),
         )
         .expect("entering minimize damages its control");
-        let second = repaint_feedback_into(&mut pixels, W as usize, H, false, min, close, &slots, chrome_buttons::glyph_edge())
-            .expect("moving to close damages both controls");
+        let second = repaint_feedback_into(
+            &mut pixels,
+            W as usize,
+            H,
+            false,
+            min,
+            close,
+            &slots,
+            chrome_buttons::glyph_edge(),
+        )
+        .expect("moving to close damages both controls");
         // The incremental path lands on exactly the full rebuild's pixels.
         assert_eq!(pixels, bar(close));
         let slot = |button| {
