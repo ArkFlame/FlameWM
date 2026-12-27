@@ -334,7 +334,15 @@ pub(super) fn project_panel_geometry(
             .as_ref()
             .map(|workspaces| workspaces.active_index),
     );
-    let capacity = crate::projection::task_slot_capacity_for_view(&view);
+    // The key compares `rendered` and `overflow`, which already carry any capacity change, so the
+    // tray budget needs no key field; it is recorded for the task-overflow menu.
+    let tray_buttons = crate::projection::tray_button_budget(&snapshot.system, view.items);
+    crate::projection::record_tray_button_budget(tray_buttons);
+    let capacity = crate::projection::task_slot_capacity_for_panel(
+        view.panel,
+        view.output.map_or(100, |output| output.shell_scale_percent),
+        tray_buttons,
+    );
     let (rendered, overflow) =
         crate::projection::task_slot_split(slot_count, view.items.activities, capacity);
     let key = PanelGeometryKey {

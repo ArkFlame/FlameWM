@@ -105,16 +105,17 @@ pub use panel::{
     BATTERY_PROGRESS_HEIGHT,
 };
 pub use panel::{dock_status_width, project_dock_status, DockStatusCache};
+pub(crate) use panel::{
+    last_tray_button_budget, panel_usage_fits, project_element_backgrounds, project_pager,
+    project_pager_visibility, project_task_line, project_task_overflow, project_task_progress,
+    project_task_slots_extent, project_taskbar_height, project_tray_button,
+    record_tray_button_budget, set_taskbar_border, task_accent, task_label,
+    task_slot_capacity_for_panel, task_slot_capacity_for_view, task_slot_split,
+    taskbar_is_vertical, tray_any_visible, tray_button_budget, workspace_pager_visible,
+    TASK_ATTENTION, TASK_NOT_RESPONDING,
+};
 #[cfg(test)]
 pub(crate) use panel::{panel_globals_test_lock, project_panel};
-pub(crate) use panel::{
-    panel_usage_fits, project_element_backgrounds, project_pager, project_pager_visibility,
-    project_task_line, project_task_overflow, project_task_progress, project_task_slots_extent,
-    project_taskbar_height, project_tray_button, set_taskbar_border, task_accent, task_label,
-    task_slot_capacity_for_panel, task_slot_capacity_for_view, task_slot_split,
-    taskbar_is_vertical, tray_any_visible, workspace_pager_visible, TASK_ATTENTION,
-    TASK_NOT_RESPONDING,
-};
 pub(crate) use panel::{record_element_inputs, taskbar_border, taskbar_surface};
 pub use polkit::project_polkit;
 pub use start::{

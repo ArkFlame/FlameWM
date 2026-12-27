@@ -14,10 +14,15 @@ const TASKBAR_DEFAULT_HEIGHT: f32 = 44.0;
 const TASK_ICON_LOGICAL_PX: f32 = 25.0;
 /// `.task-slot` width in CSS px (`ui/shell/flamewm.css`).
 const TASK_SLOT_WIDTH: f32 = 42.0;
-/// Fixed chrome beside the task cells, in CSS px: start capsule (44), workspace pager (51), clock
-/// (74) and a tray budget of six buttons. shortcut: fixed budget, not measured; revisit when the
-/// `#tray-group` and `#clock` widths are read back from the document.
-const TASK_CHROME_RESERVED_PX: f32 = 44.0 + 51.0 + 74.0 + 6.0 * TRAY_BUTTON_WIDTH;
+/// Fixed chrome beside the task cells, in CSS px: start capsule (44), workspace pager (51) and clock
+/// (74). The tray width is added per projection from the visible tray buttons (`tray_button_budget`).
+const TASK_CHROME_RESERVED_PX: f32 = 44.0 + 51.0 + 74.0;
+/// Tray budget used until the first element pass records the real count: the six-button reserve
+/// the task capacity used before the tray was counted.
+const TASK_LEGACY_TRAY_BUTTONS: usize = 6;
+/// Tray buttons the latest async geometry pass counted; the task-overflow menu reads it.
+static TRAY_BUTTON_BUDGET: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(TASK_LEGACY_TRAY_BUTTONS);
 /// Cells that can fit: every task slot plus the overflow cell.
 const TASK_CELL_CAPACITY_MAX: usize = TASK_SLOT_COUNT + 1;
 /// Effective `.underline` track width, heights and bottom inset in CSS px from
@@ -1043,6 +1048,7 @@ pub(crate) fn task_label_from_index<'a>(
 pub(crate) fn task_slot_capacity_for_panel(
     panel: Option<&flamewm_api::panels::PanelSnapshot>,
     scale_percent: u16,
+    tray_buttons: usize,
 ) -> usize {
     let Some(panel) = panel else {
         return TASK_CELL_CAPACITY_MAX;
@@ -1050,15 +1056,58 @@ pub(crate) fn task_slot_capacity_for_panel(
     task_slot_capacity_for_length(
         panel.geometry.width.max(panel.geometry.height),
         scale_percent,
+        tray_buttons,
     )
 }
 
-/// Cells for a bar of `length_px` device px; the output's shell scale maps it to CSS px first.
-pub(crate) fn task_slot_capacity_for_length(length_px: i32, scale_percent: u16) -> usize {
+/// Cells for a bar of `length_px` device px with `tray_buttons` tray buttons beside the tasks; the
+/// output's shell scale maps the length to CSS px first.
+pub(crate) fn task_slot_capacity_for_length(
+    length_px: i32,
+    scale_percent: u16,
+    tray_buttons: usize,
+) -> usize {
     let effective_percent = u32::from(effective_scale_percent(scale_percent));
     let css = length_px as f32 * 100.0 / effective_percent as f32;
-    let cells = (css - scaled(TASK_CHROME_RESERVED_PX)) / scaled(TASK_SLOT_WIDTH);
+    let reserved = TASK_CHROME_RESERVED_PX + tray_buttons as f32 * TRAY_BUTTON_WIDTH;
+    let cells = (css - scaled(reserved)) / scaled(TASK_SLOT_WIDTH);
     (cells.max(0.0) as usize).min(TASK_CELL_CAPACITY_MAX)
+}
+
+/// Tray buttons the current pass shows: the built-in buttons whose visibility `tray_state` reads,
+/// the weather button and every projected `StatusNotifier` slot. The usage cell is left out because
+/// it is only shown when its width fits, which depends on this capacity.
+#[must_use]
+pub(crate) fn tray_button_budget(
+    system: &flamewm_api::system::SystemSnapshot,
+    items: TaskbarItems,
+) -> usize {
+    let tray = tray_state(system, items, None, 0);
+    let builtins = [
+        tray.media,
+        tray.assistant,
+        tray.volume,
+        tray.network,
+        tray.bluetooth,
+        tray.notifications,
+        tray.battery.tray,
+    ]
+    .into_iter()
+    .filter(|shown| *shown)
+    .count();
+    builtins + usize::from(items.weather) + crate::tray_host::sni_shown_count()
+}
+
+/// Stores the tray budget of the latest async geometry pass (process-wide, last writer wins; the
+/// budget does not vary per panel because the system snapshot, items and SNI slots are shared).
+pub(crate) fn record_tray_button_budget(tray_buttons: usize) {
+    TRAY_BUTTON_BUDGET.store(tray_buttons, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tray budget of the latest recorded geometry pass; the legacy six-button reserve before any pass.
+#[must_use]
+pub(crate) fn last_tray_button_budget() -> usize {
+    TRAY_BUTTON_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Cell capacity for one projected panel view.
@@ -1066,6 +1115,7 @@ pub(crate) fn task_slot_capacity_for_view(view: &PanelView<'_>) -> usize {
     task_slot_capacity_for_panel(
         view.panel,
         view.output.map_or(100, |output| output.shell_scale_percent),
+        tray_button_budget(&view.snapshot.system, view.items),
     )
 }
 
@@ -2060,15 +2110,30 @@ mod task_overflow_tests {
     fn capacity_is_bar_length_minus_chrome_in_css_px() {
         let _guard = taskbar_scale::test_lock();
         taskbar_scale::set_factor(1.0);
-        let chrome = TASK_CHROME_RESERVED_PX as i32;
-        assert_eq!(task_slot_capacity_for_length(chrome + 42 * 3, 100), 3);
-        assert_eq!(task_slot_capacity_for_length(chrome + 42 * 3 - 1, 100), 2);
+        let chrome = (TASK_CHROME_RESERVED_PX + 6.0 * TRAY_BUTTON_WIDTH) as i32;
+        assert_eq!(task_slot_capacity_for_length(chrome + 42 * 3, 100, 6), 3);
         assert_eq!(
-            task_slot_capacity_for_length(4000, 100),
+            task_slot_capacity_for_length(chrome + 42 * 3 - 1, 100, 6),
+            2
+        );
+        assert_eq!(
+            task_slot_capacity_for_length(4000, 100, 6),
             TASK_CELL_CAPACITY_MAX
         );
         // A 200% shell scale halves the CSS length of the same device bar.
-        assert_eq!(task_slot_capacity_for_length(2 * (chrome + 42 * 3), 200), 3);
-        assert_eq!(task_slot_capacity_for_length(0, 100), 0);
+        assert_eq!(
+            task_slot_capacity_for_length(2 * (chrome + 42 * 3), 200, 6),
+            3
+        );
+        assert_eq!(task_slot_capacity_for_length(0, 100, 6), 0);
+    }
+
+    #[test]
+    fn tray_budget_moves_task_capacity_by_visible_buttons() {
+        let _guard = taskbar_scale::test_lock();
+        taskbar_scale::set_factor(1.0);
+        // (1000 - 169) / 42 = 19.8 cells with no tray; ten buttons cost 300 CSS px: (1000 - 469) / 42 = 12.6.
+        assert_eq!(task_slot_capacity_for_length(1000, 100, 0), 19);
+        assert_eq!(task_slot_capacity_for_length(1000, 100, 10), 12);
     }
 }

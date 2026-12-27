@@ -466,25 +466,45 @@ impl TrayHost {
         self.dirty = true;
     }
 
-    /// When the loop must next run for a pending right-click layout, or `None` when nothing is
-    /// pending. The shell tick arms its one-shot reactor wake from this value.
+    /// When the loop must next run, or `None` when nothing is pending. Covers a pending right-click
+    /// layout and any watcher request that has to time out, so a silent item settles without bus
+    /// traffic. The shell tick arms its one-shot reactor wake from this value and calls
+    /// [`Self::expire_timeouts`] when it fires.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
+        self.menu_deadline()
+            .into_iter()
+            .chain(self.watcher.next_expiry())
+            .min()
+    }
+
+    /// Game-mode-gated variant of [`Self::next_deadline`]: while game mode is active no menu wake is
+    /// armed, so a silent item cannot fall back to its own `ContextMenu` over the game. The pending
+    /// request is dropped by [`Self::take_menu_ready_gated`], not deferred. Request timeouts still
+    /// wake the loop, because settling them opens no popup.
+    #[must_use]
+    pub fn next_deadline_gated(&self, game_mode_active: bool) -> Option<Instant> {
+        tray_menu_due(game_mode_active)
+            .then(|| self.menu_deadline())
+            .flatten()
+            .into_iter()
+            .chain(self.watcher.next_expiry())
+            .min()
+    }
+
+    /// Settles the watcher requests that timed out. The shell calls it on the wake that
+    /// [`Self::next_deadline`] armed, so the request is cleared in the same turn.
+    pub fn expire_timeouts(&mut self) {
+        self.watcher.expire_timeouts();
+    }
+
+    /// Wake for a pending right-click layout: its deadline plus a small margin.
+    fn menu_deadline(&self) -> Option<Instant> {
         next_layout_wake(
             self.menu_request
                 .as_ref()
                 .map(|request| request.requested_at),
         )
-    }
-
-    /// Game-mode-gated variant of [`Self::next_deadline`]: while game mode is active no expiry
-    /// wake is armed, so a silent item cannot fall back to its own `ContextMenu` over the game.
-    /// The pending request is dropped by [`Self::take_menu_ready_gated`], not deferred.
-    #[must_use]
-    pub fn next_deadline_gated(&self, game_mode_active: bool) -> Option<Instant> {
-        tray_menu_due(game_mode_active)
-            .then(|| self.next_deadline())
-            .flatten()
     }
 
     /// Game-mode-gated variant of [`Self::take_menu_ready`]: during game mode a pending
@@ -782,6 +802,7 @@ impl TrayHost {
         // capsule visibility all read the same paging state.
         let window = self.window();
         SNI_SHOWN.store(window.shown > 0, std::sync::atomic::Ordering::Relaxed);
+        SNI_SHOWN_COUNT.store(window.shown, std::sync::atomic::Ordering::Relaxed);
         // The per-slot image cache is a `RefCell` borrowed only for the length of this call.
         let mut slot_images = self.slot_images.borrow_mut();
         // Fixed node ids per slot: reuse two buffers instead of allocating a fresh
@@ -916,6 +937,14 @@ static SNI_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 pub(crate) fn sni_shown() -> bool {
     SNI_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Number of `StatusNotifier` items projected into tray slots: the same `window.shown` count that
+/// drives the slot visibility, so the taskbar's tray budget matches the buttons on screen.
+static SNI_SHOWN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn sni_shown_count() -> usize {
+    SNI_SHOWN_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]

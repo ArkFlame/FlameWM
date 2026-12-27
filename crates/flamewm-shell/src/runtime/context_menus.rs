@@ -71,7 +71,11 @@ impl ShellRuntime {
             .iter()
             .find(|candidate| &candidate.id == output)
             .map_or(100, |candidate| candidate.shell_scale_percent);
-        let capacity = crate::projection::task_slot_capacity_for_panel(panel, scale);
+        let capacity = crate::projection::task_slot_capacity_for_panel(
+            panel,
+            scale,
+            crate::projection::last_tray_button_budget(),
+        );
         let (rendered, _) = crate::projection::task_slot_split(states.len(), true, capacity);
         states
             .into_iter()
