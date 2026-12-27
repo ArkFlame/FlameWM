@@ -11,24 +11,27 @@
 //! a lock clear also relinquishes the keeper's own re-served selection, so its serve thread exits
 //! instead of answering with pre-lock text. Without `XFixes` the keeper reports once and ends.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
-use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{
     ConnectionExt as _, SelectionEvent, SelectionEventMask, SelectionNotifyEvent,
 };
 use x11rb::protocol::xproto::{
     Atom, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, Window,
 };
+use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::{CURRENT_TIME, NONE};
 
-use crate::history::{ClipHistory, Item, wipe};
-use crate::{Clipboard, GET_TIMEOUT, MAX_ITEM_BYTES, MAX_READ_BYTES, codec, err, intern, owner};
+use crate::history::{wipe, ClipHistory, Item};
+use crate::{codec, err, intern, owner, Clipboard, MAX_ITEM_BYTES, MAX_READ_BYTES};
 
 /// KDE/KeePassXC convention: owners advertising this target hold a password.
 const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+
+/// Deadline for the owner's TARGETS answer. Larger than `GET_TIMEOUT`, which bounds one value read.
+const TARGETS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Root property the window manager writes when the session locks: any change clears the history.
 const CLEAR_PROPERTY: &str = "_FLAMEWM_CLIPBOARD_CLEAR";
@@ -158,10 +161,16 @@ fn keepable(targets: Option<&[Atom]>, hint: Atom) -> bool {
 }
 
 /// Reads the atoms the CLIPBOARD owner advertises in TARGETS; `None` when it does not answer.
+/// TARGETS gets a longer deadline than a value read, because busy owners (Electron, Chromium) answer
+/// it late, and one retry covers a single slow answer before the copy is given up.
 fn advertised(clipboard: &Clipboard, targets: Atom) -> Option<Vec<Atom>> {
+    (0..2).find_map(|_| advertised_once(clipboard, targets))
+}
+
+fn advertised_once(clipboard: &Clipboard, targets: Atom) -> Option<Vec<Atom>> {
     let requester = clipboard.requester.lock().ok()?;
     let bytes = requester
-        .read(targets, Instant::now() + GET_TIMEOUT)
+        .read(targets, Instant::now() + TARGETS_TIMEOUT)
         .ok()??;
     Some(
         bytes
@@ -337,11 +346,17 @@ fn run(display: Option<&str>) -> Result<(), String> {
                 state.own = None;
                 let owner_targets = advertised(&clipboard, targets);
                 let item = match owner_targets.as_deref() {
+                    None => {
+                        eprintln!(
+                            "flamewm: clipboard keeper did not keep a copy: its owner did not answer TARGETS"
+                        );
+                        None
+                    }
                     // Only content the history can hold is transferred; a larger value is refused early.
                     Some(offered) if keepable(Some(offered), hint) => {
                         fetch(&clipboard, offered, offer)
                     }
-                    _ => None,
+                    Some(_) => None,
                 };
                 // TARGETS and the content were read from whoever owns CLIPBOARD at that moment. If the
                 // owner changed meanwhile, the content may belong to a newer owner whose targets were never

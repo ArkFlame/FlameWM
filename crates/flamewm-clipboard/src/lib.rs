@@ -202,8 +202,17 @@ impl Clipboard {
 /// Decodes a selection payload as text. Valid UTF-8 moves straight into the `String`; only bytes
 /// that are not valid UTF-8 pay for the lossy replacement pass.
 fn text_from_bytes(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+    String::from_utf8(bytes).unwrap_or_else(|error| {
+        let text = String::from_utf8_lossy(error.as_bytes()).into_owned();
+        discard(error.into_bytes());
+        text
+    })
+}
+
+/// Overwrites a transient clipboard buffer before it is freed. `clear` and drop only deallocate, which
+/// leaves the bytes readable in freed heap until a later allocation reuses the block.
+fn discard(mut bytes: Vec<u8>) {
+    codec::wipe_bytes(&mut bytes);
 }
 
 /// Decodes a `STRING` payload. ICCCM defines `STRING` as ISO-8859-1, so bytes that are not valid
@@ -371,6 +380,7 @@ impl Requester {
         // `bytes_after` catches a value past the request. The length check catches a value that
         // fits the rounded-up request yet is still over `limit` (up to 3 bytes over).
         if reply.bytes_after != 0 || reply.value.len() > limit {
+            discard(reply.value);
             self.release()?;
             return Ok(None);
         }
@@ -477,7 +487,7 @@ impl Requester {
             if reply.bytes_after != 0 {
                 // The chunk is past the request, so the server kept it: delete it to release the owner.
                 refused = true;
-                data.clear();
+                discard(std::mem::take(&mut data));
                 self.release()?;
                 continue;
             }
@@ -487,7 +497,7 @@ impl Requester {
             }
             if !refused && !accumulate(&mut data, &chunk, limit) {
                 refused = true;
-                data.clear();
+                discard(std::mem::take(&mut data));
             }
         }
     }
