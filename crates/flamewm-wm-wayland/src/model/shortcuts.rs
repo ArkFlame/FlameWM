@@ -91,11 +91,19 @@ impl Shortcuts {
             if !chord_can_fire(chord.mods, &chord.key) {
                 continue;
             }
-            by_mods
-                .entry(chord.mods)
-                .or_default()
-                .entry(chord.key)
-                .or_insert(action);
+            match by_mods.entry(chord.mods).or_default().entry(chord.key) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(action);
+                }
+                std::collections::hash_map::Entry::Occupied(kept) => {
+                    tracing::warn!(
+                        kept = kept.get().as_str(),
+                        dropped = action.as_str(),
+                        key = kept.key().as_str(),
+                        "shortcut chord is bound to two actions; the dropped one never fires"
+                    );
+                }
+            }
         }
         Self {
             by_mods,

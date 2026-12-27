@@ -49,6 +49,51 @@ impl<'a> Iterator for ChordTokens<'a> {
     }
 }
 
+/// Modifier names in canonical order: `Ctrl`, `Alt`, `Shift`, `Super`. The index is the bit position
+/// used by [`canonical_chord`].
+static CANONICAL_MODIFIERS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Super"];
+
+/// Index into [`CANONICAL_MODIFIERS`] for a modifier alias, `None` for any other token.
+fn canonical_modifier_index(token: &str) -> Option<usize> {
+    match token.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Some(0),
+        "alt" => Some(1),
+        "shift" => Some(2),
+        "super" | "logo" | "win" | "meta" => Some(3),
+        _ => None,
+    }
+}
+
+/// The canonical spelling of a chord: modifier aliases become `Ctrl`, `Alt`, `Shift`, `Super`, in
+/// that order, followed by the key as typed. Spellings that bind the same chord (`Super+Shift+Left`,
+/// `Shift+Super+Left`, `Control+Left`, `Ctrl+Left`) canonicalize to one string. A chord with more
+/// than one non-modifier token is joined as written, so it is never silently reshaped.
+#[must_use]
+pub fn canonical_chord(raw: &str) -> String {
+    let mut modifiers = 0u8;
+    let mut key = None;
+    for token in chord_tokens(raw) {
+        match canonical_modifier_index(token) {
+            Some(index) => modifiers |= 1u8 << index,
+            None if key.is_none() => key = Some(token),
+            None => return chord_tokens(raw).collect::<Vec<_>>().join("+"),
+        }
+    }
+    let present = CANONICAL_MODIFIERS
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| modifiers & (1u8 << index) != 0)
+        .map(|(_, name)| *name);
+    let mut canonical = String::with_capacity(raw.len());
+    for part in present.chain(key) {
+        if !canonical.is_empty() {
+            canonical.push('+');
+        }
+        canonical.push_str(part);
+    }
+    canonical
+}
+
 #[cfg(test)]
 mod tests {
     use super::chord_tokens;

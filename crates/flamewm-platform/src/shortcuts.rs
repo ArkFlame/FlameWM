@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use flamewm_api::chord::chord_tokens;
+use flamewm_api::chord::{canonical_chord, chord_tokens};
 use flamewm_api::shortcuts::{
     ACTION_CLIPBOARD_HISTORY, ACTION_DOCK_AUTO_HIDE_TOGGLE, ACTION_FOCUS_DOWN, ACTION_FOCUS_LEFT,
     ACTION_FOCUS_RIGHT, ACTION_FOCUS_UP, ACTION_FULLSCREEN_ESCAPE, ACTION_KEYBOARD_MOVE,
@@ -653,18 +653,9 @@ pub fn normalize(raw: &str) -> String {
     normalized
 }
 
-/// Case-insensitive comparison of a raw binding with an already-normalized one, without
-/// materializing `normalize(raw)`.
+/// Whether a raw binding and a stored binding name the same chord, whatever their spelling.
 fn normalized_eq(raw: &str, normalized: &str) -> bool {
-    let mut left = chord_tokens(raw);
-    let mut right = chord_tokens(normalized);
-    loop {
-        match (left.next(), right.next()) {
-            (None, None) => return true,
-            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
-            _ => return false,
-        }
-    }
+    canonical_chord(raw).eq_ignore_ascii_case(&canonical_chord(normalized))
 }
 
 /// Focus actions whose default moved from `Super+arrow` (now tiling) to `Super+Alt+arrow`, with
@@ -690,7 +681,7 @@ pub fn migrate_legacy_focus_hotkeys(persisted: &mut BTreeMap<String, String>) {
 
 /// Normalizes and validates a raw binding; `None` means the action is cleared.
 fn checked_binding(action: &str, raw: &str) -> FlameResult<Option<String>> {
-    let normalized = normalize(raw);
+    let normalized = canonical_chord(raw);
     if normalized.is_empty() || normalized.eq_ignore_ascii_case("Escape") {
         return Ok(None);
     }
@@ -815,6 +806,63 @@ mod tests {
             registry.binding(ACTION_WORKSPACE_LEFT),
             Some(&KeyBinding::unassigned())
         );
+    }
+
+    #[test]
+    fn canonical_chord_orders_modifiers_and_resolves_aliases() {
+        assert_eq!(canonical_chord("Shift+Super+Left"), "Shift+Super+Left");
+        assert_eq!(canonical_chord("Super+Shift+Left"), "Shift+Super+Left");
+        assert_eq!(canonical_chord("Control+Left"), "Ctrl+Left");
+        assert_eq!(canonical_chord("Left+Control"), "Ctrl+Left");
+        assert_eq!(canonical_chord("Ctrl+Ctrl+Left"), "Ctrl+Left");
+        assert_eq!(canonical_chord("Super+Ctrl++"), "Ctrl+Super++");
+        assert_eq!(canonical_chord("Ctrl++"), "Ctrl++");
+        assert_eq!(canonical_chord("Super"), "Super");
+        assert_eq!(canonical_chord(""), "");
+    }
+
+    #[test]
+    fn alias_and_order_variants_of_one_chord_are_duplicates() {
+        let mut registry = ShortcutRegistry::default();
+        registry
+            .set(ACTION_WORKSPACE_RIGHT, "Super+Shift+Left")
+            .expect("first spelling");
+        registry
+            .set(ACTION_WORKSPACE_LEFT, "Shift+Super+Left")
+            .expect("same chord, other order");
+        assert_eq!(
+            registry.binding(ACTION_WORKSPACE_LEFT),
+            Some(&KeyBinding::assigned("Shift+Super+Left"))
+        );
+        assert_eq!(
+            registry.binding(ACTION_WORKSPACE_RIGHT),
+            Some(&KeyBinding::unassigned())
+        );
+    }
+
+    #[test]
+    fn replace_all_keeps_one_alias_variant_and_stores_it_canonical() {
+        let mut registry = ShortcutRegistry::default();
+        let desired = BTreeMap::from([
+            (
+                ACTION_WORKSPACE_LEFT.to_owned(),
+                KeyBinding::assigned("Control+Shift+Left"),
+            ),
+            (
+                ACTION_WORKSPACE_RIGHT.to_owned(),
+                KeyBinding::assigned("Shift+Ctrl+Left"),
+            ),
+        ]);
+        registry
+            .replace_all(&desired)
+            .expect("duplicates never fail the load");
+        let owners = [ACTION_WORKSPACE_LEFT, ACTION_WORKSPACE_RIGHT]
+            .into_iter()
+            .filter(|action| {
+                registry.binding(action) == Some(&KeyBinding::assigned("Ctrl+Shift+Left"))
+            })
+            .count();
+        assert_eq!(owners, 1, "exactly one action keeps the chord");
     }
 
     #[test]

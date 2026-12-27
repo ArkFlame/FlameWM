@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use flamewm_api::chord::canonical_chord;
 use flamewm_api::ports::ShortcutPort;
 use flamewm_api::shortcuts::{KeyBinding, ShortcutSnapshot};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
-use crate::shortcuts::{ASSISTANT_CHORDS, ShortcutRegistry};
+use crate::shortcuts::{ShortcutRegistry, ASSISTANT_CHORDS};
 
 /// Builds the shortcut set the WM must grab at startup: the default registry with every persisted
 /// hotkey (`ProductSettings.hotkeys`, action id -> raw binding text) overlaid. Empty or `Escape`
@@ -26,13 +27,13 @@ pub fn effective_registry(
     // the user already bound, instead of silently taking that chord from them on upgrade.
     let user_chords: BTreeSet<String> = persisted
         .values()
-        .map(|raw| raw.to_ascii_lowercase())
+        .map(|raw| canonical_chord(raw).to_ascii_lowercase())
         .collect();
     for (action, binding) in &mut desired {
         let taken = binding
             .0
             .as_deref()
-            .is_some_and(|raw| user_chords.contains(&raw.to_ascii_lowercase()));
+            .is_some_and(|raw| user_chords.contains(&canonical_chord(raw).to_ascii_lowercase()));
         if taken && !persisted.contains_key(action) {
             *binding = KeyBinding::unassigned();
         }
@@ -372,9 +373,10 @@ mod effective_registry_tests {
             Some(&KeyBinding::unassigned())
         );
         let enabled = effective_registry(&persisted, true).expect("valid");
+        // The stored form is canonical: modifiers in `Ctrl, Alt, Shift, Super` order.
         assert_eq!(
             enabled.binding(ACTION_OPEN_ASSISTANT_SUPER),
-            Some(&KeyBinding::assigned("Super+Shift+C"))
+            Some(&KeyBinding::assigned("Shift+Super+C"))
         );
     }
 

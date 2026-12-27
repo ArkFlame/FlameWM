@@ -696,16 +696,19 @@ impl<T: ControlTransport> SettingsApplication<T> {
 
     /// Another row that already owns `binding`, if any.
     pub(crate) fn duplicate_owner(&self, action: &str, binding: &str) -> Option<String> {
+        // Compare canonical chords, so `Super+Shift+Left` and `Shift+Super+Left` (or `Control+Left`
+        // and `Ctrl+Left`) count as the same key.
+        let wanted = flamewm_api::chord::canonical_chord(binding);
         self.client
             .shortcuts()?
             .bindings
             .iter()
             .find(|(owner, value)| {
                 owner.as_str() != action
-                    && value
-                        .0
-                        .as_deref()
-                        .is_some_and(|assigned| assigned.eq_ignore_ascii_case(binding))
+                    && value.0.as_deref().is_some_and(|assigned| {
+                        flamewm_api::chord::canonical_chord(assigned)
+                            .eq_ignore_ascii_case(&wanted)
+                    })
             })
             .map(|(owner, _)| owner.clone())
     }
