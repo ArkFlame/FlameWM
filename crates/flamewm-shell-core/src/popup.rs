@@ -5,7 +5,7 @@ use flamewm_api::panels::PanelSnapshot;
 use flamewm_api::{OutputId, PanelEdge, Point, Rect, Size};
 use flamewm_ui_core::popover::{PopoverEdge, PopoverGeometry};
 use flamewm_ui_core::style::ShellMetrics;
-use flamewm_ui_core::{PopoverDirection, anchor_popover};
+use flamewm_ui_core::{anchor_popover, PopoverDirection};
 
 #[must_use]
 pub fn anchor_popover_rect(anchor: Rect, size: Size) -> Rect {
@@ -121,13 +121,7 @@ pub fn context_menu_size(visible_rows: usize) -> Size {
 /// clamped inside the output work area. Falls back to output origin only
 /// when no pointer data exists.
 #[must_use]
-pub fn context_menu_rect(
-    output: OutputId,
-    output_rect: Rect,
-    pointer: Option<Point>,
-    size: Size,
-) -> Rect {
-    let _ = output;
+pub fn context_menu_rect(output_rect: Rect, pointer: Option<Point>, size: Size) -> Rect {
     let anchor = pointer.unwrap_or(Point::new(output_rect.x, output_rect.y));
     crate::menu_policy::context_menu_rect(output_rect, anchor, size)
 }
@@ -599,36 +593,30 @@ mod fitted_start_tests {
     #[test]
     fn zero_extent_refusal() {
         let area = Rect::new(0, 0, 1920, 1080);
-        assert!(
-            fitted_start_placement(
-                Rect::new(10, 8, 43, 44),
-                Size::new(292, 380),
-                PanelEdge::Bottom,
-                area,
-                8
-            )
-            .is_err()
-        );
-        assert!(
-            fitted_start_placement(
-                Rect::new(10, 1036, 43, 44),
-                Size::new(0, 380),
-                PanelEdge::Bottom,
-                area,
-                8
-            )
-            .is_err()
-        );
-        assert!(
-            fitted_start_placement(
-                Rect::new(10, 1036, 43, 44),
-                Size::new(292, 0),
-                PanelEdge::Bottom,
-                area,
-                8
-            )
-            .is_err()
-        );
+        assert!(fitted_start_placement(
+            Rect::new(10, 8, 43, 44),
+            Size::new(292, 380),
+            PanelEdge::Bottom,
+            area,
+            8
+        )
+        .is_err());
+        assert!(fitted_start_placement(
+            Rect::new(10, 1036, 43, 44),
+            Size::new(0, 380),
+            PanelEdge::Bottom,
+            area,
+            8
+        )
+        .is_err());
+        assert!(fitted_start_placement(
+            Rect::new(10, 1036, 43, 44),
+            Size::new(292, 0),
+            PanelEdge::Bottom,
+            area,
+            8
+        )
+        .is_err());
     }
 
     #[test]

@@ -543,12 +543,7 @@ pub fn context_menu_rect_for_placement(
     pointer: Option<flamewm_api::Point>,
     size: flamewm_api::Size,
 ) -> flamewm_api::Rect {
-    context_menu_rect(
-        placement.panel.output.clone(),
-        placement.work_area,
-        pointer,
-        size,
-    )
+    context_menu_rect(placement.work_area, pointer, size)
 }
 
 /// One placement context per connected panel whose edge matches

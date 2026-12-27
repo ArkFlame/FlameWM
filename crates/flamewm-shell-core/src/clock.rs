@@ -11,20 +11,6 @@ impl Default for ClockFormat {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClockTimerPlan {
-    pub interval_ms: u64,
-    pub initial_delay_ms: u64,
-}
-#[must_use]
-pub fn clock_timer_plan(format: &str, now_epoch_ms: u64) -> ClockTimerPlan {
-    let with_seconds = clock_shows_seconds(format);
-    let interval_ms = if with_seconds { 1_000 } else { 60_000 };
-    ClockTimerPlan {
-        interval_ms,
-        initial_delay_ms: wall_clock_delay_ms(now_epoch_ms, with_seconds),
-    }
-}
 #[must_use]
 pub fn clock_shows_seconds(format: &str) -> bool {
     // `%c` (`%a %b %e %T %Y`), `%+` (ISO 8601 with seconds) and `%s` (epoch seconds) also render

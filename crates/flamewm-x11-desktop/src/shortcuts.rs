@@ -326,12 +326,24 @@ pub fn is_optional_keysym(keysym: u32) -> bool {
 /// media keys) stay grabbable on their own.
 #[must_use]
 pub fn is_bare_typing_chord(chord: KeyChord) -> bool {
-    let typing_key = (0x20..=0x7e).contains(&chord.keysym)
+    let typing_key = is_printable_keysym(chord.keysym)
         || matches!(
             chord.keysym,
             0xff08 | 0xff09 | 0xff0d | 0xff51..=0xff54 | 0xff8d | 0xffff
         );
     typing_key && chord.modifiers & (MOD_CONTROL | MOD_ALT | MOD_SUPER) == 0
+}
+
+/// True for a keysym that produces a printable character: Latin-1 (`0x20..=0x7e`, `0xa0..=0xff`)
+/// or a Unicode keysym (`0x0100_0000 + codepoint`) whose codepoint is not a control character.
+fn is_printable_keysym(keysym: u32) -> bool {
+    match keysym {
+        0x20..=0x7e | 0xa0..=0xff => true,
+        0x0100_0000..=0x10ff_ffff => {
+            char::from_u32(keysym - 0x0100_0000).is_some_and(|c| !c.is_control())
+        }
+        _ => false,
+    }
 }
 
 /// Resolves a chord to every keycode that produces its keysym, expanded over
@@ -1402,6 +1414,40 @@ mod tests {
             Some(SHOW_DESKTOP),
             "NumLock must not break Super+d"
         );
+    }
+
+    #[test]
+    fn bare_non_ascii_typing_key_is_never_grabbed() {
+        let mut lookup = DefaultLookup::new();
+        // eacute (Latin-1) and U+1F600 as a Unicode keysym: both produce characters when typed.
+        lookup.0.insert(0xe9, vec![40]);
+        lookup.0.insert(0x0100_0000 + 0x1f600, vec![41]);
+        for binding in ["Keysym(0xe9)", "Keysym(0x101f600)"] {
+            let chord = parse_binding(binding).expect("parses");
+            assert!(is_bare_typing_chord(chord), "{binding}");
+            assert!(
+                resolve(SHOW_DESKTOP, chord, &lookup)
+                    .expect("resolves to nothing")
+                    .is_empty(),
+                "{binding} must not be grabbed"
+            );
+        }
+        // Control characters are not typing keys, so a bare one stays grabbable.
+        let control_keysym = KeyChord {
+            keysym: 0x0100_0000 + 0x09,
+            modifiers: 0,
+        };
+        assert!(!is_bare_typing_chord(control_keysym));
+        // With a command modifier an accented key is a real chord.
+        let ctrl_eacute = parse_binding("Ctrl+Keysym(0xe9)").expect("parses");
+        assert!(!is_bare_typing_chord(ctrl_eacute));
+        let entries = resolve(SHOW_DESKTOP, ctrl_eacute, &lookup).expect("resolves");
+        assert_eq!(entries.len(), 4, "one grab per lock variant");
+        // Escape has no typing role and stays grabbable bare.
+        let escape = parse_binding("Keysym(0xff1b)").expect("parses");
+        assert!(!is_bare_typing_chord(escape));
+        let escape_entries = resolve(SHOW_DESKTOP, escape, &lookup).expect("resolves");
+        assert!(!escape_entries.is_empty());
     }
 
     #[test]

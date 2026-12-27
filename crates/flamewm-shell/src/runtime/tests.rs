@@ -68,7 +68,7 @@ fn test_output_id() -> flamewm_api::OutputId {
 fn workspace_right_click_rect_is_near_pointer_not_origin() {
     let size = context_menu_size(3);
     let pointer = Some(flamewm_api::Point::new(400, 900));
-    let rect = context_menu_rect(test_output_id(), test_output_rect(), pointer, size);
+    let rect = context_menu_rect(test_output_rect(), pointer, size);
     assert_eq!((rect.x, rect.y), (400, 900));
     assert_eq!((rect.width, rect.height), (size.width, size.height));
 }
@@ -77,7 +77,7 @@ fn workspace_right_click_rect_is_near_pointer_not_origin() {
 fn context_menu_is_clamped_inside_output() {
     let size = context_menu_size(3);
     let pointer = Some(flamewm_api::Point::new(1900, 1060));
-    let rect = context_menu_rect(test_output_id(), test_output_rect(), pointer, size);
+    let rect = context_menu_rect(test_output_rect(), pointer, size);
     assert_eq!(rect.width, size.width);
     assert_eq!(rect.height, size.height);
     assert!(rect.right() <= 1920);
@@ -177,7 +177,7 @@ fn panel_sync_closes_popups_on_removed_outputs() {
 #[test]
 fn absent_pointer_falls_back_to_output_origin() {
     let size = context_menu_size(2);
-    let rect = context_menu_rect(test_output_id(), test_output_rect(), None, size);
+    let rect = context_menu_rect(test_output_rect(), None, size);
     assert_eq!((rect.x, rect.y), (0, 0));
 }
 
@@ -1527,12 +1527,7 @@ fn context_menu_near_bottom_panel_clamps_above_the_panel_strip() {
 
     // The pre-A12-1 argument (raw output geometry) clamps to the output
     // bottom instead, so the menu overlaps the taskbar strip.
-    let stale = context_menu_rect(
-        placement.panel.output.clone(),
-        placement.output.geometry,
-        pointer,
-        size,
-    );
+    let stale = context_menu_rect(placement.output.geometry, pointer, size);
     assert_eq!(stale.bottom(), placement.output.geometry.bottom());
     assert!(stale.bottom() > panel_top, "{stale:?}");
 }
