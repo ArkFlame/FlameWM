@@ -69,7 +69,6 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "surface-custom-on",
     "glass-custom-on",
     "cursor-custom-on",
-    "minimize-maximize-custom-on",
     "lock-background-custom-on",
     "lock-clock-custom-on",
     "screensaver-enabled-on",
