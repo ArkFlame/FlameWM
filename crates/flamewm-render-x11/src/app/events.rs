@@ -414,22 +414,28 @@ impl X11App {
         if unsafe { XEventsQueued(self.display, QUEUED_AFTER_READING) } > 0 {
             return Ok(());
         }
-        let Some((width, height)) = self.pending_window_resize.take() else {
+        // Read without clearing: the size stays latched until the hand-off succeeds, so a failed
+        // dispatch is not lost and the next flush delivers it again.
+        let Some((width, height)) = self.pending_window_resize else {
             return Ok(());
         };
+        let scale = document.ui_scale();
+        // The stored size is device pixels; the resize contract is logical px, as every consumer
+        // lays out in logical px. Divide once here so no consumer needs the scale.
+        let (x, y) = logical_window_size(width, height, scale);
         let resize = ActionEvent {
             action: WINDOW_RESIZE_ACTION.to_string(),
             phase: flamewm_render_core::ActionPhase::Release,
             button: 0,
             modifiers: 0,
-            x: width as f32,
-            y: height as f32,
+            x,
+            y,
             inside: true,
             time_ms: 0,
             text: None,
         };
-        let scale = document.ui_scale();
         self.with_callback_text(scale, || on_action(&resize, document))?;
+        self.pending_window_resize = None;
         // The resize hand-off relayouts the document, so the whole window is stale. Latch a
         // full repaint only; the caller runs the one retained paint gate right after this
         // (event_loop.rs and window.rs both do), so a shrink shows the new layout with exactly
@@ -451,6 +457,26 @@ impl X11App {
         let result = unsafe { self.event_loop(document, on_action) };
         self.single_event = false;
         result
+    }
+}
+
+/// Logical size of a settled device-pixel window size at `scale`, rounded to whole logical px.
+pub(crate) fn logical_window_size(width: u32, height: u32, scale: f32) -> (f32, f32) {
+    (
+        (width as f32 / scale).round(),
+        (height as f32 / scale).round(),
+    )
+}
+
+#[cfg(test)]
+mod logical_window_size_tests {
+    use super::logical_window_size;
+
+    #[test]
+    fn settled_size_is_logical_at_each_scale() {
+        assert_eq!(logical_window_size(1600, 1000, 1.0), (1600.0, 1000.0));
+        assert_eq!(logical_window_size(1600, 1000, 1.5), (1067.0, 667.0));
+        assert_eq!(logical_window_size(1600, 1000, 2.0), (800.0, 500.0));
     }
 }
 

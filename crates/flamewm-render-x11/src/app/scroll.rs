@@ -6,8 +6,8 @@
 
 use super::*;
 use flamewm_render_core::{
-    ChangeMark, Color, InteractionState as Interaction, LayoutChange, NodeKind, Overflow,
-    ProgressFill, ScrollState, Style, glyphs::FamilyId,
+    glyphs::FamilyId, ChangeMark, Color, InteractionState as Interaction, LayoutChange, NodeKind,
+    Overflow, ProgressFill, ScrollState, Style,
 };
 
 pub(crate) fn is_scroll_container(
@@ -308,8 +308,8 @@ fn build_clipped(
     interaction: Interaction,
     scratch: &mut PaintScratch,
     mut out: Vec<PaintCommand>,
-    spans: Option<&mut Vec<PaintSpan>>,
-    mut paint_run: impl FnMut(&mut LayoutResult, &[u32], &mut Vec<PaintCommand>),
+    spans: &mut Vec<PaintSpan>,
+    mut paint_run: impl FnMut(&mut LayoutResult, &[u32], &mut Vec<PaintCommand>, &mut Vec<PaintSpan>),
 ) -> Vec<PaintCommand> {
     let any_clip = clip_chains(document, layout, interaction, scratch);
     let full_order = std::mem::take(&mut layout.z_order);
@@ -332,12 +332,10 @@ fn build_clipped(
                 .copied()
                 .filter(|&index| visible.get(index as usize).copied().unwrap_or(false)),
         );
+        spans.clear();
         if !any_clip {
-            paint_run(layout, order.as_slice(), &mut out);
+            paint_run(layout, order.as_slice(), &mut out, spans);
         } else {
-            if let Some(spans) = spans {
-                spans.clear();
-            }
             let mut start = 0;
             while start < order.len() {
                 let id = ids[order[start] as usize];
@@ -357,10 +355,13 @@ fn build_clipped(
                         .map(|&rect| PaintCommand::PushClip { rect }),
                 );
                 let inner = out.len();
-                paint_run(layout, &order[start..end], &mut out);
+                let span_mark = spans.len();
+                paint_run(layout, &order[start..end], &mut out, spans);
                 if out.len() == inner {
-                    // The run painted nothing: drop its clip pairs instead of dispatching them.
+                    // The run painted nothing: drop its clip pairs and any spans it recorded, so
+                    // no span points past the end of the command list.
                     out.truncate(mark);
+                    spans.truncate(span_mark);
                 } else {
                     out.extend(clip_rects.iter().map(|_| PaintCommand::PopClip));
                 }
@@ -416,8 +417,8 @@ pub(crate) fn build_scrolled_paint(
         interaction,
         &mut PaintScratch::default(),
         Vec::new(),
-        None,
-        |layout, nodes, out| {
+        &mut Vec::new(),
+        |layout, nodes, out, _spans| {
             layout.z_order.clear();
             layout.z_order.extend_from_slice(nodes);
             out.extend(build_paint_commands_with_scroll(
@@ -572,6 +573,7 @@ fn paint_memo(
     layout: &mut LayoutResult,
     nodes: &[u32],
     out: &mut Vec<PaintCommand>,
+    spans: &mut Vec<PaintSpan>,
 ) {
     let unchanged = cache
         .mark
@@ -587,7 +589,7 @@ fn paint_memo(
                     || NodeKey::style_matches(document, interaction, index, &entry.style))
         }) {
             out.extend_from_slice(&entry.commands);
-            cache.spans.push(PaintSpan {
+            spans.push(PaintSpan {
                 node: index,
                 start: command_start as u32,
                 end: out.len() as u32,
@@ -628,7 +630,7 @@ fn paint_memo(
                 commands,
                 generation,
             }));
-            cache.spans.push(PaintSpan {
+            spans.push(PaintSpan {
                 node: index,
                 start: command_start as u32,
                 end: out.len() as u32,
@@ -644,7 +646,7 @@ fn paint_memo(
             *slot = None;
             // Unmemoised (image) nodes get the always-diff generation so the span fast path
             // never skips their commands.
-            cache.spans.push(PaintSpan {
+            spans.push(PaintSpan {
                 node: index,
                 start: command_start as u32,
                 end: out.len() as u32,
@@ -680,9 +682,9 @@ pub(crate) fn build_scrolled_paint_cached(
         interaction,
         &mut scratch,
         spare,
-        Some(&mut spans),
-        |layout, nodes, out| {
-            paint_memo(document, cache, interaction, layout, nodes, out);
+        &mut spans,
+        |layout, nodes, out, spans| {
+            paint_memo(document, cache, interaction, layout, nodes, out, spans);
         },
     );
     cache.spans = spans;
@@ -777,6 +779,30 @@ mod tests {
             nodes: vec![node(None, Some(1), scroller), node(Some(0), None, tall)],
         })
         .expect("scroll fixture is a valid document")
+    }
+
+    #[test]
+    fn cached_build_records_spans_that_index_its_commands() {
+        let doc = fixture();
+        let it = Interaction::default();
+        let mut cache = PaintNodeCache::default();
+        let mut layout = LayoutEngine::compute(&doc, 300.0, 100.0, it);
+        let commands = build_scrolled_paint_cached(&doc, &mut layout, it, &mut cache);
+        let spans = take_paint_spans(&mut cache);
+        assert!(
+            !spans.is_empty(),
+            "the clipped walk must keep the spans that paint_memo records"
+        );
+        let mut prev_end = 0u32;
+        for span in &spans {
+            assert!(span.start >= prev_end, "spans are ordered and disjoint");
+            assert!(span.start <= span.end);
+            assert!(
+                span.end as usize <= commands.len(),
+                "span stays inside the command list"
+            );
+            prev_end = span.end;
+        }
     }
 
     #[test]

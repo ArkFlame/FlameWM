@@ -20,12 +20,15 @@ const LINE: f32 = 24.0;
 const WHEEL_LINES_PER_NOTCH: f32 = 3.0;
 
 /// Wheel Button4/5 -> vertical scroll delta, one notch = `WHEEL_LINES_PER_NOTCH` lines (Up = negative).
+/// Buttons 6/7 are the horizontal tilt wheel (left/right, X11 core mapping) and scroll on x.
 /// Returns None for non-wheel buttons.
 pub(crate) fn wheel_scroll_delta(button: PointerButton) -> Option<(f32, f32)> {
     let step = LINE * WHEEL_LINES_PER_NOTCH;
     match button {
         PointerButton::WheelUp => Some((0.0, -step)),
         PointerButton::WheelDown => Some((0.0, step)),
+        PointerButton::Other(6) => Some((-step, 0.0)),
+        PointerButton::Other(7) => Some((step, 0.0)),
         _ => None,
     }
 }
@@ -33,7 +36,11 @@ pub(crate) fn wheel_scroll_delta(button: PointerButton) -> Option<(f32, f32)> {
 /// Node that also receives a wheel tick: only for opted-in surfaces, and only when a node with
 /// an action sits under the pointer.
 pub(crate) fn wheel_node_target(enabled: bool, hit: Option<u32>) -> Option<u32> {
-    if enabled { hit } else { None }
+    if enabled {
+        hit
+    } else {
+        None
+    }
 }
 
 /// Whether one wheel step changes the clamped offset of `index` on an axis the
@@ -438,6 +445,20 @@ mod tests {
             Some((0.0, 72.0))
         );
         assert_eq!(wheel_scroll_delta(pointer_button_from_raw(1)), None);
+    }
+
+    #[test]
+    fn tilt_wheel_maps_to_horizontal_scroll_delta() {
+        // Buttons 6/7 are the horizontal tilt wheel: 6 = left (negative x), 7 = right.
+        assert_eq!(
+            wheel_scroll_delta(pointer_button_from_raw(6)),
+            Some((-72.0, 0.0))
+        );
+        assert_eq!(
+            wheel_scroll_delta(pointer_button_from_raw(7)),
+            Some((72.0, 0.0))
+        );
+        assert_eq!(wheel_scroll_delta(pointer_button_from_raw(8)), None);
     }
 
     fn wheel_node(
