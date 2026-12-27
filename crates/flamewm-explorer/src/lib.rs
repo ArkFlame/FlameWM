@@ -362,9 +362,14 @@ pub struct Tab {
     /// row accessor reads them first, so the scroll limits, selection, keys, rubber band, type-ahead and
     /// file operations all act on the rows the pane draws.
     search_rows: Option<Vec<Entry>>,
+    /// Explorer activation stamp of the last time this tab became active; orders the listing release.
+    used: u64,
 }
 impl Tab {
-    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, partial:false, revision:0, structure_epoch:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0, staged:Vec::new(), search_rows:None } }
+    #[must_use] pub fn new(path: PathBuf) -> Self { Self { selected_paths:HashSet::new(), history: vec![path], cursor:0, entries:Vec::new(), selected:None, anchor:None, scroll:0, search:String::new(), loading:true, streaming:true, sorted:true, partial:false, revision:0, structure_epoch:0, filter_cache:RefCell::new(None), path_index:RefCell::new(None), band:None, band_epoch:0, staged:Vec::new(), search_rows:None, used:0 } }
+    /// Marks this tab as the active one. The revision moves so projection caches keyed on it cannot
+    /// mistake this tab for the one that was active before.
+    fn activate(&mut self, stamp: u64) { self.used = stamp; self.revision += 1; }
     /// Navigation candidate: history and cursor only. A full `Clone` copies the current listing
     /// (100k `Entry` values on a large folder) before `visit` clears it again.
     #[must_use] pub fn clone_for_navigation(&self) -> Self {
@@ -989,34 +994,79 @@ pub struct Explorer {
     pub tabs: Vec<Tab>, pub active: usize, pub generation: u64,
     pub hidden: bool, pub status: String, pub clipboard: Option<(Vec<PathBuf>, bool)>,
     pub preview: preview::PreviewState,
+    /// Paths of closed tabs, oldest first, for Ctrl+Shift+T.
+    closed: Vec<PathBuf>,
+    /// Activation counter that stamps `Tab::used`, so the least recently used listing is released first.
+    clock: u64,
 }
+/// Rows kept in the listings of inactive tabs, summed over all of them. Above it the least recently used go.
+const INACTIVE_ROW_BUDGET: usize = 20_000;
+/// Closed-tab paths kept for reopening; the oldest is dropped first.
+const CLOSED_TAB_LIMIT: usize = 10;
 impl Explorer {
-    #[must_use] pub fn new(path: PathBuf) -> Self { Self { tabs: vec![Tab::new(path)], active:0, generation:1, hidden:false, status:"Loading…".into(), clipboard:None, preview:preview::PreviewState::default() } }
+    #[must_use] pub fn new(path: PathBuf) -> Self { Self { tabs: vec![Tab::new(path)], active:0, generation:1, hidden:false, status:"Loading…".into(), clipboard:None, preview:preview::PreviewState::default(), closed:Vec::new(), clock:0 } }
     #[must_use] pub fn tab(&self) -> &Tab { &self.tabs[self.active] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.active] }
-    /// Activates `index`. The tab left behind drops its listing (the caller rescans the new active tab);
-    /// its path, scroll and selection stay; its search results do not (they belong to the tab that ran them).
+    /// Activates `index`. The tab left behind keeps its listing while the row budget allows, so switching
+    /// back paints its rows at once and the caller's rescan merges the fresh listing into them. Its path,
+    /// scroll and selection stay; its search results do not (they belong to the tab that ran them).
     pub fn switch_tab(&mut self, index:usize) -> bool {
         if index>=self.tabs.len() { return false; }
-        if index!=self.active {
-            self.tabs[self.active].set_search_rows(None);
-            self.tabs[self.active].release_entries();
-        }
+        if index==self.active { return true; }
+        self.tabs[self.active].set_search_rows(None);
         self.active=index;
+        self.clock+=1;
+        self.tabs[index].activate(self.clock);
+        self.trim_inactive_listings();
         true
     }
-    /// Closes the active tab. Returns `false` (and keeps the last tab) when it is the only one.
+    /// Releases the listings of the least recently used inactive tabs until their rows fit `INACTIVE_ROW_BUDGET`.
+    fn trim_inactive_listings(&mut self) {
+        let active=self.active;
+        let mut held:usize=self.tabs.iter().enumerate()
+            .filter(|(i,_)| *i!=active)
+            .map(|(_,t)| t.entries.len())
+            .sum();
+        while held>INACTIVE_ROW_BUDGET {
+            let Some(victim)=self.tabs.iter().enumerate()
+                .filter(|(i,t)| *i!=active && !t.entries.is_empty())
+                .min_by_key(|(_,t)| t.used)
+                .map(|(i,_)| i) else { break; };
+            held-=self.tabs[victim].entries.len();
+            self.tabs[victim].release_entries();
+        }
+    }
+    /// Closes the active tab and remembers its path for `reopen_closed`. Returns `false` (and keeps the last tab) when it is the only one.
     pub fn close_tab(&mut self) -> bool {
         if self.tabs.len() > 1 {
-            self.tabs.remove(self.active);
+            let closed=self.tabs.remove(self.active);
+            self.closed.push(closed.path().to_path_buf());
+            if self.closed.len()>CLOSED_TAB_LIMIT { self.closed.remove(0); }
             self.active = self.active.min(self.tabs.len() - 1);
+            self.clock+=1;
+            self.tabs[self.active].activate(self.clock);
             true
         } else {
             false
         }
     }
+    /// Reopens the most recently closed tab as the active tab. Returns `false` when no closed tab is left.
+    pub fn reopen_closed(&mut self) -> bool {
+        let Some(path)=self.closed.pop() else { return false; };
+        self.new_tab_at(path);
+        true
+    }
     pub fn new_tab(&mut self) { let path=self.tab().path().to_path_buf(); self.new_tab_at(path); }
-    pub fn new_tab_at(&mut self,path:PathBuf) { self.tabs[self.active].set_search_rows(None); self.tabs.push(Tab::new(path)); self.active=self.tabs.len()-1; self.generation+=1; }
+    pub fn new_tab_at(&mut self,path:PathBuf) {
+        self.tabs[self.active].set_search_rows(None);
+        self.clock+=1;
+        let mut tab=Tab::new(path);
+        tab.used=self.clock;
+        self.tabs.push(tab);
+        self.active=self.tabs.len()-1;
+        self.generation+=1;
+        self.trim_inactive_listings();
+    }
     pub fn next_generation(&mut self) -> u64 { self.begin_listing(true) }
     /// Bumps the generation for a live refresh: the rows stay on screen and the worker sends one
     /// complete listing to merge, instead of batches the UI would clear and repaint.

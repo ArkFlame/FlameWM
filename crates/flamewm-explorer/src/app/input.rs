@@ -1456,6 +1456,10 @@ impl ExplorerApp {
             "l" if ctrl => self.begin_path_edit(),
             "d" if alt => self.begin_path_edit(),
             "n" if ctrl && shift => self.action_menu("newfolder"),
+            // Dolphin parity: Ctrl+D duplicates the selection. With nothing selected the key does nothing, so the status line stays as it was.
+            "d" if ctrl && !shift && !self.selected_files().is_empty() => {
+                self.action_menu("duplicate")
+            }
             "f6" => self.begin_path_edit(),
             "f3" | "f" if name == "f3" || ctrl => {
                 let text = self.model.tab().search.clone();
@@ -1473,6 +1477,31 @@ impl ExplorerApp {
                         (self.model.active + 1) % count
                     };
                     if self.model.switch_tab(index) {
+                        self.clear_search(); // search hits belong to the tab that ran it
+                        self.scan();
+                    }
+                }
+            }
+            // Dolphin parity: Ctrl+Shift+T reopens the last closed tab, under the same tab cap as Ctrl+T.
+            "t" if ctrl && shift => {
+                if self.model.tabs.len() < 5 {
+                    if self.rubber.take().is_some() {
+                        self.model.tab_mut().band_cancel();
+                    }
+                    if self.model.reopen_closed() {
+                        self.clear_search(); // search hits belong to the tab that ran it
+                        self.scan();
+                    }
+                }
+            }
+            // Dolphin parity: Alt+0 activates the last tab. Already active means no rescan.
+            "0" if alt => {
+                let last = self.model.tabs.len() - 1;
+                if last != self.model.active {
+                    if self.rubber.take().is_some() {
+                        self.model.tab_mut().band_cancel();
+                    }
+                    if self.model.switch_tab(last) {
                         self.clear_search(); // search hits belong to the tab that ran it
                         self.scan();
                     }
