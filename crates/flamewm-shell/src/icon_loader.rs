@@ -3,7 +3,7 @@
 //! drains completed rasters per tick. No X calls happen in the worker.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -184,6 +184,10 @@ pub enum IconTarget {
     DockPreview(u8),
 }
 
+/// Target for background Start prefetch. Its `StartSlot` index is past every Start slot, so
+/// `target_in_range` keeps it cache-only: the reply fills the raster cache and never binds a node.
+pub const START_PREFETCH_TARGET: IconTarget = IconTarget::StartSlot(u8::MAX);
+
 #[derive(Debug, Clone)]
 pub struct IconRequest {
     pub target: IconTarget,
@@ -274,6 +278,11 @@ impl PendingSet {
         })
     }
 
+    /// Whether any key is in flight for `target`. Empty entries are removed, so presence suffices.
+    fn has_target(&self, target: IconTarget) -> bool {
+        self.by_target.contains_key(&target)
+    }
+
     /// Tracks `req` and returns `true`, or returns `false` when the target is at the cap. A cap
     /// hit means the request must not be sent: the key is untracked, so its reply could not clear
     /// it and every reprojection would enqueue another duplicate resolve for the same target.
@@ -355,6 +364,11 @@ pub struct IconLoader {
     /// Last canonical generation this side acted on; `observe_index_change`
     /// compares against it.
     seen_index_epoch: u64,
+    /// Start app icons outside the visible window, nearest the window first. `pump_prefetch`
+    /// sends one at a time, so the queue trickles through the worker behind visible requests.
+    prefetch: VecDeque<String>,
+    /// Device-pixel edge the queued prefetch icons are requested at.
+    prefetch_px: u32,
 }
 
 impl Drop for IconLoader {
@@ -523,6 +537,8 @@ impl IconLoader {
             replies_outstanding: 0,
             index_epoch,
             seen_index_epoch: 0,
+            prefetch: VecDeque::new(),
+            prefetch_px: 1,
         })
     }
 
@@ -595,6 +611,33 @@ impl IconLoader {
         }
         flamewm_integrations_linux::icon_service::note_icon_request();
         self.submit(req);
+    }
+
+    /// Replaces the background Start queue with `names`, requested at `px` device pixels. Start
+    /// projections pass the rows outside the visible window, nearest first, so the queue follows
+    /// scrolling, category and search changes. Sends nothing by itself: `pump_prefetch` does.
+    pub fn set_prefetch(&mut self, names: Vec<String>, px: u32) {
+        self.prefetch.clear();
+        self.prefetch.extend(names);
+        self.prefetch_px = px.max(1);
+    }
+
+    /// Sends the next queued prefetch icon when none is in flight. `is_cached(name, px)` skips
+    /// rasters already held. Exactly one prefetch resolve is outstanding at a time, and each
+    /// reply's drain calls this again, so background work never floods the worker queue ahead
+    /// of visible requests and never spins: an empty queue costs one set lookup.
+    pub fn pump_prefetch(&mut self, is_cached: impl Fn(&str, u32) -> bool) {
+        if self.pending.has_target(START_PREFETCH_TARGET) {
+            return;
+        }
+        let px = self.prefetch_px;
+        while let Some(name) = self.prefetch.pop_front() {
+            if is_cached(&name, px) {
+                continue;
+            }
+            self.request(START_PREFETCH_TARGET, &name, px, px);
+            return;
+        }
     }
 
     /// Holds a request that could not be sent now. Its key stays pending so duplicate requests
@@ -801,6 +844,8 @@ pub(crate) fn test_loader() -> (IconLoader, Receiver<WorkerMsg>) {
         replies_outstanding: 0,
         index_epoch: Arc::new(AtomicU64::new(0)),
         seen_index_epoch: 0,
+        prefetch: VecDeque::new(),
+        prefetch_px: 1,
     };
     (loader, req_rx)
 }
@@ -1175,6 +1220,8 @@ mod tests {
             replies_outstanding: 0,
             index_epoch: Arc::new(AtomicU64::new(0)),
             seen_index_epoch: 0,
+            prefetch: VecDeque::new(),
+            prefetch_px: 1,
         }
     }
 

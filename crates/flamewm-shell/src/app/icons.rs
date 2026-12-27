@@ -55,6 +55,7 @@ impl ShellLoop {
             }
         }
         if results.is_empty() {
+            self.pump_icon_prefetch();
             return;
         }
         let mut dirty_panels = Vec::new();
@@ -146,6 +147,10 @@ impl ShellLoop {
             // Cache at the drawn request edge, never the source raster's own
             // (possibly larger) dimensions; the node paints at res.width x res.height.
             async_projection::note_icon_result(&res.name, res.width, res.height, image.clone());
+            // Background prefetch fills the cache only; no node or surface is bound to it.
+            if res.target == crate::icon_loader::START_PREFETCH_TARGET {
+                continue;
+            }
             let surface = match res.target {
                 IconTarget::StartSlot(_) if !self.start_open => {
                     // Not painted: the node keeps its placeholder, so the binding must not claim it.
@@ -305,6 +310,15 @@ impl ShellLoop {
         }
         if need_submenu {
             let _ = runtime.redraw(self.surfaces.start_flyout);
+        }
+        self.pump_icon_prefetch();
+    }
+
+    /// Sends the next background Start icon once the prefetch slot is free. Runs after this tick's
+    /// results are cached, so a name shared by two rows is never requested twice.
+    fn pump_icon_prefetch(&mut self) {
+        if let Some(loader) = self.icon_loader.as_mut() {
+            async_projection::pump_start_prefetch(loader);
         }
     }
 

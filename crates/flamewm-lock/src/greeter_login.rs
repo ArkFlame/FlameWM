@@ -24,6 +24,28 @@ impl AuthResponder for TypedPassword<'_> {
     }
 }
 
+/// System-wide variables every session gets, as `pam_env` gives them under SDDM. Both files are
+/// root-owned; the distro's greetd PAM stack reads neither.
+const SYSTEM_ENV_FILES: [&str; 2] = ["/etc/environment", "/etc/default/locale"];
+
+/// Parses `KEY=VALUE` lines (`pam_env` envfile form): comments and malformed names are skipped, an
+/// `export ` prefix and one pair of surrounding quotes are dropped. Nothing is expanded.
+fn parse_env_file(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.lines().filter_map(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (key, value) = line.split_once('=')?;
+        let valid = !key.is_empty()
+            && !key.starts_with(|c: char| c.is_ascii_digit())
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        let value = ['"', '\'']
+            .iter()
+            .find_map(|&q| value.strip_prefix(q)?.strip_suffix(q))
+            .unwrap_or(value);
+        valid.then(|| format!("{key}={value}"))
+    })
+}
+
 /// Logs in as the selected user with the selected session. `Ok(())` means greetd accepted the
 /// session start; the caller then exits 0 and greetd takes over.
 ///
@@ -42,9 +64,23 @@ pub fn log_in(
         SessionKind::Wayland => "wayland",
         SessionKind::X11 => "x11",
     };
-    let mut env = vec![format!("XDG_SESSION_TYPE={session_type}")];
+    // System variables first, so the session identity below always wins.
+    let mut env: Vec<String> = Vec::new();
+    for path in SYSTEM_ENV_FILES {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            env.extend(parse_env_file(&text));
+        }
+    }
+    env.push(format!("XDG_SESSION_TYPE={session_type}"));
+    env.push(format!("DESKTOP_SESSION={}", session.id));
     if !session.desktop_names.is_empty() {
+        let current = session
+            .desktop_names
+            .trim_end_matches(';')
+            .replace(';', ":");
         env.push(format!("DESKTOP_NAMES={}", session.desktop_names));
+        env.push(format!("XDG_CURRENT_DESKTOP={current}"));
+        env.push(format!("XDG_SESSION_DESKTOP={current}"));
     }
     let mut stream = ipc::connect(socket).map_err(|e| LoginError::Protocol(e.to_string()))?;
     ipc::login(
@@ -83,8 +119,8 @@ pub enum KeyOutcome {
     Submit,
 }
 
-/// Applies one key. Typing edits the password; Left and Right change the user, Up and Down the
-/// session. Changing the user clears the password, so it is never sent to a different account.
+/// Applies one key. Typing edits the password; Left and Right change the desktop, Up and Down the
+/// user. Changing the user clears the password, so it is never sent to a different account.
 /// Enter asks for the login and leaves the buffer untouched.
 pub fn handle_key(
     key: GreeterKey,
@@ -96,13 +132,14 @@ pub fn handle_key(
         GreeterKey::Backspace => password.backspace(),
         GreeterKey::Escape => password.clear(),
         GreeterKey::Enter => return KeyOutcome::Submit,
-        GreeterKey::Left | GreeterKey::Right => {
+        // Left/Right switch the desktop (the choice people reach for); Up/Down switch the user.
+        GreeterKey::Left => model.apply(&GreeterAction::CycleSession(-1)),
+        GreeterKey::Right => model.apply(&GreeterAction::CycleSession(1)),
+        GreeterKey::Up | GreeterKey::Down => {
             password.clear();
-            let delta = if key == GreeterKey::Left { -1 } else { 1 };
+            let delta = if key == GreeterKey::Up { -1 } else { 1 };
             model.apply(&GreeterAction::CycleUser(delta));
         }
-        GreeterKey::Up => model.apply(&GreeterAction::CycleSession(-1)),
-        GreeterKey::Down => model.apply(&GreeterAction::CycleSession(1)),
     }
     KeyOutcome::Nothing
 }

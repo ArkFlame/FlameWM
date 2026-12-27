@@ -625,6 +625,7 @@ fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
     if let Some(options) = &greeter {
         greeter::start_client(
             options,
+            &socket_name,
             &handle,
             event_loop.get_signal(),
             Rc::clone(&greeter_exit),

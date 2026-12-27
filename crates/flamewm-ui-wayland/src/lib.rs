@@ -10,8 +10,12 @@
 //! callback. Keys come decoded through the seat's keymap ([`keyboard`]), and the callback answers
 //! each one with a [`KeyFlow`]. [`run_window`] is the same window with neither.
 //!
-//! Not here yet: pointer buttons, text input (IME), drag and drop, popups, layer shell, key repeat,
-//! and cursor themes (cursor-shape only).
+//! [`run_per_output`] opens one fullscreen window per connected output, each painted at its own size
+//! and scale, and follows outputs as they are plugged in and removed. Its pointer input is the left
+//! button only, with a hand cursor over the spots the owner names clickable.
+//!
+//! Not here yet: right and middle buttons, scrolling, text input (IME), drag and drop, popups, layer
+//! shell, key repeat, and cursor themes (cursor-shape only).
 
 pub mod keyboard;
 pub mod paint;
@@ -93,6 +97,58 @@ impl From<ShmError> for WindowError {
     }
 }
 
+/// Identifies one output's window in a [`run_per_output`] run: the registry name of its `wl_output`.
+/// It is fixed while that output stays connected, so it can key a per-output cache.
+pub type OutputId = u32;
+
+/// Paints one output's frame: `(output, physical width, physical height, scale)`.
+pub type OutputPaintFn = Box<dyn FnMut(OutputId, u32, u32, f32) -> Result<Frame, String>>;
+
+/// A pointer position on one output's window in device pixels, the grid its frame is painted on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerPoint {
+    pub output: OutputId,
+    pub x: f64,
+    pub y: f64,
+    /// The physical size the frame was painted at: `x` and `y` lie inside it.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Receives each left-button press on an output's window, in order.
+pub type ClickFn = Box<dyn FnMut(PointerPoint)>;
+
+/// Answers whether a position is over something clickable. A `true` shows the hand cursor there.
+pub type HitFn = Box<dyn FnMut(PointerPoint) -> bool>;
+
+/// Options for [`run_per_output`]: the same key and fullscreen rules as [`WindowOptions`], plus the
+/// pointer.
+#[derive(Default)]
+pub struct OutputWindowOptions {
+    /// Ask each window for fullscreen on its own output.
+    pub fullscreen: bool,
+    /// Where key presses go, shared by every window.
+    pub on_key: Option<KeyFn>,
+    /// Where left-button presses go, shared by every window.
+    pub on_click: Option<ClickFn>,
+    /// Decides the cursor shape over a window. Without it the cursor stays the default arrow.
+    pub is_clickable: Option<HitFn>,
+}
+
+/// Opens one window per connected output and runs until the compositor or the key callback closes
+/// them. Outputs plugged in or removed while it runs gain or lose their window. Every window repaints
+/// after any key or click, because the owner's state is shared.
+///
+/// # Errors
+/// As [`run_window`]. Without any output the run waits for one to appear.
+pub fn run_per_output(
+    spec: WindowSpec,
+    paint: OutputPaintFn,
+    options: OutputWindowOptions,
+) -> Result<(), WindowError> {
+    conn::run(spec, paint, options, true)
+}
+
 /// Opens the window and runs until the compositor asks it to close.
 ///
 /// # Errors
@@ -108,8 +164,17 @@ pub fn run_window(spec: WindowSpec, paint: PaintFn) -> Result<(), WindowError> {
 /// As [`run_window`].
 pub fn run_window_with(
     spec: WindowSpec,
-    paint: PaintFn,
+    mut paint: PaintFn,
     options: WindowOptions,
 ) -> Result<(), WindowError> {
-    conn::run(spec, paint, options)
+    let WindowOptions { fullscreen, on_key } = options;
+    let paint: OutputPaintFn = Box::new(move |_: OutputId, width: u32, height: u32, scale: f32| {
+        paint(width, height, scale)
+    });
+    let options = OutputWindowOptions {
+        fullscreen,
+        on_key,
+        ..OutputWindowOptions::default()
+    };
+    conn::run(spec, paint, options, false)
 }

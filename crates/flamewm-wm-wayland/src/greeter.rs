@@ -82,11 +82,14 @@ pub(crate) fn check_socket() -> Result<(), String> {
 /// The exit status is stored in `exit` for `run` to return.
 pub(crate) fn start_client(
     options: &Options,
+    wayland_display: &str,
     handle: &LoopHandle<'static, State>,
     signal: LoopSignal,
     exit: Rc<Cell<Option<i32>>>,
 ) -> Result<(), Box<dyn Error>> {
     let mut command = Command::new(CLIENT_PROGRAM);
+    // The client must reach this compositor, whatever greetd put in the environment.
+    command.env("WAYLAND_DISPLAY", wayland_display);
     if let Some(config) = &options.config {
         command.arg("--config").arg(config);
     }

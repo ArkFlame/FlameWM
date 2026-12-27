@@ -785,7 +785,11 @@ fn validate_session(
     wait: ActiveWait,
 ) -> Result<Validated, LogindError> {
     let class = bus.session_class(session_path)?;
-    if class != "user" {
+    // FlameGreet runs in greetd's greeter session: allowed in greeter mode, and only for our own.
+    let own_greeter = class == "greeter"
+        && std::env::args().any(|arg| arg == "--greeter")
+        && is_own_session(bus, session_path, rustix::process::getuid().as_raw())?;
+    if class != "user" && !own_greeter {
         return Err(LogindError::rejected(
             "greeter",
             format!("session {session_path} has class {class}, not a user session"),

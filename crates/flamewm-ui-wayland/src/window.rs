@@ -1,13 +1,16 @@
-//! The window's protocol state, the events it answers, and the repaint that puts a frame on screen.
+//! The windows' protocol state, the events they answer, and the repaints that put frames on screen.
 //!
-//! Every object the window creates uses `()` user data, so one [`Client`] answers all of them.
-//! Only one window exists per connection: a second window is a second [`crate::run_window`] call.
+//! One [`Client`] owns every window of a connection. Each window is keyed by an [`OutputId`]: the
+//! registry name of the output it is fullscreen on, or [`SINGLE_KEY`] for the one window of
+//! [`crate::run_window`]. The objects a window creates carry its key as user data, so an event finds
+//! its window directly. A buffer release goes to the window whose cache owns that buffer.
 
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
-use wayland_client::protocol::wl_pointer::{self, WlPointer};
+use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_pointer::{self, ButtonState, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
 use wayland_client::protocol::wl_shm::WlShm;
@@ -36,19 +39,60 @@ use crate::keyboard::{
     CapabilityChange, Key, Keyboard, UiKeys, advertises_keyboard, capability_change,
 };
 use crate::shm::{BufferCache, paintable};
-use crate::{KeyFlow, KeyFn, PaintFn, WindowError, WindowOptions, WindowSpec};
+use crate::{
+    ClickFn, Frame, HitFn, KeyFlow, KeyFn, OutputId, OutputPaintFn, OutputWindowOptions,
+    PointerPoint, WindowError, WindowSpec,
+};
 
 /// `wp_fractional_scale_v1` sends scales in 120ths: 120 is 1x, 180 is 1.5x.
 const SCALE_ONE: u32 = 120;
 
-/// Protocol state for one window. Owned by the event loop.
-pub(crate) struct Client {
-    pub(crate) window: Window,
-    _seat: Option<WlSeat>,
+/// The key of the one window [`crate::run_window`] opens. No output has registry name 0.
+const SINGLE_KEY: OutputId = 0;
+
+/// `BTN_LEFT` from linux/input-event-codes.h: the only button the window reports.
+const BTN_LEFT: u32 = 0x110;
+
+/// The globals every window is built from, bound once when the connection starts.
+struct Globals {
+    compositor: WlCompositor,
+    shm: WlShm,
+    wm_base: XdgWmBase,
+    fractional_manager: Option<WpFractionalScaleManagerV1>,
+    viewporter: Option<WpViewporter>,
+    decoration_manager: Option<ZxdgDecorationManagerV1>,
     cursor_manager: Option<WpCursorShapeManagerV1>,
+}
+
+/// The pointer's last position over a window, in that window's logical units.
+#[derive(Clone, Copy)]
+struct Hover {
+    key: OutputId,
+    x: f64,
+    y: f64,
+}
+
+/// Protocol state for the connection. Owned by the event loop.
+pub(crate) struct Client {
+    windows: Vec<Window>,
+    globals: Globals,
+    /// One window per output (true), or the single window of `run_window` (false).
+    per_output: bool,
+    spec: WindowSpec,
+    fullscreen: bool,
+    /// Connected outputs as (registry name, object). Filled only when `per_output`.
+    outputs: Vec<(OutputId, WlOutput)>,
+    paint: OutputPaintFn,
+    _seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
     pointer_shape: Option<WpCursorShapeDeviceV1>,
-    /// Set when the compositor closes the window or the key callback asks for it; the loop returns
+    /// The window under the pointer and where the pointer is over it.
+    hover: Option<Hover>,
+    /// Serial of the latest pointer enter. A cursor-shape request must quote it.
+    enter_serial: u32,
+    /// Whether the hand cursor shows, so a motion event sends a request only on a change.
+    hand_cursor: bool,
+    /// Set when the compositor closes a window or the key callback asks for it; the loop returns
     /// after the current turn.
     pub(crate) exit: bool,
     /// A read failure from the event-source callback, reported by the loop.
@@ -57,16 +101,22 @@ pub(crate) struct Client {
     keyboard: Keyboard<UiKeys>,
     /// Key presses decoded by the protocol callbacks, handed to `on_key` by the loop.
     pending_keys: Vec<Key>,
+    /// Left-button presses over a window, handed to `on_click` by the loop.
+    pending_clicks: Vec<PointerPoint>,
     on_key: Option<KeyFn>,
+    on_click: Option<ClickFn>,
+    is_clickable: Option<HitFn>,
 }
 
-/// The toplevel surface and the pixels presented on it.
+/// One toplevel surface and the pixels presented on it.
 pub(crate) struct Window {
+    key: OutputId,
     surface: WlSurface,
     shm: WlShm,
-    _toplevel: XdgToplevel,
-    _decoration: Option<ZxdgToplevelDecorationV1>,
-    _fractional: Option<WpFractionalScaleV1>,
+    xdg: XdgSurface,
+    toplevel: XdgToplevel,
+    decoration: Option<ZxdgToplevelDecorationV1>,
+    fractional: Option<WpFractionalScaleV1>,
     viewport: Option<WpViewport>,
     /// Logical size: the configure's size, or the spec's until the compositor chooses one.
     width: u32,
@@ -77,106 +127,178 @@ pub(crate) struct Window {
     /// The frame must be painted again. Stays set while every buffer is busy.
     dirty: bool,
     buffers: BufferCache,
-    paint: PaintFn,
 }
 
 impl Client {
-    /// Binds the globals the window needs and creates its surface. Optional globals only change
-    /// how the frame is sized and decorated; their absence is not an error.
+    /// Binds the globals the windows need and creates the windows: one for `run_window`, or one per
+    /// output advertised now when `per_output`. Optional globals only change how the frame is sized,
+    /// decorated, or cursored; their absence is not an error.
     pub(crate) fn new(
         globals: &GlobalList,
         qh: &QueueHandle<Self>,
         spec: WindowSpec,
-        paint: PaintFn,
-        options: WindowOptions,
+        paint: OutputPaintFn,
+        options: OutputWindowOptions,
+        per_output: bool,
     ) -> Result<Self, WindowError> {
-        let WindowOptions { fullscreen, on_key } = options;
-        let compositor: WlCompositor = globals
-            .bind(qh, 4..=6, ())
-            .map_err(|_| WindowError::MissingGlobal("wl_compositor"))?;
-        let shm: WlShm = globals
-            .bind(qh, 1..=1, ())
-            .map_err(|_| WindowError::MissingGlobal("wl_shm"))?;
-        let wm_base: XdgWmBase = globals
-            .bind(qh, 1..=6, ())
-            .map_err(|_| WindowError::MissingGlobal("xdg_wm_base"))?;
-        let seat: Option<WlSeat> = globals.bind(qh, 1..=9, ()).ok();
-        let fractional_manager: Option<WpFractionalScaleManagerV1> =
-            globals.bind(qh, 1..=1, ()).ok();
-        let viewporter: Option<WpViewporter> = globals.bind(qh, 1..=1, ()).ok();
-        let decoration_manager: Option<ZxdgDecorationManagerV1> = globals.bind(qh, 1..=1, ()).ok();
-        let cursor_manager: Option<WpCursorShapeManagerV1> = globals.bind(qh, 1..=1, ()).ok();
-
-        let surface = compositor.create_surface(qh, ());
-        let xdg = wm_base.get_xdg_surface(&surface, qh, ());
-        let toplevel = xdg.get_toplevel(qh, ());
-        toplevel.set_title(spec.title);
-        toplevel.set_app_id(spec.app_id);
-        if fullscreen {
-            // Before the first commit, so the compositor sizes the first configure to its output.
-            toplevel.set_fullscreen(None);
-        }
-        let decoration = decoration_manager.map(|manager| {
-            let decoration = manager.get_toplevel_decoration(&toplevel, qh, ());
-            decoration.set_mode(DecorationMode::ServerSide);
-            decoration
-        });
-        // A viewport is only useful with a fractional scale to render at, so both or neither.
-        let (fractional, viewport) = match (fractional_manager, viewporter) {
-            (Some(manager), Some(viewporter)) => (
-                Some(manager.get_fractional_scale(&surface, qh, ())),
-                Some(viewporter.get_viewport(&surface, qh, ())),
-            ),
-            _ => (None, None),
+        let OutputWindowOptions {
+            fullscreen,
+            on_key,
+            on_click,
+            is_clickable,
+        } = options;
+        let bound = Globals {
+            compositor: globals
+                .bind(qh, 4..=6, ())
+                .map_err(|_| WindowError::MissingGlobal("wl_compositor"))?,
+            shm: globals
+                .bind(qh, 1..=1, ())
+                .map_err(|_| WindowError::MissingGlobal("wl_shm"))?,
+            wm_base: globals
+                .bind(qh, 1..=6, ())
+                .map_err(|_| WindowError::MissingGlobal("xdg_wm_base"))?,
+            fractional_manager: globals.bind(qh, 1..=1, ()).ok(),
+            viewporter: globals.bind(qh, 1..=1, ()).ok(),
+            decoration_manager: globals.bind(qh, 1..=1, ()).ok(),
+            cursor_manager: globals.bind(qh, 1..=1, ()).ok(),
         };
-        // The first commit carries no buffer. It asks the compositor for the initial configure.
-        surface.commit();
-
-        Ok(Self {
-            window: Window {
-                surface,
-                shm,
-                _toplevel: toplevel,
-                _decoration: decoration,
-                _fractional: fractional,
-                viewport,
-                width: spec.width,
-                height: spec.height,
-                scale_120: SCALE_ONE,
-                configured: false,
-                dirty: true,
-                buffers: BufferCache::default(),
-                paint,
-            },
+        let seat: Option<WlSeat> = globals.bind(qh, 1..=9, ()).ok();
+        let mut client = Self {
+            windows: Vec::new(),
+            globals: bound,
+            per_output,
+            spec,
+            fullscreen,
+            outputs: Vec::new(),
+            paint,
             _seat: seat,
-            cursor_manager,
             pointer: None,
             pointer_shape: None,
+            hover: None,
+            enter_serial: 0,
+            hand_cursor: false,
             exit: false,
             failure: None,
             keyboard: Keyboard::default(),
             pending_keys: Vec::new(),
+            pending_clicks: Vec::new(),
             on_key,
-        })
+            on_click,
+            is_clickable,
+        };
+        if per_output {
+            // Outputs advertised before the connection started come from the registry snapshot.
+            // Outputs that appear later arrive as registry events.
+            let advertised: Vec<(OutputId, u32)> = globals.contents().with_list(|list| {
+                list.iter()
+                    .filter(|global| global.interface == WlOutput::interface().name)
+                    .map(|global| (global.name, global.version))
+                    .collect()
+            });
+            for (name, version) in advertised {
+                client.add_output(globals.registry(), name, version, qh);
+            }
+        } else {
+            let window = Window::new(
+                &client.globals,
+                qh,
+                &client.spec,
+                SINGLE_KEY,
+                None,
+                fullscreen,
+            );
+            client.windows.push(window);
+        }
+        Ok(client)
     }
 
-    /// Hands the key presses queued since the last turn to the owner, in order, then marks the window
-    /// for a repaint. A `Close` stops the loop after this turn; keys after it are dropped.
-    pub(crate) fn deliver_keys(&mut self) {
-        let keys = std::mem::take(&mut self.pending_keys);
-        let Some(on_key) = self.on_key.as_mut() else {
+    /// Binds a newly advertised output and gives it a window fullscreen on that output.
+    fn add_output(
+        &mut self,
+        registry: &WlRegistry,
+        name: OutputId,
+        version: u32,
+        qh: &QueueHandle<Self>,
+    ) {
+        if self.outputs.iter().any(|(known, _)| *known == name) {
+            return;
+        }
+        // Version 4 adds names and descriptions the window does not use; the object is what it needs.
+        let output: WlOutput = registry.bind(name, version.clamp(1, 4), qh, ());
+        let window = Window::new(
+            &self.globals,
+            qh,
+            &self.spec,
+            name,
+            Some(&output),
+            self.fullscreen,
+        );
+        self.windows.push(window);
+        self.outputs.push((name, output));
+    }
+
+    /// Destroys the window on a removed output, and forgets the pointer and clicks that were on it.
+    fn remove_output(&mut self, name: OutputId) {
+        let Some(index) = self.outputs.iter().position(|(known, _)| *known == name) else {
             return;
         };
-        if keys.is_empty() {
-            return;
+        let (_, output) = self.outputs.swap_remove(index);
+        // `wl_output.release` exists from version 3; an older object is simply dropped.
+        if output.version() >= 3 {
+            output.release();
         }
-        for key in keys {
-            if on_key(key) == KeyFlow::Close {
-                self.exit = true;
-                break;
+        let (gone, kept): (Vec<Window>, Vec<Window>) = std::mem::take(&mut self.windows)
+            .into_iter()
+            .partition(|window| window.key == name);
+        self.windows = kept;
+        for window in gone {
+            window.destroy();
+        }
+        if self.hover.is_some_and(|hover| hover.key == name) {
+            self.hover = None;
+            self.hand_cursor = false;
+        }
+        self.pending_clicks.retain(|click| click.output != name);
+    }
+
+    /// Hands the key presses and clicks queued since the last turn to the owner, in order, then marks
+    /// the windows for a repaint. A `Close` stops the loop after this turn; keys after it are dropped.
+    pub(crate) fn deliver_input(&mut self) {
+        let keys = std::mem::take(&mut self.pending_keys);
+        let clicks = std::mem::take(&mut self.pending_clicks);
+        let mut delivered = false;
+        if let Some(on_key) = self.on_key.as_mut()
+            && !keys.is_empty()
+        {
+            delivered = true;
+            for key in keys {
+                if on_key(key) == KeyFlow::Close {
+                    self.exit = true;
+                    break;
+                }
             }
         }
-        self.window.dirty = true;
+        if let Some(on_click) = self.on_click.as_mut()
+            && !clicks.is_empty()
+        {
+            delivered = true;
+            for click in clicks {
+                on_click(click);
+            }
+        }
+        if delivered {
+            for window in &mut self.windows {
+                window.dirty = true;
+            }
+        }
+    }
+
+    /// Paints and attaches a frame for every window that is configured and dirty.
+    pub(crate) fn repaint(&mut self, qh: &QueueHandle<Self>) -> Result<(), WindowError> {
+        for window in &mut self.windows {
+            window.repaint(qh, &mut *self.paint)?;
+        }
+        Ok(())
     }
 
     /// Releases the keyboard the seat withdrew. Keys queued for it are dropped with it.
@@ -200,10 +322,97 @@ impl Client {
         {
             pointer.release();
         }
+        self.hover = None;
+        self.hand_cursor = false;
+    }
+
+    /// The pointer's position over its window in device pixels, or `None` off every window.
+    fn hover_point(&self) -> Option<PointerPoint> {
+        let hover = self.hover?;
+        self.windows
+            .iter()
+            .find(|window| window.key == hover.key)
+            .map(|window| window.point(hover))
+    }
+
+    /// Shows the hand cursor over a clickable spot and the arrow elsewhere. A request is sent only
+    /// when the shape changes.
+    fn update_cursor(&mut self) {
+        let point = self.hover_point();
+        let hand = match (point, self.is_clickable.as_mut()) {
+            (Some(point), Some(is_clickable)) => is_clickable(point),
+            _ => false,
+        };
+        if hand == self.hand_cursor {
+            return;
+        }
+        let Some(shape) = self.pointer_shape.as_ref() else {
+            return;
+        };
+        self.hand_cursor = hand;
+        let shape_name = if hand { Shape::Pointer } else { Shape::Default };
+        shape.set_shape(self.enter_serial, shape_name);
     }
 }
 
 impl Window {
+    /// Creates the toplevel for one output (or none, when the compositor places it) and commits so
+    /// the compositor answers with its first configure.
+    fn new(
+        globals: &Globals,
+        qh: &QueueHandle<Client>,
+        spec: &WindowSpec,
+        key: OutputId,
+        output: Option<&WlOutput>,
+        fullscreen: bool,
+    ) -> Self {
+        let surface = globals.compositor.create_surface(qh, ());
+        let xdg = globals.wm_base.get_xdg_surface(&surface, qh, key);
+        let toplevel = xdg.get_toplevel(qh, key);
+        toplevel.set_title(spec.title.clone());
+        toplevel.set_app_id(spec.app_id.clone());
+        if fullscreen {
+            // Before the first commit, so the compositor sizes the first configure to the output named.
+            // Without one, the compositor picks the output the window sits on.
+            toplevel.set_fullscreen(output);
+        }
+        let decoration = globals.decoration_manager.as_ref().map(|manager| {
+            let decoration = manager.get_toplevel_decoration(&toplevel, qh, ());
+            decoration.set_mode(DecorationMode::ServerSide);
+            decoration
+        });
+        // A viewport is only useful with a fractional scale to render at, so both or neither.
+        let (fractional, viewport) = match (
+            globals.fractional_manager.as_ref(),
+            globals.viewporter.as_ref(),
+        ) {
+            (Some(manager), Some(viewporter)) => (
+                Some(manager.get_fractional_scale(&surface, qh, key)),
+                Some(viewporter.get_viewport(&surface, qh, ())),
+            ),
+            _ => (None, None),
+        };
+        // The first commit carries no buffer. It asks the compositor for the initial configure.
+        surface.commit();
+
+        Self {
+            key,
+            surface,
+            shm: globals.shm.clone(),
+            xdg,
+            toplevel,
+            decoration,
+            fractional,
+            viewport,
+            width: spec.width,
+            height: spec.height,
+            scale_120: SCALE_ONE,
+            configured: false,
+            dirty: true,
+            buffers: BufferCache::default(),
+        }
+    }
+
     /// The buffer size and the scale to paint at. Without a viewport the buffer is the logical size
     /// and the scale is 1; with one, the buffer holds device pixels and the viewport maps it back.
     fn physical(&self) -> (u32, u32, f32) {
@@ -217,9 +426,25 @@ impl Window {
         }
     }
 
+    /// A pointer position over this window in device pixels, on the grid the frame is painted on.
+    fn point(&self, hover: Hover) -> PointerPoint {
+        let (width, height, scale) = self.physical();
+        PointerPoint {
+            output: self.key,
+            x: hover.x * f64::from(scale),
+            y: hover.y * f64::from(scale),
+            width,
+            height,
+        }
+    }
+
     /// Paints and attaches one frame when the window is configured and dirty. A frame that finds
     /// every buffer busy stays dirty, and the next buffer release comes back here.
-    pub(crate) fn repaint(&mut self, qh: &QueueHandle<Client>) -> Result<(), WindowError> {
+    fn repaint(
+        &mut self,
+        qh: &QueueHandle<Client>,
+        paint: &mut dyn FnMut(OutputId, u32, u32, f32) -> Result<Frame, String>,
+    ) -> Result<(), WindowError> {
         if !self.configured || !self.dirty || !paintable(self.width, self.height) {
             return Ok(());
         }
@@ -227,7 +452,7 @@ impl Window {
         let Some(slot) = self.buffers.acquire(&self.shm, qh, width, height)? else {
             return Ok(());
         };
-        let frame = match (self.paint)(width, height, scale) {
+        let frame = match paint(self.key, width, height, scale) {
             Ok(frame) => frame,
             Err(error) => {
                 self.buffers.release_acquired(&slot);
@@ -255,6 +480,22 @@ impl Window {
         self.dirty = false;
         Ok(())
     }
+
+    /// Destroys the surface and its role objects, children first. The buffers go with the cache.
+    fn destroy(self) {
+        if let Some(decoration) = &self.decoration {
+            decoration.destroy();
+        }
+        self.toplevel.destroy();
+        self.xdg.destroy();
+        if let Some(fractional) = &self.fractional {
+            fractional.destroy();
+        }
+        if let Some(viewport) = &self.viewport {
+            viewport.destroy();
+        }
+        self.surface.destroy();
+    }
 }
 
 /// A logical length in device pixels at `scale_120`, rounded to nearest.
@@ -265,13 +506,24 @@ fn scaled(logical: u32, scale_120: u32) -> u32 {
 
 impl Dispatch<WlRegistry, GlobalListContents> for Client {
     fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: wl_registry::Event,
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if state.per_output && interface == WlOutput::interface().name => {
+                state.add_output(registry, name, version, qh);
+            }
+            wl_registry::Event::GlobalRemove { name } => state.remove_output(name),
+            _ => {}
+        }
     }
 }
 
@@ -279,6 +531,7 @@ delegate_noop!(Client: WlCompositor);
 delegate_noop!(Client: WlShmPool);
 delegate_noop!(Client: ignore WlShm);
 delegate_noop!(Client: ignore WlSurface);
+delegate_noop!(Client: ignore WlOutput);
 delegate_noop!(Client: ZxdgDecorationManagerV1);
 delegate_noop!(Client: ignore ZxdgToplevelDecorationV1);
 delegate_noop!(Client: WpFractionalScaleManagerV1);
@@ -297,7 +550,12 @@ impl Dispatch<WlBuffer, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         if matches!(event, wl_buffer::Event::Release) {
-            state.window.buffers.release(buffer);
+            // Each window's cache knows its own buffers; the first one that owns this buffer frees it.
+            for window in &mut state.windows {
+                if window.buffers.release(buffer) {
+                    break;
+                }
+            }
         }
     }
 }
@@ -317,17 +575,18 @@ impl Dispatch<XdgWmBase, ()> for Client {
     }
 }
 
-impl Dispatch<XdgSurface, ()> for Client {
+impl Dispatch<XdgSurface, OutputId> for Client {
     fn event(
         state: &mut Self,
         xdg: &XdgSurface,
         event: xdg_surface::Event,
-        (): &(),
+        key: &OutputId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let xdg_surface::Event::Configure { serial } = event {
-            let window = &mut state.window;
+        if let xdg_surface::Event::Configure { serial } = event
+            && let Some(window) = state.windows.iter_mut().find(|window| window.key == *key)
+        {
             xdg.set_window_geometry(0, 0, window.width as i32, window.height as i32);
             xdg.ack_configure(serial);
             window.configured = true;
@@ -336,21 +595,24 @@ impl Dispatch<XdgSurface, ()> for Client {
     }
 }
 
-impl Dispatch<XdgToplevel, ()> for Client {
+impl Dispatch<XdgToplevel, OutputId> for Client {
     fn event(
         state: &mut Self,
         _: &XdgToplevel,
         event: xdg_toplevel::Event,
-        (): &(),
+        key: &OutputId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
             // A zero size means the compositor leaves the choice to the client: keep the spec's.
             xdg_toplevel::Event::Configure { width, height, .. } => {
-                if width > 0 && height > 0 {
-                    state.window.width = width as u32;
-                    state.window.height = height as u32;
+                if width > 0
+                    && height > 0
+                    && let Some(window) = state.windows.iter_mut().find(|window| window.key == *key)
+                {
+                    window.width = width as u32;
+                    window.height = height as u32;
                 }
             }
             xdg_toplevel::Event::Close => state.exit = true,
@@ -359,21 +621,27 @@ impl Dispatch<XdgToplevel, ()> for Client {
     }
 }
 
-impl Dispatch<WpFractionalScaleV1, ()> for Client {
+impl Dispatch<WpFractionalScaleV1, OutputId> for Client {
     fn event(
         state: &mut Self,
         _: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
-        (): &(),
+        key: &OutputId,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         let wp_fractional_scale_v1::Event::PreferredScale { scale } = event else {
             return;
         };
-        if scale > 0 && scale != state.window.scale_120 {
-            state.window.scale_120 = scale;
-            state.window.dirty = true;
+        if scale == 0 {
+            return;
+        }
+        let Some(window) = state.windows.iter_mut().find(|window| window.key == *key) else {
+            return;
+        };
+        if scale != window.scale_120 {
+            window.scale_120 = scale;
+            window.dirty = true;
         }
     }
 }
@@ -398,6 +666,7 @@ impl Dispatch<WlSeat, ()> for Client {
         } else if state.pointer.is_none() {
             let pointer = seat.get_pointer(qh, ());
             state.pointer_shape = state
+                .globals
                 .cursor_manager
                 .as_ref()
                 .map(|manager| manager.get_pointer(&pointer, qh, ()));
@@ -451,12 +720,60 @@ impl Dispatch<WlPointer, ()> for Client {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Entering the window resets the cursor to the default shape. Shape changes come with the
-        // input unit; until then the compositor's cursor is the only one the window sets.
-        if let wl_pointer::Event::Enter { serial, .. } = event
-            && let Some(shape) = &state.pointer_shape
-        {
-            shape.set_shape(serial, Shape::Default);
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
+                // Entering resets the cursor to the arrow, which the enter serial must answer;
+                // `update_cursor` then shows the hand if the spot under the pointer is clickable.
+                state.enter_serial = serial;
+                state.hand_cursor = false;
+                if let Some(shape) = &state.pointer_shape {
+                    shape.set_shape(serial, Shape::Default);
+                }
+                state.hover = state
+                    .windows
+                    .iter()
+                    .find(|window| window.surface.id() == surface.id())
+                    .map(|window| Hover {
+                        key: window.key,
+                        x: surface_x,
+                        y: surface_y,
+                    });
+                state.update_cursor();
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.hover = None;
+                state.hand_cursor = false;
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                if let Some(hover) = state.hover.as_mut() {
+                    hover.x = surface_x;
+                    hover.y = surface_y;
+                }
+                state.update_cursor();
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: button_state,
+                ..
+            } => {
+                if button == BTN_LEFT
+                    && matches!(button_state, WEnum::Value(ButtonState::Pressed))
+                    && state.on_click.is_some()
+                    && let Some(point) = state.hover_point()
+                {
+                    state.pending_clicks.push(point);
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -600,3 +600,17 @@ capability = "renderer-symbol"
 reason = "The Wayland UI backend is a presenter: it turns renderer-core documents into wl_shm pixels, moved out of the lock screen so apps share it."
 canonical_target = "crates/flamewm-render-core/src"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-lock/src/bin/FlameGreet.rs"
+capability = "renderer-symbol"
+reason = "The greeter paints the shared lock document with `paint_document`, exactly as the lock screen does."
+canonical_target = "crates/flamewm-render-core/src"
+remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-wm-wayland/src/greeter.rs"
+capability = "j11-g08-prefixed-env"
+reason = "`GREETD_SOCK` is the name greetd defines for its greeter socket; it cannot carry a FlameWM prefix."
+canonical_target = "crates/flamewm-wm-wayland/src/greeter.rs"
+remove_by = "0.3.0"

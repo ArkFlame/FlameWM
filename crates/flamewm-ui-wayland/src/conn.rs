@@ -13,21 +13,22 @@ use wayland_client::Connection;
 use wayland_client::globals::registry_queue_init;
 
 use crate::window::Client;
-use crate::{PaintFn, WindowError, WindowOptions, WindowSpec};
+use crate::{OutputPaintFn, OutputWindowOptions, WindowError, WindowSpec};
 
-/// Connects, creates the window, and dispatches events until the compositor closes it or the key
-/// callback asks for the close.
+/// Connects, creates the window (or one per output), and dispatches events until the compositor
+/// closes them or the key callback asks for the close.
 pub(crate) fn run(
     spec: WindowSpec,
-    paint: PaintFn,
-    options: WindowOptions,
+    paint: OutputPaintFn,
+    options: OutputWindowOptions,
+    per_output: bool,
 ) -> Result<(), WindowError> {
     let connection =
         Connection::connect_to_env().map_err(|error| WindowError::Connect(error.to_string()))?;
     let (globals, mut queue) = registry_queue_init::<Client>(&connection)
         .map_err(|error| WindowError::Connect(error.to_string()))?;
     let qh = queue.handle();
-    let mut client = Client::new(&globals, &qh, spec, paint, options)?;
+    let mut client = Client::new(&globals, &qh, spec, paint, options, per_output)?;
 
     let mut event_loop: EventLoop<Client> =
         EventLoop::try_new().map_err(|error| WindowError::Protocol(error.to_string()))?;
@@ -52,11 +53,11 @@ pub(crate) fn run(
         queue
             .dispatch_pending(&mut client)
             .map_err(|error| WindowError::Protocol(error.to_string()))?;
-        client.deliver_keys();
+        client.deliver_input();
         if let Some(message) = client.failure.take() {
             return Err(WindowError::Protocol(message));
         }
-        client.window.repaint(&qh)?;
+        client.repaint(&qh)?;
         if client.exit {
             return Ok(());
         }

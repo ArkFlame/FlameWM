@@ -2,11 +2,14 @@
 //! environment. It exits 0 only after greetd accepts the session start; any other exit is a failure
 //! and greetd restarts it under its cap.
 //!
-//! The presenter owns the fullscreen window, the keyboard and the password buffer. It paints the
-//! lock document (the lock screen's look) with the user and session selectors filled in, and turns
-//! each key press into a `greeter_login` call. The password never leaves `PasswordBuffer`.
+//! The presenter owns one fullscreen window per output, the keyboard and the password buffer. It
+//! paints the lock document (the lock screen's look) with the user and session selectors filled in,
+//! at each output's own size and scale, and turns each key press into a `greeter_login` call. A left
+//! click on a selector glyph cycles the user or session the same way its key does. The password never
+//! leaves `PasswordBuffer`.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -14,8 +17,9 @@ use std::rc::Rc;
 use flamewm_api::session::SessionCapabilities;
 use flamewm_dm_ipc as ipc;
 use flamewm_lock::document::{self, SharedBackground};
-use flamewm_lock::greeter::{self, GreeterModel};
+use flamewm_lock::greeter::{self, GreeterAction, GreeterModel};
 use flamewm_lock::greeter_login::{self, GreeterKey, KeyOutcome};
+use flamewm_lock::layout::{self, LockLayout, RefRect};
 use flamewm_lock::native_time::local_now;
 use flamewm_lock::power::{POWER_ORDER, PowerUi};
 use flamewm_lock::present::{Frame, paint_document};
@@ -25,13 +29,15 @@ use flamewm_lock::state::Status;
 use flamewm_lock::view::LockView;
 use flamewm_render_core::RuntimeDocument;
 use flamewm_ui_document::{UiDocumentAccess, UiDocumentView};
-use flamewm_ui_wayland::{Key, KeyFlow, WindowOptions, WindowSpec, run_window_with};
+use flamewm_ui_wayland::{
+    Key, KeyFlow, OutputId, OutputWindowOptions, PointerPoint, WindowSpec, run_per_output,
+};
 
-/// Size requested before the compositor makes the window fullscreen.
+/// Size requested before the compositor makes each window fullscreen on its output.
 const WINDOW_HINT: (u32, u32) = (1280, 720);
 
-/// Everything the key and paint callbacks share. Both run on the window's one thread, so a
-/// `RefCell` is enough; the key callback borrows it mutably, the paint callback only reads it.
+/// Everything the key, click and paint callbacks share. All run on the window's one thread, so a
+/// `RefCell` is enough: the key and click callbacks borrow it mutably, the paint callback only reads.
 struct Greeter {
     model: GreeterModel,
     password: PasswordBuffer,
@@ -44,14 +50,20 @@ struct Greeter {
     logged_in: bool,
 }
 
-/// Paint-side cache. The blurred background is built once per output size. The applied document is
-/// built once per size and selected user (the avatar); a repaint clones it and applies only the view.
+/// Most cached entries kept per map. Each output size adds one background and one document per
+/// avatar, so a few outputs with a few users fit; past the cap the map starts again.
+const CACHE_LIMIT: usize = 8;
+
+/// Paint-side cache, shared by every output. The blurred background is built once per output size.
+/// The applied document is built once per size and selected user (the avatar); a repaint clones it
+/// and applies only the view. Each output has its own size, so each size has its own entry.
 struct Painter {
     /// The compiled lock template, decoded once.
     template: RuntimeDocument,
-    background: Option<(u32, u32, SharedBackground)>,
-    /// Key: width, height, avatar. A key change rebuilds the document.
-    sized: Option<((u32, u32, Option<PathBuf>), RuntimeDocument)>,
+    /// Key: width, height.
+    backgrounds: HashMap<(u32, u32), SharedBackground>,
+    /// Key: width, height, avatar. A new key builds the document.
+    documents: HashMap<(u32, u32, Option<PathBuf>), RuntimeDocument>,
 }
 
 impl Painter {
@@ -64,15 +76,14 @@ impl Painter {
     ) -> Result<Frame, String> {
         let avatar = state.model.user().and_then(|user| user.avatar.clone());
         let key = (width, height, avatar.clone());
-        if !self
-            .sized
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached == key)
-        {
+        if !self.documents.contains_key(&key) {
             let document = self.build(state, width, height, avatar)?;
-            self.sized = Some((key, document));
+            if self.documents.len() >= CACHE_LIMIT {
+                self.documents.clear();
+            }
+            self.documents.insert(key.clone(), document);
         }
-        let Some((_, sized)) = self.sized.as_ref() else {
+        let Some(sized) = self.documents.get(&key) else {
             return Err("greeter document missing for this size".to_string());
         };
         let mut runtime = sized.clone();
@@ -108,15 +119,15 @@ impl Painter {
         height: u32,
         avatar: Option<PathBuf>,
     ) -> Result<RuntimeDocument, String> {
-        if !self
-            .background
-            .as_ref()
-            .is_some_and(|(w, h, _)| (*w, *h) == (width, height))
-        {
+        if !self.backgrounds.contains_key(&(width, height)) {
             let image = document::background_image(&state.settings, width, height);
-            self.background = Some((width, height, SharedBackground::from(image)));
+            if self.backgrounds.len() >= CACHE_LIMIT {
+                self.backgrounds.clear();
+            }
+            self.backgrounds
+                .insert((width, height), SharedBackground::from(image));
         }
-        let Some((_, _, background)) = self.background.as_ref() else {
+        let Some(background) = self.backgrounds.get(&(width, height)) else {
             return Err("greeter background missing".to_string());
         };
         let mut settings = state.settings.clone();
@@ -143,6 +154,42 @@ fn greeter_key(key: Key) -> Option<GreeterKey> {
         Key::Down => GreeterKey::Down,
         Key::Function(_) => return None,
     })
+}
+
+/// The selector glyph under a pointer press or hover, if any. The boxes are the ones the document
+/// paints the glyphs in: the layout for this output's physical size, mapped through its fit.
+fn selector_action_at(point: PointerPoint) -> Option<GreeterAction> {
+    let layout = LockLayout::for_output(point.width, point.height);
+    let inside = |rect: RefRect| {
+        let rect = layout.fit.map_rect(rect);
+        point.x >= rect.x
+            && point.x < rect.x + rect.w
+            && point.y >= rect.y
+            && point.y < rect.y + rect.h
+    };
+    [
+        (layout::USER_PREV, GreeterAction::CycleUser(-1)),
+        (layout::USER_NEXT, GreeterAction::CycleUser(1)),
+        (layout::SESSION_PREV, GreeterAction::CycleSession(-1)),
+        (layout::SESSION_NEXT, GreeterAction::CycleSession(1)),
+    ]
+    .into_iter()
+    .find(|(rect, _)| inside(*rect))
+    .map(|(_, action)| action)
+}
+
+/// Applies one left-button press. A press on a selector glyph acts like its key: cycling the user
+/// clears the password, as Up and Down do.
+fn handle_click(shared: &RefCell<Greeter>, point: PointerPoint) {
+    let Some(action) = selector_action_at(point) else {
+        return;
+    };
+    let mut guard = shared.borrow_mut();
+    let state = &mut *guard;
+    if matches!(action, GreeterAction::CycleUser(_)) {
+        state.password.clear();
+    }
+    state.model.apply(&action);
 }
 
 /// Applies one key press. Enter runs the login; success closes the window, a refusal clears the
@@ -216,26 +263,35 @@ fn main() -> ExitCode {
     }));
     let mut painter = Painter {
         template,
-        background: None,
-        sized: None,
+        backgrounds: HashMap::new(),
+        documents: HashMap::new(),
     };
     let paint_state = Rc::clone(&shared);
     let key_state = Rc::clone(&shared);
+    let click_state = Rc::clone(&shared);
     let spec = WindowSpec {
         title: "FlameGreet".to_string(),
         app_id: "flamegreet".to_string(),
         width: WINDOW_HINT.0,
         height: WINDOW_HINT.1,
     };
-    let options = WindowOptions {
+    let options = OutputWindowOptions {
         fullscreen: true,
         on_key: Some(Box::new(move |key: Key| handle_window_key(&key_state, key))),
+        on_click: Some(Box::new(move |point: PointerPoint| {
+            handle_click(&click_state, point);
+        })),
+        is_clickable: Some(Box::new(|point: PointerPoint| {
+            selector_action_at(point).is_some()
+        })),
     };
-    let result = run_window_with(
+    let result = run_per_output(
         spec,
-        Box::new(move |width: u32, height: u32, scale: f32| {
-            painter.paint(&paint_state.borrow(), width, height, scale)
-        }),
+        Box::new(
+            move |_output: OutputId, width: u32, height: u32, scale: f32| {
+                painter.paint(&paint_state.borrow(), width, height, scale)
+            },
+        ),
         options,
     );
     let mut state = shared.borrow_mut();

@@ -719,6 +719,35 @@ pub fn project_start_scroll_at(
     project_app_window(document, &rows, scroll_rows, loader, icon_device_px)
 }
 
+/// Sends the next queued background Start icon when none is in flight (see
+/// `IconLoader::pump_prefetch`). Called after each Start window projection and each icon drain.
+pub fn pump_start_prefetch(loader: &mut IconLoader) {
+    loader.pump_prefetch(|name, px| cached_image(name, px, px).is_some());
+}
+
+/// Icon names of the application rows outside `first..last`, nearest the window first. One
+/// outward walk from both window edges, so no sort is needed.
+fn prefetch_names_outside(rows: &[ProgramRow<'_>], first: usize, last: usize) -> Vec<String> {
+    let mut names = Vec::with_capacity(rows.len());
+    let mut below = first.min(rows.len());
+    let mut above = last.min(rows.len()).max(below);
+    while below > 0 || above < rows.len() {
+        if below > 0 {
+            below -= 1;
+            if let ProgramRow::App(application) = &rows[below] {
+                names.push(application.icon_name.clone());
+            }
+        }
+        if above < rows.len() {
+            if let ProgramRow::App(application) = &rows[above] {
+                names.push(application.icon_name.clone());
+            }
+            above += 1;
+        }
+    }
+    names
+}
+
 /// Visible Start window: app rows with their icons and the scroll thumb. Returns the clamped
 /// offset in rows.
 #[allow(clippy::too_many_arguments)]
@@ -836,6 +865,12 @@ fn project_app_window(
                 document.visible(&icon_id, false)?;
             }
         }
+    }
+    // Background prefetch: the app rows outside the window, nearest first. Re-queued on every
+    // window projection, so a scroll, category or search change re-prioritises the queue.
+    if let Some(loader) = loader.as_deref_mut() {
+        loader.set_prefetch(prefetch_names_outside(rows, first, last), icon_device_px);
+        pump_start_prefetch(loader);
     }
     // Rows are projected; the flyout root is sized by `project_start_flyout` from the row count.
     let thumb_left =
