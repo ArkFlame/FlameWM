@@ -138,13 +138,6 @@ impl Settings {
         true
     }
 
-    /// True when the filter must sit in the audio path. A flat curve (every band and the preamp at
-    /// zero, which is the case for Default) is bypassed, so the audio stays bit-transparent.
-    #[must_use]
-    pub fn filter_active(&self) -> bool {
-        self.enabled && (self.preamp != 0 || self.bands.iter().any(|&b| b != 0))
-    }
-
     /// Autosaves into a selected custom preset, or marks a built-in/unsaved state as changed.
     fn after_slider_edit(&mut self) {
         if let Some(custom) = self
@@ -467,25 +460,5 @@ mod tests {
             Settings::load(Path::new("/nonexistent/flamewm/eq.conf")),
             Settings::default()
         );
-    }
-}
-
-#[cfg(test)]
-mod bypass_tests {
-    use super::*;
-
-    #[test]
-    fn flat_curve_is_bypassed_and_disabled_is_bypassed() {
-        let mut s = Settings::default();
-        assert!(!s.filter_active(), "Default is flat: bypass");
-        s.enabled = true;
-        assert!(!s.filter_active(), "enabled but flat: bypass");
-        s.set_band(3, 2);
-        assert!(s.filter_active());
-        s.set_band(3, 0);
-        s.set_preamp(1);
-        assert!(s.filter_active());
-        s.enabled = false;
-        assert!(!s.filter_active());
     }
 }

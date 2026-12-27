@@ -1,5 +1,11 @@
 ## Unreleased
 
+## 0.2.76
+
+- Fixed: the session could crash to a black screen with only a pointer when an app server fell behind during fast pointer movement. If that server ever exits now, the session returns to the login screen.
+- Fixed: moving an equalizer slider no longer interrupts playback; changes are heard while you drag.
+- An enabled equalizer with a flat curve now leaves the volume unchanged.
+
 ## 0.2.75
 
 - Fixed: scrolling while the pointer moves; a scroll no longer sends a separate pointer motion, matching KWin.

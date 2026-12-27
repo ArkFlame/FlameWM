@@ -13,7 +13,7 @@ use flamewm_equalizer::settings::{self, Settings};
 use crate::projection::{EqualizerView, EQ_LANE_HEIGHT, EQ_LANE_TOP, EQ_PICKER_ROWS};
 
 /// Slider writes during a drag reach the file at most this often. A release always writes.
-const SAVE_INTERVAL: Duration = Duration::from_millis(200);
+const SAVE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 pub(crate) struct EqualizerUi {

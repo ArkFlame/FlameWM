@@ -251,6 +251,41 @@ fn tune_malloc() {
     }
 }
 
+/// Raises the send buffer every client gets from libwayland's 4 KiB. A client that stalls for a
+/// moment (`Xwayland` during fast pointer motion) otherwise overflows it, is disconnected with
+/// "Data too big for buffer", and takes every X11 window with it. libwayland 1.23 added the call;
+/// it is looked up at run time because the package is built against older headers.
+#[allow(unsafe_code)] // dlopen/dlsym of one libwayland function, called before any client exists.
+fn enlarge_client_buffers(display: *mut std::ffi::c_void) {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+    const RTLD_NOW: c_int = 2;
+    const MAX_CLIENT_BUFFER: usize = 4 << 20;
+    const LIBRARY: &CStr = c"libwayland-server.so.0";
+    const SYMBOL: &CStr = c"wl_display_set_default_max_buffer_size";
+    unsafe extern "C" {
+        fn dlopen(file: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    // SAFETY: both strings are NUL-terminated; the symbol, when present, has the signature
+    // `void (struct wl_display *, size_t)` and `display` is the live display just created.
+    unsafe {
+        let library = dlopen(LIBRARY.as_ptr(), RTLD_NOW);
+        let symbol = if library.is_null() {
+            std::ptr::null_mut()
+        } else {
+            dlsym(library, SYMBOL.as_ptr())
+        };
+        if symbol.is_null() {
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: libwayland older than 1.23; client buffers stay at 4 KiB"
+            );
+            return;
+        }
+        let set: unsafe extern "C" fn(*mut c_void, usize) = std::mem::transmute(symbol);
+        set(display, MAX_CLIENT_BUFFER);
+    }
+}
+
 /// Marks the startup as aborted when the compositor never reached [`Stage::Ready`]: the session
 /// wrapper's exit watchdog reports that case as a failure and needs the stage it died in. Nothing is
 /// printed when the loop ran and `stage=ready` was already reported, so a normal exit stays clean.
@@ -414,6 +449,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
         )
     })?;
     let dh = display.handle();
+    enlarge_client_buffers(display.backend().handle().display_ptr().cast());
     // calloop watches a duplicate of the display fd; the Display itself is dispatched through the
     // shared cell, which keeps this crate free of `unsafe`.
     let poll_fd = display

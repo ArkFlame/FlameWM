@@ -54,6 +54,20 @@ pub fn filter_chain_args(
     if !valid_node_name(target) {
         return Err(GraphError::InvalidTarget(target.to_owned()));
     }
+    Ok(build(bands, preamp_db, rate).to_args(target))
+}
+
+/// The SPA `Props` that move a running chain to another curve: every mixer gain of the graph. The
+/// graph's shape and coefficients do not depend on the curve, so no reload is needed.
+#[must_use]
+pub fn filter_chain_params(bands: &[i8; BAND_COUNT], preamp_db: i8, rate: f64) -> String {
+    format!(
+        "{{ params = [ {} ] }}",
+        build(bands, preamp_db, rate).controls.join(" ")
+    )
+}
+
+fn build(bands: &[i8; BAND_COUNT], preamp_db: i8, rate: f64) -> Graph {
     let mut graph = Graph::default();
     graph.mixer("pre", &[(None, preamp_gain(preamp_db))]);
     graph.set_input("pre:In 1");
@@ -76,8 +90,11 @@ pub fn filter_chain_args(
     stage2_sources.extend(stage2_bands.iter().map(|(n, g)| (n.clone(), *g)));
     let stage2 = graph.sum("s2_sum", &stage2_sources);
 
-    // Dry path: 0.25 * pre, added at the end as qmmp does.
-    let total = graph.sum("out", &[(stage2, 1.0), ("pre".to_owned(), DRY_GAIN)]);
+    // Dry path: 0.25 * pre, added at the end as qmmp does. A flat curve passes through at unity,
+    // so an enabled equalizer with untouched sliders does not change the level.
+    let flat = preamp_db == 0 && bands.iter().all(|&db| db == 0);
+    let dry = if flat { 1.0 } else { DRY_GAIN };
+    let total = graph.sum("out", &[(stage2, 1.0), ("pre".to_owned(), dry)]);
     graph.nodes.push(
         "{ type = builtin name = clamp label = clamp control = { \"Min\" = -1.0 \"Max\" = 1.0 } }"
             .to_owned(),
@@ -86,8 +103,7 @@ pub fn filter_chain_args(
         "{{ output = \"{total}:Out\" input = \"clamp:In\" }}"
     ));
     graph.set_output("clamp:Out");
-
-    Ok(graph.to_args(target))
+    graph
 }
 
 /// Builds the graph's nodes and links.
@@ -95,6 +111,8 @@ pub fn filter_chain_args(
 struct Graph {
     nodes: Vec<String>,
     links: Vec<String>,
+    /// `"node:Gain N" value` for every mixer input, in `Props.params` form.
+    controls: Vec<String>,
     input: String,
     output: String,
 }
@@ -126,6 +144,8 @@ impl Graph {
         let mut controls = String::new();
         for (index, (_, gain)) in inputs.iter().enumerate() {
             let _ = write!(controls, " \"Gain {}\" = {gain:.12}", index + 1);
+            self.controls
+                .push(format!("\"{name}:Gain {}\" {gain:.12}", index + 1));
         }
         self.nodes.push(format!(
             "{{ type = builtin name = {name} label = mixer control = {{{controls} }} }}"

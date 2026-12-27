@@ -1,13 +1,13 @@
 //! Desktop equalizer routing inside the audio helper.
 //!
-//! While the equalizer is on and its curve is not flat, a `PipeWire` filter chain (the graph from
+//! While the equalizer is on, a `PipeWire` filter chain (the graph from
 //! `flamewm-equalizer`, loaded by an [`Owner`]) sits between the applications and the real output.
 //! The server default is then the filter's sink. This module keeps everything the window manager
 //! sees on the real output: the default, its level and mute, and the stream list. Every write
 //! (volume, mute, a new default) therefore lands on the device the user chose.
 //!
-//! With the equalizer off, or on with a flat curve, nothing is loaded and the default is the real
-//! output again: the audio path is unchanged.
+//! With the equalizer off nothing is loaded and the default is the real output again. A curve
+//! change is sent to the running filter; only the switch and a new output load or unload it.
 //!
 //! The reconcile runs on the serve thread, which owns the `PulseAudio` connection (it is not `Send`).
 //! The owner is therefore spawned from the helper's main thread, which lives as long as the helper,
@@ -35,9 +35,6 @@ const FILTER_STREAM_NAME: &str = "FlameWM Equalizer";
 const FILTER_MONITOR_NAME: &str = "flamewm_equalizer.monitor";
 /// The graph's coefficient sets cover the common rates; `PipeWire` picks the closest.
 const SAMPLE_RATE: f64 = 48_000.0;
-/// A changed curve is applied once it has been still this long, so a dragged slider restarts the
-/// filter once, at the end of the drag.
-const SETTLE: Duration = Duration::from_millis(200);
 /// A started filter whose sink has not appeared by now is treated as failed.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
@@ -58,10 +55,10 @@ struct Shared {
 #[derive(Default)]
 struct Runner {
     owner: Option<Owner>,
-    running_args: Option<String>,
+    running_target: Option<String>,
+    /// The curve the filter has: what it was loaded with, then what was last sent to it.
+    running_params: Option<String>,
     started_at: Option<Instant>,
-    args_seen: Option<String>,
-    args_changed_at: Option<Instant>,
     retry_at: Option<Instant>,
     backoff: Option<Duration>,
     stamp: Option<SystemTime>,
@@ -72,7 +69,8 @@ impl Runner {
     fn stop(&mut self) {
         // Dropping the owner kills its `pw-cli`, which removes the filter chain.
         self.owner = None;
-        self.running_args = None;
+        self.running_target = None;
+        self.running_params = None;
         self.started_at = None;
     }
 
@@ -113,7 +111,7 @@ impl Equalizer {
     }
 
     /// The next moment a reconcile pass is needed without any Pulse event or settings change: the
-    /// settle and start deadlines of a running filter, the retry after a failed start, and a slow
+    /// start deadline of a running filter, the retry after a failed start, and a slow
     /// check that the filter process is still alive. `None` when nothing is pending, so an idle
     /// helper sleeps. Deadlines already passed are not returned: the pass that saw them has run.
     pub fn tick_after(&self, now: Instant) -> Option<Duration> {
@@ -126,9 +124,6 @@ impl Equalizer {
         };
         if runner.owner.is_some() {
             due(now + OWNER_CHECK);
-            if let Some(changed) = runner.args_changed_at {
-                due(changed + SETTLE);
-            }
             if let Some(started) = runner.started_at {
                 due(started + START_TIMEOUT);
             }
@@ -167,7 +162,7 @@ impl Equalizer {
         pulse: &PulseAdapter,
         action: AudioDefaultOutputAction,
     ) -> FlameResult<()> {
-        if !self.lock().settings.filter_active() {
+        if !self.lock().settings.enabled {
             return pulse.set_default_output(action);
         }
         let raw = pulse.snapshot();
@@ -225,18 +220,13 @@ impl Equalizer {
             runner.back_off(now);
         }
         let filter_present = raw.endpoints.iter().any(is_filter_sink);
-        let (wanted, bands, preamp, previous) = {
+        let (wanted, bands, preamp) = {
             let shared = self.lock();
             let settings = &shared.settings;
-            (
-                settings.filter_active(),
-                settings.bands,
-                settings.preamp,
-                shared.target.clone(),
-            )
+            (settings.enabled, settings.bands, settings.preamp)
         };
         if !wanted {
-            // Off or flat: the real output is whatever the server default is, and it stays so.
+            // Off: the real output is whatever the server default is, and it stays so.
             self.follow_real_output(&raw);
             if runner.owner.is_some() || filter_present {
                 let target = self.lock().target.clone();
@@ -248,30 +238,30 @@ impl Equalizer {
             return;
         }
 
-        let target_lost = previous
-            .as_deref()
-            .is_some_and(|name| !is_real_sink_named(&raw, name));
         let Some(target) = self.resolve_target(&raw) else {
             runner.stop();
             return;
         };
-        let Ok(args) = graph::filter_chain_args(&bands, preamp, SAMPLE_RATE, &target) else {
-            runner.stop();
-            return;
-        };
+        let params = graph::filter_chain_params(&bands, preamp, SAMPLE_RATE);
 
-        if runner.args_seen.as_deref() != Some(args.as_str()) {
-            runner.args_seen = Some(args.clone());
-            runner.args_changed_at = Some(now);
-        }
-        let settled = runner
-            .args_changed_at
-            .is_some_and(|changed| now.duration_since(changed) >= SETTLE);
-        let graph_changed = runner.running_args.as_deref() != Some(args.as_str());
-        if runner.owner.is_some() && graph_changed && (settled || target_lost) {
+        if runner.owner.is_some() && runner.running_target.as_deref() != Some(target.as_str()) {
             // Route to the real output before the filter goes away, so nothing points at a dead node.
             restore_default(pulse, &raw, &target);
             runner.stop();
+        }
+        // Before the sink is announced pw-cli cannot find it; the pass that sees it sends the curve.
+        if filter_present
+            && runner.running_params.as_deref() != Some(params.as_str())
+            && let Some(owner) = runner.owner.as_mut()
+        {
+            match owner.set_params(&params) {
+                Ok(()) => runner.running_params = Some(params.clone()),
+                Err(error) => {
+                    eprintln!("flamewm-audio-helper: equalizer could not be updated: {error}");
+                    restore_default(pulse, &raw, &target);
+                    runner.stop();
+                }
+            }
         }
         if runner.owner.is_some()
             && !filter_present
@@ -285,11 +275,15 @@ impl Equalizer {
             runner.back_off(now);
         }
         if runner.owner.is_none() && runner.retry_at.is_none_or(|retry| now >= retry) {
+            let Ok(args) = graph::filter_chain_args(&bands, preamp, SAMPLE_RATE, &target) else {
+                return;
+            };
             restore_default(pulse, &raw, &target);
             match Owner::start(&args) {
                 Ok(owner) => {
                     runner.owner = Some(owner);
-                    runner.running_args = Some(args);
+                    runner.running_target = Some(target.clone());
+                    runner.running_params = Some(params);
                     runner.started_at = Some(now);
                     runner.retry_at = None;
                 }

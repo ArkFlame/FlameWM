@@ -11,13 +11,13 @@
 use std::io::{self, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 
+use crate::graph::SINK_NODE_NAME;
+
 /// A running `pw-cli` that holds one filter-chain module.
 #[derive(Debug)]
 pub struct Owner {
     child: Child,
-    // Kept open: closing stdin does not stop pw-cli, but keeping the pipe is harmless and documents
-    // that the process is a command channel.
-    _stdin: ChildStdin,
+    stdin: ChildStdin,
 }
 
 impl Owner {
@@ -40,10 +40,14 @@ impl Owner {
             let _ = child.wait();
             return Err(error);
         }
-        Ok(Self {
-            child,
-            _stdin: stdin,
-        })
+        Ok(Self { child, stdin })
+    }
+
+    /// Changes the running chain's controls (see `graph::filter_chain_params`). The sink and the
+    /// streams on it stay as they are, so playback is not interrupted.
+    pub fn set_params(&mut self, params: &str) -> io::Result<()> {
+        writeln!(self.stdin, "set-param {SINK_NODE_NAME} Props {params}")?;
+        self.stdin.flush()
     }
 
     /// Process id of the `pw-cli` holding the chain.
