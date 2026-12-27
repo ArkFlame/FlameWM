@@ -204,7 +204,8 @@ impl WeatherState {
 
     /// [`Self::finish_refresh`] for a fetch that may have been in flight while the settings
     /// changed. A result that lands after the widget was turned off, or after the location was
-    /// cleared, must not resurrect a forecast: the state follows the current settings instead.
+    /// cleared, or after it changed to another city, must not resurrect a forecast: the state
+    /// follows the current settings instead.
     #[must_use]
     pub fn finish_refresh_for(
         self,
@@ -212,6 +213,9 @@ impl WeatherState {
         result: Result<WeatherSnapshot, WeatherError>,
     ) -> Self {
         if !settings.enabled || settings.location.is_none() {
+            return self.begin_refresh(settings);
+        }
+        if matches!(&result, Ok(s) if settings.location.as_ref() != Some(&s.location)) {
             return self.begin_refresh(settings);
         }
         self.finish_refresh(result)
@@ -817,6 +821,24 @@ mod tests {
         assert_eq!(
             WeatherState::Loading.finish_refresh_for(&configured, Err(WeatherError::Transport)),
             WeatherState::Error(WeatherError::Transport)
+        );
+    }
+
+    #[test]
+    fn late_result_for_another_city_is_not_shown() {
+        let berlin_settings = WeatherSettings {
+            enabled: true,
+            location: Some(berlin()),
+            units: TemperatureUnit::Celsius,
+        };
+        let tokyo = WeatherLocation::new("Tokyo", 35.68, 139.69, Some("Japan")).unwrap();
+        let tokyo_snapshot = WeatherSnapshot {
+            location: tokyo,
+            ..snapshot()
+        };
+        assert_eq!(
+            WeatherState::Loading.finish_refresh_for(&berlin_settings, Ok(tokyo_snapshot)),
+            WeatherState::Loading
         );
     }
 }

@@ -101,14 +101,6 @@ impl WidgetKind {
     }
 
     #[must_use]
-    pub const fn ticks_every_second(self) -> bool {
-        matches!(
-            self,
-            Self::Cpu | Self::Memory | Self::Ring | Self::History | Self::Network | Self::Custom
-        )
-    }
-
-    #[must_use]
     pub fn options(self) -> Vec<OptionSpec> {
         let mut options = match self {
             Self::Clock => vec![
