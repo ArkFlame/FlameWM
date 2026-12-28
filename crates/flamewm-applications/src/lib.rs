@@ -44,10 +44,6 @@ pub mod exec {
     pub use super::{expand_exec, tokenize_exec};
 }
 
-pub mod launcher {
-    pub use super::launch_argv;
-}
-
 #[cfg(test)]
 mod tests;
 

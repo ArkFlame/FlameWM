@@ -364,9 +364,11 @@ impl DirectorySpawner for SystemSpawner {
         options.extra_args.push(folder);
         // Same in-flight owner as the other launch paths, keyed by the folder being opened:
         // a repeat open of this folder for an app already launching is coalesced, while a
-        // different folder is an independent user action.
+        // different folder is an independent user action. The key is the resolved canonical id,
+        // not the requested one (which may be a pin alias), as in `prepare_application_launch`.
+        let canonical = catalog.find(&app)?.application.id.clone();
         super::shared_application_catalog()
-            .launch_coalesced_target(&app, directory, || catalog.launch(&app, &options))
+            .launch_coalesced_target(&canonical, directory, || catalog.launch(&app, &options))
             .unwrap_or(Ok(()))
     }
 }

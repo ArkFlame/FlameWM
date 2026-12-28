@@ -988,6 +988,8 @@ struct LaunchInFlight {
 enum LaunchTarget {
     Path(PathBuf),
     Uri(String),
+    /// Several URIs opened by one activation; the whole ordered list is the target.
+    List(Vec<LaunchTarget>),
 }
 
 impl LaunchTarget {
@@ -997,6 +999,19 @@ impl LaunchTarget {
 
     fn from_uri(uri: &str) -> Self {
         decode_file_uri(uri).map_or_else(|| Self::Uri(uri.to_owned()), Self::Path)
+    }
+
+    /// The target a launch's URI list names. No URI is an application-level activation (`None`),
+    /// one URI names that exact target, and several URIs name the whole list, so a second open of
+    /// the same app on different files is not dropped as a duplicate.
+    fn for_uris(uris: &[String]) -> Option<Self> {
+        match uris {
+            [] => None,
+            [uri] => Some(Self::from_uri(uri)),
+            many => Some(Self::List(
+                many.iter().map(|uri| Self::from_uri(uri)).collect(),
+            )),
+        }
     }
 }
 
@@ -1449,35 +1464,24 @@ pub fn launch_application_resolved(
     app: &DesktopAppId,
     options: &ApplicationLaunchOptions,
 ) -> FlameResult<()> {
-    let shared = shared_application_catalog();
-    let launch = || {
-        with_application_entry(app, |entry| {
-            let argv = entry.argv(options)?;
-            launch_argv_for_app(
-                &argv,
-                &entry.application,
-                entry.startup_notify,
-                entry.working_dir.as_deref(),
-                entry.expects_window(),
-            )
-        })
-    };
-    // One process per activation: a duplicate activation for the same app and target while
-    // the first launch is still in flight (double click, Enter repeat, queued request) is
-    // coalesced. A single URI names the exact target after canonicalization (a round-tripping
-    // `file://` URI becomes its local path), so opening the same app on a different file is
-    // independent; without a target the key stays application-wide.
-    let outcome = match options.uris.as_slice() {
-        [uri] => shared.launch_coalesced_target_key(app, LaunchTarget::from_uri(uri), launch),
-        _ => shared.launch_coalesced(app, launch),
-    };
-    outcome.unwrap_or(Ok(()))
+    match prepare_application_launch(app, options)? {
+        Some(spawn) => spawn(),
+        None => Ok(()),
+    }
 }
 
-/// Splits [`launch_application_resolved`] at its slow part. Resolution errors (unknown app,
-/// invalid argv) and the coalescing permit are decided on the calling thread, so the caller
-/// still gets them as its result. The returned job runs the spawn; it holds the permit until it
+/// Resolves `app` and takes its coalescing permit, then returns the spawn as a job. Resolution
+/// errors (unknown app, invalid argv) and the permit are decided on the calling thread, so the
+/// caller still gets them as its result. The job runs the spawn and holds the permit until it
 /// finishes. `None` means an identical activation is already in flight and is coalesced.
+///
+/// Both launch entry points come through here, so the key is always the resolved canonical id
+/// plus the URI target: a stored pin alias and its desktop id coalesce as one activation. One
+/// process per activation: a duplicate for the same app and target while the first is still in
+/// flight (double click, Enter repeat, queued request) is dropped. The URI list names the exact
+/// target after canonicalization (a round-tripping `file://` URI becomes its local path), so
+/// opening the same app on different files is independent; without URIs the key stays
+/// application-wide.
 pub fn prepare_application_launch(
     app: &DesktopAppId,
     options: &ApplicationLaunchOptions,
@@ -1494,12 +1498,11 @@ pub fn prepare_application_launch(
                 entry.expects_window(),
             ))
         })?;
-    // Same keying as `launch_application_resolved`, using the resolved canonical id so
-    // a stored pin alias and the desktop id coalesce as one activation.
+    // Key by the resolved canonical id, not the requested one (which may be a pin alias).
     let canonical = &application.id;
-    let permit = match options.uris.as_slice() {
-        [uri] => shared.begin_launch_target(canonical, LaunchTarget::from_uri(uri)),
-        _ => shared.begin_launch(canonical),
+    let permit = match LaunchTarget::for_uris(&options.uris) {
+        Some(target) => shared.begin_launch_target(canonical, target),
+        None => shared.begin_launch(canonical),
     };
     let Some(permit) = permit else {
         return Ok(None);
@@ -1514,6 +1517,34 @@ pub fn prepare_application_launch(
             expects_window,
         )
     }))
+}
+
+#[cfg(test)]
+mod launch_target_tests {
+    use super::*;
+
+    #[test]
+    fn multi_uri_launches_coalesce_only_for_the_same_list() {
+        let shared = SharedApplicationCatalog::new(ApplicationCatalog::default());
+        let app = DesktopAppId::new("editor.desktop");
+        let uris = |a: &str, b: &str| {
+            LaunchTarget::for_uris(&[a.to_owned(), b.to_owned()]).expect("two URIs name a target")
+        };
+        let first = shared.begin_launch_target(&app, uris("https://a.test/1", "https://a.test/2"));
+        assert!(first.is_some());
+        // The same list while the first is in flight is a duplicate activation.
+        assert!(
+            shared
+                .begin_launch_target(&app, uris("https://a.test/1", "https://a.test/2"))
+                .is_none()
+        );
+        // A different list for the same application is its own launch, not a duplicate.
+        assert!(
+            shared
+                .begin_launch_target(&app, uris("https://b.test/1", "https://b.test/2"))
+                .is_some()
+        );
+    }
 }
 
 #[cfg(test)]

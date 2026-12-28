@@ -44,25 +44,6 @@ fn scoped_command(command: &Command) -> Option<Command> {
     Some(wrapped)
 }
 
-pub fn launch_argv(argv: &[String], options: &ApplicationLaunchOptions) -> FlameResult<()> {
-    let program = argv
-        .first()
-        .ok_or_else(|| FlameError::invalid("empty application argv"))?;
-    let mut command = Command::new(program);
-    configure_kde_theme(&mut command, program, None);
-    command.args(&argv[1..]).args(&options.extra_args).args(
-        options
-            .uris
-            .iter()
-            .map(|uri| guard_uri_arg(uri).into_owned()),
-    );
-    let icon = std::path::Path::new(program)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(program);
-    spawn_with_startup(&mut command, program, icon, "", true, false)
-}
-
 /// A plain path starting with `-` would be parsed as an option by the target app;
 /// `./` makes it a path. URIs (containing `://`) pass through unchanged.
 pub(super) fn guard_uri_arg(uri: &str) -> std::borrow::Cow<'_, str> {
