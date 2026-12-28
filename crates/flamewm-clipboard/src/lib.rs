@@ -38,6 +38,7 @@ pub fn serve_png_owned(display: Option<&str>, png: Vec<u8>) -> Result<(), String
     owner::serve(display, "CLIPBOARD", payloads)
 }
 
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -73,7 +74,18 @@ pub(crate) const MAX_ITEM_BYTES: usize = 16 << 20;
 const fn read_units(limit: usize) -> u32 {
     (limit / 4 + 1) as u32
 }
-const DATA_PROPERTY: &str = "FLAMEWM_CLIPBOARD_DATA";
+/// Number of data properties a requester rotates through, one per request. A request whose answer
+/// arrives after its deadline leaves that answer on its own slot, so it cannot match a later request.
+const DATA_SLOTS: usize = 4;
+const DATA_PROPERTIES: [&str; DATA_SLOTS] = [
+    "FLAMEWM_CLIPBOARD_DATA_0",
+    "FLAMEWM_CLIPBOARD_DATA_1",
+    "FLAMEWM_CLIPBOARD_DATA_2",
+    "FLAMEWM_CLIPBOARD_DATA_3",
+];
+/// How long a timed-out request's late answer is still expected. Past this, a refusal for the same
+/// target is taken as the current request's answer again.
+const STALE_ANSWER_TTL: Duration = Duration::from_secs(5);
 const UTF8_STRING: &str = "UTF8_STRING";
 const STRING: &str = "STRING";
 
@@ -229,13 +241,53 @@ fn text_from_string_bytes(bytes: Vec<u8>) -> String {
     }
 }
 
+/// Requests that timed out while their owner's answer was still owed, per target. A later
+/// `SelectionNotify` for such a target that is not the current request's answer belongs to one of
+/// these and is dropped, so a late refusal is never read as the current one.
+#[derive(Default)]
+struct StaleAnswers {
+    /// Target and time of each timed-out request whose answer may still arrive.
+    pending: Vec<(Atom, Instant)>,
+}
+
+impl StaleAnswers {
+    /// Notes that a request for `target` timed out at `now`.
+    fn record(&mut self, target: Atom, now: Instant) {
+        self.expire(now);
+        self.pending.push((target, now));
+    }
+
+    /// Consumes one pending late answer for `target` and reports whether there was one.
+    fn consume(&mut self, target: Atom, now: Instant) -> bool {
+        self.expire(now);
+        match self.pending.iter().position(|&(owed, _)| owed == target) {
+            Some(index) => {
+                self.pending.swap_remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drops entries older than `STALE_ANSWER_TTL`.
+    fn expire(&mut self, now: Instant) {
+        self.pending
+            .retain(|&(_, at)| now.saturating_duration_since(at) < STALE_ANSWER_TTL);
+    }
+}
+
 /// Requesting side: one connection and one helper window reused for every read.
 struct Requester {
     conn: RustConnection,
     window: u32,
+    /// Data property per request slot, rotated through by `next_property`.
+    data: Vec<Atom>,
+    /// Next slot in `data` to use.
+    slot: Cell<usize>,
+    /// Timed-out requests whose late answers must not be taken for later requests.
+    stale: RefCell<StaleAnswers>,
     selection: Atom,
     incr: Atom,
-    data: Atom,
     uri_list: Atom,
     gnome: Atom,
     kde_cut: Atom,
@@ -256,7 +308,6 @@ impl Requester {
             &[
                 "CLIPBOARD",
                 "INCR",
-                DATA_PROPERTY,
                 codec::URI_LIST,
                 codec::GNOME_FILES,
                 codec::KDE_CUT,
@@ -269,24 +320,35 @@ impl Requester {
                 codec::IMAGE_PNG,
             ],
         )?;
+        let data = intern(&conn, &DATA_PROPERTIES)?;
         let window = owner::helper_window(&conn, screen)?;
         Ok(Self {
             conn,
             window,
+            data,
+            slot: Cell::new(0),
+            stale: RefCell::new(StaleAnswers::default()),
             selection: atoms[0],
             incr: atoms[1],
-            data: atoms[2],
-            uri_list: atoms[3],
-            gnome: atoms[4],
-            kde_cut: atoms[5],
-            utf8_string: atoms[6],
-            string: atoms[7],
-            primary: atoms[8],
-            text_plain_utf8: atoms[9],
-            text_plain: atoms[10],
-            text: atoms[11],
-            png: atoms[12],
+            uri_list: atoms[2],
+            gnome: atoms[3],
+            kde_cut: atoms[4],
+            utf8_string: atoms[5],
+            string: atoms[6],
+            primary: atoms[7],
+            text_plain_utf8: atoms[8],
+            text_plain: atoms[9],
+            text: atoms[10],
+            png: atoms[11],
         })
+    }
+
+    /// The data property for the next request. Slots rotate, so a request's answer lands on its own
+    /// property and a late answer to an earlier request is never taken for this one.
+    fn next_property(&self) -> Atom {
+        let slot = self.slot.get();
+        self.slot.set((slot + 1) % self.data.len());
+        self.data[slot]
     }
 
     /// Reads the best text target on `selection` within `deadline`. UTF-8 targets are
@@ -348,27 +410,41 @@ impl Requester {
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        // A timed-out read leaves its answer in flight; that late `SelectionNotify` must not be
-        // accepted as this request's answer, or every later read is one generation behind. Clear
-        // the shared property and drop anything already queued for this window first.
-        self.discard_stale_answer()?;
+        // Each request names its own data property. A timed-out read leaves its answer in flight on
+        // that older property; its `SelectionNotify` names that property, so it is never accepted as
+        // this request's answer (which would make every later read one generation behind).
+        let property = self.next_property();
+        self.discard_stale_answer(property)?;
         self.conn
-            .convert_selection(self.window, selection, target, self.data, CURRENT_TIME)
+            .convert_selection(self.window, selection, target, property, CURRENT_TIME)
             .map_err(err)?;
         self.conn.flush().map_err(err)?;
-        let notify = next_event(
-            &self.conn,
-            deadline,
-            |event| matches!(event, Event::SelectionNotify(n) if n.requestor == self.window && n.target == target),
-        )?;
+        let notify = next_event(&self.conn, deadline, |event| {
+            let Event::SelectionNotify(n) = event else {
+                return false;
+            };
+            if n.requestor != self.window {
+                return false;
+            }
+            if n.property == property && n.target == target {
+                return true;
+            }
+            // Any other answer on this window belongs to an earlier request that timed out, and
+            // consumes the owed answer for its target. A refusal for this target is accepted only
+            // when none is owed.
+            let late = self.stale.borrow_mut().consume(n.target, Instant::now());
+            !late && n.property == NONE && n.target == target
+        })?;
         let Some(Event::SelectionNotify(notify)) = notify else {
+            // The owner's answer is still owed; remember it so it is not taken for a later request.
+            self.stale.borrow_mut().record(target, Instant::now());
             return Ok(None);
         };
         if notify.property == NONE {
             return Ok(None);
         }
         let units = read_units(limit);
-        let reply = self.take_property(AtomEnum::ANY, units)?;
+        let reply = self.take_property(property, AtomEnum::ANY, units)?;
         // An absent property (already deleted by an aborting owner between the
         // notify and this read) replies with type NONE, an empty value, and
         // `bytes_after` 0 -- indistinguishable by length from a written empty
@@ -381,7 +457,7 @@ impl Requester {
         // fits the rounded-up request yet is still over `limit` (up to 3 bytes over).
         if reply.bytes_after != 0 || reply.value.len() > limit {
             discard(reply.value);
-            self.release()?;
+            self.release(property)?;
             return Ok(None);
         }
         if reply.type_ != self.incr {
@@ -425,14 +501,15 @@ impl Requester {
             // (in particular the refused drain below) running past its deadline forever:
             // the absolute cap bounds even that case, idle refresh notwithstanding.
             if Instant::now() >= transfer_deadline {
-                self.release()?;
+                self.release(property)?;
                 return Ok(None);
             }
             let ready = next_event(&self.conn, transfer_deadline, |event| {
+                self.account_late_answer(event);
                 let Event::PropertyNotify(p) = event else {
                     return false;
                 };
-                if p.window != self.window || p.atom != self.data {
+                if p.window != self.window || p.atom != property {
                     return false;
                 }
                 match p.state {
@@ -448,7 +525,7 @@ impl Requester {
                 }
             })?;
             if ready.is_none() {
-                self.release()?;
+                self.release(property)?;
                 return Ok(None);
             }
             if matches!(&ready, Some(Event::PropertyNotify(p)) if p.state == Property::DELETE) {
@@ -463,7 +540,7 @@ impl Requester {
             } else {
                 limit.saturating_sub(data.len())
             };
-            let reply = self.take_property(AtomEnum::ANY, read_units(remaining))?;
+            let reply = self.take_property(property, AtomEnum::ANY, read_units(remaining))?;
             // A chunk announced by NewValue may be deleted before this read
             // lands when the owner aborts (`abort_transfers` in `owner.rs`
             // deletes, never writes an empty final chunk). The reader then
@@ -488,7 +565,7 @@ impl Requester {
                 // The chunk is past the request, so the server kept it: delete it to release the owner.
                 refused = true;
                 discard(std::mem::take(&mut data));
-                self.release()?;
+                self.release(property)?;
                 continue;
             }
             let chunk = reply.value;
@@ -504,35 +581,48 @@ impl Requester {
         }
     }
 
-    /// Clears any answer left over from an earlier read that timed out or was refused: the shared
-    /// data property is deleted and everything already queued on this connection is dropped, so a
-    /// late `SelectionNotify` for this window cannot be taken for the next request's answer. The
-    /// drain is non-blocking; events still in flight reach the next request's own wait instead.
-    fn discard_stale_answer(&self) -> Result<(), String> {
+    /// Clears the request's data property before it is requested: an answer left there by an earlier
+    /// request in the same slot is deleted, and everything already queued on this connection is
+    /// dropped. The drain is non-blocking; events still in flight are filtered by property instead.
+    fn discard_stale_answer(&self, property: Atom) -> Result<(), String> {
         self.conn
-            .delete_property(self.window, self.data)
+            .delete_property(self.window, property)
             .map_err(err)?;
-        while self.conn.poll_for_event().map_err(err)?.is_some() {}
+        while let Some(event) = self.conn.poll_for_event().map_err(err)? {
+            self.account_late_answer(&event);
+        }
         Ok(())
     }
 
-    /// Deletes the data property, so an owner waiting for its deletion (ICCCM INCR) is released.
-    fn release(&self) -> Result<(), String> {
+    /// Accounts for a `SelectionNotify` on this window that no current request is waiting for. It is
+    /// a late answer to a timed-out request, so it consumes the owed answer for its target. Every
+    /// current request's answer is received by `read_selection`, so nothing else reaches here.
+    fn account_late_answer(&self, event: &Event) {
+        if let Event::SelectionNotify(n) = event
+            && n.requestor == self.window
+        {
+            self.stale.borrow_mut().consume(n.target, Instant::now());
+        }
+    }
+
+    /// Deletes `property`, so an owner waiting for its deletion (ICCCM INCR) is released.
+    fn release(&self, property: Atom) -> Result<(), String> {
         self.conn
-            .delete_property(self.window, self.data)
+            .delete_property(self.window, property)
             .map_err(err)?;
         self.conn.flush().map_err(err)
     }
 
-    /// Reads and deletes the data property. Asks for at most `units` 32-bit units; the caller refuses a
+    /// Reads and deletes `property`. Asks for at most `units` 32-bit units; the caller refuses a
     /// reply whose `bytes_after` is nonzero, because that value is larger than the cap.
     fn take_property(
         &self,
+        property: Atom,
         ty: impl Into<Atom>,
         units: u32,
     ) -> Result<x11rb::protocol::xproto::GetPropertyReply, String> {
         self.conn
-            .get_property(true, self.window, self.data, ty, 0, units)
+            .get_property(true, self.window, property, ty, 0, units)
             .map_err(err)?
             .reply()
             .map_err(err)
@@ -667,5 +757,61 @@ mod tests {
     #[test]
     fn connect_to_missing_display_is_an_error() {
         assert!(Clipboard::connect_display(Some(":no-such-display-999")).is_err());
+    }
+
+    #[test]
+    fn late_answer_is_dropped_only_for_a_recorded_target() {
+        let base = Instant::now();
+        let mut stale = StaleAnswers::default();
+        assert!(!stale.consume(1, base), "nothing timed out yet");
+        stale.record(1, base);
+        assert!(
+            !stale.consume(2, base),
+            "another target is not owed this answer"
+        );
+        assert!(
+            stale.consume(1, base),
+            "the timed-out target's late answer is consumed"
+        );
+        assert!(
+            !stale.consume(1, base),
+            "one late answer per timed-out request"
+        );
+    }
+
+    #[test]
+    fn each_timed_out_request_owes_one_late_answer() {
+        let base = Instant::now();
+        let mut stale = StaleAnswers::default();
+        stale.record(1, base);
+        stale.record(1, base + Duration::from_millis(100));
+        assert!(stale.consume(1, base + Duration::from_millis(200)));
+        assert!(stale.consume(1, base + Duration::from_millis(200)));
+        assert!(!stale.consume(1, base + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn pending_answer_expires_after_the_ttl() {
+        let base = Instant::now();
+        let mut stale = StaleAnswers::default();
+        stale.record(1, base);
+        let just_before = base + STALE_ANSWER_TTL - Duration::from_millis(1);
+        let at_ttl = base + STALE_ANSWER_TTL;
+        assert!(
+            stale.consume(1, just_before),
+            "still owed just before the ttl"
+        );
+        stale.record(1, base);
+        assert!(!stale.consume(1, at_ttl), "no longer owed at the ttl");
+    }
+
+    #[test]
+    fn expired_entries_are_pruned_when_recording() {
+        let base = Instant::now();
+        let mut stale = StaleAnswers::default();
+        stale.record(1, base);
+        stale.record(2, base + STALE_ANSWER_TTL);
+        assert_eq!(stale.pending.len(), 1, "the entry past the ttl is dropped");
+        assert_eq!(stale.pending[0].0, 2);
     }
 }
