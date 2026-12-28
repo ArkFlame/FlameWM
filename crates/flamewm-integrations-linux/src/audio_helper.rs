@@ -1021,7 +1021,14 @@ mod tests {
         let (seen, helper) = recorder();
         helper.request_snapshot().expect("queue first request");
         let pid = wait_for_spawn_and_exit(&helper);
-        assert_eq!(lock(&seen).len(), 1);
+        // The exit publishes Unavailable after the snapshot. `child_pid()` turns `None` before that
+        // publish, so wait for it rather than sampling the list once.
+        wait_for(|| lock(&seen).len() >= 2);
+        {
+            let seen = lock(&seen);
+            assert_eq!(seen[0].availability, ServiceAvailability::Available);
+            assert_eq!(seen[1].availability, ServiceAvailability::Unavailable);
+        }
         // `child_pid()` turns `None` when the session is taken, a kill+wait before the reap, so
         // wait for the real condition (the pid gone) instead of sampling /proc once.
         wait_for(|| !Path::new(&format!("/proc/{pid}")).exists());
@@ -1061,9 +1068,13 @@ mod tests {
         wait_for(|| helper.child_pid().is_some());
         let second = helper.child_pid().expect("respawned child");
         assert_ne!(first, second);
-        // The respawned helper reports the same snapshot as the first, so it is dropped as a repeat
-        // and only the first delivery reaches the consumer.
-        assert_eq!(lock(&seen).len(), 1);
+        // The exit publishes Unavailable, then the respawned helper's snapshot is delivered. The
+        // helper exits again after its own snapshot, so only the prefix is fixed.
+        wait_for(|| lock(&seen).len() >= 3);
+        let seen = lock(&seen);
+        assert_eq!(seen[0].availability, ServiceAvailability::Available);
+        assert_eq!(seen[1].availability, ServiceAvailability::Unavailable);
+        assert_eq!(seen[2].availability, ServiceAvailability::Available);
     }
 
     #[test]
@@ -1314,13 +1325,28 @@ mod tests {
     // REGRESSION: a clean exit with the owner gone (Drop) must not respawn.
     #[test]
     fn clean_exit_during_shutdown_does_not_respawn() {
-        let (_seen, helper) = recorder();
+        let helper = AudioHelper::new(
+            PathBuf::from("/bin/sh"),
+            vec!["-c".to_owned(), "sleep 30".to_owned()],
+            Box::new(|_| {}),
+        )
+        .expect("writer thread starts");
         let core = Arc::clone(&helper.core);
         helper.request_snapshot().expect("queue first request");
-        wait_for_spawn_and_exit(&helper);
-        lock(&core.process).shutdown = true;
-        wait_for(|| !lock(&core.process).reaping);
-        assert!(lock(&core.process).session.is_none());
+        wait_for(|| helper.child_pid().is_some());
+        // Shutdown is set while the helper is still alive and before the exit is seen, so the reader
+        // must take the shutdown branch. Killing under the same lock keeps the order deterministic.
+        {
+            let mut process = lock(&core.process);
+            process.shutdown = true;
+            if let Some(session) = process.session.as_mut() {
+                kill_helper_tree(&mut session.child);
+            }
+        }
+        wait_for(|| {
+            let process = lock(&core.process);
+            process.session.is_none() && !process.reaping
+        });
         assert!(lock(&core.process).retry_at.is_none());
     }
 
