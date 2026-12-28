@@ -162,8 +162,6 @@ pub fn record_elapsed(label: &'static str, elapsed: std::time::Duration) {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Snapshot {
-    #[allow(dead_code)]
-    pub(crate) idx: usize,
     pub(crate) label: &'static str,
     pub(crate) calls: u64,
     pub(crate) total_wall: u64,
@@ -202,7 +200,7 @@ impl Snapshot {
 /// registrations. Memory peaks are owned by `memory_stats.rs` and untouched.
 pub(crate) fn snapshot_and_reset() -> Vec<Snapshot> {
     let mut out = Vec::new();
-    for (i, slot) in SLOTS.iter().enumerate() {
+    for slot in &SLOTS {
         let Some(label) = crate::read_label(&slot.label) else {
             continue;
         };
@@ -226,7 +224,6 @@ pub(crate) fn snapshot_and_reset() -> Vec<Snapshot> {
             hist[j] = bucket.swap(0, Ordering::Relaxed);
         }
         out.push(Snapshot {
-            idx: i,
             label,
             calls,
             total_wall: slot.total_wall.swap(0, Ordering::Relaxed),
@@ -246,7 +243,7 @@ pub(crate) fn snapshot_and_reset() -> Vec<Snapshot> {
 #[cfg(test)]
 pub(crate) fn peek() -> Vec<Snapshot> {
     let mut out = Vec::new();
-    for (i, slot) in SLOTS.iter().enumerate() {
+    for slot in &SLOTS {
         if let Some(label) = crate::read_label(&slot.label) {
             let calls = slot.calls.load(Ordering::Relaxed);
             if calls == 0 {
@@ -257,7 +254,6 @@ pub(crate) fn peek() -> Vec<Snapshot> {
                 hist[j] = bucket.load(Ordering::Relaxed);
             }
             out.push(Snapshot {
-                idx: i,
                 label,
                 calls,
                 total_wall: slot.total_wall.load(Ordering::Relaxed),

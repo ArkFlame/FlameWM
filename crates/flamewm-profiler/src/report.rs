@@ -257,12 +257,14 @@ fn append_to_profile_dir(text: &str) {
 }
 
 /// Appends `text` unless the file already holds `cap` bytes or more. Returns whether it was written.
+/// `O_NOFOLLOW`: a symlink planted at the log name fails the open instead of being appended through.
 fn append_capped(path: &std::path::Path, text: &str, cap: u64) -> std::io::Result<bool> {
     use std::io::Write as _;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)?;
     if file.metadata()?.len() >= cap {
         return Ok(false);
@@ -273,7 +275,8 @@ fn append_capped(path: &std::path::Path, text: &str, cap: u64) -> std::io::Resul
 
 /// Truncate the per-process profile log once per process generation.
 /// Only the winning `init_process` call truncates; a fresh process
-/// (restart) is a new generation and truncates again.
+/// (restart) is a new generation and truncates again. `O_NOFOLLOW` keeps a planted symlink from
+/// truncating its target (the profile dir may be shared, such as `/tmp`).
 fn truncate_profile_log_once(name: &str) {
     let Some(dir) = std::env::var_os("FLAMEWM_PROFILE_DIR").filter(|d| !d.is_empty()) else {
         return;
@@ -288,6 +291,7 @@ fn truncate_profile_log_once(name: &str) {
         .truncate(true)
         .write(true)
         .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path);
 }
 
@@ -307,6 +311,21 @@ mod tests {
         // The file now holds 16 bytes, which is at the cap: the next report is dropped, not written.
         assert!(!append_capped(&path, "NEVER", 16).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "0123456789abcdef");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn append_refuses_a_symlinked_profile_log() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-profile-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        std::fs::write(&target, "").unwrap();
+        let link = dir.join("wm.profile.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(append_capped(&link, "NEVER", 1024).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
         let _ = std::fs::remove_dir_all(dir);
     }
 

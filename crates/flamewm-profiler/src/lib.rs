@@ -18,7 +18,7 @@ pub(crate) use instruments::take_phase_summaries;
 pub use instruments::{CounterPoint, ProfilePoint, SpanGuard, record_phase, start};
 pub use memory_stats::{MemoryGauge, SmapsSummary, parse_smaps_text};
 pub use present_interval::record_present;
-pub use process::{cpu_percent, process_pss_kb, smaps_rollup_kb, vmrss_fallback_kb};
+pub use process::{cpu_percent, smaps_rollup_kb, vmrss_fallback_kb};
 pub use report::report_window;
 pub use span::record_elapsed;
 pub use stats::{SpanAgg, by_highest_count, by_highest_total, by_slowest_single};

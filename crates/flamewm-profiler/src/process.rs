@@ -13,12 +13,6 @@ pub fn smaps_rollup_kb() -> Option<SmapsSummary> {
     Some(parse_smaps_text(&text))
 }
 
-/// Return current process PSS in KiB, if readable.
-#[must_use]
-pub fn process_pss_kb() -> Option<u64> {
-    smaps_rollup_kb().map(|s| s.pss_kb)
-}
-
 /// `VmRSS` fallback (KiB) from `/proc/self/status` when smaps is unreadable.
 #[must_use]
 pub fn vmrss_fallback_kb() -> Option<u64> {
