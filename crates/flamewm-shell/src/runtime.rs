@@ -1095,7 +1095,6 @@ fn retained_source_by_id(
 ) -> Option<flamewm_api::Rect> {
     runtime
         .node_device_rect_by_id(panel, source_id)
-        .ok()
         // Reject a zero-area node before conversion: `device_rect_to_logical` guarantees a
         // positive size, so a filter after the conversion could never reject.
         .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
