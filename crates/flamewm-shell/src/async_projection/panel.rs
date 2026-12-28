@@ -328,7 +328,7 @@ pub(super) fn project_panel_geometry(
     let slot_count = flamewm_shell_core::task_slot_count_on_output_and_workspace(
         &snapshot.panels,
         &snapshot.windows,
-        view.panel.map(|panel| &panel.output),
+        crate::settings_projection::task_listing_output(view.panel.map(|panel| &panel.output)),
         snapshot
             .workspaces
             .as_ref()

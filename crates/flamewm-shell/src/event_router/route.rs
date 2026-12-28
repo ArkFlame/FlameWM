@@ -264,17 +264,10 @@ impl ShellLoop {
                     // A pasted newline or Tab must not reach the secret submitted to the helper; drop
                     // control characters and keep the rest, like the polkit password field.
                     value if !value.is_empty() => {
-                        // Bounded so a huge paste or a held key cannot grow the buffer, and the
-                        // per-event mask rebuild, without limit (WPA needs at most 64).
-                        const MAX_SECRET_CHARS: usize = 1024;
-                        let room =
-                            MAX_SECRET_CHARS.saturating_sub(self.network_secret.chars().count());
-                        let mut clean: String = value
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .take(room)
-                            .collect();
-                        self.network_secret.push_str(&clean);
+                        // The byte cap in `push_within_limit` keeps a huge paste or a held key
+                        // from growing the buffer, and the per-event mask rebuild, without limit.
+                        let mut clean: String = value.chars().filter(|c| !c.is_control()).collect();
+                        self.network_secret.push_within_limit(&clean);
                         flamewm_api::system::wipe_secret_string(&mut clean);
                     }
                     _ => {}
@@ -525,6 +518,7 @@ impl ShellLoop {
             if self.refuse_popup_on_inconsistent_geometry().is_some() {
                 return Ok(());
             }
+            self.forget_closed_context_menu(runtime)?;
             self.start_open = true;
             self.start_selection.reset();
             self.start_scroll = 0;

@@ -164,6 +164,8 @@ impl ShellSurfaces {
         // (grab release, unmap, backdrop clear, backbuffer release, live composition forget).
         // `close_surface` skipped that cleanup: the closed Start frame stayed in the backbuffer and
         // the live composition and showed as a ghost, and popups kept their blur backdrop.
+        // Attempt every surface: one failed hide must not leave the others open.
+        let mut first_error = None;
         for surface in [
             self.start,
             self.start_flyout,
@@ -171,7 +173,14 @@ impl ShellSurfaces {
             self.media,
             self.usage,
         ] {
-            runtime.hide(surface).map_err(ui_error)?;
+            if let Err(error) = runtime.hide(surface) {
+                first_error.get_or_insert_with(|| ui_error(error));
+            }
+        }
+        // A surface whose hide failed may still be mapped. Keep the markers so the next close
+        // retries it, instead of forgetting it.
+        if let Some(error) = first_error {
+            return Err(error);
         }
         self.transient = None;
         self.transient_output = None;
@@ -194,8 +203,15 @@ impl ShellSurfaces {
     pub fn close_context_menu(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
         crate::input_trace::trace!("menu close transient={:?}", self.transient);
         runtime.hide(self.task_menu).map_err(ui_error)?;
-        self.transient = None;
-        self.transient_output = None;
+        // A StartApp menu opens over a Start that stays mapped, and its open overwrote the
+        // StartGroup marker. While Start is still open (`start_rect` is set only then), restore
+        // that marker so the next Start toggle closes Start instead of reopening it.
+        if self.transient == Some(Transient::ContextMenu) && self.start_rect.is_some() {
+            self.transient = Some(Transient::StartGroup);
+        } else {
+            self.transient = None;
+            self.transient_output = None;
+        }
         Ok(())
     }
 

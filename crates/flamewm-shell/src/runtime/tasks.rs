@@ -18,7 +18,7 @@ impl ShellRuntime {
             &self.snapshot.panels,
             &self.snapshot.windows,
             &self.snapshot.applications,
-            Some(output),
+            crate::settings_projection::task_listing_output(Some(output)),
             self.snapshot
                 .workspaces
                 .as_ref()
@@ -34,7 +34,7 @@ impl ShellRuntime {
         flamewm_shell_core::task_slot_count_on_output_and_workspace(
             &self.snapshot.panels,
             &self.snapshot.windows,
-            Some(output),
+            crate::settings_projection::task_listing_output(Some(output)),
             self.snapshot
                 .workspaces
                 .as_ref()

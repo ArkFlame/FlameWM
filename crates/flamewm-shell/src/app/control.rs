@@ -101,6 +101,23 @@ impl ShellLoop {
         Ok(())
     }
 
+    /// The surface layer closes an open context menu whenever it opens Start or a status popup,
+    /// but `context_menu` is app state and outlives that close. Drop it with the menu, or its
+    /// hidden rows keep taking the arrow and Enter keys that belong to the newly opened popup.
+    pub(crate) fn forget_closed_context_menu(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), UiBackendError> {
+        if self.context_menu.is_none() {
+            return Ok(());
+        }
+        // `set_overflow_expanded` reads `context_menu`, so it must run before the state is cleared.
+        self.set_overflow_expanded(runtime, false)?;
+        self.context_menu = None;
+        self.overflow_row = None;
+        Ok(())
+    }
+
     pub(super) fn clear_transient_state(&mut self) {
         clear_transient_state_fields(
             &mut self.start_open,
@@ -334,6 +351,9 @@ impl ShellLoop {
                             // Reopening the menu clears any stale launch error.
                             self.start_error = None;
                             self.active_start_launch = None;
+                            // Opening Start closes an open context menu (a StartApp menu layered
+                            // over Start, for one) on the surface layer; drop its app state too.
+                            self.forget_closed_context_menu(runtime)?;
                             // A real open re-applies the configured initial view here,
                             // before projection. `open_start_surface` deliberately does
                             // not reset it: an explicit rail category selection keeps the
@@ -500,6 +520,8 @@ impl ShellLoop {
                             );
                         }
                     }
+                    // Opening a status popup closes an open context menu on the surface layer too.
+                    self.forget_closed_context_menu(runtime)?;
                     match self
                         .surfaces
                         .open_status_for_output(runtime, &name, &target.output)

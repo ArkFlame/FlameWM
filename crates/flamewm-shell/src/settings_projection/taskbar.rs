@@ -25,6 +25,30 @@ static USAGE_WIDGET_VISIBLE: std::sync::atomic::AtomicBool =
 static NOTIFICATIONS_PRESENT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Latest `taskbarTasksAllScreens` value, stored by [`taskbar_items`] on every resolve.
+/// Off (the default) keeps each panel listing only the windows on its own output.
+static TASKS_ALL_SCREENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the taskbar lists windows from every output.
+#[must_use]
+pub fn tasks_all_screens() -> bool {
+    TASKS_ALL_SCREENS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Output filter of the task list on a panel showing `panel_output`. `None` lists the windows
+/// of every output (all-screens on); otherwise only the panel's own output. Every task-list
+/// reader (projection, slot count, slot windows, click target) goes through this one rule.
+#[must_use]
+pub fn task_listing_output(
+    panel_output: Option<&flamewm_api::OutputId>,
+) -> Option<&flamewm_api::OutputId> {
+    if tasks_all_screens() {
+        None
+    } else {
+        panel_output
+    }
+}
+
 pub fn set_notifications_present(present: bool) -> bool {
     NOTIFICATIONS_PRESENT.swap(present, std::sync::atomic::Ordering::Relaxed) != present
 }
@@ -66,12 +90,17 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
     let defaults = TaskbarItems::default();
     let usage = USAGE_WIDGET_VISIBLE.load(std::sync::atomic::Ordering::Relaxed);
     let Some(snapshot) = snapshot else {
+        TASKS_ALL_SCREENS.store(false, std::sync::atomic::Ordering::Relaxed);
         return TaskbarItems {
             usage: false,
             notifications_present: NOTIFICATIONS_PRESENT.load(std::sync::atomic::Ordering::Relaxed),
             ..defaults
         };
     };
+    TASKS_ALL_SCREENS.store(
+        bool_setting(snapshot, "taskbarTasksAllScreens", false),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let visible =
         |indicator: &str| crate::taskbar::status::indicator_visible(&snapshot.values, indicator);
     TaskbarItems {

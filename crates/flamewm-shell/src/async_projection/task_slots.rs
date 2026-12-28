@@ -124,6 +124,8 @@ pub(crate) struct TaskCellsKey {
     pinned_apps: Vec<flamewm_api::DesktopAppId>,
     progress: Vec<TaskProgressEntry>,
     pressed_slot: Option<usize>,
+    /// The all-screens listing flag: flipping it changes which windows each panel lists.
+    all_screens: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -181,6 +183,7 @@ impl TaskCellsKey {
         pressed_slot: Option<usize>,
     ) -> bool {
         self.pressed_slot == pressed_slot
+            && self.all_screens == crate::settings_projection::tasks_all_screens()
             && self.tasks == snapshot.panels.tasks
             && self.pinned_apps == snapshot.panels.pinned_apps
             && self.progress == progress
@@ -203,6 +206,7 @@ impl TaskCellsKey {
             pinned_apps: snapshot.panels.pinned_apps.clone(),
             progress: progress.to_vec(),
             pressed_slot,
+            all_screens: crate::settings_projection::tasks_all_screens(),
         }
     }
 }
@@ -318,6 +322,34 @@ fn window_index(windows: &[WindowSnapshot], changed: bool) -> HashMap<WindowRef,
         .collect()
 }
 
+/// Whether a listed task's window sits on an output other than the panel's. Only an all-screens
+/// listing contains such a row.
+fn on_other_output(
+    window: Option<WindowRef>,
+    windows: &[WindowSnapshot],
+    panel_output: Option<&OutputId>,
+) -> bool {
+    let (Some(window), Some(panel_output)) = (window, panel_output) else {
+        return false;
+    };
+    windows
+        .iter()
+        .find(|item| item.reference == window)
+        .is_some_and(|item| &item.output != panel_output)
+}
+
+/// Row marker of one listed task. Unresponsive and attention win; an unfocused task and a task
+/// on another output take the idle line, the existing marker token.
+fn task_row_line(state: &TaskVisualState, other_screen: bool) -> Option<UiColor> {
+    if state.unresponsive {
+        Some(crate::projection::TASK_NOT_RESPONDING)
+    } else if state.attention {
+        Some(crate::projection::TASK_ATTENTION)
+    } else {
+        (other_screen || !state.focused).then_some(TASK_LINE_IDLE)
+    }
+}
+
 /// Which retained `TaskContent` inputs moved since the last sync.
 #[derive(Clone, Copy)]
 struct ContentDelta {
@@ -336,7 +368,8 @@ impl TaskContent {
     /// Compares the snapshot with the retained inputs without touching them.
     fn delta(&self, view: PanelView<'_>) -> ContentDelta {
         let snapshot = view.snapshot;
-        let output = view.panel.map(|panel| &panel.output);
+        let output =
+            crate::settings_projection::task_listing_output(view.panel.map(|panel| &panel.output));
         let workspace = snapshot
             .workspaces
             .as_ref()
@@ -361,7 +394,8 @@ impl TaskContent {
         resolved: &mut Vec<ResolvedTaskIcon>,
     ) {
         let snapshot = view.snapshot;
-        let output = view.panel.map(|panel| &panel.output);
+        let panel_output = view.panel.map(|panel| &panel.output);
+        let output = crate::settings_projection::task_listing_output(panel_output);
         let workspace = snapshot
             .workspaces
             .as_ref()
@@ -433,18 +467,13 @@ impl TaskContent {
                 output,
                 workspace,
             ) {
+                let other_screen = on_other_output(state.window, &snapshot.windows, panel_output);
                 let row = TaskRow {
                     label: task_label_from_index(&app_names, &state).to_owned(),
                     icon: task_icon_name(resolved, &state, &snapshot.applications),
                     running: state.running,
                     focused: state.focused,
-                    line: if state.unresponsive {
-                        Some(crate::projection::TASK_NOT_RESPONDING)
-                    } else if state.attention {
-                        Some(crate::projection::TASK_ATTENTION)
-                    } else {
-                        (!state.focused).then_some(TASK_LINE_IDLE)
-                    },
+                    line: task_row_line(&state, other_screen),
                     id: state.id,
                 };
                 if !dropped.iter().any(|old| **old == row) {
@@ -1389,5 +1418,73 @@ mod tests {
         let key = TaskCellsKey::capture(&snapshot, &[], None);
         snapshot.windows = vec![after];
         assert!(!key.matches(&snapshot, &[], None));
+    }
+
+    #[test]
+    fn all_screens_listing_adds_other_output_window_with_marker() {
+        use flamewm_api::panels::{PanelsSnapshot, TaskEntry, TaskEntryKind};
+        use flamewm_api::window::{WindowSnapshot, WindowState};
+        use flamewm_api::{DesktopAppId, OutputId, Rect, TaskEntryId, WindowRef, WorkspaceRef};
+        let window = WindowRef::new(2, 1);
+        let windows = vec![WindowSnapshot {
+            reference: window,
+            title: String::new(),
+            app_id: DesktopAppId::new("term"),
+            outer_geometry: Rect::new(0, 0, 10, 10),
+            restore_geometry: Rect::new(0, 0, 10, 10),
+            state: WindowState::Normal,
+            sticky: false,
+            focused: false,
+            workspace: WorkspaceRef {
+                index: 0,
+                revision: 1,
+            },
+            output: OutputId::new("B"),
+            state_generation: 1,
+            unresponsive: false,
+            skip_taskbar: false,
+            attention: false,
+        }];
+        let panels = PanelsSnapshot {
+            revision: 1,
+            panels: Vec::new(),
+            tasks: vec![TaskEntry {
+                id: TaskEntryId::window(window),
+                app_id: DesktopAppId::new("term"),
+                kind: TaskEntryKind::Window { window },
+                order_index: 0,
+            }],
+            pinned_apps: Vec::new(),
+        };
+        let panel_a = OutputId::new("A");
+        // Flag off: panel A's listing filters to its own output, so the window on B is absent.
+        let off = flamewm_shell_core::task_visual_states_on_output_and_workspace(
+            &panels,
+            &windows,
+            &[],
+            Some(&panel_a),
+            None,
+        );
+        assert!(off.is_empty());
+        // Flag on: the listing has no output filter, so the window appears on panel A.
+        let mut on = flamewm_shell_core::task_visual_states_on_output_and_workspace(
+            &panels,
+            &windows,
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(on.len(), 1);
+        assert!(on_other_output(on[0].window, &windows, Some(&panel_a)));
+        assert!(!on_other_output(
+            on[0].window,
+            &windows,
+            Some(&OutputId::new("B"))
+        ));
+        assert_eq!(task_row_line(&on[0], true), Some(TASK_LINE_IDLE));
+        // A focused row on another output keeps the focus flag and still takes the marker.
+        on[0].focused = true;
+        assert_eq!(task_row_line(&on[0], true), Some(TASK_LINE_IDLE));
+        assert_eq!(task_row_line(&on[0], false), None);
     }
 }

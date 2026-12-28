@@ -375,7 +375,7 @@ impl ShellLoop {
                 let slots = flamewm_shell_core::task_slot_windows_on_output_and_workspace(
                     &snapshot.panels,
                     &snapshot.windows,
-                    Some(output),
+                    crate::settings_projection::task_listing_output(Some(output)),
                     workspace,
                 );
                 (output.clone(), slots)

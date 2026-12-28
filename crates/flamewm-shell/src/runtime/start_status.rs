@@ -30,8 +30,17 @@ impl ShellSurfaces {
         if start_toggle_animates(self.start_motion) {
             // Opening Start replaces these at once: `hide` would slide them out and keep their
             // pointer grab while Start opens, so they close through `hide_now`.
+            // Attempt every popup so one failed unmap does not skip the rest.
+            let mut first_error = None;
             for surface in [self.task_menu, self.media, self.usage] {
-                runtime.hide_now(surface).map_err(ui_error)?;
+                if let Err(error) = runtime.hide_now(surface) {
+                    first_error.get_or_insert_with(|| ui_error(error));
+                }
+            }
+            // A popup whose unmap failed may still be mapped. Keep its marker so a retry or the
+            // next close reaches it, and do not open Start over it.
+            if let Some(error) = first_error {
+                return Err(error);
             }
             // Those popups are unmapped now. Clear their marker so a Start open that is refused
             // below does not leave `transient` naming a hidden surface.

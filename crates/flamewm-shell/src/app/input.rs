@@ -27,6 +27,18 @@ impl ShellLoop {
         let Some(requests) = self.shell.task_click_requests_for_target(&target) else {
             return Ok(());
         };
+        // An all-screens row for a window on another output shows that output's panel.
+        let window_output = target.window.and_then(|window| {
+            self.shell
+                .snapshot()
+                .windows
+                .iter()
+                .find(|item| item.reference == window)
+                .map(|item| item.output.clone())
+        });
+        if let Some(output) = window_output {
+            self.shell.select_panel_output(output);
+        }
         for request in requests {
             self.submit(request);
         }
