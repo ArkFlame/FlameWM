@@ -1,18 +1,26 @@
 //! Pure auto-tiling layouts.
 //!
 //! Every function maps a work area and a window count to a list of [`Rect`] tiles; no server,
-//! display, or backend state is read or mutated. Tiles are emitted in window order (index `i`
-//! of the input corresponds to tile `i` of the result for non-degenerate inputs).
+//! display, or backend state is read or mutated. Tiles are emitted in window order: the result
+//! always has exactly `n` entries (for `n > 0`), and index `i` is the tile of window `i`. A slot
+//! too thin for the gap keeps its un-inset rect instead of being dropped, so no later window
+//! shifts onto another window's tile. A slot with no area at all stays zero-sized; callers check
+//! [`Rect::is_valid`] before placing a window.
 //!
 //! With `gap == 0` the tiles form an exact partition of `work_area`: they never overlap and their
 //! combined area equals the work area. With `gap > 0` the same partition is inset so that every
 //! shared edge is separated by exactly `gap` pixels and the outer edge is inset by `gap` as well
-//! (the same convention as [`crate::apply_window_margin`]). Degenerate slots thinner than the gap
-//! are dropped rather than producing invalid rectangles.
+//! (the same convention as [`crate::apply_window_margin`]).
 
 use flamewm_api::Rect;
 
 use crate::inset_tile;
+
+/// Insets one slot by `gap`. A slot too thin for the gap keeps its un-inset rect, so every slot
+/// still yields a tile and the caller's window order never shifts.
+fn inset_slot(slot: Rect, work_area: Rect, gap: i32) -> Rect {
+    inset_tile(slot, work_area, gap).unwrap_or(slot)
+}
 
 /// Split `rect` into `count` horizontal bands (stacked top to bottom) with exact integer
 /// coverage: remainder pixels are given to the first rows.
@@ -76,7 +84,13 @@ pub fn master_stack(
     }
     let masters = master_count.min(n);
     let stack = n - masters;
-    let factor = master_factor.clamp(0.0, 1.0);
+    // `f32::clamp` passes NaN through and a NaN cast to `i32` is 0, which would collapse the
+    // master column, so a NaN factor takes the default instead.
+    let factor = if master_factor.is_nan() {
+        DEFAULT_MASTER_FACTOR
+    } else {
+        master_factor.clamp(0.0, 1.0)
+    };
     let master_w = if stack == 0 {
         work_area.width
     } else if masters == 0 {
@@ -103,7 +117,7 @@ pub fn master_stack(
     }
     tiles
         .into_iter()
-        .filter_map(|tile| inset_tile(tile, work_area, gap))
+        .map(|tile| inset_slot(tile, work_area, gap))
         .collect()
 }
 
@@ -125,7 +139,7 @@ pub fn columns(work_area: Rect, n: usize, column_count: usize, gap: i32) -> Vec<
     }
     tiles
         .into_iter()
-        .filter_map(|tile| inset_tile(tile, work_area, gap))
+        .map(|tile| inset_slot(tile, work_area, gap))
         .collect()
 }
 
@@ -137,10 +151,8 @@ pub fn monocle(work_area: Rect, n: usize, gap: i32) -> Vec<Rect> {
     if n == 0 || !work_area.is_valid() {
         return Vec::new();
     }
-    match inset_tile(work_area, work_area, gap) {
-        Some(full) => vec![full; n],
-        None => Vec::new(),
-    }
+    let full = inset_slot(work_area, work_area, gap);
+    vec![full; n]
 }
 
 /// Dwindle layout: a deterministic binary-space spiral. Starting from the whole work area, each
@@ -152,7 +164,12 @@ pub fn dwindle(work_area: Rect, n: usize, split_ratio: f32, gap: i32) -> Vec<Rec
     if n == 0 || !work_area.is_valid() {
         return Vec::new();
     }
-    let ratio = split_ratio.clamp(0.05, 0.95);
+    // NaN would survive `clamp` and cast to a zero-width first tile, so it takes the default.
+    let ratio = if split_ratio.is_nan() {
+        DEFAULT_DWINDLE_RATIO
+    } else {
+        split_ratio.clamp(0.05, 0.95)
+    };
     let mut tiles = Vec::with_capacity(n);
     let mut current = work_area;
     let mut vertical = true;
@@ -187,7 +204,7 @@ pub fn dwindle(work_area: Rect, n: usize, split_ratio: f32, gap: i32) -> Vec<Rec
     tiles.push(current);
     tiles
         .into_iter()
-        .filter_map(|tile| inset_tile(tile, work_area, gap))
+        .map(|tile| inset_slot(tile, work_area, gap))
         .collect()
 }
 
@@ -567,5 +584,76 @@ mod tests {
             assert_no_overlap(&tiles);
             assert_fills_area(&tiles, area);
         }
+    }
+
+    /// Every tile lies inside `area`. Zero-sized tiles are included: they must not escape either.
+    fn assert_within(rects: &[Rect], area: Rect) {
+        for r in rects {
+            assert!(
+                r.x >= area.x
+                    && r.y >= area.y
+                    && r.right() <= area.right()
+                    && r.bottom() <= area.bottom(),
+                "tile {r:?} escapes {area:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_layout_returns_one_tile_per_window_for_any_gap() {
+        // Property-style sweep: the tile count never drifts from the window count, tiles stay in
+        // the area, and the partitioning layouts never overlap, whatever the gap or the area.
+        let areas = [
+            Rect::new(0, 0, 1920, 1080),
+            Rect::new(-40, 24, 333, 101),
+            Rect::new(0, 0, 30, 30),
+        ];
+        let layouts = [
+            Layout::MasterStack,
+            Layout::Columns(1),
+            Layout::Columns(3),
+            Layout::Monocle,
+            Layout::Dwindle,
+        ];
+        for area in areas {
+            for layout in layouts {
+                for gap in [0, 1, 2, 7, 8, 40] {
+                    for n in 0..=12 {
+                        let tiles =
+                            tile(layout, area, n, gap).expect("a tiling layout places windows");
+                        assert_eq!(tiles.len(), n, "{layout:?} area={area:?} gap={gap} n={n}");
+                        assert_within(&tiles, area);
+                        if layout != Layout::Monocle {
+                            assert_no_overlap(&tiles);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_gap_keeps_each_window_on_its_own_slot() {
+        // A 10x10 area with an 8 px gap has no room for an inset tile. Each slot keeps its
+        // un-inset rect, so the window order holds and the slots still partition the area.
+        let area = Rect::new(0, 0, 10, 10);
+        assert_eq!(monocle(area, 3, 8), vec![area; 3]);
+        assert_eq!(
+            columns(area, 2, 2, 8),
+            vec![Rect::new(0, 0, 5, 10), Rect::new(5, 0, 5, 10)]
+        );
+    }
+
+    #[test]
+    fn nan_factors_fall_back_to_the_defaults() {
+        let area = Rect::new(0, 0, 1000, 600);
+        assert_eq!(
+            master_stack(area, 3, 1, f32::NAN, 0),
+            master_stack(area, 3, 1, DEFAULT_MASTER_FACTOR, 0)
+        );
+        assert_eq!(
+            dwindle(area, 3, f32::NAN, 0),
+            dwindle(area, 3, DEFAULT_DWINDLE_RATIO, 0)
+        );
     }
 }

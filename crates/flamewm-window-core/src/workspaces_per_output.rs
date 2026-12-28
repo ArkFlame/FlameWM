@@ -455,4 +455,133 @@ mod tests {
         let m = PerOutputWorkspaces::<u32, u64>::new(WorkspaceMode::Global, 999, 0);
         assert_eq!(m.workspace_count(), flamewm_api::workspace::MAX_WORKSPACES);
     }
+
+    /// Deterministic linear congruential generator: repeatable sweeps without a random crate.
+    struct Lcg(u64);
+
+    impl Lcg {
+        /// A value in `0..bound`; every caller passes a non-zero bound.
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((self.0 >> 33) as usize) % bound
+        }
+    }
+
+    /// Bookkeeping that must hold after every operation, whatever order the calls came in.
+    fn assert_consistent(m: &PerOutputWorkspaces<&'static str, u64>, live: &[&'static str]) {
+        assert_eq!(m.windows.len(), m.window_output.len());
+        assert_eq!(m.windows.len(), m.window_workspace.len());
+        for win in &m.windows {
+            let output = m
+                .window_output
+                .get(win)
+                .expect("every stacked window has an output");
+            assert!(live.contains(output), "{win} sits on removed output {output}");
+            let ws = m
+                .window_workspace
+                .get(win)
+                .copied()
+                .expect("every stacked window has a workspace");
+            assert!(ws < m.count, "{win} on workspace {ws} past the count");
+            let visible = m.windows_visible(output);
+            assert_eq!(
+                visible.contains(win),
+                ws == m.current_workspace(output),
+                "visibility of {win} on {output}"
+            );
+        }
+        if m.mode == WorkspaceMode::PerOutput {
+            for output in live {
+                for win in m.windows_visible(output) {
+                    assert_eq!(
+                        m.window_output.get(&win),
+                        Some(output),
+                        "{win} listed on {output} but owned elsewhere"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_operation_sweep_keeps_window_bookkeeping_consistent() {
+        const OUTPUTS: [&str; 3] = ["eDP-1", "HDMI-1", "DP-2"];
+        for mode in [WorkspaceMode::Global, WorkspaceMode::PerOutput] {
+            for seed in 1..=16_u64 {
+                let mut rng = Lcg(seed);
+                let mut m: PerOutputWorkspaces<&'static str, u64> =
+                    PerOutputWorkspaces::new(mode, 4, OUTPUTS[0]);
+                let mut live: Vec<&'static str> = OUTPUTS.to_vec();
+                let mut known: Vec<u64> = Vec::new();
+                let mut next_id = 1_u64;
+                for step in 0..400 {
+                    match rng.below(7) {
+                        0 => {
+                            if known.len() < 24 {
+                                let out = live[rng.below(live.len())];
+                                assert!(m.add_window(next_id, out), "step {step}");
+                                known.push(next_id);
+                                next_id += 1;
+                            }
+                        }
+                        1 => {
+                            let out = live[rng.below(live.len())];
+                            let ws = rng.below(m.workspace_count());
+                            m.switch(out, ws);
+                            assert_eq!(m.current_workspace(&out), ws, "step {step}");
+                        }
+                        2 => {
+                            if !known.is_empty() {
+                                let win = known[rng.below(known.len())];
+                                let ws = rng.below(m.workspace_count());
+                                m.move_window(win, ws);
+                                assert_eq!(m.window_workspace(&win), Some(ws), "step {step}");
+                            }
+                        }
+                        3 => {
+                            if !known.is_empty() {
+                                let win = known.swap_remove(rng.below(known.len()));
+                                assert_eq!(m.remove_window(&win), Some(win), "step {step}");
+                                assert!(!m.contains(&win), "step {step}");
+                            }
+                        }
+                        4 => {
+                            let candidate = live[rng.below(live.len())];
+                            if live.len() > 1 && candidate != *m.primary_output() {
+                                m.output_removed(&candidate);
+                                live.retain(|out| *out != candidate);
+                                for win in &known {
+                                    assert_ne!(
+                                        m.window_output(win),
+                                        Some(&candidate),
+                                        "step {step}"
+                                    );
+                                }
+                            }
+                        }
+                        5 => {
+                            let dead: Vec<&'static str> = OUTPUTS
+                                .iter()
+                                .copied()
+                                .filter(|out| !live.contains(out))
+                                .collect();
+                            if !dead.is_empty() {
+                                live.push(dead[rng.below(dead.len())]);
+                            }
+                        }
+                        _ => {
+                            // Only live outputs can become primary, so the primary is never dead.
+                            let primary = live[rng.below(live.len())];
+                            m.set_primary(primary);
+                        }
+                    }
+                    assert_eq!(m.windows.len(), known.len(), "step {step}");
+                    assert_consistent(&m, &live);
+                }
+            }
+        }
+    }
 }

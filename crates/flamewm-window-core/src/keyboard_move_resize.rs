@@ -112,10 +112,22 @@ impl KeyboardGrab {
     /// Arrows grow or shrink the right and bottom edges; the top-left corner stays put.
     fn resized(&self, dx: i32, dy: i32) -> Rect {
         let r = self.rect;
-        let max_w = (self.work.x + self.work.width - r.x).max(self.min.width);
-        let max_h = (self.work.y + self.work.height - r.y).max(self.min.height);
-        let width = (r.width + dx * RESIZE_STEP).clamp(self.min.width, max_w);
-        let height = (r.height + dy * RESIZE_STEP).clamp(self.min.height, max_h);
+        let width = resize_axis(
+            r.width,
+            dx * RESIZE_STEP,
+            r.x,
+            self.work.x,
+            self.work.width,
+            self.min.width,
+        );
+        let height = resize_axis(
+            r.height,
+            dy * RESIZE_STEP,
+            r.y,
+            self.work.y,
+            self.work.height,
+            self.min.height,
+        );
         Rect::new(r.x, r.y, width, height)
     }
 }
@@ -126,6 +138,21 @@ fn clamp_axis(pos: i32, len: i32, lo: i32, span: i32) -> i32 {
         lo
     } else {
         pos.clamp(lo, lo + span - len)
+    }
+}
+
+/// One axis of a keyboard resize. Growing stops at the work-area edge, but a window that already
+/// reaches past that edge is never shrunk by a grow key: the growth cap is never below `len`.
+/// Shrinking stops at `min`, and a window already below `min` keeps its size on shrink.
+/// A zero `delta` leaves the extent exactly as it is.
+fn resize_axis(len: i32, delta: i32, start: i32, lo: i32, span: i32, min: i32) -> i32 {
+    if delta > 0 {
+        let cap = (lo + span - start).max(len);
+        (len + delta).min(cap)
+    } else if delta < 0 {
+        (len + delta).max(min.min(len))
+    } else {
+        len
     }
 }
 
@@ -183,6 +210,25 @@ mod tests {
         let start = Rect::new(0, 0, 60, 60);
         let shrunk = rect_after(grab(Mode::Resize, start), &[Key::Left; 10]);
         assert_eq!((shrunk.width, shrunk.height), (40, 60));
+    }
+
+    #[test]
+    fn grow_past_the_work_edge_never_shrinks_the_window() {
+        // The window already reaches 120 px past the right edge of WORK (1280 wide).
+        let start = Rect::new(1000, 120, 400, 332);
+        let grown = rect_after(grab(Mode::Resize, start), &[Key::Right, Key::Right]);
+        assert_eq!(grown.width, 400, "a grow key must not shrink the window");
+        let shrunk = rect_after(grab(Mode::Resize, start), &[Key::Left]);
+        assert_eq!(shrunk.width, 390, "shrinking still works past the edge");
+    }
+
+    #[test]
+    fn untouched_axis_keeps_its_extent_even_below_minimum() {
+        // Only the width moves; the 20 px height is below MIN and must not be raised by a key that
+        // does not touch it.
+        let start = Rect::new(0, 0, 60, 20);
+        let got = rect_after(grab(Mode::Resize, start), &[Key::Right]);
+        assert_eq!((got.width, got.height), (70, 20));
     }
 
     #[test]
