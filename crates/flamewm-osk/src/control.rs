@@ -71,9 +71,25 @@ pub fn runtime_dir() -> Option<PathBuf> {
 /// Outcome of claiming the single instance.
 pub enum Claim {
     /// This process owns the keyboard. Keep `lock` open for the whole run; it is the claim.
-    Owner { lock: File, listener: UnixListener },
+    Owner {
+        lock: File,
+        listener: UnixListener,
+        socket: SocketFile,
+    },
     /// Another instance was running and has received the command.
     Forwarded,
+    /// Nothing is running and the command was `hide` or `quit`, so there is nothing to do.
+    Idle,
+}
+
+/// The control socket's file, removed when its owner exits. The owner keeps it declared after the
+/// lock, so it is removed while the claim is still held and never after a successor has bound it.
+pub struct SocketFile(PathBuf);
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Takes the instance lock. If another instance holds it, sends `command` to that instance instead.
@@ -85,6 +101,10 @@ pub fn claim(dir: &Path, command: Command) -> io::Result<Claim> {
         .open(dir.join(LOCK_NAME))?;
     match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {
+            if matches!(command, Command::Hide | Command::Quit) {
+                // Nothing is running, so do not bind a socket that would be left behind.
+                return Ok(Claim::Idle);
+            }
             let path = dir.join(SOCKET_NAME);
             // The lock proves no live instance owns it, so a socket left behind is stale.
             match std::fs::remove_file(&path) {
@@ -94,7 +114,11 @@ pub fn claim(dir: &Path, command: Command) -> io::Result<Claim> {
             }
             let listener = bind_private(dir, &path)?;
             listener.set_nonblocking(true)?;
-            Ok(Claim::Owner { lock, listener })
+            Ok(Claim::Owner {
+                lock,
+                listener,
+                socket: SocketFile(path),
+            })
         }
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             send(&dir.join(SOCKET_NAME), command)?;

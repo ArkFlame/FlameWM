@@ -26,7 +26,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
 };
 
-use crate::control::{Command, Connections, POLL_INTERVAL};
+use crate::control::{Command, Connections, POLL_INTERVAL, SocketFile};
 use crate::inject::Injector;
 use crate::stroke::{self, KEY_BACKSPACE, KEY_ENTER, KEY_LEFTSHIFT};
 use flamewm_lock::osk_paint as paint;
@@ -296,9 +296,11 @@ where
 }
 
 /// Runs the keyboard until it is told to quit or the display goes away. `lock` is the instance claim
-/// and stays open for the whole run; `listener` receives the control commands.
-pub fn run(lock: File, listener: UnixListener) -> Result<(), String> {
+/// and stays open for the whole run; `listener` receives the control commands. `socket` removes the
+/// socket file on every exit, and is dropped before the claim.
+pub fn run(lock: File, listener: UnixListener, socket: SocketFile) -> Result<(), String> {
     let _claim = lock;
+    let _socket = socket;
     let connection = Connection::connect_to_env()
         .map_err(|error| format!("cannot reach the Wayland display: {error}"))?;
     let (globals, mut queue) = registry_queue_init::<App>(&connection)

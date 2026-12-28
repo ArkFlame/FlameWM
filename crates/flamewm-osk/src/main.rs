@@ -30,12 +30,12 @@ fn run() -> Result<(), String> {
     };
     let dir = runtime_dir().ok_or("XDG_RUNTIME_DIR is not set")?;
     match claim(&dir, command).map_err(|error| format!("{}: {error}", dir.display()))? {
-        // A running keyboard received the command.
-        Claim::Forwarded => Ok(()),
-        Claim::Owner { lock, listener } => match command {
-            // Nothing is running, so there is nothing to hide or quit.
-            Command::Hide | Command::Quit => Ok(()),
-            Command::Toggle | Command::Show => app::run(lock, listener),
-        },
+        // A running keyboard received the command, or nothing is running and there is nothing to hide.
+        Claim::Forwarded | Claim::Idle => Ok(()),
+        Claim::Owner {
+            lock,
+            listener,
+            socket,
+        } => app::run(lock, listener, socket),
     }
 }
