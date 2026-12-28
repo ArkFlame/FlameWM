@@ -956,6 +956,10 @@ impl TrayHost {
                 if let Some(pixmap) = self.watcher.cached_pixmap(key) {
                     // The node already shows this exact pixmap: nothing to convert or write.
                     if paint.slots[slot] != Some(SlotPaint::Pixmap(*key)) {
+                        // A placeholder raster still in flight for this slot must not land on top.
+                        crate::async_projection::forget_target_bindings(IconTarget::TraySlot(
+                            slot as u8,
+                        ));
                         let image = slot_image(&mut slot_images[slot], pixmap, key);
                         document.image_rgba8(&icon_id, image)?;
                         paint.slots[slot] = Some(SlotPaint::Pixmap(*key));

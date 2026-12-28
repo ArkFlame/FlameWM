@@ -654,15 +654,17 @@ impl XEmbedTray {
         )
         .map_err(x11_error)?;
         conn.map_window(docked.container).map_err(x11_error)?;
+        conn.reparent_window(window, docked.container, 0, 0)
+            .map_err(x11_error)?
+            .check()
+            .map_err(x11_error)?;
+        // Redirect only now: under Wayland the compositor already redirects every child of the root,
+        // so redirecting the client before it moves into the container fails with BadAccess.
         conn.composite_redirect_window(window, Redirect::MANUAL)
             .map_err(x11_error)?
             .check()
             .map_err(x11_error)?;
         conn.damage_create(docked.damage, window, ReportLevel::NON_EMPTY)
-            .map_err(x11_error)?
-            .check()
-            .map_err(x11_error)?;
-        conn.reparent_window(window, docked.container, 0, 0)
             .map_err(x11_error)?
             .check()
             .map_err(x11_error)?;

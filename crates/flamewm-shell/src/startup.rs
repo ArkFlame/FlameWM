@@ -1848,7 +1848,7 @@ fn host_link_watch<H: 'static>(
         let watch = (l.watch)(&host);
         (l.label, flamewm_reactor::BusFdState::from(watch))
     };
-    let weak = Rc::downgrade(link);
+    let owner = Rc::clone(link);
     let live_weak = Rc::downgrade(link);
     let source_handle = handle.clone();
     handle
@@ -1861,10 +1861,7 @@ fn host_link_watch<H: 'static>(
                 let watch = (l.watch)(&host);
                 Some(flamewm_reactor::BusFdState::from(watch))
             },
-            move |_, _| match weak.upgrade() {
-                Some(link) => host_link_ready(&link, &source_handle),
-                None => flamewm_reactor::FdAction::Remove,
-            },
+            move |_, _| host_link_ready(&owner, &source_handle),
         )
         .map_err(|error| format!("register {label} source: {error}"))
 }
@@ -1903,12 +1900,10 @@ fn host_link_arm<H: 'static>(
     handle: &flamewm_reactor::ReactorHandle,
     attempt: u32,
 ) {
-    let weak = Rc::downgrade(link);
+    let owner = Rc::clone(link);
     let timer_handle = handle.clone();
     let armed = handle.register_timer(bus_retry_link_delay(attempt, false), move || {
-        if let Some(link) = weak.upgrade() {
-            host_link_retry(&link, &timer_handle, attempt);
-        }
+        host_link_retry(&owner, &timer_handle, attempt);
     });
     if let Err(error) = armed {
         let label = link.borrow().label;
@@ -2057,11 +2052,9 @@ fn host_link_start_dial<H: 'static>(
     attempt: u32,
     bus: BusKind,
 ) -> Result<(), String> {
-    let weak = Rc::downgrade(link);
+    let link = Rc::clone(link);
     start_bus_dial(handle, bus, move |loop_handle, opened| {
-        if let Some(link) = weak.upgrade() {
-            host_link_dialed(&link, loop_handle, attempt, opened);
-        }
+        host_link_dialed(&link, loop_handle, attempt, opened);
     })
 }
 
@@ -2661,5 +2654,44 @@ mod tests {
             let rgb = (u32::from(color.r) << 16) | (u32::from(color.g) << 8) | u32::from(color.b);
             assert_eq!(rgb, expected, "{id} follows the light palette");
         }
+    }
+
+    /// The reactor callback is the only owner of a host link once `attach_host` returns. A link held
+    /// weakly dropped every bus source on its first message, so the tray never answered.
+    #[test]
+    fn attached_host_stays_registered_after_attach_returns() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let host = Rc::new(RefCell::new((reader, 0_u32)));
+        let mut reactor = flamewm_reactor::Reactor::new().expect("reactor");
+        let handle = reactor.handle();
+        attach_host(
+            &handle,
+            &host,
+            "test",
+            BusKind::Session,
+            |host: &(std::os::unix::net::UnixStream, u32)| flamewm_dbus_reactor::BusWatch {
+                fd: host.0.as_raw_fd(),
+                events: flamewm_api::ports::FdEvents::READABLE,
+                generation: 1,
+            },
+            |host: &mut (std::os::unix::net::UnixStream, u32)| {
+                host.0
+                    .read_exact(&mut [0])
+                    .map_err(|error| error.to_string())?;
+                host.1 += 1;
+                Ok(())
+            },
+            None,
+        )
+        .expect("attach");
+        for _ in 0..2 {
+            writer.write_all(&[1]).expect("write");
+            reactor
+                .dispatch(Some(std::time::Duration::from_secs(1)))
+                .expect("dispatch");
+        }
+        assert_eq!(host.borrow().1, 2);
     }
 }
