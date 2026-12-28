@@ -1,5 +1,42 @@
 # Morning notes: night/self-improve
 
+## Update (HEAD 1a64332d5, pushed)
+
+**Reminder:** `/etc/environment` line 6, `FLAMEWM_XWAYLAND_SHARP=0`, causes the 125% blur on this machine. The code default is sharp. Remove the line to test the sharp path.
+
+**Landed since b7cfe6846** (6 commits; nothing built or run by us):
+- 00c5c85d6 fix(dbus): survive bus disconnects, throttle control snapshots (16 files). Covers old items 1 (D-Bus reconnect) and 2 (snapshot throttle). The throttle is the snapshot gate in flamewm-api, not explorer `progress.rs`.
+- 94fd04493 fix(wayland): cancel a drag instead of dropping it when its grab is removed (third_party/smithay, 2 files).
+- 1a64332d5 fix(build): record two missing Cargo.lock dependencies.
+- 28f51d1d8 style: rustfmt the lock surface scale helper.
+- 86ca62a6c and 712b4b937: refactor, test modules moved into their own files.
+
+**Held units and confidence** (confidence that it works, not that it compiles):
+- Clipboard history: 10 index patches, copied to `/run/media/linsaftw/SDD/flamewm-targets/night-units/parked/clip-patches/` (01 to 10). Check with `git apply --cached --check` before use. No confidence given.
+- Explorer: no confidence given.
+- Lock set: moderate.
+- Idle dim: about 75%. Default on at 5 min needs your OK.
+- Mic and Bluetooth: about 85%.
+- Hidden SSID and captive portal: about 80% compile, 60% behaviour. Never run. (Replaces the earlier 90%.)
+- XEmbed tray: no confidence given.
+- Scanout 1:1: no confidence given.
+- Mic-mute key: no confidence given.
+
+**First build commands** (in the night worktree, one at a time, record each exit code):
+1. `cargo metadata --locked >/dev/null`
+2. `cargo check -p smithay` (drag fix 94fd04493)
+3. `cargo check --locked --workspace`
+4. `cargo test -p flamewm-control-dbus -p flamewm-api -p flamewm-reactor -p flamewm-tray`
+5. `cargo test -p flamewm-dbus-reactor` (`real_bus` may need a live session bus)
+
+**Runtime checks for the D-Bus fixes** (not run yet):
+- Break the bus in a live session (restart the user bus or drop the taskbar's connection). Confirm the taskbar and tray recover without a session restart. Read the frame.
+- Make a burst of window and tray changes. Count control snapshots over one second; they should not go out on every event.
+
+COMMIT-PLAN.md is from e8b80c165 and is stale for 00c5c85d6. Re-plan before committing those groups.
+
+## Older notes (written at e8b80c165; HEAD has moved since)
+
 ## Held below 95%, build these first
 Group IDs are COMMIT-PLAN.md `G##` (refreshed at HEAD `e8b80c165`, 636 dirty entries). Re-run `git status` before staging. Commit each item alone with its untracked files, then run its test package. No cargo, git write or OpenCode was run in this refresh.
 

@@ -1,5 +1,7 @@
 # Night board
 
+Status update: HEAD 1a64332d5 (pushed). Since b7cfe6846: 00c5c85d6 (D-Bus bus-disconnect recovery and control-snapshot throttle; covers old D-Bus reconnect and snapshot throttle items), 94fd04493 (drag cancel, smithay), 1a64332d5 (Cargo.lock deps), 28f51d1d8 (rustfmt), 86ca62a6c and 712b4b937 (test module moves). None built or run.
+
 Branch night/self-improve. HEAD 5673c5495 at 2026-12-28 03:01Z when this board was written. Coders keep committing, so check `git log` before relying on it. This board replaces the one written at e10de6aa7.
 
 ## Done
@@ -28,6 +30,17 @@ Branch night/self-improve. HEAD 5673c5495 at 2026-12-28 03:01Z when this board w
 - Splits: wm-wayland state/, render-x11 app/, settings app_impl, explorer jobs, shell projection/panel.
 - Scouts: keyboard a11y, KDE features, CPU/memory.
 
+## Held units (status, confidence = works, not compiles)
+- Clipboard history: 10 index patches in /run/media/linsaftw/SDD/flamewm-targets/night-units/parked/clip-patches/. No confidence given.
+- Explorer: no confidence given.
+- Lock set: moderate.
+- Idle dim: ~75%. Default on at 5 min needs user OK.
+- Mic and Bluetooth: ~85%.
+- Hidden SSID and captive portal: ~80% compile, ~60% behaviour. Never run.
+- XEmbed tray: no confidence given.
+- Scanout 1:1: no confidence given.
+- Mic-mute key: no confidence given.
+
 ## Unit files (night-units folder)
 - 45 numbered unit headings, from the old board's count (not re-counted). Unit files carry no status lines, so "landed" is read from git log only.
 - High priority, not yet started on this branch:
@@ -44,7 +57,7 @@ Branch night/self-improve. HEAD 5673c5495 at 2026-12-28 03:01Z when this board w
 - XWayland startup check script run (needs a live session). scripts/check-xwayland-startup-logs is untracked.
 - XDND bridge between X11 and Wayland apps (not implemented; third_party smithay xwm).
 - Auto-mount failures are stderr only; surface them as a shell notification.
-- Frozen taskbar: lost D-Bus connection. Fix in progress, not on this branch yet.
+- Frozen taskbar: lost D-Bus connection. Fix landed in 00c5c85d6. Not run yet; needs a live check.
 - Quick popups blocked by a gpu-helper hung in the NVIDIA driver. Not on this branch yet.
 
 ## Risks
@@ -61,7 +74,7 @@ Branch night/self-improve. HEAD 5673c5495 at 2026-12-28 03:01Z when this board w
 - 125% scale blur: not fixed in verified code. The code default is sharp (crates/flamewm-wm-wayland/src/state/outputs.rs:740: sharp unless FLAMEWM_XWAYLAND_SHARP is exactly `0`). On this machine `/etc/environment` sets `FLAMEWM_XWAYLAND_SHARP=0` (line 6), so the sharp path is off here. Also 9f6fcd690 and 7b8256322 landed; neither is verified on a live frame.
 - Unclickable taskbar: ad1837a43 and 86f4c1d3f are on HEAD. UNPROVEN: not built, not run. Needs a live check.
 - Switcher spin: 6c4f04bf3 is on HEAD. The installed build lacks it.
-- Frozen taskbar: lost D-Bus connection (see Queued).
+- Frozen taskbar: lost D-Bus connection. Fix in 00c5c85d6 (see Queued). UNPROVEN: not built, not run.
 - Quick popups: blocked by a hung gpu-helper in the NVIDIA driver (see Queued).
 - Start menu blur, Alt+Tab, tray, titlebar folder: see MORNING.md for the frames to read.
 
