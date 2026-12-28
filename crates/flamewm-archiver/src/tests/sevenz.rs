@@ -239,6 +239,35 @@ fn selection_moves_only_the_selected_top_level_item() {
 }
 
 #[test]
+fn selection_of_a_folder_and_its_child_extracts_both_orders() {
+    for selection in [["ok", "ok/a.txt"], ["ok/a.txt", "ok"]] {
+        let dir = scratch("nested-select");
+        let listing = dir.path().join("listing.txt");
+        fs::write(&listing, LISTING).expect("listing");
+        let tool = fake_tool(
+            dir.path(),
+            &script(
+                &listing,
+                "mkdir -p \"$out/ok\"; echo hi > \"$out/ok/a.txt\"; echo b > \"$out/ok/b.txt\"",
+            ),
+        );
+        let out = dir.path().join("out");
+        let roots: Vec<PathBuf> = selection.iter().map(|name| PathBuf::from(*name)).collect();
+        sevenz::extract_with(
+            &tool,
+            &dir.path().join("x.7z"),
+            &out,
+            &roots,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap_or_else(|err| panic!("{selection:?} must extract: {err}"));
+        assert_eq!(fs::read(out.join("ok/a.txt")).expect("a.txt"), b"hi\n");
+        assert_eq!(fs::read(out.join("ok/b.txt")).expect("b.txt"), b"b\n");
+    }
+}
+
+#[test]
 fn existing_target_is_refused_before_any_move() {
     let dir = scratch("clash");
     let listing = dir.path().join("listing.txt");

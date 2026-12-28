@@ -47,24 +47,6 @@ pub fn extract(
     extract_planned(archive, dest, selection, None, None, cancel, sink)
 }
 
-/// Extracts `archive` using an already validated [`Listing`] for the planning pass.
-///
-/// When the archive still has the identity the listing was read from, the pre-scan is skipped:
-/// the archive is read once for the listing and once for the data writes, instead of three
-/// times. A changed archive falls back to the normal pre-scan, so extraction results are the
-/// same. 7z is the documented exception: its tool re-lists internally, so `listing` is only
-/// used to choose the destination by the caller.
-pub fn extract_listed(
-    archive: &Path,
-    dest: &Path,
-    selection: &[PathBuf],
-    listing: &Listing,
-    cancel: &CancelToken,
-    sink: &mut dyn FnMut(Progress),
-) -> Result<Summary> {
-    extract_planned(archive, dest, selection, None, Some(listing), cancel, sink)
-}
-
 /// Extracts `archive` like `extract`, unlocking encrypted zip entries with `password`.
 ///
 /// A selected encrypted entry without a password fails before any write. An archive with more
@@ -87,7 +69,7 @@ pub fn extract_with_password(
 /// own destination policy, and returns the directory to extract into. For zip the archive is
 /// opened and its central directory read once: planning (name validation, encrypted-selection
 /// rejection, entry and byte totals) and extraction both run on the same `ZipArchive`, and the
-/// chosen destination is returned. Every other format keeps the `list_stamped` + `extract_listed`
+/// chosen destination is returned. Every other format keeps the `list_stamped` + `extract_planned`
 /// path, so 7z still lets its tool re-list internally.
 pub fn extract_once<F>(
     archive: &Path,

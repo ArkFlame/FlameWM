@@ -1099,7 +1099,7 @@ fn stage_and_move(
             .map(|entry| entry.map(|e| PathBuf::from(e.file_name())))
             .collect::<io::Result<Vec<_>>>()?
     } else {
-        roots.to_vec()
+        covering_roots(roots)
     };
 
     // Check every target before the first move so a clash leaves the destination untouched.
@@ -1179,6 +1179,24 @@ fn stage_and_move(
         }
     }
     Ok(summary)
+}
+
+/// Selected roots with duplicates and every root that lies under another selected root removed.
+/// A selection can name a folder and one of its children. Moving the folder takes the child with
+/// it, so a child moved after its folder finds no source and the whole extraction rolls back.
+fn covering_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut unique = roots.to_vec();
+    unique.sort();
+    unique.dedup();
+    unique
+        .iter()
+        .filter(|root| {
+            !unique
+                .iter()
+                .any(|other| other != *root && root.starts_with(other))
+        })
+        .cloned()
+        .collect()
 }
 
 /// `create_dir_all` that records each directory it creates, shallowest first, so a rollback can
