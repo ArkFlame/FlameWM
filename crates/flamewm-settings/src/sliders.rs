@@ -296,18 +296,20 @@ pub(crate) fn glass_slider(action: &str) -> Option<&'static GlassSlider> {
     GLASS_SLIDERS.iter().find(|slider| slider.action == action)
 }
 
+/// Parses a native slider value. Unparsable and non-finite text share one error naming `label`.
+fn parse_track_value(text: &str, label: &str) -> Result<f64, String> {
+    match text.trim().parse::<f64>() {
+        Ok(value) if value.is_finite() => Ok(value),
+        _ => Err(format!("invalid {label} slider value '{text}'")),
+    }
+}
+
 /// Maps a native track percent (0..=100) into `minimum..=maximum`, rounded to the nearest unit.
 pub(crate) fn glass_slider_value(text: &str, slider: &GlassSlider) -> Result<i64, String> {
     if slider.minimum > slider.maximum {
         return Err(format!("invalid {} slider range", slider.key));
     }
-    let percent: f64 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid {} slider value '{text}'", slider.key))?;
-    if !percent.is_finite() {
-        return Err(format!("invalid {} slider value '{text}'", slider.key));
-    }
+    let percent = parse_track_value(text, slider.key)?;
     let span = (i128::from(slider.maximum) - i128::from(slider.minimum)) as f64;
     // Round the offset, then add it in i128. Adding to `minimum as f64` first loses the low bit
     // above 2^53, so 100% fell short of `maximum` for a narrow range at a large magnitude
@@ -368,13 +370,7 @@ pub(crate) fn integer_slider(action: &str) -> Option<&'static IntegerSlider> {
 
 /// Maps a native track percent (0..=100) onto the slider's stepped grid, snapped to the nearest step.
 pub(crate) fn integer_slider_from_text(text: &str, slider: &IntegerSlider) -> Result<i64, String> {
-    let percent: f64 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid {} slider value '{text}'", slider.key))?;
-    if !percent.is_finite() {
-        return Err(format!("invalid {} slider value '{text}'", slider.key));
-    }
+    let percent = parse_track_value(text, slider.key)?;
     let span = (slider.maximum - slider.minimum) as f64;
     let percent = if matches!(slider.unit, ValueUnit::Kelvin) {
         100.0 - percent
@@ -391,13 +387,7 @@ pub(crate) const DISPLAY_SCALE_SLIDER: &str = "slider.display-scale";
 pub(crate) const DISPLAY_SCALE_THUMB_TOP: f32 = 9.0;
 
 pub(crate) fn display_scale_from_slider(text: &str) -> Result<u16, String> {
-    let fraction: f64 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid display scale slider value '{text}'"))?;
-    if !fraction.is_finite() {
-        return Err("display scale slider requires a finite number".to_owned());
-    }
+    let fraction = parse_track_value(text, "display scale")?;
     let ticks = (fraction.clamp(0.0, 100.0) / f64::from(DISPLAY_SCALE_STEP)).round() as u16;
     Ok(DISPLAY_SCALE_MIN + ticks * DISPLAY_SCALE_STEP)
 }
@@ -407,13 +397,7 @@ pub(crate) const DISPLAY_BRIGHTNESS_SLIDER: &str = "slider.display-brightness";
 /// Maps the brightness track percent (0..=100) to an output level. The floor is the policy's, so a
 /// drag to the far left never asks for a fully black monitor.
 pub(crate) fn display_brightness_from_slider(text: &str) -> Result<u8, String> {
-    let fraction: f64 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid display brightness slider value '{text}'"))?;
-    if !fraction.is_finite() {
-        return Err("display brightness slider requires a finite number".to_owned());
-    }
+    let fraction = parse_track_value(text, "display brightness")?;
     Ok(flamewm_api::output_brightness::clamp_percent(
         fraction.clamp(0.0, 100.0).round() as u8,
     ))
@@ -432,13 +416,7 @@ pub(crate) const ANIMATION_SPEED_TRACK_TRAVEL: f64 =
 /// Maps a native slider value (track percent 0..=100) to `animationSpeed`
 /// hundredths in 25..=200, snapped to 5.
 pub(crate) fn animation_speed_from_slider(text: &str) -> Result<i64, String> {
-    let percent: f64 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid animation speed value '{text}'"))?;
-    if !percent.is_finite() {
-        return Err(format!("invalid animation speed value '{text}'"));
-    }
+    let percent = parse_track_value(text, "animation speed")?;
     let span = (ANIMATION_SPEED_MAX - ANIMATION_SPEED_MIN) as f64;
     let raw = ANIMATION_SPEED_MIN as f64 + percent.clamp(0.0, 100.0) / 100.0 * span;
     let steps = ((raw - ANIMATION_SPEED_MIN as f64) / ANIMATION_SPEED_STEP).round();
