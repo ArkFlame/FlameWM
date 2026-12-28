@@ -188,6 +188,19 @@ def choose_autostart(
     return [dex, "--autostart", "--environment", "FlameWM"] if dex else None
 
 
+def choose_polkit(
+    find: Callable[[str], str | None] = shutil.which,
+    process_active: Callable[[tuple[str, ...]], bool] = active_process,
+) -> list[str] | None:
+    """The polkit agent argv alone: it has no dependency on dex or the notifier probes."""
+    if process_active(tuple(Path(x).name for x in POLKIT_CANDIDATES)):
+        return None
+    for candidate in POLKIT_CANDIDATES:
+        if path := executable(candidate, find):
+            return [path]
+    return None
+
+
 def choose_programs(
     env: dict[str, str],
     find: Callable[[str], str | None] = shutil.which,
@@ -201,13 +214,7 @@ def choose_programs(
     if notifier_available is None:
         notifier_available = lambda: notification_activatable(session_service_roots(env))
     autostart = choose_autostart(env, find)
-    polkit = None
-    polkit_names = tuple(Path(x).name for x in POLKIT_CANDIDATES)
-    if not process_active(polkit_names):
-        for candidate in POLKIT_CANDIDATES:
-            if path := executable(candidate, find):
-                polkit = [path]
-                break
+    polkit = choose_polkit(find, process_active)
     notifier = None
     # DBus activation owns an installed notifier; explicitly spawning a second
     # copy would compete for org.freedesktop.Notifications and waste RAM.
@@ -285,6 +292,37 @@ def launch_program(role: str, argv: list[str], env: dict[str, str]) -> subproces
         return None
 
 
+def timeline(stage: str, started: float, detail: str = "") -> None:
+    """One stderr line per stage, so startup timings are read from the log, not inferred."""
+    suffix = f" {detail}" if detail else ""
+    print(f"flamewm-services: services_timeline {stage} +{(time.monotonic() - started) * 1000:.0f}ms{suffix}",
+          file=sys.stderr)
+
+
+def wait_for_handoff(env: dict[str, str], stop: threading.Event, timeout: float = 10.0) -> bool:
+    """Hold dex until the wrapper's KWallet handoff marker exists, or the budget runs out.
+
+    Only active when the wrapper sets FLAMEWM_KWALLET_HANDOFF_PENDING=1; otherwise
+    dex starts at once, so a wrapper without the marker does not stall every login.
+    """
+    if env.get("FLAMEWM_KWALLET_HANDOFF_PENDING") != "1" or not env.get("XDG_RUNTIME_DIR"):
+        return True
+    marker = Path(env["XDG_RUNTIME_DIR"]) / "flamewm-kwallet-handoff.done"
+    deadline = time.monotonic() + timeout
+    interval = 0.05
+    while not stop.is_set():
+        if marker.exists():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print(f"flamewm-services: KWallet handoff marker missing after {timeout:.0f}s; starting dex",
+                  file=sys.stderr)
+            return False
+        stop.wait(min(interval, remaining))
+        interval = min(interval * 2, 0.5)
+    return False
+
+
 def run_services(env: dict[str, str], stop: threading.Event) -> int:
     if not is_flamewm(env):
         return 0
@@ -293,35 +331,48 @@ def run_services(env: dict[str, str], stop: threading.Event) -> int:
         print("flamewm-services: companion already running; skipping", file=sys.stderr)
         return 0
     children: list[subprocess.Popen] = []
+    started = time.monotonic()
     try:
         if not wait_for_wm(env, stop):
             print("flamewm-services: WM was not ready; skipped autostart/providers", file=sys.stderr)
             return 1 if not stop.is_set() else 0
+        timeline("wm_ready", started)
         # The native session creates these before WM readiness. Import their
         # per-session XDG overlay, not a global KDE desktop identity.
         env = flamewm_autostart_environment(env)
+        # Polkit has no dependency on dex or the notifier: start its agent before
+        # dex so graphical auth prompts have an agent while dex is still running.
+        polkit = choose_polkit() if not stop.is_set() else None
+        if polkit:
+            child = launch_program("polkit", polkit, env)
+            if child is not None:
+                children.append(child)
+            timeline("polkit_launched", started, f"ok={child is not None}")
         autostart = choose_autostart(env)
         if autostart and not stop.is_set():
+            wait_for_handoff(env, stop)
+        if autostart and not stop.is_set():
             child = launch_program("autostart", autostart, env)
+            timeline("dex_launched", started, f"ok={child is not None}")
             if child is not None:
                 try:
                     status = child.wait(timeout=8)
+                    timeline("dex_returned", started, f"status={status}")
                     if status:
                         print(f"flamewm-services: dex returned {status}", file=sys.stderr)
                 except subprocess.TimeoutExpired:
+                    timeline("dex_timeout", started, "budget=8s")
                     print("flamewm-services: dex startup exceeded 8s; continuing", file=sys.stderr)
                     # Keep the timed-out dex reaped off the main flow: an
                     # unreaped child would stay a zombie for the whole login.
                     def reap_dex(proc: subprocess.Popen = child) -> None:
                         status = proc.wait()
-                        print(f"flamewm-services: dex returned {status} after startup window", file=sys.stderr)
+                        timeline("dex_returned_late", started, f"status={status}")
                     threading.Thread(target=reap_dex, daemon=True, name="dex-reaper").start()
             # Some autostart executables fork their real agent. Give them one
             # bounded bootstrap window before deciding whether to start another.
             stop.wait(0.35)
         if not stop.is_set():
-            # Recheck after dex: its generic XDG entries may have launched the
-            # user's preferred polkit or notification provider already.
             # A .service file does not prove a working notification provider.
             # Prefer an already running owner, explicitly activate an installed
             # provider once, then use dunst as the FlameWM session fallback.
@@ -334,14 +385,17 @@ def run_services(env: dict[str, str], stop: threading.Event) -> int:
                 and notification_activatable(session_service_roots(env))
                 and activate_notification_service()
             )
+            timeline("notifier_decided", started, f"owned={owned} active={active}")
+            # polkit was launched before dex; choose_programs' polkit entry is ignored here.
             plan = choose_programs(env, notifier_available=lambda: active,
                                    notifier_owned=lambda: active or notification_owned())
-            for role in ("polkit", "notifications", "clipboard", "bluetooth"):
+            for role in ("notifications", "clipboard", "bluetooth"):
                 argv = plan[role]
                 if argv and not stop.is_set():
                     child = launch_program(role, argv, env)
                     if child is not None:
                         children.append(child)
+            timeline("providers_launched", started)
         stop.wait()
     finally:
         for child in children:
