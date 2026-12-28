@@ -18,6 +18,7 @@ pub mod services;
 pub mod settings;
 pub mod shake;
 pub mod shortcuts;
+pub mod slow_keys;
 pub mod sticky_keys;
 mod storage;
 pub mod subprocess;
