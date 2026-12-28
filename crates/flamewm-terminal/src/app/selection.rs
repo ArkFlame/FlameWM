@@ -394,15 +394,21 @@ pub fn sanitize_paste(text: &str) -> String {
         .collect()
 }
 
-/// Bytes sent to the child for a paste. Sanitized text, LF as CR, wrapped in 200/201 markers when bracketed.
+/// Bytes sent to the child for a paste of text already run through `sanitize_paste` (sanitized once, by the
+/// caller that also tracks the line). LF becomes CR, and the text is wrapped in 200/201 markers when bracketed.
 #[must_use]
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    let body = sanitize_paste(text).replace('\n', "\r");
-    let mut bytes = Vec::with_capacity(body.len() + BRACKETED_PASTE_OVERHEAD);
+    debug_assert!(
+        !text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t'),
+        "paste_bytes needs sanitize_paste output"
+    );
+    let mut bytes = Vec::with_capacity(text.len() + BRACKETED_PASTE_OVERHEAD);
     if bracketed {
         bytes.extend_from_slice(b"\x1b[200~");
     }
-    bytes.extend_from_slice(body.as_bytes());
+    bytes.extend(text.bytes().map(|b| if b == b'\n' { b'\r' } else { b }));
     if bracketed {
         bytes.extend_from_slice(b"\x1b[201~");
     }

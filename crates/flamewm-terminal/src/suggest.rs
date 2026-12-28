@@ -62,6 +62,11 @@ const SECRET_WORDS: [&str; 7] = [
     "credential",
 ];
 
+/// Programs whose `-p<value>` takes a port or a `host:container` mapping, not a password.
+const PORT_FLAG_TOOLS: &[&str] = &[
+    "ssh", "scp", "sftp", "docker", "podman", "nc", "ncat", "socat", "psql",
+];
+
 /// Ordering of a command: uses first, then recency (the sequence number of its last line).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
@@ -228,6 +233,14 @@ pub fn secret_bearing(command: &str) -> bool {
         return true;
     }
     let has_sudo = lower.split_whitespace().any(|word| word == "sudo");
+    // `ssh -p2222` and `docker run -p8080:80` name a port, not a password. Only a plain port value of a
+    // single command run by one of those tools is exempt from the `-p<value>` rule; chained or wrapped
+    // commands keep it.
+    let port_flags = {
+        let program = lower.split_whitespace().next().unwrap_or_default();
+        let program = program.rsplit('/').next().unwrap_or_default();
+        PORT_FLAG_TOOLS.contains(&program) && !lower.contains([';', '&', '|', '`', '$'])
+    };
     let mut previous = "";
     for word in lower.split_whitespace() {
         let word = word.trim_matches(|c| c == '"' || c == '\'');
@@ -243,7 +256,7 @@ pub fn secret_bearing(command: &str) -> bool {
         {
             return true;
         }
-        if word.len() > 2 && word.starts_with("-p") && !word.starts_with("--") {
+        if word.len() > 2 && word.starts_with("-p") && !(port_flags && port_value(&word[2..])) {
             return true;
         }
         if has_sudo && word.starts_with('-') && !word.starts_with("--") && word.contains('s') {
@@ -255,6 +268,14 @@ pub fn secret_bearing(command: &str) -> bool {
         previous = word;
     }
     false
+}
+
+/// `8080` or `8080:80`: digits, optionally `:`-separated, as a port or a port mapping is written.
+fn port_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .split(':')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `scheme://user:password@host` in any word of an already lowercased line.
@@ -873,17 +894,21 @@ impl LineInput {
         self.known && !self.text.is_empty() && self.cursor == self.text.len()
     }
 
-    /// Text inserted by the terminal itself (an accepted suggestion) or by a paste.
+    /// Text inserted by the terminal itself (an accepted suggestion), by a key or by a paste.
     pub fn insert_str(&mut self, text: &str) {
+        // A line past the command cap is never recorded or suggested, so an insert that would grow the tracked
+        // copy past it only marks the line unknown instead, for keys, pastes and accepted suffixes alike.
+        if self.text.len().saturating_add(text.len()) > MAX_COMMAND_BYTES {
+            self.unknown();
+            return;
+        }
         let at = self.boundary(self.cursor);
         self.text.insert_str(at, text);
         self.cursor = at + text.len();
     }
 
     pub fn paste(&mut self, text: &str) {
-        // A line past the command cap is never recorded or suggested, so a huge paste only marks
-        // the line unknown instead of growing the tracked copy of what the shell already holds.
-        if printable(text) && self.text.len().saturating_add(text.len()) <= MAX_COMMAND_BYTES {
+        if printable(text) {
             self.insert_str(text);
         } else {
             self.unknown();
@@ -1230,6 +1255,37 @@ mod tests {
         ] {
             assert!(admissible(plain), "must be kept: {plain}");
         }
+    }
+
+    #[test]
+    fn port_flags_are_kept_but_passwords_stay_filtered() {
+        for plain in [
+            "ssh -p2222 host",
+            "scp -P2222 a host:b",
+            "docker run -p8080:80 nginx",
+            "psql -p5432 -h db",
+        ] {
+            assert!(admissible(plain), "must be kept: {plain}");
+        }
+        for secret in [
+            "ssh -pSECRET host",
+            "ssh -p2222 host && mysql -p123456",
+            "mysql -p123456",
+            "7z x -p1234 a.7z",
+            "docker run -p8080:80 -e PASS=x nginx",
+        ] {
+            assert!(!admissible(secret), "must be filtered: {secret}");
+        }
+    }
+
+    #[test]
+    fn typed_line_past_the_command_cap_is_unknown() {
+        let mut line = LineInput::default();
+        line.paste(&"x".repeat(MAX_COMMAND_BYTES));
+        assert!(line.is_ready());
+        type_text(&mut line, "y");
+        assert!(!line.is_ready());
+        assert_eq!(line.key("return", Mods::default(), Some("\r")), None);
     }
 
     #[test]

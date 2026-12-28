@@ -1172,7 +1172,8 @@ fn paste_strips_escape_introducers_and_brackets_only_when_enabled() {
     use super::selection::{paste_bytes, sanitize_paste};
     let hostile = "ls\x1b[201~; rm -rf ~\n\x1b]0;x\x07\u{9b}31m";
     assert_eq!(sanitize_paste(hostile), "ls[201~; rm -rf ~\n]0;x31m");
-    let bracketed = paste_bytes(hostile, true);
+    let clean = sanitize_paste(hostile);
+    let bracketed = paste_bytes(&clean, true);
     assert!(bracketed.starts_with(b"\x1b[200~"));
     assert!(bracketed.ends_with(b"\x1b[201~"));
     assert_eq!(
@@ -1186,7 +1187,7 @@ fn paste_strips_escape_introducers_and_brackets_only_when_enabled() {
     )]
     let esc_count = bracketed.iter().filter(|&&b| b == 0x1b).count();
     assert_eq!(esc_count, 2, "only our own two ESC bytes");
-    let plain = paste_bytes(hostile, false);
+    let plain = paste_bytes(&clean, false);
     assert!(
         !plain.contains(&0x1b),
         "no ESC reaches a shell that did not ask for bracketed paste"
