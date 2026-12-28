@@ -92,7 +92,8 @@ One page for agents: which crate owns what. Authority rules live in
 
 ## Descriptions not verified
 
-Crates without a `description` in `Cargo.toml` (`flamewm-debug`, `flamewm-profiler`, `flamewm-session-core`,
-`flamewm-window-core`, `flamewm-x11-desktop`, `flamewm-xsettings`, `flamewm-downloads-core`, `flamewm-ui`,
-`flamewm-ui-core`, `flamewm-settings-core`, `flamewm-control-*`, `flamewm-clipboard`) are described from
-their names and direct use only. Re-verify before relying on them.
+40 of the 70 crates under `crates/` have no `description` in `Cargo.toml`. Among them are
+`flamewm-debug`, `flamewm-profiler`, `flamewm-session-core`, `flamewm-window-core`, `flamewm-x11-desktop`,
+`flamewm-xsettings`, `flamewm-downloads-core`, `flamewm-ui`, `flamewm-ui-core`, `flamewm-settings-core`,
+`flamewm-control-*` and `flamewm-clipboard`. Their rows above are described from names and direct use
+only. Re-verify before relying on them.
