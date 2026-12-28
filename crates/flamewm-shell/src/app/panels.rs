@@ -555,10 +555,15 @@ impl ShellLoop {
             return false;
         }
         let active_popup = self.popup_session.active().cloned();
-        let preserve_popup = active_popup.as_ref().is_some_and(|lease| {
-            self.surfaces
-                .popup_context_unchanged(&lease.output, snapshot)
-        });
+        // A device-scale-only change (the compositor republished `_FLAMEWM_DEVICE_SCALE`, no snapshot
+        // change) re-derives every logical-to-X conversion. An open popup laid out at the old scale
+        // cannot be kept, so it must not be preserved by the snapshot checks below.
+        let device_scale_changed = self.surfaces.device_scale_changed();
+        let preserve_popup = !device_scale_changed
+            && active_popup.as_ref().is_some_and(|lease| {
+                self.surfaces
+                    .popup_context_unchanged(&lease.output, snapshot)
+            });
         // Scale-only preserve (Start only): `popup_context_unchanged`
         // rejects on `shell_scale_percent`, losing the session (query,
         // scroll) when the user merely changes the DPI scale percent.
@@ -573,6 +578,7 @@ impl ShellLoop {
         // modes list, ...) keeps the conservative close below.
         let scale_only_start_popup = active_popup.as_ref().is_some_and(|lease| {
             lease.kind == flamewm_shell_core::popup_session::PopupKind::Start
+                && !device_scale_changed
                 && self.start_open
                 && self
                     .surfaces

@@ -96,9 +96,10 @@ pub(super) fn root_pointer_for_surface(
 ) -> Option<flamewm_api::Point> {
     let rect = runtime.surface_device_rect(event.surface).ok()?;
     let scale = runtime.surface_ui_scale(event.surface).ok()?;
-    Some(flamewm_api::Point::new(
-        (rect.x + event.action.x * scale).round() as i32,
-        (rect.y + event.action.y * scale).round() as i32,
+    Some(flamewm_shell::runtime::surface_root_point(
+        (rect.x, rect.y),
+        (event.action.x, event.action.y),
+        scale,
     ))
 }
 

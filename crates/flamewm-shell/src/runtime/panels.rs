@@ -667,6 +667,17 @@ impl ShellSurfaces {
         })
     }
 
+    /// Whether a placement was derived from a native device scale other than the cached one. The
+    /// cache is re-read on every root `_FLAMEWM_DEVICE_SCALE` change, so this is true from the
+    /// change until the next panel resync rebuilds the placements.
+    #[must_use]
+    pub fn device_scale_changed(&self) -> bool {
+        let scale = native_device_scale_thousandths();
+        self.panels
+            .iter()
+            .any(|record| record.placement.device_scale_thousandths != scale)
+    }
+
     /// F10: edge/geometry consistency gate for every panel record.
     /// Refusal strings are returned to callers, which refuse popup open on `Err`.
     pub fn check_edge_consistent(&self) -> Result<(), String> {
