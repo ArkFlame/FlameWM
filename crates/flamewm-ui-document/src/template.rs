@@ -779,7 +779,8 @@ impl From<UiColor> for flamewm_render_core::Color {
 }
 
 fn rgb(value: u32) -> flamewm_render_core::Color {
-    flamewm_render_core::Color::rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+    let color = UiColor::from_rgb(value, 0xff);
+    flamewm_render_core::Color::rgb(color.r, color.g, color.b)
 }
 
 fn replace_rgba8(

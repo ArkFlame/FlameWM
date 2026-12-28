@@ -223,7 +223,7 @@ impl Osk {
             ],
             Page::MoreSymbols => [
                 (0.0, chars("[]{}<>=~^\\", false)),
-                (0.0, chars("|%€£¥•°§¿¡", false)),
+                (0.0, spread("|%`")),
                 (
                     0.0,
                     framed(
@@ -245,6 +245,14 @@ fn chars(text: &str, upper: bool) -> Vec<Slot> {
             let c = if upper { c.to_ascii_uppercase() } else { c };
             (Action::Char(c), c.to_string(), 1.0)
         })
+        .collect()
+}
+
+/// Character keys that share the row's full width evenly, for a row with fewer keys than columns.
+fn spread(text: &str) -> Vec<Slot> {
+    let width = COLUMNS / text.chars().count() as f64;
+    text.chars()
+        .map(|c| (Action::Char(c), c.to_string(), width))
         .collect()
 }
 
@@ -389,8 +397,9 @@ mod tests {
             // Reach the page through its own key, as a user would.
             osk.press(Action::Page(page));
             let keys = osk.keys(PANEL);
+            // MoreSymbols has 28 keys: its second row holds only the three ASCII faces `|`, `%` and `` ` ``.
             assert!(
-                keys.len() >= 30 && keys.len() <= 36,
+                keys.len() >= 26 && keys.len() <= 36,
                 "{page:?}: {}",
                 keys.len()
             );

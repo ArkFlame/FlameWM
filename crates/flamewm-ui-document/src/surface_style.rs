@@ -1,18 +1,13 @@
 //! Shared renderer-facing mapping for surface materials. Geometry, theme fill and
 //! cached projection state stay with their existing owners.
 use flamewm_api::settings::SettingsSnapshot;
-use flamewm_ui_core::surface::{SurfaceFill, surface_fill, surface_stroke};
+use flamewm_ui_core::surface::{surface_fill, surface_stroke, SurfaceFill};
 
 use crate::template::{UiColor, UiDocumentAccess};
 
 impl From<SurfaceFill> for UiColor {
     fn from(value: SurfaceFill) -> Self {
-        Self {
-            r: (value.rgb >> 16) as u8,
-            g: (value.rgb >> 8) as u8,
-            b: value.rgb as u8,
-            a: value.alpha,
-        }
+        Self::from_rgb(value.rgb, value.alpha)
     }
 }
 

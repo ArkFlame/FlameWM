@@ -277,8 +277,16 @@ fn solve_grid_from(
         .saturating_sub(options.padding.top)
         .saturating_sub(options.padding.bottom)
         .max(0);
-    let cell_width =
-        (inner_width.saturating_sub((columns - 1).saturating_mul(options.gap)) / columns).max(0);
+    let columns_width = inner_width
+        .saturating_sub((columns - 1).saturating_mul(options.gap))
+        .max(0);
+    // The left edge of column `column` before its gaps. Each edge is floored from the total, so the
+    // columns sum to exactly `columns_width` and the last one ends on the grid's right edge.
+    let column_edge = |column: i32| {
+        // Widened: `width * column` is computed in i64 before the division by the column count.
+        let edge = i64::from(columns_width) * i64::from(column) / i64::from(columns);
+        i32::try_from(edge).unwrap_or(i32::MAX)
+    };
     let rows = i32::try_from(rows).unwrap_or(i32::MAX);
     let cell_height = if rows == 0 {
         0
@@ -301,13 +309,14 @@ fn solve_grid_from(
         let cell_x = bounds
             .x
             .saturating_add(options.padding.left)
-            .saturating_add(column.saturating_mul(cell_width.saturating_add(options.gap)));
+            .saturating_add(column_edge(column))
+            .saturating_add(column.saturating_mul(options.gap));
         let cell_y = bounds
             .y
             .saturating_add(options.padding.top)
             .saturating_add(row.saturating_mul(cell_height.saturating_add(options.gap)));
-        let cell_extent = cell_width
-            .saturating_mul(span)
+        let cell_extent = column_edge(column.saturating_add(span))
+            .saturating_sub(column_edge(column))
             .saturating_add(options.gap.saturating_mul(span - 1));
         let horizontal = resolve_alignment(options.horizontal, item.spec.horizontal);
         let vertical = resolve_alignment(options.vertical, item.spec.vertical);
@@ -421,16 +430,20 @@ fn solve_linear_from(
     let extra = available.saturating_sub(used);
     let grew = extra > 0 && flex_weight > 0;
     if grew {
+        // Cumulative rounding: an item's share is the difference of two floors, so the shares sum to
+        // exactly `extra` and no pixel is lost at the trailing edge.
+        // Widened: `extra * weight` can exceed i32 before the division by the weight sum.
+        let share = |weight_so_far: i64| i64::from(extra) * weight_so_far / i64::from(flex_weight);
+        let mut weight_so_far: i64 = 0;
         for (index, item) in items.iter().enumerate() {
             if !item.spec.visible {
                 continue;
             }
             let measure = pick(horizontal, item.spec.width, item.spec.height);
             if measure.mode == MeasureMode::Flex {
-                // Widened: `extra * weight` can exceed i32 before the division by the weight sum.
-                let part =
-                    i64::from(extra) * i64::from(measure.value.max(1)) / i64::from(flex_weight);
-                let part = i32::try_from(part).unwrap_or(i32::MAX);
+                let before = share(weight_so_far);
+                weight_so_far += i64::from(measure.value.max(1));
+                let part = i32::try_from(share(weight_so_far) - before).unwrap_or(i32::MAX);
                 sizes[index] = clamp_measure(sizes[index].saturating_add(part), measure);
             }
         }
@@ -653,22 +666,18 @@ mod tests {
             options,
         );
         assert_eq!(result.len(), 3);
-        assert!(
-            result
-                .iter()
-                .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0)
-        );
+        assert!(result
+            .iter()
+            .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0));
         let result = solve_grid(
             &grid,
             Rect::new(0, 0, i32::MAX, i32::MAX),
             i32::MAX,
             options,
         );
-        assert!(
-            result
-                .iter()
-                .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0)
-        );
+        assert!(result
+            .iter()
+            .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0));
     }
 
     #[test]
@@ -711,11 +720,9 @@ mod tests {
             options,
         );
         assert_eq!(result.len(), 4);
-        assert!(
-            result
-                .iter()
-                .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0)
-        );
+        assert!(result
+            .iter()
+            .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0));
     }
 
     /// A flex share is `extra * weight / total`; the product must be exact past i32. Basis is the
@@ -740,9 +747,44 @@ mod tests {
             Rect::new(0, 0, 2_000_000_000, 10),
             LayoutOptions::default(),
         );
-        // a = 1 + 999_999_999 * 1 / 1_000_000_001 = 1; b = 1e9 + 999_999_999 * 1e9 / 1_000_000_001.
+        // a = 1 + floor(999_999_999 * 1 / 1_000_000_001) = 1. b takes the rest of the extra, so it ends
+        // on the container's right edge: 1e9 + 999_999_999 = 1_999_999_999, and 1 + 1_999_999_999 = 2e9.
         assert_eq!(result[0].rect.width, 1);
         assert_eq!(result[1].rect.x, 1);
-        assert_eq!(result[1].rect.width, 1_999_999_998);
+        assert_eq!(result[1].rect.width, 1_999_999_999);
+    }
+
+    #[test]
+    fn flex_shares_leave_no_pixel_at_the_trailing_edge() {
+        let stack = Stack {
+            direction: StackDirection::Horizontal,
+            items: vec![
+                LayoutItem::fill("a"),
+                LayoutItem::fill("b"),
+                LayoutItem::fill("c"),
+            ],
+        };
+        let result = solve_stack(&stack, Rect::new(0, 0, 100, 20), LayoutOptions::default());
+        let last = result[2].rect;
+        assert_eq!(last.x + last.width, 100);
+    }
+
+    #[test]
+    fn grid_columns_reach_the_right_edge_without_gaps() {
+        let grid = Grid {
+            items: vec![
+                LayoutItem::content("a"),
+                LayoutItem::content("b"),
+                LayoutItem::content("c"),
+            ],
+        };
+        let result = solve_grid(
+            &grid,
+            Rect::new(0, 0, 1000, 50),
+            3,
+            LayoutOptions::default(),
+        );
+        let last = result[2].rect;
+        assert_eq!(last.x + last.width, 1000);
     }
 }

@@ -26,7 +26,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
     self, ZwlrLayerSurfaceV1,
 };
 
-use crate::control::{Command, accept_pending};
+use crate::control::{Command, Connections, POLL_INTERVAL};
 use crate::inject::Injector;
 use crate::stroke::{self, KEY_BACKSPACE, KEY_ENTER, KEY_LEFTSHIFT};
 use flamewm_lock::osk_paint as paint;
@@ -35,6 +35,8 @@ use flamewm_lock::osk_paint as paint;
 const PANEL_HEIGHT: u32 = 260;
 /// `BTN_LEFT` from linux/input-event-codes.h: the button that presses a key with a mouse.
 const BTN_LEFT: u32 = 0x110;
+/// How long a frame that failed to paint or attach waits before the next attempt.
+const FRAME_RETRY: Duration = Duration::from_millis(50);
 
 struct App {
     qh: QueueHandle<App>,
@@ -61,6 +63,8 @@ struct App {
     dirty: bool,
     exit: bool,
     failure: Option<String>,
+    /// Control-socket clients that have not finished sending their command.
+    control: Connections,
 }
 
 impl App {
@@ -164,6 +168,32 @@ impl App {
         self.held = None;
         self.repeat.stop();
         self.dirty = true;
+    }
+
+    /// Drops the pointer the seat withdrew, so a later Pointer capability gets a fresh one.
+    fn drop_pointer(&mut self) {
+        let Some(pointer) = self.pointer.take() else {
+            return;
+        };
+        // `wl_pointer.release` exists from version 3; an older pointer is simply dropped.
+        if pointer.version() >= 3 {
+            pointer.release();
+        }
+        self.pointer_at = (0.0, 0.0);
+        self.release();
+    }
+
+    /// Drops the touch device the seat withdrew, so a later Touch capability gets a fresh one.
+    fn drop_touch(&mut self) {
+        let Some(touch) = self.touch.take() else {
+            return;
+        };
+        // `wl_touch.release` exists from version 3; an older touch is simply dropped.
+        if touch.version() >= 3 {
+            touch.release();
+        }
+        self.touch_id = None;
+        self.release();
     }
 
     fn apply(&self, effect: Effect) {
@@ -304,6 +334,7 @@ pub fn run(lock: File, listener: UnixListener) -> Result<(), String> {
         dirty: true,
         exit: false,
         failure: None,
+        control: Connections::default(),
     };
     // The keyboard starts visible: a later launch is what hides it.
     app.osk.toggle();
@@ -334,14 +365,16 @@ pub fn run(lock: File, listener: UnixListener) -> Result<(), String> {
         .insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
             |_, listener, app: &mut App| {
-                for command in accept_pending(listener) {
-                    app.command(command);
-                }
+                // Commands are read and applied by the loop, so this callback returns at once.
+                app.control.accept(listener, Instant::now());
                 Ok(PostAction::Continue)
             },
         )
         .map_err(|error| format!("control socket source: {}", error.error))?;
 
+    // A frame that failed stays dirty and is retried on a short timer. Its message is logged once per
+    // failing run, not on every retry.
+    let mut frame_failing = false;
     loop {
         queue
             .dispatch_pending(&mut app)
@@ -349,16 +382,36 @@ pub fn run(lock: File, listener: UnixListener) -> Result<(), String> {
         if let Some(message) = app.failure.take() {
             return Err(message);
         }
-        app.repaint()?;
+        for command in app.control.drain(Instant::now()) {
+            app.command(command);
+        }
+        match app.repaint() {
+            Ok(()) => frame_failing = false,
+            Err(error) => {
+                if !frame_failing {
+                    eprintln!("flamewm-osk: frame not drawn, retrying: {error}");
+                }
+                frame_failing = true;
+            }
+        }
         if app.exit {
             return Ok(());
         }
         connection
             .flush()
             .map_err(|error| format!("Wayland flush: {error}"))?;
-        // Blocks until the socket or the control socket is ready, or until a held key repeats.
+        // Blocks until the socket or the control socket is ready, or until the nearest of a held key's
+        // repeat, a failed frame's retry, or a control client's next look.
+        let timeout = [
+            frame_failing.then_some(FRAME_RETRY),
+            app.repeat_timeout(),
+            app.control.is_waiting().then_some(POLL_INTERVAL),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         event_loop
-            .dispatch(app.repeat_timeout(), &mut app)
+            .dispatch(timeout, &mut app)
             .map_err(|error| format!("event loop: {error}"))?;
         app.fire_repeat(Instant::now());
     }
@@ -391,11 +444,19 @@ impl Dispatch<wl_seat::WlSeat, ()> for App {
         let WEnum::Value(capabilities) = capabilities else {
             return;
         };
-        if capabilities.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
-            state.pointer = Some(seat.get_pointer(qh, ()));
+        if capabilities.contains(wl_seat::Capability::Pointer) {
+            if state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+        } else {
+            state.drop_pointer();
         }
-        if capabilities.contains(wl_seat::Capability::Touch) && state.touch.is_none() {
-            state.touch = Some(seat.get_touch(qh, ()));
+        if capabilities.contains(wl_seat::Capability::Touch) {
+            if state.touch.is_none() {
+                state.touch = Some(seat.get_touch(qh, ()));
+            }
+        } else {
+            state.drop_touch();
         }
     }
 }

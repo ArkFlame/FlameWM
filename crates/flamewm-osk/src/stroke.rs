@@ -142,4 +142,34 @@ mod tests {
         assert_eq!(for_char('€'), None);
         assert_eq!(for_char('é'), None);
     }
+
+    #[test]
+    fn every_character_key_on_every_page_has_a_stroke() {
+        use flamewm_lock::osk::{Action, Osk, Page, Rect};
+
+        let panel = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 960.0,
+            h: 248.0,
+        };
+        for page in [Page::Letters, Page::Symbols, Page::MoreSymbols] {
+            for shift in [false, true] {
+                let mut osk = Osk::new();
+                osk.toggle();
+                let _ = osk.press(Action::Page(page));
+                if shift {
+                    let _ = osk.press(Action::Shift);
+                }
+                for key in osk.keys(panel) {
+                    if let Action::Char(c) = key.action {
+                        assert!(
+                            for_char(c).is_some(),
+                            "{c:?} on {page:?} (shift {shift}) has no US key"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

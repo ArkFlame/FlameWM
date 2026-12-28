@@ -6,16 +6,25 @@
 //! from a script or a taskbar item.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LOCK_NAME: &str = "flamewm-osk.lock";
 const SOCKET_NAME: &str = "flamewm-osk.sock";
-/// How long a silent client may hold the control socket before it is dropped.
+/// How long a client may take to send its line before it is dropped.
 const READ_TIMEOUT: Duration = Duration::from_millis(200);
+/// How often the loop looks at clients that have not finished sending their line.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Most connections taken from the listener in one readiness callback.
+const MAX_ACCEPTS: usize = 16;
+/// Longest line that can be a command. Anything longer is dropped.
+const MAX_LINE: usize = 64;
+/// How often `send` retries while the owner has taken the lock but not yet bound the socket.
+const CONNECT_ATTEMPTS: u32 = 20;
+const CONNECT_RETRY: Duration = Duration::from_millis(25);
 
 /// A request to the running keyboard. The wire form is one word and a newline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,8 +92,7 @@ pub fn claim(dir: &Path, command: Command) -> io::Result<Claim> {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            let listener = UnixListener::bind(&path)?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            let listener = bind_private(dir, &path)?;
             listener.set_nonblocking(true)?;
             Ok(Claim::Owner { lock, listener })
         }
@@ -96,30 +104,203 @@ pub fn claim(dir: &Path, command: Command) -> io::Result<Claim> {
     }
 }
 
-/// Sends one command to the running instance over its socket.
+/// Binds the control socket at `path` with mode 0600 from the moment it exists. The socket is bound
+/// under a staging name in the same directory, restricted, then renamed into place.
+fn bind_private(dir: &Path, path: &Path) -> io::Result<UnixListener> {
+    let staging = dir.join(format!("{SOCKET_NAME}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&staging);
+    let listener = UnixListener::bind(&staging)?;
+    let placed = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| std::fs::rename(&staging, path));
+    if let Err(error) = placed {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    Ok(listener)
+}
+
+/// Sends one command to the running instance over its socket. The owner takes the lock before it
+/// binds the socket, so a socket that is not there yet is retried for a short while.
 fn send(path: &Path, command: Command) -> io::Result<()> {
-    let mut stream = UnixStream::connect(path)?;
+    let mut attempts = 0;
+    let mut stream = loop {
+        match UnixStream::connect(path) {
+            Ok(stream) => break stream,
+            Err(error)
+                if attempts < CONNECT_ATTEMPTS
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                attempts += 1;
+                std::thread::sleep(CONNECT_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
+    };
     stream.set_write_timeout(Some(READ_TIMEOUT))?;
     writeln!(stream, "{}", command.word())
 }
 
-/// Accepts every pending connection on the listener and returns the commands they sent. A
-/// connection with an unknown word is ignored. The listener is non-blocking.
-pub fn accept_pending(listener: &UnixListener) -> Vec<Command> {
-    let mut commands = Vec::new();
-    loop {
-        // Any error, WouldBlock included, ends this pass; the next readiness event retries.
-        match listener.accept() {
-            Ok((stream, _)) => commands.extend(read_command(stream)),
-            Err(_) => return commands,
+/// A client that has connected but has not yet sent a complete command line.
+struct Pending {
+    stream: UnixStream,
+    line: Vec<u8>,
+    deadline: Instant,
+}
+
+/// What one read pass learned about a pending client.
+enum Progress {
+    Waiting,
+    Finished(Option<Command>),
+}
+
+impl Pending {
+    /// Reads what the client has sent so far, without blocking.
+    fn poll(&mut self, now: Instant) -> Progress {
+        let mut chunk = [0u8; MAX_LINE];
+        loop {
+            match self.stream.read(&mut chunk) {
+                // The client closed its side: whatever arrived is its command.
+                Ok(0) => return Progress::Finished(self.command()),
+                Ok(read) => {
+                    self.line.extend_from_slice(&chunk[..read]);
+                    if self.line.contains(&b'\n') || self.line.len() > MAX_LINE {
+                        return Progress::Finished(self.command());
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Progress::Finished(None),
+            }
         }
+        if now >= self.deadline {
+            Progress::Finished(None)
+        } else {
+            Progress::Waiting
+        }
+    }
+
+    /// The command on the first line received, if it is one.
+    fn command(&self) -> Option<Command> {
+        let text = std::str::from_utf8(&self.line).ok()?;
+        Command::parse(text.split('\n').next()?)
     }
 }
 
-/// Reads one command line from a client. A silent or broken client yields nothing.
-fn read_command(stream: UnixStream) -> Option<Command> {
-    stream.set_read_timeout(Some(READ_TIMEOUT)).ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
-    Command::parse(&line)
+/// The clients of the control socket. They are read without blocking, so a silent or slow client
+/// cannot hold up input or repaints. The loop polls them until each one finishes or times out.
+#[derive(Default)]
+pub struct Connections {
+    pending: Vec<Pending>,
+}
+
+impl Connections {
+    /// Takes up to `MAX_ACCEPTS` pending connections from the listener. Their lines are read by
+    /// [`Connections::drain`].
+    pub fn accept(&mut self, listener: &UnixListener, now: Instant) {
+        for _ in 0..MAX_ACCEPTS {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            if stream.set_nonblocking(true).is_ok() {
+                self.pending.push(Pending {
+                    stream,
+                    line: Vec::new(),
+                    deadline: now + READ_TIMEOUT,
+                });
+            }
+        }
+    }
+
+    /// Reads every pending client as far as it has sent, and returns the commands now complete.
+    /// Clients that finished, failed, or passed their deadline are dropped. An unknown word yields
+    /// nothing.
+    pub fn drain(&mut self, now: Instant) -> Vec<Command> {
+        let mut commands = Vec::new();
+        self.pending.retain_mut(|pending| match pending.poll(now) {
+            Progress::Waiting => true,
+            Progress::Finished(command) => {
+                commands.extend(command);
+                false
+            }
+        });
+        commands
+    }
+
+    /// Whether a client is still sending its line, so the loop should come back soon.
+    #[must_use]
+    pub fn is_waiting(&self) -> bool {
+        !self.pending.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("flamewm-osk-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_silent_client_is_dropped_at_its_deadline_without_blocking() {
+        let dir = scratch("silent");
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _silent = UnixStream::connect(&path).unwrap();
+        let start = Instant::now();
+        let mut connections = Connections::default();
+        connections.accept(&listener, start);
+        assert!(connections.drain(start).is_empty());
+        assert!(connections.is_waiting(), "still inside its deadline");
+        assert!(connections.drain(start + READ_TIMEOUT).is_empty());
+        assert!(
+            !connections.is_waiting(),
+            "dropped once its deadline passes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_is_read_behind_a_silent_client() {
+        let dir = scratch("behind");
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _silent = UnixStream::connect(&path).unwrap();
+        let mut sender = UnixStream::connect(&path).unwrap();
+        writeln!(sender, "hide").unwrap();
+        let start = Instant::now();
+        let mut connections = Connections::default();
+        connections.accept(&listener, start);
+        assert_eq!(connections.drain(start), vec![Command::Hide]);
+        assert!(
+            connections.is_waiting(),
+            "the silent client is still pending"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_waits_for_a_socket_that_is_bound_late() {
+        let dir = scratch("late");
+        let path = dir.join("control.sock");
+        let binder = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                UnixListener::bind(&path).unwrap()
+            })
+        };
+        let result = send(&path, Command::Show);
+        let _listener = binder.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
