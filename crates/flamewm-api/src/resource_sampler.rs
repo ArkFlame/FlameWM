@@ -449,6 +449,9 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
         }
         Input::Samples { stamp, values } => {
             if state.context.as_ref().is_some_and(|ctx| ctx.stamp == stamp) {
+                // One inventory pass for the whole batch; `eligible` per sample would rescan
+                // the inventory for every unit.
+                let eligible = state.eligible_keys();
                 let mut seen = BTreeSet::new();
                 let mut latest = state.last_time;
                 for value in values {
@@ -456,7 +459,7 @@ pub fn advance(state: &mut SamplerState, input: Input) -> Decision {
                         Ok(counter) => &counter.unit,
                         Err(key) => key,
                     };
-                    if !state.eligible(key) || !seen.insert(key.clone()) {
+                    if !eligible.contains(key) || !seen.insert(key.clone()) {
                         continue;
                     }
                     let key = key.clone();
