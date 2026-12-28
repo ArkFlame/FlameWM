@@ -90,6 +90,9 @@ pub fn shortcut(key: &str, mods: Mods) -> Option<Shortcut> {
         (true, true, "w") => Some(Shortcut::CloseTab),
         (true, false, "tab") => Some(Shortcut::NextTab),
         (true, true, "tab" | "iso_left_tab") => Some(Shortcut::PreviousTab),
+        // Konsole's default tab keys as well: Ctrl+PageDown and Ctrl+PageUp.
+        (true, false, "next" | "page_down" | "pagedown") => Some(Shortcut::NextTab),
+        (true, false, "prior" | "page_up" | "pageup") => Some(Shortcut::PreviousTab),
         (true, false, ",") => Some(Shortcut::Settings),
         (true, _, "=" | "+") => Some(Shortcut::FontLarger),
         (true, false, "-") => Some(Shortcut::FontSmaller),
@@ -490,6 +493,35 @@ mod tests {
         assert_eq!(
             encode(&key("f5", &[], None), false),
             Some(b"\x1b[15~".to_vec())
+        );
+    }
+
+    #[test]
+    fn ctrl_page_keys_switch_tabs() {
+        assert_eq!(
+            shortcut(
+                "next",
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                }
+            ),
+            Some(Shortcut::NextTab)
+        );
+        assert_eq!(
+            shortcut(
+                "prior",
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                }
+            ),
+            Some(Shortcut::PreviousTab)
+        );
+        assert_eq!(
+            shortcut("prior", Mods::default()),
+            None,
+            "plain PageUp scrolls"
         );
     }
 
