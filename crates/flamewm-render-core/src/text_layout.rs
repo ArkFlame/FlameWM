@@ -221,8 +221,10 @@ pub fn layout_text_weighted(
 pub const LAYOUT_CACHE_CAPACITY: usize = 4096;
 /// Largest text (bytes) stored in the cache. Longer text is laid out every call.
 const LAYOUT_CACHE_TEXT_CAP: usize = 1024 * 1024;
-/// Total key-text bytes the cache may hold per thread; the oldest entries go first.
+/// Total bytes the cache may charge per thread (see [`layout_cost`]); the oldest entries go first.
 const LAYOUT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes one cached line costs beyond its text: the `TextLine` slot plus the `Arc<str>` header.
+const LAYOUT_LINE_COST: usize = std::mem::size_of::<TextLine>() + 2 * std::mem::size_of::<usize>();
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LayoutKey {
@@ -362,6 +364,14 @@ struct CacheEntry {
     key: LayoutKey,
     stamp: u64,
     layout: Rc<TextLayout>,
+    /// The charge [`layout_cost`] gave this entry at insert, returned to `bytes` on eviction.
+    cost: usize,
+}
+
+/// Budget charge for one entry: the key text, the line copies (about as many bytes as the text)
+/// and a fixed cost per line. Charging the key alone let a run of blank lines pin tens of MB.
+fn layout_cost(key: &LayoutKey, layout: &TextLayout) -> usize {
+    key.text.len() * 2 + layout.lines.len() * LAYOUT_LINE_COST
 }
 
 #[derive(Default)]
@@ -370,7 +380,7 @@ struct LayoutCache {
     /// are already hashes, so [`BucketBuildHasher`] replaces `SipHash` with one multiply-xor.
     entries: std::collections::HashMap<u64, Vec<CacheEntry>, BucketBuildHasher>,
     len: usize,
-    /// Key-text bytes held by `entries`, bounded by [`LAYOUT_CACHE_BYTES`].
+    /// Sum of the entries' [`layout_cost`], bounded by [`LAYOUT_CACHE_BYTES`].
     bytes: usize,
     clock: u64,
 }
@@ -390,17 +400,23 @@ impl LayoutCache {
     }
 
     fn insert(&mut self, key: LayoutKey, hash: u64, layout: Rc<TextLayout>, now: u64) {
-        let size = key.text.len();
+        let cost = layout_cost(&key, &layout);
+        // A layout over the whole budget would evict everything and still overflow it, so it is
+        // laid out per call instead of cached.
+        if cost > LAYOUT_CACHE_BYTES {
+            return;
+        }
         while self.len > 0
-            && (self.len >= LAYOUT_CACHE_CAPACITY || self.bytes + size > LAYOUT_CACHE_BYTES)
+            && (self.len >= LAYOUT_CACHE_CAPACITY || self.bytes + cost > LAYOUT_CACHE_BYTES)
         {
             self.evict_oldest();
         }
-        self.bytes += size;
+        self.bytes += cost;
         self.entries.entry(hash).or_default().push(CacheEntry {
             key,
             stamp: now,
             layout,
+            cost,
         });
         self.len += 1;
     }
@@ -424,7 +440,7 @@ impl LayoutCache {
             bucket.retain(|entry| entry.stamp > cutoff);
             for entry in bucket.iter() {
                 len += 1;
-                bytes += entry.key.text.len();
+                bytes += entry.cost;
             }
             !bucket.is_empty()
         });
@@ -1619,7 +1635,7 @@ mod tests {
                 .entries
                 .values()
                 .flatten()
-                .map(|entry| entry.key.text.len())
+                .map(|entry| layout_cost(&entry.key, &entry.layout))
                 .sum();
             (cache.len, stored_entries(&cache), cache.bytes, real)
         });
@@ -1627,6 +1643,30 @@ mod tests {
         // A batch eviction drops a quarter, so the cache refills from three quarters.
         assert!(len > LAYOUT_CACHE_CAPACITY * 3 / 4, "len {len}");
         assert_eq!(stored, len);
+        assert_eq!(bytes, real_bytes);
+    }
+
+    /// Blank-line text has a small key but one `TextLine` per line. About 200 of these (~17 MB of
+    /// charge) must push the cache past its budget, so eviction runs: the charge stays within the
+    /// budget and equals the sum over the stored entries.
+    #[test]
+    fn line_heavy_layouts_stay_within_byte_budget() {
+        clear_layout_cache();
+        for i in 0..200 {
+            let text = "\n".repeat(2048 + i);
+            let _ = layout_text(&text, 13.0, 1000.0, TextWrap::NoWrap, false);
+        }
+        let (bytes, real_bytes) = LAYOUT_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            let real: usize = cache
+                .entries
+                .values()
+                .flatten()
+                .map(|entry| layout_cost(&entry.key, &entry.layout))
+                .sum();
+            (cache.bytes, real)
+        });
+        assert!(bytes <= LAYOUT_CACHE_BYTES, "bytes {bytes}");
         assert_eq!(bytes, real_bytes);
     }
 
