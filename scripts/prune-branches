@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Delete merged and stale branches. Dry run by default; --apply backs them up to a bundle, then deletes.
+# usage: scripts/prune-branches [--apply]   (run from a checkout that has the release branch)
+set -euo pipefail
+base=${BASE:-night/self-improve}
+cutoff=$(date -d "${STALE_DAYS:-2} days ago" +%s)
+# Branches held by a worktree are never touched.
+held=$(git worktree list --porcelain | sed -n 's#^branch refs/heads/##p')
+open=$(gh pr list --state open --limit 200 --json headRefName -q '.[].headRefName')
+pick() { # $1 = ref namespace, $2 = prefix to strip
+    git for-each-ref --format='%(refname) %(committerdate:unix) %(symref)' "$1" |
+    while read -r ref when sym; do
+        name=${ref#"$2"}
+        [[ -n $sym || $name == main || $name == "$base" ]] && continue
+        grep -qxF -- "$name" <<<"$held"$'\n'"$open" && continue
+        if git merge-base --is-ancestor "$ref" "$base" || (( when < cutoff )); then echo "$name"; fi
+    done
+}
+mapfile -t local_del < <(pick refs/heads refs/heads/)
+mapfile -t remote_del < <(pick refs/remotes/origin refs/remotes/origin/)
+echo "local: ${#local_del[@]}  remote: ${#remote_del[@]}  held by worktrees: $(wc -l <<<"$held")"
+[[ ${1:-} == --apply ]] || exit 0
+backup="$(git rev-parse --path-format=absolute --git-common-dir)/branch-backup-$(date +%Y%m%d-%H%M%S).bundle"
+refs=()
+for b in "${local_del[@]}"; do refs+=("refs/heads/$b"); done
+for b in "${remote_del[@]}"; do refs+=("refs/remotes/origin/$b"); done
+(( ${#refs[@]} )) || exit 0
+git bundle create "$backup" "${refs[@]}"
+git bundle verify -q "$backup"
+(( ${#local_del[@]} )) && git branch -q -D "${local_del[@]}"
+(( ${#remote_del[@]} )) && git push -q --no-verify origin --delete "${remote_del[@]}"
+echo "backup: $backup"
