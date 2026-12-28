@@ -229,7 +229,10 @@ pub fn take_ready() -> bool {
 #[cfg(test)]
 pub(crate) fn install_for_test(path: &Path) -> Result<(), String> {
     let font = parse_file(path)?;
-    *locked(&FONT) = FontSlot::Loaded(TitleFont {
+    let mut slot = locked(&FONT);
+    // A search still running on a worker from an earlier test must not commit over this font.
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    *slot = FontSlot::Loaded(TitleFont {
         font,
         cache: HashMap::new(),
     });
@@ -240,7 +243,10 @@ pub(crate) fn install_for_test(path: &Path) -> Result<(), String> {
 /// search starts for an hour, so the result does not depend on the machine's installed fonts.
 #[cfg(test)]
 pub(crate) fn absent_for_test() {
-    *locked(&FONT) = FontSlot::Missing {
+    let mut slot = locked(&FONT);
+    // A search still running on a worker from an earlier test must not commit a font after this reset.
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    *slot = FontSlot::Missing {
         retry_at: Instant::now() + Duration::from_secs(3600),
     };
 }
