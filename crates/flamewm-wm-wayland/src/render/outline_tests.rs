@@ -12,6 +12,7 @@ fn decorated() -> Decorations {
 /// Wayland ring cannot drift from it: the committed defaults are neutral gray (#999999) at half opacity.
 #[test]
 fn outline_defaults_to_gray_at_half_opacity() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let stroke = flamewm_ui_core::surface::window_outline_stroke(&SettingsSnapshot::new(1));
     assert_eq!((stroke.rgb, stroke.alpha), (0x0099_9999, 127));
     let mut decorations = Decorations::default();
@@ -37,6 +38,7 @@ fn outline_defaults_to_gray_at_half_opacity() {
 
 #[test]
 fn outlines_off_or_zero_opacity_draw_nothing() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let mut snapshot = SettingsSnapshot::new(1);
     snapshot
         .values
@@ -63,6 +65,7 @@ fn outlines_off_or_zero_opacity_draw_nothing() {
 /// while a resize, a new radius and new outline settings each rebuild them.
 #[test]
 fn outline_cache_rebuilds_only_when_an_input_changes() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let mut decorations = decorated();
     let frame = Rect::new(10, 20, 300, 200);
     let ring = decorations.ring_strips(1, frame, 24).expect("ring");
@@ -102,6 +105,7 @@ fn outline_cache_rebuilds_only_when_an_input_changes() {
 /// the interior is not, so a caller can place the strips from the frame origin alone.
 #[test]
 fn ring_strips_tile_the_frame_rect() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let mut decorations = decorated();
     let frame = Rect::new(40, 60, 320, 240);
     let (w, h) = (frame.w as u32, frame.h as u32);
@@ -139,6 +143,7 @@ fn ring_strips_tile_the_frame_rect() {
 /// concentric; maximized, fullscreen and squared windows get a square ring.
 #[test]
 fn ring_radius_matches_the_client_clip_radius() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let work = Rect::new(0, 0, 300, 200);
     let mut model = WindowModel::new(1);
     model.add(1, Rect::new(10, 40, 300, 200), 0);
@@ -164,6 +169,7 @@ fn ring_radius_matches_the_client_clip_radius() {
 /// Fullscreen and an inferred borderless cover draw no ring; a windowed placement keeps it.
 #[test]
 fn ring_is_skipped_for_fullscreen_and_borderless_cover() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert!(outline_allowed(Mode::Normal, false));
     assert!(outline_allowed(Mode::Maximized, false));
     assert!(!outline_allowed(Mode::Fullscreen, false));

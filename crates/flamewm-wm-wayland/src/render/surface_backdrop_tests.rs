@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn opaque_argb_bytes_swap_rgb_to_little_endian_bgra() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(
         opaque_argb_bytes(&[0x11, 0x22, 0x33, 0x00]),
         vec![0x33, 0x22, 0x11, 0xff]
@@ -12,6 +13,7 @@ fn opaque_argb_bytes_swap_rgb_to_little_endian_bgra() {
 /// a straight-alpha white at half coverage would otherwise read as full white.
 #[test]
 fn premultiplied_argb_bytes_scale_channels_by_alpha() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(
         premultiplied_argb_bytes(&[255, 255, 255, 128]),
         vec![128, 128, 128, 128]
@@ -31,6 +33,7 @@ fn premultiplied_argb_bytes_scale_channels_by_alpha() {
 /// straight edges keep it, and radius 0 changes nothing.
 #[test]
 fn popup_tile_mask_clears_corner_alpha_and_keeps_the_interior() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let (w, h) = (40_usize, 30_usize);
     let mut rgba: Vec<u8> = (0..w * h).flat_map(|_| [0x33, 0x66, 0x99, 255]).collect();
     super::backdrop::round_popup_rgba(&mut rgba, w, h, 8);
@@ -50,6 +53,7 @@ fn popup_tile_mask_clears_corner_alpha_and_keeps_the_interior() {
 /// earns the masked desktop tile; no radius, no tile, so the popup's own corners show the scene.
 #[test]
 fn popup_without_published_radius_gets_no_desktop_tile() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(
         unmanaged_backdrop_tile(false, false, false, false, 0),
         BackdropTile::None,
@@ -59,6 +63,7 @@ fn popup_without_published_radius_gets_no_desktop_tile() {
 
 #[test]
 fn popup_with_published_radius_gets_a_masked_tile() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(
         unmanaged_backdrop_tile(false, false, false, false, 28),
         BackdropTile::Popup(28)
@@ -67,6 +72,7 @@ fn popup_with_published_radius_gets_a_masked_tile() {
 
 #[test]
 fn desktop_capture_flat_glass_and_desktop_layer_never_get_a_tile() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(
         unmanaged_backdrop_tile(true, false, false, false, 28),
         BackdropTile::None
@@ -83,6 +89,7 @@ fn desktop_capture_flat_glass_and_desktop_layer_never_get_a_tile() {
 
 #[test]
 fn dock_keeps_its_own_tile_whatever_its_radius() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(
         unmanaged_backdrop_tile(false, false, false, true, 0),
         BackdropTile::Dock
@@ -98,6 +105,7 @@ fn dock_keeps_its_own_tile_whatever_its_radius() {
 /// reach the corner.
 #[test]
 fn masked_popup_corner_composites_over_the_window_beneath() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let (w, h) = (40_usize, 30_usize);
     let mut rgba: Vec<u8> = (0..w * h).flat_map(|_| [0x00, 0xff, 0x00, 255]).collect();
     super::backdrop::round_popup_rgba(&mut rgba, w, h, 8);
@@ -120,6 +128,7 @@ fn masked_popup_corner_composites_over_the_window_beneath() {
 
 #[test]
 fn popup_tile_mask_with_radius_zero_is_a_no_op() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let mut rgba = vec![0x11, 0x22, 0x33, 255, 1, 2, 3, 255];
     let before = rgba.clone();
     super::backdrop::round_popup_rgba(&mut rgba, 2, 1, 0);
@@ -128,6 +137,7 @@ fn popup_tile_mask_with_radius_zero_is_a_no_op() {
 
 #[test]
 fn crop_clamps_to_the_output_and_samples_the_reduced_capture() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     // Output 8x8 stored at 2x2: stored pixel (x, y) has R = 10 * (2y + x) + 1.
     let pixels: Vec<u8> = (0..4u8).flat_map(|i| [10 * i + 1, 0, 0, 255]).collect();
     let mut decorations = Decorations::default();
@@ -147,6 +157,7 @@ fn crop_clamps_to_the_output_and_samples_the_reduced_capture() {
 
 #[test]
 fn desktop_capture_is_stored_at_reduced_size() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(stored_size((1280, 800)), (320, 200));
     assert_eq!(
         stored_size((1281, 801)),
@@ -158,6 +169,7 @@ fn desktop_capture_is_stored_at_reduced_size() {
 
 #[test]
 fn strip_downscale_box_averages_blocks_across_strips() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     // 4x8 output in two 4-row strips; the top block is 0, the bottom block is 200 (every channel).
     let width = 4;
     let top = vec![0u8; width * 4 * 4];
@@ -172,6 +184,7 @@ fn strip_downscale_box_averages_blocks_across_strips() {
 /// The opaque fast path must equal the general premultiply for every channel and alpha.
 #[test]
 fn premultiplied_argb_bytes_match_the_formula_for_every_channel_and_alpha() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     for alpha in 0..=255_u32 {
         for channel in 0..=255_u32 {
             let rgba = [
@@ -218,6 +231,7 @@ fn downscale_reference(
 
 #[test]
 fn strip_downscale_matches_the_reference_for_full_and_partial_blocks() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     // Widths and heights that are and are not multiples of the scale, strips split mid-image.
     for (width, height) in [(16_usize, 16_usize), (17, 13), (5, 9), (1, 1), (7, 4)] {
         let sw = width.div_ceil(DESKTOP_SCALE);
@@ -242,6 +256,7 @@ fn strip_downscale_matches_the_reference_for_full_and_partial_blocks() {
 /// menu is 375x50 device px; a logical-size tile covered only 80% of it.
 #[test]
 fn popup_tile_uses_the_device_rect_at_125_and_150_percent() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     use crate::model::Rect;
     let rect = Rect::new(100, 200, 300, 40);
     let at_125 = super::client_backdrop_rect(rect, 1.25);
@@ -258,6 +273,7 @@ fn popup_tile_uses_the_device_rect_at_125_and_150_percent() {
 /// device px, from a 8 logical radius) are transparent and the centre stays opaque.
 #[test]
 fn popup_tile_mask_at_125_percent_uses_device_radius() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let (w, h) = (375_usize, 50_usize);
     let mut rgba: Vec<u8> = (0..w * h).flat_map(|_| [0x00, 0xff, 0x00, 255]).collect();
     super::backdrop::round_popup_rgba(&mut rgba, w, h, 10);

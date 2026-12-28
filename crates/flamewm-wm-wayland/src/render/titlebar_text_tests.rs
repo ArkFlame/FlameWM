@@ -4,7 +4,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
@@ -18,23 +17,6 @@ const W: i32 = 480;
 const TITLE: &str = "Terminal - ~/projects/flamewm";
 /// Background the PNGs are composited over, so translucent edges show as they would on a dark desktop.
 const BACKGROUND: [u8; 3] = [0x20, 0x22, 0x26];
-const IBM_PLEX: &str = "/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-Regular.ttf";
-const NOTO: &str = "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf";
-
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    crate::render::GLASS_STATICS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
-
-fn install_font() {
-    let candidates = [Path::new(IBM_PLEX), Path::new(NOTO)];
-    let path = candidates
-        .iter()
-        .find(|path| path.exists())
-        .expect("a titlebar test font is installed under /usr/share/fonts");
-    crate::font::install_for_test(path).expect("the test font parses");
-}
 
 /// Band of the bar that holds the centred title: its middle half, clear of the controls.
 fn title_band(w: usize) -> (usize, usize) {
@@ -133,8 +115,7 @@ fn bar_pixels(scale: f64) -> (Vec<u8>, usize, usize) {
 
 #[test]
 fn title_text_is_rasterised_at_device_pixels_for_every_output_scale() {
-    let _guard = lock();
-    install_font();
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Installed);
     for (scale, name) in [
         (1.0, "titlebar-1.00-ibm-plex"),
         (1.25, "titlebar-1.25-ibm-plex"),
@@ -165,8 +146,7 @@ fn title_text_is_rasterised_at_device_pixels_for_every_output_scale() {
 fn a_bar_painted_before_the_font_loads_shows_the_bitmap_fallback() {
     // This is the state a titlebar paints while the font search runs. Before the fix, cached bars kept
     // it after the font was ready; this test pins the fallback so the PNG shows what users saw.
-    let _guard = lock();
-    crate::font::absent_for_test();
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let (pixels, w, h) = bar_pixels(1.25);
     let colours = title_colours(&pixels, w, h);
     assert!(
@@ -178,8 +158,7 @@ fn a_bar_painted_before_the_font_loads_shows_the_bitmap_fallback() {
 
 #[test]
 fn the_font_loading_drops_bars_painted_with_the_fallback() {
-    let _guard = lock();
-    crate::font::absent_for_test();
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let (pixels, w, h) = bar_pixels(1.25);
     let mut decorations = Decorations::default();
     decorations.parts.insert(
@@ -204,7 +183,6 @@ fn the_font_loading_drops_bars_painted_with_the_fallback() {
             desktop: Default::default(),
         },
     );
-    install_font();
     decorations.invalidate_bars();
     assert!(
         decorations.parts.is_empty(),

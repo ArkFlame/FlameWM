@@ -1465,9 +1465,7 @@ mod in_place_paint_tests {
 
     #[test]
     fn into_a_reused_buffer_matches_a_fresh_bar_byte_for_byte() {
-        let _guard = crate::render::GLASS_STATICS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let width = 320;
         let fresh = chrome_pixels_over(width, true, false, false, Feedback::default(), "A", None);
         // A buffer holding a previous title's pixels must be fully overwritten.
@@ -1502,9 +1500,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn hover_repaint_touches_only_the_button_rect() {
-        let _guard = crate::render::GLASS_STATICS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let rest = bar(Feedback::default());
         let slot = control_slots(W, false)
             .into_iter()
@@ -1548,9 +1544,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn moving_hover_between_buttons_repaints_both_back_to_match_full_rebuild() {
-        let _guard = crate::render::GLASS_STATICS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let mut pixels = bar(Feedback::default());
         let slots = control_slots(W, false);
         let min = Feedback {
@@ -1603,9 +1597,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn unchanged_feedback_repaints_nothing() {
-        let _guard = crate::render::GLASS_STATICS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let rest = Feedback::default();
         let mut pixels = bar(rest);
         let before = pixels.clone();
@@ -1626,9 +1618,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn repaint_feedback_on_cached_bar_skips_unchanged_bar() {
-        let _guard = crate::render::GLASS_STATICS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let rest = Feedback::default();
         let mut buffer = ChromeBuffer {
             origin: (0, 0),
@@ -1664,6 +1654,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn unchanged_feedback_damages_nothing() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let slots = control_slots(W, false);
         let rest = Feedback::default();
         assert_eq!(feedback_damage(rest, rest, &slots, W), None);
@@ -1676,6 +1667,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn moving_hover_between_buttons_damages_one_span_covering_both() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let slots = control_slots(W, false);
         let span = |button| {
             let slot = slots
@@ -1719,6 +1711,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn feedback_damage_is_clipped_to_the_bar() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let rest = Feedback::default();
         let narrow = 10;
         let slots = control_slots(narrow, false);
@@ -1749,9 +1742,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn feedback_damage_spans_the_device_bar_height_at_scale_two() {
-        let _guard = crate::render::GLASS_STATICS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let scale = 2.0;
         let rest = Feedback::default();
         let hover = Feedback {
@@ -1772,9 +1763,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn repaint_feedback_on_narrow_bar_stays_inside_buffer() {
-        let _guard = crate::render::GLASS_STATICS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         // Narrower than the three controls: their spans start left of 0 or end past the bar.
         let narrow = 10;
         let rest = Feedback::default();
@@ -1810,9 +1799,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn repaint_feedback_with_no_visible_change_skips_the_buffer() {
-        let _guard = crate::render::GLASS_STATICS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         // Minimize lies outside a bar this narrow, so its hover changes no pixel.
         let narrow = 10;
         let rest = Feedback::default();
@@ -1848,6 +1835,7 @@ mod hover_repaint_tests {
 
     #[test]
     fn owned_span_never_leaves_the_bar_texture() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         // Every control on every narrow bar: the damaged columns must stay inside the texture.
         for w in 1..=64 {
             for slot in control_slots(w, false) {
@@ -1870,9 +1858,7 @@ mod translucent_backdrop_tests {
     /// as (4, 0, 60). Restores the default fill afterwards, as the other glass tests do.
     #[test]
     fn translucent_bar_composites_known_wallpaper_in_rgb_order() {
-        let _guard = crate::render::GLASS_STATICS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let width = 400usize;
         let h = TITLEBAR_HEIGHT as usize;
         let backdrop: Vec<u8> = (0..width * h).flat_map(|_| [240u8, 0, 15, 255]).collect();
@@ -1902,6 +1888,7 @@ mod crop_stamp_tests {
 
     #[test]
     fn crop_copies_only_its_texels_as_opaque_bgra() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         // Stored 2x2 RGBA texels; the crop is the right column (x = 1), both rows.
         let pixels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let mut bytes = [0_u8; 8];
@@ -1911,6 +1898,7 @@ mod crop_stamp_tests {
 
     #[test]
     fn upload_is_reused_at_an_offset_while_it_covers_the_crop() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         // Upload holds texels x 10..30, y 4..12. A crop inside it reuses it at that offset.
         let cached = ((10, 4), (20, 8));
         assert_eq!(upload_offset(cached, ((12, 5), (5, 3))), Some((2, 1)));
@@ -1925,6 +1913,7 @@ mod crop_stamp_tests {
 
     #[test]
     fn padded_region_keeps_sampled_texels_and_shifts_src_to_match() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let needed = CropRegion {
             origin: (20, 6),
             size: (10, 5),
@@ -1941,6 +1930,7 @@ mod crop_stamp_tests {
 
     #[test]
     fn moving_bar_changes_its_texels_but_not_when_it_stays_put() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let rect = Rect::new(0, 0, 100, TITLEBAR_HEIGHT);
         let stored = (100, 100);
         let here =
@@ -1961,6 +1951,7 @@ mod crop_stamp_tests {
 
     #[test]
     fn bar_outside_the_capture_has_no_crop() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let far = Rect::new(1_000_000, 0, 100, TITLEBAR_HEIGHT);
         assert!(desktop_crop_region((100, 100), far, 1.0, (0, 0).into()).is_none());
     }
@@ -1970,6 +1961,7 @@ mod crop_stamp_tests {
     /// Texel x = (1400*1.25 - 1700)/4 = 12.5 (floor 12, minus the one-texel margin) -> 11.
     #[test]
     fn bar_crop_is_relative_to_a_primary_that_is_not_at_the_origin() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let stored = (480, 270);
         let bar = Rect::new(1400, 100, 300, TITLEBAR_HEIGHT);
         let region = desktop_crop_region(stored, bar, 1.25, (1700, 0).into()).expect("inside");
@@ -1980,6 +1972,7 @@ mod crop_stamp_tests {
     /// Texel y = (800*1.25 - 960)/4 = 10 (about 9.97) -> floor 9, minus the margin -> 8.
     #[test]
     fn bar_crop_is_relative_to_a_primary_below_the_origin() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let stored = (480, 270);
         let bar = Rect::new(100, 800, 300, TITLEBAR_HEIGHT);
         let region = desktop_crop_region(stored, bar, 1.25, (0, 960).into()).expect("inside");
@@ -1991,6 +1984,7 @@ mod crop_stamp_tests {
     /// the primary's own pixels instead of falling off the texture.
     #[test]
     fn bar_below_the_primary_origin_is_cropped_only_after_subtracting_it() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let stored = (480, 270);
         let bar = Rect::new(100, 1000, 300, TITLEBAR_HEIGHT);
         assert!(desktop_crop_region(stored, bar, 1.25, (0, 0).into()).is_none());
@@ -2019,6 +2013,7 @@ mod title_text_tests {
 
     #[test]
     fn default_style_keeps_the_built_in_title_size() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let built_in = (TITLEBAR_HEIGHT as f32 * 0.42).max(8.0);
         assert_eq!(title_font_px(TitleStyle::DEFAULT, 1.0), built_in);
         assert_eq!(title_font_px(TitleStyle::DEFAULT, 2.0), built_in * 2.0);
@@ -2026,6 +2021,7 @@ mod title_text_tests {
 
     #[test]
     fn size_offset_adds_logical_pixels_before_the_device_scale() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let base = title_font_px(with_style(0, 100), 1.0);
         assert!((title_font_px(with_style(2, 100), 1.0) - (base + 2.0)).abs() < 1e-4);
         assert!((title_font_px(with_style(2, 100), 1.25) - (base + 2.0) * 1.25).abs() < 1e-4);
@@ -2033,6 +2029,7 @@ mod title_text_tests {
 
     #[test]
     fn text_scale_multiplies_the_title_and_device_scale_applies_once_more() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let base = title_font_px(with_style(0, 100), 1.0);
         assert!((title_font_px(with_style(0, 125), 1.0) - base * 1.25).abs() < 1e-4);
         assert!((title_font_px(with_style(0, 125), 1.25) - base * 1.25 * 1.25).abs() < 1e-4);
@@ -2040,6 +2037,7 @@ mod title_text_tests {
 
     #[test]
     fn baseline_centres_the_x_height_and_follows_the_title_size() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         assert_eq!(title_baseline(40, 10.0), 20 + 4);
         assert_eq!(title_baseline(40, 12.0), 20 + 4);
         let larger = title_font_px(with_style(2, 125), 1.0);
@@ -2053,6 +2051,7 @@ mod title_text_tests {
 
     #[test]
     fn bold_widens_each_stroke_one_pixel_to_the_right_within_its_row() {
+        let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
         let row = [0_u8, 255, 0];
         assert_eq!(emboldened(&row, 0, 3), 0);
         assert_eq!(emboldened(&row, 1, 3), 255);

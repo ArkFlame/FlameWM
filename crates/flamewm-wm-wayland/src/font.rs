@@ -225,30 +225,62 @@ pub fn take_ready() -> bool {
     READY.swap(false, Ordering::AcqRel)
 }
 
-/// Test-only: makes `path` the loaded title font, exactly as a committed worker search would.
+/// Test-only: the title font state a test renders with.
 #[cfg(test)]
-pub(crate) fn install_for_test(path: &Path) -> Result<(), String> {
-    let font = parse_file(path)?;
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TestFont {
+    /// No titlebar font: bars paint the bitmap fallback and no search starts for an hour, so the
+    /// result does not depend on the machine's installed fonts.
+    Absent,
+    /// The first system font from the candidate list below, loaded as a committed search would.
+    Installed,
+}
+
+/// Test-only: the one lock every test that renders titlebar text, or reads the font statics, holds.
+/// It is the same mutex as the glass statics, so no test can take two of them in either order.
+///
+/// The guard pins the whole font state before returning: the family and title style go back to the
+/// product defaults and the slot becomes `font`. A search worker started by an earlier test cannot
+/// commit after this, because the generation is bumped. Without the pin, the first glyph lookup of a
+/// test starts a real search whose commit lands mid-test and changes the bars it is comparing.
+#[cfg(test)]
+pub(crate) fn lock_for_test(font: TestFont) -> MutexGuard<'static, ()> {
+    let guard = locked(&crate::render::GLASS_STATICS);
+    *locked(&PREFERRED) = None;
+    *locked(&TITLE_STYLE) = TitleStyle::DEFAULT;
+    match font {
+        TestFont::Absent => {
+            let mut slot = locked(&FONT);
+            GENERATION.fetch_add(1, Ordering::AcqRel);
+            *slot = FontSlot::Missing {
+                retry_at: Instant::now() + Duration::from_secs(3600),
+            };
+        }
+        TestFont::Installed => install_test_font(),
+    }
+    guard
+}
+
+/// Test-only: loads the first candidate font that exists on this machine as the title font. Call it
+/// only while holding the guard from [`lock_for_test`].
+#[cfg(test)]
+pub(crate) fn install_test_font() {
+    const CANDIDATES: [&str; 2] = [
+        "/usr/share/fonts/truetype/ibm-plex/IBMPlexSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    ];
+    let path = CANDIDATES
+        .iter()
+        .map(Path::new)
+        .find(|path| path.exists())
+        .expect("a titlebar test font is installed under /usr/share/fonts");
+    let font = parse_file(path).expect("the test font parses");
     let mut slot = locked(&FONT);
-    // A search still running on a worker from an earlier test must not commit over this font.
     GENERATION.fetch_add(1, Ordering::AcqRel);
     *slot = FontSlot::Loaded(TitleFont {
         font,
         cache: HashMap::new(),
     });
-    Ok(())
-}
-
-/// Test-only: the state of a titlebar font that is absent. Titlebars paint their bitmap glyphs and no
-/// search starts for an hour, so the result does not depend on the machine's installed fonts.
-#[cfg(test)]
-pub(crate) fn absent_for_test() {
-    let mut slot = locked(&FONT);
-    // A search still running on a worker from an earlier test must not commit a font after this reset.
-    GENERATION.fetch_add(1, Ordering::AcqRel);
-    *slot = FontSlot::Missing {
-        retry_at: Instant::now() + Duration::from_secs(3600),
-    };
 }
 
 fn slot_from_load(loaded: Result<TitleFont, String>) -> FontSlot {

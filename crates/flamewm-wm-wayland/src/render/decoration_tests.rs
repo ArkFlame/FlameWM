@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn titlebar_ink_is_the_contrast_pick_for_the_painted_material() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     // Dark keeps the shipped Dark glass and Dark ink, chosen by the shared owner.
     assert_eq!(
         ink_for_material(false),
@@ -17,6 +18,7 @@ fn titlebar_ink_is_the_contrast_pick_for_the_painted_material() {
 
 #[test]
 fn decorated_body_backdrop_spans_the_configured_client_extent() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     // Configured 640x420 body under a titlebar: a shorter buffer must still sit on the full body.
     let rect = Rect::new(100, 100 + TITLEBAR_HEIGHT, 640, 420);
     let frame = Rect::new(100, 100, 640, 420 + TITLEBAR_HEIGHT);
@@ -30,6 +32,7 @@ fn decorated_body_backdrop_spans_the_configured_client_extent() {
 
 #[test]
 fn light_titlebar_paints_light_material_with_light_ink() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(
         titlebar_material(true),
         flamewm_skin::palette::LIGHT_PANEL.0
@@ -43,6 +46,7 @@ fn light_titlebar_paints_light_material_with_light_ink() {
 
 #[test]
 fn titlebar_is_left_out_of_the_desktop_capture_it_samples() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     // A bar blurs the capture beneath itself. Its own fill inside that capture would be tinted a
     // second time (about 13 of 50 in the red channel over a 200 pixel at the default 75% fill), so
     // the scene keeps the bar and the capture never does.
@@ -52,6 +56,7 @@ fn titlebar_is_left_out_of_the_desktop_capture_it_samples() {
 
 #[test]
 fn chrome_uses_skin_height_and_rounded_alpha() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(TITLEBAR_HEIGHT, 31);
     let pixels = chrome_pixels(200, true, Mode::Normal, None, "FlameWM Terminal");
     assert_eq!(pixels.len(), 200 * 31 * 4);
@@ -61,6 +66,7 @@ fn chrome_uses_skin_height_and_rounded_alpha() {
 
 #[test]
 fn titlebar_corner_radius_is_system_radius_clamped_and_square_in_layout_states() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(
         titlebar_corner_radius(true, 200, 31),
         12,
@@ -81,6 +87,7 @@ fn titlebar_corner_radius_is_system_radius_clamped_and_square_in_layout_states()
 
 #[test]
 fn titlebar_top_corners_are_antialiased_at_system_radius() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let pixels = chrome_pixels(200, true, Mode::Normal, None, "Terminal");
     let alpha = |x: usize, y: usize| pixels[(y * 200 + x) * 4 + 3];
     assert_eq!(alpha(0, 0), 0, "outer corner pixel is outside the arc");
@@ -102,6 +109,7 @@ fn titlebar_top_corners_are_antialiased_at_system_radius() {
 /// straight band above its client, and only a floating window is rounded at all.
 #[test]
 fn client_corner_radii_follow_the_x11_shape_policy() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let deco = |mode: Mode| client_corner_radii_for(mode, true, 300, 200, DecorationStyle::Rounded);
     assert_eq!(
         deco(Mode::Normal),
@@ -132,6 +140,7 @@ fn client_corner_radii_follow_the_x11_shape_policy() {
 /// side when the client carries four arcs, the full short side when only the bottom pair does.
 #[test]
 fn client_corner_radii_clamp_to_the_short_side() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(
         client_corner_radii_for(Mode::Normal, false, 40, 400, DecorationStyle::Rounded),
         [12; 4],
@@ -157,6 +166,7 @@ fn client_corner_radii_clamp_to_the_short_side() {
 /// hard-coded 24 can survive a style change.
 #[test]
 fn client_corner_radii_come_from_the_skin_style() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     assert_eq!(
         client_corner_radii_for(Mode::Normal, false, 300, 200, DecorationStyle::Squared),
         [0; 4]
@@ -180,6 +190,7 @@ fn client_corner_radii_come_from_the_skin_style() {
 /// rectangular border (radius 0), a floating window's ring follows the skin arc.
 #[test]
 fn outline_radius_is_square_for_every_layout_state() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     use crate::model::WindowModel;
 
     let work = Rect::new(0, 0, 300, 200);
@@ -205,6 +216,7 @@ fn outline_radius_is_square_for_every_layout_state() {
 /// disagree with the frame it is clipping.
 #[test]
 fn client_corner_radii_read_the_windows_band_and_mode() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     use crate::model::WindowModel;
 
     let work = Rect::new(0, 0, 300, 200);
@@ -226,12 +238,14 @@ fn client_corner_radii_read_the_windows_band_and_mode() {
 
 #[test]
 fn maximized_titlebar_corner_is_not_cut() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let pixels = chrome_pixels(200, true, Mode::Maximized, None, "Terminal");
     assert!(pixels[3] > 0, "square corner stays opaque");
 }
 
 #[test]
 fn close_hover_is_local_to_control_and_keeps_alpha_corners() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let idle = chrome_pixels(400, true, Mode::Normal, None, "Terminal");
     let hover = chrome_pixels(400, true, Mode::Normal, Some(Button::Close), "Terminal");
     let index = |x: usize, y: usize| (y * 400 + x) * 4;
@@ -248,6 +262,7 @@ fn close_hover_is_local_to_control_and_keeps_alpha_corners() {
 
 #[test]
 fn desktop_capture_replaces_the_stamp_and_clears_pending_damage() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let commit = |n: usize| CommitCounter::from(n);
     let mut cache = Decorations::default();
     cache.set_desktop(
@@ -282,6 +297,7 @@ fn desktop_capture_replaces_the_stamp_and_clears_pending_damage() {
 
 #[test]
 fn idle_desktop_drops_the_output_sized_capture() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let commit = |n: usize| CommitCounter::from(n);
     let mut cache = Decorations::default();
     cache.set_desktop(
@@ -300,6 +316,7 @@ fn idle_desktop_drops_the_output_sized_capture() {
 
 #[test]
 fn each_output_keeps_its_own_capture() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let mut cache = Decorations::default();
     cache.set_desktop("A", (4, 3), (0, 0).into(), Vec::new(), vec![0; 4]);
     cache.set_desktop("B", (2, 2), (4, 0).into(), Vec::new(), vec![0; 4]);
@@ -315,6 +332,7 @@ fn each_output_keeps_its_own_capture() {
 
 #[test]
 fn replacing_a_capture_drops_only_its_own_popup_tiles() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let mut cache = Decorations::default();
     cache.set_desktop("A", (4, 3), (0, 0).into(), Vec::new(), vec![0; 4]);
     cache.set_desktop("B", (4, 3), (4, 0).into(), Vec::new(), vec![0; 4]);
@@ -345,6 +363,7 @@ fn replacing_a_capture_drops_only_its_own_popup_tiles() {
 
 #[test]
 fn dropping_the_capture_keeps_cached_bars() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let mut cache = Decorations::default();
     cache.parts.insert(
         1,
@@ -377,6 +396,7 @@ fn dropping_the_capture_keeps_cached_bars() {
 
 #[test]
 fn maximize_glyph_tracks_real_window_state() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let normal = chrome_pixels(400, true, Mode::Normal, None, "Terminal");
     let maximized = chrome_pixels(400, true, Mode::Maximized, None, "Terminal");
     assert_ne!(normal, maximized);
@@ -385,6 +405,7 @@ fn maximize_glyph_tracks_real_window_state() {
 
 #[test]
 fn narrow_frame_never_writes_outside_buffer() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     for width in [1, 12, 38, 77, 114] {
         assert_eq!(
             chrome_pixels(
@@ -402,9 +423,7 @@ fn narrow_frame_never_writes_outside_buffer() {
 
 #[test]
 fn proportional_title_renders_unicode_inside_the_title_region_only() {
-    let _guard = GLASS_STATICS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let width = 320;
     let blank = chrome_pixels(width, true, Mode::Normal, None, "");
     let titled = chrome_pixels(
@@ -450,6 +469,7 @@ fn proportional_title_renders_unicode_inside_the_title_region_only() {
 
 #[test]
 fn title_text_stays_out_of_button_pixels_on_narrow_windows() {
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     for width in [1, 12, 38, 114, 150, 220] {
         let available =
             chrome::title_available_width(0, width - chrome::controls_width(), chrome::TITLE_PAD);
@@ -471,9 +491,7 @@ fn title_text_stays_out_of_button_pixels_on_narrow_windows() {
 
 #[test]
 fn chrome_stable_and_buttons_are_glyphs_not_coloured_squares() {
-    let _guard = GLASS_STATICS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _guard = crate::font::lock_for_test(crate::font::TestFont::Absent);
     let first = chrome_pixels(400, true, Mode::Normal, None, "FlameWM Terminal");
     assert_eq!(
         first,
