@@ -160,16 +160,6 @@ fn current_probe_key(providers: &[UsageProvider], cancellation: &UsageCancellati
     probe_key(providers, files, command_code_token, cancellation)
 }
 
-/// Visibility from the probe cache, answered on the UI thread with no worker: the key takes two
-/// `metadata` calls, and the answer is served only when it matches and the backstop has not
-/// expired. `None` means a worker probe is needed.
-#[must_use]
-fn cached_widget_visible(providers: &[UsageProvider], now: Instant) -> Option<bool> {
-    let key = current_probe_key(providers, &UsageCancellation::default());
-    let slot = PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cached_visibility(slot.as_ref(), &key, now)
-}
-
 /// Widget visibility, re-probed when the key changed, the backstop expired, or `force` is set (a
 /// settings change). A hit reads no credential contents; a miss runs the same probe as before and
 /// stores its result. The first call has no cache entry, so it always probes.
@@ -437,11 +427,10 @@ impl ShellLoop {
 
     /// Credentials probe for the tray widget: local file reads only, run when forced (a provider
     /// or taskbar-item change; an interval-only change is not) and otherwise every
-    /// `usage_probe_period` (the backstop while hidden). A period that comes due is answered
-    /// inline from the probe cache when the credential stats still match, with no worker; only a
-    /// miss, a forced probe, or an expired backstop starts a worker. A changed result reprojects
-    /// the panel tray at once. While the taskbar usage item is off there is no probe at all;
-    /// turning it on forces one, so the first tick after it probes at once and the deadline
+    /// `usage_probe_period` (the backstop while hidden). A period that comes due starts a worker,
+    /// which answers from the probe cache when the credential stats still match. A changed result
+    /// reprojects the panel tray at once. While the taskbar usage item is off there is no probe at
+    /// all; turning it on forces one, so the first tick after it probes at once and the deadline
     /// re-arms from that probe.
     fn probe_usage_widget(&mut self, runtime: &mut SurfaceRuntime, now: Instant, forced: bool) {
         // Apply a finished probe first. The worker sends its result before the wake, so it is queued.
@@ -522,16 +511,10 @@ impl ShellLoop {
             return;
         }
         self.usage_probed_at = Some(now);
-        // An unforced probe whose credential stats match the cache is answered here, with no worker.
-        // A forced probe always re-reads the credentials on the worker.
-        if !forced {
-            if let Some(visible) = cached_widget_visible(&self.usage.enabled, now) {
-                self.apply_usage_widget_visible(runtime, visible);
-                return;
-            }
-        }
+        // Every probe runs on the worker, including one whose credential stats match the cache:
+        // the stats are file metadata calls, which must not block the UI thread. The worker
+        // consults the cache itself, and the UI thread only applies the answer.
         let providers = self.usage.enabled.clone();
-        // A cache miss reads the credentials on a worker; the UI thread only applies the answer.
         let waker = self.result_wake.waker();
         let cancellation = self
             .usage_cancellation
