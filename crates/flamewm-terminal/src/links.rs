@@ -7,7 +7,11 @@
 use std::io;
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
+
+/// How often the reaper re-checks the children it holds while none of them has exited.
+const REAP_POLL: Duration = Duration::from_millis(250);
 
 const SCHEMES: [&str; 3] = ["https://", "http://", "file://"];
 
@@ -171,15 +175,42 @@ fn reaper() -> Option<&'static Sender<Child>> {
             let (children, queue) = mpsc::channel::<Child>();
             std::thread::Builder::new()
                 .name("flamewm-terminal-reap".into())
-                .spawn(move || {
-                    for mut child in queue {
-                        let _ = child.wait();
-                    }
-                })
+                .spawn(move || reap_loop(queue))
                 .ok()
                 .map(|_| children)
         })
         .as_ref()
+}
+
+/// Reaps every child sent on `queue` without letting one long-running child hold back the rest. A
+/// link handler can stay in the foreground until its window closes, so blocking on the oldest child
+/// would leave every later `xdg-open` a zombie for as long as that handler lives. Pending children
+/// are checked with `try_wait` on each wake instead.
+fn reap_loop(queue: Receiver<Child>) {
+    let mut pending: Vec<Child> = Vec::new();
+    loop {
+        if pending.is_empty() {
+            match queue.recv() {
+                Ok(child) => pending.push(child),
+                Err(_) => return,
+            }
+        } else {
+            match queue.recv_timeout(REAP_POLL) {
+                Ok(child) => pending.push(child),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    for mut child in pending {
+                        let _ = child.wait();
+                    }
+                    return;
+                }
+            }
+        }
+        pending.extend(queue.try_iter());
+        // A child that has exited is reaped by `try_wait` and dropped. A failed status read drops it
+        // too: there is nothing more the reaper can do for that child.
+        pending.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
 }
 
 #[cfg(test)]
@@ -269,5 +300,28 @@ mod tests {
             open("--option").is_err(),
             "rejected before any process starts"
         );
+    }
+
+    #[test]
+    fn reaper_reaps_a_quick_child_while_a_long_one_still_runs() {
+        use std::time::Instant;
+
+        let (sender, queue) = mpsc::channel::<Child>();
+        std::thread::spawn(move || reap_loop(queue));
+        let slow = Command::new("sleep").arg("5").spawn().expect("spawn sleep");
+        sender.send(slow).expect("reaper alive");
+        let quick = Command::new("true").spawn().expect("spawn true");
+        let quick_pid = quick.id();
+        sender.send(quick).expect("reaper alive");
+        // A reaped child leaves no /proc entry; an unreaped one stays as a zombie until it is waited on.
+        let proc_entry = format!("/proc/{quick_pid}");
+        let started = Instant::now();
+        while std::path::Path::new(&proc_entry).exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "quick child stayed a zombie behind the long-running one"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

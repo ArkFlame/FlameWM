@@ -30,6 +30,8 @@ const MEMORY_LOW: &str = "MemoryLow=256M";
 /// Bounds the one-time `systemd-run` probe. The caller is the session or the compositor, so a user
 /// manager that never answers must not hang them: a timeout counts as "not usable".
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Step between checks of the running probe: short enough that a quick probe costs almost nothing.
+const PROBE_POLL: Duration = Duration::from_millis(10);
 
 /// Per-process sequence for scope names; unique for this process lifetime.
 static SCOPE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -98,23 +100,47 @@ pub fn user_scopes_usable() -> bool {
 
 /// `systemd-run --user --scope -- /bin/true` exits 0 only when a transient scope can be created.
 fn probe_scopes() -> bool {
-    let Ok(mut child) = Command::new("systemd-run")
+    let mut command = Command::new("systemd-run");
+    command
         .args(["--user", "--scope", "--quiet", "--", "/bin/true"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    run_bounded_probe(command, PROBE_TIMEOUT)
+}
+
+/// Runs `command` and reports whether it exits 0 within `timeout`. A probe still running at the
+/// deadline is killed and reaped, so a user manager that never answers leaves no `systemd-run`
+/// behind; the caller stops waiting at the same deadline.
+fn run_bounded_probe(mut command: Command, timeout: Duration) -> bool {
+    let Ok(mut child) = command.spawn() else {
         return false;
     };
     let (verdict, answer) = std::sync::mpsc::channel();
-    // The waiter owns and reaps the child; after a timeout it simply finishes whenever systemd-run does.
     let waiter = std::thread::Builder::new()
         .name("flamewm-scope-probe".into())
         .spawn(move || {
-            let _ = verdict.send(child.wait().is_ok_and(|status| status.success()));
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let _ = verdict.send(status.success());
+                        return;
+                    }
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(PROBE_POLL);
+                    }
+                    // Past the deadline, or no status can be read: answer, then kill and reap.
+                    _ => {
+                        let _ = verdict.send(false);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                }
+            }
         });
-    waiter.is_ok() && answer.recv_timeout(PROBE_TIMEOUT).unwrap_or(false)
+    waiter.is_ok() && answer.recv_timeout(timeout).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -126,6 +152,22 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn bounded_probe_reports_the_exit_status_of_a_quick_command() {
+        assert!(run_bounded_probe(Command::new("true"), Duration::from_secs(5)));
+        assert!(!run_bounded_probe(Command::new("false"), Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn bounded_probe_gives_up_on_a_hung_command_at_its_deadline() {
+        let started = std::time::Instant::now();
+        assert!(!run_bounded_probe(
+            Command::new("sleep").arg("30"),
+            Duration::from_millis(200)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
