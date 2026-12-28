@@ -1,6 +1,6 @@
 use super::*;
-use flamewm_api::DesktopAppId;
 use flamewm_api::session::SessionCapabilities;
+use flamewm_api::DesktopAppId;
 
 fn application(categories: &[&str]) -> DesktopApplication {
     DesktopApplication {

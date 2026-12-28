@@ -183,7 +183,7 @@ pub(super) fn month_name(month: u8) -> &'static str {
 
 #[cfg(test)]
 mod clock_display_tests {
-    use super::{ClockDisplay, ClockFormat, clock_time_text};
+    use super::{clock_time_text, ClockDisplay, ClockFormat};
     use chrono::{Local, TimeZone};
 
     fn at(hour: u32, minute: u32, second: u32) -> chrono::DateTime<Local> {

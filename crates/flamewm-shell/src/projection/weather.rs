@@ -9,7 +9,7 @@ use crate::weather_host::{LocationSearch, SearchStatus};
 use flamewm_weather::weather::{TemperatureUnit, WeatherCondition, WeatherSettings, WeatherState};
 use flamewm_weather::weather_tint::icon_tint_variable;
 pub use flamewm_weather::weather_view::{
-    WEATHER_DAY_ROWS, condition_label, place_name, popup_view, tray_view,
+    condition_label, place_name, popup_view, tray_view, WEATHER_DAY_ROWS,
 };
 
 /// Icon node suffix, e.g. `Clear` -> `clear`, `Unknown` -> `none-available`.
@@ -409,10 +409,9 @@ mod tests {
         )
         .unwrap();
         assert!(!doc.visible["weather-day-1-name"]);
-        assert!(
-            !doc.foreground_variables
-                .contains_key("weather-day-1-icon-showers")
-        );
+        assert!(!doc
+            .foreground_variables
+            .contains_key("weather-day-1-icon-showers"));
         assert_eq!(doc.texts["weather-result-1"], "Berlin, Germany");
         assert!(doc.visible["weather-result-1"]);
         assert!(!doc.visible["weather-result-2"]);

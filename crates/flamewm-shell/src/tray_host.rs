@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use flamewm_api::Point;
 use flamewm_dbus_reactor::BusWatch;
 use flamewm_tray::{
-    IconCacheKey, IconPixmap, ItemAction, ItemKey, ItemProps, LayoutReply, Status, TrayMenuRow,
-    TrayWatcher, parse_layout, plan_overflow, top_level_rows,
+    parse_layout, plan_overflow, top_level_rows, IconCacheKey, IconPixmap, ItemAction, ItemKey,
+    ItemProps, LayoutReply, Status, TrayMenuRow, TrayWatcher,
 };
 use flamewm_ui_x11::{
     ActionPhase, PointerButton, RuntimeImage, SurfaceEvent, SurfaceHandle, SurfaceRuntime,
@@ -291,7 +291,7 @@ fn slot_image(slot: &mut SlotImage, pixmap: &IconPixmap, key: &IconCacheKey) -> 
 /// is the only lost capability: the shell, panel, dock and window management keep running.
 fn record_tray_unavailable(cause: impl std::fmt::Display) {
     use flamewm_session_core::diagnostics::{
-        BlastRadius, FailureCode, FailureRecord, append_record, session_log_path,
+        append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
     };
     let fallback = std::path::PathBuf::from("/tmp/flamewm-session.log");
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -987,11 +987,9 @@ mod tests {
         assert_eq!(pages[1].first, 5);
         assert_eq!(pages[2].first, 10);
         assert_eq!(pages[2].shown, 3);
-        assert!(
-            pages
-                .iter()
-                .all(|window| window.chevron && window.pages == 3)
-        );
+        assert!(pages
+            .iter()
+            .all(|window| window.chevron && window.pages == 3));
         assert_eq!(pages[3].first, 0, "page wraps to the first page");
     }
 

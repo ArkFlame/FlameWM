@@ -326,6 +326,12 @@ pub fn xsettings_input_from_snapshot(snapshot: &SettingsSnapshot) -> XSettingsIn
         .collect();
     if input.appearance == AppearanceMode::System {
         input.appearance = flamewm_xsettings::resolve_system(host_scheme(&inherited));
+        // The icon family was resolved from the unresolved `system` string (light); redo it
+        // for the host's concrete mode so a dark host gets the dark Breeze variant.
+        input.icon_theme = resolve_icon_theme(
+            text_value(snapshot, "iconTheme").unwrap_or_default(),
+            input.appearance.as_str(),
+        );
     }
     // Installed GTK3 theme for the requested mode; absent themes keep the
     // Flame-* name so no dark request silently maps to a light theme.

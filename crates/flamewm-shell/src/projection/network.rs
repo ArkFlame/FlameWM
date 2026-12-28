@@ -1018,7 +1018,7 @@ mod bluetooth_row_tests {
 #[cfg(test)]
 mod network_template_tests {
     use super::*;
-    use crate::taskbar::status::network::{NETWORK_ROW_PITCH, network_viewport_height};
+    use crate::taskbar::status::network::{network_viewport_height, NETWORK_ROW_PITCH};
     use flamewm_api::system::ServiceAvailability;
 
     const NETWORK_ARTIFACT: &[u8] =

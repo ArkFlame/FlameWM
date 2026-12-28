@@ -1,6 +1,6 @@
 use super::*;
 use crate::bluetooth_dialog::{
-    BUTTON_IDS, BluetoothDialog, PairingState, Shown, button_focus_ring,
+    button_focus_ring, BluetoothDialog, PairingState, Shown, BUTTON_IDS,
 };
 use flamewm_integrations_linux::bluetooth_agent::PromptKind;
 
@@ -140,7 +140,7 @@ fn describe(kind: &PromptKind) -> Card {
 #[cfg(test)]
 mod focus_tests {
     use crate::bluetooth_dialog::{
-        BUTTON_IDS, button_activation, button_focus_ring, tab_focus_after_key,
+        button_activation, button_focus_ring, tab_focus_after_key, BUTTON_IDS,
     };
 
     fn key(modifiers: &str, name: &str) -> String {

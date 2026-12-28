@@ -23,7 +23,7 @@ pub fn project_calendar(
     today: (i32, u8, u8),
 ) -> Result<(), String> {
     // Adjacent-month cells render dim (cleared marker foreground).
-    use crate::calendar::{CalendarView, GridKey, year_page_start};
+    use crate::calendar::{year_page_start, CalendarView, GridKey};
     const ADJACENT_FG: UiColor = UiColor {
         r: 98,
         g: 104,
@@ -268,11 +268,9 @@ mod calendar_tests {
             document.backgrounds.get("calendar-pick-month-10"),
             Some(&TODAY_NEUTRAL)
         );
-        assert!(
-            document
-                .cleared
-                .contains(&"calendar-pick-month-3".to_owned())
-        );
+        assert!(document
+            .cleared
+            .contains(&"calendar-pick-month-3".to_owned()));
     }
 
     #[test]

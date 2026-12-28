@@ -3,8 +3,8 @@
 
 use flamewm_ui_x11::SurfaceRuntime;
 
-use super::ShellSurfaces;
 use super::card_surface::unmap_card;
+use super::ShellSurfaces;
 
 /// Root node of the card in `ui/shell/bluetooth.html`.
 const CARD_NODE_ID: &str = "bluetooth";

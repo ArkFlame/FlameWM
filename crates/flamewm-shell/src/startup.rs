@@ -1,5 +1,5 @@
 use super::notification_host::{
-    BUS_RETRY_INTERVAL, NotificationHost, STARTUP_HEAP_TRIM_DELAY, bus_retry_delay,
+    bus_retry_delay, NotificationHost, BUS_RETRY_INTERVAL, STARTUP_HEAP_TRIM_DELAY,
 };
 use super::*;
 use std::cell::Cell;
@@ -1382,12 +1382,16 @@ fn bus_retry_link_delay(attempt: u32, fast: bool) -> Duration {
 /// Attempt after a failed link: a fast probe restarts the normal schedule at its base (0), every
 /// other link saturates at `u32::MAX` instead of wrapping, and `bus_retry_delay` caps the delay.
 fn bus_retry_next_attempt(attempt: u32, fast: bool) -> u32 {
-    if fast { 0 } else { attempt.saturating_add(1) }
+    if fast {
+        0
+    } else {
+        attempt.saturating_add(1)
+    }
 }
 
 #[cfg(test)]
 mod bus_retry_link_tests {
-    use super::{BUS_RETRY_FAST_DELAY, bus_retry_link_delay};
+    use super::{bus_retry_link_delay, BUS_RETRY_FAST_DELAY};
     use std::time::Duration;
 
     #[test]
@@ -2323,7 +2327,7 @@ fn profile_interval_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::notification_host::{NOTIFICATION_ARTIFACT, display_text};
+    use super::notification_host::{display_text, NOTIFICATION_ARTIFACT};
     use super::*;
     use flamewm_reactor::{SystemWallClock, WallClockSource};
 
