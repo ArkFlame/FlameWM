@@ -1316,9 +1316,6 @@ dependencies = [
 [[package]]
 name = "flamewm-ui-layout-core"
 version = "0.2.85"
-dependencies = [
- "flamewm-api",
-]
 
 [[package]]
 name = "flamewm-ui-wayland"
@@ -1492,6 +1489,7 @@ name = "flamewm-xsettings"
 version = "0.2.85"
 dependencies = [
  "flamewm-api",
+ "rustix 1.1.6",
  "x11rb 0.14.0",
 ]
 

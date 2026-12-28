@@ -1,6 +1,6 @@
 # FlameWM Architecture Map
 
-Snapshot: 2026-11-08, `main` at `cb5999d1`, working tree. Edges are normal-kind dependencies between workspace crates from `cargo metadata --no-deps`: 57 crates, 243 edges, **no cycles**. Companion documents: [ARCHITECTURE.md](ARCHITECTURE.md) (product boundary and ownership rules), [QUALITY_SCORECARD.md](QUALITY_SCORECARD.md) (per-crate scores), [GPU_BACKENDS.md](GPU_BACKENDS.md).
+Snapshot: 2026-11-08, `main` at `cb5999d1`, working tree. Edges are normal-kind dependencies between workspace crates from `cargo metadata --no-deps`: 57 crates, 242 edges, **no cycles**. The 2026-12-27 edit removed the `ui-layout-core` -> `api` edge (243 -> 242) when the dead stack/grid solver was dropped; the per-crate rows below reflect that. Companion documents: [ARCHITECTURE.md](ARCHITECTURE.md) (product boundary and ownership rules), [QUALITY_SCORECARD.md](QUALITY_SCORECARD.md) (per-crate scores), [GPU_BACKENDS.md](GPU_BACKENDS.md).
 
 ## Layers
 
@@ -28,7 +28,7 @@ Ownership rules this map must respect, from [AGENTS.md](../AGENTS.md) and [ARCHI
 
 - **WM authority stays in layer 1.** `wm-x11` and `wm-wayland` do not depend on any product crate. Shell and desktop depend on `ui-*` and `control-*`, never the reverse.
 - **Native event sources live in `reactor`.** `reactor` has 9 dependents and no dependencies. `dbus-reactor` is its D-Bus peer, layer 0.
-- **Shared product policy is a leaf.** `api` is the most depended-on crate (fan-in 42) and has no workspace dependencies. This matches the rule that shortcut names and the workspace grid are defined once.
+- **Shared product policy is a leaf.** `api` is the most depended-on crate (fan-in 41) and has no workspace dependencies. This matches the rule that shortcut names and the workspace grid are defined once.
 
 ## Hubs and fan-out
 
@@ -36,9 +36,9 @@ Fan-in (dependents) shows what a change ripples into. Fan-out shows what a crate
 
 | Role | Crates (fan-in / fan-out) |
 |---|---|
-| Most depended-on | `api` 42/0, `ui-core` 18/3, `control-core` 14/2, `dbus-reactor` 14/2, `control-dbus` 13/5, `image-core` 13/1 |
+| Most depended-on | `api` 41/0, `ui-core` 18/3, `control-core` 14/2, `dbus-reactor` 14/2, `control-dbus` 13/5, `image-core` 13/1 |
 | Widest fan-out (candidates to narrow) | `desktop` 1/21, `shell` 1/21, `wm-x11` 1/18, `explorer` 1/17, `wm-wayland` 0/13 |
-| Leaves (no workspace deps) | `api`, `reactor`, `profiler`, `skin`, `clipboard`, `debug`, `ribbons`, `assistant-core`, `downloads-core` |
+| Leaves (no workspace deps) | `api`, `ui-layout-core`, `reactor`, `profiler`, `skin`, `clipboard`, `debug`, `ribbons`, `assistant-core`, `downloads-core` |
 
 Changes to `api`, `ui-core` or `image-core` rebuild most of the workspace. The build-time measurements in [BUILD_TIME_2026-11-05.md](BUILD_TIME_2026-11-05.md) show a `render-core` touch re-checks 21 units (71 s). Keep layer-0 interfaces stable.
 
@@ -74,7 +74,7 @@ Layer is the tier above. Fan-in and fan-out count workspace edges; LOC counts pr
 
 | Crate | Layer | Fan-in | Fan-out | Files | Prod LOC | Test LOC | Depends on |
 |---|---|---|---|---|---|---|---|
-| flamewm-api | 0 | 42 | 0 | 32 | 2733 | 820 | - |
+| flamewm-api | 0 | 41 | 0 | 32 | 2733 | 820 | - |
 | flamewm-assistant-core | 0 | 1 | 0 | 11 | 2304 | 1498 | - |
 | flamewm-clipboard | 0 | 5 | 0 | 5 | 825 | 299 | - |
 | flamewm-control-core | 0 | 14 | 2 | 3 | 769 | 797 | api, platform |
@@ -97,7 +97,7 @@ Layer is the tier above. Fan-in and fan-out count workspace edges; LOC counts pr
 | flamewm-shell-core | 0 | 2 | 3 | 14 | 2549 | 1871 | api, platform, ui-core |
 | flamewm-skin | 0 | 6 | 0 | 19 | 1439 | 613 | - |
 | flamewm-ui-core | 0 | 18 | 3 | 14 | 2281 | 1796 | api, skin, ui-layout-core |
-| flamewm-ui-layout-core | 0 | 1 | 1 | 1 | 394 | 62 | api |
+| flamewm-ui-layout-core | 0 | 1 | 0 | 1 | 11 | 0 | - |
 | flamewm-weather | 0 | 2 | 1 | 6 | 694 | 403 | api |
 | flamewm-widgets-core | 0 | 1 | 2 | 6 | 2025 | 784 | api, desktop-core |
 | flamewm-window-core | 0 | 2 | 1 | 5 | 506 | 585 | api |
