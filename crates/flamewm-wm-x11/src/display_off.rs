@@ -11,6 +11,7 @@
 use std::error::Error;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use x11rb::connection::RequestConnection;
 use x11rb::protocol::dpms::ConnectionExt as _;
@@ -21,6 +22,12 @@ static DESIRED_MINUTES: AtomicU16 = AtomicU16::new(0);
 static APPLIED_MINUTES: AtomicU16 = AtomicU16::new(0);
 /// The server's DPMS state before this module first wrote to it; `None` while the feature is off.
 static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+/// The last failed apply: the minutes it tried and the earliest time it may be tried again.
+static RETRY: Mutex<Option<(u16, Instant)>> = Mutex::new(None);
+
+/// Wait before a failed write is tried again. A refusing server then costs one round of requests per
+/// interval, not one per turn, and the failure is logged once per attempt rather than per turn.
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Saved {
@@ -43,27 +50,52 @@ pub(crate) fn timeouts_for(minutes: u16) -> (u16, u16, u16) {
 }
 
 /// Writes the live minutes when they changed; two atomic loads and no X round trip otherwise.
-/// The value is recorded before the write, so a failing server is not retried on every turn; the
-/// next settings change retries it.
+/// A failed write is recorded as applied only once it succeeds. It is retried after
+/// [`RETRY_INTERVAL`], or at once when the setting changes, so a transient refusal does not
+/// leave the server with the wrong timeouts until the next settings change.
 pub(crate) fn apply(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> {
     let desired = DESIRED_MINUTES.load(Ordering::Relaxed);
     if desired == APPLIED_MINUTES.load(Ordering::Relaxed) {
         return Ok(());
     }
-    APPLIED_MINUTES.store(desired, Ordering::Relaxed);
-    if desired == 0 {
+    let now = Instant::now();
+    if retry_pending(*retry_slot(), desired, now) {
+        return Ok(());
+    }
+    let result = if desired == 0 {
         restore(conn)
     } else {
         write(conn, desired)
+    };
+    match result {
+        Ok(()) => {
+            APPLIED_MINUTES.store(desired, Ordering::Relaxed);
+            *retry_slot() = None;
+            Ok(())
+        }
+        Err(error) => {
+            *retry_slot() = Some((desired, now + RETRY_INTERVAL));
+            Err(error)
+        }
     }
 }
 
 /// Puts back the server's DPMS state if this module changed it. Called when the WM exits.
 pub(crate) fn restore_on_exit(conn: &impl RequestConnection) {
     APPLIED_MINUTES.store(0, Ordering::Relaxed);
+    *retry_slot() = None;
     if let Err(error) = restore(conn) {
         eprintln!("flamewm: DPMS state not restored on exit: {error}");
     }
+}
+
+/// Whether the last failed apply was for `desired` and its retry interval has not yet passed.
+fn retry_pending(failed: Option<(u16, Instant)>, desired: u16, now: Instant) -> bool {
+    matches!(failed, Some((minutes, at)) if minutes == desired && now < at)
+}
+
+fn retry_slot() -> MutexGuard<'static, Option<(u16, Instant)>> {
+    RETRY.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn write(conn: &impl RequestConnection, minutes: u16) -> Result<(), Box<dyn Error>> {
@@ -92,7 +124,9 @@ fn write(conn: &impl RequestConnection, minutes: u16) -> Result<(), Box<dyn Erro
 
 fn restore(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> {
     let mut saved = saved_state();
-    let Some(state) = saved.take() else {
+    // Read, not taken: the saved state is dropped only after the server accepted it. A refused
+    // call leaves it in place, so the retry restores the user's timeouts.
+    let Some(state) = *saved else {
         return Ok(());
     };
     conn.dpms_set_timeouts(state.standby, state.suspend, state.off)?
@@ -100,6 +134,7 @@ fn restore(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> {
     if !state.enabled {
         conn.dpms_disable()?.check()?;
     }
+    *saved = None;
     Ok(())
 }
 
@@ -109,7 +144,26 @@ fn saved_state() -> MutexGuard<'static, Option<Saved>> {
 
 #[cfg(test)]
 mod tests {
-    use super::timeouts_for;
+    use std::time::{Duration, Instant};
+
+    use super::{RETRY_INTERVAL, retry_pending, timeouts_for};
+
+    #[test]
+    fn failed_write_waits_out_the_interval_for_the_same_setting() {
+        let failed_at = Instant::now();
+        let failed = Some((15, failed_at + RETRY_INTERVAL));
+        assert!(retry_pending(failed, 15, failed_at));
+        assert!(!retry_pending(failed, 15, failed_at + RETRY_INTERVAL));
+    }
+
+    #[test]
+    fn a_changed_setting_is_written_without_waiting() {
+        let now = Instant::now();
+        let failed = Some((15, now + RETRY_INTERVAL));
+        assert!(!retry_pending(failed, 20, now));
+        assert!(!retry_pending(None, 15, now));
+        assert!(!retry_pending(failed, 0, now + Duration::ZERO));
+    }
 
     #[test]
     fn off_means_no_timeouts() {

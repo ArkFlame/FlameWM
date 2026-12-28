@@ -41,6 +41,10 @@ const MAX_IDLE_RECHECK: Duration = Duration::from_secs(30);
 /// Slow safety recheck while the `XSync` alarms are armed. It re-queries the
 /// counter and re-runs the idle policy, covering resume if the alarms missed it.
 const ALARM_WATCHDOG_RECHECK: Duration = Duration::from_secs(300);
+/// Delay before a failed lock start is tried again while the idle threshold is still passed. Each
+/// attempt connects to the lock helper, which can hold the WM loop for up to `LOCK_HELPER_TIMEOUT`,
+/// so the retry stays slow.
+const LOCK_RETRY: Duration = Duration::from_secs(60);
 
 /// Maximum queued alarm edges. When full, the oldest edge is dropped.
 const EDGE_CAP: usize = 8;
@@ -105,6 +109,12 @@ pub(crate) fn next_check_delay(
     let threshold_ms = u64::from(timeout_minutes) * 60_000;
     Duration::from_millis(threshold_ms.saturating_sub(idle_ms))
         .clamp(MIN_IDLE_RECHECK, MAX_IDLE_RECHECK)
+}
+
+/// Delay to the next check. While the last lock start failed, the check waits `LOCK_RETRY` instead
+/// of `normal`, so the start is retried without a helper connection on every turn.
+pub(crate) fn lock_check_delay(lock_retry: bool, normal: Duration) -> Duration {
+    if lock_retry { LOCK_RETRY } else { normal }
 }
 
 fn query_idle_ms(conn: &RustConnection, root: Window) -> Result<u64, Box<dyn std::error::Error>> {
@@ -350,8 +360,14 @@ fn probe_backend(conn: &RustConnection) -> Backend {
 pub(crate) struct IdleLock {
     timer: Option<RegistrationToken>,
     due: Rc<Cell<bool>>,
+    /// One lock is requested per idle episode. Set only once a lock start succeeded.
     lock_requested: bool,
+    /// The last lock start failed; the next check comes after `LOCK_RETRY`.
+    lock_retry: bool,
+    /// Set by a timer or query failure. Cleared when the live timeout changes.
     disabled: bool,
+    /// Timeout seen by the previous turn, to detect a change.
+    seen_timeout: u16,
     backend: Backend,
 }
 
@@ -361,7 +377,9 @@ impl IdleLock {
             timer: None,
             due: Rc::new(Cell::new(false)),
             lock_requested: false,
+            lock_retry: false,
             disabled: false,
+            seen_timeout: 0,
             backend: Backend::Unprobed,
         }
     }
@@ -376,10 +394,16 @@ impl IdleLock {
         root: Window,
     ) {
         let timeout = live_lock_timeout();
+        if timeout != self.seen_timeout {
+            // A new timeout is a new request: a path disabled under the old value retries.
+            self.seen_timeout = timeout;
+            self.disabled = false;
+        }
         if timeout == 0 {
             self.stop_timer(reactor);
             self.due.set(false);
             self.lock_requested = false;
+            self.lock_retry = false;
             self.drop_alarms(conn);
             return;
         }
@@ -417,7 +441,7 @@ impl IdleLock {
         let stale = pair.map(|p| p.timeout) != Some(timeout);
         if !(watchdog_fired || stale || !edges.is_empty()) {
             if self.timer.is_none() {
-                self.start_timer(reactor, ALARM_WATCHDOG_RECHECK);
+                self.start_timer(reactor, lock_check_delay(self.lock_retry, ALARM_WATCHDOG_RECHECK));
             }
             return true;
         }
@@ -451,7 +475,7 @@ impl IdleLock {
         };
         self.apply(initial_check(timeout, idle_ms, self.lock_requested));
         self.stop_timer(reactor);
-        self.start_timer(reactor, ALARM_WATCHDOG_RECHECK);
+        self.start_timer(reactor, lock_check_delay(self.lock_retry, ALARM_WATCHDOG_RECHECK));
         true
     }
 
@@ -483,18 +507,45 @@ impl IdleLock {
         };
         let decision = idle_decision(timeout, idle_ms, self.lock_requested);
         self.apply(decision);
-        let delay = next_check_delay(timeout, idle_ms, self.lock_requested);
+        // A retry only matters while the threshold is passed; input before it drops the retry.
+        if idle_ms < u64::from(timeout) * 60_000 {
+            self.lock_retry = false;
+        }
+        let delay = lock_check_delay(
+            self.lock_retry,
+            next_check_delay(timeout, idle_ms, self.lock_requested),
+        );
         self.start_timer(reactor, delay);
     }
 
     fn apply(&mut self, decision: IdleDecision) {
         match decision {
             IdleDecision::Nothing => {}
-            IdleDecision::Rearm => self.lock_requested = false,
+            IdleDecision::Rearm => {
+                self.lock_requested = false;
+                self.lock_retry = false;
+            }
             IdleDecision::RequestLock => {
-                self.lock_requested = true;
-                if let Err(error) = flamewm_x11_desktop::start_lock_screen() {
-                    eprintln!("flamewm: idle lock could not start the lock screen: {error}");
+                // A lock that is already running (manual lock, or an earlier idle lock) satisfies
+                // the request; starting another would only fail and reconnect to the helper.
+                if flamewm_x11_desktop::lock_session_active() {
+                    self.lock_requested = true;
+                    self.lock_retry = false;
+                    return;
+                }
+                // The request is latched only once the lock actually started. A failed start is
+                // retried, instead of leaving this idle episode unlocked.
+                match flamewm_x11_desktop::start_lock_screen() {
+                    Ok(()) => {
+                        self.lock_requested = true;
+                        self.lock_retry = false;
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "flamewm: idle lock could not start the lock screen, retrying: {error}"
+                        );
+                        self.lock_retry = true;
+                    }
                 }
             }
         }
@@ -717,5 +768,11 @@ mod tests {
         assert_eq!(resolve_edge(4, 3, 4), Some(AlarmEdge::Negative));
         assert_eq!(resolve_edge(9, 3, 4), None);
         assert_eq!(resolve_edge(0, 0, 0), None);
+    }
+
+    #[test]
+    fn failed_lock_start_is_retried_on_the_retry_interval() {
+        assert_eq!(lock_check_delay(true, ALARM_WATCHDOG_RECHECK), LOCK_RETRY);
+        assert_eq!(lock_check_delay(false, MIN_IDLE_RECHECK), MIN_IDLE_RECHECK);
     }
 }

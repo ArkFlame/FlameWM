@@ -423,6 +423,12 @@ fn active_lock_flag() -> std::sync::Arc<AtomicBool> {
         .clone()
 }
 
+/// Whether a lock session is running: a lock client was started and its supervisor has not released it.
+#[must_use]
+pub fn lock_session_active() -> bool {
+    active_lock_flag().load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn acquire_lock_session(active: &AtomicBool) -> FlameResult<()> {
     active
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
