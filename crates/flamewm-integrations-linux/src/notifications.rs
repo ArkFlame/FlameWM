@@ -44,6 +44,10 @@ const HISTORY_SAVE_INTERVAL: Duration = Duration::from_millis(250);
 const HISTORY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Longest shutdown waits for the history writer to land the final snapshot.
 const HISTORY_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound on a queued `RequestName` reply, measured from the request. Past it the request is dropped
+/// and retried after `NAME_RETRY_INTERVAL`, so the reactor never waits on the bus for it.
+const NAME_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const NAME_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Re-check cadence for an outstanding image decode, ramped by the age of the newest job: 16 ms for
 /// the first 50 ms, 50 ms until 250 ms, then 100 ms. A decode usually lands within the first ramp
 /// step, so the consumer wakes about 25 times over the 2 s give-up window instead of 125.
@@ -166,7 +170,16 @@ struct HistoryLink {
 enum ProviderState {
     Stopped,
     Unavailable,
+    /// A `RequestName` is queued on the reactor; its reply settles the state on a later turn.
+    Requesting,
     Owned,
+}
+
+/// A `RequestName` queued without waiting, identified by the serial of its call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NameRequest {
+    serial: u32,
+    deadline: Instant,
 }
 
 /// A bus event about the notification well-known name.
@@ -198,6 +211,53 @@ fn retries_name(state: ProviderState, name_freed: bool) -> bool {
     name_freed && state == ProviderState::Unavailable
 }
 
+/// The `RequestName` call for the notification name, with the session's replace policy.
+fn request_name_call() -> FlameResult<Message> {
+    Ok(
+        Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "RequestName")
+            .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
+            .append2(NOTIFICATIONS_SERVICE, session_name_request_policy().flags()),
+    )
+}
+
+fn release_name_call() -> FlameResult<Message> {
+    Ok(
+        Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "ReleaseName")
+            .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
+            .append1(NOTIFICATIONS_SERVICE),
+    )
+}
+
+/// Whether a queued name request has outlived its reply bound at `now`.
+fn name_request_expired(request: NameRequest, now: Instant) -> bool {
+    now >= request.deadline
+}
+
+/// Settles a queued name request when `message` is its reply, and reports whether it was consumed.
+/// Only a method return that grants the name (`request_name_owned`) makes the provider `Owned`; a
+/// refusal or an error reply leaves it `Unavailable`, to be retried when the owner releases.
+fn settle_name_reply(
+    message: &Message,
+    pending: &mut Option<NameRequest>,
+    state: &mut ProviderState,
+) -> bool {
+    let Some(request) = *pending else {
+        return false;
+    };
+    if message.get_reply_serial() != Some(request.serial) {
+        return false;
+    }
+    *pending = None;
+    let granted = message.msg_type() == MessageType::MethodReturn
+        && message.read1::<u32>().is_ok_and(request_name_owned);
+    *state = if granted {
+        ProviderState::Owned
+    } else {
+        ProviderState::Unavailable
+    };
+    true
+}
+
 /// A nonblocking freedesktop notification owner. It declines the well-known name when another
 /// desktop owns it, but replaces a stale owner on a `FlameWM` session. UI consumers drain typed
 /// updates and service `next_deadline` by calling `expire`.
@@ -219,6 +279,10 @@ pub struct NotificationProvider {
     images: ImageWorker,
     /// Live notification ids (toasts and muted alike) mapped to their history entry.
     history_links: BTreeMap<u32, HistoryLink>,
+    /// The queued `RequestName`, while the reactor waits for its reply.
+    name_request: Option<NameRequest>,
+    /// When an unanswered name request is requested again.
+    name_retry_at: Option<Instant>,
 }
 
 /// `$XDG_STATE_HOME/flamewm/notification-history.tsv`, falling back to `~/.local/state`.
@@ -261,6 +325,8 @@ impl NotificationProvider {
             next_id: 1,
             history: NotificationHistory::new(HISTORY_CAPACITY),
             history_links: BTreeMap::new(),
+            name_request: None,
+            name_retry_at: None,
             history_path: None,
             persisted_revision: 0,
             history_writer: None,
@@ -306,6 +372,8 @@ impl NotificationProvider {
             next_id: 1,
             history,
             history_links: BTreeMap::new(),
+            name_request: None,
+            name_retry_at: None,
             history_path,
             persisted_revision,
             history_writer,
@@ -418,9 +486,10 @@ impl NotificationProvider {
         }
     }
 
-    /// Owns the name only if no existing server owns it, or a stale owner can be replaced on a
-    /// `FlameWM` session. The name-owner watch retries an unavailable provider once that
-    /// owner exits.
+    /// Startup path: owns the name only if no existing server owns it, or a stale owner can be
+    /// replaced on a `FlameWM` session. It blocks up to 2 s for the reply, because the shell needs
+    /// the answer before it builds the host. Reactor paths use [`Self::request_name`], which never
+    /// waits. The name-owner watch retries an unavailable provider once that owner exits.
     pub fn start(&mut self) -> FlameResult<bool> {
         if self.state == ProviderState::Owned {
             return Ok(true);
@@ -429,28 +498,80 @@ impl NotificationProvider {
             // Queued before the name request, so no owner change after it is missed.
             self.owner_matches = self.add_owner_matches()?;
         }
-        let flags = session_name_request_policy().flags();
-        let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "RequestName")
-            .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-            .append2(NOTIFICATIONS_SERVICE, flags);
-        let reply = self.pump.send_with_reply(call, Duration::from_secs(2))?;
+        let reply = self
+            .pump
+            .send_with_reply(request_name_call()?, Duration::from_secs(2))?;
         if reply.msg_type() == MessageType::Error {
             return Err(FlameError::unavailable(
                 "notification D-Bus name request failed",
             ));
         }
-        match reply.read1::<u32>() {
-            Ok(reply) if request_name_owned(reply) => {
-                self.state = ProviderState::Owned;
-                Ok(true)
-            }
-            Ok(_) => {
-                self.state = ProviderState::Unavailable;
-                Ok(false)
-            }
+        // This blocking request supersedes a queued one: the queued deadline must not settle the state
+        // later, and the queued reply is unmatched from here on. A refused call may still leave the
+        // queued one to be granted, so it is retried.
+        let superseded = self.name_request.take().is_some();
+        self.name_retry_at = None;
+        let code = reply.read1::<u32>();
+        let owned = code.as_ref().is_ok_and(|code| request_name_owned(*code));
+        self.state = if owned {
+            ProviderState::Owned
+        } else {
+            ProviderState::Unavailable
+        };
+        if !owned && superseded {
+            self.name_retry_at = Some(Instant::now() + NAME_RETRY_INTERVAL);
+        }
+        match code {
+            Ok(_) => Ok(owned),
             Err(error) => Err(FlameError::invalid(format!(
                 "notification D-Bus name reply is invalid: {error}"
             ))),
+        }
+    }
+
+    /// Reactor path: queues `RequestName` and returns at once. The reply settles the state on a
+    /// later [`Self::on_ready`] turn. A request with no reply within `NAME_REQUEST_TIMEOUT` is
+    /// retried after `NAME_RETRY_INTERVAL`. A refused name leaves the provider unavailable, as
+    /// `start` does.
+    pub fn request_name(&mut self) -> FlameResult<()> {
+        self.queue_name_request(Instant::now())
+    }
+
+    fn queue_name_request(&mut self, now: Instant) -> FlameResult<()> {
+        if matches!(self.state, ProviderState::Owned | ProviderState::Requesting) {
+            return Ok(());
+        }
+        if self.owner_matches.is_empty() {
+            self.owner_matches = self.add_owner_matches()?;
+        }
+        let serial = self.pump.send(request_name_call()?)?;
+        self.name_request = Some(NameRequest {
+            serial,
+            deadline: now + NAME_REQUEST_TIMEOUT,
+        });
+        self.name_retry_at = None;
+        self.state = ProviderState::Requesting;
+        Ok(())
+    }
+
+    /// Times out a queued name request that got no reply and runs a due retry. A retry only applies
+    /// to an unavailable provider, so a stopped one never reacquires the name.
+    fn check_name_request(&mut self, now: Instant) {
+        if let Some(request) = self.name_request
+            && name_request_expired(request, now)
+        {
+            self.name_request = None;
+            self.state = ProviderState::Unavailable;
+            self.name_retry_at = Some(now + NAME_RETRY_INTERVAL);
+            eprintln!("flamewm-integrations: notification name request got no reply; retrying");
+        }
+        if self.name_retry_at.is_some_and(|at| at <= now) {
+            self.name_retry_at = None;
+            if self.state == ProviderState::Unavailable
+                && let Err(error) = self.queue_name_request(now)
+            {
+                eprintln!("flamewm-integrations: notification name retry failed: {error}");
+            }
         }
     }
 
@@ -498,15 +619,22 @@ impl NotificationProvider {
     pub fn stop(&mut self) -> FlameResult<()> {
         self.persist_history();
         let owned = self.state == ProviderState::Owned;
+        // A queued request can still be granted by the bus, so it is released too. The bus runs one
+        // connection's calls in order, so this release lands after the request. The late reply is
+        // then unmatched and ignored.
+        let pending = self.name_request.take().is_some();
+        self.name_retry_at = None;
         self.state = ProviderState::Stopped;
         self.close_all_toasts();
+        if pending {
+            return self.pump.send(release_name_call()?).map(|_| ());
+        }
         if !owned {
             return Ok(());
         }
-        let call = Message::new_method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "ReleaseName")
-            .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?
-            .append1(NOTIFICATIONS_SERVICE);
-        let reply = self.pump.send_with_reply(call, Duration::from_secs(2))?;
+        let reply = self
+            .pump
+            .send_with_reply(release_name_call()?, Duration::from_secs(2))?;
         if reply.msg_type() == MessageType::Error {
             return Err(FlameError::unavailable(
                 "notification D-Bus name release failed",
@@ -540,6 +668,7 @@ impl NotificationProvider {
         let mut name_freed = false;
         let was_owned = self.state == ProviderState::Owned;
         let state = &mut self.state;
+        let name_request = &mut self.name_request;
         let notifications = &mut self.notifications;
         let updates = &mut self.updates;
         let next_id = &mut self.next_id;
@@ -547,6 +676,9 @@ impl NotificationProvider {
         let links = &mut self.history_links;
         let images = &mut self.images;
         let count = self.pump.on_ready(|message| {
+            if settle_name_reply(message, name_request, state) {
+                return MessageDisposition::Handled;
+            }
             handle_message(
                 message,
                 &mut *state,
@@ -572,8 +704,9 @@ impl NotificationProvider {
         }
         if retries_name(self.state, name_freed) {
             // The previous owner released the notification name; try again instead of leaving the
-            // shell without notifications for the rest of the session.
-            if let Err(error) = self.start() {
+            // shell without notifications for the rest of the session. The request is queued, so
+            // the reactor does not wait for the bus here.
+            if let Err(error) = self.queue_name_request(Instant::now()) {
                 eprintln!("flamewm-integrations: notification name retry failed: {error}");
             }
         }
@@ -598,6 +731,7 @@ impl NotificationProvider {
     /// [`Self::next_deadline`] is cleared by the wake it arms.
     pub fn expire(&mut self, now: Instant) -> FlameResult<usize> {
         self.check_owner_matches(now);
+        self.check_name_request(now);
         if self.history_deadline.is_some_and(|at| at <= now) {
             self.persist_history();
         }
@@ -667,6 +801,8 @@ impl NotificationProvider {
             .into_iter()
             .chain(self.history_deadline)
             .chain(self.image_deadline)
+            .chain(self.name_request.map(|request| request.deadline))
+            .chain(self.name_retry_at)
             .chain(self.pump.next_match_deadline())
             .min()
     }
@@ -915,20 +1051,27 @@ fn notify(
         image: None,
         icon_name: icon_name_for(&parsed, app_icon),
     };
-    // A muted source never shows, even when it replaces an active toast; an unmuted replacement
-    // keeps the toast on screen (DND still lets progress updates through).
     let decision = history.popup_decision(view.app_key.as_deref(), urgency);
     let muted = decision == PopupDecision::Suppress(SuppressReason::AppMuted);
-    let replacing = replacing_toast || (muted && linked.is_some());
-    let decision = if replacing_toast && !muted {
+    // A replacement that names a live entry updates that entry whether its popup shows or not, as
+    // Plasma replaces in place: `Notify` keeps `replaces_id`. A name with no live entry is a new one.
+    let replacing = replacing_toast || linked.is_some();
+    // Plasma re-applies Do Not Disturb to every replacement but a critical one, so a normal update
+    // to a visible toast hides it. A progress update still passes, so a running job keeps its bar.
+    // A muted source never shows, even when it replaces an active toast.
+    let decision = if replacing_toast
+        && !muted
+        && (decision == PopupDecision::Show || view.progress.is_some())
+    {
         PopupDecision::Show
     } else {
         decision
     };
     if decision != PopupDecision::Show && replacing && notifications.remove(&replaces_id).is_some()
     {
-        // A muted replacement hides the old toast but keeps the id: `Notify` returns
-        // `replaces_id` unchanged, and the spec defines no NotificationClosed for a replacement.
+        // A hidden replacement (muted or Do Not Disturb) hides the old toast but keeps the id:
+        // `Notify` returns `replaces_id` unchanged, and the spec defines no NotificationClosed for a
+        // replacement.
         // Sending one would announce a closure for an id the reply still hands back, and its
         // reason 2 would read as a user dismissal (flamewm-screenshot treats that as a stop).
         // A later CloseNotification for this id finds nothing and emits nothing.

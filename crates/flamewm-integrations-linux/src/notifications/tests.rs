@@ -1272,3 +1272,185 @@ fn another_connection_closes_a_notification_by_id() {
         vec![MessageItem::UInt32(other), MessageItem::UInt32(3)]
     );
 }
+
+#[test]
+fn name_request_expires_at_its_reply_bound() {
+    let now = Instant::now();
+    let request = NameRequest {
+        serial: 3,
+        deadline: now + NAME_REQUEST_TIMEOUT,
+    };
+    assert!(!name_request_expired(request, now));
+    assert!(name_request_expired(request, now + NAME_REQUEST_TIMEOUT));
+    // A queued request is not an unavailable name, so an owner release does not retry it.
+    assert!(!retries_name(ProviderState::Requesting, true));
+}
+
+#[test]
+fn request_name_call_targets_the_bus_daemon() {
+    let call = request_name_call().expect("request");
+    assert_eq!(call.destination().as_deref(), Some(DBUS_SERVICE));
+    assert!(call.member().is_some_and(|member| member == "RequestName"));
+}
+
+#[test]
+fn name_request_settles_only_on_its_own_reply() {
+    let mut request = request_name_call().expect("request");
+    request.set_serial(7);
+    let mut pending = Some(NameRequest {
+        serial: 7,
+        deadline: Instant::now(),
+    });
+    let mut state = ProviderState::Requesting;
+
+    // A reply to another call is left for the general handler, and the request stays pending.
+    let mut other = request_name_call().expect("request");
+    other.set_serial(8);
+    assert!(!settle_name_reply(
+        &other.method_return().append1(1_u32),
+        &mut pending,
+        &mut state,
+    ));
+    assert!(pending.is_some());
+    assert_eq!(state, ProviderState::Requesting);
+
+    assert!(settle_name_reply(
+        &request.method_return().append1(1_u32),
+        &mut pending,
+        &mut state,
+    ));
+    assert_eq!(state, ProviderState::Owned);
+    assert!(pending.is_none());
+}
+
+#[test]
+fn refused_or_failed_name_request_leaves_the_provider_unavailable() {
+    let mut call = request_name_call().expect("request");
+    call.set_serial(9);
+    let request = NameRequest {
+        serial: 9,
+        deadline: Instant::now(),
+    };
+
+    // 2 is "queued": another connection owns the name.
+    let mut pending = Some(request);
+    let mut state = ProviderState::Requesting;
+    assert!(settle_name_reply(
+        &call.method_return().append1(2_u32),
+        &mut pending,
+        &mut state,
+    ));
+    assert_eq!(state, ProviderState::Unavailable);
+
+    let failure = call.error(
+        &ErrorName::new("org.freedesktop.DBus.Error.Failed").expect("error name"),
+        &CString::new("refused").expect("error text"),
+    );
+    let mut pending = Some(request);
+    let mut state = ProviderState::Requesting;
+    assert!(settle_name_reply(&failure, &mut pending, &mut state));
+    assert_eq!(state, ProviderState::Unavailable);
+    assert!(pending.is_none());
+}
+
+/// A `Notify` from `:1.10` for `chat`, replacing `replaces_id`, with an urgency and an optional
+/// progress `value` hint.
+fn chat_update(replaces_id: u32, summary: &str, urgency: u8, progress: Option<i32>) -> Message {
+    let mut hints = vec![
+        ("urgency", MessageItem::Byte(urgency)),
+        ("desktop-entry", MessageItem::Str("chat".to_owned())),
+    ];
+    if let Some(value) = progress {
+        hints.push(("value", MessageItem::Int32(value)));
+    }
+    let mut call = notify_call_with("chat", summary, replaces_id, hints);
+    call.set_sender(Some(
+        dbus::strings::BusName::new(":1.10").expect("valid sender name"),
+    ));
+    call
+}
+
+#[test]
+fn critical_replacement_never_expires_and_normal_replacement_does() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let id = notify_id(inbox.call(&chat_update(0, "one", 1, None))).unwrap();
+    assert!(inbox.notifications[&id].expires_at.is_some());
+
+    inbox.call(&chat_update(id, "alarm", 2, None));
+    assert!(inbox.notifications[&id].expires_at.is_none());
+
+    inbox.call(&chat_update(id, "again", 1, None));
+    assert!(inbox.notifications[&id].expires_at.is_some());
+}
+
+#[test]
+fn do_not_disturb_hides_a_normal_replacement_but_not_progress_or_critical() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let id = notify_id(inbox.call(&chat_update(0, "copy", 1, Some(10)))).unwrap();
+    inbox.history.set_dnd(true);
+
+    // A progress update passes Do Not Disturb and keeps its bar on screen.
+    assert_eq!(
+        notify_id(inbox.call(&chat_update(id, "copy 50%", 1, Some(50)))),
+        Some(id)
+    );
+    assert_eq!(inbox.notifications[&id].view.summary, "copy 50%");
+
+    // A normal update to the visible toast is hidden; its history entry still takes the new text.
+    assert_eq!(
+        notify_id(inbox.call(&chat_update(id, "done", 1, None))),
+        Some(id)
+    );
+    assert!(inbox.notifications.is_empty());
+    assert_eq!(inbox.history.len(), 1);
+    assert_eq!(inbox.history.entries().next().unwrap().view.summary, "done");
+
+    // A critical notification passes Do Not Disturb.
+    let alarm = notify_id(inbox.call(&chat_update(0, "alarm", 2, None))).unwrap();
+    assert!(inbox.notifications.contains_key(&alarm));
+}
+
+#[test]
+fn hidden_replacement_updates_its_history_entry_in_place() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let id = notify_id(inbox.call(&chat_update(0, "one", 1, None))).unwrap();
+    inbox.history.set_dnd(true);
+
+    // The first hidden update removes the toast; the next finds its entry through the live link.
+    assert_eq!(
+        notify_id(inbox.call(&chat_update(id, "two", 1, None))),
+        Some(id)
+    );
+    assert_eq!(
+        notify_id(inbox.call(&chat_update(id, "three", 1, None))),
+        Some(id)
+    );
+    assert!(inbox.notifications.is_empty());
+    assert_eq!(inbox.history.len(), 1, "the entry is updated, not duplicated");
+    assert_eq!(inbox.history.entries().next().unwrap().view.summary, "three");
+}
+
+#[test]
+fn replacing_a_dismissed_entry_keeps_its_id_with_or_without_do_not_disturb() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let id = notify_id(inbox.call(&chat_update(0, "one", 1, None))).unwrap();
+    // The popup is dismissed: its history entry stays live, the toast does not.
+    inbox.notifications.remove(&id);
+
+    assert_eq!(
+        notify_id(inbox.call(&chat_update(id, "two", 1, None))),
+        Some(id)
+    );
+    assert_eq!(inbox.notifications[&id].view.summary, "two");
+    assert_eq!(inbox.history.len(), 1, "the entry is updated, not duplicated");
+
+    inbox.history.set_dnd(true);
+    inbox.notifications.remove(&id);
+    assert_eq!(
+        notify_id(inbox.call(&chat_update(id, "three", 1, None))),
+        Some(id)
+    );
+    assert!(inbox.notifications.is_empty());
+    assert_eq!(inbox.history.len(), 1);
+    assert_eq!(inbox.history.entries().next().unwrap().view.summary, "three");
+}

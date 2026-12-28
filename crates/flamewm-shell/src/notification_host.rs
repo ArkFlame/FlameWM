@@ -476,9 +476,10 @@ impl NotificationHost {
         }
         let mut provider =
             flamewm_integrations_linux::notifications::NotificationProvider::from_pump(pump);
-        // `false` means another daemon owns the name. The provider then keeps its owner watch,
-        // exactly as the startup path does, so it is not a failure here.
-        provider.start().map_err(|error| error.message)?;
+        // The request is queued, so this reactor turn never waits on the bus. Its reply settles on
+        // a later turn; a refused name leaves the provider unavailable with its owner watch
+        // running, so it is not a failure here.
+        provider.request_name().map_err(|error| error.message)?;
         self.provider = provider;
         self.active_dirty = true;
         self.center_revision = None;
