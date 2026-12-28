@@ -1003,7 +1003,10 @@ fn window_shadows_default_off_round_trip_and_apply_outside_the_windows_switch() 
     assert!(
         flamewm_api::settings_groups::SWITCH_GROUPS
             .iter()
-            .all(|group| group.members.iter().all(|(member, _)| *member != "windowShadows")),
+            .all(|group| group
+                .members
+                .iter()
+                .all(|(member, _)| *member != "windowShadows")),
         "windowShadows must stay outside every switch group"
     );
 }
