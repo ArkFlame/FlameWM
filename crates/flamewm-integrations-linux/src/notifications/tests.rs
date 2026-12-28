@@ -1426,8 +1426,15 @@ fn hidden_replacement_updates_its_history_entry_in_place() {
         Some(id)
     );
     assert!(inbox.notifications.is_empty());
-    assert_eq!(inbox.history.len(), 1, "the entry is updated, not duplicated");
-    assert_eq!(inbox.history.entries().next().unwrap().view.summary, "three");
+    assert_eq!(
+        inbox.history.len(),
+        1,
+        "the entry is updated, not duplicated"
+    );
+    assert_eq!(
+        inbox.history.entries().next().unwrap().view.summary,
+        "three"
+    );
 }
 
 #[test]
@@ -1442,7 +1449,11 @@ fn replacing_a_dismissed_entry_keeps_its_id_with_or_without_do_not_disturb() {
         Some(id)
     );
     assert_eq!(inbox.notifications[&id].view.summary, "two");
-    assert_eq!(inbox.history.len(), 1, "the entry is updated, not duplicated");
+    assert_eq!(
+        inbox.history.len(),
+        1,
+        "the entry is updated, not duplicated"
+    );
 
     inbox.history.set_dnd(true);
     inbox.notifications.remove(&id);
@@ -1452,5 +1463,8 @@ fn replacing_a_dismissed_entry_keeps_its_id_with_or_without_do_not_disturb() {
     );
     assert!(inbox.notifications.is_empty());
     assert_eq!(inbox.history.len(), 1);
-    assert_eq!(inbox.history.entries().next().unwrap().view.summary, "three");
+    assert_eq!(
+        inbox.history.entries().next().unwrap().view.summary,
+        "three"
+    );
 }

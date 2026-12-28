@@ -334,8 +334,15 @@ impl ExplorerApp {
             return;
         }
         if self.busy
-            && ["paste", "duplicate", "trash", "delete_permanent", "newfolder", "rename"]
-                .contains(&cmd)
+            && [
+                "paste",
+                "duplicate",
+                "trash",
+                "delete_permanent",
+                "newfolder",
+                "rename",
+            ]
+            .contains(&cmd)
         {
             self.model.status = "File operation already in progress".into();
             self.context = None;
@@ -512,14 +519,13 @@ impl ExplorerApp {
                 // The record sits in the Trash that holds the item (`<base>/files/<name>`): the home
                 // Trash or a per-mount one.
                 if let Some(path) = selected
-                    && path.parent().is_some_and(|files| self.is_trash_files(files))
+                    && path
+                        .parent()
+                        .is_some_and(|files| self.is_trash_files(files))
                     && let Some(base) = path.parent().and_then(Path::parent).map(Path::to_path_buf)
                     && self
                         .tx
-                        .send(WorkerJob::Restore {
-                            base,
-                            stored: path,
-                        })
+                        .send(WorkerJob::Restore { base, stored: path })
                         .is_ok()
                 {
                     self.busy = true;

@@ -1201,7 +1201,11 @@ pub(super) fn secret_reply(
 }
 
 pub(super) fn user_canceled_reply(reply: Message) -> FlameResult<Message> {
-    secret_error_reply(reply, USER_CANCELED, "NetworkManager secret request canceled")
+    secret_error_reply(
+        reply,
+        USER_CANCELED,
+        "NetworkManager secret request canceled",
+    )
 }
 
 /// Answers a background request that NetworkManager may not prompt for.

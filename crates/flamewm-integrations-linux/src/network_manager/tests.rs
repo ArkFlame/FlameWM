@@ -243,9 +243,7 @@ fn secret_agent_get_secrets_flags_gate_user_interaction() {
         (true, false)
     );
     assert_eq!(
-        parsed_get_secrets_flags(
-            GET_SECRETS_FLAG_ALLOW_INTERACTION | GET_SECRETS_FLAG_REQUEST_NEW
-        ),
+        parsed_get_secrets_flags(GET_SECRETS_FLAG_ALLOW_INTERACTION | GET_SECRETS_FLAG_REQUEST_NEW),
         (true, true)
     );
 }

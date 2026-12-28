@@ -148,11 +148,27 @@ mod tests {
     #[test]
     fn spread_scales_with_the_titlebar_ratio_and_is_clamped() {
         assert_eq!(spread_px(36, 36), 14, "100% scale keeps the logical reach");
-        assert_eq!(spread_px(45, 36), 18, "125% scale: 14 * 1.25 = 17.5 rounds up");
+        assert_eq!(
+            spread_px(45, 36),
+            18,
+            "125% scale: 14 * 1.25 = 17.5 rounds up"
+        );
         assert_eq!(spread_px(72, 36), 28, "200% scale doubles the reach");
-        assert_eq!(spread_px(1000, 36), MAX_SPREAD, "huge scales clamp to the table size");
-        assert_eq!(spread_px(0, 36), 1, "a zero titlebar still leaves one pixel of reach");
-        assert_eq!(spread_px(36, 0), SPREAD_LOGICAL, "no logical reference keeps the default");
+        assert_eq!(
+            spread_px(1000, 36),
+            MAX_SPREAD,
+            "huge scales clamp to the table size"
+        );
+        assert_eq!(
+            spread_px(0, 36),
+            1,
+            "a zero titlebar still leaves one pixel of reach"
+        );
+        assert_eq!(
+            spread_px(36, 0),
+            SPREAD_LOGICAL,
+            "no logical reference keeps the default"
+        );
     }
 
     #[test]
@@ -245,8 +261,14 @@ mod tests {
     #[test]
     fn rounded_distance_is_zero_on_the_edge_and_signed_either_side() {
         let frame = (10.0, 10.0, 100.0, 60.0);
-        assert!(rounded_distance(10.0, 40.0, frame, 0.0).abs() < 1e-6, "left edge");
-        assert!((rounded_distance(5.0, 40.0, frame, 0.0) - 5.0).abs() < 1e-6, "5 px outside");
+        assert!(
+            rounded_distance(10.0, 40.0, frame, 0.0).abs() < 1e-6,
+            "left edge"
+        );
+        assert!(
+            (rounded_distance(5.0, 40.0, frame, 0.0) - 5.0).abs() < 1e-6,
+            "5 px outside"
+        );
         assert!(
             (rounded_distance(60.0, 40.0, frame, 0.0) + 30.0).abs() < 1e-6,
             "centre, 30 px deep"

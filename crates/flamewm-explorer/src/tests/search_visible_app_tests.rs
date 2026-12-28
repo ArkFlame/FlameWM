@@ -53,10 +53,18 @@ fn app_with_search_hits() -> (ExplorerApp, HashSet<PathBuf>) {
 fn assert_within_shown(app: &ExplorerApp, shown: &HashSet<PathBuf>) {
     let tab = app.model.tab();
     for path in &tab.selected_paths {
-        assert!(shown.contains(path), "hidden row selected during search: {}", path.display());
+        assert!(
+            shown.contains(path),
+            "hidden row selected during search: {}",
+            path.display()
+        );
     }
     if let Some(focus) = &tab.selected {
-        assert!(shown.contains(focus), "hidden row focused during search: {}", focus.display());
+        assert!(
+            shown.contains(focus),
+            "hidden row focused during search: {}",
+            focus.display()
+        );
     }
 }
 
@@ -74,7 +82,10 @@ fn arrow_down_during_search_never_selects_a_folder_row() {
     app.key_inner(&key_press("a", None, &["ctrl"]));
     app.key_inner(&key_press("down", None, &[]));
     assert_within_shown(&app, &shown);
-    assert!(app.model.tab().selected.is_some(), "focus should stay on a shown hit");
+    assert!(
+        app.model.tab().selected.is_some(),
+        "focus should stay on a shown hit"
+    );
 }
 
 #[test]
@@ -83,8 +94,14 @@ fn end_and_home_during_search_stay_on_shown_hits() {
     let (mut app, shown) = app_with_search_hits();
     app.key_inner(&key_press("keysym(0xff57)", None, &[]));
     assert_within_shown(&app, &shown);
-    assert_eq!(app.model.tab().selected, Some(PathBuf::from("/tmp/root/sub/hit-49")));
+    assert_eq!(
+        app.model.tab().selected,
+        Some(PathBuf::from("/tmp/root/sub/hit-49"))
+    );
     app.key_inner(&key_press("keysym(0xff50)", None, &[]));
     assert_within_shown(&app, &shown);
-    assert_eq!(app.model.tab().selected, Some(PathBuf::from("/tmp/root/sub/hit-00")));
+    assert_eq!(
+        app.model.tab().selected,
+        Some(PathBuf::from("/tmp/root/sub/hit-00"))
+    );
 }

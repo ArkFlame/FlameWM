@@ -47,8 +47,6 @@ pub(crate) fn count_clashes(
         .count()
 }
 
-
-
 impl ExplorerApp {
     /// Filesystem facts for the transfer guard. Sources that are visible rows (search results while they
     /// show, else the listing) already carry their type, so a normal drag/drop selection costs no
@@ -56,11 +54,15 @@ impl ExplorerApp {
     /// the visible rows are stat'ed.
     pub(crate) fn source_facts(&self, paths: &[PathBuf]) -> Vec<ops::Source> {
         let tab = self.model.tab();
-        source_facts_from(paths, tab.search_rows().unwrap_or(tab.entries.as_slice()), |path| {
-            crate::probe::symlink_metadata(path)
-                .ok()
-                .map(|meta| meta.is_dir())
-        })
+        source_facts_from(
+            paths,
+            tab.search_rows().unwrap_or(tab.entries.as_slice()),
+            |path| {
+                crate::probe::symlink_metadata(path)
+                    .ok()
+                    .map(|meta| meta.is_dir())
+            },
+        )
     }
     /// Folder drops (row drags and external drops) confirm first, with the same validator and dialog as paste.
     pub(crate) fn confirm_drop(

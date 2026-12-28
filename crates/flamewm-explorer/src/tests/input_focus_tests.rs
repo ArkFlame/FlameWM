@@ -181,7 +181,8 @@ fn field_menu_offers_only_text_commands() {
     app.begin_edit(EditMode::Path, "/usr".into(), None);
     app.context_field = true;
     app.context = Some((10.0, 10.0));
-    let offered = |app: &ExplorerApp, item: &str| app.menu_item_enabled(item, None, false, false, false);
+    let offered =
+        |app: &ExplorerApp, item: &str| app.menu_item_enabled(item, None, false, false, false);
     assert!(!offered(&app, "cut"));
     assert!(!offered(&app, "copy"));
     assert!(offered(&app, "paste"));

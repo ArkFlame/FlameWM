@@ -19,7 +19,11 @@ fn a_resized_window_never_counts_a_row_the_template_cannot_paint() {
     // `OVERSCAN_ROWS + rows - 1` and the band below needs OVERSCAN_ROWS more slots. A taller window than
     // `max_window_rows` would leave its last rows with no node: they never paint, and hit-testing maps
     // the blank band under them to a row that is not on screen.
-    assert_eq!(app.visible_rows(), max, "a tall window is capped at the slots left after both bands");
+    assert_eq!(
+        app.visible_rows(),
+        max,
+        "a tall window is capped at the slots left after both bands"
+    );
     // The cap is the only thing the resize changes: a window that fits one row fewer keeps them.
     app.window = (1000.0, fit_rows(max - 1));
     assert_eq!(app.visible_rows(), max - 1);

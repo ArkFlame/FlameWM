@@ -1482,10 +1482,8 @@ mod tests {
 
     #[test]
     fn part_file_takes_the_next_free_name_and_keeps_existing_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "flamewm-rfs-part-keeps-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-rfs-part-keeps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let local = dir.join("report.pdf");
@@ -1502,10 +1500,8 @@ mod tests {
 
     #[test]
     fn part_file_uses_the_plain_name_when_it_is_free() {
-        let dir = std::env::temp_dir().join(format!(
-            "flamewm-rfs-part-plain-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-rfs-part-plain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (part, file) = create_part_file(&dir.join("notes.txt")).unwrap();

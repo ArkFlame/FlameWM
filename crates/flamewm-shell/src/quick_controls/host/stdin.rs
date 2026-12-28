@@ -54,7 +54,9 @@ pub(crate) fn push_line(state: &mut ParentInput, line: &[u8]) {
 /// input and EOF flowing. Returning instead would stop reading the parent pipe, and the parent's
 /// writes would then block once the pipe fills.
 fn lock_parent(state: &Mutex<ParentInput>) -> std::sync::MutexGuard<'_, ParentInput> {
-    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Drain available bytes from the nonblocking parent FD: accumulate
@@ -109,7 +111,7 @@ pub(crate) static PACKAGED_ROOT: std::sync::OnceLock<std::path::PathBuf> =
 
 #[cfg(test)]
 mod poison_tests {
-    use super::{ParentInput, lock_parent};
+    use super::{lock_parent, ParentInput};
     use std::sync::{Arc, Mutex};
 
     #[test]

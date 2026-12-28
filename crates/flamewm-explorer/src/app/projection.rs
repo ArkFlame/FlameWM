@@ -922,7 +922,12 @@ impl ExplorerApp {
             }
             _ => doc.text_ref("search-text", "Search")?,
         }
-        self.project_field_parts(doc, &SEARCH_FIELD, matches!(self.edit, Some(EditMode::Search)), true)?;
+        self.project_field_parts(
+            doc,
+            &SEARCH_FIELD,
+            matches!(self.edit, Some(EditMode::Search)),
+            true,
+        )?;
         doc.visible("search-clear", self.model.tab().search_rows().is_some())?;
         doc.text_ref("menu-connect-label", "Connect to Server…")?;
         doc.text_ref(
@@ -1637,13 +1642,7 @@ impl ExplorerApp {
                     } else {
                         doc.background(&row.name, self.theme.clear())?;
                     }
-                    self.project_row_icon(
-                        doc,
-                        slot,
-                        entry,
-                        text.icon,
-                        text.thumb.as_ref(),
-                    )?;
+                    self.project_row_icon(doc, slot, entry, text.icon, text.thumb.as_ref())?;
                     doc.background(
                         &row.row,
                         if self.drop_folder.as_deref() == Some(entry.path.as_path())
@@ -1859,7 +1858,9 @@ impl ExplorerApp {
                 lines.extend([
                     format!(
                         "Created: {}",
-                        props.created.map_or("unknown".to_owned(), properties::format_modified)
+                        props
+                            .created
+                            .map_or("unknown".to_owned(), properties::format_modified)
                     ),
                     format!(
                         "Modified: {}",
@@ -2441,7 +2442,8 @@ impl ExplorerApp {
             }
             // One overscan row only: the next page's first row is warmed, never the whole catalog.
             if let Some(index) = overscan
-                && let crate::entry::mime::ChoiceIconState::Request(request) = chooser.icon_state(index)
+                && let crate::entry::mime::ChoiceIconState::Request(request) =
+                    chooser.icon_state(index)
             {
                 self.dispatch_chooser_icon(chooser, request);
             }

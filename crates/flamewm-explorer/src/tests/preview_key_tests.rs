@@ -13,8 +13,7 @@ fn app_with_entries() -> ExplorerApp {
     let (tx, _rx) = mpsc::channel();
     let (scan_tx, _scan_rx) = mpsc::channel();
     let (chooser_tx, _chooser_rx) = mpsc::channel();
-    let mut app =
-        ExplorerApp::new(PathBuf::from("/tmp"), tx, scan_tx, chooser_tx);
+    let mut app = ExplorerApp::new(PathBuf::from("/tmp"), tx, scan_tx, chooser_tx);
     app.model.tab_mut().set_entries(vec![
         Entry::new(
             PathBuf::from("/tmp/a.txt"),
@@ -37,9 +36,7 @@ fn app_with_entries() -> ExplorerApp {
 }
 
 fn select_file(app: &mut ExplorerApp, path: &str) {
-    app.model
-        .tab_mut()
-        .select_one(PathBuf::from(path));
+    app.model.tab_mut().select_one(PathBuf::from(path));
 }
 
 #[test]
@@ -87,7 +84,12 @@ fn ctrl_space_still_toggles_selection() {
     select_file(&mut app, "/tmp/a.txt");
     app.key_inner(&key_press("space", Some(" "), &["Ctrl"]));
     assert!(!app.model.preview.open);
-    assert!(!app.model.tab().selected_paths.contains(&PathBuf::from("/tmp/a.txt")));
+    assert!(
+        !app.model
+            .tab()
+            .selected_paths
+            .contains(&PathBuf::from("/tmp/a.txt"))
+    );
 }
 
 #[test]
@@ -98,7 +100,12 @@ fn escape_closes_preview_before_clearing_selection() {
     assert!(app.model.preview.open);
     app.key_inner(&key_press("escape", None, &[]));
     assert!(!app.model.preview.open);
-    assert!(app.model.tab().selected_paths.contains(&PathBuf::from("/tmp/a.txt")));
+    assert!(
+        app.model
+            .tab()
+            .selected_paths
+            .contains(&PathBuf::from("/tmp/a.txt"))
+    );
 }
 
 #[test]
@@ -161,5 +168,8 @@ fn ctrl_w_on_the_last_tab_does_not_close_during_a_file_operation() {
     app.busy = true;
     app.key_inner(&key_press("w", None, &["ctrl"]));
     assert_eq!(app.model.tabs.len(), 1);
-    assert!(!app.close_requested, "a running transfer must not be cancelled by Ctrl+W");
+    assert!(
+        !app.close_requested,
+        "a running transfer must not be cancelled by Ctrl+W"
+    );
 }

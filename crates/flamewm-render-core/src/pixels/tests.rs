@@ -199,8 +199,8 @@ fn float_composite(
                 PixelOp::BlendMask { mask, color, .. } => {
                     let a = f32::from(color[3]) * f32::from(mask[s]) / 65_025.0;
                     for c in 0..3 {
-                        dst[c] = (f32::from(color[c]) * a + f32::from(dst[c]) * (1.0 - a))
-                            .round() as u8;
+                        dst[c] =
+                            (f32::from(color[c]) * a + f32::from(dst[c]) * (1.0 - a)).round() as u8;
                     }
                     dst[3] = (a * 255.0 + f32::from(dst[3]) * (1.0 - a)).round() as u8;
                 }
@@ -208,8 +208,7 @@ fn float_composite(
                     let src = &rgba[s * 4..s * 4 + 4];
                     let a = f32::from(src[3]) / 255.0;
                     for c in 0..3 {
-                        dst[c] =
-                            (f32::from(src[c]) + f32::from(dst[c]) * (1.0 - a)).round() as u8;
+                        dst[c] = (f32::from(src[c]) + f32::from(dst[c]) * (1.0 - a)).round() as u8;
                     }
                     dst[3] = (f32::from(src[3]) + f32::from(dst[3]) * (1.0 - a)).round() as u8;
                 }
