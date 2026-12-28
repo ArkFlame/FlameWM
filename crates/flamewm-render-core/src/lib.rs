@@ -12,6 +12,7 @@ pub mod paint;
 pub mod pixels;
 pub mod soft;
 pub mod text_layout;
+pub mod window_shadow;
 
 pub use bidi::{visual_char_index_at, visual_text};
 pub use codec::{decode, decode_static, encode};
