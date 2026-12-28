@@ -171,7 +171,10 @@ fn format_number(value: f64) -> Option<String> {
         return Some(format!("{value:.0}"));
     }
     let text = format!("{value:.8}");
-    Some(text.trim_end_matches('0').trim_end_matches('.').to_owned())
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    // A tiny negative keeps its sign through `{:.8}` and rounds to "-0"; print it as plain zero.
+    let shown = if trimmed == "-0" { "0" } else { trimmed };
+    Some(shown.to_owned())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -905,6 +908,11 @@ mod tests {
         assert_eq!(calc("5 kg in km"), None, "different kinds never convert");
         assert_eq!(calc("5 zz in mi"), None, "unknown units are not answers");
         assert_eq!(calc("5 km of mi"), None, "only in/to connect units");
+        assert_eq!(
+            calc("-0.000000001 m in km").as_deref(),
+            Some("0 km"),
+            "a tiny negative rounds to zero without a sign"
+        );
     }
 
     #[test]
