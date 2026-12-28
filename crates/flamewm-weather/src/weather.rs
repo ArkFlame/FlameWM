@@ -145,7 +145,8 @@ pub struct WeatherSnapshot {
     pub condition: WeatherCondition,
     pub days: Vec<DayForecast>,
     /// Whether the location is in daylight now (Open-Meteo `current.is_day`). Only the clear
-    /// sky tint reads it. The published feed does not carry it, so decoded snapshots are day.
+    /// sky tint reads it. The published feed carries it as an optional sixth field; a payload
+    /// without it decodes as day.
     pub is_day: bool,
     /// Unix seconds when the data was fetched.
     pub fetched_at: u64,

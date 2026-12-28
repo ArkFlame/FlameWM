@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::OnceLock;
 
 #[must_use]
 pub fn palette_color(index: i64) -> Rgb {
@@ -100,8 +101,16 @@ impl WidgetKind {
         }
     }
 
+    /// Every option of this kind. The list depends only on the kind, so it is built once and
+    /// shared: `Widget::value` looks options up on every paint, and rebuilding the Vec each time
+    /// allocated several times per lookup.
     #[must_use]
-    pub fn options(self) -> Vec<OptionSpec> {
+    pub fn options(self) -> &'static [OptionSpec] {
+        static CACHE: [OnceLock<Vec<OptionSpec>>; 10] = [const { OnceLock::new() }; 10];
+        CACHE[self as usize].get_or_init(|| self.build_options())
+    }
+
+    fn build_options(self) -> Vec<OptionSpec> {
         let mut options = match self {
             Self::Clock => vec![
                 OptionSpec::choice("style", "Style", &["Digital", "Analog"], 0),
@@ -212,7 +221,8 @@ impl WidgetKind {
     pub fn visible_options(self, values: &BTreeMap<String, i64>) -> Vec<OptionSpec> {
         let on = |key: &str| values.get(key).is_some_and(|value| *value != 0);
         self.options()
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|spec| match spec.key {
                 "accentColor" => on("customAccent"),
                 "customSurface" => on("surface"),

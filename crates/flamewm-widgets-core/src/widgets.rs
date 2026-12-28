@@ -330,7 +330,11 @@ impl Widget {
 
     #[must_use]
     pub fn spec(&self, key: &str) -> Option<OptionSpec> {
-        self.kind.options().into_iter().find(|spec| spec.key == key)
+        self.kind
+            .options()
+            .iter()
+            .find(|spec| spec.key == key)
+            .copied()
     }
 
     #[must_use]
