@@ -22,9 +22,18 @@ pub const DEFAULT_MAX_RESTARTS: u32 = 3;
 /// every outstanding OPEN resolves as `HostExited`, and the restart budget applies.
 const ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Immediate write attempts for one `CLOSE2`. A refused write leaves the pipe unchanged, so
+/// the retry is safe; a pipe still full after these attempts is retried by the caller later.
+const CLOSE_SESSION_ATTEMPTS: u32 = 3;
+
 /// How long the no-thread fallback samples a killed host before dropping it.
 const REAP_FALLBACK_GRACE: Duration = Duration::from_millis(250);
 const REAP_FALLBACK_POLL: Duration = Duration::from_millis(5);
+
+/// Uptime that makes a host healthy. Its next exit forgives the restarts it used before, and
+/// the same quiet time after the last exit refills a spent budget, so a burst of quick exits
+/// cannot disable popups until the shell restarts.
+const STABLE_RUN: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub enum SupervisorError {
@@ -58,6 +67,28 @@ impl From<std::io::Error> for SupervisorError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
     }
+}
+
+/// Writes as much of `bytes` as a nonblocking pipe takes and returns the count written. Only a
+/// `WouldBlock` before any byte went out is an error. Once part of a line is on the wire, the rest
+/// must stay queued: `write_all` would lose the count and the next line would fuse onto the stub.
+/// Any other failure after a partial write is left for the next poll to report as a host exit.
+fn write_available(out: &mut impl std::io::Write, bytes: &[u8]) -> Result<usize, SupervisorError> {
+    let mut written = 0;
+    while written < bytes.len() {
+        match out.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(SupervisorError::Io(std::io::Error::from(
+                    std::io::ErrorKind::WriteZero,
+                )));
+            }
+            Ok(count) => written += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) if written > 0 => break,
+            Err(error) => return Err(classify_write_error(error)),
+        }
+    }
+    Ok(written)
 }
 
 /// Pure seam: classify a write failure. `WouldBlock` becomes
@@ -164,6 +195,16 @@ pub struct QuickControlSupervisor {
     spawn_attempted: bool,
     /// Set by [`Self::poll`] when it reaps an exited host; cleared by [`Self::take_host_exit`].
     host_exited: bool,
+    /// Tail of the line in flight that the stdin pipe has not taken yet. It is finished before any
+    /// later line is queued, so the host never reads two lines fused into one.
+    outbox: Vec<u8>,
+    /// When the current host was spawned. An exit after at least [`Self::stable_run`] is healthy.
+    spawned_at: Option<Instant>,
+    /// When the last host exit was observed. The restart budget refills once that is
+    /// [`Self::stable_run`] old.
+    last_exit_at: Option<Instant>,
+    /// Uptime that makes a host healthy, and the quiet time that refills a spent budget.
+    stable_run: Duration,
 }
 
 impl QuickControlSupervisor {
@@ -189,6 +230,10 @@ impl QuickControlSupervisor {
             ack_timeout: ACK_TIMEOUT,
             spawn_attempted: false,
             host_exited: false,
+            outbox: Vec::new(),
+            spawned_at: None,
+            last_exit_at: None,
+            stable_run: STABLE_RUN,
         }
     }
 
@@ -207,8 +252,11 @@ impl QuickControlSupervisor {
     /// the last authoritative one is dropped instead of delivered, and the next push sends it.
     fn spawn_child(&mut self) -> Result<(), SupervisorError> {
         self.spawn_attempted = true;
+        // Bytes queued for the previous host's pipe must never reach a fresh host.
+        self.outbox.clear();
         let child = spawn_host(&self.program)?;
         self.child = Some(child);
+        self.spawned_at = Some(Instant::now());
         if let Some(feed) = self.weather.clone() {
             if self.last_replayable_location
                 == ReplayableLocation::from_option(feed.settings.location.clone())
@@ -228,7 +276,7 @@ impl QuickControlSupervisor {
             return Ok(());
         }
         if self.spawn_attempted {
-            if self.restarts >= self.max_restarts {
+            if !self.restart_allowed() {
                 return Err(SupervisorError::RestartBudgetExhausted);
             }
             self.restarts += 1;
@@ -236,19 +284,52 @@ impl QuickControlSupervisor {
         self.spawn_child()
     }
 
+    /// Whether one more restart fits the budget. Once the last exit is at least `stable_run`
+    /// old, a spent budget refills, so popups recover without a shell restart. While the budget
+    /// is still spent, the call refuses and spends nothing.
+    fn restart_allowed(&mut self) -> bool {
+        let quiet = self
+            .last_exit_at
+            .is_some_and(|at| at.elapsed() >= self.stable_run);
+        if quiet {
+            self.restarts = 0;
+        }
+        self.restarts < self.max_restarts
+    }
+
+    /// Records a host exit. A host that ran for at least `stable_run` was healthy, so its exit
+    /// forgives the restarts it used before.
+    fn note_exit(&mut self) {
+        let now = Instant::now();
+        let ran_stably = self
+            .spawned_at
+            .take()
+            .is_some_and(|spawned| now.saturating_duration_since(spawned) >= self.stable_run);
+        if ran_stably {
+            self.restarts = 0;
+        }
+        self.last_exit_at = Some(now);
+    }
+
     /// Nonblocking write of one encoded line. `WouldBlock` maps to
     /// `SupervisorError::WouldBlock` (nonfatal backpressure), never blocks.
     fn send(&mut self, cmd: &Command) -> Result<(), SupervisorError> {
-        use std::io::Write;
         let child = self.child.as_mut().ok_or(SupervisorError::NotRunning)?;
         let stdin = child.stdin.as_mut().ok_or(SupervisorError::NotRunning)?;
+        if !self.outbox.is_empty() {
+            let done = write_available(stdin, &self.outbox)?;
+            self.outbox.drain(..done);
+            if !self.outbox.is_empty() {
+                return Err(SupervisorError::WouldBlock);
+            }
+        }
         // Encode once: `format!("{line}\n")` copied the encoded line into a
         // second allocation just to append one byte.
         let mut line = encode_command(cmd);
         line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
-            .map_err(classify_write_error)
+        let done = write_available(stdin, line.as_bytes())?;
+        self.outbox.extend_from_slice(&line.as_bytes()[done..]);
+        Ok(())
     }
 
     /// Drops the cached feed so a lazily spawned or restarted host cannot replay a
@@ -309,8 +390,19 @@ impl QuickControlSupervisor {
         close_result(self.send(&Command::Close))
     }
 
+    /// Closes the popup of one lease. Unlike [`Self::close`], `WouldBlock` is not
+    /// swallowed: a line that was not written leaves the helper popup open, so the
+    /// caller must keep the lease and try again. The line is far below `PIPE_BUF`,
+    /// so a refused write wrote no bytes and a retry cannot tear the protocol stream.
     pub fn close_session(&mut self, sequence: u64) -> Result<(), SupervisorError> {
-        close_result(self.send(&Command::CloseSession(sequence)))
+        let mut result = self.send(&Command::CloseSession(sequence));
+        for _ in 1..CLOSE_SESSION_ATTEMPTS {
+            if !matches!(result, Err(SupervisorError::WouldBlock)) {
+                break;
+            }
+            result = self.send(&Command::CloseSession(sequence));
+        }
+        result
     }
 
     fn drain_open_responses(&mut self) -> Result<(), SupervisorError> {
@@ -418,6 +510,7 @@ impl QuickControlSupervisor {
         // A reaped handle is dropped here so no zombie lingers.
         self.child = None;
         self.host_exited = true;
+        self.note_exit();
         self.response_bytes.clear();
         self.open_results.extend(
             std::mem::take(&mut self.awaiting)
@@ -427,7 +520,7 @@ impl QuickControlSupervisor {
         if self.shut_down {
             return Ok(());
         }
-        if self.restarts >= self.max_restarts {
+        if !self.restart_allowed() {
             return Err(SupervisorError::RestartBudgetExhausted);
         }
         self.restarts += 1;
@@ -476,7 +569,8 @@ fn open_result_sequence(result: OpenResult) -> Option<u64> {
         OpenResult::Presented(sequence)
         | OpenResult::Refused(sequence)
         | OpenResult::RolledBack(sequence)
-        | OpenResult::HostExited(sequence) => Some(sequence),
+        | OpenResult::HostExited(sequence)
+        | OpenResult::Closed(sequence) => Some(sequence),
     }
 }
 
@@ -492,6 +586,53 @@ mod tests {
     use crate::quick_controls::protocol::QuickControlKind;
     use flamewm_api::{PanelEdge, Rect};
 
+    /// A pipe that takes `room` bytes and then refuses, the shape of a full nonblocking stdin.
+    struct RoomPipe {
+        taken: Vec<u8>,
+        room: usize,
+    }
+
+    impl std::io::Write for RoomPipe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.room == 0 {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let count = buf.len().min(self.room);
+            self.room -= count;
+            self.taken.extend_from_slice(&buf[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn partial_line_reports_only_the_bytes_the_pipe_took() {
+        let mut pipe = RoomPipe {
+            taken: Vec::new(),
+            room: 5,
+        };
+        let written =
+            write_available(&mut pipe, b"OPEN {x}\n").expect("a partial write is not an error");
+        assert_eq!(written, 5);
+        assert_eq!(pipe.taken, b"OPEN ");
+    }
+
+    #[test]
+    fn full_pipe_before_any_byte_is_wouldblock_with_nothing_taken() {
+        let mut pipe = RoomPipe {
+            taken: Vec::new(),
+            room: 0,
+        };
+        assert!(matches!(
+            write_available(&mut pipe, b"OPEN\n"),
+            Err(SupervisorError::WouldBlock)
+        ));
+        assert!(pipe.taken.is_empty());
+    }
+
     fn req() -> OpenRequest {
         OpenRequest {
             kind: QuickControlKind::Audio,
@@ -500,6 +641,7 @@ mod tests {
             panel_edge: PanelEdge::Bottom,
             dock: None,
             scope: None,
+            scale_percent: None,
         }
     }
 
@@ -611,6 +753,34 @@ mod tests {
     }
 
     #[test]
+    fn spent_budget_refills_after_quiet_time_and_stable_run_forgives_restarts() {
+        let mut sup = QuickControlSupervisor::with_max_restarts("false".to_owned(), 1);
+        sup.restarts = 1;
+        sup.last_exit_at = Some(Instant::now());
+        sup.stable_run = Duration::from_secs(3600);
+        assert!(!sup.restart_allowed(), "a recent exit keeps the spent budget");
+        assert_eq!(sup.restart_count(), 1, "a refused check spends nothing");
+        sup.stable_run = Duration::ZERO;
+        assert!(sup.restart_allowed(), "quiet time refills the budget");
+        assert_eq!(sup.restart_count(), 0);
+
+        sup.restarts = 1;
+        sup.spawned_at = Some(Instant::now());
+        sup.stable_run = Duration::from_secs(3600);
+        sup.note_exit();
+        assert_eq!(sup.restart_count(), 1, "a short run keeps its restart");
+        sup.spawned_at = Some(Instant::now());
+        sup.stable_run = Duration::ZERO;
+        sup.note_exit();
+        assert_eq!(
+            sup.restart_count(),
+            0,
+            "a stable run forgives earlier restarts"
+        );
+        assert!(sup.spawned_at.is_none(), "the run is counted once");
+    }
+
+    #[test]
     fn shutdown_is_idempotent_and_open_after_shutdown_fails_cleanly() {
         let mut sup = QuickControlSupervisor::new("false".to_owned());
         // Never started: still Ok.
@@ -688,6 +858,28 @@ mod tests {
         let start = std::time::Instant::now();
         let _ = sup.open(req());
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        sup.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn close_session_reports_wouldblock_so_the_lease_is_kept() {
+        use std::io::Write;
+        // A scoped close that cannot be written must surface as backpressure: the caller
+        // keeps the lease and the popup state, instead of believing the helper closed.
+        let mut sup = stalled_supervisor();
+        let chunk = vec![0u8; 65_536];
+        for _ in 0..256 {
+            let stdin = sup.child.as_mut().unwrap().stdin.as_mut().unwrap();
+            if stdin.write(&chunk).is_err() {
+                break;
+            }
+        }
+        assert!(matches!(
+            sup.close_session(7),
+            Err(SupervisorError::WouldBlock)
+        ));
+        // Plain CLOSE stays best-effort for shutdown paths.
+        assert!(sup.close().is_ok());
         sup.shutdown().expect("shutdown");
     }
 

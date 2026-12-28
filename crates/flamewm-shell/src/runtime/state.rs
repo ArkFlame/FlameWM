@@ -49,6 +49,14 @@ impl ShellRuntime {
             switcher: None,
             switcher_thumbs: Default::default(),
             switcher_applied: None,
+            power_alerts: crate::power_alerts::PowerAlertTracker::default(),
+        }
+    }
+
+    /// Raises battery alerts for a new power reading. A repeated reading raises nothing new.
+    fn observe_power_alerts(&mut self, power: &flamewm_api::system::PowerSnapshot) {
+        for alert in self.power_alerts.observe(power) {
+            crate::power_alerts::deliver(alert);
         }
     }
 
@@ -75,6 +83,7 @@ impl ShellRuntime {
         if *self.snapshot == snapshot {
             return;
         }
+        self.observe_power_alerts(&snapshot.system.power);
         // E394: diff against the held snapshot before replacing it. Displays
         // feed the panels projection (see `DisplaysSnapshotChanged` in `mark_signal`).
         // OR into any pending flags instead of overwriting, so an unchanged
@@ -135,6 +144,7 @@ impl ShellRuntime {
             }
             ControlSignal::SystemSnapshotChanged { snapshot } => {
                 let _s = crate::runtime::shell_span("shell.signal_to_visual.system").start();
+                self.observe_power_alerts(&snapshot.power);
                 if snapshot != self.snapshot.system.as_ref() {
                     Rc::make_mut(&mut self.snapshot).system = Rc::new(snapshot.clone());
                     self.dirty.system = true;

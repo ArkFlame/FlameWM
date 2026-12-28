@@ -1,11 +1,15 @@
 //! Extraction with path-safety, selection and progress.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, openat, renameat, statat, unlinkat};
+use rustix::io::Errno;
 
 use crate::error::{ArchiveError, Result};
 use crate::format::Format;
@@ -149,15 +153,7 @@ fn extract_planned(
     // path, and removing directories beyond `dest` could delete a path another process has
     // just created for its own use.
     let created = !dest.exists();
-    let mut state = WriteState {
-        ready_parent: None,
-        space: SpaceBudget::unlimited(),
-    };
-    if !nothing_selected {
-        safe_path::reject_symlinks(dest, Path::new(""))?;
-        fs::create_dir_all(dest)?;
-        state.space = SpaceBudget::new(available_bytes(dest)?);
-    }
+    let mut state = open_write_state(dest)?;
     let mut rep = Reporter::new(bytes_total, entries_total, cancel, sink);
     let mut summary = Summary::default();
     let outcome = visit_with_password(archive, password, |entry: Entry, data: &mut dyn Read| {
@@ -165,7 +161,7 @@ fn extract_planned(
         let Some(rel) = selected_rel(&entry, &roots, nothing_selected)? else {
             return Ok(());
         };
-        extract_one(dest, &rel, &entry, data, &mut rep, &mut summary, &mut state)?;
+        extract_one(&rel, &entry, data, &mut rep, &mut summary, &mut state)?;
         rep.finish_entry();
         Ok(())
     });
@@ -236,15 +232,7 @@ where
     let dest = choose(&top);
 
     let created = !dest.exists();
-    let mut state = WriteState {
-        ready_parent: None,
-        space: SpaceBudget::unlimited(),
-    };
-    if !nothing_selected {
-        safe_path::reject_symlinks(&dest, Path::new(""))?;
-        fs::create_dir_all(&dest)?;
-        state.space = SpaceBudget::new(available_bytes(&dest)?);
-    }
+    let mut state = open_write_state(&dest)?;
     let mut rep = Reporter::new(bytes_total, entries_total, cancel, sink);
     let mut summary = Summary::default();
     let outcome = (|| -> Result<()> {
@@ -263,15 +251,7 @@ where
                 return Err(ArchiveError::PasswordRequired);
             }
             let mut data = zip.by_index(index)?;
-            extract_one(
-                &dest,
-                &rel,
-                &entry,
-                &mut data,
-                &mut rep,
-                &mut summary,
-                &mut state,
-            )?;
+            extract_one(&rel, &entry, &mut data, &mut rep, &mut summary, &mut state)?;
             rep.finish_entry();
         }
         Ok(())
@@ -425,13 +405,33 @@ fn plan_listing(
     Ok((entries_total, bytes_total))
 }
 
-/// Per-extraction write state: the last parent prepared, and the free-space budget.
+/// Per-extraction write state: the destination handle, the parent of the latest entry, and the
+/// free-space budget.
 struct WriteState {
-    /// Last relative parent directory whose safety was checked and that exists. Archives stream
-    /// entries of one directory together, so this removes a per-entry symlink walk and
-    /// `create_dir_all` for all but the first file of every directory.
-    ready_parent: Option<PathBuf>,
+    /// Handle of the destination directory. Every entry is created relative to it.
+    root: OwnedFd,
+    /// Handle of the directory the latest entry went into. Archives stream entries of one directory
+    /// together, so this skips the directory walk for all but the first entry of each directory.
+    ready: Option<ParentDir>,
     space: SpaceBudget,
+}
+
+/// A directory handle together with the relative path it was opened from.
+struct ParentDir {
+    rel: PathBuf,
+    fd: OwnedFd,
+}
+
+/// Prepares `dest` for entry writes: refuses a symlink along its path, creates it, and opens it as
+/// the directory every entry is created relative to.
+fn open_write_state(dest: &Path) -> Result<WriteState> {
+    safe_path::reject_symlinks(dest, Path::new(""))?;
+    fs::create_dir_all(dest)?;
+    Ok(WriteState {
+        root: safe_path::open_dir(dest)?,
+        ready: None,
+        space: SpaceBudget::new(available_bytes(dest)?),
+    })
 }
 
 /// Bytes the destination can still take. `available` is the free space when extraction started;
@@ -448,10 +448,6 @@ impl SpaceBudget {
             available,
             written: 0,
         }
-    }
-
-    fn unlimited() -> Self {
-        Self::new(u64::MAX)
     }
 
     fn headroom(&self) -> u64 {
@@ -501,7 +497,6 @@ impl Write for BudgetWriter<'_> {
 }
 
 fn extract_one(
-    dest: &Path,
     rel: &Path,
     entry: &Entry,
     data: &mut dyn Read,
@@ -511,9 +506,7 @@ fn extract_one(
 ) -> Result<()> {
     match entry.kind {
         Kind::Dir => {
-            let path = dest.join(rel);
-            safe_path::reject_symlinks(dest, rel)?;
-            fs::create_dir_all(&path)?;
+            let dir = cached_dir(&state.root, &mut state.ready, rel)?;
             // Archive directories keep their permission bits instead of the umask default.
             // Owner rwx is forced so later entries can be written inside; setuid/setgid/sticky
             // are never restored, matching files, and group/other write is dropped like the
@@ -521,15 +514,13 @@ fn extract_one(
             // destination root itself (an empty relative path, e.g. a `./` entry) is the user's
             // choice and is never re-moded. Errors propagate like a file's mode error.
             if let Some(bits) = entry.mode.filter(|_| !rel.as_os_str().is_empty()) {
-                let mode = fs::Permissions::from_mode((bits & 0o755) | 0o700);
-                fs::set_permissions(&path, mode)?;
+                let mode = Mode::from_raw_mode((bits & 0o755) | 0o700);
+                fchmod(dir, mode).map_err(io::Error::from)?;
             }
-            // Entries that follow usually live in this freshly checked directory.
-            state.ready_parent = Some(rel.to_path_buf());
             summary.dirs += 1;
         }
         Kind::File => {
-            let written = write_file(dest, rel, data, entry.size, entry.mode, rep, state)?;
+            let written = write_file(rel, data, entry.size, entry.mode, rep, state)?;
             summary.bytes = summary.bytes.saturating_add(written);
             summary.files += 1;
         }
@@ -538,54 +529,59 @@ fn extract_one(
     Ok(())
 }
 
-/// Makes sure `rel`'s parent exists under `dest` and holds no symlink, skipping the check when
-/// this very parent was already prepared for the previous entry.
-fn prepare_parent(dest: &Path, rel: &Path, ready_parent: &mut Option<PathBuf>) -> Result<()> {
-    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
-    if ready_parent.as_deref() == Some(parent) {
-        return Ok(());
-    }
-    // Checks `dest` and every existing component of the relative parent; the entry's own name is
-    // checked below by `symlink_metadata`.
-    safe_path::reject_symlinks(dest, parent)?;
-    fs::create_dir_all(dest.join(parent))?;
-    *ready_parent = Some(parent.to_path_buf());
-    Ok(())
+/// Returns a handle to directory `rel` under `root`, creating it and any missing parents. The
+/// handle from the previous call is reused when it names the same directory. A handle keeps
+/// pointing at the directory it was opened on, so a later change to the path cannot redirect it.
+fn cached_dir<'a>(
+    root: &OwnedFd,
+    ready: &'a mut Option<ParentDir>,
+    rel: &Path,
+) -> Result<&'a OwnedFd> {
+    let cached = match ready.take() {
+        Some(cached) if cached.rel.as_path() == rel => cached,
+        _ => ParentDir {
+            rel: rel.to_path_buf(),
+            fd: safe_path::open_dir_beneath(root.as_fd(), rel, true)?,
+        },
+    };
+    Ok(&ready.insert(cached).fd)
 }
 
-/// Creates a brand-new temporary file beside `target` (`.<name>.flamepart`). `create_new` never
-/// opens an existing name, so a stale or planted temporary is never written through.
+/// Creates a brand-new temporary file named after `target` (`.<name>.flamepart`) inside the
+/// directory `dir`. `O_EXCL` never opens an existing name, so a stale or planted temporary is never
+/// written through.
 ///
 /// The temporary keeps the readable entry name only while the whole file name fits `NAME_MAX`
 /// with room for the longest retry suffix; a name at the limit would otherwise fail with
 /// `ENAMETOOLONG`, which is not retried, and abort the extraction. A long name gets a short
 /// stem instead. The rename target stays the real name either way.
-fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
+fn create_temp(dir: &OwnedFd, target: &OsStr) -> io::Result<(OsString, File)> {
     // `.` + name + longest suffix (`.63`) + `.flamepart` must fit in one file name.
     let margin = 1 + format!(".{}", TEMP_ATTEMPTS - 1).len() + TEMP_TAIL.len();
     // Non-UTF-8 names fall back to the short stem: the temp name is cosmetic, the rename target
-    // is the real path.
+    // is the real name.
     let readable = target
-        .file_name()
-        .and_then(|name| name.to_str())
+        .to_str()
         .filter(|name| name.len() + margin <= NAME_MAX);
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
     for attempt in 0..TEMP_ATTEMPTS {
         let suffix = if attempt == 0 {
             String::new()
         } else {
             format!(".{attempt}")
         };
-        let temp = match readable {
-            Some(name) => target.with_file_name(format!(".{name}{suffix}{TEMP_TAIL}")),
-            None => target.with_file_name(format!(
+        let temp: OsString = match readable {
+            Some(name) => format!(".{name}{suffix}{TEMP_TAIL}").into(),
+            None => format!(
                 ".flamewm-extract-{}-{attempt}{TEMP_TAIL}",
                 std::process::id()
-            )),
+            )
+            .into(),
         };
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => return Ok((temp, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
+        match openat(dir, &temp, flags, Mode::from_raw_mode(0o666)) {
+            Ok(fd) => return Ok((temp, File::from(fd))),
+            Err(Errno::EXIST) => {}
+            Err(err) => return Err(err.into()),
         }
     }
     Err(io::Error::new(
@@ -597,21 +593,21 @@ fn create_temp(target: &Path) -> io::Result<(PathBuf, File)> {
 /// Removes the `.flamepart` temp on drop while armed, so a panic unwinding
 /// through the copy (e.g. the caller's progress sink) cannot orphan it beside
 /// the target; disarmed after the successful rename onto the target.
-struct TempGuard {
-    path: PathBuf,
+struct TempGuard<'a> {
+    dir: &'a OwnedFd,
+    name: OsString,
     armed: bool,
 }
 
-impl Drop for TempGuard {
+impl Drop for TempGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_file(&self.path);
+            let _ = unlinkat(self.dir, &self.name, AtFlags::empty());
         }
     }
 }
 
 fn write_file(
-    dest: &Path,
     rel: &Path,
     data: &mut dyn Read,
     declared: u64,
@@ -619,17 +615,21 @@ fn write_file(
     rep: &mut Reporter<'_>,
     state: &mut WriteState,
 ) -> Result<u64> {
-    prepare_parent(dest, rel, &mut state.ready_parent)?;
-    let target = dest.join(rel);
-    // Do not replace a shared inode or open a device, FIFO, or other special node.
-    // This check does not protect against concurrent replacement or hard-link creation.
-    match fs::symlink_metadata(&target) {
-        Ok(meta) if !meta.is_file() || meta.nlink() > 1 => {
-            return Err(crate::error::ArchiveError::UnsafePath(rel.to_path_buf()));
+    let (parent_rel, name) = safe_path::split_leaf(rel)?;
+    let parent = cached_dir(&state.root, &mut state.ready, parent_rel)?;
+    // Do not replace a shared inode or open a device, FIFO, or other special node. The name is
+    // looked up under the pinned parent handle, never through the full path. A concurrent writer
+    // can still change the name between this check and the rename.
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(meta)
+            if FileType::from_raw_mode(meta.st_mode) != FileType::RegularFile
+                || meta.st_nlink > 1 =>
+        {
+            return Err(ArchiveError::UnsafePath(rel.to_path_buf()));
         }
         Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+        Err(Errno::NOENT) => {}
+        Err(err) => return Err(safe_path::errno(err)),
     }
     // Refuse up front when the declared size cannot fit; `BudgetWriter` enforces it mid-copy.
     if declared > state.space.headroom() {
@@ -637,13 +637,14 @@ fn write_file(
     }
     // The entry is written to a private temporary file and renamed over the target only once it
     // is complete. A cancel or failure therefore leaves an existing file of that name untouched.
-    let (temp, mut out) = create_temp(&target)?;
+    let (temp, mut out) = create_temp(parent, name)?;
     // Armed before the copy: a panic in `copy_tracked` (e.g. the progress
     // sink) unwinds past the manual removal below, so the guard removes the
     // orphaned temp on drop instead. Disarmed only after the rename, when
     // the temp path no longer belongs to this call.
     let mut temp_guard = TempGuard {
-        path: temp.clone(),
+        dir: parent,
+        name: temp.clone(),
         armed: true,
     };
     let copied = {
@@ -671,13 +672,13 @@ fn write_file(
         if let Some(bits) = mode {
             out.set_permissions(fs::Permissions::from_mode(bits & 0o755))?;
         }
-        fs::rename(&temp, &target)?;
+        renameat(parent, &temp, parent, name).map_err(io::Error::from)?;
         temp_guard.armed = false;
         Ok(n)
     });
     if finished.is_err() {
         // Only the temporary file goes; the target keeps whatever it held before.
-        let _ = fs::remove_file(&temp);
+        let _ = unlinkat(parent, &temp, AtFlags::empty());
     }
     finished
 }
@@ -693,5 +694,176 @@ mod tests {
         assert_eq!(headroom(950, 1000, 100), 0);
         assert_eq!(headroom(0, 50, 100), 0);
         assert_eq!(headroom(0, u64::MAX, 100), u64::MAX - 100);
+    }
+}
+
+#[cfg(test)]
+mod write_file_tests {
+    use super::*;
+    use crate::tests::Scratch;
+
+    /// Writes `data` as the entry `name` under `dest`, declared as `declared` bytes, with `space`.
+    fn write_entry(
+        dest: &Path,
+        name: &str,
+        data: &[u8],
+        declared: u64,
+        space: SpaceBudget,
+    ) -> Result<u64> {
+        let cancel = CancelToken::new();
+        let mut sink = |_: Progress| {};
+        let mut rep = Reporter::new(0, 0, &cancel, &mut sink);
+        let mut state = WriteState {
+            root: safe_path::open_dir(dest)?,
+            ready: None,
+            space,
+        };
+        let mut source = data;
+        write_file(
+            Path::new(name),
+            &mut source,
+            declared,
+            Some(0o644),
+            &mut rep,
+            &mut state,
+        )
+    }
+
+    /// Names directly under `dir`, sorted, so a leftover temporary file shows up.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn entry_matching_its_declared_size_is_published() {
+        let dir = Scratch::new("write-file-ok");
+        let written = write_entry(dir.path(), "f.txt", b"abc", 3, SpaceBudget::new(u64::MAX));
+        assert_eq!(written.expect("publish"), 3);
+        assert_eq!(fs::read(dir.path().join("f.txt")).expect("target"), b"abc");
+        assert_eq!(names_in(dir.path()), ["f.txt"]);
+    }
+
+    #[test]
+    fn entry_longer_than_declared_is_refused_and_keeps_the_target() {
+        let dir = Scratch::new("write-file-long");
+        fs::write(dir.path().join("f.txt"), b"old").expect("existing target");
+        let result = write_entry(dir.path(), "f.txt", b"abcdef", 3, SpaceBudget::new(u64::MAX));
+        assert!(result.is_err());
+        assert_eq!(fs::read(dir.path().join("f.txt")).expect("target"), b"old");
+        assert_eq!(names_in(dir.path()), ["f.txt"]);
+    }
+
+    #[test]
+    fn entry_shorter_than_declared_is_refused_and_leaves_nothing_behind() {
+        let dir = Scratch::new("write-file-short");
+        let result = write_entry(dir.path(), "f.txt", b"abc", 10, SpaceBudget::new(u64::MAX));
+        assert!(result.is_err());
+        assert!(names_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn entry_larger_than_the_free_space_is_refused_before_any_write() {
+        let dir = Scratch::new("write-file-full");
+        // Two bytes above the reserve: a three-byte entry cannot fit.
+        let space = SpaceBudget::new(SPACE_RESERVE + 2);
+        match write_entry(dir.path(), "f.txt", b"abc", 3, space) {
+            Err(ArchiveError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::StorageFull),
+            other => panic!("expected StorageFull, got {other:?}"),
+        }
+        assert!(names_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn bytes_already_written_count_against_the_free_space() {
+        let dir = Scratch::new("write-file-budget");
+        // Eight bytes are already spent, so only two more fit above the reserve.
+        let spent = SpaceBudget {
+            available: SPACE_RESERVE + 10,
+            written: 8,
+        };
+        assert!(write_entry(dir.path(), "f.txt", b"abc", 3, spent).is_err());
+        assert!(names_in(dir.path()).is_empty());
+
+        let spent = SpaceBudget {
+            available: SPACE_RESERVE + 10,
+            written: 8,
+        };
+        assert_eq!(
+            write_entry(dir.path(), "g.txt", b"ab", 2, spent).expect("fits"),
+            2
+        );
+        assert_eq!(names_in(dir.path()), ["g.txt"]);
+    }
+
+    #[test]
+    fn cached_parent_keeps_writing_into_its_directory_after_the_path_is_swapped() {
+        let root = Scratch::new("write-file-cached-swap");
+        let outside = Scratch::new("write-file-cached-swap-outside");
+        let dest = root.path().join("dest");
+        fs::create_dir(&dest).expect("dest");
+        let mut state = WriteState {
+            root: safe_path::open_dir(&dest).expect("root handle"),
+            ready: None,
+            space: SpaceBudget::new(u64::MAX),
+        };
+        let cancel = CancelToken::new();
+        let mut sink = |_: Progress| {};
+        let mut rep = Reporter::new(0, 0, &cancel, &mut sink);
+        let mut first = &b"one"[..];
+        write_file(
+            Path::new("d/a.txt"),
+            &mut first,
+            3,
+            Some(0o644),
+            &mut rep,
+            &mut state,
+        )
+        .expect("first entry");
+
+        // A concurrent actor moves the directory away and puts a symlink at its path.
+        fs::rename(dest.join("d"), root.path().join("d-moved")).expect("move dir");
+        std::os::unix::fs::symlink(outside.path(), dest.join("d")).expect("symlink");
+
+        let mut second = &b"two"[..];
+        write_file(
+            Path::new("d/b.txt"),
+            &mut second,
+            3,
+            Some(0o644),
+            &mut rep,
+            &mut state,
+        )
+        .expect("second entry");
+
+        assert_eq!(
+            fs::read(root.path().join("d-moved/b.txt")).expect("cached handle"),
+            b"two"
+        );
+        assert!(names_in(outside.path()).is_empty(), "nothing escapes");
+    }
+
+    #[test]
+    fn opening_a_directory_beneath_refuses_a_symlink_component() {
+        let root = Scratch::new("open-beneath-symlink");
+        let outside = Scratch::new("open-beneath-symlink-outside");
+        let dest = root.path().join("dest");
+        fs::create_dir(&dest).expect("dest");
+        std::os::unix::fs::symlink(outside.path(), dest.join("link")).expect("symlink");
+        let handle = safe_path::open_dir(&dest).expect("root handle");
+        let err = safe_path::open_dir_beneath(handle.as_fd(), Path::new("link/x"), true)
+            .expect_err("symlink component");
+        assert!(matches!(err, ArchiveError::UnsafePath(_)), "got {err:?}");
+        assert!(names_in(outside.path()).is_empty());
     }
 }

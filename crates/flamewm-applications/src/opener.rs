@@ -153,7 +153,21 @@ pub fn open_target(target: &std::ffi::OsStr) -> FlameResult<()> {
     // only labels our startup sequence; it never replaces the user's handler.
     let (name, icon, wm_class) = startup_identity_for_target(target)
         .unwrap_or_else(|| ("Opening file".into(), "document-open".into(), String::new()));
-    spawn_with_startup(&mut command, &name, &icon, &wm_class, true, false)
+    // A handler that rejects the file exits at once; the user is told which file could not open.
+    let subject = Path::new(target)
+        .file_name()
+        .unwrap_or(target)
+        .to_string_lossy()
+        .into_owned();
+    spawn_with_startup_reporting(
+        &mut command,
+        &name,
+        &icon,
+        &wm_class,
+        true,
+        false,
+        Some(subject.as_str()),
+    )
 }
 
 /// Longest wait for `xdg-mime query filetype` on a cache miss. The scout measured 117-187 ms per

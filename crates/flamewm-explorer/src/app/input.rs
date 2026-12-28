@@ -446,7 +446,7 @@ impl ExplorerApp {
         }
     }
 
-    fn event_action(&mut self, e: &UiActionEvent) {
+    pub(crate) fn event_action(&mut self, e: &UiActionEvent) {
         let action = e.action.as_str();
         // A wheel notch or a scrollbar drag moves only the row window and the thumb. Everything else
         // can change chrome, so it advances the projection revision and forces the next full pass.
@@ -519,6 +519,17 @@ impl ExplorerApp {
         }
         // Dialogs are modal: only their own buttons and the progress Cancel react.
         if self.dialog.is_some() {
+            // A dialog button runs only on the release of a press that began on it while the dialog was
+            // open. The press that opened the dialog (a double-click's second press) releases where a
+            // button may now sit over the list, and that release must not run it.
+            if e.phase == UiActionPhase::Press {
+                self.dialog_press = action.strip_prefix("explorer.dialog.").map(str::to_owned);
+            }
+            let pressed = if e.phase == UiActionPhase::Release {
+                self.dialog_press.take()
+            } else {
+                None
+            };
             if e.phase == UiActionPhase::Release && e.inside && e.button == 1 {
                 let page = match action {
                     "explorer.properties.general" => Some(properties::PropertiesPage::General),
@@ -536,6 +547,7 @@ impl ExplorerApp {
             if let Some(slot) = action.strip_prefix("explorer.dialog.")
                 && e.phase == UiActionPhase::Release
                 && e.inside
+                && pressed.as_deref() == Some(slot)
             {
                 self.cancel_pending_host_key_probe();
                 self.dialog_action(slot);
@@ -576,11 +588,14 @@ impl ExplorerApp {
                 self.context_place = None;
             }
             // A press outside the address and search fields blurs them like Escape: nothing is committed or navigated.
-            if matches!(self.edit, Some(EditMode::Path | EditMode::Search))
-                && !action.starts_with("explorer.address")
+            if matches!(
+                self.edit,
+                Some(EditMode::Path | EditMode::Search | EditMode::Select | EditMode::BulkRename)
+            ) && !action.starts_with("explorer.address")
                 && !action.starts_with("explorer.search")
             {
                 self.edit = None;
+                self.bulk_rename = None;
                 self.context_place = None;
             }
         }
@@ -1032,8 +1047,33 @@ impl ExplorerApp {
         self.job_view = Some(client);
     }
 
+    /// Shows or refreshes the desktop job notice (progress plus Cancel) for the busy transfer. A job
+    /// already cancelled gets none: a late snapshot queued before the cancel must not open one.
+    pub(crate) fn publish_job_notice(&mut self, snapshot: &Snapshot) {
+        if !self.busy
+            || self.cancel.is_cancelled()
+            || !snapshot.is_determinate()
+            || snapshot.is_finished()
+        {
+            return;
+        }
+        // Split borrows: the notice slot is written while the cancel factory reads the wake channel.
+        let events = &self.events;
+        self.job_notice.observe(snapshot, Instant::now(), || {
+            let (tx, wake) = events.as_ref()?;
+            let mut wake = wake.try_clone().ok()?;
+            let tx = tx.clone();
+            Some(Box::new(move || {
+                if tx.send(WorkerResult::JobNoticeCancel).is_ok() {
+                    let _ = wake.write_all(&[1]);
+                }
+            }) as Box<dyn FnMut() + Send>)
+        });
+    }
+
     /// Terminate the published KIO job on cancel/completion so no stale 0% bar is left behind.
     pub(crate) fn finish_task_progress(&mut self) {
+        self.job_notice.end();
         let client = self.job_view.take();
         let Some(path) = self.job_path.take() else {
             self.job_view = client;
@@ -1237,12 +1277,14 @@ impl ExplorerApp {
             if name == "escape" {
                 self.edit = None;
                 self.rename_target = None;
+                self.bulk_rename = None;
                 self.context_place = None;
                 return;
             }
             if name == "return" || name == "enter" {
                 let content = self.field.text.clone();
-                if !matches!(edit, EditMode::Rename) {
+                // Rename and batch rename keep the field open when they refuse, so Enter retries with the typed text.
+                if !matches!(edit, EditMode::Rename | EditMode::BulkRename) {
                     self.field.set(String::new());
                     self.edit = None;
                 }
@@ -1301,7 +1343,9 @@ impl ExplorerApp {
             }
             match name {
                 "tab" if matches!(edit, EditMode::Path) => self.complete_from_listing(),
+                "backspace" if ctrl => self.field.backspace_word(),
                 "backspace" => self.field.backspace(),
+                "delete" if ctrl => self.field.delete_word(),
                 "delete" => self.field.delete(),
                 "left" => {
                     let to = self.field.caret.saturating_sub(1);
@@ -1526,21 +1570,22 @@ impl ExplorerApp {
                 }
                 if !self.model.close_tab() {
                     // Ctrl+W on the last tab closes the window instead of leaving an empty tab.
-                    // While a transfer runs, closing would cancel it, so Ctrl+W only reports that.
-                    if self.busy {
-                        self.model.status = "Ctrl+W waits: a file operation is running".into();
-                    } else {
-                        self.close_requested = true;
-                    }
+                    self.request_window_close("Ctrl+W");
                     return;
                 }
                 self.clear_search(); // search hits belong to the tab that ran it
                 self.scan();
             }
+            // Dolphin parity: Ctrl+Q quits. Explorer is one window, so that is the window close.
+            "q" if ctrl => self.request_window_close("Ctrl+Q"),
+            // Dolphin parity: Ctrl+N opens a second window on the active folder.
+            "n" if ctrl && !shift => self.open_new_window(),
             "h" if ctrl => self.toggle_hidden(),
             "a" if ctrl && shift => self.model.tab_mut().invert_selection_filtered(),
             "a" if ctrl => self.model.tab_mut().select_all_filtered(),
             "i" if ctrl => self.model.tab_mut().invert_selection_filtered(),
+            // Dolphin parity: Ctrl+S opens a wildcard prompt that selects the visible matching rows.
+            "s" if ctrl && !shift => self.begin_edit(EditMode::Select, String::new(), None),
             "space" | " " if ctrl => {
                 if let Some(path) = self.selected() {
                     self.model.tab_mut().toggle_selection(path);
@@ -1566,6 +1611,16 @@ impl ExplorerApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Asks the window to close (Ctrl+W on the last tab, Ctrl+Q). Closing would cancel a running transfer,
+    /// so while one runs the key only reports that it waits.
+    fn request_window_close(&mut self, shortcut: &str) {
+        if self.busy {
+            self.model.status = format!("{shortcut} waits: a file operation is running");
+        } else {
+            self.close_requested = true;
         }
     }
 
@@ -1929,6 +1984,7 @@ impl ExplorerApp {
                     self.model.tab_mut().loading = false;
                     self.model.tab_mut().partial = false;
                     self.model.status.clear();
+                    self.apply_pending_selection(&path);
                     return;
                 }
                 // A failed read keeps the rows already on screen, so their partial mark must stay as it was.
@@ -1953,6 +2009,7 @@ impl ExplorerApp {
                     if truncated {
                         self.model.status = flamewm_explorer::truncated_notice();
                     }
+                    self.apply_pending_selection(&path);
                 }
                 if let Some(kind) = refused
                     && applied
@@ -2186,6 +2243,8 @@ impl ExplorerApp {
                 }
             }
             WorkerResult::ScrollTick => self.step_scroll(),
+            // Same intent as the Cancel button; `cancel_job` ignores it when no job is running.
+            WorkerResult::JobNoticeCancel => self.cancel_job(),
             WorkerResult::ResizeFlush => self.flush_resize(),
             // Handled by the wake closure with the document (`flush_rubber_band`); never a projection here.
             WorkerResult::RubberFlush => {}
@@ -2290,6 +2349,7 @@ impl ExplorerApp {
                     snapshot.state = JobState::Cancelling;
                 }
                 self.publish_task_progress(&snapshot);
+                self.publish_job_notice(&snapshot);
                 self.progress = Some(snapshot);
             }
             WorkerResult::BatchCompleted {
@@ -2308,7 +2368,12 @@ impl ExplorerApp {
                     self.system_spent = Some(sources.clone());
                 }
                 self.progress = None;
+                // Only a trash or delete recorded paths; they are read against the rows still on screen.
+                let removed = std::mem::take(&mut self.removal_paths);
                 if report.completed > 0 {
+                    if !removed.is_empty() {
+                        self.plan_selection_after_removal(&removed, &report.failed_sources);
+                    }
                     self.scan();
                 }
                 let summary = report.message(action);
@@ -2345,6 +2410,11 @@ impl ExplorerApp {
                 move_it,
                 count,
             } => self.transfer_checked(sources, directory, move_it, count),
+            WorkerResult::TransferValidated {
+                intent,
+                directory,
+                verdict,
+            } => self.finish_validated(intent, directory, verdict),
             WorkerResult::OpenResolved { path, result } => {
                 // The "Opening…" status set by navigation is only ever cleared here.
                 if self.model.status == "Opening…" {
@@ -2356,23 +2426,36 @@ impl ExplorerApp {
                     Err(e) => self.model.status = format!("Open failed: {e}"),
                 }
             }
-            WorkerResult::Completed(result) => {
-                self.finish_task_progress();
-                self.busy = false;
-                let good = result.is_ok();
-                let message = result.unwrap_or_else(|e| e);
-                self.model.status.clone_from(&message);
-                self.progress = None;
-                if good {
-                    let mut command = Command::new("notify-send");
-                    command
-                        .arg("--app-name=FlameWM Explorer")
-                        .arg("File operation completed");
-                    if let Err(e) = flamewm_applications::spawn_reaped(&mut command) {
-                        eprintln!("flamewm-explorer: notification unavailable: {e}");
-                    }
-                    self.scan();
+            WorkerResult::Completed(result) => self.finish_completed(result),
+            WorkerResult::FolderCreated(result) => match result {
+                Ok(path) => {
+                    // The new folder's name is selected for typing once the listing that follows shows it.
+                    self.pending_selection = path.parent().map(|folder| PendingSelection {
+                        folder: folder.to_path_buf(),
+                        path: path.clone(),
+                        rename: true,
+                    });
+                    self.finish_completed(Ok(format!("Created {}", path.display())));
                 }
+                Err(error) => self.finish_completed(Err(error)),
+            },
+            WorkerResult::BulkRenameCompleted { result, keep_open } => {
+                self.busy = false;
+                self.progress = None;
+                // The rescan shows what the batch left on disk, including a partial state that could not be put back.
+                self.scan();
+                let (message, close) = match result {
+                    Ok(message) => (message, true),
+                    // A refusal before any rename keeps the field, so Enter retries the typed pattern.
+                    Err(error) => (error, !keep_open),
+                };
+                if close {
+                    self.bulk_rename = None;
+                    if matches!(self.edit, Some(EditMode::BulkRename)) {
+                        self.edit = None;
+                    }
+                }
+                self.model.status.clone_from(&message);
                 self.activity = Some(message);
             }
             WorkerResult::RenameCompleted(result) => {
@@ -2392,6 +2475,27 @@ impl ExplorerApp {
                 }
             }
         }
+    }
+
+    /// Ends a job that reports one message: the status and activity line, and on success a desktop notice and a rescan.
+    fn finish_completed(&mut self, result: Result<String, String>) {
+        self.finish_task_progress();
+        self.busy = false;
+        let good = result.is_ok();
+        let message = result.unwrap_or_else(|e| e);
+        self.model.status.clone_from(&message);
+        self.progress = None;
+        if good {
+            let mut command = Command::new("notify-send");
+            command
+                .arg("--app-name=FlameWM Explorer")
+                .arg("File operation completed");
+            if let Err(e) = flamewm_applications::spawn_reaped(&mut command) {
+                eprintln!("flamewm-explorer: notification unavailable: {e}");
+            }
+            self.scan();
+        }
+        self.activity = Some(message);
     }
 }
 

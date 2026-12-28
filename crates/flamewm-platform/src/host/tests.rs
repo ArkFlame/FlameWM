@@ -525,6 +525,45 @@ fn failed_shell_scale_persistence_restores_display_scale() {
     let _ = std::fs::remove_file(&dir);
 }
 
+#[test]
+fn greeter_start_ignores_the_user_settings_file() {
+    let path = fixture_path("greeter-ignores-user-file");
+    std::fs::write(&path, "scale.default=125\n").expect("write settings fixture");
+    let mut host = host_at(&path, 100).with_greeter_mode(true);
+    let started = host.start();
+    let persisted = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    started.expect("greeter host starts");
+    assert_eq!(cached_scale(&host), Some(100));
+    assert_eq!(persisted.expect("fixture left in place"), "scale.default=125\n");
+}
+
+#[test]
+fn greeter_refuses_to_save_settings() {
+    let path = fixture_path("greeter-refuses-save");
+    std::fs::write(&path, "").expect("write settings fixture");
+    let mut host = host_at(&path, 100).with_greeter_mode(true);
+    host.start().expect("greeter host starts");
+    let generation = display_generation(&mut host);
+    let saved = host.set_shell_scale(&OutputId::new("default"), 125, generation);
+    let persisted = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    assert!(saved.is_err(), "a greeter save must be refused");
+    assert_eq!(cached_scale(&host), Some(100));
+    assert_eq!(persisted.expect("fixture still readable"), "");
+}
+
+#[test]
+fn user_host_still_loads_the_settings_file_by_default() {
+    let path = fixture_path("user-host-loads-file");
+    std::fs::write(&path, "scale.default=125\n").expect("write settings fixture");
+    let mut host = host_at(&path, 100).with_greeter_mode(false);
+    let started = host.start();
+    let _ = std::fs::remove_file(&path);
+    started.expect("user host starts");
+    assert_eq!(cached_scale(&host), Some(125));
+}
+
 fn fixture_path(name: &str) -> PathBuf {
     let path =
         std::env::temp_dir().join(format!("flamewm-host-{name}-{}.conf", std::process::id()));
@@ -906,4 +945,32 @@ fn settings_notice_falls_back_to_the_per_user_log() {
         super::settings_notice_log(1234, None, Some(home)),
         PathBuf::from("/home/alice/.local/state/flamewm/session.log")
     );
+}
+
+#[test]
+fn clipboard_remove_drops_the_listed_entry_and_refuses_unknown_or_repeated_ids() {
+    use flamewm_api::clipboard::{ClipboardHistoryEntry, ClipboardRequest};
+
+    let path = fixture_path("clipboard-remove");
+    let mut host = host_with_display(&path, fake_display(100));
+    let entry = |id: u64| ClipboardHistoryEntry {
+        id,
+        preview: format!("entry {id}"),
+        len: 7,
+    };
+    host.set_clipboard_history(vec![entry(3), entry(5)]);
+
+    host.request_clipboard_remove(5).expect("listed id is removed");
+    let listed: Vec<u64> = host.clipboard_history_snapshot().iter().map(|e| e.id).collect();
+    assert_eq!(listed, vec![3], "the listing drops the entry at once");
+    assert_eq!(host.take_clipboard_request(), Some(ClipboardRequest::Remove(5)));
+    assert_eq!(host.take_clipboard_request(), None);
+
+    let repeat = host.request_clipboard_remove(5).expect_err("a removed id is unknown");
+    assert_eq!(repeat.code, ErrorCode::NotFound);
+    let unknown = host.request_clipboard_remove(9).expect_err("an unlisted id is refused");
+    assert_eq!(unknown.code, ErrorCode::NotFound);
+    let select = host.request_clipboard_select(5).expect_err("a removed id cannot be selected");
+    assert_eq!(select.code, ErrorCode::NotFound);
+    assert_eq!(host.take_clipboard_request(), None, "refused calls queue nothing");
 }

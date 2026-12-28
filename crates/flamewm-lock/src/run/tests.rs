@@ -226,6 +226,47 @@ fn saver_hides_lock_ui_on_entry_and_restores_on_wake() {
     assert!(body("fn sync_ui_visibility(").contains("set_lock_ui_shown(view, shown)"));
 }
 
+/// A dark panel swallows only the wake: typing and Enter reach the password, while Escape and the
+/// function keys stay consumed.
+#[test]
+fn typing_after_a_dark_wake_reaches_the_password() {
+    assert!(input::reaches_password_after_wake(Key::Char('x')));
+    assert!(input::reaches_password_after_wake(Key::Backspace));
+    assert!(input::reaches_password_after_wake(Key::Enter));
+    assert!(!input::reaches_password_after_wake(Key::Escape));
+    assert!(!input::reaches_password_after_wake(Key::Function(1)));
+}
+
+/// The dark-wake branch is gated on the phase read before the wake, so a Ribbons wake keeps
+/// consuming its keys. The power strip closes before the typed keys run.
+#[test]
+fn a_dark_wake_delivers_typing_and_a_ribbons_wake_does_not() {
+    let tick = method_body("fn tick(");
+    assert!(tick.contains("let dark_before = self.saver.phase() == Phase::DisplayOff;"));
+    let branch = tick
+        .find("} else if dark_before")
+        .expect("the dark-wake branch exists");
+    let rest = &tick[branch..];
+    let cancel = rest
+        .find("self.power_event(PowerEvent::Cancel);")
+        .expect("the power strip closes first");
+    let deliver = rest
+        .find("self.key(key, now);")
+        .expect("typing is delivered");
+    assert!(cancel < deliver, "the strip closes before the keys run");
+}
+
+/// A root resize that keeps failing stays pending, so a later turn retries it and the lock coverage
+/// catches up with the root. Monitor reprojection waits for that resize.
+#[test]
+fn a_failed_root_resize_stays_pending_for_the_next_turn() {
+    let tick = method_body("fn tick(");
+    assert!(tick.contains("self.pending_root_geometry = Some((width, height));"));
+    assert!(tick.contains("self.pending_root_geometry.is_none()"));
+    assert!(tick.contains("&& let Some(snapshot) = self.pending_display_snapshot.take()"));
+    assert!(method_body("fn pending_work(").contains("self.pending_root_geometry.is_some()"));
+}
+
 /// The projection is skipped only while the paint key matches; every input bumps a revision.
 #[test]
 fn repaint_skips_projection_on_unchanged_paint_key() {

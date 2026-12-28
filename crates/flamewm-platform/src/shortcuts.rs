@@ -84,6 +84,8 @@ pub const ASSISTANT_CHORDS: [(&str, &str); 2] = [
 pub const ACTION_VOLUME_UP: &str = "VolumeUp";
 pub const ACTION_VOLUME_DOWN: &str = "VolumeDown";
 pub const ACTION_VOLUME_MUTE: &str = "VolumeMute";
+/// Mutes or unmutes the default input (microphone) source; the keyboard's mic-mute key.
+pub const ACTION_MIC_MUTE: &str = "MicMute";
 pub const ACTION_BRIGHTNESS_UP: &str = "BrightnessUp";
 pub const ACTION_BRIGHTNESS_DOWN: &str = "BrightnessDown";
 /// Monitor cycling. `Super+Alt+arrow` already owns directional focus, so focus-monitor uses the
@@ -93,7 +95,7 @@ pub const ACTION_FOCUS_PREV_MONITOR: &str = "FocusPrevMonitor";
 pub const ACTION_MOVE_WINDOW_NEXT_MONITOR: &str = "MoveWindowNextMonitor";
 pub const ACTION_MOVE_WINDOW_PREV_MONITOR: &str = "MoveWindowPrevMonitor";
 
-pub const ACTIONS: [&str; 84] = [
+pub const ACTIONS: [&str; 86] = [
     ACTION_TOGGLE_START_MENU,
     ACTION_LAUNCHER,
     ACTION_CLIPBOARD_HISTORY,
@@ -127,6 +129,7 @@ pub const ACTIONS: [&str; 84] = [
     flamewm_api::shortcuts::ACTION_TILE_RESIZE_RIGHT,
     flamewm_api::shortcuts::ACTION_TILE_RESIZE_UP,
     flamewm_api::shortcuts::ACTION_TILE_RESIZE_DOWN,
+    flamewm_api::shortcuts::ACTION_TILE_WORKSPACE,
     ACTION_KEYBOARD_MOVE,
     ACTION_KEYBOARD_RESIZE,
     ACTION_FOCUS_LEFT,
@@ -168,6 +171,7 @@ pub const ACTIONS: [&str; 84] = [
     ACTION_VOLUME_UP,
     ACTION_VOLUME_DOWN,
     ACTION_VOLUME_MUTE,
+    ACTION_MIC_MUTE,
     ACTION_BRIGHTNESS_UP,
     ACTION_BRIGHTNESS_DOWN,
     ACTION_OPEN_FILES_SUPER,
@@ -303,6 +307,10 @@ impl Default for ShortcutRegistry {
             (
                 ACTION_TILE_DOWN.to_owned(),
                 KeyBinding::assigned("Super+Down"),
+            ),
+            (
+                flamewm_api::shortcuts::ACTION_TILE_WORKSPACE.to_owned(),
+                KeyBinding::assigned("Super+Shift+T"),
             ),
             (
                 flamewm_api::shortcuts::ACTION_TILE_RESIZE_LEFT.to_owned(),
@@ -514,6 +522,10 @@ impl Default for ShortcutRegistry {
             (
                 ACTION_VOLUME_MUTE.to_owned(),
                 KeyBinding::assigned("XF86AudioMute"),
+            ),
+            (
+                ACTION_MIC_MUTE.to_owned(),
+                KeyBinding::assigned("XF86AudioMicMute"),
             ),
             (
                 ACTION_BRIGHTNESS_UP.to_owned(),
@@ -766,7 +778,7 @@ mod tests {
 
     #[test]
     fn launcher_is_a_registered_action_with_super_space_default() {
-        assert_eq!(ACTIONS.len(), 84);
+        assert_eq!(ACTIONS.len(), 86);
         assert!(ACTIONS.contains(&ACTION_LAUNCHER));
         assert_eq!(
             ShortcutRegistry::default().binding(ACTION_WINDOW_SWITCH_PREV),
@@ -1139,6 +1151,10 @@ mod tests {
         assert_eq!(
             registry.binding(ACTION_VOLUME_MUTE),
             Some(&KeyBinding::assigned("XF86AudioMute"))
+        );
+        assert_eq!(
+            registry.binding(ACTION_MIC_MUTE),
+            Some(&KeyBinding::assigned("XF86AudioMicMute"))
         );
         assert_eq!(
             registry.binding(ACTION_BRIGHTNESS_UP),

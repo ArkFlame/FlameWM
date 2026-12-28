@@ -196,20 +196,18 @@ impl State {
 }
 
 impl State {
-    /// The logical size a lock surface on `output` must cover. Falls back to the primary output's
-    /// size while the output has no mode yet.
+    /// The logical size a lock surface on `output` must cover: that output's own mode, or `None`
+    /// while it has no mode at all. Never the primary's size: a surface sized for another output
+    /// is cropped or leaves part of this one uncovered.
     #[must_use]
-    pub fn lock_size_for(&self, output: &WlOutput) -> Size<u32, Logical> {
-        Output::from_resource(output)
-            .and_then(|out| {
-                let mode = out.current_mode()?;
-                let scale = out.current_scale().fractional_scale();
-                Some(Size::from((
-                    (f64::from(mode.size.w) / scale).round() as u32,
-                    (f64::from(mode.size.h) / scale).round() as u32,
-                )))
-            })
-            .unwrap_or_else(|| self.lock_size())
+    pub fn lock_size_for(&self, output: &WlOutput) -> Option<Size<u32, Logical>> {
+        let out = Output::from_resource(output)?;
+        let to_pixels = |mode: smithay::output::Mode| (mode.size.w, mode.size.h);
+        lock_size_at(
+            out.current_mode().map(to_pixels),
+            out.preferred_mode().map(to_pixels),
+            out.current_scale().fractional_scale(),
+        )
     }
 
     /// Re-sends the configure of every live lock surface whose output changed size (a mode or
@@ -226,7 +224,10 @@ impl State {
             .iter()
             .filter(|locked| locked.surface.alive())
         {
-            let size = self.lock_size_for(&locked._output);
+            // An output still without a mode keeps the size it already has.
+            let Some(size) = self.lock_size_for(&locked._output) else {
+                continue;
+            };
             let surface = &locked.surface;
             let changed = surface.with_pending_state(|state| {
                 let changed = state.size != Some(size);
@@ -305,7 +306,8 @@ impl SessionLockHandler for State {
         // ignores set_focus while it lives, so the grab must end before the lock takes keys.
         self.dismiss_popup_grab_for_lock();
         // A client drag owns the pointer through `DnDGrab` and would keep re-targeting motion at the
-        // lock client, even offering it a drop; end the drag and drop its icon with the cover.
+        // lock client. Unsetting that grab cancels the drag (the target gets `leave`, the source gets
+        // `cancelled`) and never sends a drop the user did not release. Drop its icon with the cover.
         self.dnd_icon = None;
         if let Some(pointer) = self.seat.get_pointer()
             && pointer.is_grabbed()
@@ -316,8 +318,8 @@ impl SessionLockHandler for State {
                 crate::input::monotonic_msec(),
             );
         }
-        // A drag started by touch holds the same `DnDGrab` on the touch handle; end it too, or its
-        // motion and drop would keep reaching the lock client.
+        // A drag started by touch holds the same `DnDGrab` on the touch handle; cancel it too, or its
+        // motion would keep reaching the lock client.
         if let Some(touch) = self.seat.get_touch()
             && touch.is_grabbed()
         {
@@ -372,6 +374,9 @@ impl SessionLockHandler for State {
                 }
             },
         );
+        // The overview shows the windows behind the lock, so it closes with the lock (it never reopens
+        // until the lock ends: `overview_open` refuses while locked).
+        self.overview_close();
         set_session_lock_held(true);
         // Text input and an input method's keyboard grab end with the session. `focus_changed` may not run
         // here if the lock starts with no lock surface, so the lock start releases them directly.
@@ -434,9 +439,13 @@ impl SessionLockHandler for State {
     }
 
     fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
-        let size = self.lock_size_for(&output);
-        surface.with_pending_state(|state| state.size = Some(size));
-        surface.send_configure();
+        // A configure carries an exact size the client must match (ext-session-lock-v1), so none is
+        // sent while the output has no mode: a 0x0 configure would be a protocol error. The first
+        // size arrives from `resize_lock_surfaces` once the output gets a mode.
+        if let Some(size) = self.lock_size_for(&output) {
+            surface.with_pending_state(|state| state.size = Some(size));
+            surface.send_configure();
+        }
         // The lock client's keyboard must be focused or the password it draws can never be
         // entered: on Wayland a client only receives keys while a surface has focus.
         if let Some(keyboard) = self.seat.get_keyboard() {
@@ -542,6 +551,7 @@ impl State {
     /// on a swap-chain backend, two on DRM where the first completion may be a pre-lock flip), or
     /// until [`LOCK_CONFIRM_DEADLINE`]. An empty layout confirms at once.
     pub fn begin_lock_confirmation(&mut self, locker: SessionLocker, flips: u8) {
+        self.lock_cover_presented = false;
         let names = seed_outputs(&self.layout_outputs, &self.output.name());
         let awaiting = LockPresentation::new(&names, flips);
         if names.is_empty() {
@@ -583,6 +593,7 @@ impl State {
             None => return,
         };
         if done {
+            self.lock_cover_presented = true;
             self.confirm_pending_lock();
         }
     }
@@ -594,8 +605,18 @@ impl State {
             None => return,
         };
         if done {
+            self.lock_cover_presented = true;
             self.confirm_pending_lock();
         }
+    }
+
+    /// Whether the lock is on screen: a lock surface is live and the covered frame has reached every
+    /// output. The sleep path waits on this, not on the surface alone, because a surface can exist
+    /// before anything it covers has been flipped.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
+    #[must_use]
+    pub fn lock_frame_presented(&self) -> bool {
+        self.lock_cover_presented && self.lock_surface().is_some()
     }
 
     /// Sends `locked` for the held request, if any. Idempotent.
@@ -672,6 +693,22 @@ pub const fn popup_grab_allowed(session_locked: bool) -> bool {
 #[must_use]
 pub const fn windows_reachable(session_locked: bool) -> bool {
     !session_locked
+}
+
+/// The logical size of one output's lock surface: its current mode, else its preferred mode, in
+/// physical pixels at `scale`. `None` when the output has neither. Pure, so the choice is tested
+/// without smithay.
+#[must_use]
+pub fn lock_size_at(
+    current: Option<(i32, i32)>,
+    preferred: Option<(i32, i32)>,
+    scale: f64,
+) -> Option<Size<u32, Logical>> {
+    let (width, height) = current.or(preferred)?;
+    Some(Size::from((
+        (f64::from(width) / scale).round() as u32,
+        (f64::from(height) / scale).round() as u32,
+    )))
 }
 
 /// The outputs a lock must cover: every output of the DRM layout, or the primary output alone when
@@ -1463,6 +1500,34 @@ mod tests {
     #[test]
     fn a_nested_session_without_a_layout_seeds_only_the_primary() {
         assert_eq!(seed_outputs(&[], "winit"), ["winit"]);
+    }
+
+    #[test]
+    fn a_lock_surface_is_sized_to_its_own_mode_at_its_scale() {
+        // 4K at 2x is a 1920x1080 logical surface; a 1.25x 2560x1440 panel is 2048x1152.
+        assert_eq!(
+            lock_size_at(Some((3840, 2160)), None, 2.0),
+            Some(Size::from((1920, 1080)))
+        );
+        assert_eq!(
+            lock_size_at(Some((2560, 1440)), None, 1.25),
+            Some(Size::from((2048, 1152)))
+        );
+    }
+
+    #[test]
+    fn an_output_without_a_mode_takes_its_preferred_mode_never_another_outputs_size() {
+        // The current mode wins; the preferred mode is the output's own fallback.
+        assert_eq!(
+            lock_size_at(Some((1280, 720)), Some((1920, 1080)), 1.0),
+            Some(Size::from((1280, 720)))
+        );
+        assert_eq!(
+            lock_size_at(None, Some((1920, 1080)), 1.0),
+            Some(Size::from((1920, 1080)))
+        );
+        // No mode of its own: no size, so the primary's size is never borrowed.
+        assert_eq!(lock_size_at(None, None, 1.0), None);
     }
 
     #[test]

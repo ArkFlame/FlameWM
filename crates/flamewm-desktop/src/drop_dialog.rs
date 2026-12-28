@@ -101,6 +101,9 @@ pub(crate) struct DialogModel {
     progress: Option<Progress>,
     destination: PathBuf,
     home: PathBuf,
+    /// Failure lines that arrived while another page was on screen. They show once the screen
+    /// closes, so a confirmation is never replaced and an unread report is never dropped.
+    held_failures: Vec<String>,
 }
 
 impl DialogModel {
@@ -110,13 +113,25 @@ impl DialogModel {
             progress: None,
             destination,
             home,
+            held_failures: Vec::new(),
         }
     }
 
-    /// Opens the Move confirmation. An open run keeps its progress line.
+    /// Opens the Move confirmation. An open run keeps its progress line. An unread failure report
+    /// is held back behind the new question rather than replaced.
     pub(crate) fn open(&mut self, sources: Vec<PathBuf>) {
         if !sources.is_empty() {
+            if let Screen::Acknowledge(lines) = std::mem::take(&mut self.screen) {
+                self.held_failures.extend(lines);
+            }
             self.screen = Screen::Confirm(sources);
+        }
+    }
+
+    /// Shows the held failure lines once no other page is open.
+    fn settle(&mut self) {
+        if matches!(self.screen, Screen::Closed) && !self.held_failures.is_empty() {
+            self.screen = Screen::Acknowledge(std::mem::take(&mut self.held_failures));
         }
     }
 
@@ -128,6 +143,7 @@ impl DialogModel {
         let Screen::Confirm(sources) = std::mem::take(&mut self.screen) else {
             return None;
         };
+        self.settle();
         drop_confirm::run_for_choice(choice).map(|move_it| DropJob { sources, move_it })
     }
 
@@ -144,6 +160,7 @@ impl DialogModel {
             Screen::Confirm(_) => drop_confirm::choice_for_key(keysym).and_then(|c| self.choose(c)),
             Screen::Acknowledge(_) => {
                 self.screen = Screen::Closed;
+                self.settle();
                 None
             }
             Screen::Closed => None,
@@ -162,6 +179,7 @@ impl DialogModel {
             "drop.ok" => {
                 if matches!(self.screen, Screen::Acknowledge(_)) {
                     self.screen = Screen::Closed;
+                    self.settle();
                 }
                 None
             }
@@ -174,6 +192,7 @@ impl DialogModel {
     pub(crate) fn outside_press(&mut self) {
         if !matches!(self.screen, Screen::Closed) {
             self.screen = Screen::Closed;
+            self.settle();
         }
     }
 
@@ -213,7 +232,12 @@ impl DialogModel {
         }
         let lines = failure_lines(sources, results);
         if !lines.is_empty() {
-            self.screen = Screen::Acknowledge(lines);
+            match self.screen {
+                // A pending question keeps the screen; the report follows it.
+                Screen::Confirm(_) => self.held_failures.extend(lines),
+                Screen::Acknowledge(ref mut shown) => shown.extend(lines),
+                Screen::Closed => self.screen = Screen::Acknowledge(lines),
+            }
         }
         true
     }
@@ -847,7 +871,7 @@ impl DropJobs {
                 Ok(_) => break,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) => {
-                    eprintln!("desktop: drop wake drain failed: {error}");
+                    flamewm_api::diag_eprintln!("desktop: drop wake drain failed: {error}");
                     break;
                 }
             }
@@ -1056,6 +1080,45 @@ mod tests {
             Page::Progress,
             "the running job is still shown"
         );
+    }
+
+    #[test]
+    fn failure_waits_behind_a_pending_confirmation_and_shows_after_it() {
+        let mut m = model();
+        let start = Instant::now();
+        m.job_started(1, false, start);
+        m.open(paths(&["next.txt"]));
+        let sources = paths(&["locked.txt"]);
+        let results = [Err::<Pasted, String>(
+            "Permission denied (os error 13)".to_owned(),
+        )];
+        assert!(m.job_finished(&sources, &results));
+        assert_eq!(m.view().page, Page::Confirm, "the open question stays");
+        assert_eq!(m.handle_action("drop.cancel", None), None);
+        let view = m.view();
+        assert_eq!(view.page, Page::Acknowledge, "the report follows the answer");
+        assert_eq!(view.errors[0], "locked.txt: Permission denied");
+    }
+
+    #[test]
+    fn a_new_drop_does_not_replace_an_unread_failure_report() {
+        let mut m = model();
+        let start = Instant::now();
+        m.job_started(1, true, start);
+        let sources = paths(&["locked.txt"]);
+        let results = [Err::<Pasted, String>(
+            "Permission denied (os error 13)".to_owned(),
+        )];
+        m.job_finished(&sources, &results);
+        assert_eq!(m.view().page, Page::Acknowledge);
+        m.open(paths(&["next.txt"]));
+        assert_eq!(m.view().page, Page::Confirm);
+        assert_eq!(m.handle_action("drop.cancel", None), None);
+        let view = m.view();
+        assert_eq!(view.page, Page::Acknowledge, "the report is still owed");
+        assert_eq!(view.errors[0], "locked.txt: Permission denied");
+        assert_eq!(m.handle_action("drop.ok", None), None);
+        assert_eq!(m.view().page, Page::Hidden);
     }
 
     #[test]

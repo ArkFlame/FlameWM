@@ -9,13 +9,8 @@
 use std::time::Duration;
 
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
-use flamewm_dbus_reactor::{
-    BusKind, BusPump, Message, MessageItemArray, MessageItemDict, Signature,
-};
+use flamewm_dbus_reactor::{BusKind, BusPump, Message, NotifyRequest};
 
-const NOTIFY_NAME: &str = "org.freedesktop.Notifications";
-const NOTIFY_PATH: &str = "/org/freedesktop/Notifications";
-const NOTIFY_MEMBER: &str = "Notify";
 const APP_NAME: &str = "FlameWM";
 const FAILURE_SUMMARY: &str = "Application did not start";
 /// Bounds the notification round trip. The worker is detached, so only the notice can be late.
@@ -78,28 +73,16 @@ fn post_failure_notice(reason: &str) {
 /// `org.freedesktop.Notifications.Notify` with no actions and no hints. The server's reply
 /// carries a notification id that nothing here needs, so the reply is discarded.
 fn notify_message(summary: &str, body: &str) -> Result<Message, String> {
-    let actions = MessageItemArray::new(
-        Vec::new(),
-        Signature::new("as").expect("valid action signature"),
-    )
-    .map_err(|error| format!("invalid action array: {error:?}"))?;
-    let hints = MessageItemDict::new(
-        Vec::new(),
-        Signature::new("s").expect("valid hint key signature"),
-        Signature::new("v").expect("valid hint value signature"),
-    )
-    .map_err(|error| format!("invalid hint dict: {error:?}"))?;
-    Ok(
-        Message::new_method_call(NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, NOTIFY_MEMBER)?
-            .append1(APP_NAME)
-            .append1(0_u32)
-            .append1("")
-            .append1(summary)
-            .append1(body)
-            .append1(actions)
-            .append1(hints)
-            .append1(EXPIRE_MS),
-    )
+    NotifyRequest {
+        app_name: APP_NAME,
+        replaces_id: 0,
+        summary,
+        body,
+        actions: &[],
+        hints: Vec::new(),
+        expire_ms: EXPIRE_MS,
+    }
+    .into_message()
 }
 
 #[cfg(test)]

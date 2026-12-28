@@ -17,7 +17,8 @@ use crate::weather_provider::{json, CurlFetcher};
 pub const AUTO_LOCATION_KEY: &str = "autoLocationEnabled";
 pub const AUTO_TIME_ZONE_ENABLED_KEY: &str = "autoTimeZoneEnabled";
 pub const AUTO_TIME_ZONE_KEY: &str = "autoTimeZone";
-/// Lookup cadence while enabled: startup or enable, network-up, then at most every 6 hours.
+/// Lookup cadence while enabled: startup or enable, network-up, then at most every 6 hours. After
+/// a failed lookup the periodic wait starts at five minutes and doubles up to the 6 hours.
 pub const AUTO_LOOKUP_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const ZONEINFO_ROOT: &str = "/usr/share/zoneinfo";
 
@@ -152,6 +153,13 @@ pub fn spawn_ip_lookup(
 /// one IP lookup per up-edge; an edge inside the gap stays pending and fires once it has passed.
 const AUTO_LOOKUP_EDGE_SPACING: Duration = Duration::from_secs(5 * 60);
 
+/// Wait before the first periodic retry after a failed lookup. Each further failure doubles it,
+/// up to [`AUTO_LOOKUP_INTERVAL`], so a lookup that keeps failing is not retried every few minutes.
+const AUTO_LOOKUP_RETRY_BASE: Duration = Duration::from_secs(5 * 60);
+
+/// Caps the doubling: 5 minutes << 7 is already past the six-hour cap.
+const AUTO_LOOKUP_RETRY_MAX_SHIFT: u32 = 7;
+
 type FixReceiver = Arc<Mutex<mpsc::Receiver<Result<IpFix, WeatherError>>>>;
 
 /// Lookup cadence. Returns a finished lookup when one settles; starts a new one when due.
@@ -163,11 +171,13 @@ pub struct AutoLookup {
     was_online: bool,
     /// A network-up edge that has not started a lookup yet (it waits out [`AUTO_LOOKUP_EDGE_SPACING`]).
     edge_pending: bool,
+    /// Consecutive failed lookups. Sets the periodic wait; a success or a disable clears it.
+    failures: u8,
 }
 
 impl AutoLookup {
     /// Due on enable, on a network-up edge (spaced by [`AUTO_LOOKUP_EDGE_SPACING`]), or when the
-    /// last start is 6 hours old. Disabled drops any in-flight lookup. Never blocks.
+    /// periodic wait has passed since the last start. Disabled drops any in-flight lookup. Never blocks.
     pub fn tick(
         &mut self,
         now: Instant,
@@ -183,6 +193,7 @@ impl AutoLookup {
             self.inflight = None;
             self.last_started = None;
             self.edge_pending = false;
+            self.failures = 0;
             return None;
         }
         self.edge_pending |= online_edge;
@@ -196,15 +207,21 @@ impl AutoLookup {
             Some(Ok(Err(mpsc::TryRecvError::Empty))) => None,
             Some(_) => Some(Err(WeatherError::Transport)),
         };
-        if polled.is_some() {
+        if let Some(result) = &polled {
+            self.failures = if result.is_ok() {
+                0
+            } else {
+                self.failures.saturating_add(1)
+            };
             self.inflight = None;
         }
+        let periodic = self.periodic_gap();
         let since_start = |gap: Duration| {
             self.last_started
                 .is_none_or(|started| now.duration_since(started) >= gap)
         };
         let edge_due = self.edge_pending && since_start(AUTO_LOOKUP_EDGE_SPACING);
-        let due = online && (enable_edge || edge_due || since_start(AUTO_LOOKUP_INTERVAL));
+        let due = online && (enable_edge || edge_due || since_start(periodic));
         if due && self.inflight.is_none() {
             self.last_started = Some(now);
             self.edge_pending = false;
@@ -213,10 +230,22 @@ impl AutoLookup {
         polled
     }
 
+    /// Wait between periodic starts: the six-hour cadence after a success, and a doubling backoff
+    /// (from [`AUTO_LOOKUP_RETRY_BASE`]) after each failure.
+    fn periodic_gap(&self) -> Duration {
+        if self.failures == 0 {
+            return AUTO_LOOKUP_INTERVAL;
+        }
+        let shift = u32::from(self.failures - 1).min(AUTO_LOOKUP_RETRY_MAX_SHIFT);
+        AUTO_LOOKUP_RETRY_BASE
+            .saturating_mul(1 << shift)
+            .min(AUTO_LOOKUP_INTERVAL)
+    }
+
     /// Next scheduled lookup wake for the shell's shared reactor deadline, or `None` while idle.
     /// An in-flight worker already wakes the shell through its result fd, so it contributes no
     /// deadline (a past-due absolute deadline would busy-poll until the worker answers). A pending
-    /// network-up edge wakes at the end of its spacing; otherwise the six-hour cadence applies.
+    /// network-up edge wakes at the end of its spacing; otherwise the periodic wait applies.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
         if !self.was_enabled || !self.was_online || self.inflight.is_some() {
@@ -226,7 +255,7 @@ impl AutoLookup {
         let gap = if self.edge_pending {
             AUTO_LOOKUP_EDGE_SPACING
         } else {
-            AUTO_LOOKUP_INTERVAL
+            self.periodic_gap()
         };
         Some(started + gap)
     }
@@ -524,6 +553,65 @@ mod tests {
             .tick(due, false, true, || unreachable!("disabled"))
             .is_none());
         assert_eq!(host.next_deadline(), None);
+    }
+
+    #[test]
+    fn failed_lookups_back_off_and_a_success_restores_the_six_hour_cadence() {
+        let mut host = AutoLookup::default();
+        let t0 = Instant::now();
+        // Enable: the first lookup fails and its result is reported on the next poll.
+        assert!(host
+            .tick(t0, true, true, || finished(Err(WeatherError::Transport)))
+            .is_none());
+        assert!(matches!(
+            host.tick(t0, true, true, || unreachable!("in flight")),
+            Some(Err(_))
+        ));
+        // The first retry waits five minutes, not the six-hour cadence.
+        let retry = t0 + AUTO_LOOKUP_RETRY_BASE;
+        assert_eq!(host.next_deadline(), Some(retry));
+        let mut starts = 0;
+        assert!(host
+            .tick(retry, true, true, || {
+                starts += 1;
+                finished(Err(WeatherError::Transport))
+            })
+            .is_none());
+        assert_eq!(starts, 1);
+        assert!(matches!(
+            host.tick(retry, true, true, || unreachable!("in flight")),
+            Some(Err(_))
+        ));
+        // That retry failed too, so the wait doubles.
+        let second = retry + 2 * AUTO_LOOKUP_RETRY_BASE;
+        assert_eq!(host.next_deadline(), Some(retry + AUTO_LOOKUP_RETRY_BASE * 2));
+        assert!(host
+            .tick(second, true, true, || {
+                starts += 1;
+                finished(Ok(fix()))
+            })
+            .is_none());
+        assert_eq!(starts, 2);
+        // A success clears the streak: the next lookup is six hours after this one.
+        assert!(matches!(
+            host.tick(second, true, true, || unreachable!("in flight")),
+            Some(Ok(_))
+        ));
+        assert_eq!(host.next_deadline(), Some(second + AUTO_LOOKUP_INTERVAL));
+    }
+
+    #[test]
+    fn periodic_backoff_is_capped_at_the_six_hour_cadence() {
+        let one = AutoLookup {
+            failures: 1,
+            ..AutoLookup::default()
+        };
+        assert_eq!(one.periodic_gap(), AUTO_LOOKUP_RETRY_BASE);
+        let many = AutoLookup {
+            failures: u8::MAX,
+            ..AutoLookup::default()
+        };
+        assert_eq!(many.periodic_gap(), AUTO_LOOKUP_INTERVAL);
     }
 
     #[test]

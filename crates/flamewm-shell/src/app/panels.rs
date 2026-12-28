@@ -296,7 +296,9 @@ impl ShellLoop {
                 // The rail borrow above painted the open-category fill; this pass only
                 // repaints the highlight delta, so the fill is written once.
                 if let Err(error) = self.project_start_selection_after_category_fill(runtime) {
-                    flamewm_api::diag_eprintln!("flamewm-shell: start selection after app set change failed (nonfatal): {error:?}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: start selection after app set change failed (nonfatal): {error:?}"
+                    );
                 }
                 let _ = runtime.redraw(self.surfaces.start);
                 if self.surfaces.is_start_flyout_shown() {

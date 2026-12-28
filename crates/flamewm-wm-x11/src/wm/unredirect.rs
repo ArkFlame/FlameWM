@@ -36,6 +36,13 @@ pub(super) fn opacity_atom<C: Connection>(conn: &C) -> u32 {
         .map_or(0, |reply| reply.atom)
 }
 
+/// The opacity verdict from the replies `probe_opaque` reads. A zero atom means the opacity property
+/// could not be named, so the client counts as translucent (see `opacity_atom`). An absent or empty
+/// property is the default, which is opaque. A 32-bit (ARGB) visual is never opaque.
+pub(super) fn opaque_verdict(depth: u8, opacity_atom: u32, opacity: Option<u32>) -> bool {
+    depth != 32 && opacity_atom != 0 && opacity.is_none_or(|value| value == u32::MAX)
+}
+
 /// Whether `frame` covers all of `output`. A fullscreen frame that leaves any edge of its output
 /// uncovered keeps the redirection, because the exposed strip would otherwise show stale pixels.
 pub(super) fn covers_output(frame: Rect, output: Rect) -> bool {
@@ -131,20 +138,16 @@ impl<C: Connection> Wm<'_, C> {
         let Ok(geometry) = geometry_cookie.reply() else {
             return false;
         };
-        if geometry.depth == 32 {
-            return false;
-        }
-        let Some(property_cookie) = property_cookie else {
-            return true;
+        let opacity = match property_cookie {
+            None => None,
+            Some(cookie) => {
+                let Ok(property) = cookie.reply() else {
+                    return false;
+                };
+                property.value32().and_then(|mut values| values.next())
+            }
         };
-        let Ok(property) = property_cookie.reply() else {
-            return false;
-        };
-        // An absent property means the default (opaque); a present one must be full.
-        property
-            .value32()
-            .and_then(|mut values| values.next())
-            .is_none_or(|opacity| opacity == u32::MAX)
+        opaque_verdict(geometry.depth, atom, opacity)
     }
 
     /// Issues the unredirect (`bypass = true`) or the redirect (`bypass = false`) for one frame and
@@ -215,8 +218,29 @@ impl<C: Connection> Wm<'_, C> {
 
 #[cfg(test)]
 mod tests {
-    use super::covers_output;
+    use super::{covers_output, opaque_verdict};
     use crate::geometry::Rect;
+
+    #[test]
+    fn unknown_opacity_atom_counts_as_translucent() {
+        // The atom doc promises that a failed intern keeps the frame redirected.
+        assert!(!opaque_verdict(24, 0, None));
+        assert!(!opaque_verdict(24, 0, Some(u32::MAX)));
+    }
+
+    #[test]
+    fn opacity_property_decides_when_the_atom_is_known() {
+        assert!(opaque_verdict(24, 7, None));
+        assert!(opaque_verdict(24, 7, Some(u32::MAX)));
+        assert!(!opaque_verdict(24, 7, Some(0xE666_6666)));
+        assert!(!opaque_verdict(24, 7, Some(0)));
+    }
+
+    #[test]
+    fn argb_visual_is_never_opaque() {
+        assert!(!opaque_verdict(32, 7, None));
+        assert!(!opaque_verdict(32, 7, Some(u32::MAX)));
+    }
 
     #[test]
     fn fullscreen_frame_covers_its_output() {

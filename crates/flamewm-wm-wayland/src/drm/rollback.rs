@@ -135,6 +135,7 @@ impl<M: Clone + PartialEq> Rollback<M> {
     /// The real commit failed. The kernel applies atomic commits all or nothing, so hardware
     /// still runs last-good. The surface's own bookkeeping may have moved, so `Restore` says
     /// which fields to put back.
+    #[cfg(test)]
     pub(crate) fn commit_failed(&mut self) -> Restore<M> {
         let (Some(good), Some(attempted)) = (&self.last_good, self.pending.take()) else {
             return Restore {

@@ -56,6 +56,8 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | libegl-mesa0 | mesa | Depends | Mesa EGL vendor library that glvnd loads behind libegl1 (Wayland EGL renderer) | No Mesa EGL vendor; Wayland session fails its probe |
 | libgl1-mesa-dri | mesa | Depends | Mesa DRI and Gallium drivers loaded by libgbm and EGL (Wayland DRM backend, GPU blur) | No hardware or software GL driver; Wayland DRM session fails its probe |
 | python3 | python | Depends | `tools/flamewm_desktop_services.py`, installed as `usr/libexec/flamewm/flamewm-desktop-services` (autostart, polkit, notifications bridge) | Session starts without the services bridge (degraded) |
+| pipewire-bin | pipewire | Depends | `pw-cli` run by flamewm-equalizer (`owner.rs`, `load-module libpipewire-module-filter-chain`) and the audio helper's equalizer path. pipewire-bin Depends on libpipewire-0.3-modules, which ships the filter-chain module (`apt-cache depends pipewire-bin`) | Equalizer graph cannot load; audio plays without the equalizer |
+| greetd | greetd | Depends | FlameDM: `scripts/package` installs the `greetd.service.d/flamedm.conf` drop-in and the greetd config templates, which need the greetd unit they extend | FlameDM drop-ins and templates have no greetd to apply to |
 | xwayland | xorg-xwayland | Depends | flamewm-wayland spawns Xwayland for X11 clients (probe requires it) | Wayland session fails its probe; X11 session unaffected |
 | xclip | xclip | Depends | Helper Claude Code (and other X11 clients) run to read a pasted image/png from CLIPBOARD on X11/XWayland; FlameWM children get DISPLAY only, so this is the reader | Pasting a screenshot into Claude Code reports "Install xclip" and reads nothing |
 | xkb-data | xkeyboard-config | Depends | XKB rules, symbols and models read by libxkbcommon keymap compile (Wayland DRM and nested keyboard) | No keymap: keyboard input is dead on the Wayland path |
@@ -65,6 +67,9 @@ Table of record for what FlameWM needs at runtime and how each need is packaged.
 | dbus-user-session | dbus | Recommends | Per-session `dbus-daemon --user` so the polkit agent and portals share the login session bus | No session bus; polkit agent and portals degrade |
 | fonts-noto-core | - | Recommends | Noto Sans fallback for the UI when DejaVu is unavailable (Arch users install `noto-fonts`) | Font falls back to DejaVu |
 | fonts-noto-color-emoji | - | Recommends | Colour emoji glyphs in chat and notifications (Arch users install `noto-fonts-emoji`) | Emoji render as missing glyphs |
+| sddm | sddm | Recommends | Display manager option; lists the X11 and Wayland FlameWM sessions from `/usr/share/xsessions` and `/usr/share/wayland-sessions` | Session starts only through another display manager or `startx` |
+| rtkit | rtkit | Recommends | Realtime scheduling request over rtkit D-Bus (`crates/flamewm-integrations-linux/src/realtime.rs`) | Realtime priority requests are refused; threads keep normal scheduling |
+| fonts-liberation | ttf-liberation | Recommends | Liberation families named in the UI font fallback list (`crates/flamewm-skin/src/typography.rs`) | Falls back to the other installed families |
 | dbus-daemon | dbus | Recommends | Owns `dbus-run-session`, which the Wayland session wrapper uses to start a private bus when none exists (Arch `dbus` ships it too) | Wrapper runs `dbus-launch` if present, else no bus: portals, notifications and D-Bus activation degrade |
 | xdg-utils | xdg-utils | Depends | xdg-open and xdg-mime (Explorer `mime.rs` shells out to xdg-mime; portal file and URL opening) | Explorer MIME lookup and file/URL opening fail |
 | shared-mime-info | shared-mime-info | Depends | MIME type database read by xdg-mime (Explorer `mime.rs`) | MIME types unknown; default-app lookup fails |
@@ -124,8 +129,8 @@ depending on the transitional binary. The repeatable native-APT matrix
   `xserver-xorg-core` are Recommends (not Depends) so `startx` and bare-system X11
   sessions work; a display manager that brings its own X server still works.
 - **Xvfb (xvfb)**: used only by `crates/*/tests`. Not runtime.
-- **pw-cli (pipewire-bin), tesseract (tesseract-ocr)**: used only by
-  `crates/flamewm-x11-canary` (test harness). Not runtime.
+- **tesseract (tesseract-ocr)**: used only by `crates/flamewm-x11-canary` (test harness). Not runtime.
+  (`pw-cli` from pipewire-bin is runtime for the equalizer; see the table.)
 - **libseat**: linked (NEEDED) by the `drm` build, so it is listed in the table. Seat access tries systemd-logind over D-Bus first, and uses seatd through libseat only when login1 does not answer. The session chain runs the drm stage on that path when a seatd socket exists (`SEATD_SOCK`, default `/run/seatd.sock`).
 - **kwallet-pam and KWallet packages**: a display-manager PAM concern, not a FlameWM binary
   requirement.

@@ -22,19 +22,23 @@ eq() { [[ "$1" == "$2" ]]; }
 not_contains() { [[ "$2" != *"$1"* ]]; }
 
 interfaces="$(sed -n 's/^Interfaces=//p' "$PORTAL")"
-check 'portal advertises Screenshot and Settings only' eq "$interfaces" \
-    'org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.Settings;'
+check 'portal advertises Screenshot, Settings and Inhibit only' eq "$interfaces" \
+    'org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.Settings;org.freedesktop.impl.portal.Inhibit;'
 check 'portal does not advertise ScreenCast' not_contains ScreenCast "$interfaces"
 check 'portals.conf keeps the working Screenshot chain' \
     grep -qxF 'org.freedesktop.impl.portal.Screenshot=flamewm;gtk;' "$CONF"
 check 'portals.conf routes Settings to flamewm first' \
     grep -qxF 'org.freedesktop.impl.portal.Settings=flamewm;gtk;kde;' "$CONF"
+check 'portals.conf routes Inhibit to flamewm first' \
+    grep -qxF 'org.freedesktop.impl.portal.Inhibit=flamewm;gtk;kde;' "$CONF"
 check 'portals.conf routes the OpenURI app chooser to KDE with GTK fallback' \
     grep -qxF 'org.freedesktop.impl.portal.AppChooser=kde;gtk;' "$CONF"
 check 'portals.conf does not route a nonexistent OpenURI backend interface' \
     not_contains 'org.freedesktop.impl.portal.OpenURI=' "$(<"$CONF")"
+check 'portals.conf routes ScreenCast to wlr first, never to flamewm' grep -qxF \
+    'org.freedesktop.impl.portal.ScreenCast=wlr;gtk;kde;' "$CONF"
 check 'portals.conf does not select flamewm for ScreenCast' \
-    not_contains 'org.freedesktop.impl.portal.ScreenCast=' "$(<"$CONF")"
+    not_contains 'org.freedesktop.impl.portal.ScreenCast=flamewm' "$(<"$CONF")"
 check 'portals.conf keeps the generic backend fallback' grep -qxF 'default=gtk;kde;' "$CONF"
 # KDE sessions keep their own config: flamewm.portal is selected only through FlameWM's UseIn, and no
 # portals.conf for KDE or Plasma is shipped, so Plasma's routing never reads this package's files.

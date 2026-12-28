@@ -12,10 +12,15 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rustix::io::Errno;
+
 const LOCK_NAME: &str = "flamewm-osk.lock";
 const SOCKET_NAME: &str = "flamewm-osk.sock";
 /// How long a client may take to send its line before it is dropped.
 const READ_TIMEOUT: Duration = Duration::from_millis(200);
+/// How long the listener is left unpolled after `accept` runs out of descriptors. Pending clients
+/// close at their own deadline, which frees descriptors, so a short pause is enough.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// How often the loop looks at clients that have not finished sending their line.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Most connections taken from the listener in one readiness callback.
@@ -128,8 +133,10 @@ pub fn claim(dir: &Path, command: Command) -> io::Result<Claim> {
     }
 }
 
-/// Binds the control socket at `path` with mode 0600 from the moment it exists. The socket is bound
-/// under a staging name in the same directory, restricted, then renamed into place.
+/// Binds the control socket at `path` and restricts it to mode 0600 before it takes its final name.
+/// It is bound under a staging name in the same directory, so the bind itself runs with the umask's
+/// mode for a moment. That window is covered only because `dir` (the XDG runtime directory) can be
+/// entered by its owner alone.
 fn bind_private(dir: &Path, path: &Path) -> io::Result<UnixListener> {
     let staging = dir.join(format!("{SOCKET_NAME}.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&staging);
@@ -218,24 +225,74 @@ impl Pending {
 #[derive(Default)]
 pub struct Connections {
     pending: Vec<Pending>,
+    /// Set while the listener is paused after running out of descriptors: it is not polled again
+    /// before this instant. The caller unpolls the listener while this is set.
+    paused_until: Option<Instant>,
+}
+
+/// True when `error` from `accept` means the process or the system has no descriptor left. The
+/// backlog then stays readable, so the listener must be left alone for a while.
+fn out_of_descriptors(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        matches!(
+            Errno::from_raw_os_error(code),
+            Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM
+        )
+    })
 }
 
 impl Connections {
     /// Takes up to `MAX_ACCEPTS` pending connections from the listener. Their lines are read by
-    /// [`Connections::drain`].
+    /// [`Connections::drain`]. On descriptor exhaustion it pauses instead of retrying at once.
     pub fn accept(&mut self, listener: &UnixListener, now: Instant) {
         for _ in 0..MAX_ACCEPTS {
-            let Ok((stream, _)) = listener.accept() else {
-                return;
-            };
-            if stream.set_nonblocking(true).is_ok() {
-                self.pending.push(Pending {
-                    stream,
-                    line: Vec::new(),
-                    deadline: now + READ_TIMEOUT,
-                });
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if stream.set_nonblocking(true).is_ok() {
+                        self.pending.push(Pending {
+                            stream,
+                            line: Vec::new(),
+                            deadline: now + READ_TIMEOUT,
+                        });
+                    }
+                }
+                Err(error) => {
+                    if out_of_descriptors(&error) {
+                        self.pause_for_descriptors(now);
+                    }
+                    return;
+                }
             }
         }
+    }
+
+    fn pause_for_descriptors(&mut self, now: Instant) {
+        self.paused_until = Some(now + ACCEPT_BACKOFF);
+    }
+
+    /// Whether the listener is paused and must be unpolled until [`Connections::resume_due`].
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused_until.is_some()
+    }
+
+    /// Ends the pause once its back-off has passed. Returns true exactly once per pause, when the
+    /// caller must poll the listener again.
+    #[must_use]
+    pub fn resume_due(&mut self, now: Instant) -> bool {
+        if self.paused_until.is_some_and(|until| now >= until) {
+            self.paused_until = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Time left in the pause, so the loop wakes in time to resume the listener.
+    #[must_use]
+    pub fn pause_remaining(&self, now: Instant) -> Option<Duration> {
+        self.paused_until
+            .map(|until| until.saturating_duration_since(now))
     }
 
     /// Reads every pending client as far as it has sent, and returns the commands now complete.
@@ -325,6 +382,59 @@ mod tests {
         let result = send(&path, Command::Show);
         let _listener = binder.join().unwrap();
         assert!(result.is_ok(), "{result:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_descriptor_exhaustion_counts_as_out_of_descriptors() {
+        let os = |errno: Errno| io::Error::from_raw_os_error(errno.raw_os_error());
+        assert!(out_of_descriptors(&os(Errno::MFILE)));
+        assert!(out_of_descriptors(&os(Errno::NFILE)));
+        assert!(out_of_descriptors(&os(Errno::NOBUFS)));
+        assert!(out_of_descriptors(&os(Errno::NOMEM)));
+        assert!(!out_of_descriptors(&os(Errno::INTR)));
+        assert!(!out_of_descriptors(&io::Error::from(io::ErrorKind::WouldBlock)));
+    }
+
+    #[test]
+    fn descriptor_exhaustion_pauses_the_listener_and_resumes_once() {
+        let start = Instant::now();
+        let mut connections = Connections::default();
+        assert!(!connections.is_paused());
+        connections.pause_for_descriptors(start);
+        assert!(connections.is_paused());
+        assert_eq!(connections.pause_remaining(start), Some(ACCEPT_BACKOFF));
+        assert!(!connections.resume_due(start + ACCEPT_BACKOFF / 2));
+        assert!(connections.is_paused(), "still inside the back-off");
+        assert!(connections.resume_due(start + ACCEPT_BACKOFF));
+        assert!(!connections.is_paused());
+        assert_eq!(connections.pause_remaining(start), None);
+        assert!(
+            !connections.resume_due(start + ACCEPT_BACKOFF * 2),
+            "a resume is reported once per pause"
+        );
+    }
+
+    #[test]
+    fn a_paused_listener_keeps_its_backlog_for_later() {
+        let dir = scratch("paused");
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut sender = UnixStream::connect(&path).unwrap();
+        writeln!(sender, "show").unwrap();
+        let start = Instant::now();
+        let mut connections = Connections::default();
+        // Paused: the listener is not polled, so nothing is taken from the backlog yet.
+        connections.pause_for_descriptors(start);
+        assert!(connections.drain(start).is_empty());
+        // Resumed: the same connection is accepted and its command read.
+        assert!(connections.resume_due(start + ACCEPT_BACKOFF));
+        connections.accept(&listener, start + ACCEPT_BACKOFF);
+        assert_eq!(
+            connections.drain(start + ACCEPT_BACKOFF),
+            vec![Command::Show]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

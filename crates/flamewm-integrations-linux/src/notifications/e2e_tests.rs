@@ -231,7 +231,7 @@ fn notification_daemon_follows_spec_on_private_bus() {
     let caps = client
         .call(&mut provider, notification_method("GetCapabilities", &[]))
         .expect("capabilities");
-    assert_eq!(strings(&caps.items[0]), ["actions", "body"]);
+    assert_eq!(strings(&caps.items[0]), ["actions", "body", "inhibitions"]);
 
     // (3) Expiry: normal expires; critical and timeout 0 never do.
     let normal = notify(
@@ -415,4 +415,105 @@ fn duplicate_notify_coalesces_on_the_live_dbus_path() {
     );
     assert_eq!(again, first, "live Notify reuses the active toast id");
     assert_eq!(provider.active().len(), 1, "bounded queue holds one toast");
+}
+
+/// `Inhibit` on the live bus: it holds automatic Do Not Disturb until its owner releases it or
+/// leaves the bus, and a foreign client cannot release it.
+#[test]
+fn inhibit_holds_auto_dnd_on_the_live_dbus_path() {
+    let dir = std::env::temp_dir().join(format!("flamewm-notify-e2e-inhibit-{}", std::process::id()));
+    let Some(daemon) = start_daemon(&dir) else {
+        eprintln!("skipped: dbus-daemon unavailable");
+        return;
+    };
+    let mut provider = NotificationProvider::connect_address(&daemon.address).expect("provider");
+    assert!(
+        provider.start().expect("start"),
+        "private bus name must be free"
+    );
+    let connect = || Client {
+        pump: BusPump::connect_address(&daemon.address).expect("client"),
+        inbox: Vec::new(),
+    };
+    let mut client = connect();
+    let mut other = connect();
+
+    // The user's setting gates everything: off means no automatic Do Not Disturb, even fullscreen.
+    provider.set_auto_dnd(false, true);
+    assert!(!provider.auto_dnd_active(), "the setting off silences nothing");
+    provider.set_auto_dnd(true, false);
+    assert!(!provider.auto_dnd_active(), "nothing holds it yet");
+    provider.set_auto_dnd(true, true);
+    assert!(provider.auto_dnd_active(), "fullscreen holds it");
+    provider.set_auto_dnd(true, false);
+
+    let inhibit = |app: &str| {
+        let hints = MessageItem::from_dict(std::iter::once(Ok::<_, ()>((
+            "desktop-entry".to_owned(),
+            MessageItem::Str(app.to_owned()),
+        ))))
+        .expect("hints");
+        notification_method(
+            "Inhibit",
+            &[
+                MessageItem::Str(app.to_owned()),
+                MessageItem::Str("playing".to_owned()),
+                hints,
+            ],
+        )
+    };
+    let reply = client
+        .call(&mut provider, inhibit("game"))
+        .expect("inhibit reply");
+    assert_eq!(reply.kind, MessageType::MethodReturn, "Inhibit must succeed");
+    let [MessageItem::UInt32(cookie)] = reply.items.as_slice() else {
+        panic!("Inhibit must return one uint32 cookie");
+    };
+    let cookie = *cookie;
+    assert_ne!(cookie, 0, "the cookie is never zero");
+    assert!(provider.auto_dnd_active(), "an inhibition holds Do Not Disturb");
+
+    let quiet = notify(&mut client, &mut provider, 0, 0, urgency(1), &[], "quiet");
+    let loud = notify(&mut client, &mut provider, 0, 0, urgency(2), &[], "loud");
+    let active: Vec<u32> = provider.active().iter().map(|view| view.id).collect();
+    assert!(!active.contains(&quiet), "inhibited normal popups stay quiet");
+    assert!(active.contains(&loud), "critical still shows while inhibited");
+
+    // A second client's inhibition keeps Do Not Disturb after the first one releases.
+    let other_reply = other
+        .call(&mut provider, inhibit("music"))
+        .expect("second inhibit");
+    assert_eq!(other_reply.kind, MessageType::MethodReturn);
+
+    let release = |cookie: u32| {
+        notification_method("UnInhibit", &[MessageItem::UInt32(cookie)])
+    };
+    let foreign = other
+        .call(&mut provider, release(cookie))
+        .expect("foreign release reply");
+    assert_eq!(
+        foreign.kind,
+        MessageType::Error,
+        "a foreign release is refused"
+    );
+    let owned = client
+        .call(&mut provider, release(cookie))
+        .expect("owner release reply");
+    assert_eq!(owned.kind, MessageType::MethodReturn, "the owner may release");
+    assert!(
+        provider.auto_dnd_active(),
+        "the other client's inhibition still holds Do Not Disturb"
+    );
+
+    // Its owner leaves the bus: the inhibition goes with it, so Do Not Disturb ends.
+    drop(other);
+    let deadline = Instant::now() + WAIT;
+    while provider.auto_dnd_active() {
+        provider.on_ready().expect("pump");
+        assert!(
+            Instant::now() < deadline,
+            "a departed client's inhibition must be released"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }

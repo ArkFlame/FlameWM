@@ -24,7 +24,9 @@
 //! Slice 2 owns the `GlesTexture` ping-pong pair per `pyramid::PoolKey` and a `BlurElement`
 //! that consumes `params::schedule` and `pyramid::pool_action`.
 
-#![allow(dead_code)]
+// Nothing outside this module names it yet, so the whole tree is compiled for tests only. Remove the
+// gate when the renderer wires `BlurElement` in (see the seam above).
+#![cfg(test)]
 
 pub mod element;
 pub mod params;

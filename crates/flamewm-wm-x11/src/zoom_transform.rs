@@ -137,7 +137,7 @@ fn send(conn: &RustConnection, root: Window, matrix: [Fixed; 9]) -> Result<bool,
     }
     let crtcs = crate::blue_light::crtcs_for_root(conn, root)?;
     SENT.with(|slot| slot.set(Some(matrix)));
-    for crtc in crtcs {
+    for (crtc, _) in crtcs {
         let set = conn
             .randr_set_crtc_transform(crtc, to_transform(matrix), FILTER, &[])
             .map_err(ReplyError::ConnectionError)

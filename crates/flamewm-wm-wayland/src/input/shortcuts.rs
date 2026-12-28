@@ -3,7 +3,11 @@
 use super::*;
 use flamewm_api::output_brightness::is_panel_connector;
 use flamewm_control_dbus::ControlSignal;
-use flamewm_platform::shortcuts::ACTION_WINDOW_TRUE_FULLSCREEN;
+use super::hit_cache::invalidate_managed_hit;
+use flamewm_platform::shortcuts::{
+    ACTION_FOCUS_NEXT_MONITOR, ACTION_FOCUS_PREV_MONITOR, ACTION_MOVE_WINDOW_NEXT_MONITOR,
+    ACTION_MOVE_WINDOW_PREV_MONITOR, ACTION_WINDOW_TRUE_FULLSCREEN,
+};
 use flamewm_reactor::BorrowedRawFd;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -24,6 +28,15 @@ impl State {
         if let Err(error) = service.emit_control_signal(signal) {
             flamewm_api::diag_eprintln!("flamewm-wayland: shell request failed: {error}");
         }
+    }
+
+    /// Starts a program for a shortcut. The login screen has no user session, so in greeter mode its
+    /// shortcuts start nothing.
+    fn spawn_shortcut(&self, program: &str, args: &[&str]) {
+        if crate::greeter::is_active() {
+            return;
+        }
+        self.spawn(program, args);
     }
 
     /// Runs one shortcut action. Actions are the shared `flamewm-api` names.
@@ -103,6 +116,7 @@ impl State {
             return;
         }
         match action {
+            flamewm_api::shortcuts::ACTION_TILE_WORKSPACE => self.tile_workspace(),
             ACTION_WINDOW_CLOSE | ACTION_WINDOW_CLOSE_CTRL_Q => {
                 if let Some(id) = self.focused {
                     self.close_window(id);
@@ -174,23 +188,28 @@ impl State {
                     self.set_fullscreen_id(id, false);
                 }
             }
-            ACTION_OPEN_FINDER | ACTION_OPEN_FINDER_CTRL_ALT => self.spawn("flamewm-finder", &[]),
+            ACTION_OPEN_FINDER | ACTION_OPEN_FINDER_CTRL_ALT => {
+                self.spawn_shortcut("flamewm-finder", &[]);
+            }
             // The assistant binary toggles its own window; a missing binary is logged by `spawn`.
             ACTION_OPEN_ASSISTANT_SUPER | ACTION_OPEN_ASSISTANT_CTRL_ALT => {
-                self.spawn("flamewm-assistant", &[]);
+                self.spawn_shortcut("flamewm-assistant", &[]);
             }
             ACTION_OPEN_TERMINAL_SUPER | ACTION_OPEN_TERMINAL_CTRL_ALT => {
-                self.spawn("flamewm-terminal", &[]);
+                self.spawn_shortcut("flamewm-terminal", &[]);
             }
             ACTION_OPEN_FILES_SUPER | ACTION_OPEN_FILES_CTRL_ALT => {
-                let home = std::env::var_os("HOME").unwrap_or_else(|| "/".into());
-                self.spawn("xdg-open", &[&home.to_string_lossy()]);
+                // The signed-in user's home folder is not the login screen's to open.
+                if !crate::greeter::is_active() {
+                    let home = std::env::var_os("HOME").unwrap_or_else(|| "/".into());
+                    self.spawn("xdg-open", &[&home.to_string_lossy()]);
+                }
             }
             // Same mapping as X11 (`flamewm_platform::shortcuts::screenshot_args`); the binary picks
             // the Wayland screencopy path itself when it runs on a native session.
             ACTION_SCREENSHOT_FULL | ACTION_SCREENSHOT_REGION | ACTION_SCREENSHOT_WINDOW => {
                 if let Some(args) = flamewm_platform::shortcuts::screenshot_args(action) {
-                    self.spawn("flamewm-screenshot", args);
+                    self.spawn_shortcut("flamewm-screenshot", args);
                 }
             }
             // The shell owns the launcher and start menu; it listens for the same control signals
@@ -207,7 +226,12 @@ impl State {
                 }
                 self.emit_shell_signal(ControlSignal::StartMenuToggleRequested);
             }
-            ACTION_SESSION_LOCK | ACTION_SESSION_LOCK_CTRL_ALT => self.lock_session_now(),
+            ACTION_SESSION_LOCK | ACTION_SESSION_LOCK_CTRL_ALT => {
+                // Locking starts the lock client; the login screen has no user session to lock.
+                if !crate::greeter::is_active() {
+                    self.lock_session_now();
+                }
+            }
             ACTION_DOCK_AUTO_HIDE_TOGGLE => match self.control.clone() {
                 Some(service) => service.toggle_dock_auto_hide(),
                 None => {
@@ -216,6 +240,10 @@ impl State {
                     );
                 }
             },
+            ACTION_MOVE_WINDOW_NEXT_MONITOR => self.move_focused_to_monitor(true),
+            ACTION_MOVE_WINDOW_PREV_MONITOR => self.move_focused_to_monitor(false),
+            ACTION_FOCUS_NEXT_MONITOR => self.focus_monitor(true),
+            ACTION_FOCUS_PREV_MONITOR => self.focus_monitor(false),
             other => {
                 flamewm_api::diag_eprintln!("flamewm-wayland: unhandled shortcut action {other}");
             }
@@ -299,6 +327,87 @@ impl State {
         }
     }
 
+    /// Moves the focused window to the next or previous output in layout order, wrapping at both
+    /// ends, as the X11 `MoveWindowNextMonitor` and `MoveWindowPrevMonitor` actions do. The window
+    /// keeps its offset from its output's origin, a maximized or snapped window is laid out again in
+    /// the target work area, and each surface's output tag follows it. Fullscreen windows stay put:
+    /// their cover is owned by the fullscreen path.
+    pub(super) fn move_focused_to_monitor(&mut self, forward: bool) {
+        let Some(id) = self.focused else {
+            return;
+        };
+        if self.model.get(id).is_none_or(|window| window.mode == Mode::Fullscreen) {
+            return;
+        }
+        let from_name = self.window_output_name(id).to_owned();
+        let Some(from) = self
+            .layout_outputs
+            .iter()
+            .position(|name| *name == from_name)
+        else {
+            return;
+        };
+        let Some(to) = adjacent_output(self.layout_outputs.len(), from, forward) else {
+            return;
+        };
+        let to_name = self.layout_outputs[to].clone();
+        let source = self.output_rect_on(&from_name);
+        let target = self.output_rect_on(&to_name);
+        if !self.model.reflow_with_output(id, source, target) {
+            return;
+        }
+        let work = self.work_area_on(&to_name);
+        self.model.refit_output(id, work);
+        self.apply_geometry(id);
+        self.refresh_window_outputs();
+        self.request_full_redraw();
+    }
+
+    /// Moves input focus to the next or previous output in layout order, wrapping at both ends, as the
+    /// X11 `FocusNextMonitor` and `FocusPrevMonitor` actions do. It focuses the topmost visible window on
+    /// that output; with none it warps the pointer to the output's centre, and a run of steps through
+    /// such outputs keeps counting from where it landed.
+    pub(super) fn focus_monitor(&mut self, forward: bool) {
+        let origin = match self.monitor_focus_cursor.as_ref() {
+            Some((name, focused)) if *focused == self.focused => name.clone(),
+            _ => match self.focused.filter(|id| self.model.is_shown(*id)) {
+                Some(id) => self.window_output_name(id).to_owned(),
+                None => self.primary_name.clone(),
+            },
+        };
+        let Some(from) = self
+            .layout_outputs
+            .iter()
+            .position(|name| *name == origin)
+        else {
+            return;
+        };
+        let Some(to) = adjacent_output(self.layout_outputs.len(), from, forward) else {
+            return;
+        };
+        let to_name = self.layout_outputs[to].clone();
+        let candidate = self
+            .model
+            .visible_top_first_iter()
+            .find(|id| self.window_output_name(*id) == to_name.as_str());
+        match candidate {
+            Some(id) => self.set_focus(Some(id)),
+            None => {
+                let target = self.work_area_on(&to_name);
+                let centre_x = f64::from(target.x) + f64::from(target.w) / 2.0;
+                let centre_y = f64::from(target.y) + f64::from(target.h) / 2.0;
+                self.pointer = smithay::utils::Point::from((centre_x, centre_y));
+                self.raw_pointer = self.pointer;
+                self.pointer_hit = None;
+                invalidate_managed_hit();
+                self.request_cursor_paint();
+                self.resolve_pointer_hover();
+            }
+        }
+        self.monitor_focus_cursor = Some((to_name, self.focused));
+        self.request_full_redraw();
+    }
+
     /// Alt+Return: true fullscreen over the whole output, panel included, or back to the exact mode
     /// and rect held at entry (`set_fullscreen_on` keeps both). A zero-sized output has no fullscreen
     /// geometry, so nothing changes.
@@ -336,5 +445,39 @@ impl State {
         if let Some(id) = target {
             self.set_focus(Some(id));
         }
+    }
+}
+
+/// Output index one step from `from` in layout order, wrapping at both ends. `None` when there is
+/// no other output to step to.
+fn adjacent_output(count: usize, from: usize, forward: bool) -> Option<usize> {
+    if count < 2 || from >= count {
+        return None;
+    }
+    Some(if forward {
+        (from + 1) % count
+    } else {
+        (from + count - 1) % count
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adjacent_output;
+
+    #[test]
+    fn adjacent_output_wraps_in_both_directions() {
+        assert_eq!(adjacent_output(3, 0, true), Some(1));
+        assert_eq!(adjacent_output(3, 1, true), Some(2));
+        assert_eq!(adjacent_output(3, 2, true), Some(0));
+        assert_eq!(adjacent_output(3, 0, false), Some(2));
+        assert_eq!(adjacent_output(3, 2, false), Some(1));
+    }
+
+    #[test]
+    fn adjacent_output_needs_a_second_output() {
+        assert_eq!(adjacent_output(0, 0, true), None);
+        assert_eq!(adjacent_output(1, 0, false), None);
+        assert_eq!(adjacent_output(2, 2, true), None);
     }
 }

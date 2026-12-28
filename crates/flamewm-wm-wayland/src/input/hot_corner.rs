@@ -48,7 +48,7 @@ impl State {
         if self.hot_corner.actions == actions {
             return;
         }
-        self.hot_corner.timer.cancel(&self.loop_handle);
+        self.hot_corner.timer.cancel();
         self.hot_corner = HotCornerState::new(actions);
     }
 
@@ -118,8 +118,8 @@ impl State {
 
     fn hot_corner_run(&mut self, corner: Corner) {
         match self.hot_corner.actions[corner_index(corner)] {
-            // Overview has no Wayland backend yet, as on X11: the setting is accepted and ignored.
-            HotCornerAction::None | HotCornerAction::Overview => {}
+            HotCornerAction::None => {}
+            HotCornerAction::Overview => self.overview_toggle(),
             HotCornerAction::ShowDesktop => self.dispatch_action(ACTION_SHOW_DESKTOP),
             HotCornerAction::Lock => self.dispatch_action(ACTION_SESSION_LOCK),
         }

@@ -181,6 +181,8 @@ fn taskbar_and_screensaver_action_ids_parse_to_typed_writes_and_reject_off_list_
         ("settings.toggle.taskbarShowClock", true),
         ("settings.toggle.taskbarShowWorkspaces", true),
         ("settings.toggle.workspaceWrap", true),
+        ("settings.toggle.switcherAllWorkspaces", true),
+        ("settings.toggle.taskbarTasksAllScreens", true),
         ("settings.toggle.taskbarShowUnknown", false),
         ("settings.toggle.snapPreviewEnabled", true),
         ("settings.toggle.focusFollowsMouse", true),

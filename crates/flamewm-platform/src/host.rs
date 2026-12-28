@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -62,6 +63,9 @@ use crate::system::{AUDIO_RAISE_MAXIMUM_KEY, SystemActionHandler, SystemService}
 pub struct PlatformHost<E: EnginePorts> {
     engine: E,
     started: bool,
+    /// Login-screen host: `start` reads, sweeps and migrates no user settings file. Set through
+    /// `with_greeter_mode` before `start`.
+    greeter: bool,
     generation: u64,
     windows: WindowService,
     workspaces: WorkspaceService,
@@ -75,7 +79,9 @@ pub struct PlatformHost<E: EnginePorts> {
     system: SystemService,
     weather: WeatherFeedService,
     clipboard_entries: Vec<ClipboardHistoryEntry>,
-    clipboard_request: Option<ClipboardRequest>,
+    /// Clipboard history requests from this control turn, oldest first. A queue, not a single slot: two
+    /// requests in one turn (for example two per-entry removes) must both apply.
+    clipboard_requests: VecDeque<ClipboardRequest>,
     /// Set by the backend that draws the desktop marquee itself (the Wayland compositor).
     marquee_overlay: bool,
     /// Latest marquee the desktop asked for; `None` while hidden.
@@ -93,6 +99,7 @@ impl<E: EnginePorts> PlatformHost<E> {
         Self {
             engine,
             started: false,
+            greeter: false,
             generation: 0,
             windows: WindowService::default(),
             workspaces: WorkspaceService::new(count_store_path(&settings_path)),
@@ -106,7 +113,7 @@ impl<E: EnginePorts> PlatformHost<E> {
             system: SystemService::default(),
             weather: WeatherFeedService::default(),
             clipboard_entries: Vec::new(),
-            clipboard_request: None,
+            clipboard_requests: VecDeque::new(),
             marquee_overlay: false,
             marquee: None,
             marquee_changed: false,
@@ -114,10 +121,54 @@ impl<E: EnginePorts> PlatformHost<E> {
         }
     }
 
+    /// Selects the login-screen host. Call it before `start`: the host then reads, sweeps and migrates
+    /// no user settings file, and the settings service refuses every save, so the greeter runs on the
+    /// product defaults.
+    #[must_use]
+    pub fn with_greeter_mode(mut self, enabled: bool) -> Self {
+        self.greeter = enabled;
+        if enabled {
+            self.settings.disable_persistence();
+        }
+        self
+    }
+
     pub fn start(&mut self) -> FlameResult<()> {
         if self.started {
             return Ok(());
         }
+        // The login screen reads no user file and keeps the product defaults.
+        if !self.greeter {
+            self.load_user_settings()?;
+        }
+        self.sync_volume_cap();
+        self.windows.refresh(&self.engine)?;
+        self.displays.refresh(&mut self.engine)?;
+        if !self.greeter {
+            self.archive_legacy_output_settings();
+        }
+        self.seed_persisted_shell_scales()?;
+        let displays = self.displays.cached().cloned().ok_or_else(|| {
+            FlameError::new(ErrorCode::InternalFailure, "display snapshot missing")
+        })?;
+        self.panels.sync_outputs_with_coordinate_scale(
+            &displays,
+            self.engine.panel_coordinate_scale_percent(),
+        );
+        self.seed_persisted_panel_edges();
+        self.panels
+            .reconcile_taskbar_height(self.settings.current().effective().taskbar_height);
+        self.panels
+            .reconcile_taskbar_frame(TaskbarFrame::from_settings(self.settings.current()));
+        self.panels
+            .reconcile_taskbar_enabled(self.settings.current().effective().taskbar_enabled);
+        self.started = true;
+        self.generation = self.generation.saturating_add(1).max(1);
+        Ok(())
+    }
+
+    /// Reads the signed-in user's settings file at startup and makes it the live settings.
+    fn load_user_settings(&mut self) -> FlameResult<()> {
         let path = self.settings.path().to_path_buf();
         let epoch_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -130,7 +181,8 @@ impl<E: EnginePorts> PlatformHost<E> {
         // line; the returned text is recorded once as the user notice in the shared session log.
         // There is no shell notification port here (the shell's NotificationProvider is a D-Bus
         // server, not a client this crate can call), so the failure-record API is the sink.
-        if let Some(notice) = loaded.notice {
+        // Unit tests load quarantined fixtures many times; their notices stay out of the live log.
+        if let Some(notice) = loaded.notice.filter(|_| cfg!(not(test))) {
             use flamewm_session_core::diagnostics::{
                 BlastRadius, FailureCode, FailureRecord, append_record,
             };
@@ -149,8 +201,15 @@ impl<E: EnginePorts> PlatformHost<E> {
                 epoch_secs,
             );
             if let Err(error) = append_record(&log, &record) {
-                eprintln!("flamewm: settings notice record write failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm: settings notice record write failed: {error}"
+                );
             }
+        }
+        // A file that could not be read holds the user's settings, which the defaults above do not
+        // reflect. Saves wait until it reads again, so the defaults never replace it.
+        if loaded.unreadable {
+            self.settings.mark_unreadable();
         }
         // Only a parsed file bumps the revision away from defaults, so a missing or quarantined
         // file keeps the untouched default store and revision.
@@ -158,27 +217,6 @@ impl<E: EnginePorts> PlatformHost<E> {
             self.settings
                 .load_text(&crate::settings::ConfigStore::serialize(&loaded.settings))?;
         }
-        self.sync_volume_cap();
-        self.windows.refresh(&self.engine)?;
-        self.displays.refresh(&mut self.engine)?;
-        self.archive_legacy_output_settings();
-        self.seed_persisted_shell_scales()?;
-        let displays = self.displays.cached().cloned().ok_or_else(|| {
-            FlameError::new(ErrorCode::InternalFailure, "display snapshot missing")
-        })?;
-        self.panels.sync_outputs_with_coordinate_scale(
-            &displays,
-            self.engine.panel_coordinate_scale_percent(),
-        );
-        self.seed_persisted_panel_edges();
-        self.panels
-            .reconcile_taskbar_height(self.settings.current().effective().taskbar_height);
-        self.panels
-            .reconcile_taskbar_frame(TaskbarFrame::from_settings(self.settings.current()));
-        self.panels
-            .reconcile_taskbar_enabled(self.settings.current().effective().taskbar_enabled);
-        self.started = true;
-        self.generation = self.generation.saturating_add(1).max(1);
         Ok(())
     }
 
@@ -214,7 +252,9 @@ impl<E: EnginePorts> PlatformHost<E> {
             .settings
             .migrate_wayland_output_slots(primary.as_deref())
         {
-            eprintln!("flamewm: could not archive legacy output settings: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm: could not archive legacy output settings: {error}"
+            );
         }
     }
 
@@ -225,7 +265,9 @@ impl<E: EnginePorts> PlatformHost<E> {
             let revision = self.panels.revision();
             let target = self.persisted_output_id(output);
             if let Err(error) = self.panels.set_edge(&target, *edge, revision) {
-                eprintln!("flamewm: persisted panel edge for {output} not applied: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm: persisted panel edge for {output} not applied: {error}"
+                );
             }
         }
     }
@@ -254,7 +296,7 @@ impl<E: EnginePorts> PlatformHost<E> {
                                 .join(", ")
                         },
                     );
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm: persisted scale.{output} matches no connected output; connected outputs: {connected}"
                     );
                 }
@@ -298,10 +340,15 @@ impl<E: EnginePorts> PlatformHost<E> {
             {
                 Ok(_) => {}
                 Err(error) if error.code == ErrorCode::NotFound => {
-                    eprintln!("flamewm: scale.{output} matches no connected output");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm: scale.{output} matches no connected output"
+                    );
                 }
                 Err(error) => {
-                    eprintln!("flamewm: failed to apply scale.{output}: {}", error.message);
+                    flamewm_api::diag_eprintln!(
+                        "flamewm: failed to apply scale.{output}: {}",
+                        error.message
+                    );
                 }
             }
         }
@@ -652,7 +699,7 @@ impl<E: EnginePorts> PlatformHost<E> {
         if let Some(previous) = previous {
             let revision = self.panels.revision();
             if let Err(restore_error) = self.panels.set_edge(output, previous, revision) {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm: panel edge rollback failed after persistence error: {restore_error}"
                 );
             }
@@ -736,19 +783,33 @@ impl<E: EnginePorts> PlatformHost<E> {
                 "clipboard history entry is not listed",
             ));
         }
-        self.clipboard_request = Some(ClipboardRequest::Select(id));
+        self.clipboard_requests.push_back(ClipboardRequest::Select(id));
+        Ok(())
+    }
+
+    /// Queues removal of one listed entry; the listing drops it at once, and the compositor applies
+    /// the removal after the turn. Unknown ids are refused. The CLIPBOARD selection is not changed.
+    pub fn request_clipboard_remove(&mut self, id: u64) -> FlameResult<()> {
+        if !self.clipboard_entries.iter().any(|entry| entry.id == id) {
+            return Err(FlameError::new(
+                ErrorCode::NotFound,
+                "clipboard history entry is not listed",
+            ));
+        }
+        self.clipboard_entries.retain(|entry| entry.id != id);
+        self.clipboard_requests.push_back(ClipboardRequest::Remove(id));
         Ok(())
     }
 
     /// Queues clearing the clipboard history; the listed entries are dropped at once.
     pub fn request_clipboard_clear(&mut self) {
         self.clipboard_entries.clear();
-        self.clipboard_request = Some(ClipboardRequest::Clear);
+        self.clipboard_requests.push_back(ClipboardRequest::Clear);
     }
 
-    /// Takes the request queued by the control surface, for the compositor to apply.
+    /// Takes the oldest request queued by the control surface, for the compositor to apply.
     pub fn take_clipboard_request(&mut self) -> Option<ClipboardRequest> {
-        self.clipboard_request.take()
+        self.clipboard_requests.pop_front()
     }
 
     /// Latest weather payload published by the shell (revision 0 when none was published).

@@ -8,3 +8,5 @@ description = "Own greetd IPC client for the FlameDM greeter (no greetd_ipc GPL 
 [dependencies]
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["std"] }
+# Non-blocking connect to the greetd socket. Only the `net` API is used; no unsafe code.
+rustix = { workspace = true, features = ["net"] }

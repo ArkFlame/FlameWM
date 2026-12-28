@@ -604,7 +604,8 @@ impl<C: Connection> Wm<'_, C> {
             None
         };
         if let Some(side) = edge {
-            let (pending, ready) = drag_edge_ready(self.edge_drag, client_id, side, now);
+            let (pending, ready) =
+                drag_edge_ready_at(self.edge_drag, client_id, side, pointer, now);
             self.edge_drag = pending;
             if ready
                 && self

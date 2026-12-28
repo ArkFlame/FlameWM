@@ -4,6 +4,11 @@
 //! ICCCM requests until another client takes CLIPBOARD. `get_files` reads the
 //! current owner with a bounded wait. Payload encoding lives in `codec`.
 //!
+//! The keeper's history is listed by `history_snapshot` (ids and previews, published by the keeper after
+//! each change). `select_history` and `clear_history` queue a request in this process and ring the keeper
+//! with a root-window property write; the keeper applies queued requests on its own thread. The queue is
+//! in-process on purpose: X lets any client write root properties, so a property could not carry a request.
+//!
 //! Migration note: `crates/flamewm-screenshot/src/clipboard.rs` still carries its own
 //! image/png owner. Move it onto `owner.rs` (a generic payload list) when that binary
 //! is next touched; this crate does not edit the screenshot binary.
@@ -38,14 +43,119 @@ pub fn serve_png_owned(display: Option<&str>, png: Vec<u8>) -> Result<(), String
     owner::serve(display, "CLIPBOARD", payloads)
 }
 
+/// Root property the window manager writes to ring the keeper after queueing a history request. Its value
+/// is never read: any client may write it, and the keeper acts only on requests queued in this process.
+pub(crate) const WAKE_PROPERTY: &str = "_FLAMEWM_CLIPBOARD_WAKE";
+/// Most history requests waiting for the keeper. The keeper drains the queue on every ring, so a full
+/// queue means it stopped; further requests are refused rather than queued without bound.
+const MAX_QUEUED_REQUESTS: usize = 16;
+
+/// A history request the window manager makes in this process; the keeper applies it on its own thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryRequest {
+    /// Put entry `id` on CLIPBOARD as the newest item.
+    Select(u64),
+    /// Drop entry `id` from the history; the current selection stays as it is.
+    Remove(u64),
+    /// Empty the history; the current selection stays as it is.
+    Clear,
+}
+
+/// Requests queued for the keeper, oldest first.
+static REQUESTS: Mutex<VecDeque<HistoryRequest>> = Mutex::new(VecDeque::new());
+
+/// The lock count: the keeper advances it on every session lock, and the watcher thread does too. Each
+/// published listing is tagged with the count it was made under, so a listing from before a lock is
+/// never returned.
+pub(crate) static LOCK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// The keeper's history as last published (lock count, newest first). The keeper replaces it after each change.
+static HISTORY: Mutex<(u64, Vec<ClipboardHistoryEntry>)> = Mutex::new((0, Vec::new()));
+
+/// The clipboard history the keeper holds, newest first: ids and previews, never the full text.
+/// Empty until the keeper has published, and empty again once a lock has come since the listing was made.
+pub fn history_snapshot() -> Vec<ClipboardHistoryEntry> {
+    let current = LOCK_COUNT.load(Ordering::Acquire);
+    match HISTORY.lock() {
+        Ok(list) if list.0 == current => list.1.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Replaces the published history. Called by the keeper thread after each change, with the lock count
+/// it has applied.
+pub(crate) fn publish_history(lock_count: u64, entries: Vec<ClipboardHistoryEntry>) {
+    if let Ok(mut list) = HISTORY.lock() {
+        *list = (lock_count, entries);
+    }
+}
+
+/// Asks the keeper to put history entry `id` on CLIPBOARD as its newest item. The keeper takes the
+/// selection on its own thread; an id it no longer holds does nothing.
+pub fn select_history(display: Option<&str>, id: u64) -> Result<(), String> {
+    queue_request(display, HistoryRequest::Select(id))
+}
+
+/// Asks the keeper to drop history entry `id`. The current selection stays as it is; an id the keeper
+/// no longer holds does nothing.
+pub fn remove_history(display: Option<&str>, id: u64) -> Result<(), String> {
+    queue_request(display, HistoryRequest::Remove(id))
+}
+
+/// Asks the keeper to empty the history. The current selection stays as it is.
+pub fn clear_history(display: Option<&str>) -> Result<(), String> {
+    queue_request(display, HistoryRequest::Clear)
+}
+
+/// Queues `request` for the keeper, then rings it with a root-property write (see `WAKE_PROPERTY`).
+/// A request whose ring fails is withdrawn again, so a later ring cannot apply it out of order.
+fn queue_request(display: Option<&str>, request: HistoryRequest) -> Result<(), String> {
+    {
+        let mut queue = REQUESTS.lock().map_err(err)?;
+        if queue.len() >= MAX_QUEUED_REQUESTS {
+            return Err("clipboard history requests are backed up".to_owned());
+        }
+        queue.push_back(request);
+    }
+    let rung = ring(display);
+    if rung.is_err()
+        && let Ok(mut queue) = REQUESTS.lock()
+        && let Some(position) = queue.iter().rposition(|queued| *queued == request)
+    {
+        queue.remove(position);
+    }
+    rung
+}
+
+/// Rings the keeper's wake property on the root window.
+fn ring(display: Option<&str>) -> Result<(), String> {
+    let (conn, screen) = connect::connect(display)?;
+    let root = conn.setup().roots[screen].root;
+    let atom = intern(&conn, &[WAKE_PROPERTY])?[0];
+    conn.change_property8(PropMode::REPLACE, root, atom, AtomEnum::CARDINAL, &[1])
+        .map_err(err)?;
+    conn.flush().map_err(err)
+}
+
+/// Takes the queued history requests, oldest first. The keeper calls this on every ring.
+pub(crate) fn take_requests() -> Vec<HistoryRequest> {
+    match REQUESTS.lock() {
+        Ok(mut queue) => queue.drain(..).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use flamewm_api::clipboard::ClipboardHistoryEntry;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
-use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, Property};
+use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, PropMode, Property};
 use x11rb::rust_connection::RustConnection;
 use x11rb::{CURRENT_TIME, NONE};
 
@@ -156,39 +266,55 @@ impl Clipboard {
     /// `text/plain;charset=utf-8`, `text/plain`, `TEXT`, and `STRING`. Returns `Ok(None)` when the
     /// clipboard holds no text or the owner does not answer within 500 ms.
     pub fn get_text(&self) -> Result<Option<String>, String> {
-        self.get_text_within(MAX_READ_BYTES)
+        let selection = self.clipboard_atom()?;
+        self.get_text_within(selection, MAX_READ_BYTES)
     }
 
-    /// `get_text` for a caller that keeps at most `limit` bytes. A value over `limit` is refused
-    /// (`Ok(None)` for that target) and never truncated, so the result is always whole text. When
-    /// a target is absent or over the limit, the next text target is requested under the same limit
-    /// and deadline, so an oversize UTF-8 value with a small fallback value yields the fallback text.
-    pub(crate) fn get_text_within(&self, limit: usize) -> Result<Option<String>, String> {
+    /// CLIPBOARD's atom as this handle's connection interned it.
+    fn clipboard_atom(&self) -> Result<Atom, String> {
+        Ok(self.requester.lock().map_err(err)?.selection)
+    }
+
+    /// `get_text` on `selection` (CLIPBOARD or PRIMARY) for a caller that keeps at most `limit` bytes. A
+    /// value over `limit` is refused (`Ok(None)` for that target) and never truncated, so the result is
+    /// always whole text. When a target is absent or over the limit, the next text target is requested
+    /// under the same limit and deadline, so an oversize UTF-8 value with a small fallback value yields
+    /// the fallback text.
+    pub(crate) fn get_text_within(
+        &self,
+        selection: Atom,
+        limit: usize,
+    ) -> Result<Option<String>, String> {
         let deadline = Instant::now() + GET_TIMEOUT;
         let requester = self.requester.lock().map_err(err)?;
-        requester.read_text(requester.selection, deadline, limit)
+        requester.read_text(selection, deadline, limit)
     }
 
     /// Reads the file list on CLIPBOARD. Returns `Ok(None)` when the clipboard holds no
     /// file list, when the list is over `MAX_ITEM_BYTES`, or when the owner does not answer within 500 ms.
     pub fn get_files(&self) -> Result<Option<(Vec<PathBuf>, FileOp)>, String> {
-        self.get_files_within(MAX_ITEM_BYTES)
+        let selection = self.clipboard_atom()?;
+        self.get_files_within(selection, MAX_ITEM_BYTES)
     }
 
-    /// `get_files` for a caller that keeps at most `limit` bytes of the list. A larger value is refused.
+    /// `get_files` on `selection` for a caller that keeps at most `limit` bytes of the list. A larger
+    /// value is refused.
     pub(crate) fn get_files_within(
         &self,
+        selection: Atom,
         limit: usize,
     ) -> Result<Option<(Vec<PathBuf>, FileOp)>, String> {
         let deadline = Instant::now() + GET_TIMEOUT;
         let requester = self.requester.lock().map_err(err)?;
-        if let Some(bytes) = requester.read_within(requester.gnome, deadline, limit)?
+        if let Some(bytes) = requester.read_selection(selection, requester.gnome, deadline, limit)?
             && let Some((op, paths)) = codec::parse_gnome_files(&bytes)
             && !paths.is_empty()
         {
             return Ok(Some((paths, op)));
         }
-        let Some(uri_list) = requester.read_within(requester.uri_list, deadline, limit)? else {
+        let Some(uri_list) =
+            requester.read_selection(selection, requester.uri_list, deadline, limit)?
+        else {
             return Ok(None);
         };
         let paths = codec::parse_uri_list(&uri_list);
@@ -199,19 +325,24 @@ impl Clipboard {
         // one (a slow owner, or an INCR list that ran past it) must not leave the marker unread and
         // turn a cut into a copy.
         let cut_deadline = Instant::now() + GET_TIMEOUT;
-        let op = match requester.read_within(requester.kde_cut, cut_deadline, limit)? {
+        let cut = requester.read_selection(selection, requester.kde_cut, cut_deadline, limit)?;
+        let op = match cut {
             Some(bytes) => codec::parse_kde_cut(&bytes),
             None => FileOp::Copy,
         };
         Ok(Some((paths, op)))
     }
 
-    /// Reads the `image/png` target of CLIPBOARD. `Ok(None)` when it is absent, over `limit` bytes,
+    /// Reads the `image/png` target of `selection`. `Ok(None)` when it is absent, over `limit` bytes,
     /// or unanswered within 500 ms.
-    pub(crate) fn get_png_within(&self, limit: usize) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn get_png_within(
+        &self,
+        selection: Atom,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
         let deadline = Instant::now() + GET_TIMEOUT;
         let requester = self.requester.lock().map_err(err)?;
-        requester.read_within(requester.png, deadline, limit)
+        requester.read_selection(selection, requester.png, deadline, limit)
     }
 }
 
@@ -381,21 +512,6 @@ impl Requester {
             }
         }
         Ok(None)
-    }
-
-    /// Requests `target` from CLIPBOARD; `None` when refused, absent, or past `deadline`.
-    fn read(&self, target: Atom, deadline: Instant) -> Result<Option<Vec<u8>>, String> {
-        self.read_within(target, deadline, MAX_READ_BYTES)
-    }
-
-    /// `read` that refuses any value larger than `limit` bytes.
-    fn read_within(
-        &self,
-        target: Atom,
-        deadline: Instant,
-        limit: usize,
-    ) -> Result<Option<Vec<u8>>, String> {
-        self.read_selection(self.selection, target, deadline, limit)
     }
 
     /// Requests `target` from `selection`; `None` when refused, absent, or past `deadline`.
@@ -568,6 +684,7 @@ impl Requester {
             if reply.bytes_after != 0 {
                 // The chunk is past the request, so the server kept it: delete it to release the owner.
                 refused = true;
+                discard(reply.value);
                 discard(std::mem::take(&mut data));
                 self.release(property)?;
                 continue;

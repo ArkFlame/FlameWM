@@ -10,6 +10,8 @@ use flamewm_api::{OutputId, PanelEdge, Rect};
 use flamewm_weather::weather::WeatherFeed;
 
 pub const MAX_LINE_LEN: usize = 4096;
+/// Prefix of the optional trailing OPEN token that carries the output scale percent.
+const SCALE_TOKEN_PREFIX: &str = "scale=";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum QuickControlKind {
@@ -58,6 +60,9 @@ pub struct OpenRequest {
     pub dock: Option<Rect>,
     /// Optional provenance fence. Legacy OPEN remains decodable for mixed versions.
     pub scope: Option<OpenScope>,
+    /// Shell scale of the popup's output, in percent (the same value the parent lays its own
+    /// surfaces out with). `None` for legacy frames, which the helper lays out at 100%.
+    pub scale_percent: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,14 +72,16 @@ pub struct OpenScope {
     pub sequence: u64,
 }
 
-/// Helper acknowledgement for one scoped OPEN. Sequence numbers bind it to
-/// the popup lease that requested presentation.
+/// Helper report about one scoped OPEN, bound to the popup lease by sequence.
+/// `Closed` is the helper closing its own popup (Escape or an outside release)
+/// after that OPEN was presented, so the parent can end the same lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenResult {
     Presented(u64),
     Refused(u64),
     RolledBack(u64),
     HostExited(u64),
+    Closed(u64),
 }
 
 impl OpenResult {
@@ -85,6 +92,7 @@ impl OpenResult {
             Self::Refused(sequence) => format!("OPEN-REFUSED {sequence}"),
             Self::RolledBack(sequence) => format!("OPEN-ROLLED-BACK {sequence}"),
             Self::HostExited(sequence) => format!("OPEN-HOST-EXITED {sequence}"),
+            Self::Closed(sequence) => format!("CLOSED {sequence}"),
         }
     }
 
@@ -107,6 +115,7 @@ impl OpenResult {
             "OPEN-REFUSED" => Ok(Self::Refused(sequence)),
             "OPEN-ROLLED-BACK" => Ok(Self::RolledBack(sequence)),
             "OPEN-HOST-EXITED" => Ok(Self::HostExited(sequence)),
+            "CLOSED" => Ok(Self::Closed(sequence)),
             _ => Err(ProtocolError::UnknownCommand(kind.to_owned())),
         }
     }
@@ -243,6 +252,10 @@ pub fn encode_command(cmd: &Command) -> String {
                 dock.width,
                 dock.height,
             );
+            // Optional trailing token: a 15th positional field would collide with the legacy tab token.
+            if let Some(percent) = req.scale_percent {
+                let _ = write!(line, " {SCALE_TOKEN_PREFIX}{percent}");
+            }
             line
         }
     }
@@ -263,7 +276,23 @@ pub fn decode_line(line: &str) -> Result<Command, ProtocolError> {
             .map(Command::Weather)
             .ok_or(ProtocolError::BadWeather);
     }
-    let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+    let mut parts: Vec<&str> = line.split_ascii_whitespace().collect();
+    // The optional scale token is read and removed before the fixed-field arity checks below.
+    let is_open = matches!(parts.first().copied(), Some("OPEN" | "OPEN2"));
+    let scale_digits = if is_open {
+        parts.last().copied().and_then(|token| token.strip_prefix(SCALE_TOKEN_PREFIX))
+    } else {
+        None
+    };
+    let scale_percent = match scale_digits {
+        Some(digits) => {
+            parts.pop();
+            let percent = u16::try_from(parse_u64(digits)?)
+                .map_err(|_| ProtocolError::BadInt(digits.to_owned()))?;
+            Some(percent)
+        }
+        None => None,
+    };
     match parts[0] {
         "CLOSE" if parts.len() == 1 => Ok(Command::Close),
         "CLOSE2" if parts.len() == 2 => Ok(Command::CloseSession(parse_u64(parts[1])?)),
@@ -324,6 +353,7 @@ pub fn decode_line(line: &str) -> Result<Command, ProtocolError> {
                 panel_edge,
                 dock: (dock.width > 0 && dock.height > 0).then_some(dock),
                 scope,
+                scale_percent,
             }))
         }
         other => Err(ProtocolError::UnknownCommand(other.to_owned())),
@@ -349,6 +379,7 @@ mod tests {
             panel_edge: PanelEdge::Bottom,
             dock: None,
             scope: None,
+            scale_percent: None,
         })
     }
 
@@ -369,6 +400,7 @@ mod tests {
                 panel_edge: PanelEdge::Top,
                 dock: Some(Rect::new(0, 1040, 1920, 40)),
                 scope: None,
+                scale_percent: Some(125),
             }),
         ] {
             let line = encode_command(&cmd);
@@ -386,13 +418,41 @@ mod tests {
                 topology_generation: 12,
                 sequence: 44,
             }),
+            scale_percent: Some(150),
         });
         let line = encode_command(&scoped);
         assert!(line.starts_with("OPEN2 HDMI-1 12 44 "));
+        assert!(line.ends_with(" scale=150"));
         assert_eq!(decode_line(&line), Ok(scoped));
         for command in [Command::CloseSession(44), Command::Close] {
             let line = encode_command(&command);
             assert_eq!(decode_line(&line), Ok(command));
+        }
+    }
+
+    #[test]
+    fn scale_token_is_optional_and_strict() {
+        // Legacy OPEN without the token decodes with no scale.
+        let legacy = decode_line("OPEN audio 10 20 100 30 0 0 1920 1040 bottom 0 0 0 0");
+        assert!(matches!(&legacy, Ok(Command::Open(req)) if req.scale_percent.is_none()));
+        // A legacy tabbed frame keeps its arity check once the scale token is removed.
+        let tabbed =
+            decode_line("OPEN audio wifi 10 20 100 30 0 0 1920 1040 bottom 0 0 0 0 scale=125");
+        assert!(matches!(&tabbed, Ok(Command::Open(req)) if req.scale_percent == Some(125)));
+        let scoped = decode_line(
+            "OPEN2 HDMI-1 12 44 audio 10 20 100 30 0 0 1920 1040 bottom 0 0 0 0 scale=110",
+        );
+        assert!(matches!(&scoped, Ok(Command::Open(req)) if req.scale_percent == Some(110)));
+        for bad in [
+            "OPEN audio 10 20 100 30 0 0 1920 1040 bottom 0 0 0 0 scale=",
+            "OPEN audio 10 20 100 30 0 0 1920 1040 bottom 0 0 0 0 scale=1.25",
+            "OPEN audio 10 20 100 30 0 0 1920 1040 bottom 0 0 0 0 scale=-125",
+            "OPEN audio 10 20 100 30 0 0 1920 1040 bottom 0 0 0 0 scale=70000",
+            "OPEN audio 10 20 100 30 0 0 1920 1040 bottom 0 0 0 0 125",
+            "OPEN2 HDMI-1 12 44 audio 10 20 100 30 0 0 1920 1040 bottom 0 0 0 0 scale=x",
+            "CLOSE scale=125",
+        ] {
+            assert!(decode_line(bad).is_err(), "accepted: {bad:?}");
         }
     }
 
@@ -403,9 +463,12 @@ mod tests {
             OpenResult::Refused(8),
             OpenResult::RolledBack(9),
             OpenResult::HostExited(10),
+            OpenResult::Closed(11),
         ] {
             assert_eq!(OpenResult::decode(&result.encode()), Ok(result));
         }
+        assert_eq!(OpenResult::Closed(12).encode(), "CLOSED 12");
+        assert!(OpenResult::decode("CLOSED 0").is_err());
         assert!(OpenResult::decode("OPENED 0").is_err());
         assert!(OpenResult::decode("OPENED nope").is_err());
     }

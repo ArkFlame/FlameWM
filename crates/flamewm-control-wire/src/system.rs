@@ -379,6 +379,16 @@ pub(crate) fn system_snapshot(dict: &WireDict) -> Result<SystemSnapshot, Control
                     .collect::<Result<Vec<_>, _>>()?,
                 None => Vec::new(),
             },
+            // Optional for older peers: absent means no captive portal is reported.
+            captive_portal: if let Some(value) = dict.get("captivePortal") {
+                if required_bool(value, "captivePortal")? {
+                    Some(optional_string(dict, "captivePortalUrl")?.unwrap_or_default())
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
             pending_secret: if dict_bool(dict, "hasPendingNetworkSecret")? {
                 Some(NetworkSecretRequestSnapshot {
                     request_id: dict_u64(dict, "pendingNetworkSecretRequestId")?,

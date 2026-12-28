@@ -12,6 +12,7 @@ use crate::outputs::Grid;
 use flamewm_api::child_wait;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use std::collections::VecDeque;
 use std::io;
 use std::io::Write;
 use std::process::{Child, ChildStdin, ExitStatus};
@@ -891,6 +892,112 @@ pub fn encoder_args(
         other => return Err(format!("unsupported recording format: {other}")),
     }
     Ok(args)
+}
+
+/// Enough for ffmpeg's final messages; older output is dropped.
+const TAIL_BYTES: usize = 4096;
+/// Longest failure cause quoted from ffmpeg, in characters.
+const CAUSE_CHARS: usize = 160;
+
+/// Keeps the last `TAIL_BYTES` of ffmpeg's stderr, so a failed recording can name its cause.
+#[derive(Debug, Default)]
+pub struct StderrTail {
+    bytes: VecDeque<u8>,
+}
+
+impl StderrTail {
+    pub fn push(&mut self, chunk: &[u8]) {
+        let chunk = &chunk[chunk.len().saturating_sub(TAIL_BYTES)..];
+        let overflow = (self.bytes.len() + chunk.len()).saturating_sub(TAIL_BYTES);
+        self.bytes.drain(..overflow);
+        self.bytes.extend(chunk);
+    }
+
+    /// The last line naming an error, else the last line. Carriage returns end a line too, since
+    /// ffmpeg rewrites its progress line in place. Control characters are removed and the result
+    /// is capped at `CAUSE_CHARS` characters.
+    pub fn last_error_line(&self) -> Option<String> {
+        let bytes: Vec<u8> = self.bytes.iter().copied().collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text
+            .split(['\r', '\n'])
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let line = lines
+            .iter()
+            .rev()
+            .copied()
+            .find(|line| names_error(line))
+            .or_else(|| lines.last().copied())?;
+        let cause: String = line
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(CAUSE_CHARS)
+            .collect();
+        let cause = cause.trim();
+        (!cause.is_empty()).then(|| cause.to_owned())
+    }
+}
+
+fn names_error(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    ["error", "no space", "invalid", "failed", "not found"]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+#[cfg(test)]
+mod stderr_tail_tests {
+    use super::*;
+
+    #[test]
+    fn tail_keeps_only_the_last_bytes() {
+        let mut tail = StderrTail::default();
+        let mut chunk = vec![b'a'; 4000];
+        chunk.extend(vec![b'b'; 1000]);
+        tail.push(&chunk);
+        assert_eq!(tail.bytes.len(), TAIL_BYTES);
+        assert_eq!(tail.bytes.iter().filter(|&&b| b == b'b').count(), 1000);
+        // Many small chunks keep the same final window as one large chunk.
+        let mut split = StderrTail::default();
+        for piece in chunk.chunks(7) {
+            split.push(piece);
+        }
+        assert!(split.bytes.iter().eq(tail.bytes.iter()));
+    }
+
+    #[test]
+    fn error_line_is_found_past_progress_output() {
+        let mut tail = StderrTail::default();
+        tail.push(b"frame=1\n[out] No space left on device\n");
+        assert_eq!(
+            tail.last_error_line().as_deref(),
+            Some("[out] No space left on device")
+        );
+        let mut progress = StderrTail::default();
+        progress.push(b"frame=1 fps=0\rframe=2 fps=0\rframe=3\n");
+        assert_eq!(progress.last_error_line().as_deref(), Some("frame=3"));
+    }
+
+    #[test]
+    fn empty_or_blank_output_has_no_cause() {
+        assert_eq!(StderrTail::default().last_error_line(), None);
+        let mut blank = StderrTail::default();
+        blank.push(b"\n\r\n  \n");
+        assert_eq!(blank.last_error_line(), None);
+    }
+
+    #[test]
+    fn control_characters_go_and_length_is_capped_by_characters() {
+        let mut tail = StderrTail::default();
+        let text = format!("warning\u{7}\u{1b}{}", "é".repeat(300));
+        tail.push(text.as_bytes());
+        let cause = tail.last_error_line().expect("a cause");
+        assert_eq!(cause.chars().count(), CAUSE_CHARS);
+        assert!(cause.chars().all(|c| !c.is_control()), "{cause:?}");
+        assert!(cause.starts_with("warningé"), "{cause:?}");
+    }
 }
 
 #[cfg(test)]

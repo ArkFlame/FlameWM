@@ -1,5 +1,6 @@
-//! Centred cast shadow: one rounded silhouette that extends [`SPREAD`] pixels beyond
-//! every edge of the frame, with no offset.
+//! Centred cast shadow: one rounded silhouette that extends `spread` pixels beyond
+//! every edge of the frame, with no offset. The reach, peak and falloff come from
+//! `flamewm_render_core::window_shadow`, shared with the Wayland backend.
 //!
 //! No compositor exists, so a shadow cannot be alpha-blended by the server.
 //! One override-redirect window per frame holds a root snapshot darkened in
@@ -8,20 +9,16 @@
 //! frame exposes lie inside it.
 //! `plan_shadow` still keeps readbacks off the motion path: a drag only slides
 //! the window, and one re-shade happens after everything settles.
+//! Focus plays no part: active and inactive frames cast the same shadow.
 
 use crate::geometry::Rect;
+use flamewm_render_core::window_shadow::{MAX_SPREAD, alpha_at, rounded_distance};
 
 /// Cast offset from the frame centre, in pixels. Zero: the shadow is centred on all four sides.
 pub const OFFSET: i32 = 0;
-/// How far the shadow extends beyond every edge of the frame.
-pub const SPREAD: i32 = 14;
 /// Fixed corner radius of the cast square.
 #[cfg(test)]
 pub const RADIUS: u32 = 6;
-/// Peak darkening (0..=1) at the frame edge for a focused frame. Soft: quadratic falloff to 0.
-pub const PEAK_FOCUSED: f32 = 0.20;
-/// Peak darkening (0..=1) at the frame edge for an unfocused frame.
-pub const PEAK_UNFOCUSED: f32 = 0.12;
 
 /// What the WM must do to one frame's shadow window this turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,8 +36,6 @@ pub enum ShadowAction {
 pub struct ShadowState {
     /// Frame outer rect the pixels were shaded from.
     pub shaded: Rect,
-    /// Focus (shadow alpha) the pixels were shaded with.
-    pub focused: bool,
     /// Root generation at that shading; a newer generation means the root behind
     /// the shadow may have changed (another window settled, wallpaper or layout).
     pub generation: u64,
@@ -56,11 +51,11 @@ pub struct ShadowState {
 /// re-shade needs a server grab and one `get_image` round-trip, so none may
 /// overlap one, whoever is moving: motion therefore never re-shades. The window
 /// simply follows the frame and is re-shaded once, when everything has settled
-/// and the root generation has advanced.
+/// and the root generation has advanced. Focus never re-shades: it does not
+/// change the pixels.
 pub fn plan_shadow(
     prev: Option<ShadowState>,
     current: Rect,
-    focused: bool,
     gesture_active: bool,
     root_generation: u64,
 ) -> ShadowAction {
@@ -75,7 +70,7 @@ pub fn plan_shadow(
             ShadowAction::Move
         };
     }
-    if prev.shaded != current || prev.focused != focused || prev.generation != root_generation {
+    if prev.shaded != current || prev.generation != root_generation {
         return ShadowAction::Reshade;
     }
     if prev.placed != current {
@@ -86,15 +81,16 @@ pub fn plan_shadow(
 }
 
 /// Root-space rect of the shadow for a frame whose outer rect is `frame`.
-/// It is centred on the frame: `SPREAD` pixels beyond every edge, so the window
+/// It is centred on the frame: `spread` pixels beyond every edge, so the window
 /// covers the frame plus a ring of that width. The frame covers the interior.
 #[must_use]
-pub fn shadow_rect(frame: Rect) -> Rect {
+pub fn shadow_rect(frame: Rect, spread: u32) -> Rect {
+    let grow = OFFSET + spread as i32;
     Rect {
-        x: frame.x - OFFSET - SPREAD,
-        y: frame.y - OFFSET - SPREAD,
-        width: frame.width + 2 * (OFFSET + SPREAD) as u32,
-        height: frame.height + 2 * (OFFSET + SPREAD) as u32,
+        x: frame.x - grow,
+        y: frame.y - grow,
+        width: frame.width + 2 * grow as u32,
+        height: frame.height + 2 * grow as u32,
     }
 }
 
@@ -154,21 +150,25 @@ fn corner_inset(row: u32, radius: u32) -> u32 {
 /// It is concentric with the frame's corner arc, so the notches a rounded frame
 /// exposes at its corners lie inside the silhouette, at every corner.
 #[must_use]
-pub fn silhouette_radius(radius: u32) -> u32 {
+pub fn silhouette_radius(radius: u32, spread: u32) -> u32 {
     if radius == 0 {
         0
     } else {
-        radius + SPREAD as u32
+        radius + spread
     }
 }
 
 /// Visible row spans `(row, x_start, x_end_exclusive)` of the shadow window.
 ///
-/// The silhouette is the shadow rect with rounded corners of `silhouette_radius(radius)`.
+/// The silhouette is the shadow rect with rounded corners of `silhouette_radius(radius, spread)`.
 /// The frame covers its interior, so no span is cut out there.
-fn shadow_spans_iter(rect: Rect, radius: u32) -> impl Iterator<Item = (u32, u32, u32)> {
+fn shadow_spans_iter(
+    rect: Rect,
+    radius: u32,
+    spread: u32,
+) -> impl Iterator<Item = (u32, u32, u32)> {
     let (w, h) = (rect.width, rect.height);
-    let radius = silhouette_radius(radius).min(w / 2).min(h / 2);
+    let radius = silhouette_radius(radius, spread).min(w / 2).min(h / 2);
     let rows = if w == 0 { 0 } else { h };
     (0..rows).map(move |row| {
         let from_extreme = row.min(h - 1 - row);
@@ -190,6 +190,7 @@ pub fn rounded_shadow_mask_rectangles(
     area: Rect,
     frame: Rect,
     radius: u32,
+    spread: u32,
 ) -> Vec<(u32, u32, u32, u32)> {
     let mut rectangles: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut push = |start: u32, row: u32, width: u32| {
@@ -205,7 +206,7 @@ pub fn rounded_shadow_mask_rectangles(
     };
     let frame_top = frame.y - area.y;
     let frame_bottom = frame_top + frame.height as i32;
-    for (row, start, end) in shadow_spans_iter(area, radius) {
+    for (row, start, end) in shadow_spans_iter(area, radius, spread) {
         if start == end {
             continue;
         }
@@ -249,24 +250,19 @@ fn outward_distance(frame: Rect, x: i32, y: i32) -> i32 {
 
 /// Keep factor (0..=256) for the shadow at root pixel `(x, y)` of `frame`'s shadow area: a
 /// channel is scaled by `keep / 256`. Pointwise, so a sub-region can be shaded on its own.
+///
+/// The gap counts whole pixels (the first pixel beyond an edge is 1), but the falloff is measured
+/// from pixel centres like the rounded model, so the first ring pixel sits 0.5 px from the edge.
 #[must_use]
-pub fn keep_at(frame: Rect, focused: bool, x: i32, y: i32) -> u32 {
-    keep_from_distance(focused, outward_distance(frame, x, y) as f32)
+pub fn keep_at(frame: Rect, spread: u32, x: i32, y: i32) -> u32 {
+    keep_from_distance(spread, outward_distance(frame, x, y) as f32 - 0.5)
 }
 
-/// Keep factor for a signed or outward distance in pixels: alpha is `peak * t^2`, where `t` falls
-/// linearly from 1 at the frame edge to 0 at `SPREAD`.
+/// Keep factor for a signed or outward distance in pixels. The darkening is the shared
+/// `alpha_at` falloff: peak at the frame edge, zero at `spread`.
 #[must_use]
-fn keep_from_distance(focused: bool, distance: f32) -> u32 {
-    let peak = if focused {
-        PEAK_FOCUSED
-    } else {
-        PEAK_UNFOCUSED
-    };
-    let reach = SPREAD.max(1) as f32;
-    let t = (1.0 - distance / reach).clamp(0.0, 1.0);
-    let alpha = peak * t * t;
-    (256.0 * (1.0 - alpha)) as u32
+fn keep_from_distance(spread: u32, distance: f32) -> u32 {
+    (256.0 * (1.0 - alpha_at(distance, spread))) as u32
 }
 
 /// Euclidean signed distance in pixels from the centre of root pixel `(x, y)` to the boundary of
@@ -274,36 +270,41 @@ fn keep_from_distance(focused: bool, distance: f32) -> u32 {
 /// outside. The corner arcs are the frame's own, so isolines are concentric with the outline.
 #[must_use]
 fn rounded_signed_distance(frame: Rect, radius: u32, x: i32, y: i32) -> f32 {
-    let half_w = frame.width as f32 * 0.5;
-    let half_h = frame.height as f32 * 0.5;
-    let r = (radius as f32).min(half_w).min(half_h);
-    let qx = (x as f32 + 0.5 - (frame.x as f32 + half_w)).abs() - (half_w - r);
-    let qy = (y as f32 + 0.5 - (frame.y as f32 + half_h)).abs() - (half_h - r);
-    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    outside + qx.max(qy).min(0.0) - r
+    rounded_distance(
+        x as f32 + 0.5,
+        y as f32 + 0.5,
+        (
+            frame.x as f32,
+            frame.y as f32,
+            frame.width as f32,
+            frame.height as f32,
+        ),
+        radius as f32,
+    )
 }
 
 /// Keep factor for the shadow at root pixel `(x, y)` of a frame whose corner radius is `radius`.
 /// Square frames (radius 0) use the square ring of `keep_at`. Rounded frames fade along the
 /// signed distance to their rounded outline, so the shadow has no square corner leak.
 #[must_use]
-pub fn keep_at_shape(frame: Rect, radius: u32, focused: bool, x: i32, y: i32) -> u32 {
+pub fn keep_at_shape(frame: Rect, radius: u32, spread: u32, x: i32, y: i32) -> u32 {
     if radius == 0 {
-        return keep_at(frame, focused, x, y);
+        return keep_at(frame, spread, x, y);
     }
-    keep_from_distance(focused, rounded_signed_distance(frame, radius, x, y))
+    keep_from_distance(spread, rounded_signed_distance(frame, radius, x, y))
 }
 
-/// The shadow profile has a fixed `SPREAD`-pixel reach. Computing its floating-point falloff
+/// The shadow profile reaches at most `MAX_SPREAD` pixels. Computing its floating-point falloff
 /// for every uploaded pixel is unnecessary: the same distance always has the same keep factor.
 /// These entries come from `keep_at` itself to preserve its rounding and appearance exactly.
-const KEEP_TABLE_LEN: usize = (SPREAD + 1) as usize;
+/// Entries at or beyond the frame's `spread` are 256 (no darkening), as `keep_at` gives.
+const KEEP_TABLE_LEN: usize = MAX_SPREAD as usize + 1;
 
 #[must_use]
-pub(crate) fn shadow_keep_table(focused: bool) -> [u32; KEEP_TABLE_LEN] {
+pub(crate) fn shadow_keep_table(spread: u32) -> [u32; KEEP_TABLE_LEN] {
     // A reference frame at the origin: root pixel x = distance lies `distance` pixels beyond its edge.
     let reference = Rect::new(0, 0, 1, 1);
-    std::array::from_fn(|distance| keep_at(reference, focused, distance as i32, 0))
+    std::array::from_fn(|distance| keep_at(reference, spread, distance as i32, 0))
 }
 
 /// Keep factor from the square-ring table for radius 0, or the rounded model otherwise. Pixels
@@ -313,12 +314,12 @@ pub(crate) fn shadow_keep_from_table(
     table: &[u32; KEEP_TABLE_LEN],
     frame: Rect,
     radius: u32,
-    focused: bool,
+    spread: u32,
     x: i32,
     y: i32,
 ) -> u32 {
     if radius > 0 {
-        return keep_at_shape(frame, radius, focused, x, y);
+        return keep_at_shape(frame, radius, spread, x, y);
     }
     let distance = outward_distance(frame, x, y);
     if distance as usize >= KEEP_TABLE_LEN {
@@ -328,13 +329,13 @@ pub(crate) fn shadow_keep_from_table(
 }
 
 /// Shade the visible shadow silhouette, including the pixels revealed by the frame's round corners.
-pub fn shade_visible_shadow_rounded(frame: Rect, focused: bool, radius: u32, pixels: &mut [u8]) {
-    let area = shadow_rect(frame);
+pub fn shade_visible_shadow_rounded(frame: Rect, radius: u32, spread: u32, pixels: &mut [u8]) {
+    let area = shadow_rect(frame, spread);
     let stride = area.width as usize * 4;
     if pixels.len() != stride * area.height as usize {
         return;
     }
-    let keep_table = shadow_keep_table(focused);
+    let keep_table = shadow_keep_table(spread);
     // Pixels inside the frame's rounded outline are never visible: skip them outright. The
     // straight band between the corner arcs is inside by construction, so only corner rows
     // need the distance test.
@@ -342,7 +343,7 @@ pub fn shade_visible_shadow_rounded(frame: Rect, focused: bool, radius: u32, pix
         .min(frame.width as i32 / 2)
         .min(frame.height as i32 / 2)
         .max(0);
-    for (row, start, end) in shadow_spans_iter(area, radius) {
+    for (row, start, end) in shadow_spans_iter(area, radius, spread) {
         let y = area.y + row as i32;
         for col in start..end {
             let x = area.x + col as i32;
@@ -354,7 +355,7 @@ pub fn shade_visible_shadow_rounded(frame: Rect, focused: bool, radius: u32, pix
                 continue;
             }
             let at = row as usize * stride + col as usize * 4;
-            let keep = shadow_keep_from_table(&keep_table, frame, radius, focused, x, y);
+            let keep = shadow_keep_from_table(&keep_table, frame, radius, spread, x, y);
             for channel in &mut pixels[at..at + 3] {
                 *channel = ((u32::from(*channel) * keep) >> 8) as u8;
             }
@@ -362,18 +363,18 @@ pub fn shade_visible_shadow_rounded(frame: Rect, focused: bool, radius: u32, pix
     }
 }
 
-/// Darken the snapshot pixels (BGRX rows of `shadow_rect(frame)`) in place, with the full
+/// Darken the snapshot pixels (BGRX rows of `shadow_rect(frame, spread)`) in place, with the full
 /// frame shader. Alpha is highest at the frame's edge and falls off outward on all four sides.
 #[cfg(test)]
-pub fn shade_shadow(frame: Rect, focused: bool, pixels: &mut [u8]) {
-    let area = shadow_rect(frame);
+pub fn shade_shadow(frame: Rect, spread: u32, pixels: &mut [u8]) {
+    let area = shadow_rect(frame, spread);
     let (w, h) = (area.width as i32, area.height as i32);
     if w == 0 || h == 0 || pixels.len() != (w * h * 4) as usize {
         return;
     }
     for row in 0..h {
         for col in 0..w {
-            let keep = keep_at(frame, focused, area.x + col, area.y + row);
+            let keep = keep_at(frame, spread, area.x + col, area.y + row);
             let at = ((row * w + col) * 4) as usize;
             for channel in &mut pixels[at..at + 3] {
                 *channel = ((u32::from(*channel) * keep) >> 8) as u8;
@@ -385,6 +386,11 @@ pub fn shade_shadow(frame: Rect, focused: bool, pixels: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flamewm_render_core::window_shadow::PEAK;
+
+    /// Reach at 100% scale, as the signed and unsigned call sites need it.
+    const SPREAD: i32 = 14;
+    const REACH: u32 = 14;
 
     const FRAME: Rect = Rect {
         x: 100,
@@ -407,76 +413,72 @@ mod tests {
         height: 240,
     };
 
-    fn shaded(rect: Rect, focused: bool, generation: u64) -> ShadowState {
+    fn shaded(rect: Rect, generation: u64) -> ShadowState {
         ShadowState {
             shaded: rect,
-            focused,
             generation,
             placed: rect,
         }
     }
 
     /// Shaded BGRX pixel of the visible silhouette at root point `(x, y)` (`255` = untouched).
-    fn shaded_at(frame: Rect, focused: bool, radius: u32, x: i32, y: i32) -> u8 {
-        let area = shadow_rect(frame);
+    fn shaded_at(frame: Rect, radius: u32, x: i32, y: i32) -> u8 {
+        let area = shadow_rect(frame, REACH);
         let mut pixels = vec![255u8; area.width as usize * area.height as usize * 4];
-        shade_visible_shadow_rounded(frame, focused, radius, &mut pixels);
+        shade_visible_shadow_rounded(frame, radius, REACH, &mut pixels);
         let at = ((y - area.y) as usize * area.width as usize + (x - area.x) as usize) * 4;
         pixels[at]
     }
 
     #[test]
     fn shadow_rect_is_centred_and_grows_spread_on_every_side() {
-        let area = shadow_rect(FRAME);
+        let area = shadow_rect(FRAME, REACH);
         assert_eq!(area.x, FRAME.x - SPREAD);
         assert_eq!(area.y, FRAME.y - SPREAD);
-        assert_eq!(area.width, FRAME.width + 2 * SPREAD as u32);
-        assert_eq!(area.height, FRAME.height + 2 * SPREAD as u32);
+        assert_eq!(area.width, FRAME.width + 2 * REACH);
+        assert_eq!(area.height, FRAME.height + 2 * REACH);
         assert_eq!(OFFSET, 0, "the cast is centred: no offset");
     }
 
     #[test]
+    fn shadow_rect_follows_the_scaled_spread() {
+        // 125% scale: the reach is 18 px, so the window grows by 18 on every side.
+        let area = shadow_rect(FRAME, 18);
+        assert_eq!((area.x, area.y), (FRAME.x - 18, FRAME.y - 18));
+        assert_eq!((area.width, area.height), (FRAME.width + 36, FRAME.height + 36));
+    }
+
+    #[test]
     fn keep_falls_off_identically_on_all_four_sides() {
-        for focused in [true, false] {
-            for d in 0..=SPREAD {
-                let mid_x = FRAME.x + FRAME.width as i32 / 2;
-                let mid_y = FRAME.y + FRAME.height as i32 / 2;
-                let right = keep_at(FRAME, focused, FRAME.right() + d - 1, mid_y);
-                let left = keep_at(FRAME, focused, FRAME.x - d, mid_y);
-                let bottom = keep_at(FRAME, focused, mid_x, FRAME.bottom() + d - 1);
-                let top = keep_at(FRAME, focused, mid_x, FRAME.y - d);
-                assert_eq!(right, left, "left/right differ at distance {d}");
-                assert_eq!(top, bottom, "top/bottom differ at distance {d}");
-                assert_eq!(right, top, "sides differ at distance {d}");
-            }
+        for d in 0..=SPREAD {
+            let mid_x = FRAME.x + FRAME.width as i32 / 2;
+            let mid_y = FRAME.y + FRAME.height as i32 / 2;
+            let right = keep_at(FRAME, REACH, FRAME.right() + d - 1, mid_y);
+            let left = keep_at(FRAME, REACH, FRAME.x - d, mid_y);
+            let bottom = keep_at(FRAME, REACH, mid_x, FRAME.bottom() + d - 1);
+            let top = keep_at(FRAME, REACH, mid_x, FRAME.y - d);
+            assert_eq!(right, left, "left/right differ at distance {d}");
+            assert_eq!(top, bottom, "top/bottom differ at distance {d}");
+            assert_eq!(right, top, "sides differ at distance {d}");
         }
     }
 
     #[test]
     fn keep_table_matches_keep_at_on_every_side_and_distance() {
-        for focused in [true, false] {
-            let table = shadow_keep_table(focused);
-            for d in 0..=SPREAD {
-                let x = FRAME.right() + d - 1;
-                let y = FRAME.y + 10;
-                assert_eq!(
-                    shadow_keep_from_table(&table, FRAME, 0, focused, x, y),
-                    keep_at(FRAME, focused, x, y),
-                    "table/float mismatch at distance {d}"
-                );
-            }
+        let table = shadow_keep_table(REACH);
+        for d in 0..=SPREAD {
+            let x = FRAME.right() + d - 1;
+            let y = FRAME.y + 10;
             assert_eq!(
-                shadow_keep_from_table(
-                    &table,
-                    FRAME,
-                    0,
-                    focused,
-                    FRAME.x - SPREAD - 1,
-                    FRAME.y + 10
-                ),
-                256
+                shadow_keep_from_table(&table, FRAME, 0, REACH, x, y),
+                keep_at(FRAME, REACH, x, y),
+                "table/float mismatch at distance {d}"
             );
         }
+        assert_eq!(
+            shadow_keep_from_table(&table, FRAME, 0, REACH, FRAME.x - SPREAD - 1, FRAME.y + 10),
+            256
+        );
     }
 
     const ROUND: u32 = 24;
@@ -485,18 +487,10 @@ mod tests {
     fn rounded_corner_pixel_beyond_silhouette_is_fully_transparent() {
         // Outer silhouette radius is ROUND + SPREAD, concentric with the corner arc centre
         // (FRAME.x + ROUND, FRAME.y + ROUND). The shadow-rect corner pixel lies outside it.
-        for focused in [true, false] {
-            let corner = (FRAME.x - SPREAD, FRAME.y - SPREAD);
-            assert_eq!(
-                keep_at_shape(FRAME, ROUND, focused, corner.0, corner.1),
-                256
-            );
-            let beyond = (FRAME.x - SPREAD + 1, FRAME.y - SPREAD + 1);
-            assert_eq!(
-                keep_at_shape(FRAME, ROUND, focused, beyond.0, beyond.1),
-                256
-            );
-        }
+        let corner = (FRAME.x - SPREAD, FRAME.y - SPREAD);
+        assert_eq!(keep_at_shape(FRAME, ROUND, REACH, corner.0, corner.1), 256);
+        let beyond = (FRAME.x - SPREAD + 1, FRAME.y - SPREAD + 1);
+        assert_eq!(keep_at_shape(FRAME, ROUND, REACH, beyond.0, beyond.1), 256);
     }
 
     #[test]
@@ -505,13 +499,13 @@ mod tests {
         // outline (outside radius + SPREAD from the arc centre) does not.
         let (x, y) = (FRAME.x - SPREAD + 1, FRAME.y - SPREAD + 1);
         assert!(
-            keep_at(FRAME, true, x, y) < 256,
+            keep_at(FRAME, REACH, x, y) < 256,
             "squared ring shades the corner"
         );
-        assert_eq!(keep_at_shape(FRAME, ROUND, true, x, y), 256);
+        assert_eq!(keep_at_shape(FRAME, ROUND, REACH, x, y), 256);
         assert_ne!(
-            keep_at_shape(FRAME, 0, true, x, y),
-            keep_at_shape(FRAME, ROUND, true, x, y)
+            keep_at_shape(FRAME, 0, REACH, x, y),
+            keep_at_shape(FRAME, ROUND, REACH, x, y)
         );
     }
 
@@ -524,7 +518,7 @@ mod tests {
         for step in 0..=(SPREAD + ROUND as i32) {
             let x = centre.0 - ROUND as i32 - step;
             let y = centre.1 - ROUND as i32 - step;
-            let keep = keep_at_shape(FRAME, ROUND, true, x, y);
+            let keep = keep_at_shape(FRAME, ROUND, REACH, x, y);
             if let Some(prev) = previous {
                 assert!(keep >= prev, "keep fell moving outward at step {step}");
                 assert!(
@@ -540,31 +534,39 @@ mod tests {
 
     #[test]
     fn rounded_frame_keeps_square_ring_on_straight_edges() {
-        // Away from the corners the rounded model matches the square ring at the edge midpoint,
-        // within the half-pixel offset of sampling pixel centres (max falloff slope ~7 per pixel).
-        let (x, y) = (FRAME.right() + 3, FRAME.y + FRAME.height as i32 / 2);
-        let rounded = keep_at_shape(FRAME, ROUND, true, x, y) as i32;
-        let square = keep_at(FRAME, true, x, y) as i32;
-        assert!(
-            (rounded - square).abs() <= 4,
-            "rounded {rounded} vs square {square}"
-        );
+        // Away from the corners both models measure the same centre distance, so the keep factors
+        // agree to within float rounding at every straight-edge pixel, on every side.
+        let mid_y = FRAME.y + FRAME.height as i32 / 2;
+        let mid_x = FRAME.x + FRAME.width as i32 / 2;
+        for gap in 0..=REACH as i32 {
+            for (x, y) in [
+                (FRAME.right() + gap - 1, mid_y),
+                (FRAME.x - gap, mid_y),
+                (mid_x, FRAME.bottom() + gap - 1),
+                (mid_x, FRAME.y - gap),
+            ] {
+                let rounded = keep_at_shape(FRAME, ROUND, REACH, x, y) as i32;
+                let square = keep_at(FRAME, REACH, x, y) as i32;
+                assert!(
+                    (rounded - square).abs() <= 1,
+                    "gap {gap} at ({x},{y}): rounded {rounded} vs square {square}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn keep_peaks_are_unchanged_and_focus_is_darker() {
-        // Peaks are the same subtle values as before: 0.20 focused, 0.12 unfocused at the edge.
-        let edge = |focused| keep_at(FRAME, focused, FRAME.right(), FRAME.y + 10) as f32 / 256.0;
-        let t: f32 = 1.0 - 1.0 / SPREAD as f32;
-        assert!((edge(true) - (1.0 - PEAK_FOCUSED * t * t)).abs() < 0.01);
-        assert!((edge(false) - (1.0 - PEAK_UNFOCUSED * t * t)).abs() < 0.01);
-        assert!(edge(true) < edge(false));
+    fn keep_peak_is_the_shared_peak_half_a_pixel_out() {
+        // The first ring pixel's centre is 0.5 px from the edge, so alpha is PEAK * (1 - 0.5 / REACH)^2.
+        let edge = keep_at(FRAME, REACH, FRAME.right(), FRAME.y + 10) as f32 / 256.0;
+        let t: f32 = 1.0 - 0.5 / REACH as f32;
+        assert!((edge - (1.0 - PEAK * t * t)).abs() < 0.01);
     }
 
     #[test]
     fn silhouette_is_symmetric_top_to_bottom_and_full_width_in_the_middle() {
-        let area = shadow_rect(FRAME);
-        let spans = shadow_spans_iter(area, 24).collect::<Vec<_>>();
+        let area = shadow_rect(FRAME, REACH);
+        let spans = shadow_spans_iter(area, 24, REACH).collect::<Vec<_>>();
         for (row, start, end) in &spans {
             let mirror = spans[(area.height - 1 - row) as usize];
             assert_eq!(
@@ -580,35 +582,32 @@ mod tests {
             "middle rows span the full width"
         );
         assert!(spans[0].1 > 0, "top-left silhouette corner is rounded");
-        assert_eq!(silhouette_radius(24), 24 + SPREAD as u32);
-        assert_eq!(silhouette_radius(0), 0);
+        assert_eq!(silhouette_radius(24, REACH), 24 + REACH);
+        assert_eq!(silhouette_radius(0, REACH), 0);
     }
 
     #[test]
     fn visible_shading_is_symmetric_on_all_four_sides() {
         let mid_x = FRAME.x + FRAME.width as i32 / 2;
         let mid_y = FRAME.y + FRAME.height as i32 / 2;
-        for focused in [true, false] {
-            for d in 1..=SPREAD {
-                let right = shaded_at(FRAME, focused, 0, FRAME.right() + d - 1, mid_y);
-                let left = shaded_at(FRAME, focused, 0, FRAME.x - d, mid_y);
-                let bottom = shaded_at(FRAME, focused, 0, mid_x, FRAME.bottom() + d - 1);
-                let top = shaded_at(FRAME, focused, 0, mid_x, FRAME.y - d);
-                assert_eq!(
-                    (right, left, bottom, top),
-                    (right, right, right, right),
-                    "distance {d}"
-                );
-            }
+        for d in 1..=SPREAD {
+            let right = shaded_at(FRAME, 0, FRAME.right() + d - 1, mid_y);
+            let left = shaded_at(FRAME, 0, FRAME.x - d, mid_y);
+            let bottom = shaded_at(FRAME, 0, mid_x, FRAME.bottom() + d - 1);
+            let top = shaded_at(FRAME, 0, mid_x, FRAME.y - d);
+            assert_eq!(
+                (right, left, bottom, top),
+                (right, right, right, right),
+                "distance {d}"
+            );
         }
     }
 
     #[test]
     fn shade_is_darkest_at_the_edge_and_fades_outward() {
-        let mut far =
-            vec![200u8; shadow_rect(FRAME).width as usize * shadow_rect(FRAME).height as usize * 4];
-        shade_shadow(FRAME, true, &mut far);
-        let area = shadow_rect(FRAME);
+        let area = shadow_rect(FRAME, REACH);
+        let mut far = vec![200u8; area.width as usize * area.height as usize * 4];
+        shade_shadow(FRAME, REACH, &mut far);
         let at = |x: i32| {
             ((FRAME.y + 5 - area.y) as usize * area.width as usize + (x - area.x) as usize) * 4
         };
@@ -622,23 +621,17 @@ mod tests {
     }
 
     #[test]
-    fn focus_is_darker_and_mismatched_buffer_is_untouched() {
-        let area = shadow_rect(FRAME);
-        let mut focused = vec![200u8; area.width as usize * area.height as usize * 4];
-        let mut unfocused = focused.clone();
-        shade_shadow(FRAME, true, &mut focused);
-        shade_shadow(FRAME, false, &mut unfocused);
-        assert!(focused.iter().zip(&unfocused).all(|(f, u)| f <= u));
+    fn mismatched_buffer_is_untouched() {
         let mut wrong = vec![7u8; 16];
-        shade_shadow(FRAME, true, &mut wrong);
+        shade_shadow(FRAME, REACH, &mut wrong);
         assert!(wrong.iter().all(|&b| b == 7));
     }
 
     #[test]
     fn rounded_frame_notches_are_covered_by_the_silhouette() {
         let frame = Rect::new(100, 100, 200, 150);
-        let area = shadow_rect(frame);
-        let round = rounded_shadow_mask_rectangles(area, frame, 24);
+        let area = shadow_rect(frame, REACH);
+        let round = rounded_shadow_mask_rectangles(area, frame, 24, REACH);
         let contains = |x: i32, y: i32| {
             let (cx, cy) = ((x - area.x) as u32, (y - area.y) as u32);
             round
@@ -669,8 +662,8 @@ mod tests {
     #[test]
     fn rounded_interior_is_trimmed_out_of_the_shadow_window() {
         let frame = Rect::new(100, 100, 200, 150);
-        let area = shadow_rect(frame);
-        let round = rounded_shadow_mask_rectangles(area, frame, 24);
+        let area = shadow_rect(frame, REACH);
+        let round = rounded_shadow_mask_rectangles(area, frame, 24, REACH);
         let contains = |x: i32, y: i32| {
             let (cx, cy) = ((x - area.x) as u32, (y - area.y) as u32);
             round
@@ -699,7 +692,7 @@ mod tests {
     #[test]
     fn ring_reads_cover_every_visible_ring_pixel_and_no_interior() {
         let frame = Rect::new(100, 100, 200, 150);
-        let area = shadow_rect(frame);
+        let area = shadow_rect(frame, REACH);
         let reads = ring_read_rects(area, frame, 24);
         let read = |lx: i32, ly: i32| {
             reads
@@ -725,8 +718,8 @@ mod tests {
     #[test]
     fn square_frame_casts_a_square_corner() {
         let frame = Rect::new(100, 100, 200, 150);
-        let area = shadow_rect(frame);
-        let spans = shadow_spans_iter(area, 0).collect::<Vec<_>>();
+        let area = shadow_rect(frame, REACH);
+        let spans = shadow_spans_iter(area, 0, REACH).collect::<Vec<_>>();
         assert!(spans.iter().all(|&(_, s, e)| s == 0 && e == area.width));
     }
 
@@ -734,42 +727,30 @@ mod tests {
     fn clip_is_gone_so_the_cast_is_a_single_silhouette() {
         // The silhouette keeps the interior rows: the frame covers them, and that keeps the mask
         // a single rounded rectangle rather than a ring with a cut-out.
-        let area = shadow_rect(FRAME);
-        let spans = shadow_spans_iter(area, 24).collect::<Vec<_>>();
+        let area = shadow_rect(FRAME, REACH);
+        let spans = shadow_spans_iter(area, 24, REACH).collect::<Vec<_>>();
         let inner = &spans[(SPREAD + 40) as usize];
         assert_eq!((inner.1, inner.2), (0, area.width));
     }
 
     #[test]
     fn plan_first_sight_reshades() {
-        assert_eq!(
-            plan_shadow(None, FRAME, true, false, 0),
-            ShadowAction::Reshade
-        );
-        assert_eq!(
-            plan_shadow(None, FRAME, true, true, 0),
-            ShadowAction::Reshade
-        );
+        assert_eq!(plan_shadow(None, FRAME, false, 0), ShadowAction::Reshade);
+        assert_eq!(plan_shadow(None, FRAME, true, 0), ShadowAction::Reshade);
     }
 
     #[test]
     fn plan_motion_never_reshades() {
-        let prev = shaded(FRAME, false, 5);
-        let cases = [
-            (prev, FRAME, false, 5),
-            (prev, FRAME, true, 5),
-            (prev, FRAME, false, 6),
-            (prev, MOVED, false, 5),
-            (prev, MOVED, true, 9),
-        ];
-        for (prev, current, focused, generation) in cases {
+        let prev = shaded(FRAME, 5);
+        let cases = [(FRAME, 5), (FRAME, 6), (MOVED, 5), (MOVED, 9)];
+        for (current, generation) in cases {
             assert_ne!(
-                plan_shadow(Some(prev), current, focused, true, generation),
+                plan_shadow(Some(prev), current, true, generation),
                 ShadowAction::Reshade
             );
-            if prev.shaded != current || prev.focused != focused || prev.generation != generation {
+            if prev.shaded != current || prev.generation != generation {
                 assert_eq!(
-                    plan_shadow(Some(prev), current, focused, false, generation),
+                    plan_shadow(Some(prev), current, false, generation),
                     ShadowAction::Reshade
                 );
             }
@@ -780,58 +761,38 @@ mod tests {
     fn plan_settle_moves_then_reshades_once() {
         let parked = ShadowState {
             placed: MOVED,
-            ..shaded(FRAME, true, 4)
+            ..shaded(FRAME, 4)
         };
         assert_eq!(
-            plan_shadow(Some(parked), MOVED, true, false, 5),
+            plan_shadow(Some(parked), MOVED, false, 5),
             ShadowAction::Reshade
         );
         assert_eq!(
-            plan_shadow(Some(shaded(MOVED, true, 5)), MOVED, true, false, 5),
+            plan_shadow(Some(shaded(MOVED, 5)), MOVED, false, 5),
             ShadowAction::Noop
         );
         assert_eq!(
-            plan_shadow(Some(shaded(FRAME, true, 5)), MOVED, true, false, 5),
+            plan_shadow(Some(shaded(FRAME, 5)), MOVED, false, 5),
             ShadowAction::Reshade
         );
         assert_eq!(
-            plan_shadow(Some(shaded(FRAME, true, 5)), MOVED, true, true, 5),
+            plan_shadow(Some(shaded(FRAME, 5)), MOVED, true, 5),
             ShadowAction::Move
         );
     }
 
     #[test]
-    fn plan_focus_change_reshades_only_affected_frames() {
+    fn focus_never_reshades_because_it_does_not_change_the_pixels() {
+        // Focus is not an input of the planner: an unchanged frame and root is always a no-op.
         let generation = 9;
         assert_eq!(
-            plan_shadow(
-                Some(shaded(FRAME, true, generation)),
-                FRAME,
-                false,
-                false,
-                generation
-            ),
-            ShadowAction::Reshade
-        );
-        assert_eq!(
-            plan_shadow(
-                Some(shaded(OTHER, false, generation)),
-                OTHER,
-                true,
-                false,
-                generation
-            ),
-            ShadowAction::Reshade
-        );
-        assert_eq!(
-            plan_shadow(
-                Some(shaded(OTHER, false, generation)),
-                OTHER,
-                false,
-                false,
-                generation
-            ),
+            plan_shadow(Some(shaded(OTHER, generation)), OTHER, false, generation),
             ShadowAction::Noop
+        );
+        assert_eq!(
+            plan_shadow(Some(shaded(FRAME, generation)), FRAME, false, generation + 1),
+            ShadowAction::Reshade,
+            "a root change still reshades"
         );
     }
 }
@@ -848,7 +809,7 @@ mod rounded_shadow_corner_tests {
             height: 120,
         };
         let area = |radius| {
-            shadow_spans_iter(rect, radius)
+            shadow_spans_iter(rect, radius, 14)
                 .map(|(_, s, e)| e - s)
                 .sum::<u32>()
         };

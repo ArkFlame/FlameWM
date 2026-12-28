@@ -387,11 +387,22 @@ impl State {
         // A fullscreen window on the removed output is shown over the surviving primary output, not
         // migrated: a migrated rect keeps the removed output's size and overhangs a smaller primary.
         let fallback_full = self.output_rect();
+        // Toplevels are picked by where they are drawn, as `refresh_window_outputs` homes them: a stale
+        // surface tag must not leave a window on the removed output with coordinates nothing shows.
+        let centre_on_removed = |rect: Rect| {
+            let centre_x = f64::from(rect.x) + f64::from(rect.w) / 2.0;
+            let centre_y = f64::from(rect.y) + f64::from(rect.h) / 2.0;
+            removed.contains(centre_x, centre_y)
+        };
         let mut moved: Vec<WindowId> = self
             .toplevels
             .iter()
-            .filter(|(_, top)| self.output_name_of(top.wl_surface()) == name)
             .map(|(id, _)| *id)
+            .filter(|id| {
+                self.model
+                    .get(*id)
+                    .is_some_and(|window| centre_on_removed(window.rect))
+            })
             .collect();
         // X11 windows are placed by geometry and carry no output tag (`output_name_of` reads them as
         // primary), so the toplevel filter never sees them: one whose centre sits on the removed
@@ -440,10 +451,23 @@ impl State {
                 // Its owner is leaving, so the model suspends it once this pass ends (`retain_work_areas`).
                 // It is re-requested with its own output's full rect when that output returns.
                 Some((Mode::Fullscreen, _)) => self.model.set_rect(*id, fallback_full),
-                Some((Mode::Maximized | Mode::Snapped(_), _)) => self.model.refit_output(*id, work),
-                Some((_, rect)) => self
-                    .model
-                    .set_rect(*id, crate::output_layout::migrate_rect(rect, removed, work)),
+                Some((mode @ (Mode::Maximized | Mode::Snapped(_)), home)) => {
+                    self.model.refit_output(*id, work);
+                    // Laid out on the survivor now; it takes its own output's work area back when that
+                    // output returns.
+                    if let Some(away) = self.model.get(*id).map(|window| window.rect) {
+                        self.layout_displaced
+                            .record(&name, mode, *id, home, removed, away);
+                    }
+                }
+                Some((mode, rect)) => {
+                    let away = crate::output_layout::migrate_rect(rect, removed, work);
+                    self.model.set_rect(*id, away);
+                    // Filed under the output being left, so the window goes back to `rect` once that
+                    // output is in a layout again, whichever other outputs join it.
+                    self.layout_displaced
+                        .record(&name, mode, *id, rect, removed, away);
+                }
                 None => {}
             }
             self.apply_geometry(*id);
@@ -466,6 +490,119 @@ impl State {
         self.mark_layer_layout_dirty();
         if ended_grab {
             self.resolve_pointer_hover();
+        }
+    }
+
+    /// Moves the layer surfaces of the compositor output this one replaces onto the current output.
+    /// Layer maps live on the smithay `Output` object, and `rename_primary_output` builds a new object
+    /// under a new connector name. `retire_output` never sees that object: the primary is excluded from
+    /// the retired outputs, and when every connector went away the anchor was in no handle row at all.
+    /// Call after the rename, so the surfaces are tagged with the current primary name.
+    #[cfg_attr(not(feature = "drm"), allow(dead_code))] // called only by the drm connector setup
+    pub(crate) fn carry_layers_from(&mut self, previous: &Output) {
+        if *previous == self.output {
+            return;
+        }
+        let layers: Vec<smithay::desktop::LayerSurface> =
+            layer_map_for_output(previous).layers().cloned().collect();
+        if layers.is_empty() {
+            return;
+        }
+        let name = self.primary_name.clone();
+        for layer in layers {
+            layer_map_for_output(previous).unmap_layer(&layer);
+            if let Err(error) = layer_map_for_output(&self.output).map_layer(&layer) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: layer surface {} left unmapped after the output was replaced: {error}",
+                    layer.namespace()
+                );
+            }
+            previous.leave(layer.wl_surface());
+            self.output.enter(layer.wl_surface());
+            let key = smithay::reexports::wayland_server::Resource::id(layer.wl_surface());
+            self.surface_outputs.assign(key, name.clone());
+        }
+        self.mark_layer_layout_dirty();
+    }
+
+    /// Puts back the windows an unplug moved off an output that is live again, and brings any window
+    /// that no live output shows into view. A window returns only while it is still in the mode and
+    /// rect the unplug gave it, so one the user moved since stays put. Its own output's work area takes
+    /// a maximized or snapped window back, so it is laid out for that output again.
+    pub(crate) fn return_displaced_windows(&mut self) {
+        let model = &self.model;
+        self.layout_displaced.retain(|id| model.get(id).is_some());
+        let live = self.layout_outputs.clone();
+        for (id, displaced) in self.layout_displaced.take_returning(&live) {
+            let Some((mode, rect)) = self.model.get(id).map(|window| (window.mode, window.rect))
+            else {
+                continue;
+            };
+            if mode != displaced.mode || rect != displaced.away {
+                continue;
+            }
+            let work = self.work_area_on(&displaced.output);
+            match mode {
+                Mode::Normal => {
+                    let home = crate::output_layout::migrate_rect(
+                        displaced.home,
+                        displaced.removed,
+                        work,
+                    );
+                    self.model.set_rect(id, home);
+                }
+                Mode::Maximized | Mode::Snapped(_) => self.model.refit_output(id, work),
+                Mode::Fullscreen => continue,
+            }
+            self.apply_geometry(id);
+        }
+        self.rescue_offscreen_windows();
+    }
+
+    /// Moves each window that no live output shows enough of back into view. A floating window is kept
+    /// inside the primary work area; a maximized or snapped one is laid out again there. Needs a layout:
+    /// with a single output nothing can be offscreen by a layout change.
+    fn rescue_offscreen_windows(&mut self) {
+        if self.pointer_layout.is_empty() {
+            return;
+        }
+        let ids: Vec<WindowId> = self
+            .toplevels
+            .iter()
+            .map(|(id, _)| *id)
+            .chain(self.x11.iter().map(|(id, _)| *id))
+            .collect();
+        let primary_work = self.work_area();
+        for id in ids {
+            let Some((mode, rect)) = self.model.get(id).map(|window| (window.mode, window.rect))
+            else {
+                continue;
+            };
+            // A sliver that keeps under a quarter of an axis on the layout is out of reach too: the
+            // X11 floating rule (`keep_on_outputs`) moves it back, so both backends agree.
+            if crate::output_layout::is_reachable(&self.pointer_layout, rect) {
+                continue;
+            }
+            match mode {
+                Mode::Normal => {
+                    let visible = flamewm_window_core::keep_visible(
+                        flamewm_api::Rect::new(rect.x, rect.y, rect.w, rect.h),
+                        flamewm_api::Rect::new(
+                            primary_work.x,
+                            primary_work.y,
+                            primary_work.w,
+                            primary_work.h,
+                        ),
+                    );
+                    self.model.set_rect(
+                        id,
+                        Rect::new(visible.x, visible.y, visible.width, visible.height),
+                    );
+                }
+                Mode::Maximized | Mode::Snapped(_) => self.model.refit_output(id, primary_work),
+                Mode::Fullscreen => continue,
+            }
+            self.apply_geometry(id);
         }
     }
 
@@ -583,6 +720,14 @@ impl State {
             .unwrap_or_else(|| self.primary_name.clone())
     }
 
+    /// Name of the output the focused window sits on, or `None` when no xdg toplevel has focus (an
+    /// X11 window or a layer surface counts as none, and the caller falls back to the pointer).
+    pub fn focused_output_name(&self) -> Option<String> {
+        let id = self.focused?;
+        let (_, top) = self.toplevels.iter().find(|(known, _)| *known == id)?;
+        Some(self.output_name_of(top.wl_surface()))
+    }
+
     /// Output scale factor (1.0 by default). Layout is logical; rendering multiplies by this.
     pub fn output_scale(&self) -> f64 {
         self.output.current_scale().fractional_scale()
@@ -671,13 +816,40 @@ impl State {
 /// hatch `FLAMEWM_XWAYLAND_SHARP=0` restores the old upscaled 1.0 buffers. Read once.
 pub fn xwayland_sharp_enabled() -> bool {
     static SHARP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SHARP
-        .get_or_init(|| std::env::var("FLAMEWM_XWAYLAND_SHARP").map_or(true, |value| value != "0"))
+    *SHARP.get_or_init(|| {
+        let sharp = std::env::var("FLAMEWM_XWAYLAND_SHARP").map_or(true, |value| value != "0");
+        if !sharp {
+            // Visible in the session log: at a fractional output scale the X root is then logical
+            // and the compositor upscales every X client (the blur reported at 125%).
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: XWayland sharp scaling disabled by FLAMEWM_XWAYLAND_SHARP=0; X clients are upscaled at fractional scales"
+            );
+        }
+        sharp
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{cached_output_index, pointer_after_reflow, primary_to_preserve};
+    use smithay::output::{Output, PhysicalProperties, Subpixel};
+
+    /// `carry_layers_from` treats "same output" as `previous == self.output`, and a renamed anchor
+    /// is a new object even under a name it had before. Equality must stay object identity, or the
+    /// carry would skip a replaced anchor (the orphaned-panel case) or move a live one.
+    #[test]
+    fn a_replacement_output_is_a_new_object_even_under_the_same_name() {
+        let props = || PhysicalProperties {
+            size: (0_i32, 0_i32).into(),
+            subpixel: Subpixel::Unknown,
+            make: "FlameWM".to_owned(),
+            model: "DRM".to_owned(),
+        };
+        let anchor = Output::new("DP-1".to_owned(), props());
+        let replacement = Output::new("DP-1".to_owned(), props());
+        assert_eq!(anchor, anchor.clone());
+        assert_ne!(anchor, replacement);
+    }
 
     #[test]
     fn reanchoring_keeps_the_reported_primary() {

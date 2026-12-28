@@ -5,8 +5,6 @@
 //! Dropping a replaced or failed submission drops its feedback rather than attributing it
 //! to a later frame.
 
-#![allow(dead_code)]
-
 pub(crate) struct SubmissionFeedback<T> {
     feedback: T,
 }

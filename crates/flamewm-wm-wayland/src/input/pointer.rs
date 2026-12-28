@@ -1193,7 +1193,9 @@ impl State {
     /// Arms the age bound for the batch that a report just started. Under a pointer lock the timer
     /// flushes the batch after `RELATIVE_MAX_AGE_MS` of loop time whether or not a paint or another
     /// report follows, so raw delta delivery never waits for the render loop. It requests no paint.
-    /// `flush_relative_motion` cancels it, so a batch that flushes early leaves no timer behind.
+    /// A batch that flushes early is not cancelled: its timer fires later as a no-op, because the flush
+    /// advanced the generation. Removing the source at each flush raced its wake-up in the same loop turn
+    /// (calloop "non-existent source").
     fn arm_relative_timer(&mut self) {
         let generation = self.relative_motion.generation();
         let timer = Timer::from_duration(Duration::from_millis(u64::from(
@@ -1202,8 +1204,6 @@ impl State {
         let inserted = self
             .loop_handle
             .insert_source(timer, move |_, (), state: &mut State| {
-                // This source is the one firing: calloop drops it on `Drop`, so only the token is forgotten.
-                state.relative_motion.take_timer();
                 // A batch taken since this timer was armed is a different batch; it must not be flushed early.
                 // Only a locked pointer is flushed here. An unlocked one also has absolute motion
                 // pending, and both must share one frame (`flush_relative_motion_joining_frame`):
@@ -1220,11 +1220,10 @@ impl State {
                 }
                 TimeoutAction::Drop
             });
-        match inserted {
-            Ok(token) => self.relative_motion.arm_timer(token),
-            Err(error) => flamewm_api::diag_eprintln!(
+        if let Err(error) = inserted {
+            flamewm_api::diag_eprintln!(
                 "flamewm-wayland: relative motion age timer failed: {error}"
-            ),
+            );
         }
     }
 
@@ -1275,10 +1274,7 @@ impl State {
     }
 
     fn flush_relative_motion_with_frame(&mut self, frame: bool) {
-        // The age timer of this batch is cancelled here, whether the batch flushes now or is empty.
-        if let Some(token) = self.relative_motion.take_timer() {
-            self.loop_handle.remove(token);
-        }
+        // `take` advances the batch generation, so this batch's age timer (if armed) fires as a no-op.
         let Some(((dx, dy), (ux, uy), _time_ms, target)) = self.relative_motion.take() else {
             return;
         };
@@ -1751,6 +1747,8 @@ impl State {
             SceneItem::Unmanaged(index) => self
                 .unmanaged
                 .get(index)
+                // A fullscreen game without the keyboard is drawn but takes no input (scene step 3c).
+                .filter(|entry| !crate::scene::unmanaged_unfocused_fullscreen(self, entry))
                 .and_then(|entry| unmanaged_focus(entry, location))
                 .map(|focus| PointerTarget {
                     focus: Some(focus),
@@ -1879,6 +1877,25 @@ impl State {
         }
         if !held.is_empty() {
             pointer.frame(self);
+        }
+    }
+
+    /// Ends the held presses before a new press is routed. A client that still holds a press but no
+    /// longer owns the keyboard (focus moved on, or the switcher is open) gets the release now, so a
+    /// stale held-button mirror cannot send the new press into that client's implicit grab.
+    pub(super) fn release_implicit_grab_for_press(&mut self) {
+        if !client_button_held() {
+            return;
+        }
+        let Some(surface) = self
+            .seat
+            .get_pointer()
+            .and_then(|pointer| pointer.current_focus())
+        else {
+            return;
+        };
+        if self.switcher_active || !self.keyboard_on(&surface) {
+            self.release_all_pressed_buttons();
         }
     }
 

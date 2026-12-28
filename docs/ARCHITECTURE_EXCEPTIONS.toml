@@ -470,6 +470,20 @@ canonical_target = "crates/flamewm-xsettings/src/x11.rs"
 remove_by = "0.3.0"
 
 [[exception]]
+path = "crates/flamewm-xembed-tray/Cargo.toml"
+capability = "x11rb-dependency"
+reason = "The XEmbed tray owns the `_NET_SYSTEM_TRAY_S<n>` selection, reparents docked clients, and needs the Composite and Damage extensions, which only x11rb exposes here."
+canonical_target = "crates/flamewm-xembed-tray/src/x11.rs"
+remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-xembed-tray/src/x11.rs"
+capability = "x11rb-symbol"
+reason = "The tray owner keeps one long-lived x11rb connection for the selection, every docked container, and the Composite and Damage redirects for the session's lifetime."
+canonical_target = "crates/flamewm-xembed-tray/src/x11.rs"
+remove_by = "0.3.0"
+
+[[exception]]
 path = "ui/desktop/desktop.css"
 capability = "j12-g03-no-display-none-transient"
 reason = "`.sticky-title { display:none; }` hides the sticky note's title bar, and this stylesheet also carries the desktop `.context-menu` rules, so the per-file 'hidden transient selector' pair fires on two unrelated rules."

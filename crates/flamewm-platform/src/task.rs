@@ -129,7 +129,7 @@ impl TaskStrip {
             .collect();
         for window in stale {
             if debug {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-task: remove window={} gen={} (absent from live list)",
                     window.id, window.generation
                 );

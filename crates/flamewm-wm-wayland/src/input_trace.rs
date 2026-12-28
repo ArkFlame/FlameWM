@@ -47,10 +47,17 @@ pub fn enabled() -> bool {
 }
 
 fn detect() -> bool {
-    if std::env::var("FLAMEWM_INPUT_TRACE").is_ok_and(|value| value == "1") {
-        return true;
-    }
-    config_dir().is_some_and(|dir| dir.join("flamewm").join("input-trace").exists())
+    enabled_by(
+        std::env::var("FLAMEWM_INPUT_TRACE").is_ok_and(|value| value == "1"),
+        crate::greeter::is_active(),
+        || config_dir().is_some_and(|dir| dir.join("flamewm").join("input-trace").exists()),
+    )
+}
+
+/// The trace switch: the environment flag, or the marker file in the user's config directory. Greeter
+/// mode never reads that directory, so only the environment flag can turn the trace on there.
+fn enabled_by(env_flag: bool, greeter: bool, marker_exists: impl FnOnce() -> bool) -> bool {
+    env_flag || (!greeter && marker_exists())
 }
 
 fn config_dir() -> Option<PathBuf> {
@@ -131,4 +138,22 @@ fn surface_id(surface: Option<&WlSurface>) -> String {
         || "none".to_owned(),
         |surface| surface.id().protocol_id().to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enabled_by;
+
+    #[test]
+    fn greeter_mode_never_reads_the_marker_file() {
+        assert!(!enabled_by(false, true, || panic!("marker read in greeter mode")));
+        assert!(enabled_by(true, true, || false));
+    }
+
+    #[test]
+    fn user_session_honours_the_marker_file_and_the_env_flag() {
+        assert!(enabled_by(false, false, || true));
+        assert!(enabled_by(true, false, || false));
+        assert!(!enabled_by(false, false, || false));
+    }
 }

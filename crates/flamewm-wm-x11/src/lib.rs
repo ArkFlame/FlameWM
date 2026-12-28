@@ -15,14 +15,19 @@ pub mod event_pump;
 mod frame;
 mod geometry;
 mod idle;
+mod idle_dim;
+mod inhibit;
+mod inhibit_service;
 mod live_settings;
 mod outline_tune;
+mod output_brightness;
 pub mod output_scale;
 mod pointer_input;
 mod resource_emit;
 pub mod resource_snapshot;
 mod runtime;
 mod size_hints;
+mod sleep_lock;
 pub(crate) mod snap_preview;
 pub mod startup_failure;
 pub mod startup_safety;
@@ -59,7 +64,7 @@ use flamewm_api::{
     DesktopAppId, ErrorCode, FlameError, FlameResult, ModeId, OutputId, Point, Rect, Size,
     WindowRef, WorkspaceRef,
 };
-use flamewm_applications::{ApplicationCatalog, WindowApplicationIdentity};
+use flamewm_applications::ApplicationCatalog;
 use flamewm_x11_desktop::shared::{self, PendingMode};
 use flamewm_x11_desktop::shortcuts::{ShortcutGrabs, XGrabBackend, read_keyboard_table};
 use x11rb::CURRENT_TIME;
@@ -394,18 +399,8 @@ fn window_application_id(
     wm_instance: &str,
     wm_class: &str,
 ) -> DesktopAppId {
-    let identity = WindowApplicationIdentity::new(wm_instance, wm_class, "");
-    catalog.find_by_window_identity(&identity).map_or_else(
-        || {
-            let fallback = [wm_class, wm_instance]
-                .into_iter()
-                .map(str::trim)
-                .find(|value| !value.is_empty())
-                .map_or_else(|| "unknown".to_owned(), str::to_ascii_lowercase);
-            DesktopAppId::new(fallback)
-        },
-        |entry| entry.id.clone(),
-    )
+    // The shared rule lives in the catalog: the Wayland mirror canonicalises through it too.
+    DesktopAppId::new(catalog.window_app_id(wm_instance, wm_class).into_owned())
 }
 
 /// Split a raw `WM_CLASS` property (two NUL-separated tokens: instance first,

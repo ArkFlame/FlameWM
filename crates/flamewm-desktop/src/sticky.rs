@@ -388,7 +388,9 @@ pub(crate) fn flush_now(state: &mut DesktopState) {
     match persist(state) {
         // Clear the armed save too, or the debounce timer rewrites the same file once more.
         Ok(()) => state.sticky.mark_persisted(),
-        Err(error) => eprintln!("desktop: sticky notes flush failed: {error}; pending save kept"),
+        Err(error) => flamewm_api::diag_eprintln!(
+            "desktop: sticky notes flush failed: {error}; pending save kept"
+        ),
     }
 }
 

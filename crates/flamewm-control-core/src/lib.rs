@@ -237,6 +237,10 @@ pub enum ControlRequest {
     SelectClipboardHistory {
         id: u64,
     },
+    /// Drops listed entry `id` from the clipboard history; the CLIPBOARD selection stays as it is.
+    RemoveClipboardHistory {
+        id: u64,
+    },
     /// Empties the clipboard history.
     ClearClipboardHistory,
     /// Shows the desktop selection rubber band at `rect` (desktop-window logical px). Sent with
@@ -567,6 +571,9 @@ impl Dispatcher {
             }
             ControlRequest::SelectClipboardHistory { id } => {
                 unit(host.request_clipboard_select(id))?
+            }
+            ControlRequest::RemoveClipboardHistory { id } => {
+                unit(host.request_clipboard_remove(id))?
             }
             ControlRequest::ClearClipboardHistory => {
                 host.request_clipboard_clear();

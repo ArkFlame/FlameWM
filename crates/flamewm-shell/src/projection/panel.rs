@@ -907,7 +907,7 @@ pub(crate) fn project_panel(
         &snapshot.panels,
         &snapshot.windows,
         &snapshot.applications,
-        view.panel.map(|panel| &panel.output),
+        crate::settings_projection::task_listing_output(view.panel.map(|panel| &panel.output)),
         snapshot
             .workspaces
             .as_ref()
@@ -1305,6 +1305,9 @@ pub(crate) struct TrayState {
     /// high); carried in the retained key so a level-tier change redraws the
     /// tray glyph without a restart.
     volume_icon: flamewm_ui_core::IconRole,
+    /// The default microphone is muted: the small mic badge on the volume button shows. Carried in
+    /// the retained key so a mute toggle redraws the tray without a restart.
+    mic_muted: bool,
     network: bool,
     /// Themed Wi-Fi glyph role from the core network view (strength tiers,
     /// disconnected, radio-disabled, wired); carried in the retained key so
@@ -1359,6 +1362,7 @@ pub(crate) fn tray_state(
         assistant: items.assistant,
         volume: status.audio.visible && items.volume,
         volume_icon: status.audio.icon,
+        mic_muted: status.audio.visible && items.volume && status.audio.input_muted,
         network: status.network.visible && items.network,
         wifi_icon: status.network.icon,
         bluetooth: crate::taskbar::status::bluetooth::tray_visible(&system.bluetooth)
@@ -1613,6 +1617,7 @@ pub(crate) fn apply_status_tray(
     for (id, role) in VOLUME_TRAY_GLYPH_IDS {
         document.visible(id, state.volume_icon == role)?;
     }
+    document.visible("tray-volume-mic-badge", state.mic_muted)?;
     document.visible("tray-network", state.network)?;
     apply_wifi_tray_image(
         document,

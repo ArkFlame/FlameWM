@@ -772,7 +772,6 @@ impl App {
     }
 
     fn start_create(&mut self, out: PathBuf, inputs: Vec<PathBuf>) -> Result<(), String> {
-        self.create = true;
         self.set_status(format!("Creating {}", out.display()), false);
         let what = format!("Created {}", out.display());
         let idle = self.job.is_none();
@@ -782,7 +781,10 @@ impl App {
             CANCELLED_CREATE,
             Box::new(move |cancel, sink| flamewm_archiver::create(&out, &inputs, cancel, sink)),
         )?;
+        // Only a create that actually started switches the window to create mode. A request
+        // refused because another job runs must leave the archive view as it was.
         if idle && self.job.is_some() {
+            self.create = true;
             self.create_request = Some(request);
         }
         Ok(())
@@ -1929,6 +1931,28 @@ mod tests {
             .expect("a refused extract is not an error");
         assert_eq!(app.last_selection, vec![PathBuf::from("first")]);
         assert_eq!(app.status, BUSY_STATUS);
+        drop(release);
+        app.join_job();
+    }
+
+    /// A create refused because another job runs leaves the window in its archive view, and asks
+    /// for nothing to be retried.
+    #[test]
+    fn refused_create_does_not_switch_the_window_to_create_mode() {
+        let (mut app, _rx) = idle_app();
+        let (release, gate) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _ = gate.recv();
+        });
+        app.job = Some(Running {
+            cancel: CancelToken::new(),
+            worker,
+        });
+        app.start_create(PathBuf::from("/x/new.zip"), vec![PathBuf::from("/x/a")])
+            .expect("a refused create is not an error");
+        assert!(!app.create);
+        assert!(app.create_request.is_none());
+        assert_eq!(app.status.as_str(), BUSY_STATUS);
         drop(release);
         app.join_job();
     }

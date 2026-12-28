@@ -6,7 +6,7 @@ pub(super) fn keep_lock_step(what: &str, step: impl FnOnce() -> Result<(), Strin
     match step() {
         Ok(()) => true,
         Err(error) => {
-            eprintln!("flamewm-lock: {what}, keeping the lock engaged: {error}");
+            flamewm_api::diag_eprintln!("flamewm-lock: {what}, keeping the lock engaged: {error}");
             false
         }
     }
@@ -16,7 +16,7 @@ pub(super) fn keep_lock_step(what: &str, step: impl FnOnce() -> Result<(), Strin
 /// the caller must still return success so the supervisor does not relock the session.
 pub(super) fn log_after_unlock(what: &str, result: Result<(), String>) {
     if let Err(error) = result {
-        eprintln!("flamewm-lock: unlocked; ignoring {what} failure: {error}");
+        flamewm_api::diag_eprintln!("flamewm-lock: unlocked; ignoring {what} failure: {error}");
     }
 }
 
@@ -27,7 +27,7 @@ pub(super) fn settle(pending: &mut bool, what: &str, apply: impl FnOnce() -> Res
         Ok(()) => *pending = false,
         Err(error) => {
             *pending = true;
-            eprintln!("flamewm-lock: {what}, retrying next turn: {error}");
+            flamewm_api::diag_eprintln!("flamewm-lock: {what}, retrying next turn: {error}");
         }
     }
 }

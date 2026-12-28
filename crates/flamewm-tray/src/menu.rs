@@ -34,6 +34,13 @@ pub struct MenuNode {
     pub children: Vec<MenuNode>,
 }
 
+/// The checked state of a dbusmenu toggle item (`toggle-type` checkmark or radio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuToggle {
+    Check(bool),
+    Radio(bool),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuEntry {
     Separator,
@@ -41,8 +48,8 @@ pub enum MenuEntry {
         id: i32,
         label: String,
         enabled: bool,
-        /// `Some(checked)` for checkmark/radio items, `None` for plain items.
-        toggle: Option<bool>,
+        /// `Some` for checkmark and radio items, `None` for plain items.
+        toggle: Option<MenuToggle>,
         submenu: Vec<MenuEntry>,
     },
 }
@@ -69,8 +76,10 @@ fn parse_children(nodes: &[MenuNode], depth: usize, budget: &mut usize) -> Vec<M
             entries.push(MenuEntry::Separator);
             continue;
         }
+        let checked = int_prop(node, "toggle-state") == Some(1);
         let toggle = match str_prop(node, "toggle-type") {
-            Some("checkmark" | "radio") => Some(int_prop(node, "toggle-state") == Some(1)),
+            Some("checkmark") => Some(MenuToggle::Check(checked)),
+            Some("radio") => Some(MenuToggle::Radio(checked)),
             _ => None,
         };
         let submenu = if depth + 1 < MAX_MENU_DEPTH {
@@ -110,31 +119,93 @@ fn int_prop(node: &MenuNode, key: &str) -> Option<i32> {
     }
 }
 
-/// One row of the flat tray popup: a top-level, visible item of a dbusmenu layout.
+/// What a popup row does. Only `Action` and `Toggle` rows send a dbusmenu `clicked` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayRowKind {
+    /// A plain item.
+    Action,
+    /// A checkmark or radio item with its checked state.
+    Toggle(MenuToggle),
+    /// A divider between groups of rows. Never clickable.
+    Separator,
+    /// A submenu parent. A click opens its children in the popup, with a `Back` row on top.
+    Submenu(Vec<TrayMenuRow>),
+    /// Leads an opened submenu and returns to the level above it.
+    Back,
+}
+
+/// One row of the tray popup: a visible item of a dbusmenu layout, at one level of its menu tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuRow {
     pub id: i32,
     pub label: String,
     pub enabled: bool,
+    pub kind: TrayRowKind,
 }
 
-/// Top-level items of a parsed layout in order. Separators are dropped; submenu bodies are not
-/// flattened, so a click on a submenu parent sends that parent's id.
+impl TrayMenuRow {
+    /// The row that returns from an opened submenu to the level above.
+    #[must_use]
+    pub fn back() -> Self {
+        Self {
+            id: 0,
+            label: "Back".to_owned(),
+            enabled: true,
+            kind: TrayRowKind::Back,
+        }
+    }
+}
+
+/// Rows of one menu level in order, with submenus kept as children. Leading, trailing and repeated
+/// dividers are dropped, so the popup never starts or ends with a line or shows two in a row.
 #[must_use]
-pub fn top_level_rows(entries: &[MenuEntry]) -> Vec<TrayMenuRow> {
-    entries
-        .iter()
-        .filter_map(|entry| match entry {
+pub fn menu_rows(entries: &[MenuEntry]) -> Vec<TrayMenuRow> {
+    let mut rows: Vec<TrayMenuRow> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            MenuEntry::Separator => {
+                if rows
+                    .last()
+                    .is_some_and(|row| row.kind != TrayRowKind::Separator)
+                {
+                    rows.push(TrayMenuRow {
+                        id: 0,
+                        label: String::new(),
+                        enabled: false,
+                        kind: TrayRowKind::Separator,
+                    });
+                }
+            }
             MenuEntry::Item {
-                id, label, enabled, ..
-            } => Some(TrayMenuRow {
-                id: *id,
-                label: label.clone(),
-                enabled: *enabled,
-            }),
-            MenuEntry::Separator => None,
-        })
-        .collect()
+                id,
+                label,
+                enabled,
+                toggle,
+                submenu,
+            } => {
+                let kind = if !submenu.is_empty() {
+                    TrayRowKind::Submenu(menu_rows(submenu))
+                } else if let Some(toggle) = toggle {
+                    TrayRowKind::Toggle(*toggle)
+                } else {
+                    TrayRowKind::Action
+                };
+                rows.push(TrayMenuRow {
+                    id: *id,
+                    label: label.clone(),
+                    enabled: *enabled,
+                    kind,
+                });
+            }
+        }
+    }
+    if rows
+        .last()
+        .is_some_and(|row| row.kind == TrayRowKind::Separator)
+    {
+        rows.pop();
+    }
+    rows
 }
 
 /// dbusmenu mnemonics: a single `_` marks the next character and is dropped; `__` is a literal `_`.
@@ -262,7 +333,7 @@ mod tests {
                     id: 11,
                     label: "Wrap".into(),
                     enabled: true,
-                    toggle: Some(true),
+                    toggle: Some(MenuToggle::Check(true)),
                     submenu: vec![],
                 }],
             }]
@@ -270,38 +341,76 @@ mod tests {
     }
 
     #[test]
-    fn top_level_rows_keep_visible_items_in_order() {
+    fn menu_rows_keep_visible_items_in_order_and_trim_dividers() {
         let root = node(
             0,
             &[],
             vec![
+                node(9, &[("type", label("separator"))], vec![]),
                 node(1, &[("label", label("_Open"))], vec![]),
                 node(2, &[("type", label("separator"))], vec![]),
+                node(3, &[("type", label("separator"))], vec![]),
                 node(
-                    3,
+                    4,
                     &[
                         ("label", label("Quit")),
                         ("enabled", MenuValue::Bool(false)),
                     ],
                     vec![],
                 ),
+                node(5, &[("type", label("separator"))], vec![]),
             ],
         );
+        let rows = menu_rows(&parse_layout(&root));
+        let shape: Vec<(i32, TrayRowKind)> =
+            rows.iter().map(|row| (row.id, row.kind.clone())).collect();
         assert_eq!(
-            top_level_rows(&parse_layout(&root)),
+            shape,
             vec![
-                TrayMenuRow {
-                    id: 1,
-                    label: "Open".into(),
-                    enabled: true
-                },
-                TrayMenuRow {
-                    id: 3,
-                    label: "Quit".into(),
-                    enabled: false
-                },
+                (1, TrayRowKind::Action),
+                (0, TrayRowKind::Separator),
+                (4, TrayRowKind::Action),
             ]
         );
+        assert_eq!(rows[0].label, "Open");
+        assert!(rows[0].enabled);
+        assert!(!rows[2].enabled, "disabled item keeps its row");
+    }
+
+    #[test]
+    fn toggles_radio_and_submenus_become_row_kinds() {
+        let root = node(
+            0,
+            &[],
+            vec![
+                node(
+                    10,
+                    &[
+                        ("label", label("Mode")),
+                        ("toggle-type", label("radio")),
+                        ("toggle-state", MenuValue::Int(1)),
+                    ],
+                    vec![],
+                ),
+                node(
+                    11,
+                    &[("label", label("More"))],
+                    vec![node(12, &[("label", label("Inner"))], vec![])],
+                ),
+            ],
+        );
+        let rows = menu_rows(&parse_layout(&root));
+        assert_eq!(rows[0].kind, TrayRowKind::Toggle(MenuToggle::Radio(true)));
+        assert_eq!(
+            rows[1].kind,
+            TrayRowKind::Submenu(vec![TrayMenuRow {
+                id: 12,
+                label: "Inner".into(),
+                enabled: true,
+                kind: TrayRowKind::Action,
+            }])
+        );
+        assert_eq!(TrayMenuRow::back().kind, TrayRowKind::Back);
     }
 
     #[test]

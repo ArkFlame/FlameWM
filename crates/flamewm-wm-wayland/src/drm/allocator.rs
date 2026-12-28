@@ -7,8 +7,7 @@
 //! render card is named by `Offload { render }` and only ever imports and renders. A display-only
 //! card therefore never needs an EGL context for frames; it only needs its scanout buffers.
 
-#![cfg_attr(not(feature = "multi-gpu"), allow(dead_code))]
-
+#[cfg(any(feature = "multi-gpu", test))]
 use smithay::backend::allocator::Fourcc;
 
 use super::device::{GpuCaps, RenderGpuSelection};
@@ -47,6 +46,7 @@ impl AllocatorPlan {
 
 /// The format one output's scanout buffers were allocated with, and the card they live on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(feature = "multi-gpu", test))]
 pub(crate) struct OutputFormat {
     pub(crate) dev: u64,
     /// The rung format its `DrmCompositor` allocates with. `None` before the compositor exists.
@@ -57,6 +57,7 @@ pub(crate) struct OutputFormat {
 /// identity, so the anchor is the first output on the allocator card that has allocated a format.
 /// Frames still use each output's own format (see `OutputFormat`); the anchor only keys the shared
 /// import cache, which is itself keyed by copy format.
+#[cfg(any(feature = "multi-gpu", test))]
 pub(crate) fn anchor_copy_format(outputs: &[OutputFormat], allocator: u64) -> Option<Fourcc> {
     outputs
         .iter()
@@ -64,9 +65,10 @@ pub(crate) fn anchor_copy_format(outputs: &[OutputFormat], allocator: u64) -> Op
         .and_then(|out| out.allocated)
 }
 
-/// What a selection change does to the pool on resume or hotplug.
+/// What a selection change does to the pool on resume or hotplug. Test-only until the pool rebuild
+/// on resume or hotplug calls `migrate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // kept for the next stage; no live caller yet
+#[cfg(test)]
 pub(crate) enum Migration {
     /// Same selection: the pool and its render nodes stay.
     Keep,
@@ -76,7 +78,7 @@ pub(crate) enum Migration {
     DropToLocal,
 }
 
-#[allow(dead_code)] // kept for the next stage; no live caller yet
+#[cfg(test)]
 pub(crate) fn migrate(
     old: Option<RenderGpuSelection>,
     new: Option<RenderGpuSelection>,

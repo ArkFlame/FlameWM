@@ -12,6 +12,8 @@ use wayland_client::protocol::{
     wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 
@@ -28,6 +30,8 @@ struct Output {
     scale: u32,
     logical: Option<(u32, u32)>,
     surface: Option<wl_surface::WlSurface>,
+    /// Maps the device-pixel buffer onto the logical surface. `None` without a viewporter.
+    viewport: Option<WpViewport>,
     xdg: Option<xdg_surface::XdgSurface>,
     top: Option<xdg_toplevel::XdgToplevel>,
     configured: bool,
@@ -36,6 +40,9 @@ struct Output {
     buffers: Vec<Buffer>,
     /// The selection the surface shows. `None` until the first commit, so the first frame is whole.
     committed: Option<Option<Rect>>,
+    /// The geometry the buffers were rendered for: root rect, surface size and buffer size. Any
+    /// change makes the buffers stale even when the selection itself did not move.
+    layout: Option<(Rect, (u32, u32), (u32, u32))>,
 }
 
 impl Output {
@@ -48,6 +55,11 @@ impl Output {
             w,
             h,
         }
+    }
+
+    /// The overlay buffer's pixel size, see [`overlay_px`].
+    fn buffer_px(&self) -> (u32, u32) {
+        overlay_px(self.mode, self.rect(), self.viewport.is_some(), self.size)
     }
 
     /// Translate a surface-local pointer position to the output's logical desktop rectangle.
@@ -71,7 +83,6 @@ impl Output {
 struct Buffer {
     proxy: wl_buffer::WlBuffer,
     file: File,
-    size: (u32, u32),
     busy: bool,
     /// The selection whose pixels this buffer holds. `None` until it is first written.
     shown: Option<Option<Rect>>,
@@ -129,35 +140,40 @@ impl Picker {
             if !output.configured || !output.dirty {
                 continue;
             }
+            // The logical surface size: pointer and damage coordinates are in it.
             let (w, h) = output.size;
             if w == 0 || h == 0 {
                 continue;
             }
             let rect = output.rect();
-            // A display resize invalidates the old pool. Destroying a wl_buffer after commit
-            // is legal; the compositor retains its own reference until it is done with it.
-            // The surface then shows a new frame, so the next commit must damage all of it.
-            if output.buffers.first().is_some_and(|b| b.size != (w, h)) {
+            // The buffer's own size: device pixels when a viewport maps it (see `buffer_px`).
+            let (bw, bh) = output.buffer_px();
+            // Pixels are a render of this geometry, so any change makes every buffer stale. Destroying
+            // a wl_buffer after commit is legal; the compositor retains its own reference until it is
+            // done with it. The next commit then damages the whole surface.
+            let layout = (rect, (w, h), (bw, bh));
+            if output.layout != Some(layout) {
                 for buffer in output.buffers.drain(..) {
                     buffer.proxy.destroy();
                 }
                 output.committed = None;
+                output.layout = Some(layout);
             }
             // What differs from the frame on screen. `None` when the selection did not move: the
             // commit still goes out (it acknowledges configures), but with no pixels and no damage.
             let on_screen = changed(output.committed, selected, rect);
             let slot = if let Some(slot) = output.buffers.iter().position(|b| !b.busy) {
                 slot
-            } else if output.buffers.len() < 3 {
-                let stride = w.checked_mul(4).ok_or("selection stride overflow")?;
-                let len = bounded_frame_len(stride as usize, h)?;
+            } else if output.buffers.len() < OVERLAY_BUFFERS {
+                let stride = bw.checked_mul(4).ok_or("selection stride overflow")?;
+                let len = bounded_frame_len(stride as usize, bh)?;
                 let len_i32 = i32::try_from(len).map_err(|_| "selection buffer too large")?;
                 let file = crate::wayland::temp_file(len as u64)?;
                 let pool = shm.create_pool(file.as_fd(), len_i32, qh, ());
                 let proxy = pool.create_buffer(
                     0,
-                    w as i32,
-                    h as i32,
+                    bw as i32,
+                    bh as i32,
                     stride as i32,
                     wl_shm::Format::Argb8888,
                     qh,
@@ -167,7 +183,6 @@ impl Picker {
                 output.buffers.push(Buffer {
                     proxy,
                     file,
-                    size: (w, h),
                     busy: false,
                     shown: None,
                 });
@@ -179,17 +194,22 @@ impl Picker {
             let buffer = &mut output.buffers[slot];
             // The buffer still holds the frame it last showed; rewrite only what differs from now.
             if let Some(area) =
-                changed(buffer.shown, selected, rect).and_then(|r| pixel_damage(r, rect, (w, h)))
+                changed(buffer.shown, selected, rect).and_then(|r| pixel_damage(r, rect, (bw, bh)))
             {
-                render(image, grid, rect, (w, h), selected, area, scratch)?;
-                write_area(&buffer.file, &scratch.pixels, w, area)?;
+                render(image, grid, rect, (bw, bh), selected, area, scratch)?;
+                write_area(&buffer.file, &scratch.pixels, bw, area)?;
             }
             buffer.shown = Some(selected);
             let surface = output.surface.as_ref().ok_or("selection surface missing")?;
             surface.attach(Some(&buffer.proxy), 0, 0);
-            // Damage only what differs from the frame on screen. wl_surface.damage works with all
-            // compositor versions.
-            if let Some(area) = on_screen.and_then(|r| pixel_damage(r, rect, (w, h))) {
+            // The viewport scales the device-pixel buffer onto the logical surface. Set per commit:
+            // the request is cheap and tracks a resized surface without extra state.
+            if let Some(viewport) = &output.viewport {
+                viewport.set_destination(w as i32, h as i32);
+            }
+            // Damage only what differs from the frame on screen, in surface (logical) coordinates
+            // whatever the buffer size. wl_surface.damage works with all compositor versions.
+            if let Some(area) = on_screen.and_then(|r| surface_damage(r, rect, (w, h))) {
                 surface.damage(area.x, area.y, area.w as i32, area.h as i32);
             }
             surface.commit();
@@ -250,6 +270,58 @@ fn pixel_damage(area: Rect, output: Rect, (w, h): (u32, u32)) -> Option<Rect> {
         w: (x1 - x0) as u32,
         h: (y1 - y0) as u32,
     })
+}
+
+/// Shared-memory buffers per output. One is on screen while the next is drawn, so two never stall
+/// the picker in steady state; a third only doubled the memory.
+const OVERLAY_BUFFERS: usize = 2;
+
+/// Largest device-pixel overlay frame. Above it (an 8K-class panel at a fractional scale) the overlay
+/// falls back to the logical size: the compositor upscales a little, and each output keeps at most
+/// `OVERLAY_BUFFERS` frames of this size instead of the 128 MiB raw-frame limit.
+const OVERLAY_MAX_DEVICE_BYTES: usize = 64 * 1024 * 1024;
+
+/// The overlay buffer's pixel size for one output. With a viewport the buffer is the output's
+/// physical mode and the viewport scales it onto the logical surface, so the overlay is drawn at
+/// device resolution rather than upscaled and blurred by the compositor (125% and other fractional
+/// scales). Without one, or when that device-pixel frame is over `OVERLAY_MAX_DEVICE_BYTES`, the
+/// buffer is the logical surface size `size`, which always fits.
+fn overlay_px(mode: (u32, u32), logical: Rect, viewported: bool, size: (u32, u32)) -> (u32, u32) {
+    let (mode_w, mode_h) = mode;
+    let degenerate = mode_w == 0 || mode_h == 0 || logical.w == 0 || logical.h == 0;
+    if !viewported || degenerate {
+        return size;
+    }
+    // `wl_output.mode` is in the panel's native orientation, while the logical rectangle is turned
+    // by the output transform: a portrait monitor reports a landscape mode. Turn the mode to match,
+    // so the buffer keeps the device density on both axes.
+    let (px_w, px_h) = if (mode_w > mode_h) == (logical.w > logical.h) {
+        (mode_w, mode_h)
+    } else {
+        (mode_h, mode_w)
+    };
+    let device_bytes = (px_w as usize)
+        .checked_mul(px_h as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if device_bytes.is_some_and(|len| len <= OVERLAY_MAX_DEVICE_BYTES) {
+        (px_w, px_h)
+    } else {
+        size
+    }
+}
+
+/// The surface-local area, in logical pixels, that a logical `area` of `output` can change, for
+/// `wl_surface.damage`. Surface coordinates are logical whatever the buffer size, so only the output's
+/// own origin is removed. One logical pixel of margin on each side covers the rounding of a fractional
+/// buffer. `(w, h)` is the logical surface size. `None` when the area misses the surface.
+fn surface_damage(area: Rect, output: Rect, (w, h): (u32, u32)) -> Option<Rect> {
+    Rect {
+        x: area.x.saturating_sub(output.x).saturating_sub(1),
+        y: area.y.saturating_sub(output.y).saturating_sub(1),
+        w: area.w.saturating_add(2),
+        h: area.h.saturating_add(2),
+    }
+    .intersect(Rect { x: 0, y: 0, w, h })
 }
 
 /// Writes the rows of `pixels` (from [`render`] for `area`) into a frame `frame_width` pixels wide.
@@ -397,6 +469,7 @@ pub fn select(
         .map_err(|e| format!("Wayland input seat: {e}"))?;
     let xdg_outputs: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1> =
         globals.bind(&qh, 1..=3, ()).ok();
+    let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
     let advertised: Vec<(u32, u32)> = globals.contents().with_list(|list| {
         list.iter()
             .filter(|g| g.interface == "wl_output")
@@ -439,6 +512,9 @@ pub fn select(
             continue;
         }
         let surface = compositor.create_surface(&qh, ());
+        output.viewport = viewporter
+            .as_ref()
+            .map(|viewporter| viewporter.get_viewport(&surface, &qh, ()));
         let xdg = wm.get_xdg_surface(&surface, &qh, index);
         let top = xdg.get_toplevel(&qh, index);
         top.set_title("Select screenshot region".into());
@@ -472,6 +548,10 @@ pub fn select(
         }
         if let Some(xdg) = output.xdg.take() {
             xdg.destroy();
+        }
+        // A viewport is destroyed before its surface: its requests fail once the surface is gone.
+        if let Some(viewport) = output.viewport.take() {
+            viewport.destroy();
         }
         if let Some(surface) = output.surface.take() {
             surface.destroy();
@@ -774,7 +854,9 @@ ignore_events!(
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
     wl_surface::WlSurface,
-    zxdg_output_manager_v1::ZxdgOutputManagerV1
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    WpViewporter,
+    WpViewport
 );
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Picker {
     fn event(
@@ -803,6 +885,85 @@ mod tests {
         };
         assert_eq!(output.point(100.0, 50.0), (-50, 45));
         assert_eq!(output.point(220.0, 100.0), (10, 70));
+    }
+
+    #[test]
+    fn overlay_is_device_sized_only_when_mapped_and_within_the_frame_limit() {
+        let logical = Rect {
+            x: 0,
+            y: 0,
+            w: 5120,
+            h: 2880,
+        };
+        // 5K at 150 %: 5120x2880x4 is 56 MiB, inside the 64 MiB overlay frame limit.
+        assert_eq!(
+            overlay_px((5120, 2880), logical, true, (3413, 1920)),
+            (5120, 2880)
+        );
+        // 8K UHD at 150 %: 7680x4320x4 is 126 MiB, over the overlay limit: the logical size is used.
+        assert_eq!(
+            overlay_px((7680, 4320), logical, true, (5120, 2880)),
+            (5120, 2880)
+        );
+        // 8192x4608x4 is about 144 MiB: over the limit too, and not an error.
+        assert_eq!(
+            overlay_px((8192, 4608), logical, true, (5120, 2880)),
+            (5120, 2880)
+        );
+        // Without a viewport the compositor cannot scale a device-sized buffer.
+        assert_eq!(
+            overlay_px((7680, 4320), logical, false, (5120, 2880)),
+            (5120, 2880)
+        );
+        // A portrait monitor reports a landscape mode: the buffer turns to match its rotated output
+        let portrait = Rect {
+            x: 0,
+            y: 0,
+            w: 1080,
+            h: 1920,
+        };
+        assert_eq!(
+            overlay_px((1920, 1080), portrait, true, (1080, 1920)),
+            (1080, 1920)
+        );
+        assert_eq!(
+            overlay_px((0, 0), logical, true, (5120, 2880)),
+            (5120, 2880)
+        );
+    }
+
+    #[test]
+    fn surface_damage_is_logical_and_local_to_the_output() {
+        // Output at (-100, 20), 100x50 logical. The change at (-50, 45) 10x5 is local (50, 25).
+        // With a one-pixel margin it starts at (49, 24) and is 12x7, clipped to the surface.
+        let output = Rect {
+            x: -100,
+            y: 20,
+            w: 100,
+            h: 50,
+        };
+        let area = Rect {
+            x: -50,
+            y: 45,
+            w: 10,
+            h: 5,
+        };
+        assert_eq!(
+            surface_damage(area, output, (100, 50)),
+            Some(Rect {
+                x: 49,
+                y: 24,
+                w: 12,
+                h: 7
+            })
+        );
+        let outside = Rect {
+            x: 200,
+            y: 200,
+            w: 5,
+            h: 5,
+        };
+        assert_eq!(surface_damage(outside, output, (100, 50)), None);
     }
 
     #[test]

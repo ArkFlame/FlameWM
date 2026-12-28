@@ -45,6 +45,8 @@ const DOCK_LABEL_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-dock-label.rwr"));
 const DOCK_PREVIEW_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-dock-preview.rwr"));
+const TASKBAR_TIP_ARTIFACT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-taskbar-tip.rwr"));
 const START_ARTIFACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-start.rwr"));
 const START_FLYOUT_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-start-flyout.rwr"));
@@ -196,6 +198,10 @@ pub enum ShellControl {
         expected_revision: u64,
     },
     SessionAction(SessionAction),
+    /// Start's confirm strip: the confirm button performs the pending session action.
+    StartSessionConfirm,
+    /// Start's confirm strip: Cancel or Escape drops the pending question.
+    StartSessionCancel,
     OpenPopover {
         name: String,
         output: Option<flamewm_api::OutputId>,
@@ -229,11 +235,13 @@ pub enum ContextMenuKind {
     TaskOverflow {
         entries: Vec<flamewm_shell_core::TaskVisualState>,
     },
-    /// Flat dbusmenu popup of one `StatusNotifier` item; row N is action `tray.menu.N`.
+    /// dbusmenu popup of one `StatusNotifier` item; row N is action `tray.menu.N`. `rows` is the
+    /// level on screen. `trail` holds the levels above it, innermost last, so `Back` restores them.
     TrayItem {
         key: flamewm_tray::ItemKey,
         menu_path: String,
         rows: Vec<flamewm_tray::TrayMenuRow>,
+        trail: Vec<Vec<flamewm_tray::TrayMenuRow>>,
     },
 }
 
@@ -275,6 +283,8 @@ pub struct ShellRuntime {
     switcher_thumbs: crate::switcher::SwitcherThumbCache,
     /// Raw form of the last applied Alt+Tab signal; an equal repeat is skipped before resolution.
     switcher_applied: Option<crate::switcher::AppliedSwitcher>,
+    /// Battery alert state: plug transitions and low or critical charge while on battery.
+    power_alerts: crate::power_alerts::PowerAlertTracker,
 }
 
 /// Domain dirty flags set by `ControlSignal` delivery and reconciled at most
@@ -895,6 +905,29 @@ pub fn create_dock_preview_surface(
             SurfaceRole::DropdownMenu,
             flamewm_api::Rect::new(rect.0, rect.1, rect.2 as i32, rect.3 as i32),
         ),
+    )
+}
+
+/// Hover tooltip for a task button: a passthrough overlay above or below the panel, so it never
+/// takes pointer input or focus. Starts hidden; `rect` is device px.
+pub fn create_taskbar_tip_surface(
+    runtime: &mut SurfaceRuntime,
+    rect: (i32, i32, u32, u32),
+) -> Result<SurfaceHandle, String> {
+    create_surface(
+        runtime,
+        TASKBAR_TIP_ARTIFACT,
+        SurfaceConfig {
+            width: rect.2,
+            height: rect.3,
+            title: "FlameWM taskbar tip".to_owned(),
+            role: SurfaceRole::Overlay,
+            input: SurfaceInputMode::PassThrough,
+            initially_visible: false,
+            x: rect.0,
+            y: rect.1,
+            identity: None,
+        },
     )
 }
 

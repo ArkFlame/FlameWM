@@ -278,13 +278,32 @@ impl DesktopEntry {
     }
 
     pub fn launch(&self, options: &ApplicationLaunchOptions) -> FlameResult<()> {
+        self.launch_reporting(options, None)
+    }
+
+    /// [`Self::launch`] for a file the user opened with this entry: a handler that rejects the file and
+    /// exits at once is reported under `file_name` in the failure notice.
+    pub fn launch_file(
+        &self,
+        options: &ApplicationLaunchOptions,
+        file_name: &str,
+    ) -> FlameResult<()> {
+        self.launch_reporting(options, Some(file_name))
+    }
+
+    fn launch_reporting(
+        &self,
+        options: &ApplicationLaunchOptions,
+        failure_subject: Option<&str>,
+    ) -> FlameResult<()> {
         let argv = self.argv(options)?;
-        launch_argv_for_app(
+        launch_argv_reporting(
             &argv,
             &self.application,
             self.startup_notify,
             self.working_dir.as_deref(),
             self.expects_window(),
+            failure_subject,
         )
     }
 
@@ -1181,365 +1200,16 @@ fn try_exec_in(paths: &OsStr, program: &str) -> bool {
 }
 
 #[cfg(test)]
-mod try_exec_path_index_tests {
-    use super::*;
-
-    fn direct_names(dirs: &[PathBuf]) -> HashSet<OsString> {
-        dirs.iter()
-            .flat_map(|dir| fs::read_dir(dir).unwrap().flatten())
-            .filter(|entry| is_executable_file(&entry.path()))
-            .map(|entry| entry.file_name())
-            .collect()
-    }
-
-    fn make_executable(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[test]
-    fn indexed_path_names_match_direct_probes_on_a_temp_fixture() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("flamewm-tryexec-{}-{unique}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let first = root.join("first");
-        let second = root.join("second");
-        fs::create_dir_all(&first).unwrap();
-        fs::create_dir_all(&second).unwrap();
-        fs::write(first.join("tool"), b"x").unwrap();
-        make_executable(&first.join("tool"));
-        fs::write(first.join("other.svg"), b"x").unwrap();
-        // A non-executable earlier PATH hit must not shadow the executable in `second`.
-        fs::write(first.join("shadow"), b"x").unwrap();
-        fs::write(second.join("shadow"), b"x").unwrap();
-        make_executable(&second.join("shadow"));
-        fs::create_dir(first.join("subdir")).unwrap();
-        fs::write(second.join("second-tool"), b"x").unwrap();
-        make_executable(&second.join("second-tool"));
-        std::os::unix::fs::symlink(first.join("tool"), second.join("linked-tool")).unwrap();
-        std::os::unix::fs::symlink(&first, second.join("linked-dir")).unwrap();
-        std::os::unix::fs::symlink(first.join("missing"), second.join("dangling")).unwrap();
-
-        let dirs = [first, second];
-        let paths = std::env::join_paths(dirs.iter().map(PathBuf::as_path)).unwrap();
-        let expected = direct_names(&dirs);
-        for name in [
-            "tool",
-            "other.svg",
-            "second-tool",
-            "linked-tool",
-            "shadow",
-            "subdir",
-            "linked-dir",
-            "dangling",
-            "absent",
-        ] {
-            for _ in 0..2 {
-                assert_eq!(
-                    try_exec_in(&paths, name),
-                    expected.contains(OsStr::new(name)),
-                    "{name}"
-                );
-            }
-        }
-        assert!(try_exec_in(&paths, "shadow"), "later executable wins");
-        assert!(
-            !try_exec_in(&paths, "other.svg"),
-            "non-executable is not TryExec-able"
-        );
-        let index = path_names(&paths);
-        assert!(index.files.contains(OsStr::new("tool")));
-        assert!(
-            index.links.contains(OsStr::new("linked-tool")),
-            "symlinks are indexed unstatted"
-        );
-        assert!(!index.files.contains(OsStr::new("linked-tool")));
-        fs::remove_dir_all(&root).unwrap();
-    }
-}
+mod try_exec_path_index_tests;
 
 #[cfg(test)]
-mod desktop_scan_loop_tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-
-    fn temp_root(name: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "flamewm-scan-{name}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        root
-    }
-
-    #[test]
-    fn symlink_loop_back_to_an_ancestor_terminates_and_is_skipped() {
-        let root = temp_root("loop");
-        fs::write(root.join("real.desktop"), "[Desktop Entry]\n").unwrap();
-        fs::create_dir(root.join("sub")).unwrap();
-        symlink(&root, root.join("sub").join("up")).unwrap();
-        symlink(&root, root.join("self")).unwrap();
-        let mut files = Vec::new();
-        collect_desktop_files(&root, &mut files).unwrap();
-        assert_eq!(files, vec![root.join("real.desktop")]);
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn symlinked_directory_outside_the_root_is_not_followed() {
-        let root = temp_root("outside");
-        let other = temp_root("outside-target");
-        fs::write(other.join("foreign.desktop"), "[Desktop Entry]\n").unwrap();
-        symlink(&other, root.join("linked")).unwrap();
-        let mut files = Vec::new();
-        collect_desktop_files(&root, &mut files).unwrap();
-        assert_eq!(files, Vec::<PathBuf>::new());
-        fs::remove_dir_all(&root).unwrap();
-        fs::remove_dir_all(&other).unwrap();
-    }
-
-    #[test]
-    fn scan_depth_is_capped_below_the_root() {
-        let root = temp_root("depth");
-        let mut dir = root.clone();
-        for level in 0..(MAX_DESKTOP_SCAN_DEPTH + 4) {
-            dir = dir.join(format!("d{level}"));
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join(format!("l{level}.desktop")), "[Desktop Entry]\n").unwrap();
-        }
-        let mut files = Vec::new();
-        collect_desktop_files(&root, &mut files).unwrap();
-        assert_ne!(files, Vec::<PathBuf>::new());
-        assert!(files.len() <= MAX_DESKTOP_SCAN_DEPTH + 1);
-        fs::remove_dir_all(&root).unwrap();
-    }
-}
+mod desktop_scan_loop_tests;
 
 #[cfg(test)]
-mod bom_tests {
-    use super::*;
-
-    #[test]
-    fn leading_utf8_bom_does_not_hide_the_entry_group() {
-        let text = "\u{feff}[Desktop Entry]\nType=Application\nName=Bom App\nExec=bom\n";
-        let sections = desktop_sections(text);
-        assert_eq!(sections["Desktop Entry"]["Name"], "Bom App");
-        let group = desktop_entry_group(text);
-        assert_eq!(group.get("Name"), Some(&"Bom App"));
-        assert_eq!(group.get("Exec"), Some(&"bom"));
-    }
-
-    #[test]
-    fn string_escapes_are_decoded_before_exec_quoting() {
-        assert_eq!(
-            unescape_string_value(r"a\sb\nc\td\\e\qf\"),
-            "a b\nc\td\\e\\qf\\"
-        );
-        let text =
-            "[Desktop Entry]\nType=Application\nName=Esc\\sApp\nExec=sh\\s-c\\s\"echo\\\\\\\\x\"\n";
-        let entry = DesktopEntry::from_text(Path::new("/x.desktop"), text)
-            .unwrap()
-            .unwrap();
-        assert_eq!(entry.application.name, "Esc App");
-        assert_eq!(entry.application.argv, vec!["sh", "-c", "echo\\x"]);
-    }
-
-    #[test]
-    fn whitespace_only_name_after_unescape_is_skipped() {
-        let text = "[Desktop Entry]\nType=Application\nName=\\s\nExec=true\n";
-        let entry = DesktopEntry::from_text(Path::new("/x.desktop"), text).unwrap();
-        assert!(entry.is_none());
-    }
-
-    #[test]
-    fn list_values_honor_escaped_semicolons_and_decode_escapes() {
-        let keywords = "a\\;b;c;".to_owned();
-        assert_eq!(list_value(Some(&keywords)), vec!["a;b", "c"]);
-        let escaped_backslash = "x\\\\;y".to_owned();
-        assert_eq!(list_value(Some(&escaped_backslash)), vec!["x\\", "y"]);
-        let mime = "text/plain;image/png;".to_owned();
-        assert_eq!(list_value(Some(&mime)), vec!["text/plain", "image/png"]);
-    }
-
-    fn group_values(text: &str) -> BTreeMap<String, String> {
-        desktop_entry_group(text)
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-            .collect()
-    }
-
-    #[test]
-    fn catalog_name_uses_the_localized_key_for_the_locale_and_keeps_the_english_base() {
-        let values = group_values(
-            "[Desktop Entry]\nType=Application\nName=Text Editor\nName[de]=Einstellungen\nExec=edit\n",
-        );
-        let locales = vec!["de_DE.UTF-8".to_owned()];
-        let entry = build_desktop_entry(
-            Path::new("/x.desktop"),
-            DesktopAppId::new("x.desktop"),
-            values,
-            false,
-            &locales,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(entry.name(), "Einstellungen");
-        assert_eq!(entry.base_name.as_deref(), Some("Text Editor"));
-    }
-
-    #[test]
-    fn catalog_name_falls_back_to_the_unqualified_key_without_a_translation() {
-        let values =
-            group_values("[Desktop Entry]\nType=Application\nName=Text Editor\nExec=edit\n");
-        let locales = vec!["de_DE.UTF-8".to_owned()];
-        let entry = build_desktop_entry(
-            Path::new("/x.desktop"),
-            DesktopAppId::new("x.desktop"),
-            values,
-            false,
-            &locales,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(entry.name(), "Text Editor");
-        assert_eq!(entry.base_name, None);
-    }
-}
+mod bom_tests;
 
 #[cfg(test)]
-mod details_tests {
-    use super::*;
-
-    const SAMPLE: &str = "[Desktop Entry]\r\nType=Application\r\nName=Demo App\r\nComment=Does things\r\nExec=demo --flag %U\r\nTryExec=/no/such/binary\r\nIcon=demo-icon\r\nTerminal=true\r\nNoDisplay=true\r\nCategories=Utility;Network;\r\nPath=/srv/demo\r\nMimeType=text/plain;image/png;\r\nActions=New;Quit;Missing;\r\n\r\n[Desktop Action New]\r\nName=New Window\r\nExec=demo --new\r\n\r\n[Desktop Action Quit]\r\nName=Quit Demo\r\nExec=demo --quit\r\n";
-
-    #[test]
-    fn details_decode_string_escapes_in_name_comment_and_exec() {
-        let d = parse_desktop_details(
-            "[Desktop Entry]\nName=A\\sB\nComment=x\\ny\nExec=sh\\s-c\\s\"echo\\\\\\\\\"\n",
-        );
-        assert_eq!(d.name, "A B");
-        assert_eq!(d.comment, "x\ny");
-        assert_eq!(d.exec, "sh -c \"echo\\\\\"");
-    }
-
-    #[test]
-    fn details_expose_all_fields_even_when_launcher_filters_hide_the_entry() {
-        let d = parse_desktop_details(SAMPLE);
-        assert_eq!(d.name, "Demo App");
-        assert_eq!(d.comment, "Does things");
-        assert_eq!(d.exec, "demo --flag %U");
-        assert_eq!(d.try_exec, "/no/such/binary");
-        assert_eq!(d.icon, "demo-icon");
-        assert!(d.terminal);
-        assert!(d.no_display);
-        assert!(!d.hidden);
-        assert_eq!(d.categories, vec!["Utility", "Network"]);
-        assert_eq!(d.working_dir, "/srv/demo");
-        assert_eq!(d.mime_types, vec!["text/plain", "image/png"]);
-    }
-
-    #[test]
-    fn actions_resolve_names_and_fall_back_to_id_when_section_missing() {
-        let d = parse_desktop_details(SAMPLE);
-        assert_eq!(d.actions.len(), 3);
-        assert_eq!(
-            d.actions[0],
-            DesktopActionDetails {
-                id: "New".into(),
-                name: "New Window".into(),
-                exec: "demo --new".into()
-            }
-        );
-        assert_eq!(d.actions[1].name, "Quit Demo");
-        assert_eq!(
-            d.actions[2],
-            DesktopActionDetails {
-                id: "Missing".into(),
-                name: "Missing".into(),
-                exec: String::new()
-            }
-        );
-    }
-
-    #[test]
-    fn action_exec_icon_and_try_exec_decode_string_escapes() {
-        let text = "[Desktop Entry]\nName=E\nIcon=a\\sb\nTryExec=/x\\\\y\nActions=Run\n\n[Desktop Action Run]\nName=Run\nExec=demo\\\\x\n";
-        let d = parse_desktop_details(text);
-        assert_eq!(d.icon, "a b");
-        assert_eq!(d.try_exec, "/x\\y");
-        assert_eq!(d.actions[0].exec, "demo\\x");
-    }
-
-    #[test]
-    fn keys_outside_desktop_entry_are_ignored_and_missing_fields_default() {
-        let d = parse_desktop_details("[Other]\nName=Wrong\n[Desktop Entry]\nHidden=true\n");
-        assert_eq!(d.name, "");
-        assert!(d.hidden);
-        assert!(!d.terminal);
-        assert_eq!(d.actions, Vec::new());
-        assert_eq!(
-            parse_desktop_details("Name=Before header\n"),
-            DesktopFileDetails::default()
-        );
-    }
-
-    #[test]
-    fn desktop_file_details_reads_from_disk() {
-        let file =
-            std::env::temp_dir().join(format!("flame-details-{}.desktop", std::process::id()));
-        fs::write(&file, SAMPLE).unwrap();
-        let d = desktop_file_details(&file).unwrap();
-        fs::remove_file(&file).unwrap();
-        assert_eq!(d.name, "Demo App");
-        assert!(desktop_file_details(&file).is_err());
-    }
-}
+mod details_tests;
 
 #[cfg(test)]
-mod environment_filter_tests {
-    use super::*;
-
-    fn visibility(entries: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
-        entries
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-            .collect()
-    }
-
-    #[test]
-    fn only_show_in_lists_filter_by_the_current_desktop_name() {
-        let values = visibility(&[("OnlyShowIn", "KDE;GNOME;")]);
-        assert!(desktop_environment_matches_current(Some("KDE"), &values));
-        assert!(desktop_environment_matches_current(
-            Some("ubuntu:GNOME"),
-            &values
-        ));
-        assert!(!desktop_environment_matches_current(Some("XFCE"), &values));
-        // An unidentified desktop cannot judge `OnlyShowIn`, so it never hides a launcher.
-        assert!(desktop_environment_matches_current(None, &values));
-        assert!(desktop_environment_matches_current(Some(""), &values));
-    }
-
-    #[test]
-    fn not_show_in_lists_filter_by_the_current_desktop_name() {
-        let values = visibility(&[("NotShowIn", "KDE;")]);
-        assert!(!desktop_environment_matches_current(Some("KDE"), &values));
-        assert!(desktop_environment_matches_current(Some("GNOME"), &values));
-        assert!(desktop_environment_matches_current(None, &values));
-    }
-
-    #[test]
-    fn entries_without_desktop_lists_are_never_hidden() {
-        let values = visibility(&[("NoDisplay", "true"), ("TryExec", "missing")]);
-        assert!(desktop_environment_matches_current(None, &values));
-        assert!(desktop_environment_matches_current(Some("KDE"), &values));
-    }
-}
+mod environment_filter_tests;

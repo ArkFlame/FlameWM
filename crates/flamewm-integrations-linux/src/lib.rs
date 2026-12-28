@@ -28,6 +28,7 @@ pub mod bluetooth;
 pub mod bluetooth_agent;
 pub mod bluetooth_power;
 pub mod ddc_brightness;
+mod desktop_notice;
 pub mod device_watch;
 pub mod icon_service;
 pub mod icon_theme;
@@ -35,6 +36,7 @@ pub mod icons;
 pub mod job_view;
 pub mod launcher_entry;
 pub mod media_store;
+mod mount_notice;
 pub mod mpris;
 pub mod name_policy;
 pub mod network_manager;
@@ -243,8 +245,8 @@ impl LinuxIntegrationRuntime {
     }
 
     /// Time until the next deadline the integrations need a turn for: a lazy reconnect (MPRIS,
-    /// `NetworkManager`, `UPower`, `PowerProfiles`), or the timeout of a request whose reply may
-    /// never come (`NetworkManager`, the Bluetooth object list). `None` when nothing is armed. The
+    /// `NetworkManager`, `BlueZ`, `UPower`, `PowerProfiles`), or the timeout of a request whose reply
+    /// may never come (`NetworkManager`, the Bluetooth object list). `None` when nothing is armed. The
     /// WM arms this as a reactor wake so an idle session picks up a bus that appears later, and
     /// expires a lost reply, with no polling.
     #[must_use]
@@ -262,6 +264,7 @@ impl LinuxIntegrationRuntime {
             self.network_manager.next_retry_in(now),
             network_deadline,
             bluetooth_deadline,
+            self.bluetooth.next_retry_in(now),
             self.power.next_deadline_in(now),
             self.power_profiles.next_deadline_in(now),
         ]
@@ -285,6 +288,7 @@ impl LinuxIntegrationRuntime {
         // A dropped system-bus connection is retried here, and a lost reply is expired here: the
         // dormant fd never wakes the loop, and the deadline wake lands on a turn with no fd event.
         let now = std::time::Instant::now();
+        self.bluetooth.retry_if_due(now);
         self.bluetooth.expire_objects(now);
         let profiles_recovered = self.power_profiles.tick(now);
         let power_recovered = self.power.tick(now);
@@ -485,6 +489,7 @@ impl LinuxIntegrationRuntime {
             SystemAction::SetWifiEnabled(_)
             | SystemAction::ConnectKnown { .. }
             | SystemAction::ConnectWifi { .. }
+            | SystemAction::JoinHiddenWifi { .. }
             | SystemAction::SubmitNetworkSecret { .. }
             | SystemAction::CancelNetworkSecret { .. }
             | SystemAction::Disconnect

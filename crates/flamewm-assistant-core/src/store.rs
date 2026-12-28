@@ -7,18 +7,21 @@
 //!   Rebuilt from the JSONL on open whenever it disagrees.
 //! - `state.json`: `{model}`, replaced via temp file and rename. Unknown keys (such as the
 //!   retired `hermes_session`/`hermes_url`) are ignored on read.
+//! - `store.lock`: empty. Its exclusive `flock` is held from open until the store drops, so
+//!   a second open waits (up to `LOCK_WAIT`) for the first store's final writes instead of
+//!   repairing the files under them, and fails rather than block forever.
 //!
 //! Crash behaviour: a line is written and fsynced before its index record. On open, a
 //! trailing line without `\n` or an unparseable line is truncated away, and the index is
 //! rebuilt if it no longer matches.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flamewm_api::safe_config::O_NOFOLLOW;
 use serde_json::{Value, json};
@@ -28,11 +31,17 @@ use crate::AssistantError;
 const HISTORY_FILE: &str = "history.jsonl";
 const INDEX_FILE: &str = "history.idx";
 const STATE_FILE: &str = "state.json";
+const LOCK_FILE: &str = "store.lock";
 const INDEX_RECORD: usize = 28;
 const DEFAULT_CACHE: usize = 120;
 /// Message text the cache may hold, whatever its entry count. A reply can run to megabytes, so the
 /// entry cap alone would let a few large messages hold a lot of memory.
 const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Longest an open waits for another store on the directory to close. Long enough for a closing
+/// window's final fsync, short enough that no caller (the window's UI thread included) hangs on a
+/// store that never closes.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+const LOCK_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -130,6 +139,9 @@ pub struct ChatStore {
     /// Window centre for eviction: the newest append or the first message of the last page.
     anchor: u64,
     session: SessionState,
+    /// Exclusive lock on the store directory, held until the store drops. `None` only after a
+    /// [`ChatStore::reopen`] that could not take the lock again; writes refuse until then.
+    lock: Option<File>,
 }
 
 impl ChatStore {
@@ -137,15 +149,63 @@ impl ChatStore {
         Self::open_with_cache(dir, DEFAULT_CACHE)
     }
 
-    /// Opens or creates the store, recovering from a torn tail or a stale index.
+    /// Opens or creates the store, recovering from a torn tail or a stale index. Waits up to
+    /// [`LOCK_WAIT`] for another open store on `dir` (including one in this process) to close, then
+    /// fails.
     pub fn open_with_cache(dir: &Path, cache_cap: usize) -> Result<Self, AssistantError> {
-        // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
-        // appended through (arch-specific value: flamewm_api::safe_config::O_NOFOLLOW).
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
         tighten_mode(dir, 0o700);
+        // Taken before any file is read or repaired: the torn-tail truncation and the index rewrite
+        // must not run while another store on this directory is still appending.
+        let lock = lock_store_dir(dir)?;
+        Self::open_locked(dir, cache_cap, lock)
+    }
+
+    /// Reopens the files in place after a refused append. The new handles share the directory lock
+    /// (a duplicate of the same open file description), so no other open can slip in between. On
+    /// error the lock and the old handles are kept; appends refuse until a reopen succeeds.
+    pub fn reopen(&mut self) -> Result<(), AssistantError> {
+        let lock = match self.lock.take() {
+            Some(lock) => lock,
+            None => lock_store_dir(&self.dir)?,
+        };
+        // flock belongs to the open file description, so the duplicate keeps the directory locked
+        // whichever of the two handles outlives the other.
+        let reopened = lock
+            .try_clone()
+            .map_err(AssistantError::from)
+            .and_then(|dup| Self::open_locked(&self.dir, self.cache_cap, dup));
+        match reopened {
+            Ok(fresh) => {
+                *self = fresh;
+                Ok(())
+            }
+            Err(error) => {
+                self.lock = Some(lock);
+                Err(error)
+            }
+        }
+    }
+
+    /// Refuses to touch the files without the directory lock. Only a failed reopen can leave a store
+    /// without it, and then the next reopen must succeed first.
+    fn ensure_locked(&self) -> Result<(), AssistantError> {
+        if self.lock.is_some() {
+            Ok(())
+        } else {
+            Err(AssistantError::Store(
+                "the history store is not locked; reopen it before writing".into(),
+            ))
+        }
+    }
+
+    /// Opens the files under `lock`, which must already hold the store directory lock.
+    fn open_locked(dir: &Path, cache_cap: usize, lock: File) -> Result<Self, AssistantError> {
+        // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
+        // appended through (arch-specific value: flamewm_api::safe_config::O_NOFOLLOW).
         let log_path = dir.join(HISTORY_FILE);
         let idx_path = dir.join(INDEX_FILE);
 
@@ -192,6 +252,7 @@ impl ChatStore {
             cache_bytes: 0,
             anchor: 0,
             session: read_session(dir),
+            lock: Some(lock),
         })
     }
 
@@ -226,8 +287,7 @@ impl ChatStore {
         turn: Option<&str>,
         state: MsgState,
     ) -> Result<u64, AssistantError> {
-        // O_NOFOLLOW: a symlink planted at either store name fails the open instead of being
-        // appended through (arch-specific value: flamewm_api::safe_config::O_NOFOLLOW).
+        self.ensure_locked()?;
         let seq = self.entries.len() as u64;
         let ts_ms = now_ms();
         let mut line = json!({
@@ -304,6 +364,7 @@ impl ChatStore {
 
     /// Deletes every message and the saved model choice. Durable on return.
     pub fn clear(&mut self) -> Result<(), AssistantError> {
+        self.ensure_locked()?;
         // The session reset goes first: it is the step that can fail with nothing touched yet. Had the
         // files been truncated before it, a failed reset would leave the in-memory window pointing at
         // offsets that no longer exist, and the next append would corrupt the index.
@@ -382,10 +443,14 @@ fn scan(path: &Path) -> Result<Vec<Entry>, AssistantError> {
             break;
         }
         let seq = entries.len() as u64;
+        // A line the index cannot describe ends the valid prefix, as a corrupt one does.
+        let Ok(len) = u32::try_from(n) else {
+            break;
+        };
         match parse_line(&line[..n - 1], seq) {
             Ok(message) => entries.push(Entry {
                 offset,
-                len: n as u32,
+                len,
                 ts_ms: message.ts_ms,
             }),
             Err(_) => break,
@@ -516,7 +581,33 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AssistantErr
     Ok(())
 }
 
-#[must_use]
+/// Takes the exclusive lock on the store directory's lock file. Waits up to [`LOCK_WAIT`] for another
+/// open store on the directory to close, then fails: a caller that holds a UI thread or a store mutex
+/// must never wait without end. `O_NOFOLLOW`: a symlink planted at the lock name fails the open.
+fn lock_store_dir(dir: &Path) -> Result<File, AssistantError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
+        .open(dir.join(LOCK_FILE))?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(LOCK_POLL);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(AssistantError::Store(
+                    "the chat history is in use by another assistant window".into(),
+                ));
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -716,7 +807,17 @@ mod tests {
         let store = ChatStore::open(&dir).unwrap();
         assert_eq!(store.session().model.as_deref(), Some("flash"));
         assert_eq!(store.session().provider.as_deref(), Some("ark"));
-        assert!(!dir.join("state.tmp").exists());
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            })
+            .count();
+        assert_eq!(leftovers, 0, "an atomic write leaves no temp file behind");
+        // The directory lock is held while this store lives, so it must go before the next open.
+        drop(store);
         // A legacy state file with retired Hermes keys still loads its model.
         std::fs::write(
             dir.join("state.json"),
@@ -726,6 +827,57 @@ mod tests {
         let legacy = ChatStore::open(&dir).unwrap();
         assert_eq!(legacy.session().model.as_deref(), Some("pro"));
         assert_eq!(legacy.session().provider, None);
+    }
+
+    /// A second handle on the lock file. `flock` conflicts across open file descriptions, so this
+    /// probe sees the lock even though it is taken from the same process.
+    fn lock_probe(dir: &Path) -> File {
+        OpenOptions::new()
+            .write(true)
+            .open(dir.join(LOCK_FILE))
+            .unwrap()
+    }
+
+    #[test]
+    fn directory_lock_is_held_until_the_store_drops() {
+        let dir = test_dir("store-dir-lock");
+        let store = ChatStore::open(&dir).unwrap();
+        let probe = lock_probe(&dir);
+        assert!(probe.try_lock().is_err());
+        drop(store);
+        assert!(probe.try_lock().is_ok());
+    }
+
+    #[test]
+    fn open_gives_up_after_the_bounded_wait_while_another_store_holds_the_lock() {
+        let dir = test_dir("store-lock-wait");
+        let _held = ChatStore::open(&dir).unwrap();
+        let started = Instant::now();
+        assert!(ChatStore::open(&dir).is_err());
+        assert!(started.elapsed() >= LOCK_WAIT);
+    }
+
+    #[test]
+    fn reopen_keeps_the_directory_lock_and_the_messages() {
+        let dir = test_dir("store-reopen-lock");
+        let mut store = ChatStore::open(&dir).unwrap();
+        store
+            .append(Role::User, "a", None, None, MsgState::Complete)
+            .unwrap();
+        store.reopen().unwrap();
+        assert_eq!(texts(&store.tail(10).unwrap()), vec!["a"]);
+        let seq = store
+            .append(Role::User, "b", None, None, MsgState::Complete)
+            .unwrap();
+        assert_eq!(seq, 1);
+        let probe = lock_probe(&dir);
+        assert!(probe.try_lock().is_err());
+        drop(store);
+        // The probe's own lock would make the reopen below wait forever, so release it first.
+        assert!(probe.try_lock().is_ok());
+        drop(probe);
+        let mut store = ChatStore::open(&dir).unwrap();
+        assert_eq!(texts(&store.tail(10).unwrap()), vec!["a", "b"]);
     }
 
     #[test]

@@ -174,13 +174,21 @@ pub fn shortcut_dict(snapshot: &ShortcutSnapshot) -> WireDict {
     out
 }
 
-/// Appends `text` with tab and newline (the record separators) replaced by a space. Same bytes as
-/// `text.replace(['\t', '\n'], " ")`, without the intermediate `String`.
+/// Free text for a D-Bus string argument. libdbus-rs appends a `&str` as a C string, so the bytes
+/// after an interior NUL are dropped without an error: a title `"Mail\0x"` would reach the client
+/// as `"Mail"`. NUL becomes `?`, the same placeholder the D-Bus error text uses.
+pub(crate) fn wire_text(text: &str) -> String {
+    text.replace('\0', "?")
+}
+
+/// Appends `text` with tab and newline (the record separators) replaced by a space, and NUL
+/// replaced by `?` (see [`wire_text`]: a NUL would cut the whole record blob on the wire).
 fn push_record_text(out: &mut String, text: &str) {
-    out.extend(
-        text.chars()
-            .map(|ch| if matches!(ch, '\t' | '\n') { ' ' } else { ch }),
-    );
+    out.extend(text.chars().map(|ch| match ch {
+        '\t' | '\n' => ' ',
+        '\0' => '?',
+        other => other,
+    }));
 }
 
 /// Appends a Bluetooth boolean flag as the digit `1` or `0`, the same text as `u8::from(flag)`.
@@ -272,6 +280,15 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
                 .collect(),
         ),
     );
+    // Present only while a captive portal is reported. The URL key is always written with it, empty
+    // when no safe URL exists.
+    if let Some(url) = &snapshot.network.captive_portal {
+        out.insert("captivePortal".to_owned(), WireValue::Bool(true));
+        out.insert(
+            "captivePortalUrl".to_owned(),
+            WireValue::String(url.clone()),
+        );
+    }
     out.insert(
         "hasPendingNetworkSecret".to_owned(),
         WireValue::Bool(snapshot.network.pending_secret.is_some()),
@@ -410,7 +427,8 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
         WireValue::Bool(snapshot.bluetooth.discovering),
     );
     // Both lists are written in one pass into two buffers: no per-record `String`, no per-field
-    // `replace` copy, no `join`. Path and address are written as stored; the rest is sanitised.
+    // `replace` copy, no `join`. Every text field goes through `push_record_text`: a tab, newline
+    // or NUL in any of them would break the record or cut the blob on the wire.
     let mut device_records = String::new();
     let mut device_icons = String::new();
     for (index, device) in snapshot.bluetooth.devices.iter().enumerate() {
@@ -418,9 +436,9 @@ pub fn system_dict(snapshot: &SystemSnapshot) -> WireDict {
             device_records.push('\n');
             device_icons.push('\n');
         }
-        device_records.push_str(&device.path);
+        push_record_text(&mut device_records, &device.path);
         device_records.push('\t');
-        device_records.push_str(&device.address);
+        push_record_text(&mut device_records, &device.address);
         device_records.push('\t');
         push_record_text(&mut device_records, &device.name);
         device_records.push('\t');
@@ -675,10 +693,10 @@ pub(crate) fn window_wire_value(window: &WindowSnapshot) -> WireValue {
     WireValue::Dict(dict_of([
         ("windowId", WireValue::U64(window.reference.id)),
         ("generation", WireValue::U64(window.reference.generation)),
-        ("title", WireValue::String(window.title.clone())),
+        ("title", WireValue::String(wire_text(&window.title))),
         (
             "appId",
-            WireValue::String(window.app_id.as_str().to_owned()),
+            WireValue::String(wire_text(window.app_id.as_str())),
         ),
         ("outerX", WireValue::I32(window.outer_geometry.x)),
         ("outerY", WireValue::I32(window.outer_geometry.y)),

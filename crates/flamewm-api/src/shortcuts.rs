@@ -65,6 +65,9 @@ pub const ACTION_TILE_RESIZE_LEFT: &str = "TileResizeLeft";
 pub const ACTION_TILE_RESIZE_RIGHT: &str = "TileResizeRight";
 pub const ACTION_TILE_RESIZE_UP: &str = "TileResizeUp";
 pub const ACTION_TILE_RESIZE_DOWN: &str = "TileResizeDown";
+/// Arranges the eligible windows of the focused workspace and output with the workspace layout,
+/// `Super+Shift+T`. Windows float until this runs.
+pub const ACTION_TILE_WORKSPACE: &str = "TileWorkspace";
 /// Keyboard move (`Alt+F7`) and resize (`Alt+F8`) grabs, xfwm4-style: arrows, Return commits, Escape cancels.
 pub const ACTION_KEYBOARD_MOVE: &str = "KeyboardMove";
 pub const ACTION_KEYBOARD_RESIZE: &str = "KeyboardResize";

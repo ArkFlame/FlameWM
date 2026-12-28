@@ -16,12 +16,7 @@ impl ShellLoop {
         _runtime: &mut SurfaceRuntime,
         slot: usize,
     ) -> Result<(), UiBackendError> {
-        let target = self
-            .task_press_target
-            .take()
-            .filter(|(pressed_slot, _)| *pressed_slot == slot)
-            .map(|(_, target)| target);
-        let Some(target) = target else {
+        let Some(target) = self.take_task_press(slot) else {
             return Ok(());
         };
         let Some(requests) = self.shell.task_click_requests_for_target(&target) else {
@@ -43,6 +38,31 @@ impl ShellLoop {
             self.submit(request);
         }
         Ok(())
+    }
+
+    /// Middle release inside a task slot: a new instance of that task's application.
+    pub(crate) fn middle_click_task_slot(
+        &mut self,
+        _runtime: &mut SurfaceRuntime,
+        slot: usize,
+    ) -> Result<(), UiBackendError> {
+        let Some(target) = self.take_task_press(slot) else {
+            return Ok(());
+        };
+        let Some(requests) = self.shell.task_middle_click_requests_for_target(&target) else {
+            return Ok(());
+        };
+        for request in requests {
+            self.submit(request);
+        }
+        Ok(())
+    }
+
+    fn take_task_press(&mut self, slot: usize) -> Option<flamewm_shell::runtime::TaskSlotTarget> {
+        self.task_press_target
+            .take()
+            .filter(|(pressed_slot, _)| *pressed_slot == slot)
+            .map(|(_, target)| target)
     }
 
     pub(crate) fn capture_task_target_for_output(

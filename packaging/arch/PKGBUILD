@@ -33,6 +33,8 @@ depends=(
   'xclip'
   'xkeyboard-config'
   'xorg-xwayland'
+  'greetd'
+  'pipewire'
 )
 makedepends=('cargo' 'git' 'pkgconf')
 # makepkg's default CFLAGS carry -flto=auto: the C objects of zstd-sys then become GCC LTO bitcode that
@@ -52,6 +54,9 @@ optdepends=(
   'wayland: nested Wayland host backend'
   'systemd: systemd-logind seat access for the Wayland DRM session'
   'elogind: logind seat access for the Wayland DRM session on non-systemd systems'
+  'sddm: display manager that lists the FlameWM sessions'
+  'rtkit: realtime scheduling requests from the compositor and audio threads'
+  'ttf-liberation: Liberation fonts for the UI font fallback list'
   'xorg-server: X server for the X11 session when no display manager supplies one'
   'xorg-xinit: startx and xinit launch of the X11 session'
   'libnotify: Explorer notifications'

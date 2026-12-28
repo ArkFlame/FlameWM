@@ -1,0 +1,52 @@
+#!/bin/sh
+# Summarises XWayland startup in flamewm session logs: stall count, ready count and spawn-to-ready delta.
+# Usage: check-xwayland-startup-logs [log-dir]     default log-dir: $HOME/.cache/flamewm
+#        check-xwayland-startup-logs --gdb-recipe  print the gdb capture for a frozen XWayland
+# Exit 1 when a log has `FLAMEWM-STALL frozen phase=xwayland`. Exit 2 when no session logs exist.
+# A delta over 1000 ms is marked SLOW but does not fail: the 1 s target is a gate for the W2-X2 review.
+# Delta = `XWayland ready at t=` minus the in-process `detail=spawned t=` (both since process start).
+set -eu
+
+if [ "${1:-}" = "--gdb-recipe" ]; then
+	cat <<'EOF'
+# Run while the log shows FLAMEWM-STALL frozen phase=xwayland (the compositor is blocked, XWayland waits on it).
+pid=$(pgrep -n Xwayland)
+out="$HOME/.cache/flamewm/xwayland-freeze-$pid.txt"
+gdb -p "$pid" -batch -ex 'thread apply all bt' >"$out" 2>&1
+# Read $out: the blocked XWayland thread and its call show whether it waits on the WM socket (X reply) or on Wayland.
+EOF
+	exit 0
+fi
+
+dir=${1:-$HOME/.cache/flamewm}
+logs=$(find "$dir" -maxdepth 1 -name 'wayland-session*.log' -type f 2>/dev/null | sort)
+if [ -z "$logs" ]; then
+	echo "check-xwayland-startup-logs: no wayland-session*.log in $dir" >&2
+	exit 2
+fi
+
+stalled=0
+for log in $logs; do
+	awk '
+		/FLAMEWM-STALL frozen phase=xwayland/ { stalls++ }
+		/XWayland ready on DISPLAY/ { ready++ }
+		/stage=xwayland status=ok code=5 detail=spawned/ {
+			if (match($0, /t=[0-9]+ms/)) spawn = substr($0, RSTART + 2, RLENGTH - 4)
+		}
+		/XWayland ready at t=/ {
+			if (match($0, /at t=[0-9]+ms/)) rdy = substr($0, RSTART + 5, RLENGTH - 7)
+		}
+		END {
+			delta = (spawn != "" && rdy != "") ? rdy - spawn : "n/a"
+			mark = (delta != "n/a" && delta > 1000) ? " SLOW" : ""
+			printf "%s stalls=%d ready=%d spawn_ms=%s ready_ms=%s delta_ms=%s%s\n", FILENAME, stalls + 0, ready + 0, spawn, rdy, delta, mark
+			exit (stalls > 0)
+		}
+	' "$log" || stalled=1
+done
+
+if [ "$stalled" -ne 0 ]; then
+	echo "check-xwayland-startup-logs: FAIL (FLAMEWM-STALL frozen phase=xwayland found)" >&2
+	exit 1
+fi
+echo "check-xwayland-startup-logs: PASS (no xwayland stall in $(echo "$logs" | wc -l) log(s))"

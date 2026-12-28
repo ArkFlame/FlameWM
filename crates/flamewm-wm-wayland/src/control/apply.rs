@@ -95,36 +95,15 @@ pub(super) fn apply_command(state: &mut State, command: Command) {
             state.apply_geometry(id);
             state.refocus();
         }
-        // Stops the loop; the session wrapper reaps the compositor and tears the session down.
-        // The marker tells the wrapper this is a requested logout, not a crash, so it exits
-        // without the recovery dialog even if teardown ends with a non-zero status. Launched apps
-        // are stopped first, while the compositor still answers; only this deliberate path does it.
+        // Logout asks every application window to close first; the exit commits (marker, app stop,
+        // loop end) only once they are gone, or the user cancels it. See `exit`.
         Command::Logout => {
-            super::session::record_intentional_logout();
-            stop_apps_then_loop(state.loop_signal.clone());
+            super::exit::begin(state, flamewm_applications::session_exit::ExitAction::Logout);
         }
+        Command::PowerAction(verb) => super::exit::begin(
+            state,
+            flamewm_applications::session_exit::ExitAction::Power(verb),
+        ),
     }
     state.request_redraw();
-}
-
-/// Stops launched apps off the compositor thread, then ends the loop. The loop keeps serving
-/// Wayland and `XWayland` meanwhile, so apps can exit at once and the watchdog stays fed. A second
-/// request while one runs is ignored.
-fn stop_apps_then_loop(signal: smithay::reexports::calloop::LoopSignal) {
-    static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STOPPING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    let done = signal.clone();
-    let worker = std::thread::Builder::new()
-        .name("flamewm-logout".into())
-        .spawn(move || {
-            flamewm_applications::session_teardown::stop_launched_apps();
-            done.stop();
-            done.wakeup();
-        });
-    if let Err(error) = worker {
-        flamewm_api::diag_eprintln!("flamewm-wayland: logout worker failed: {error}");
-        signal.stop();
-    }
 }

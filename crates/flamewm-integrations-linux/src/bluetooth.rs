@@ -21,6 +21,7 @@ use flamewm_api::{FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
 
 use crate::bluetooth_power::{self, PowerIntent, StartupPowerRestore};
+use crate::desktop_notice;
 use crate::mpris::retry_delay;
 use crate::sender_pin::name_owner_change;
 
@@ -1020,6 +1021,76 @@ fn is_reply(message: &Message) -> bool {
     )
 }
 
+/// Most device writes remembered while their replies are outstanding. The oldest is dropped first,
+/// so a bus that never replies cannot grow the list.
+const PENDING_DEVICE_OPS_MAX: usize = 16;
+
+/// A device write sent to `BlueZ`, waiting for its reply so a failure can name the device.
+#[derive(Debug, PartialEq, Eq)]
+struct PendingDeviceOp {
+    serial: u32,
+    op: DeviceOp,
+    /// What the user knows the device by: alias, then name, then the address.
+    device: String,
+}
+
+/// Device writes whose replies have not arrived, oldest first.
+#[derive(Debug, Default)]
+struct PendingDeviceOps(Vec<PendingDeviceOp>);
+
+impl PendingDeviceOps {
+    fn remember(&mut self, serial: u32, op: DeviceOp, device: String) {
+        if self.0.len() >= PENDING_DEVICE_OPS_MAX {
+            self.0.remove(0);
+        }
+        self.0.push(PendingDeviceOp { serial, op, device });
+    }
+
+    /// Removes and returns the write `serial` answers, if this facade still tracks it.
+    fn take(&mut self, serial: u32) -> Option<PendingDeviceOp> {
+        let index = self.0.iter().position(|pending| pending.serial == serial)?;
+        Some(self.0.remove(index))
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Notice title for a failed device write, for example "Could not connect to Speaker".
+fn device_failure_summary(op: DeviceOp, device: &str) -> String {
+    let verb = match op {
+        DeviceOp::Pair => "pair with",
+        DeviceOp::Connect => "connect to",
+        DeviceOp::Disconnect => "disconnect from",
+        DeviceOp::SetTrusted(true) => "trust",
+        DeviceOp::SetTrusted(false) => "untrust",
+        DeviceOp::Remove => "remove",
+    };
+    format!("Could not {verb} {device}")
+}
+
+/// The name the user knows the device by, falling back to the address when it is not cached.
+fn device_label(state: &BluetoothState, address: &str) -> String {
+    state
+        .devices
+        .iter()
+        .find(|(path, _)| address_from_path(path).eq_ignore_ascii_case(address))
+        .and_then(|(_, entry)| entry.alias.as_deref().or(entry.name.as_deref()))
+        .unwrap_or(address)
+        .to_owned()
+}
+
+/// Shows the failed write as a desktop notice, with the `BlueZ` error text as the body.
+fn notify_device_failure(failed: &PendingDeviceOp, message: &Message) {
+    let detail = message.get1::<&str>().unwrap_or("no detail");
+    desktop_notice::send_detached(
+        "bluetooth",
+        &device_failure_summary(failed.op, &failed.device),
+        detail,
+    );
+}
+
 /// Live system-bus connection plus its reconnect backoff. Interior-mutable because `on_ready`
 /// takes `&self` (the Wayland control shares the facade through a `RefCell`): a dead bus must be
 /// dropped from the drain path so the watch stops reporting its permanently readable fd.
@@ -1050,6 +1121,8 @@ pub struct BluetoothDeviceControl {
     user_power_toggled: Cell<bool>,
     /// A user power choice made before the adapter was first seen; applied on first observation.
     pending_power: Cell<Option<bool>>,
+    /// Device writes whose replies are outstanding; an error reply names its device in a notice.
+    pending_device_ops: RefCell<PendingDeviceOps>,
 }
 
 impl BluetoothDeviceControl {
@@ -1074,6 +1147,7 @@ impl BluetoothDeviceControl {
             power_restore: RefCell::new(StartupPowerRestore::default()),
             user_power_toggled: Cell::new(false),
             pending_power: Cell::new(None),
+            pending_device_ops: RefCell::new(PendingDeviceOps::default()),
         };
         if let Err(error) = control.subscribe() {
             eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
@@ -1082,7 +1156,9 @@ impl BluetoothDeviceControl {
     }
 
     /// Reconnects when the armed retry is due and the bus is still absent. Returns `true` only when
-    /// this call established a connection, so the caller re-registers the reactor watch on the new fd.
+    /// this call left a connection with its subscription sent. Both backends compare the watch
+    /// identity every turn, so the caller re-registers the new fd whatever this returns. A failed
+    /// attempt re-arms the backoff from `now`, the clock the caller reads, so each interval runs once.
     pub fn retry_if_due(&mut self, now: Instant) -> bool {
         let mut link = self.link.borrow_mut();
         let due = link.pump.is_none() && link.retry_at.is_some_and(|at| now >= at);
@@ -1090,18 +1166,25 @@ impl BluetoothDeviceControl {
             return false;
         }
         link.retry_at = None;
-        if let Ok(pump) = BusPump::connect(BusKind::System) {
-            link.pump = Some(pump);
-            link.failures = 0;
-            drop(link);
-            if let Err(error) = self.subscribe() {
-                eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
+        match BusPump::connect(BusKind::System) {
+            Ok(pump) => {
+                link.pump = Some(pump);
+                link.failures = 0;
+                drop(link);
+                if let Err(error) = self.subscribe() {
+                    eprintln!("flamewm-integrations-linux: bluetooth subscribe failed: {error}");
+                    // A bus that accepts the connection but refuses the subscription is dropped and
+                    // backed off like any lost bus; otherwise it would stay connected and mute.
+                    self.lose_bus();
+                    return false;
+                }
+                true
             }
-            true
-        } else {
-            link.failures = link.failures.saturating_add(1);
-            link.retry_at = Some(Instant::now() + retry_delay(link.failures));
-            false
+            Err(_) => {
+                link.failures = link.failures.saturating_add(1);
+                link.retry_at = Some(now + retry_delay(link.failures));
+                false
+            }
         }
     }
 
@@ -1115,16 +1198,25 @@ impl BluetoothDeviceControl {
             link.retry_at = Some(Instant::now() + retry_delay(link.failures));
         }
         self.state.borrow_mut().mark_unavailable();
+        // No reply can arrive on a dead bus, so the writes still waiting are abandoned.
+        self.pending_device_ops.borrow_mut().clear();
+    }
+
+    /// Instant of the next reconnect attempt; `None` while the bus is connected. The wake lists arm
+    /// this deadline, so a bus that returns is picked up without polling.
+    #[must_use]
+    pub fn next_reconnect_at(&self) -> Option<Instant> {
+        let link = self.link.borrow();
+        if link.pump.is_some() {
+            return None;
+        }
+        link.retry_at
     }
 
     /// Time until the next reconnect attempt; `None` while the bus is connected.
     #[must_use]
     pub fn next_retry_in(&self, now: Instant) -> Option<Duration> {
-        let link = self.link.borrow();
-        if link.pump.is_some() {
-            return None;
-        }
-        link.retry_at.map(|at| at.saturating_duration_since(now))
+        self.next_reconnect_at().map(|at| at.saturating_duration_since(now))
     }
 
     /// The instant the in-flight `GetManagedObjects` expires, or `None` when none is in flight. A lost
@@ -1243,6 +1335,9 @@ impl BluetoothDeviceControl {
                 if let Some(line) = reply_log_line(message) {
                     eprintln!("flamewm-integrations-linux: {line}");
                 }
+                if let Some(failed) = self.settle_device_op(message) {
+                    notify_device_failure(&failed, message);
+                }
                 let consumed = match self.state.borrow_mut().absorb(message) {
                     Ok(consumed) => consumed,
                     Err(error) => {
@@ -1325,6 +1420,14 @@ impl BluetoothDeviceControl {
         pump.send(device_op_message(op, adapter, address)?)
     }
 
+    /// Forgets the device write that `reply` answers. Returns it only when the reply is an error,
+    /// so the caller can name the device; a successful reply just retires the entry.
+    fn settle_device_op(&self, reply: &Message) -> Option<PendingDeviceOp> {
+        let serial = reply.get_reply_serial()?;
+        let settled = self.pending_device_ops.borrow_mut().take(serial)?;
+        (reply.msg_type() == MessageType::Error).then_some(settled)
+    }
+
     /// Shared `SystemAction::BluetoothDevice` seam for every compositor backend.
     pub fn perform_action(
         &self,
@@ -1352,9 +1455,14 @@ impl BluetoothDeviceControl {
                 })
                 .to_owned()
         };
+        let device = device_label(&state, &action.address);
         drop(state);
-        self.request(action.op, &adapter, &action.address)
-            .map(|_| ())
+        let serial = self.request(action.op, &adapter, &action.address)?;
+        // The reply is handled on this thread by `on_ready`, so the entry is in place before it.
+        self.pending_device_ops
+            .borrow_mut()
+            .remember(serial, action.op, device);
+        Ok(())
     }
 
     /// Whether the selected adapter is discovering, as last reported by `BlueZ`
@@ -1495,6 +1603,44 @@ mod tests {
             .map(|(key, value)| (strs(key), MessageItem::Variant(Box::new(value))))
             .collect();
         MessageItem::new_dict(items).expect("a{sv}")
+    }
+
+    #[test]
+    fn device_failure_summary_names_the_action_and_the_device() {
+        assert_eq!(
+            device_failure_summary(DeviceOp::Connect, "Speaker"),
+            "Could not connect to Speaker"
+        );
+        assert_eq!(
+            device_failure_summary(DeviceOp::Pair, "Keyboard"),
+            "Could not pair with Keyboard"
+        );
+        assert_eq!(
+            device_failure_summary(DeviceOp::SetTrusted(false), "Mouse"),
+            "Could not untrust Mouse"
+        );
+    }
+
+    #[test]
+    fn pending_device_ops_settle_only_their_serial_and_stay_bounded() {
+        let mut pending = PendingDeviceOps::default();
+        pending.remember(7, DeviceOp::Connect, "Speaker".to_owned());
+        assert_eq!(pending.take(8), None);
+        assert_eq!(
+            pending.take(7).map(|op| op.device),
+            Some("Speaker".to_owned())
+        );
+        assert_eq!(pending.take(7), None, "a reply settles its write once");
+
+        for serial in 0..(PENDING_DEVICE_OPS_MAX as u32 + 4) {
+            pending.remember(serial, DeviceOp::Pair, format!("dev{serial}"));
+        }
+        assert_eq!(pending.0.len(), PENDING_DEVICE_OPS_MAX);
+        assert_eq!(pending.take(0), None, "the oldest write was dropped");
+        assert!(pending.take(4).is_some());
+
+        pending.clear();
+        assert!(pending.0.is_empty());
     }
 
     #[test]
@@ -1989,6 +2135,7 @@ mod tests {
             power_restore: RefCell::new(StartupPowerRestore::default()),
             user_power_toggled: Cell::new(false),
             pending_power: Cell::new(None),
+            pending_device_ops: RefCell::new(PendingDeviceOps::default()),
         };
         assert!(!control.snapshot().blocked);
 
@@ -2038,6 +2185,7 @@ mod tests {
             power_restore: RefCell::new(StartupPowerRestore::default()),
             user_power_toggled: Cell::new(false),
             pending_power: Cell::new(None),
+            pending_device_ops: RefCell::new(PendingDeviceOps::default()),
         };
         {
             let mut state = control.state.borrow_mut();
@@ -2076,6 +2224,7 @@ mod tests {
             power_restore: RefCell::new(StartupPowerRestore::default()),
             user_power_toggled: Cell::new(false),
             pending_power: Cell::new(None),
+            pending_device_ops: RefCell::new(PendingDeviceOps::default()),
         };
         assert!(
             control
@@ -2101,6 +2250,7 @@ mod tests {
             power_restore: RefCell::new(StartupPowerRestore::default()),
             user_power_toggled: Cell::new(false),
             pending_power: Cell::new(None),
+            pending_device_ops: RefCell::new(PendingDeviceOps::default()),
         };
         let action = flamewm_api::system::BluetoothDeviceAction::new(DeviceOp::Pair, MAC)
             .expect("valid address");
@@ -2122,6 +2272,7 @@ mod tests {
             power_restore: RefCell::new(StartupPowerRestore::default()),
             user_power_toggled: Cell::new(false),
             pending_power: Cell::new(None),
+            pending_device_ops: RefCell::new(PendingDeviceOps::default()),
         }
     }
 
@@ -2211,7 +2362,22 @@ mod tests {
                 "one failed connect doubles the wait"
             );
             assert!(control.next_retry_in(later).is_some(), "still armed");
+            assert_eq!(
+                control.next_reconnect_at(),
+                Some(later + retry_delay(2)),
+                "re-armed from the caller's clock, not the wall clock"
+            );
         }
+    }
+
+    // OBSERVABLE: the reconnect deadline is exactly what the wake lists arm; a dropped bus exposes it.
+    // MUTATION: returning `None` from `next_reconnect_at` while absent leaves a dropped bus unwatched.
+    #[test]
+    fn absent_bus_exposes_its_reconnect_deadline_to_the_wake_lists() {
+        let control = absent_control_armed(retry_delay(1));
+        let armed = control.link.borrow().retry_at;
+        assert!(armed.is_some(), "armed while absent");
+        assert_eq!(control.next_reconnect_at(), armed);
     }
 
     #[test]

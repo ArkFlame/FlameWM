@@ -221,6 +221,9 @@ pub enum IconError {
         fallback_error: Box<RasterError>,
         candidate_error: Option<Box<RasterError>>,
     },
+    /// A queued low-priority job was pushed out of a full queue by a
+    /// higher-priority request before any worker ran it.
+    QueueDisplaced,
 }
 
 impl fmt::Display for IconError {
@@ -230,6 +233,9 @@ impl fmt::Display for IconError {
                 formatter,
                 "icon size must have non-zero physical dimensions (logical={logical}, physical={physical})"
             ),
+            Self::QueueDisplaced => {
+                write!(formatter, "icon job displaced by a higher-priority request before it ran")
+            }
             Self::FallbackUnavailable {
                 fallback,
                 fallback_error,

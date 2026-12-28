@@ -612,8 +612,11 @@ struct LogindWatchShared {
 impl LogindWatchShared {
     /// Reads the lock configuration once, at startup, exactly as the watch always did.
     fn from_env() -> Self {
-        let lock_on_sleep =
-            parse_lock_on_sleep(std::env::var("FLAMEWM_LOCK_ON_SLEEP").ok().as_deref());
+        // The Settings switch (`lockOnSleep`) or the per-launch env flag enables it; neither is on by default.
+        let env_flag = std::env::var("FLAMEWM_LOCK_ON_SLEEP").ok();
+        let lock_on_sleep = parse_lock_on_sleep(env_flag.as_deref())
+            || crate::control::startup_settings()
+                .is_some_and(|settings| settings.effective().lock_on_sleep);
         Self {
             sleep_quiesced: Rc::new(std::cell::Cell::new(false)),
             sleep_gen: Rc::new(std::cell::Cell::new(0_u64)),
@@ -863,7 +866,10 @@ fn dispatch_logind_bus(
                             locker_spawned_at = Some(now);
                         }
                         None if suppressed => locker_spawned_at = shared.lock_spawn_pending.get(),
-                        // Only reachable while a lock client already paints: nothing to request.
+                        // A lock client already holds the session: wait for its covered frame if it has not
+                        // reached the screen yet. A presented lock makes the hold zero-length.
+                        None if live => locker_spawned_at = Some(now),
+                        // Unreachable when a lock client is available: nothing to request.
                         None => flamewm_api::diag_eprintln!(
                             "flamewm-wayland: logind PrepareForSleep detail=lock_client_already_painting"
                         ),
@@ -872,7 +878,7 @@ fn dispatch_logind_bus(
                 let held = session_drm.borrow().session.holds_sleep_inhibitor();
                 if held {
                     let hold_for_locker = locker_spawned_at.filter(|at| {
-                        hold_inhibitor(*at, Instant::now(), state.lock_surface().is_some())
+                        hold_inhibitor(*at, Instant::now(), state.lock_frame_presented())
                     });
                     match hold_for_locker {
                         Some(spawned_at) => {
@@ -891,7 +897,7 @@ fn dispatch_logind_bus(
                                     if !sleep_generation_current(generation, gen_t.get()) {
                                         return smithay::reexports::calloop::timer::TimeoutAction::Drop;
                                     }
-                                    if hold_inhibitor(spawned_at, Instant::now(), state.lock_surface().is_some()) {
+                                    if hold_inhibitor(spawned_at, Instant::now(), state.lock_frame_presented()) {
                                         smithay::reexports::calloop::timer::TimeoutAction::ToDuration(SLEEP_LOCK_POLL)
                                     } else {
                                         finish_sleep_quiesce(&drm_t, &quiesced_t);
@@ -979,10 +985,12 @@ pub(super) fn spawn_suppressed(pending: Option<Instant>, now: Instant) -> bool {
 }
 
 /// Whether a suspend must keep waiting on the sleep inhibitor for a locker spawned at `spawned_at`:
-/// true while no lock surface is live and less than [`SLEEP_LOCK_HOLD`] has passed. Pure.
+/// true while its covered frame is not yet presented (see `State::lock_frame_presented`) and less than
+/// [`SLEEP_LOCK_HOLD`] has passed. The cap is the fail-open bound: logind suspends regardless after
+/// its own inhibit delay. Pure.
 #[must_use]
-pub(super) fn hold_inhibitor(spawned_at: Instant, now: Instant, surface_live: bool) -> bool {
-    !surface_live && now.saturating_duration_since(spawned_at) < SLEEP_LOCK_HOLD
+pub(super) fn hold_inhibitor(spawned_at: Instant, now: Instant, frame_presented: bool) -> bool {
+    !frame_presented && now.saturating_duration_since(spawned_at) < SLEEP_LOCK_HOLD
 }
 
 /// Whether a held-sleep timer armed at generation `armed` is still for the current sleep cycle. Pure.

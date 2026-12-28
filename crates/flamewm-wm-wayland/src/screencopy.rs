@@ -10,13 +10,18 @@
 //! offscreen path (`render::with_offscreen_pixels`) and hands the bytes to [`serve`].
 
 use std::cell::RefCell;
+#[cfg(test)]
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::io::{Seek, SeekFrom};
+#[cfg(test)]
 use std::os::fd::OwnedFd;
+#[cfg(test)]
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(test)]
 use flamewm_frame_source::{
     DamageRect, DmabufFrame, DmabufFrameSource, FrameFormat, LeaseError, SlotBook,
     validate_dmabuf_size,
@@ -60,7 +65,7 @@ pub struct PendingCopy {
 
 /// One output's export ring: the slot book plus the dmabuf published into each slot, with the
 /// inode of that buffer. Releases go by the lease token a frame carries, not by inode.
-#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+#[cfg(test)]
 struct OutputExport {
     book: SlotBook,
     slots: Vec<Option<(DmabufFrame, u64)>>,
@@ -74,7 +79,7 @@ struct OutputExport {
 /// re-published. A locked session publishes and serves nothing, and entering the lock drops the
 /// pre-lock frame. Consumers never receive the producer's own fd, so closing their copy cannot
 /// affect the ring.
-#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+#[cfg(test)]
 pub struct DmabufExport {
     /// One entry per (fourcc, modifier) the GPU can import, preferred first.
     pub formats: Vec<FrameFormat>,
@@ -84,7 +89,7 @@ pub struct DmabufExport {
     locked: bool,
 }
 
-#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+#[cfg(test)]
 impl DmabufExport {
     #[must_use]
     pub fn new(formats: Vec<FrameFormat>) -> Self {
@@ -241,6 +246,7 @@ impl DmabufExport {
     }
 }
 
+#[cfg(test)]
 impl DmabufFrameSource for DmabufExport {
     fn export_formats(&self) -> Vec<FrameFormat> {
         self.formats.clone()
@@ -273,7 +279,7 @@ impl DmabufFrameSource for DmabufExport {
 /// The size is read the way wlroots reads plane sizes: `lseek(fd, 0, SEEK_END)`. dma-buf fds answer
 /// that seek with the buffer size; `fstat` does not reliably report it. The seek runs on a dup,
 /// which shares the file offset; a dmabuf fd is never read or written, so that is harmless.
-#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+#[cfg(test)]
 fn fd_stat(fd: &OwnedFd) -> Option<(u64, u64)> {
     let mut file = std::fs::File::from(fd.try_clone().ok()?);
     let size = file.seek(SeekFrom::End(0)).ok()?;
@@ -283,13 +289,13 @@ fn fd_stat(fd: &OwnedFd) -> Option<(u64, u64)> {
 
 /// Per-output view of a [`DmabufExport`]: one output's ring as a [`DmabufFrameSource`], so a
 /// consumer bound to a single output (the screenshot portal) needs no knowledge of the others.
-#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+#[cfg(test)]
 pub struct OutputFrameSource<'a> {
     export: &'a mut DmabufExport,
     name: String,
 }
 
-#[allow(dead_code)] // Wired by the DRM hook in docs/fusion/hunks/dmabuf-export.md.
+#[cfg(test)]
 impl<'a> OutputFrameSource<'a> {
     pub fn new(export: &'a mut DmabufExport, name: &str) -> Self {
         Self {
@@ -299,6 +305,7 @@ impl<'a> OutputFrameSource<'a> {
     }
 }
 
+#[cfg(test)]
 impl DmabufFrameSource for OutputFrameSource<'_> {
     fn export_formats(&self) -> Vec<FrameFormat> {
         self.export.formats.clone()

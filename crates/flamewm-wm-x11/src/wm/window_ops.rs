@@ -1,4 +1,5 @@
 use super::*;
+use super::close_policy::{CloseDecision, decide_close};
 use crate::client::FrameMap;
 
 /// Why the frame's server-side mapped state changes. Every write to
@@ -159,9 +160,9 @@ impl<C: Connection> Wm<'_, C> {
         // indication policy (`focus_guard::active_request_may_focus`), so this
         // only follows an activation the WM accepted. Hover focus never
         // switches, and a sticky window is already visible everywhere.
-        // `switch_workspace` is the single authority for visibility, active
-        // window and publish; it restores the target desktop's remembered
-        // focus, which the rest of this function then overrides with `client`.
+        // `switch_workspace_focusing` is the single authority for visibility, active
+        // window and publish. It gives input to `client` directly, so the target
+        // desktop's remembered window never takes focus first.
         let switch_to = raise
             .then(|| {
                 self.clients.get(&client).and_then(|state| {
@@ -171,7 +172,9 @@ impl<C: Connection> Wm<'_, C> {
             })
             .flatten();
         if let Some(workspace) = switch_to {
-            self.switch_workspace(workspace)?;
+            // The switch runs this same raising path for `client` with the desktop already
+            // current, so nothing below is left to do.
+            return self.switch_workspace_focusing(workspace, Some(client));
         }
         let Some(state) = self.clients.get(&client) else {
             return Ok(());
@@ -289,16 +292,22 @@ impl<C: Connection> Wm<'_, C> {
         };
         match activation_plan(source, on_current) {
             ActivationPlan::Attention => self.update_demands_attention(client, |_| true),
-            ActivationPlan::Activate | ActivationPlan::ActivateHere if minimized => {
-                self.restore_minimized(client)
+            ActivationPlan::Activate | ActivationPlan::ActivateHere => {
+                // A honoured activation is how a single-instance hand-off ends: the running copy's
+                // window is raised and the launch that forwarded to it is satisfied.
+                flamewm_applications::launch_watch::note_honoured_activation();
+                if minimized {
+                    self.restore_minimized(client)
+                } else {
+                    self.focus(client)
+                }
             }
-            ActivationPlan::Activate | ActivationPlan::ActivateHere => self.focus(client),
         }
     }
 
     /// Sends a `WM_PROTOCOLS` message. ICCCM 4.1.7 and 4.2.8.1 want the server time of the event
     /// that caused it, so the newest one seen is used; `CurrentTime` only before any event arrived.
-    fn send_protocol(&self, client: Window, protocol: Atom) -> Result<(), ReplyError> {
+    pub(super) fn send_protocol(&self, client: Window, protocol: Atom) -> Result<(), ReplyError> {
         let time = self.focus_guard.last_server_time().unwrap_or(CURRENT_TIME);
         let event = ClientMessageEvent::new(
             32,
@@ -346,19 +355,36 @@ impl<C: Connection> Wm<'_, C> {
         Ok(protocols)
     }
 
-    /// Client close request from the keyboard, frame button or `_NET_CLOSE_WINDOW`. The afterimage
-    /// is captured first; the close request is sent right after and is never delayed by it.
+    /// Client close request from the keyboard, frame button or `_NET_CLOSE_WINDOW`. A responsive
+    /// client is asked to close, and its afterimage is captured first; the request is never delayed
+    /// by the capture. An unresponsive client is force-quit only by a second close inside the
+    /// confirmation window (see `close_policy`).
     pub(super) fn request_close(&mut self, client: Window) -> Result<(), ReplyError> {
-        // A second close for a client that missed its ping is the force-kill path.
-        if self.pings.is_unresponsive(client) {
-            self.pings.forget(client);
-            self.conn.kill_client(client)?;
-            return Ok(());
+        let now = std::time::Instant::now();
+        let decision = decide_close(
+            self.pings.is_unresponsive(client),
+            self.pings.force_armed_at(client),
+            now,
+        );
+        match decision {
+            CloseDecision::ForceKill => {
+                self.pings.forget(client);
+                self.conn.kill_client(client)?;
+                return Ok(());
+            }
+            CloseDecision::SendDelete => self.begin_close_overlay(client),
+            // A window that is not answering has no afterimage to start. The request is repeated,
+            // and a second press inside the window is the confirmation.
+            CloseDecision::ArmForce => self.pings.arm_force(client, now),
         }
-        self.begin_close_overlay(client);
         // One WM_PROTOCOLS read serves both the close and the ping decision.
         let protocols = self.read_protocols(client)?;
-        self.close_with_protocols(client, &protocols)?;
+        if decision == CloseDecision::SendDelete {
+            self.close_with_protocols(client, &protocols)?;
+        } else if protocols.contains(&self.atoms.wm_delete_window) {
+            // Never kill from the arming press: only the confirmed second press may.
+            self.send_protocol(client, self.atoms.wm_delete_window)?;
+        }
         if protocols.contains(&self.atoms.wm_delete_window)
             && protocols.contains(&self.atoms.net_wm_ping)
         {

@@ -19,6 +19,16 @@ const SCALE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// Bound on audio snapshots queued between drains. Each entry is a complete snapshot, so the
 /// newest supersedes the older ones; the cap keeps a stalled drain from growing the queue.
 const AUDIO_QUEUE_CAP: usize = 32;
+/// Reconnect backoff after the bus closes the compositor's connection: starts at the minimum,
+/// doubles on each failed attempt and stops at the cap.
+const BUS_RETRY_MIN_MS: u64 = 250;
+const BUS_RETRY_MAX_MS: u64 = 5_000;
+
+/// The delay after a failed reconnect attempt, given the delay that just failed.
+#[must_use]
+fn next_bus_backoff_ms(current_ms: u64) -> u64 {
+    current_ms.saturating_mul(2).clamp(BUS_RETRY_MIN_MS, BUS_RETRY_MAX_MS)
+}
 
 /// Output-scale parse shared with its worker. `done` keeps the newest finished parse with the
 /// settings stamp it read, so repeated checks of an unchanged file reuse it instead of re-parsing.
@@ -68,6 +78,48 @@ pub(super) fn status_wake(
     }
 }
 
+/// Identity of a bus watch: its fd, the events it waits for, and the connection generation.
+pub(super) type BusWatchKey = (i32, FdEvents, u64);
+
+/// Keeps one loop source on a bus watch. The source is swapped when the bus drops (its fd is released
+/// and the dormant stand-in takes over), when it reconnects (a reused fd number is told apart by the
+/// generation), or when its writability changes. `drain` runs on every readiness wake of that source.
+pub(super) fn refresh_bus_source(
+    state: &State,
+    slot: &std::cell::Cell<Option<(BusWatchKey, RegistrationToken)>>,
+    key: BusWatchKey,
+    drain: fn(&Service),
+    label: &str,
+) {
+    let registered = slot.get();
+    if registered.is_some_and(|(current, _)| current == key) {
+        return;
+    }
+    if let Some((_, token)) = registered {
+        state.loop_handle.remove(token);
+        slot.set(None);
+    }
+    let (fd, events, _) = key;
+    let interest = match (
+        events.contains(FdEvents::READABLE),
+        events.contains(FdEvents::WRITABLE),
+    ) {
+        (true, true) => Interest::BOTH,
+        (false, true) => Interest::WRITE,
+        _ => Interest::READ,
+    };
+    let source = Generic::new(flamewm_reactor::BorrowedRawFd(fd), interest, Mode::Level);
+    match state.loop_handle.insert_source(source, move |_, _, state| {
+        if let Some(service) = state.control.clone() {
+            drain(&service);
+        }
+        Ok(PostAction::Continue)
+    }) {
+        Ok(token) => slot.set(Some((key, token))),
+        Err(error) => flamewm_api::diag_eprintln!("flamewm-wayland: {label} failed: {error}"),
+    }
+}
+
 impl Service {
     /// Connects to the session bus, owns `com.arkflame.FlameWM1` and starts the platform host.
     pub fn connect(
@@ -79,10 +131,9 @@ impl Service {
             Some(publisher) => server.with_resource_status(publisher),
             None => server,
         };
-        let mirror = Rc::new(RefCell::new(build_mirror(state, 1, Vec::new())));
         let commands = Rc::new(RefCell::new(Vec::new()));
-        let catalog = match flamewm_applications::ApplicationCatalog::discover() {
-            Ok(catalog) => Some(catalog),
+        let discovered = match flamewm_applications::ApplicationCatalog::discover() {
+            Ok(catalog) => Some(Arc::new(catalog)),
             Err(error) => {
                 flamewm_api::diag_eprintln!(
                     "flamewm-wayland: application catalog unavailable: {error}"
@@ -90,6 +141,10 @@ impl Service {
                 None
             }
         };
+        // Window app ids canonicalise against the catalog the launcher pins from; an unavailable
+        // catalog leaves every id as its class, lowercased, as X11 does without a match.
+        let catalog = discovered.clone().unwrap_or_default();
+        let mirror = Rc::new(RefCell::new(build_mirror(state, &catalog, 1, Vec::new())));
         let engine = WaylandDesktop {
             mirror: Rc::clone(&mirror),
             commands: Rc::clone(&commands),
@@ -115,6 +170,10 @@ impl Service {
         let bluetooth = Rc::new(RefCell::new(
             BluetoothDeviceControl::connect().map_err(|error| format!("{error}"))?,
         ));
+        // `UPower` on the system bus, started as the X11 runtime starts it. Its battery and lid state
+        // join the sysfs battery through `merge_power`; an absent bus degrades inside the provider.
+        let mut power = PowerProvider::connect().map_err(|error| format!("{error}"))?;
+        power.start();
         let audio_updates = Arc::new(Mutex::new(Vec::new()));
         let audio_link = match smithay::reexports::calloop::ping::make_ping() {
             Ok((ping, source)) => {
@@ -148,9 +207,11 @@ impl Service {
                 None
             }
         };
-        let mut host = PlatformHost::new(engine, settings_path());
-        if let Some(catalog) = catalog {
-            let _ = host.replace_applications(catalog.all());
+        // Greeter mode (`--greeter`) starts no user settings work: the host keeps product defaults.
+        let mut host = PlatformHost::new(engine, settings_path())
+            .with_greeter_mode(crate::greeter::is_active());
+        if let Some(discovered) = &discovered {
+            let _ = host.replace_applications(discovered.all());
         }
         host.system_mut()
             .update_brightness(backlight.borrow_mut().snapshot());
@@ -222,6 +283,7 @@ impl Service {
             SystemAction::SetWifiEnabled(_)
             | SystemAction::ConnectKnown { .. }
             | SystemAction::ConnectWifi { .. }
+            | SystemAction::JoinHiddenWifi { .. }
             | SystemAction::SubmitNetworkSecret { .. }
             | SystemAction::CancelNetworkSecret { .. }
             | SystemAction::Disconnect
@@ -272,10 +334,23 @@ impl Service {
                 );
             }
         }
+        // Reconnect attempts run on a worker and wake the loop through this source. Without it a lost
+        // bus could never be re-adopted, so a failure here fails the service start instead.
+        let (bus_ping, bus_wake) = smithay::reexports::calloop::ping::make_ping()
+            .map_err(|error| format!("control bus wake unavailable: {error}"))?;
+        state
+            .loop_handle
+            .insert_source(bus_wake, |(), (), state| {
+                if let Some(service) = state.control.clone() {
+                    service.finish_bus_reconnect(state);
+                }
+            })
+            .map_err(|error| format!("control bus wake source not installed: {error}"))?;
         Ok(Self {
             server,
             host: RefCell::new(host),
             mirror,
+            catalog,
             commands,
             published: RefCell::new(Vec::new()),
             published_workspaces: RefCell::new(None),
@@ -283,12 +358,17 @@ impl Service {
             published_panels: RefCell::new(None),
             audio_updates,
             _audio_ping: audio_ping,
+            bus_ping,
+            bus_pending: RefCell::new(None),
             backlight,
             output_brightness_writes,
             network,
-            network_wake: std::cell::Cell::new(None),
+            expiry_wake: std::cell::Cell::new(None),
             bluetooth,
             bluetooth_published_revision: std::cell::Cell::new(None),
+            bluetooth_source: std::cell::Cell::new(None),
+            power: RefCell::new(power),
+            power_source: std::cell::Cell::new(None),
             power_sysfs: RefCell::new(flamewm_integrations_linux::SysfsPower::new(
                 flamewm_integrations_linux::power_sysfs::POWER_SUPPLY_ROOT,
             )),
@@ -311,6 +391,11 @@ impl Service {
             publish_pending: std::cell::Cell::new(false),
             mirror_generation: std::cell::Cell::new(0),
             published_windows_generation: std::cell::Cell::new(None),
+            windows_emitted_at: std::cell::Cell::new(None),
+            windows_held: std::cell::Cell::new(false),
+            system_emitted_at: std::cell::Cell::new(None),
+            system_held: std::cell::Cell::new(false),
+            windows_flush_armed: std::cell::Cell::new(false),
             published_workspaces_generation: std::cell::Cell::new(None),
             published_panels_key: std::cell::Cell::new(None),
             display_engine_revision: std::cell::Cell::new(None),
@@ -318,6 +403,9 @@ impl Service {
             published_display_revision: std::cell::Cell::new(None),
             clipboard_sent: std::cell::Cell::new(None),
             write_watch: std::cell::Cell::new(None),
+            bus_source: std::cell::Cell::new(None),
+            bus_retry: std::cell::Cell::new(None),
+            bus_backoff_ms: std::cell::Cell::new(BUS_RETRY_MIN_MS),
             settings_sync_key: std::cell::Cell::new(None),
             resource_settings_generation: std::cell::Cell::new(None),
             blue_light_config: std::cell::Cell::new(None),
@@ -340,6 +428,10 @@ impl Service {
             .get()
             .is_some_and(|last| now.duration_since(last) < SCALE_CHECK_INTERVAL)
         {
+            return;
+        }
+        // Greeter mode applies no saved output scales, so it never stats or parses the settings file.
+        if crate::greeter::is_active() {
             return;
         }
         self.scale_checked_at.set(Some(now));
@@ -501,6 +593,10 @@ impl Service {
         let mut applied_commands = false;
         let (mut busy, _capped) = drain_bus_passes(
             || {
+                // A closed connection has no traffic left; `bus_lost` below tears its source down.
+                if !self.server.is_connected() {
+                    return 0;
+                }
                 let visited = match self
                     .server
                     .on_ready(&mut *self.host.borrow_mut(), self.now_ms())
@@ -524,13 +620,23 @@ impl Service {
             BUS_TURN_BUDGET,
         );
         busy |= applied_commands;
+        if !self.server.is_connected() {
+            self.bus_lost(state);
+        }
         // Clipboard requests from this turn's bus traffic; applied on the compositor, never on the bus.
-        let clipboard = self.host.borrow_mut().take_clipboard_request();
-        if let Some(request) = clipboard {
+        // Each take is its own statement so the host borrow ends before the compositor applies it.
+        loop {
+            let clipboard = self.host.borrow_mut().take_clipboard_request();
+            let Some(request) = clipboard else {
+                break;
+            };
             busy = true;
             match request {
                 ClipboardRequest::Select(id) => {
                     state.select_clipboard_history(id);
+                }
+                ClipboardRequest::Remove(id) => {
+                    state.remove_clipboard_history(id);
                 }
                 ClipboardRequest::Clear => state.clear_clipboard_history(),
             }
@@ -551,7 +657,7 @@ impl Service {
             let desktop = crate::marquee::desktop_origin(state);
             let was_shown = state.desktop_marquee.is_visible();
             if crate::marquee::trace_on() {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm: marquee-trace compositor taken_us={} shown={} was_shown={}",
                     crate::marquee::wall_us(),
                     change.is_some(),
@@ -734,15 +840,25 @@ impl Service {
         if state.take_mirror_dirty() {
             self.sync(state);
         }
+        // Snapshots held back while the bus refused bytes go out once it accepts them again.
+        if let Err(error) = self.server.flush_held_publishes() {
+            flamewm_api::diag_eprintln!("flamewm-wayland: held snapshot publish failed: {error}");
+        }
         if self.publish_pending.replace(false) {
             self.publish_changes();
             // A software brightness key moves only system state: without this the overlay never
             // hears of it until unrelated bus traffic arrives. Unchanged state returns early.
             self.publish_system();
         }
-        // Any dispatch can queue a NetworkManager request (bus command, keybinding, reply), and a lost
-        // reply sends no event, so the expiry timer is re-armed after every dispatch. Cheap when unchanged.
-        self.arm_network_wake(state);
+        // A windows change held back by the send interval needs a timer at the interval end: an idle
+        // loop has no other wake. Cheap when nothing is held.
+        self.arm_windows_flush(state);
+        // Any dispatch can queue a NetworkManager or Bluetooth object-list request (bus command,
+        // keybinding, reply), and a lost reply sends no event, so the expiry timer is re-armed after
+        // every dispatch. Cheap when unchanged.
+        self.arm_expiry_wake(state);
+        self.refresh_bluetooth_source(state);
+        self.refresh_power_source(state);
         self.sync_resource_status();
         self.focus_new_popup(state);
         if std::mem::take(&mut state.shell_dismiss_pending)
@@ -772,6 +888,129 @@ impl Service {
         let snapshot = host.settings_snapshot();
         self.resource_settings_generation.set(Some(generation));
         Some(snapshot)
+    }
+
+    /// Registers the bus fd with the loop for the current connection. The source is stamped with the
+    /// pump generation, and its callback drops itself once a newer registration has replaced it.
+    pub(super) fn arm_bus_source(&self, state: &mut State) -> Result<(), Box<dyn Error>> {
+        let watch = self.server.watch();
+        let generation = watch.generation;
+        let source = Generic::new(
+            flamewm_reactor::BorrowedRawFd(watch.fd),
+            Interest::READ,
+            Mode::Level,
+        );
+        let token = state.loop_handle.insert_source(source, move |_, _, state| {
+            if let Some(service) = state.control.clone() {
+                if !service.bus_source_is(generation) {
+                    return Ok(PostAction::Remove);
+                }
+                service.turn(state);
+            }
+            Ok(PostAction::Continue)
+        })?;
+        self.bus_source.set(Some((token, generation)));
+        Ok(())
+    }
+
+    /// Whether `generation` is the bus source currently registered with the loop.
+    fn bus_source_is(&self, generation: u64) -> bool {
+        self.bus_source
+            .get()
+            .is_some_and(|(_, current)| current == generation)
+    }
+
+    /// The bus closed our connection. Its fd is released and its number may be reused, so the source
+    /// is removed at once and a reconnect is scheduled, unless one already is pending.
+    fn bus_lost(&self, state: &mut State) {
+        if let Some((token, _)) = self.bus_source.take() {
+            state.loop_handle.remove(token);
+        }
+        if self.bus_retry.get().is_none() {
+            self.schedule_bus_retry(state);
+        }
+    }
+
+    /// Arms the reconnect timer with the current backoff, then doubles the backoff for the next try.
+    fn schedule_bus_retry(&self, state: &mut State) {
+        let delay_ms = self.bus_backoff_ms.get();
+        self.bus_backoff_ms.set(next_bus_backoff_ms(delay_ms));
+        let timer = Timer::from_duration(Duration::from_millis(delay_ms));
+        match state.loop_handle.insert_source(timer, |_, _, state| {
+            if let Some(service) = state.control.clone() {
+                service.bus_retry.set(None);
+                service.reconnect_bus(state);
+            }
+            TimeoutAction::Drop
+        }) {
+            Ok(token) => self.bus_retry.set(Some(token)),
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-wayland: bus reconnect timer failed: {error}")
+            }
+        }
+    }
+
+    /// Starts one reconnect attempt on a worker thread, so the socket open (which libdbus bounds
+    /// only by its own ~25 s default) never holds the compositor loop. The worker wakes the loop when
+    /// it finishes and `finish_bus_reconnect` adopts the result. At most one attempt is in flight.
+    fn reconnect_bus(&self, state: &mut State) {
+        if self.bus_pending.borrow().is_some() {
+            return;
+        }
+        let wake = self.bus_ping.clone();
+        match PendingSession::start(RECONNECT_NAME_TIMEOUT, move || wake.ping()) {
+            Ok(session) => *self.bus_pending.borrow_mut() = Some(session),
+            Err(error) => {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: control bus reconnect could not start: {error}"
+                );
+                self.schedule_bus_retry(state);
+            }
+        }
+    }
+
+    /// Adopts a finished reconnect attempt: the fd source is re-armed for the new connection and every
+    /// snapshot is sent again. A failed attempt schedules the next one with a longer delay. A wake
+    /// that arrives before the worker has finished leaves the attempt in place.
+    fn finish_bus_reconnect(&self, state: &mut State) {
+        let outcome = match self.bus_pending.borrow().as_ref() {
+            Some(session) => session.take(),
+            None => return,
+        };
+        let Some(outcome) = outcome else { return };
+        *self.bus_pending.borrow_mut() = None;
+        match outcome {
+            Ok(fresh) => {
+                self.server.replace_connection(fresh);
+                self.bus_backoff_ms.set(BUS_RETRY_MIN_MS);
+                self.reset_bus_publications();
+                if let Err(error) = self.arm_bus_source(state) {
+                    flamewm_api::diag_eprintln!("flamewm-wayland: bus source re-arm failed: {error}");
+                    self.schedule_bus_retry(state);
+                }
+            }
+            Err(error) => {
+                flamewm_api::diag_eprintln!("flamewm-wayland: control bus reconnect failed: {error}");
+                self.schedule_bus_retry(state);
+            }
+        }
+    }
+
+    /// Forgets what the previous connection was sent, so the next publish sends every snapshot to the
+    /// new peers. Host-side gates (settings sync, clipboard, display engine) are not bus state and stay.
+    fn reset_bus_publications(&self) {
+        self.published.borrow_mut().clear();
+        *self.published_workspaces.borrow_mut() = None;
+        *self.published_system.borrow_mut() = None;
+        *self.published_panels.borrow_mut() = None;
+        self.published_windows_generation.set(None);
+        self.published_workspaces_generation.set(None);
+        self.published_panels_key.set(None);
+        self.published_display_revision.set(None);
+        self.network_published_key.set(None);
+        self.power_published_revision.set(None);
+        self.bluetooth_published_revision.set(None);
+        self.publish_pending.set(true);
     }
 
     /// Arms write-readiness on the bus only while libdbus holds bytes it could not send, so an idle
@@ -810,6 +1049,34 @@ impl Service {
             }
             _ => {}
         }
+    }
+
+    /// Keeps the loop's Bluetooth source on the watch the facade reports now. The source is swapped
+    /// when the bus drops (its fd is released and the dormant stand-in takes over), when it reconnects
+    /// (a reused fd number is told apart by the generation), or when its writability changes. Runs
+    /// after every dispatch, outside any source callback, so a source is never removed inside itself.
+    pub(super) fn refresh_bluetooth_source(&self, state: &State) {
+        let watch = self.bluetooth.borrow().watch();
+        refresh_bus_source(
+            state,
+            &self.bluetooth_source,
+            (watch.fd, watch.events, watch.generation),
+            Self::drain_bluetooth,
+            "bluetooth bus watch",
+        );
+    }
+
+    /// The `UPower` counterpart of `refresh_bluetooth_source`: the same watch-swap rules, drained by
+    /// `drain_power_bus`.
+    pub(super) fn refresh_power_source(&self, state: &State) {
+        let watch = self.power.borrow().watch();
+        refresh_bus_source(
+            state,
+            &self.power_source,
+            (watch.fd, watch.events, watch.generation),
+            Self::drain_power_bus,
+            "UPower bus watch",
+        );
     }
 }
 
@@ -936,5 +1203,30 @@ mod bus_turn_bound_tests {
             BUS_TURN_BUDGET,
         );
         assert!(!busy && !capped);
+    }
+}
+
+#[cfg(test)]
+mod bus_reconnect_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_starts_at_the_minimum_and_doubles_to_the_cap() {
+        let mut delay = BUS_RETRY_MIN_MS;
+        let mut schedule = vec![delay];
+        for _ in 0..8 {
+            delay = next_bus_backoff_ms(delay);
+            schedule.push(delay);
+        }
+        assert_eq!(
+            schedule,
+            vec![250, 500, 1_000, 2_000, 4_000, 5_000, 5_000, 5_000, 5_000]
+        );
+    }
+
+    #[test]
+    fn backoff_never_drops_below_the_minimum() {
+        assert_eq!(next_bus_backoff_ms(0), BUS_RETRY_MIN_MS);
+        assert_eq!(next_bus_backoff_ms(u64::MAX), BUS_RETRY_MAX_MS);
     }
 }

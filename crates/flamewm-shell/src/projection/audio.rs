@@ -379,21 +379,92 @@ fn paint_audio_focus_target(
     Ok(())
 }
 
-/// App icon pixels for the audio popup, resolved through the shell's existing synchronous icon
-/// path. The resolver is built on first use from the packaged asset root and keeps the existing
-/// raster cache, so a repeat projection only re-applies cached rasters.
+/// App icon pixels for the audio popup. The resolver is built for the packaged asset root and the
+/// user's icon theme on a worker thread, because scanning the theme directories is too slow for the
+/// UI thread. Until that build lands the previous resolver (or none) is used, so the popup paints
+/// its template glyphs and fills in the app icons on a later projection. The resolver keeps its raster
+/// cache, so a repeat projection only re-applies cached rasters.
 #[derive(Default)]
 pub struct AudioIcons {
+    /// Packaged root and theme the current or in-flight resolver was built for.
+    key: Option<(std::path::PathBuf, String)>,
+    /// The resolver for `key`, once the worker has delivered it.
     resolver: Option<IconResolver>,
+    /// Receives the resolver for `key` while it is building. A worker that failed to start or
+    /// panicked disconnects the channel, and the popup keeps its template glyphs.
+    building: Option<std::sync::mpsc::Receiver<IconResolver>>,
+    /// When the last build failed to start or died. The same key is retried once this has passed,
+    /// on the next projection; a key change always starts a build at once.
+    failed_at: Option<std::time::Instant>,
 }
 
+/// How long a failed resolver build waits before the next projection tries again.
+const BUILD_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl AudioIcons {
-    /// Binds the packaged assets. A missing root or a failed raster leaves the compiled
-    /// template glyph in place.
-    pub fn ensure(&mut self, packaged_root: Option<&std::path::Path>) {
-        if self.resolver.is_none() {
-            if let Some(root) = packaged_root {
-                self.resolver = Some(IconResolver::from_environment(root.to_path_buf(), 0));
+    /// Starts building for `packaged_root` and `theme` when they changed, and adopts a finished build.
+    /// A missing root leaves the compiled template glyph in place.
+    pub fn ensure(&mut self, packaged_root: Option<&std::path::Path>, theme: &str) {
+        let Some(root) = packaged_root else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let key_changed = self
+            .key
+            .as_ref()
+            .is_none_or(|(key_root, key_theme)| key_root != root || key_theme != theme);
+        let retry_due = self.building.is_none()
+            && self
+                .failed_at
+                .is_some_and(|failed| now.duration_since(failed) >= BUILD_RETRY);
+        if key_changed || retry_due {
+            self.key = Some((root.to_path_buf(), theme.to_owned()));
+            self.failed_at = None;
+            self.building = Self::spawn_build(root.to_path_buf(), theme.to_owned());
+            if self.building.is_none() {
+                self.failed_at = Some(now);
+            }
+        }
+        let Some(building) = &self.building else {
+            return;
+        };
+        match building.try_recv() {
+            Ok(resolver) => {
+                self.resolver = Some(resolver);
+                self.building = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.building = None;
+                self.failed_at = Some(now);
+            }
+        }
+    }
+
+    /// `true` while a resolver for the current root and theme is still building. The caller
+    /// schedules a projection to pick it up.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        self.building.is_some()
+    }
+
+    fn spawn_build(
+        root: std::path::PathBuf,
+        theme: String,
+    ) -> Option<std::sync::mpsc::Receiver<IconResolver>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("audio-icon-resolver".to_owned())
+            .spawn(move || {
+                let resolver =
+                    IconResolver::from_environment_with_theme(root, 0, Some(theme.as_str()));
+                let _ = tx.send(resolver);
+            });
+        match spawned {
+            Ok(_) => Some(rx),
+            Err(err) => {
+                flamewm_api::diag_eprintln!("audio icons: resolver thread not started: {err}");
+                None
             }
         }
     }
@@ -424,13 +495,14 @@ pub fn project_audio_icons(
     scroll_offset: u32,
     icons: &mut AudioIcons,
     packaged_root: Option<&std::path::Path>,
+    icon_theme: &str,
 ) -> Result<(), String> {
     use std::fmt::Write as _;
 
     if tab != flamewm_shell_core::status::AudioTab::Applications {
         return Ok(());
     }
-    icons.ensure(packaged_root);
+    icons.ensure(packaged_root, icon_theme);
     let rows =
         crate::taskbar::status::audio::visible_rows_shared(audio, applications, tab, scroll_offset);
     let mut icon_id = String::with_capacity(24);
@@ -846,8 +918,26 @@ mod audio_template_tests {
     #[test]
     fn audio_icons_without_a_packaged_root_leave_the_template_glyph() {
         let mut icons = AudioIcons::default();
-        icons.ensure(None);
+        icons.ensure(None, "breeze-dark");
+        assert!(icons.key.is_none(), "no root means no build is started");
         assert!(icons.resolve("firefox", AUDIO_APP_ICON_PX).is_none());
+    }
+
+    #[test]
+    fn audio_icons_rebuild_only_when_the_root_or_theme_changes() {
+        let root = std::path::Path::new("/nonexistent/flamewm-audio-icons");
+        let mut icons = AudioIcons::default();
+        icons.ensure(Some(root), "breeze-dark");
+        let first = icons.key.clone();
+        assert_eq!(first, Some((root.to_path_buf(), "breeze-dark".to_owned())));
+        icons.ensure(Some(root), "breeze-dark");
+        assert_eq!(icons.key, first, "same root and theme keep the build");
+        icons.ensure(Some(root), "Papirus");
+        assert_eq!(
+            icons.key,
+            Some((root.to_path_buf(), "Papirus".to_owned())),
+            "a theme change starts a build for the new theme"
+        );
     }
 
     #[test]

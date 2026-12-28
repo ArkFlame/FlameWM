@@ -12,7 +12,8 @@ Historical IceWM-derived code is **reference material only**. Production behavio
        |
        | engineering evidence only
        v
-crates/flamewm-wm             X11 WM authority
+crates/flamewm-wm             X11 session binary (`flamewm-session`) and facade
+crates/flamewm-wm-x11         X11 WM authority (x11rb)
 crates/flamewm-wm-wayland     Wayland compositor authority
 crates/flamewm-platform       product services/policy
 crates/flamewm-*-core         pure product models
@@ -32,13 +33,19 @@ crates/flamewm-usage          AI subscription usage model and parsers
 crates/flamewm-dm-ipc         greetd IPC client for the FlameDM greeter
 crates/flamewm-dm-sessions    Wayland/X11 session discovery for FlameDM
 crates/flamegreet-export      root helper copying allowlisted lock settings and images for FlameGreet
+crates/flamewm-xembed-tray    XEmbed-to-StatusNotifierItem proxy core for legacy X tray icons (pure logic and the X11 `_NET_SYSTEM_TRAY_S<n>` owner; the StatusNotifierItem export is pending)
+crates/flamewm-inhibit        session-bus screen-saver and power inhibitions (`org.freedesktop.ScreenSaver`, `org.freedesktop.PowerManagement`) and the held table, shared by the X11 and Wayland sessions
+crates/flamewm-tray           StatusNotifier watcher and tray item registry
+crates/flamewm-screenshot     screenshot app; ScreenCast portal session state machine
+crates/flamewm-lock           lock screen presenter (X11 and ext-session-lock Wayland)
+crates/flamewm-explorer       file manager window (tabs, jobs, Freedesktop Trash view)
 ```
 
 No active crate may include/link/load `.vendor/**`.
 
 ## 2. Window-manager authority
 
-`flamewm-wm` owns:
+`flamewm-wm-x11` owns:
 
 - SubstructureRedirect/root WM ownership;
 - client discovery and reparenting;
@@ -100,7 +107,7 @@ Production compilation happens in `flamewm-shell/build.rs`; no HTML/CSS parser i
 
 ## 6. Unsafe boundary
 
-The product workspace forbids unsafe Rust where workspace lints are inherited. The Xlib/Xft renderer crate is the explicit FFI boundary and does not inherit that lint. `flamewm-wm` uses safe `x11rb` protocol APIs.
+The product workspace forbids unsafe Rust where workspace lints are inherited. The native X11 renderer crate `flamewm-render-x11` is the explicit FFI boundary (`unsafe_code = "allow"`) and does not inherit that lint. `flamewm-wm-x11` uses safe `x11rb` protocol APIs. `flamewm-wm-wayland` sets `unsafe_code = "deny"` at crate level (see section 8).
 
 ## 7. Integration direction
 
@@ -131,7 +138,7 @@ a separate compositor, not a second mode of `flamewm-wm-x11`:
 - The shell, desktop, settings, launcher and screenshot processes remain the X11 clients running on
   the compositor's XWayland display (`xwayland.rs`). They are not Wayland-native, the compositor's
   window model stays the only stacking/workspace authority for them, and
-  `flamewm-desktop-services` (the Python companion `tools/flamewm_desktop_services.py`, installed to
+  the Python companion `tools/flamewm_desktop_services.py` (a script, not a crate; installed to
   `libexec/flamewm`) provides the control/settings services that `flamewm-wm` provides in the X11
   session.
 - Shared product policy stays shared: `flamewm-api` (shortcut action names, workspace grid) and
@@ -139,12 +146,17 @@ a separate compositor, not a second mode of `flamewm-wm-x11`:
   so workspace topology and shortcut names cannot drift between them.
 - Frame scheduling is backend-neutral in `state/frame_pacing.rs` (`plan_frame`, `arm_retry`, `OutputFrames`): a
   redraw request is drawn or deferred to the queued frame, and there is no idle paint timer.
+- Output and capture code present (not yet proven on real hardware): `output_layout.rs` (layout),
+  `drm/gamma.rs` (hardware gamma LUT, software veil fallback), `output_power.rs` (DPMS state),
+  `drm/cursor_plane.rs` (hardware cursor plane), `session_lock.rs` (ext-session-lock-v1),
+  `screencopy.rs` (wlr-screencopy, whole output into shm buffers). The ScreenCast portal state machine
+  in `flamewm-screenshot` refuses every stream: `flamewm-pipewire` has no dependent crate yet.
 
 Ownership rules for the Wayland path are recorded in
 [`WAYLAND_PLAN.md`](WAYLAND_PLAN.md), together with the diagnostics and the unverified items.
 
 
-## 10. Compile-time scorecard and next refactor targets
+## 9. Compile-time scorecard and next refactor targets
 
 Source: cold dev build report `cargo-timing.html` (433 units, measured 2026-11-08 under lock contention; see `docs/BUILD_TIMES.md`). Unit durations are wall time under contention and are used for ranking only.
 
@@ -158,14 +170,16 @@ Source: cold dev build report `cargo-timing.html` (433 units, measured 2026-11-0
 
 Actionable inside this repo: rank 2 only. The other four are upstream pins; reducing them needs dependency upgrades, tracked in `docs/BUILD_TIMES.md`.
 
-## 9. Measured inventory
+## 10. Measured inventory
 
-Measured at `2c7a33d8`, 2026-11-09. Re-measure with the commands below; do not edit these numbers by hand.
+The crate and exception counts were re-counted on 2026-12-27 with the commands in the table
+(`rg`, no script). The source-file rows and the largest-files table are still from `2c7a33d8`,
+2026-11-09; re-run the script below before quoting them.
 
 | Measure | Value | Command |
 |---|---|---|
-| Workspace crates | 57 | `ls -d crates/*/ \| wc -l` |
-| Path-level architecture exceptions | 76 | `grep -c '^\[\[exception\]\]' docs/ARCHITECTURE_EXCEPTIONS.toml` |
+| Workspace crates | 73 | `ls -d crates/*/ \| wc -l` |
+| Path-level architecture exceptions | 88 | `grep -c '^\[\[exception\]\]' docs/ARCHITECTURE_EXCEPTIONS.toml` |
 | Production source files | 1013 | script below (excludes test-named files) |
 | Production files over 600 lines | 49 | script below |
 

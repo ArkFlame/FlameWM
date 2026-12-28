@@ -2,6 +2,8 @@
 
 use super::*;
 
+use flamewm_tray::{MenuToggle, TrayMenuRow, TrayRowKind};
+
 use crate::taskbar::context_menu::TASK_OVERFLOW_MENU_ROWS;
 
 /// Fade of a disabled menu row; the same 0.4 the dock uses for its off-bar slots.
@@ -206,14 +208,7 @@ pub fn project_context_menu(
                 .take(crate::tray_host::TRAY_MENU_ROWS)
                 .enumerate()
             {
-                id.clear();
-                let _ = write!(id, "context-tray-{index}");
-                let base = id.len();
-                id.push_str("-label");
-                document.text_ref(&id, &row.label)?;
-                id.truncate(base);
-                document.visible(&id, true)?;
-                mark_menu_row(document, &id, overflow_highlight == Some(index))?;
+                project_tray_row(document, index, row, overflow_highlight == Some(index))?;
             }
         }
         crate::ContextMenuKind::StartApp(app) => {
@@ -239,6 +234,69 @@ pub fn project_context_menu(
         }
     }
     Ok(())
+}
+
+/// One row of the tray dbusmenu popup, row `index` of its level. A divider shows its hairline and
+/// nothing else. A checkmark or radio row shows its mark and `aria-checked`. A disabled row is
+/// dimmed and marked `aria-disabled`. A submenu parent shows a trailing arrow, and the `Back` row
+/// leads with one.
+fn project_tray_row(
+    document: &mut impl UiDocumentAccess,
+    index: usize,
+    row: &TrayMenuRow,
+    highlighted: bool,
+) -> Result<(), String> {
+    let id = format!("context-tray-{index}");
+    let rule = format!("{id}-rule");
+    let check = format!("{id}-check");
+    let label = format!("{id}-label");
+    let arrow = format!("{id}-arrow");
+    let divider = row.kind == TrayRowKind::Separator;
+    document.visible(&id, true)?;
+    document.visible(&rule, divider)?;
+    document.visible(&label, !divider)?;
+    document.visible(&arrow, false)?;
+    document.visible(&check, false)?;
+    if divider {
+        document.attribute(&id, "aria-disabled", "true")?;
+        document.opacity(&id, 1.0)?;
+        return mark_menu_row(document, &id, false);
+    }
+    let (checked, mark) = match &row.kind {
+        TrayRowKind::Toggle(MenuToggle::Check(on)) => (Some(*on), "✓"),
+        TrayRowKind::Toggle(MenuToggle::Radio(on)) => (Some(*on), "●"),
+        _ => (None, ""),
+    };
+    if let Some(on) = checked {
+        // An off toggle keeps its empty box, as Plasma draws it; only the mark is cleared.
+        document.visible(&check, true)?;
+        document.text_ref(&check, if on { mark } else { "" })?;
+        document.attribute(&id, "aria-checked", if on { "true" } else { "false" })?;
+    }
+    if matches!(row.kind, TrayRowKind::Submenu(_)) {
+        document.visible(&arrow, true)?;
+        document.text_ref(&arrow, "›")?;
+    }
+    let text = if row.kind == TrayRowKind::Back {
+        format!("‹ {}", row.label)
+    } else {
+        row.label.clone()
+    };
+    document.text_ref(&label, &text)?;
+    document.opacity(
+        &id,
+        if row.enabled {
+            1.0
+        } else {
+            DISABLED_ROW_OPACITY
+        },
+    )?;
+    document.attribute(
+        &id,
+        "aria-disabled",
+        if row.enabled { "false" } else { "true" },
+    )?;
+    mark_menu_row(document, &id, highlighted)
 }
 
 /// WAI-ARIA APG menu item state for one row: `aria-selected`, roving `tabindex`, and the pager's
@@ -308,6 +366,91 @@ mod tests {
                 Some(if checked { "true" } else { "false" })
             );
         }
+    }
+
+    #[test]
+    fn tray_popup_rows_show_back_marks_dividers_arrows_and_disabled_state() {
+        use flamewm_tray::{ItemKey, MenuToggle, TrayMenuRow, TrayRowKind};
+
+        let row = |id: i32, label: &str, enabled: bool, kind: TrayRowKind| TrayMenuRow {
+            id,
+            label: label.into(),
+            enabled,
+            kind,
+        };
+        let state = ContextMenuState {
+            kind: ContextMenuKind::TrayItem {
+                key: ItemKey::new(":1.9", "/StatusNotifierItem").expect("key"),
+                menu_path: "/MenuBar".to_owned(),
+                rows: vec![
+                    TrayMenuRow::back(),
+                    row(
+                        1,
+                        "Checked",
+                        true,
+                        TrayRowKind::Toggle(MenuToggle::Check(true)),
+                    ),
+                    row(2, "", false, TrayRowKind::Separator),
+                    row(
+                        3,
+                        "Radio",
+                        true,
+                        TrayRowKind::Toggle(MenuToggle::Radio(false)),
+                    ),
+                    row(4, "More", false, TrayRowKind::Submenu(Vec::new())),
+                ],
+                trail: vec![Vec::new()],
+            },
+            revision: 1,
+            output: None,
+            interaction: None,
+            anchor: None,
+        };
+        let snapshot = ShellSnapshot::default();
+        let settings = SettingsSnapshot::new(1);
+        let mut inner = NullDocument;
+        let mut document = Recording::new(&mut inner);
+        project_context_menu(&mut document, &snapshot, &settings, Some(&state), &[], None).unwrap();
+        let recorded = &document.recorded;
+
+        // Back leads its level with a chevron and stays a live row.
+        assert_eq!(recorded.texts["context-tray-0-label"], "‹ Back");
+        assert_eq!(
+            recorded.attribute("context-tray-0", "aria-disabled"),
+            Some("false")
+        );
+        // A divider shows only its hairline, is marked disabled and keeps full opacity.
+        assert!(recorded.visible["context-tray-2-rule"]);
+        assert!(!recorded.visible["context-tray-2-label"]);
+        assert_eq!(
+            recorded.attribute("context-tray-2", "aria-disabled"),
+            Some("true")
+        );
+        assert_eq!(recorded.opacities["context-tray-2"], 1.0);
+        // A checkmark on shows its mark; a radio off keeps its empty box.
+        assert!(recorded.visible["context-tray-1-check"]);
+        assert_eq!(recorded.texts["context-tray-1-check"], "✓");
+        assert_eq!(
+            recorded.attribute("context-tray-1", "aria-checked"),
+            Some("true")
+        );
+        assert!(recorded.visible["context-tray-3-check"]);
+        assert_eq!(recorded.texts["context-tray-3-check"], "");
+        assert_eq!(
+            recorded.attribute("context-tray-3", "aria-checked"),
+            Some("false")
+        );
+        // A disabled submenu parent dims, shows its arrow and reports itself disabled.
+        assert!(recorded.visible["context-tray-4-arrow"]);
+        assert_eq!(recorded.texts["context-tray-4-arrow"], "›");
+        assert_eq!(recorded.opacities["context-tray-4"], DISABLED_ROW_OPACITY);
+        assert_eq!(
+            recorded.attribute("context-tray-4", "aria-disabled"),
+            Some("true")
+        );
+        // Plain rows and the Back row hide the check box and the arrow.
+        assert!(!recorded.visible["context-tray-0-arrow"]);
+        assert!(!recorded.visible["context-tray-0-check"]);
     }
 
     #[test]

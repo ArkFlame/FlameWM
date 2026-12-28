@@ -31,7 +31,9 @@ pub(super) fn start_session_keyring_with(
 ) -> BTreeMap<String, String> {
     match keyring {
         Keyring::KWallet(version) => {
-            eprintln!("{SESSION_LOG_PREFIX}: keyring: KWallet {version} (PAM handoff only)");
+            flamewm_api::diag_eprintln!(
+                "{SESSION_LOG_PREFIX}: keyring: KWallet {version} (PAM handoff only)"
+            );
             BTreeMap::new()
         }
         Keyring::GnomeKeyring => match start() {
@@ -40,28 +42,32 @@ pub(super) fn start_session_keyring_with(
                     .ok()
                     .and_then(parse_gnome_keyring_environment);
                 if let Some(environment) = environment {
-                    eprintln!("{SESSION_LOG_PREFIX}: keyring: gnome-keyring started");
+                    flamewm_api::diag_eprintln!(
+                        "{SESSION_LOG_PREFIX}: keyring: gnome-keyring started"
+                    );
                     return environment;
                 }
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "{SESSION_LOG_PREFIX}: keyring: gnome-keyring returned invalid startup environment"
                 );
                 BTreeMap::new()
             }
             Ok(output) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "{SESSION_LOG_PREFIX}: keyring: gnome-keyring failed: {}",
                     output.status
                 );
                 BTreeMap::new()
             }
             Err(error) => {
-                eprintln!("{SESSION_LOG_PREFIX}: keyring: gnome-keyring: {error}");
+                flamewm_api::diag_eprintln!(
+                    "{SESSION_LOG_PREFIX}: keyring: gnome-keyring: {error}"
+                );
                 BTreeMap::new()
             }
         },
         Keyring::Absent => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "{SESSION_LOG_PREFIX}: keyring: none installed; applications use their own store"
             );
             BTreeMap::new()
@@ -541,7 +547,7 @@ impl ActivationEnvironmentSnapshot {
         for key in &self.keys {
             let published = self.ours.get(key);
             if published.is_none() || current.get(key) != published {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "{SESSION_LOG_PREFIX}: activation {key} changed by another session; not reverted"
                 );
                 continue;
@@ -638,7 +644,9 @@ pub(super) fn output_bounded(command: &mut Command, limit: Duration) -> std::io:
 impl Drop for ActivationEnvironmentSnapshot {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
-            eprintln!("{SESSION_LOG_PREFIX}: activation environment restore failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "{SESSION_LOG_PREFIX}: activation environment restore failed: {error}"
+            );
         }
     }
 }
@@ -841,7 +849,7 @@ fn prepare_activation_publish(
     if let Some(registry) = &registry
         && let Err(error) = registry.publish(&assignments)
     {
-        eprintln!("{SESSION_LOG_PREFIX}: session registry not written: {error}");
+        flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: session registry not written: {error}");
     }
     snapshot.registry = registry;
     let mut command = Command::new("dbus-update-activation-environment");
@@ -853,16 +861,18 @@ fn report_activation_publish(result: std::io::Result<Output>) {
     match result.map(|output| output.status) {
         Ok(status) if status.success() => (),
         Ok(status) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "{SESSION_LOG_PREFIX}: D-Bus activation environment not synchronized: {status}"
             );
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "{SESSION_LOG_PREFIX}: dbus-update-activation-environment unavailable; portal session integration degraded"
             );
         }
-        Err(error) => eprintln!("{SESSION_LOG_PREFIX}: activation environment: {error}"),
+        Err(error) => flamewm_api::diag_eprintln!(
+            "{SESSION_LOG_PREFIX}: activation environment: {error}"
+        ),
     }
 }
 
@@ -870,10 +880,14 @@ fn report_display_order(result: std::io::Result<Output>) {
     match result.map(|output| output.status) {
         Ok(status) if status.success() => (),
         Ok(status) => {
-            eprintln!("{SESSION_LOG_PREFIX}: monitor layout restore rejected: {status}");
+            flamewm_api::diag_eprintln!(
+                "{SESSION_LOG_PREFIX}: monitor layout restore rejected: {status}"
+            );
         }
         Err(error) => {
-            eprintln!("{SESSION_LOG_PREFIX}: monitor layout restore unavailable: {error}");
+            flamewm_api::diag_eprintln!(
+                "{SESSION_LOG_PREFIX}: monitor layout restore unavailable: {error}"
+            );
         }
     }
 }
@@ -893,7 +907,7 @@ pub(super) fn sync_unit_identity() -> Option<thread::JoinHandle<()>> {
         Ok(true) => spawn_user_manager_reload(),
         Ok(false) => None,
         Err(error) => {
-            eprintln!("{SESSION_LOG_PREFIX}: unit identity not written: {error}");
+            flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: unit identity not written: {error}");
             None
         }
     }
@@ -920,14 +934,16 @@ pub(super) fn withdraw_unit_identity() {
     match flamewm_session_core::unit_identity::remove(&runtime) {
         Ok(true) => reload_user_manager(),
         Ok(false) => (),
-        Err(error) => eprintln!("{SESSION_LOG_PREFIX}: unit identity not removed: {error}"),
+        Err(error) => flamewm_api::diag_eprintln!(
+            "{SESSION_LOG_PREFIX}: unit identity not removed: {error}"
+        ),
     }
 }
 
 fn reload_user_manager() {
     let arguments = ["--user".to_owned(), "daemon-reload".to_owned()];
     if let Err(error) = run_bounded_activation_command("systemctl", &arguments) {
-        eprintln!("{SESSION_LOG_PREFIX}: user manager reload failed: {error}");
+        flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: user manager reload failed: {error}");
     }
 }
 
@@ -1005,16 +1021,21 @@ pub(super) fn run_pre_wm_commands(
             ),
         ] {
             match done.get(&step) {
-                Some(Err(error)) => eprintln!("{SESSION_LOG_PREFIX}: {name} failed: {error}"),
+                Some(Err(error)) => flamewm_api::diag_eprintln!(
+                    "{SESSION_LOG_PREFIX}: {name} failed: {error}"
+                ),
                 Some(Ok(output)) if !output.status.success() => {
-                    eprintln!("{SESSION_LOG_PREFIX}: {name} failed: {}", output.status);
+                    flamewm_api::diag_eprintln!(
+                        "{SESSION_LOG_PREFIX}: {name} failed: {}",
+                        output.status,
+                    );
                 }
                 _ => (),
             }
         }
     }
     if activation.is_none() {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "{SESSION_LOG_PREFIX}: activation environment not synchronized: unable to snapshot user manager"
         );
     }
@@ -1211,8 +1232,10 @@ pub(super) fn write_ready_marker() {
         return;
     };
     match std::fs::write(&path, format!("pid={}\n", std::process::id())) {
-        Ok(()) => eprintln!("{SESSION_LOG_PREFIX}: ready marker written"),
-        Err(error) => eprintln!("{SESSION_LOG_PREFIX}: ready marker not written: {error}"),
+        Ok(()) => flamewm_api::diag_eprintln!("{SESSION_LOG_PREFIX}: ready marker written"),
+        Err(error) => flamewm_api::diag_eprintln!(
+            "{SESSION_LOG_PREFIX}: ready marker not written: {error}"
+        ),
     }
 }
 

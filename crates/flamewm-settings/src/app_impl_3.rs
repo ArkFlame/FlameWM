@@ -28,6 +28,15 @@ fn picker_palette() -> Result<&'static [(String, UiColor)], String> {
     palette.as_ref().map(Vec::as_slice).map_err(Clone::clone)
 }
 
+/// The Wayland compositor does not run window open, close, minimize or maximize effects yet. Clear this
+/// when they land, which hides the note on the Animations window rows.
+const WAYLAND_WINDOW_ANIMATIONS_PENDING: bool = true;
+
+/// The note on the window animation rows shows only on the Wayland session while those effects are pending.
+fn window_animation_note_visible(pending: bool, wayland_session: bool) -> bool {
+    pending && wayland_session
+}
+
 impl<T: ControlTransport> SettingsApplication<T> {
     /// Nav row index of the visible page: the six Appearance tabs first, then the rest.
     pub(crate) fn nav_index(&self) -> usize {
@@ -60,6 +69,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             | SettingsAction::TextSelect { key, .. }
             | SettingsAction::TextCycle { key, .. }
             | SettingsAction::IntegerStep { key, .. }
+            | SettingsAction::DecimalStep { key, .. }
             | SettingsAction::ColorSwatch { key, .. }
             | SettingsAction::PercentStep(key, _)
             | SettingsAction::Toggle(key) => self.setting_value(key).is_none(),
@@ -658,6 +668,18 @@ impl<T: ControlTransport> SettingsApplication<T> {
             ],
             accent,
         )?;
+        let middle_click = self.text_setting("taskbarMiddleClickAction").ok();
+        highlight_options(
+            document,
+            middle_click.as_deref(),
+            &[
+                ("none", "taskbar-middle-click-none"),
+                ("close", "taskbar-middle-click-close"),
+                ("newInstance", "taskbar-middle-click-new-instance"),
+                ("toggleMinimized", "taskbar-middle-click-toggle-minimized"),
+            ],
+            accent,
+        )?;
         let floating = style.as_deref() == Some("floating");
         document.visible("taskbar-floating-margin-row", floating)?;
         document.visible("taskbar-floating-radius-row", floating)?;
@@ -782,6 +804,18 @@ impl<T: ControlTransport> SettingsApplication<T> {
             "window-shadows-row",
             !flamewm_session_core::is_wayland_session(),
         )?;
+        // The window open, close, minimize and maximize rows have no effect on the Wayland compositor yet,
+        // so their note says where they apply until those effects land.
+        let window_note = window_animation_note_visible(
+            WAYLAND_WINDOW_ANIMATIONS_PENDING,
+            flamewm_session_core::is_wayland_session(),
+        );
+        for id in [
+            "animation-window-wayland-note",
+            "animation-minmax-wayland-note",
+        ] {
+            document.visible(id, window_note)?;
+        }
         let double_click = self.integer_setting("pointerDoubleClickMs").ok();
         for value in flamewm_api::settings::DOUBLE_CLICK_MS_CHOICES {
             highlight_segment(
@@ -859,6 +893,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             ),
             ("lockShowDate", "lock-date-on", "lock-date-off"),
             ("lockShowUsername", "lock-username-on", "lock-username-off"),
+            ("lockOnSleep", "lock-on-sleep-on", "lock-on-sleep-off"),
             (
                 "organizeDownloads",
                 "downloads-organize-on",
@@ -1162,6 +1197,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         &self,
         document: &mut impl UiDocumentAccess,
     ) -> Result<(), String> {
+        // Only the zoom segments need the accent; a page without one still shows its values.
+        let accent = self.accent().ok();
         let percent = |key: &str| match self.setting_value(key) {
             Some(SettingValue::Percent(value)) => Some(*value),
             _ => None,
@@ -1199,6 +1236,27 @@ impl<T: ControlTransport> SettingsApplication<T> {
                     if let Some(value) = integer(row.key) {
                         document.text(&format!("{}-value", row.slug), row.unit.label(value))?;
                     }
+                }
+                for row in DECIMAL_STEPPERS {
+                    if let Some(value) =
+                        text(row.key).and_then(|stored| stored.parse::<f64>().ok())
+                    {
+                        let hundredths = (value * 100.0).round() as i64;
+                        let pill = format!("{}-value", row.slug);
+                        document.text(&pill, row.unit.label(hundredths))?;
+                    }
+                }
+                if let Some(accent) = accent {
+                    highlight_options(
+                        document,
+                        text("zoomFollowMode").as_deref(),
+                        &[
+                            ("proportional", "zoom-follow-proportional"),
+                            ("centred", "zoom-follow-centred"),
+                            ("push", "zoom-follow-push"),
+                        ],
+                        accent,
+                    )?;
                 }
                 // Night Shift owns three dependent rows: the schedule switch needs Night Shift, and
                 // the two times need the schedule. Nothing else on the page moves.
@@ -1269,5 +1327,18 @@ impl<T: ControlTransport> SettingsApplication<T> {
             document.text("taskbar-edge-value", panel_edge_label(edge).to_owned())?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod window_animation_note_tests {
+    use super::window_animation_note_visible;
+
+    #[test]
+    fn note_shows_only_on_wayland_while_the_effects_are_pending() {
+        assert!(window_animation_note_visible(true, true));
+        assert!(!window_animation_note_visible(true, false));
+        assert!(!window_animation_note_visible(false, true));
+        assert!(!window_animation_note_visible(false, false));
     }
 }

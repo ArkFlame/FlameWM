@@ -215,6 +215,10 @@ impl ShellLoop {
         }
         self.start_icons_stale = false;
         let category = self.start_category;
+        // The confirm strip belongs to the Power flyout: any other category drops the question.
+        if category != StartCategory::Power {
+            self.start_model.set_session_confirm(None);
+        }
         let session = self.shell.snapshot().session;
         self.ensure_loader();
         // Keep the stored offset in range (favorites removal can shrink the list). A clamp
@@ -426,16 +430,73 @@ impl ShellLoop {
         Ok(())
     }
 
-    /// Session rows the keyboard may land on: the same rows the flyout projects
-    /// (Power category only, never while searching or in All Programs), filtered
-    /// to the actions the session advertises, in projection order.
     /// Whether the session rows are shown at all: Power category only, never
-    /// while searching or in All Programs (the one gate
-    /// `is_visible_start_session_row` and every session-row scan share).
+    /// while searching or in All Programs, and not while the confirm strip
+    /// waits in their place (the one gate `is_visible_start_session_row` and
+    /// every session-row scan share).
     fn start_session_rows_shown(&self) -> bool {
+        // The confirm strip takes the Power rows' place while its question is open.
         self.start_category == StartCategory::Power
             && self.start_query.trim().is_empty()
             && self.start_model.view != flamewm_shell_core::start_menu::StartView::AllPrograms
+            && self.start_model.session_confirm().is_none()
+    }
+
+    /// A Start session row (or Enter/Space on it) asked for `action`. While the setting is on,
+    /// the actions that end the session open the confirm strip first, as the lock screen does;
+    /// every other action performs at once. Only Start surfaces raise these, so the question is
+    /// asked only while Start is open.
+    pub(crate) fn request_start_session_action(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        action: flamewm_api::session::SessionAction,
+    ) -> Result<(), UiBackendError> {
+        if self.start_open
+            && flamewm_shell_core::session_confirm::asks_first(
+                self.start_confirm_session_actions,
+                action,
+            )
+        {
+            self.reset_start_selection(runtime)?;
+            self.start_model.set_session_confirm(Some(action));
+            return self.project_start(runtime);
+        }
+        self.perform_start_session_action(runtime, action)
+    }
+
+    /// Confirm button (or Enter on the open strip): performs the pending action.
+    pub(crate) fn confirm_start_session(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), UiBackendError> {
+        let Some(action) = self.start_model.session_confirm() else {
+            return Ok(());
+        };
+        self.start_model.set_session_confirm(None);
+        self.perform_start_session_action(runtime, action)
+    }
+
+    /// Cancel button or Escape: drops the question and shows the Power rows again.
+    pub(crate) fn cancel_start_session_confirm(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+    ) -> Result<(), UiBackendError> {
+        if self.start_model.session_confirm().is_none() {
+            return Ok(());
+        }
+        self.start_model.set_session_confirm(None);
+        self.project_start(runtime)
+    }
+
+    fn perform_start_session_action(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        action: flamewm_api::session::SessionAction,
+    ) -> Result<(), UiBackendError> {
+        self.submit(ControlRequest::SessionAction(action));
+        self.close_transients(runtime)?;
+        self.end_start_session();
+        Ok(())
     }
 
     /// Allocation-free membership test for one session row: the row is shown
@@ -1480,10 +1541,7 @@ impl ShellLoop {
             index,
         );
         if let Some(projection::ProgramRow::Session(action)) = row {
-            self.submit(ControlRequest::SessionAction(action));
-            self.close_transients(runtime)?;
-            self.end_start_session();
-            return Ok(());
+            return self.request_start_session_action(runtime, action);
         }
         let Some(projection::ProgramRow::App(application)) = row else {
             return Ok(());
@@ -1719,177 +1777,7 @@ pub(crate) fn toggled_favorites(current: &[String], app_id: &str) -> Vec<String>
 }
 
 #[cfg(test)]
-mod favorite_tests {
-    use super::toggled_favorites;
-
-    #[test]
-    fn toggle_appends_then_removes_and_keeps_order() {
-        let ids = toggled_favorites(&["a.desktop".to_owned()], "b.desktop");
-        assert_eq!(ids, ["a.desktop", "b.desktop"]);
-        let ids = toggled_favorites(&ids, "a.desktop");
-        assert_eq!(ids, ["b.desktop"]);
-        assert_eq!(toggled_favorites(&[], "x.desktop"), ["x.desktop"]);
-        assert_eq!(
-            toggled_favorites(&["x.desktop".to_owned()], "x.desktop"),
-            Vec::<String>::new()
-        );
-    }
-}
+mod favorite_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::super::tests::production_source;
-
-    #[test]
-    fn session_rows_dispatch_the_same_action_as_their_pointer_buttons() {
-        use super::SessionRow;
-        use crate::{ShellControl, ShellRuntime, ShellSnapshot};
-        use flamewm_api::session::SessionAction;
-
-        let template = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../ui/shell/start-flyout.html"
-        ));
-        for (row, node, action) in [
-            (SessionRow::Lock, "lock", SessionAction::Lock),
-            (SessionRow::Logout, "logout", SessionAction::Logout),
-            (SessionRow::Suspend, "suspend", SessionAction::Suspend),
-            (SessionRow::Hibernate, "hibernate", SessionAction::Hibernate),
-            (SessionRow::Reboot, "reboot", SessionAction::Reboot),
-            (SessionRow::Shutdown, "shutdown", SessionAction::Shutdown),
-        ] {
-            assert_eq!(row.node_id(), format!("start-session-{node}"));
-            let button = template
-                .split_once(&format!("id=\"start-session-{node}\""))
-                .and_then(|(_, rest)| rest.split_once('>'))
-                .map(|(button, _)| button)
-                .expect("session button exists");
-            let pointer_action = format!("data-action=\"{}\"", row.action_id());
-            assert!(button.contains(&pointer_action), "{node} button action");
-            assert_eq!(SessionRow::for_action(row.action_id()), Some(row));
-            let mut runtime = ShellRuntime::new(ShellSnapshot::default());
-            runtime.dispatch(row.action_id());
-            assert_eq!(
-                runtime.drain_controls().collect::<Vec<_>>(),
-                vec![ShellControl::SessionAction(action)],
-                "{node} keyboard action"
-            );
-        }
-    }
-
-    #[test]
-    fn space_and_enter_activate_only_a_keyboard_owned_session_row() {
-        // A pointer hover owns the same row identity; the key paths must read the
-        // keyboard-only accessor, or a stray Space on an empty search runs Shut Down.
-        let route = include_str!("../event_router/route.rs");
-        assert!(!route.contains("self.start_session_row()"));
-        assert_eq!(
-            route.matches("self.start_session_keyboard_row()").count(),
-            3
-        );
-    }
-
-    #[test]
-    fn category_selection_keeps_the_rail_view() {
-        let source = production_source();
-        let body = source
-            .split_once("fn open_start_surface(")
-            .and_then(|(_, rest)| rest.split_once("\n    }\n"))
-            .map(|(body, _)| body)
-            .expect("open_start_surface must exist");
-        assert!(
-            !body.contains("self.reset_start_view()"),
-            "open_start_surface must not re-apply the configured view over the category \
-             a rail hover or click just selected"
-        );
-        let toggle = source
-            .split_once("ShellControl::ToggleStart {")
-            .and_then(|(_, rest)| rest.split_once("ShellControl::ToggleLauncher"))
-            .map(|(body, _)| body)
-            .expect("ToggleStart branch must exist");
-        assert!(
-            toggle.contains("self.reset_start_view();"),
-            "a real Start open must still apply the configured initial view"
-        );
-    }
-
-    #[test]
-    fn monitor_scoped_start_toggle_transfers_only_when_the_target_output_changes() {
-        let output_a = flamewm_api::OutputId::new("A");
-        let output_b = flamewm_api::OutputId::new("B");
-        assert_eq!(
-            super::start_toggle_action(false, None, &output_a),
-            super::StartToggleAction::Open,
-        );
-        assert_eq!(
-            super::start_toggle_action(true, Some(&output_a), &output_a),
-            super::StartToggleAction::Close,
-        );
-        assert_eq!(
-            super::start_toggle_action(true, Some(&output_a), &output_b),
-            super::StartToggleAction::Transfer,
-        );
-        assert_eq!(
-            super::start_toggle_action(true, None, &output_b),
-            super::StartToggleAction::Transfer,
-        );
-    }
-
-    #[test]
-    fn start_launch_result_cannot_cross_the_popup_session_origin() {
-        use flamewm_shell_core::popup_session::{PopupKind, PopupLease};
-        let context = super::StartLaunchContext {
-            invocation: 8,
-            output: flamewm_api::OutputId::new("A"),
-            popup_sequence: 12,
-        };
-        let lease_a = PopupLease {
-            output: flamewm_api::OutputId::new("A"),
-            kind: PopupKind::Start,
-            topology_generation: 3,
-            panels_revision: 6,
-            sequence: 12,
-        };
-        let lease_b = PopupLease {
-            output: flamewm_api::OutputId::new("B"),
-            sequence: 13,
-            ..lease_a.clone()
-        };
-        assert!(super::start_launch_session_matches(
-            &context,
-            true,
-            Some(&lease_a)
-        ));
-        assert!(!super::start_launch_session_matches(
-            &context,
-            true,
-            Some(&lease_b)
-        ));
-        assert!(!super::start_launch_session_matches(
-            &context,
-            false,
-            Some(&lease_a)
-        ));
-    }
-
-    #[test]
-    fn start_slide_pass_also_arms_popup_slide_without_start_button_target() {
-        let source = production_source();
-        let body = source
-            .split_once("fn apply_start_slide(")
-            .and_then(|(_, rest)| rest.split_once("\n    }\n"))
-            .map(|(body, _)| body)
-            .expect("apply_start_slide must exist");
-        let body: String = body.split_whitespace().collect();
-        assert!(
-            body.contains("self.surfaces.set_popup_slide(popup_slide);"),
-            "apply_start_slide must arm the popup slide on every Start-slide refresh"
-        );
-        assert!(
-            body.contains(
-                "crate::entry::settings_projection::start_slide(snapshot,self.surfaces.panel_edge(),None"
-            ),
-            "popup slide must use the shared start_slide owner with no Magic Lamp target"
-        );
-    }
-}
+mod tests;

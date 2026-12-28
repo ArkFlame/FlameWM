@@ -107,12 +107,19 @@ pub(crate) fn tick_host(
                 // timing the real close turn for the slow-open line.
                 let close_start = std::time::Instant::now();
                 guard.surfaces.close(runtime);
+                // The previous lease ended with its popup; the new OPEN sets its own below.
+                // Without this, a failed OPEN would leave the old sequence attached to no popup.
+                guard.active_sequence = None;
                 let close_elapsed = close_start.elapsed();
                 // The calendar opens on today's month, as the reference clock view rebuilds it
                 // on each open. The state outlives the popup, so a browsed month must not carry.
+                // The week-number choice is a display preference, so it does carry across opens.
                 if request.kind == QuickControlKind::Calendar {
-                    guard.snapshot.calendar =
+                    let show_weeks = guard.snapshot.calendar.show_weeks;
+                    let mut calendar =
                         crate::calendar::CalendarState::for_today(crate::projection::local_date());
+                    calendar.show_weeks = show_weeks;
+                    guard.snapshot.calendar = calendar;
                 }
                 if let Err(error) = open_request(
                     runtime,
@@ -131,6 +138,7 @@ pub(crate) fn tick_host(
                 } else {
                     if request.kind == QuickControlKind::Network {
                         guard.surfaces.network_work_area = Some(request.work_area);
+                        guard.surfaces.network_scale_percent = request.scale_percent;
                     }
                     guard.active_sequence = request.scope.as_ref().map(|scope| scope.sequence);
                     send_open_result(scoped_result(request.scope.as_ref(), true, false));
@@ -173,7 +181,8 @@ pub(crate) fn tick_host(
         sync_password_dialog(
             runtime,
             &mut guard.surfaces,
-            &guard.snapshot,
+            &mut guard.snapshot,
+            guard.dispatcher.as_ref(),
             guard.system_reprojection_pending,
         );
     }

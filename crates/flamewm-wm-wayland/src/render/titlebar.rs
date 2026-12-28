@@ -1,5 +1,7 @@
 //! Window chrome: decoration cache, titlebar and outline rasterisation, corner geometry.
 
+use smithay::backend::renderer::{ErasedContextId, Renderer};
+
 use super::*;
 use crate::chrome_buttons::{self, Feedback};
 
@@ -20,14 +22,17 @@ pub struct Decorations {
     pub(super) docks: HashMap<BackdropSite, DockBacking>,
     /// Dock-sized GL texture the dock scene is rendered into; reused while the size matches.
     pub(super) dock_scratch: Option<((usize, usize), GlesTexture)>,
-    /// Rounded-client clip program, compiled on first use. `Some(Err(()))` records the already
-    /// logged failure so a broken shader is not recompiled for every frame or window.
-    pub(super) clip: Option<Result<GlesTexProgram, ()>>,
+    /// Rounded-client clip program and the GL context that compiled it. A program name is valid only
+    /// in its own context, and resume builds a new context, so the cache is replaced when the context
+    /// id changes. `None` records a failed compile for that context, so it is tried once per context.
+    pub(super) clip: Option<(ErasedContextId, Option<GlesTexProgram>)>,
     /// Resolved `windowOutlineColor` / `windowOutlineOpacity` / `windowOutlineWidth` / `outlines`,
     /// pushed from the shared settings owner. `None` until the first settings sync draws nothing.
     pub(super) outline: Option<OutlinePaint>,
     /// Ring strips per managed window from the shared rasteriser, rebuilt only on input change.
     pub(super) rings: HashMap<WindowId, OutlineRing>,
+    /// `windowShadows` pieces per managed window, rebuilt only when the corner radius changes.
+    pub(super) shadows: shadow::ShadowCache,
 }
 
 /// Resolved window outline colour, opacity and band width.
@@ -817,9 +822,13 @@ impl Decorations {
         }
         // The capture is a texel frame of its output, so the popup's device rect is shifted by that
         // capture's origin before it crops. The element itself stays at its layout position.
-        let (capture_origin, generation) = {
-            let desktop = self.desktops.get(name)?;
-            (desktop.origin, desktop.generation)
+        let Some((capture_origin, generation)) = self
+            .desktops
+            .get(name)
+            .map(|desktop| (desktop.origin, desktop.generation))
+        else {
+            super::backdrop::popup_tile_miss(name, "no desktop capture installed");
+            return None;
         };
         let texel = (
             device.loc.x - capture_origin.x,
@@ -840,7 +849,10 @@ impl Decorations {
             }
             // The capture is physical, so the device rect is sampled 1:1 (scale 1).
             let (w, h) = (device.size.w as usize, device.size.h as usize);
-            let mut pixels = self.crop(name, texel, w, h, 1.0)?;
+            let Some(mut pixels) = self.crop(name, texel, w, h, 1.0) else {
+                super::backdrop::popup_tile_miss(name, "tile lies outside the capture");
+                return None;
+            };
             let bytes = if radius > 0 {
                 super::backdrop::round_popup_rgba(&mut pixels, w, h, radius);
                 premultiplied_argb_bytes(&pixels)
@@ -879,6 +891,7 @@ impl Decorations {
     pub(super) fn retain(&mut self, live: impl Fn(WindowId) -> bool) {
         self.parts.retain(|window, _| live(*window));
         self.rings.retain(|window, _| live(*window));
+        self.shadows.retain(&live);
         self.docks.retain(|site, _| match site {
             BackdropSite::Window(window) => live(*window),
             BackdropSite::Dock(_) => true,
@@ -890,6 +903,12 @@ impl Decorations {
     pub fn invalidate_bars(&mut self) {
         self.parts.clear();
         self.rings.clear();
+    }
+
+    /// Records the resolved `windowShadows` setting. Returns whether it changed, so the caller only
+    /// requests a full redraw for a real change.
+    pub fn set_window_shadows(&mut self, on: bool) -> bool {
+        self.shadows.set_enabled(on)
     }
 
     /// Records the resolved outline settings. Returns whether the value changed, so the caller
@@ -1008,19 +1027,45 @@ impl Decorations {
         }));
     }
 
-    /// The rounded-client clip program, compiled on first use.
+    /// Appends the window's shadow cast to `out`, which the caller pushes after the window's own
+    /// elements. Nothing is appended when `windowShadows` is off or the window casts none.
+    pub(super) fn shadow_elements_into(
+        &mut self,
+        renderer: &mut GlowRenderer,
+        managed: &Managed,
+        scale: f64,
+        out: &mut Vec<Elem>,
+    ) {
+        if !self.shadows.is_enabled() || !shadow::casts(managed) {
+            return;
+        }
+        self.shadows.elements_into(
+            renderer,
+            managed.id,
+            managed.frame(),
+            outline_radius(managed),
+            scale,
+            out,
+        );
+    }
+
+    /// The rounded-client clip program, compiled on first use in each GL context.
     ///
-    /// Fails open: a shader that does not compile logs once and every window keeps its square
-    /// silhouette, which is exactly the pre-clip behaviour, instead of failing the frame.
+    /// Fails open: a shader that does not compile logs once per context and every window keeps its
+    /// square silhouette, which is exactly the pre-clip behaviour, instead of failing the frame.
     pub(super) fn clip_program(&mut self, renderer: &mut GlowRenderer) -> Option<GlesTexProgram> {
-        let cached = self.clip.get_or_insert_with(|| {
-            crate::clip::compile(renderer).map_err(|error| {
-                flamewm_api::diag_eprintln!(
-                    "flamewm-wayland: rounded client clip disabled: {error}"
-                );
-            })
-        });
-        cached.clone().ok()
+        let context = Renderer::context_id(&*renderer).erased();
+        if !matches!(&self.clip, Some((key, _)) if *key == context) {
+            let program = crate::clip::compile(renderer)
+                .map_err(|error| {
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-wayland: rounded client clip disabled: {error}"
+                    );
+                })
+                .ok();
+            self.clip = Some((context, program));
+        }
+        self.clip.as_ref().and_then(|(_, program)| program.clone())
     }
 }
 
@@ -1043,6 +1088,29 @@ pub(super) fn blend(px: &mut [u8], rgb: u32, alpha: u8) {
         px[index] = ((color * a + u32::from(px[index]) * inv + 127) / 255) as u8;
     }
     px[3] = (a + (u32::from(px[3]) * inv + 127) / 255) as u8;
+}
+
+/// Pixel size of the titlebar title: the built-in size, then the Fonts page offset (logical pixels),
+/// then `textScalePercent`, then the device scale. The device scale stays separate from the text scale.
+pub(crate) fn title_font_px(style: crate::font::TitleStyle, scale: f32) -> f32 {
+    let built_in = (TITLEBAR_HEIGHT as f32 * 0.42).max(8.0);
+    (built_in + f32::from(style.size_offset)) * style.text_scale() * scale
+}
+
+/// Baseline of the title in a bar `bar_h` device pixels tall: the x-height is centred in the bar.
+pub(crate) fn title_baseline(bar_h: i32, px: f32) -> i32 {
+    bar_h / 2 + (px * 0.36).round() as i32
+}
+
+/// Coverage of glyph pixel `index` when the title is bold: the stroke is widened one pixel to the right by
+/// taking the left neighbour's coverage. The loaded face is a single file with no bold variant.
+pub(crate) fn emboldened(coverage: &[u8], index: usize, width: usize) -> u8 {
+    let own = coverage[index];
+    if index % width == 0 {
+        own
+    } else {
+        own.max(coverage[index - 1])
+    }
 }
 
 pub(crate) fn put(pixels: &mut [u8], width: usize, height: usize, x: i32, y: i32, rgb: u32, a: u8) {
@@ -1324,32 +1392,42 @@ pub(super) fn chrome_pixels_into(
     let pad = device_px(chrome::TITLE_PAD, scale);
     let right_occupied = w_i.saturating_sub(slot);
     let available = chrome::title_available_width(0, right_occupied, pad);
-    let alpha = if active { 230 } else { 166 };
+    let alpha: u8 = if active { 230 } else { 166 };
     let ink_rgb = titlebar_ink().text.0;
-    let px = (TITLEBAR_HEIGHT as f32 * 0.42).max(8.0) * scale as f32;
+    let style = crate::font::title_style();
+    let px = title_font_px(style, scale as f32);
+    // The shadow is one dark copy a device pixel down and right, at half the title's alpha, painted first.
+    let shadow = style.shadow.then_some((1_i32, 0x0000_0000_u32, alpha / 2));
     let drawn = crate::font::with_glyphs(px, |glyph_of| {
         // Path titles lose leading parts (`…/last/parts`), measured with this bar's glyph advances.
         let visible = chrome::elide_title_path(title, available, |c| glyph_of(c).advance);
         let text_width: i32 = visible.chars().map(|c| glyph_of(c).advance).sum();
         let start_x = chrome::center_title_x(w_i, text_width, 0, right_occupied, pad);
-        // Baseline places the x-height optically centred in the bar.
-        let baseline = h_i / 2 + (px * 0.36).round() as i32;
-        let mut pen = start_x;
-        for c in visible.chars() {
-            let glyph = glyph_of(c);
-            for (index, coverage) in glyph.coverage.iter().enumerate() {
-                if *coverage == 0 || glyph.width == 0 {
-                    continue;
+        let baseline = title_baseline(h_i, px);
+        let title_pass = (0_i32, ink_rgb, alpha);
+        for (offset, rgb, pass_alpha) in shadow.into_iter().chain(std::iter::once(title_pass)) {
+            let mut pen = start_x + offset;
+            for c in visible.chars() {
+                let glyph = glyph_of(c);
+                for (index, stored) in glyph.coverage.iter().enumerate() {
+                    let coverage = if style.bold {
+                        emboldened(&glyph.coverage, index, glyph.width)
+                    } else {
+                        *stored
+                    };
+                    if coverage == 0 || glyph.width == 0 {
+                        continue;
+                    }
+                    let gx = pen + glyph.left + (index % glyph.width) as i32;
+                    let gy = baseline + offset - glyph.top + (index / glyph.width) as i32;
+                    // Never paint into the controls strip, whatever the glyph overhang.
+                    if gx < right_occupied {
+                        let a = (u32::from(coverage) * u32::from(pass_alpha) / 255) as u8;
+                        put(out, w, h, gx, gy, rgb, a);
+                    }
                 }
-                let gx = pen + glyph.left + (index % glyph.width) as i32;
-                let gy = baseline - glyph.top + (index / glyph.width) as i32;
-                // Never paint into the controls strip, whatever the glyph overhang.
-                if gx < right_occupied {
-                    let a = (u32::from(*coverage) * u32::from(alpha) / 255) as u8;
-                    put(out, w, h, gx, gy, ink_rgb, a);
-                }
+                pen += glyph.advance;
             }
-            pen += glyph.advance;
         }
     });
     if drawn.is_none() {
@@ -1923,5 +2001,61 @@ mod crop_stamp_tests {
             region.origin.1
         );
         assert_eq!(region.origin.1, 71);
+    }
+}
+
+#[cfg(test)]
+mod title_text_tests {
+    use super::*;
+    use crate::font::TitleStyle;
+
+    fn with_style(size_offset: i8, scale_percent: u16) -> TitleStyle {
+        TitleStyle {
+            size_offset,
+            scale_percent,
+            ..TitleStyle::DEFAULT
+        }
+    }
+
+    #[test]
+    fn default_style_keeps_the_built_in_title_size() {
+        let built_in = (TITLEBAR_HEIGHT as f32 * 0.42).max(8.0);
+        assert_eq!(title_font_px(TitleStyle::DEFAULT, 1.0), built_in);
+        assert_eq!(title_font_px(TitleStyle::DEFAULT, 2.0), built_in * 2.0);
+    }
+
+    #[test]
+    fn size_offset_adds_logical_pixels_before_the_device_scale() {
+        let base = title_font_px(with_style(0, 100), 1.0);
+        assert!((title_font_px(with_style(2, 100), 1.0) - (base + 2.0)).abs() < 1e-4);
+        assert!((title_font_px(with_style(2, 100), 1.25) - (base + 2.0) * 1.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn text_scale_multiplies_the_title_and_device_scale_applies_once_more() {
+        let base = title_font_px(with_style(0, 100), 1.0);
+        assert!((title_font_px(with_style(0, 125), 1.0) - base * 1.25).abs() < 1e-4);
+        assert!((title_font_px(with_style(0, 125), 1.25) - base * 1.25 * 1.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn baseline_centres_the_x_height_and_follows_the_title_size() {
+        assert_eq!(title_baseline(40, 10.0), 20 + 4);
+        assert_eq!(title_baseline(40, 12.0), 20 + 4);
+        let larger = title_font_px(with_style(2, 125), 1.0);
+        let default = title_font_px(TitleStyle::DEFAULT, 1.0);
+        assert_eq!(title_baseline(40, larger), 20 + (larger * 0.36).round() as i32);
+        assert!(title_baseline(40, larger) >= title_baseline(40, default));
+    }
+
+    #[test]
+    fn bold_widens_each_stroke_one_pixel_to_the_right_within_its_row() {
+        let row = [0_u8, 255, 0];
+        assert_eq!(emboldened(&row, 0, 3), 0);
+        assert_eq!(emboldened(&row, 1, 3), 255);
+        assert_eq!(emboldened(&row, 2, 3), 255);
+        // The first column of the next row must not read the previous row's last pixel.
+        let two_rows = [0_u8, 0, 255, 0, 0, 0];
+        assert_eq!(emboldened(&two_rows, 3, 3), 0);
     }
 }

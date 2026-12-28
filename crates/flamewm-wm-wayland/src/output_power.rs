@@ -172,7 +172,8 @@ fn next_apply(output: &str, state: &mut OutputPower) -> Option<Apply> {
 #[derive(Debug, Default)]
 pub struct PowerRegistry {
     outputs: BTreeMap<String, OutputPower>,
-    idle_inhibitors: u32,
+    /// Some idle inhibitor is alive. A level set from the compositor's pruned inhibitor set.
+    inhibited: bool,
     /// An idle timeout has turned at least one output off since the last time
     /// `input_activity` found none left to wake. Gates the per-event scan.
     idle_ever_fired: bool,
@@ -198,11 +199,15 @@ impl PowerRegistry {
     }
 
     /// Adds an output on connect. An existing entry keeps its power state (so a re-register
-    /// never wakes an output that a client turned off) but refreshes its capability.
+    /// never wakes an output that a client turned off) but refreshes its capability. A probe that
+    /// finds no mechanism does not replace a known one: a transient property read error during a
+    /// device rebuild would otherwise leave an off output that no request can wake.
     pub fn register(&mut self, output: &str, capability: Capability) {
         match self.outputs.entry(output.to_owned()) {
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().capability = capability;
+                if capability != Capability::None {
+                    entry.get_mut().capability = capability;
+                }
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(OutputPower::new(capability));
@@ -335,25 +340,15 @@ impl PowerRegistry {
         }
     }
 
-    /// An idle inhibitor (idle-inhibit or fullscreen video) appeared. Does not wake outputs.
-    pub fn inhibit_add(&mut self) {
-        self.idle_inhibitors = self.idle_inhibitors.saturating_add(1);
-    }
-
-    /// An idle inhibitor went away.
-    pub fn inhibit_remove(&mut self) {
-        self.idle_inhibitors = self.idle_inhibitors.saturating_sub(1);
-    }
-
-    /// Reports whether any idle inhibitor is alive right now. Prefer this over add/remove calls: the
-    /// compositor's inhibitor set prunes dead surfaces, so counted add/remove can drift.
+    /// Records whether any idle inhibitor is alive right now. Does not wake outputs. A level, not a
+    /// count: the compositor's inhibitor set prunes dead surfaces, so counted add/remove would drift.
     pub fn set_idle_inhibited(&mut self, inhibited: bool) {
-        self.idle_inhibitors = u32::from(inhibited);
+        self.inhibited = inhibited;
     }
 
     #[must_use]
     pub fn idle_inhibited(&self) -> bool {
-        self.idle_inhibitors > 0
+        self.inhibited
     }
 
     /// True when the idle timer has work: some controllable output is still meant to be on. When
@@ -674,10 +669,10 @@ mod tests {
     #[test]
     fn idle_timeout_is_blocked_by_inhibitor_until_released() {
         let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
-        reg.inhibit_add();
+        reg.set_idle_inhibited(true);
         assert_eq!(reg.idle_timeout().len(), 0);
         assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::On));
-        reg.inhibit_remove();
+        reg.set_idle_inhibited(false);
         assert_eq!(reg.idle_timeout().len(), 1);
     }
 
@@ -686,7 +681,7 @@ mod tests {
         let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
         reg.idle_timeout();
         reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
-        reg.inhibit_add();
+        reg.set_idle_inhibited(true);
         assert_eq!(reg.target_mode("DP-1"), Some(PowerMode::Off));
     }
 
@@ -749,6 +744,16 @@ mod tests {
         reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
         reg.register("DP-1", Capability::ConnectorDpms);
         assert_eq!(reg.applied_mode("DP-1"), Some(PowerMode::Off));
+    }
+
+    #[test]
+    fn failed_probe_on_rebuild_keeps_the_wake_path() {
+        let mut reg = registry(&[("DP-1", Capability::ConnectorDpms)]);
+        reg.request("DP-1", PowerMode::Off, OffReason::Idle).unwrap();
+        reg.finish_apply("DP-1", PowerMode::Off, true).unwrap();
+        // A property read error on rebuild probes as no mechanism; the known one must survive it.
+        reg.register("DP-1", Capability::None);
+        assert_eq!(reg.input_activity().len(), 1, "idle-off output stays wakeable");
     }
 
     #[test]
@@ -884,15 +889,6 @@ mod tests {
         assert!(reg.idle_inhibited());
         reg.set_idle_inhibited(false);
         assert!(!reg.idle_inhibited());
-    }
-
-    #[test]
-    fn inhibit_remove_saturates_at_zero() {
-        let mut reg = PowerRegistry::default();
-        reg.inhibit_remove();
-        assert!(!reg.idle_inhibited());
-        reg.inhibit_add();
-        assert!(reg.idle_inhibited());
     }
 
     #[test]

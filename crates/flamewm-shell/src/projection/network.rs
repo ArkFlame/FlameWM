@@ -56,6 +56,23 @@ pub fn airplane_radios_disabled(system: &flamewm_api::system::SystemSnapshot) ->
         && (!system.bluetooth.available || !system.bluetooth.powered)
 }
 
+/// The sign-in URL the popup may open, or `None`. Mirrors `captive_portal_open_url` in
+/// `flamewm_integrations_core::network`: `http` or `https`, printable ASCII without spaces, at
+/// most 2048 bytes. The producer validates first; this check runs again because the value
+/// crosses a process boundary before it reaches the opener.
+#[must_use]
+pub fn captive_portal_url(network: &flamewm_api::system::NetworkSnapshot) -> Option<&str> {
+    const MAX_URL_BYTES: usize = 2048;
+    let url = network.captive_portal.as_deref()?;
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let usable = !rest.is_empty()
+        && url.len() <= MAX_URL_BYTES
+        && url.bytes().all(|byte| byte.is_ascii_graphic());
+    usable.then_some(url)
+}
+
 /// Keyboard focus ring: the focused network row gets the live accent outline; the others clear it.
 pub fn project_network_focus(
     document: &mut impl UiDocumentAccess,
@@ -232,6 +249,12 @@ pub fn project_network_full(
     document.text_ref("network-connected-status", &status)?;
     document.visible("network-connected-row", connected.is_some())?;
     document.visible("network-connected", connected.is_some())?;
+    // Sign-in row: only while NetworkManager reports a portal with a URL that passes the check.
+    document.visible("network-portal-row", captive_portal_url(network).is_some())?;
+    document.visible(
+        "network-hidden-join",
+        network.wifi_enabled && network.wifi_hardware_enabled,
+    )?;
     if let Some(popover) = popover {
         // The dedicated connected row above already names the connection; repeating
         // "Connected to X" in the subtitle would render the same state twice. The

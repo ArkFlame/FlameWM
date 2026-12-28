@@ -684,6 +684,7 @@ struct Inbox {
     history: NotificationHistory,
     history_links: BTreeMap<u32, HistoryLink>,
     images: ImageWorker,
+    inhibitions: Inhibitions,
 }
 
 impl Inbox {
@@ -695,6 +696,7 @@ impl Inbox {
             history,
             history_links: BTreeMap::new(),
             images: ImageWorker::default(),
+            inhibitions: Inhibitions::default(),
         }
     }
 
@@ -712,6 +714,7 @@ impl Inbox {
             &mut self.history,
             &mut self.history_links,
             &mut self.images,
+            &mut self.inhibitions,
             &mut Vec::new(),
             &mut false,
             Instant::now(),
@@ -990,6 +993,7 @@ fn transient_skips_history_and_markup_is_stripped_on_notify() {
             &mut inbox.history,
             &mut inbox.history_links,
             &mut inbox.images,
+            &mut inbox.inhibitions,
             &mut Vec::new(),
             &mut false,
             Instant::now(),
@@ -1082,6 +1086,45 @@ fn duplicate_bypasses_the_active_queue_cap() {
         "a duplicate must not be refused by the full queue"
     );
     assert_eq!(inbox.notifications.len(), MAX_NOTIFICATIONS);
+}
+
+#[test]
+fn refused_notification_is_still_recorded_in_history() {
+    let mut inbox = Inbox::new(NotificationHistory::new(MAX_NOTIFICATIONS + 2));
+    for index in 0..MAX_NOTIFICATIONS {
+        let summary = format!("message {index}");
+        assert!(notify_id(inbox.notify("mail", &summary, 1)).is_some());
+    }
+    assert_eq!(inbox.history.len(), MAX_NOTIFICATIONS);
+    assert!(
+        notify_id(inbox.notify("chat", "refused", 1)).is_none(),
+        "the full queue refuses a new toast"
+    );
+    assert_eq!(inbox.notifications.len(), MAX_NOTIFICATIONS);
+    assert_eq!(inbox.history.len(), MAX_NOTIFICATIONS + 1);
+    assert_eq!(
+        inbox.history.entries().next().unwrap().view.summary,
+        "refused"
+    );
+    assert!(
+        notify_id(inbox.notify("chat", "refused", 1)).is_none(),
+        "the repeat is refused again"
+    );
+    assert_eq!(
+        inbox.history.len(),
+        MAX_NOTIFICATIONS + 1,
+        "an identical repeat of the newest entry is not stored twice"
+    );
+}
+
+#[test]
+fn oversized_text_is_cut_to_the_supported_size_not_refused() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let summary = "s".repeat(MAX_TEXT_BYTES + 100);
+    assert!(notify_id(inbox.notify("mail", &summary, 1)).is_some());
+    let shown = &inbox.notifications.values().next().unwrap().view;
+    assert_eq!(shown.summary.len(), MAX_TEXT_BYTES);
+    assert_eq!(inbox.history.len(), 1);
 }
 
 #[test]
@@ -1188,6 +1231,7 @@ fn vanished_client_toasts_are_closed_and_reported() {
         &mut inbox.history,
         &mut inbox.history_links,
         &mut inbox.images,
+        &mut inbox.inhibitions,
         &mut signals,
         &mut false,
         Instant::now(),
@@ -1249,6 +1293,7 @@ fn another_connection_closes_a_notification_by_id() {
         &mut inbox.history,
         &mut inbox.history_links,
         &mut inbox.images,
+        &mut inbox.inhibitions,
         &mut signals,
         &mut false,
         Instant::now(),
@@ -1467,4 +1512,168 @@ fn replacing_a_dismissed_entry_keeps_its_id_with_or_without_do_not_disturb() {
         inbox.history.entries().next().unwrap().view.summary,
         "three"
     );
+}
+
+#[test]
+fn auto_dnd_silences_normal_popups_like_the_user_switch() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    inbox.history.set_auto_dnd(true);
+
+    inbox.notify("chat", "quiet", 1);
+    assert_eq!(inbox.notifications.len(), 0);
+    assert_eq!(inbox.updates.len(), 0);
+    assert_eq!(inbox.history.len(), 1, "the suppressed popup is still recorded");
+
+    inbox.notify("chat", "alarm", 2);
+    assert_eq!(inbox.notifications.len(), 1, "critical still shows");
+    assert_eq!(inbox.history.len(), 2);
+}
+
+#[test]
+fn auto_dnd_is_in_memory_and_leaves_the_user_switch_alone() {
+    let mut history = NotificationHistory::new(10);
+    let revision = history.revision();
+    history.set_auto_dnd(true);
+    assert!(history.auto_dnd());
+    assert!(!history.dnd(), "the user's switch is untouched");
+    assert_eq!(history.revision(), revision, "not a change to persist");
+    history.set_auto_dnd(false);
+    assert!(!history.auto_dnd());
+    assert_eq!(history.revision(), revision);
+}
+
+/// An `Inhibit(application, reason, hints)` call from `sender`.
+fn inhibit_call(sender: &str) -> Message {
+    let mut call = Message::new_method_call(
+        NOTIFICATIONS_SERVICE,
+        NOTIFICATIONS_PATH,
+        NOTIFICATIONS_INTERFACE,
+        "Inhibit",
+    )
+    .expect("inhibit call");
+    call.set_serial(1);
+    call.set_sender(Some(
+        dbus::strings::BusName::new(sender).expect("valid sender name"),
+    ));
+    let hints = MessageItem::from_dict(std::iter::once(Ok::<_, ()>((
+        "desktop-entry".to_owned(),
+        MessageItem::Str("game".to_owned()),
+    ))))
+    .expect("hints");
+    call.append_items(&[
+        MessageItem::Str("game".to_owned()),
+        MessageItem::Str("playing".to_owned()),
+        hints,
+    ]);
+    call
+}
+
+/// An `UnInhibit(cookie)` call from `sender`.
+fn uninhibit_call(sender: &str, cookie: u32) -> Message {
+    let mut call = Message::new_method_call(
+        NOTIFICATIONS_SERVICE,
+        NOTIFICATIONS_PATH,
+        NOTIFICATIONS_INTERFACE,
+        "UnInhibit",
+    )
+    .expect("uninhibit call");
+    call.set_serial(1);
+    call.set_sender(Some(
+        dbus::strings::BusName::new(sender).expect("valid sender name"),
+    ));
+    call.append_items(&[MessageItem::UInt32(cookie)]);
+    call
+}
+
+/// The cookie a successful `Inhibit` returned; `None` for an error reply.
+fn cookie_of(disposition: MessageDisposition) -> Option<u32> {
+    let MessageDisposition::Reply(reply) = disposition else {
+        return None;
+    };
+    (reply.msg_type() == MessageType::MethodReturn).then(|| reply.read1::<u32>().expect("cookie"))
+}
+
+/// True for a successful reply that carries no arguments, such as `UnInhibit`'s.
+fn is_method_return(disposition: &MessageDisposition) -> bool {
+    matches!(
+        disposition,
+        MessageDisposition::Reply(reply) if reply.msg_type() == MessageType::MethodReturn
+    )
+}
+
+#[test]
+fn inhibit_is_released_by_its_owner_only() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let cookie = cookie_of(inbox.call(&inhibit_call(":1.40"))).expect("inhibit reply");
+    assert_ne!(cookie, 0);
+    assert!(!inbox.inhibitions.is_empty());
+
+    assert!(
+        !is_method_return(&inbox.call(&uninhibit_call(":1.41", cookie))),
+        "another caller's release is an error"
+    );
+    assert!(!inbox.inhibitions.is_empty());
+
+    assert!(is_method_return(&inbox.call(&uninhibit_call(":1.40", cookie))));
+    assert!(inbox.inhibitions.is_empty(), "the owner's release drops it");
+}
+
+#[test]
+fn inhibit_is_dropped_when_its_owner_leaves_the_bus() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    cookie_of(inbox.call(&inhibit_call(":1.40"))).expect("first");
+    cookie_of(inbox.call(&inhibit_call(":1.40"))).expect("second");
+    cookie_of(inbox.call(&inhibit_call(":1.41"))).expect("other");
+
+    let mut signal = Message::new_signal(DBUS_PATH, DBUS_INTERFACE, NAME_OWNER_CHANGED)
+        .expect("owner changed signal");
+    signal.set_sender(Some(
+        dbus::strings::BusName::new(DBUS_SERVICE).expect("valid bus name"),
+    ));
+    signal.append_items(&[
+        MessageItem::Str(":1.40".to_owned()),
+        MessageItem::Str(":1.40".to_owned()),
+        MessageItem::Str(String::new()),
+    ]);
+    let mut signals = Vec::new();
+    handle_message(
+        &signal,
+        &mut ProviderState::Owned,
+        &mut inbox.notifications,
+        &mut inbox.updates,
+        &mut inbox.next_id,
+        &mut inbox.history,
+        &mut inbox.history_links,
+        &mut inbox.images,
+        &mut inbox.inhibitions,
+        &mut signals,
+        &mut false,
+        Instant::now(),
+    );
+
+    assert!(
+        !inbox.inhibitions.is_empty(),
+        "the remaining client still holds its inhibition"
+    );
+    assert_eq!(inbox.inhibitions.release_owner(":1.41"), 1);
+    assert!(inbox.inhibitions.is_empty());
+}
+
+#[test]
+fn malformed_inhibit_is_refused() {
+    let mut inbox = Inbox::new(NotificationHistory::new(10));
+    let mut call = Message::new_method_call(
+        NOTIFICATIONS_SERVICE,
+        NOTIFICATIONS_PATH,
+        NOTIFICATIONS_INTERFACE,
+        "Inhibit",
+    )
+    .expect("call");
+    call.set_serial(1);
+    call.set_sender(Some(
+        dbus::strings::BusName::new(":1.40").expect("valid sender name"),
+    ));
+    call.append_items(&[MessageItem::Str("game".to_owned())]);
+    assert!(cookie_of(inbox.call(&call)).is_none());
+    assert!(inbox.inhibitions.is_empty(), "a refused call holds nothing");
 }

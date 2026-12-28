@@ -96,9 +96,26 @@ pub fn log_in(
     };
     // The session has started; a failed save only means the next greeter opens unselected.
     if let Err(error) = save_last(Path::new(LAST_PATH), &last) {
-        eprintln!("flamegreet: could not remember the last choice: {error}");
+        flamewm_api::diag_eprintln!("flamegreet: could not remember the last choice: {error}");
     }
     Ok(())
+}
+
+/// Longest refusal text the status line shows, in characters. The status line does not wrap, so the
+/// cap keeps "Authentication unavailable: " plus the text inside the lock's message box.
+const DETAIL_MAX_CHARS: usize = 48;
+
+/// The status-line detail for a refused login: greetd's own description, or the protocol note for
+/// other failures. Control characters become spaces and the text is capped. `None` when empty.
+#[must_use]
+pub fn refusal_detail(error: &LoginError) -> Option<String> {
+    let text: String = error
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(DETAIL_MAX_CHARS).collect())
 }
 
 /// A key the greeter reads. The presenter translates its keyboard events into these.
@@ -144,4 +161,59 @@ pub fn handle_key(
         }
     }
     KeyOutcome::Nothing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DETAIL_MAX_CHARS, LoginError, refusal_detail};
+    use flamewm_dm_ipc::ErrorType;
+
+    #[test]
+    fn greetd_description_is_the_detail() {
+        let error = LoginError::Greetd {
+            error_type: ErrorType::Error,
+            description: "No such user".into(),
+        };
+        assert_eq!(refusal_detail(&error).as_deref(), Some("No such user"));
+    }
+
+    #[test]
+    fn control_characters_become_spaces_and_edges_are_trimmed() {
+        let error = LoginError::Greetd {
+            error_type: ErrorType::Error,
+            description: "  first line\nsecond\tline  ".into(),
+        };
+        assert_eq!(
+            refusal_detail(&error).as_deref(),
+            Some("first line second line")
+        );
+    }
+
+    #[test]
+    fn long_descriptions_are_capped_by_characters() {
+        let error = LoginError::Greetd {
+            error_type: ErrorType::Error,
+            description: "é".repeat(DETAIL_MAX_CHARS + 10),
+        };
+        let detail = refusal_detail(&error).expect("a non-empty description");
+        assert_eq!(detail.chars().count(), DETAIL_MAX_CHARS);
+    }
+
+    #[test]
+    fn empty_description_shows_nothing() {
+        let error = LoginError::Greetd {
+            error_type: ErrorType::Error,
+            description: " \n".into(),
+        };
+        assert_eq!(refusal_detail(&error), None);
+    }
+
+    #[test]
+    fn protocol_failures_show_their_note() {
+        let error = LoginError::Protocol("socket closed".into());
+        assert_eq!(
+            refusal_detail(&error).as_deref(),
+            Some("greetd protocol: socket closed")
+        );
+    }
 }

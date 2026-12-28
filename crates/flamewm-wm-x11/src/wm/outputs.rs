@@ -1,5 +1,6 @@
 //! Output and work-area bookkeeping for the Wm.
 use super::*;
+use crate::client::OutputHome;
 use flamewm_window_core::dock_reserve::{ReserveEdge, cut_dock, dock_reserve_uncovered_by_struts};
 use flamewm_window_core::strut::sanitize_strut;
 
@@ -57,6 +58,17 @@ mod dock_reserve_vector_tests {
         );
         assert_eq!(with_dock_reserve(work, None), work);
     }
+}
+
+/// Where a displaced window goes when its home output is back: the same offset from the home work
+/// area, kept fully inside the work area of the output now holding that home. Monitor moves use the
+/// same rule (`flamewm_window_core::monitor::relocate_to_work_area`).
+fn returned_home_rect(home: &OutputHome, target_work: Rect) -> Rect {
+    from_core_rect(flamewm_window_core::monitor::relocate_to_work_area(
+        to_core_rect(home.rect),
+        to_core_rect(home.work_area),
+        to_core_rect(target_work),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -439,8 +451,11 @@ impl<C: Connection> Wm<'_, C> {
             // A fullscreen client keeps the output it covers by identity, not by where its rect
             // lands in the new layout. The homes are read from the layout its rect was fitted to.
             let homes = self.fullscreen_homes();
+            // The homes are read from the layout the windows sit in now, before it is replaced.
+            self.remember_output_homes();
             self.output_work_areas = next;
             self.rehome_fullscreen(&homes)?;
+            self.return_displaced_homes()?;
             // The wallpaper behind titlebars is laid out per output, as the desktop draws it.
             let geometries = self
                 .output_work_areas
@@ -453,6 +468,7 @@ impl<C: Connection> Wm<'_, C> {
             crate::frame::titlebar_backdrop::set_wallpaper_outputs(&geometries);
             self.publish_wallpaper_layout()?;
             self.reconcile_work_area()?;
+            self.note_displaced_homes();
             // `_NET_WORKAREA` is published from `work_area()`, so it must follow the Dock reserve too.
             self.publish_workspace_metadata()?;
         }
@@ -494,6 +510,95 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
+    /// Records, before the layout is replaced, the output each window sits on and that output's work
+    /// area. A window an earlier change displaced keeps its home while it still sits where that change
+    /// left it; one the user moved since takes its new output as home.
+    fn remember_output_homes(&mut self) {
+        let layout = &self.output_work_areas;
+        for state in self.clients.values_mut() {
+            if state.is_fullscreen() {
+                continue;
+            }
+            if state
+                .home
+                .as_ref()
+                .is_some_and(|home| home.away == Some(state.outer))
+            {
+                continue;
+            }
+            let Some(index) = select_output_for_rect(layout, state.outer) else {
+                continue;
+            };
+            let here = &layout[index];
+            state.home = Some(OutputHome {
+                output: here.output.clone(),
+                rect: state.outer,
+                work_area: here.work_area,
+                away: None,
+            });
+        }
+    }
+
+    /// Once the layout is settled, a window whose home output is gone sits on `away`: the frame rect
+    /// the change gave it. Until that output returns, `away` is what marks it as still displaced.
+    fn note_displaced_homes(&mut self) {
+        let layout = &self.output_work_areas;
+        for state in self.clients.values_mut() {
+            if state.is_fullscreen() {
+                continue;
+            }
+            let outer = state.outer;
+            let Some(home) = state.home.as_mut() else {
+                continue;
+            };
+            if layout.iter().any(|output| output.output == home.output) {
+                continue;
+            }
+            home.away = Some(outer);
+        }
+    }
+
+    /// Puts each window back on its home output once that output is live again, at the same offset
+    /// from the output's work area. Only a window still where the change left it returns; one the
+    /// user moved since stays put. Maximized and snapped windows are laid out again by the reconcile
+    /// that follows.
+    fn return_displaced_homes(&mut self) -> Result<(), ReplyError> {
+        let mut returns = Vec::new();
+        for (&window, state) in &self.clients {
+            if state.is_fullscreen() {
+                continue;
+            }
+            let Some(home) = state.home.as_ref() else {
+                continue;
+            };
+            if home.away != Some(state.outer) {
+                continue;
+            }
+            let Some(target) = self
+                .output_work_areas
+                .iter()
+                .find(|output| output.output == home.output)
+            else {
+                continue;
+            };
+            returns.push((window, returned_home_rect(home, target.work_area)));
+        }
+        for (window, rect) in returns {
+            let Some(state) = self.clients.get_mut(&window) else {
+                continue;
+            };
+            state.set_outer(rect);
+            if let Some(home) = state.home.as_mut() {
+                home.away = None;
+            }
+            self.apply_frame_geometry(window)?;
+            self.layout_input_children(window)?;
+            self.paint_chrome(window)?;
+            self.publish_window_state(window)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn output_for_rect(&self, rect: Rect) -> Option<&OutputWorkArea> {
         select_output_for_rect(&self.output_work_areas, rect)
             .map(|index| &self.output_work_areas[index])
@@ -509,15 +614,29 @@ impl<C: Connection> Wm<'_, C> {
         y: i32,
         fallback: Rect,
     ) -> Option<&OutputWorkArea> {
-        self.output_work_areas
-            .iter()
-            .find(|output| {
-                x >= output.geometry.x
-                    && x < output.geometry.right()
-                    && y >= output.geometry.y
-                    && y < output.geometry.bottom()
-            })
+        self.output_containing(x, y)
             .or_else(|| self.output_for_rect(fallback))
+    }
+
+    /// The output whose geometry contains the root point, with no fallback.
+    fn output_containing(&self, x: i32, y: i32) -> Option<&OutputWorkArea> {
+        self.output_work_areas.iter().find(|output| {
+            x >= output.geometry.x
+                && x < output.geometry.right()
+                && y >= output.geometry.y
+                && y < output.geometry.bottom()
+        })
+    }
+
+    /// Connector name of the output under the pointer, which takes the brightness keys. `None` when
+    /// the pointer is on another screen or outside every output.
+    pub(crate) fn pointer_output_connector(&self) -> Option<String> {
+        let reply = self.conn.query_pointer(self.screen().root).ok()?.reply().ok()?;
+        if !reply.same_screen {
+            return None;
+        }
+        self.output_containing(i32::from(reply.root_x), i32::from(reply.root_y))
+            .map(|output| output.output.0.clone())
     }
 
     /// Output geometry and its work area at a root point; falls back to the primary work area.
@@ -610,5 +729,45 @@ mod dock_work_area_tests {
             Rect::new(0, 0, 1280, 728)
         );
         assert_eq!(strut_work_area(output(), [0; 4], None), output());
+    }
+}
+
+#[cfg(test)]
+mod output_home_tests {
+    use super::*;
+
+    fn home(rect: Rect, work_area: Rect) -> OutputHome {
+        OutputHome {
+            output: flamewm_api::OutputId::new("HDMI-1".to_owned()),
+            rect,
+            work_area,
+            away: None,
+        }
+    }
+
+    #[test]
+    fn a_returning_window_keeps_its_offset_on_its_output() {
+        // The window sat 100 px down the 1920-wide monitor on the right, from its work-area origin.
+        let monitor = home(
+            Rect::new(1600, 100, 800, 600),
+            Rect::new(1600, 0, 1920, 1000),
+        );
+        assert_eq!(
+            returned_home_rect(&monitor, Rect::new(1920, 0, 1920, 1000)),
+            Rect::new(1920, 100, 800, 600)
+        );
+    }
+
+    #[test]
+    fn a_returning_window_is_fitted_when_its_output_is_smaller_now() {
+        let monitor = home(
+            Rect::new(3100, 500, 800, 600),
+            Rect::new(1600, 0, 1920, 1000),
+        );
+        let target = Rect::new(0, 0, 1280, 800);
+        let back = returned_home_rect(&monitor, target);
+        assert!(back.x >= target.x && back.y >= target.y);
+        assert!(back.x + back.width as i32 <= target.x + target.width as i32);
+        assert!(back.y + back.height as i32 <= target.y + target.height as i32);
     }
 }

@@ -782,7 +782,22 @@ impl SessionPort for X11Desktop {
                 "no power command is available on this system",
             )
         })?;
-        flamewm_applications::spawn_reaped(Command::new(&plan.program).args(&plan.args)).map(|_| ())
+        // Restart and shut down ask the application windows to close first, then run from the WM loop
+        // (exit_flow), which reports a logind refusal. Suspend and hibernate start at once, through the
+        // same reaper, so a refused sleep (an inhibitor is held) shows a notice instead of failing silently.
+        if matches!(
+            verb,
+            flamewm_api::session::PowerVerb::Reboot | flamewm_api::session::PowerVerb::Poweroff
+        ) {
+            flamewm_x11_desktop::request_session_power(verb);
+            return Ok(());
+        }
+        let mut command = Command::new(&plan.program);
+        command.args(&plan.args);
+        flamewm_applications::session_exit::spawn_power_command(
+            &mut command,
+            flamewm_applications::session_exit::ExitAction::Power(verb),
+        )
     }
 }
 

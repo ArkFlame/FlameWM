@@ -464,6 +464,26 @@ fn snapped_modes_commit_every_shared_edge_and_corner_target() {
 }
 
 #[test]
+fn snap_to_tile_keeps_the_exact_tile_and_its_work_area() {
+    let floating = Rect::new(120, 130, 640, 420);
+    // A stack slot of half height: its canonical target is the top-right quarter's neighbour, but the
+    // stored tile must survive as the frame rather than collapsing onto a canonical rect.
+    let tile = flamewm_api::Rect::new(400, 300, 400, 300);
+    let mut model = WindowModel::new(1);
+    model.configure(true, 0);
+    model.add(1, floating, 0);
+    model.snap_to_tile(1, SnapTarget::BottomRightQuarter, tile, WORK, floating, (0, 0));
+    let window = model.get(1).unwrap();
+    assert_eq!(window.mode, Mode::Snapped(SnapTarget::BottomRightQuarter));
+    assert_eq!(window.snap_frame, tile);
+    assert_eq!(window.snap_tile.map(|(_, stored)| stored), Some(tile));
+    assert_eq!(window.restore, floating);
+    // A plain snap clears the exact tile again.
+    model.snap_to(1, SnapTarget::LeftHalf, WORK, floating, (0, 0));
+    assert_eq!(model.get(1).unwrap().snap_tile, None);
+}
+
+#[test]
 fn snap_preview_and_commit_share_margin_and_titlebar_conversion() {
     let work = Rect::new(0, 0, 1000, 700);
     let floating = Rect::new(120, 130, 640, 420);

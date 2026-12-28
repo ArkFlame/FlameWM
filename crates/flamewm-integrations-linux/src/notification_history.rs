@@ -87,6 +87,9 @@ pub struct NotificationHistory {
     capacity: usize,
     next_seq: u64,
     dnd: bool,
+    /// Automatic Do Not Disturb (fullscreen, application inhibition). In memory only: never
+    /// persisted, journaled or counted as a change, so it cannot dirty the history file.
+    auto_dnd: bool,
     muted_apps: BTreeSet<String>,
     revision: u64,
     /// Sum of [`entry_text_bytes`] over `entries`; kept in step by every mutation.
@@ -160,6 +163,7 @@ impl NotificationHistory {
             capacity: capacity.max(1),
             next_seq: 1,
             dnd: false,
+            auto_dnd: false,
             muted_apps: BTreeSet::new(),
             revision: 0,
             text_bytes: 0,
@@ -176,8 +180,8 @@ impl NotificationHistory {
     /// Records a notification and returns whether it may show a popup.
     ///
     /// Every notification is stored. Popup rules: a muted application never pops up, not even
-    /// for critical urgency. Under Do Not Disturb only critical notifications pop up.
-    /// The oldest entry is evicted once capacity is reached.
+    /// for critical urgency. Under Do Not Disturb, the user's or the automatic one, only critical
+    /// notifications pop up. The oldest entry is evicted once capacity is reached.
     pub fn record(&mut self, view: NotificationView, received_at_ms: u64) -> PopupDecision {
         let decision = self.popup_decision(view.app_key.as_deref(), view.urgency);
         self.push(view, received_at_ms);
@@ -194,7 +198,7 @@ impl NotificationHistory {
     ) -> PopupDecision {
         if app_key.is_some_and(|key| self.muted_apps.contains(key)) {
             PopupDecision::Suppress(SuppressReason::AppMuted)
-        } else if self.dnd && urgency != NotificationUrgency::Critical {
+        } else if (self.dnd || self.auto_dnd) && urgency != NotificationUrgency::Critical {
             PopupDecision::Suppress(SuppressReason::DoNotDisturb)
         } else {
             PopupDecision::Show
@@ -396,6 +400,17 @@ impl NotificationHistory {
     #[must_use]
     pub const fn dnd(&self) -> bool {
         self.dnd
+    }
+
+    /// Sets the automatic Do Not Disturb. It only changes which new popups show, so it does not
+    /// bump the revision, touch the journal or schedule a save; the user's switch stays [`Self::dnd`].
+    pub const fn set_auto_dnd(&mut self, active: bool) {
+        self.auto_dnd = active;
+    }
+
+    #[must_use]
+    pub const fn auto_dnd(&self) -> bool {
+        self.auto_dnd
     }
 
     /// Returns false when the mute set is full or `app_name` exceeds the persisted-name cap and

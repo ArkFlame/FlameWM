@@ -490,30 +490,24 @@ impl<C: Connection> Wm<'_, C> {
     /// class second. Cached on the owner at manage time; paint never reads
     /// the property.
     pub(super) fn wm_identity(&self, client: Window) -> (String, String) {
-        let raw = self
-            .conn
-            .get_property(false, client, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 1024)
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .map(|reply| reply.value)
-            .unwrap_or_default();
+        let raw = read_full_property(
+            self.conn,
+            client,
+            AtomEnum::WM_CLASS.into(),
+            AtomEnum::STRING.into(),
+        )
+        .unwrap_or_default();
         let (instance, class) = parse_wm_class(&raw);
         (instance.into_owned(), class.into_owned())
     }
 
     pub(super) fn read_title(&self, client: Window) -> Result<String, ReplyError> {
-        let utf8 = self
-            .conn
-            .get_property(
-                false,
-                client,
-                self.atoms.net_wm_name,
-                self.atoms.utf8_string,
-                0,
-                1024,
-            )?
-            .reply()?
-            .value;
+        let utf8 = read_full_property(
+            self.conn,
+            client,
+            self.atoms.net_wm_name,
+            self.atoms.utf8_string,
+        )?;
         // The legacy WM_NAME is requested only when _NET_WM_NAME is empty. Modern clients set the
         // UTF-8 name, so a title notify costs one GetProperty instead of two; the fallback then
         // adds one round trip only for the clients that need it.
@@ -598,6 +592,81 @@ pub(super) fn title_bytes_or_fallback<E>(
     }
 }
 
+/// Largest window property read in full. A longer value is cut here, on a character boundary.
+const PROPERTY_CAP_BYTES: usize = 64 * 1024;
+/// CARD32 units requested per page: 4096 bytes, the single-request read this replaces.
+const PROPERTY_PAGE_UNITS: u32 = 1024;
+
+/// Reads a whole window property: the first page, then further pages while the server reports
+/// bytes left, up to [`PROPERTY_CAP_BYTES`]. A short value still costs one round trip.
+pub(super) fn read_full_property<C: Connection>(
+    conn: &C,
+    window: Window,
+    property: Atom,
+    property_type: Atom,
+) -> Result<Vec<u8>, ReplyError> {
+    assemble_property_pages(PROPERTY_CAP_BYTES, |offset| -> Result<(Vec<u8>, u32), ReplyError> {
+        let reply = conn
+            .get_property(
+                false,
+                window,
+                property,
+                property_type,
+                offset,
+                PROPERTY_PAGE_UNITS,
+            )?
+            .reply()?;
+        Ok((reply.value, reply.bytes_after))
+    })
+}
+
+/// Pure: assembles a property from its pages. `fetch(offset_units)` returns the page that starts at
+/// that offset (in CARD32 units) and the bytes the server still holds after it. Stops at the last
+/// page, or at `cap_bytes`, where the cut is moved back to a character boundary.
+pub(super) fn assemble_property_pages<E>(
+    cap_bytes: usize,
+    mut fetch: impl FnMut(u32) -> Result<(Vec<u8>, u32), E>,
+) -> Result<Vec<u8>, E> {
+    let mut out = Vec::new();
+    loop {
+        // Every page before the last is a whole number of CARD32 units, so this offset is exact.
+        let offset = u32::try_from(out.len() / 4).unwrap_or(u32::MAX);
+        let (page, bytes_after) = fetch(offset)?;
+        out.extend_from_slice(&page);
+        if bytes_after == 0 || page.is_empty() || out.len() >= cap_bytes {
+            break;
+        }
+    }
+    // A complete value that ends exactly on a character is left whole by `utf8_cut`.
+    if out.len() >= cap_bytes {
+        out.truncate(utf8_cut(&out, cap_bytes));
+    }
+    Ok(out)
+}
+
+/// Pure: the length of the longest prefix of `bytes`, at most `cut` long, that does not end inside a
+/// UTF-8 sequence. The data past `cut` is treated as missing, so a character that `cut` splits is
+/// dropped even when `cut` is exactly the end of `bytes`.
+pub(super) fn utf8_cut(bytes: &[u8], cut: usize) -> usize {
+    let cut = cut.min(bytes.len());
+    // A UTF-8 character is at most 4 bytes, so its lead byte is among the 4 bytes before `cut`.
+    let lead = (cut.saturating_sub(4)..cut)
+        .rev()
+        .find(|&index| (bytes[index] & 0xC0) != 0x80);
+    match lead {
+        Some(start) => {
+            let width = match bytes[start] {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF7 => 4,
+                _ => 1,
+            };
+            if start + width > cut { start } else { cut }
+        }
+        None => cut,
+    }
+}
+
 /// Pure: window title text from raw property bytes (lossy UTF-8, NUL padding removed).
 pub(super) fn title_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim_matches('\0').to_owned()
@@ -657,6 +726,76 @@ mod title_read_tests {
     fn title_text_strips_nul_padding_and_is_lossy() {
         assert_eq!(title_text(b"Notes\0\0"), "Notes");
         assert_eq!(title_text(&[0x61, 0xff, 0x62]), "a\u{fffd}b");
+    }
+}
+
+#[cfg(test)]
+mod property_page_tests {
+    use super::{assemble_property_pages, utf8_cut};
+
+    /// Serves `bytes` the way a server does: pages of at most 4096 bytes, and `bytes_after` for the
+    /// rest. `offset` is in CARD32 units, as the protocol has it.
+    fn serve(bytes: &[u8]) -> impl FnMut(u32) -> Result<(Vec<u8>, u32), ()> + '_ {
+        move |offset| {
+            let start = offset as usize * 4;
+            let end = (start + 4096).min(bytes.len());
+            let after = u32::try_from(bytes.len() - end).expect("test property fits in u32");
+            Ok((bytes[start..end].to_vec(), after))
+        }
+    }
+
+    #[test]
+    fn title_longer_than_one_page_is_returned_whole() {
+        let title = "x".repeat(5000);
+        let got: Vec<u8> = assemble_property_pages(65_536, serve(title.as_bytes())).unwrap();
+        assert_eq!(got, title.as_bytes());
+    }
+
+    #[test]
+    fn multibyte_title_longer_than_one_page_is_returned_whole() {
+        let title = "é".repeat(2500);
+        let got: Vec<u8> = assemble_property_pages(65_536, serve(title.as_bytes())).unwrap();
+        assert_eq!(String::from_utf8(got).unwrap(), title);
+    }
+
+    #[test]
+    fn cut_at_the_cap_falls_on_a_character_boundary() {
+        // "a" then two-byte characters: byte 65 536 is the second byte of a character.
+        let title = format!("a{}", "é".repeat(40_000));
+        let got: Vec<u8> = assemble_property_pages(65_536, serve(title.as_bytes())).unwrap();
+        assert_eq!(got.len(), 65_535);
+        assert!(std::str::from_utf8(&got).is_ok());
+    }
+
+    #[test]
+    fn cut_at_the_cap_keeps_a_whole_character_that_ends_on_it() {
+        // A plain ASCII title cut exactly at the cap keeps all of its bytes.
+        let title = "b".repeat(70_000);
+        let got: Vec<u8> = assemble_property_pages(65_536, serve(title.as_bytes())).unwrap();
+        assert_eq!(got.len(), 65_536);
+    }
+
+    #[test]
+    fn error_from_a_page_is_returned_as_is() {
+        let result = assemble_property_pages(65_536, |_| Err::<(Vec<u8>, u32), _>("reply failed"));
+        assert_eq!(result, Err("reply failed"));
+    }
+
+    #[test]
+    fn utf8_cut_backs_up_over_a_split_character() {
+        // "a" then "é" (C3 A9): a cut after the lead byte drops the whole "é".
+        assert_eq!(utf8_cut("aé".as_bytes(), 2), 1);
+        assert_eq!(utf8_cut("aé".as_bytes(), 3), 3);
+        // A four-byte character ("😀") cut after its first byte drops it entirely.
+        assert_eq!(utf8_cut("😀".as_bytes(), 1), 0);
+        assert_eq!(utf8_cut("😀".as_bytes(), 4), 4);
+    }
+
+    #[test]
+    fn utf8_cut_is_the_identity_away_from_a_split() {
+        assert_eq!(utf8_cut(b"abc", 2), 2);
+        assert_eq!(utf8_cut(b"abc", 0), 0);
+        assert_eq!(utf8_cut(b"ab", 10), 2);
     }
 }
 

@@ -52,12 +52,17 @@ impl ExplorerApp {
             col_modified: self.widths.modified as u32,
             col_size: self.widths.size as u32,
             col_kind: self.widths.kind as u32,
+            sort: self.column_sort,
         }
     }
 
+    /// Persists this window's view. Only what this window changed since its last load or save replaces the stored
+    /// value, so another open window's choices survive. The baseline advances only after a successful write.
     pub(crate) fn save_prefs(&mut self) {
-        if let Err(error) = prefs::save(&prefs::config_dir(), &self.current_prefs()) {
-            self.model.status = format!("Could not save Explorer settings: {error}");
+        let mine = self.current_prefs();
+        match prefs::save(&prefs::config_dir(), &mine, &self.saved_prefs) {
+            Ok(()) => self.saved_prefs = mine,
+            Err(error) => self.model.status = format!("Could not save Explorer settings: {error}"),
         }
     }
 
@@ -171,12 +176,49 @@ impl ExplorerApp {
         };
     }
 
+    /// Opens another Explorer window on the active tab's folder (Dolphin's New Window). The new process
+    /// takes a local directory argument only, so a remote tab reports that instead of spawning.
+    pub(crate) fn open_new_window(&mut self) {
+        let directory = self.model.tab().path().to_path_buf();
+        if remote::is_remote(&directory) {
+            self.model.status = "New window opens local folders only".into();
+            return;
+        }
+        let Ok(executable) = std::env::current_exe() else {
+            self.model.status = "New window unavailable".into();
+            return;
+        };
+        let mut command = explorer_window_command(&executable, &directory);
+        self.model.status = match flamewm_applications::spawn_reaped(&mut command) {
+            Ok(_) => "Opened new window".into(),
+            Err(e) => format!("New window failed: {e}"),
+        };
+    }
+
     pub(crate) fn spawn_ark(&mut self, args: &[&str], path: &Path) {
         let mut command = Command::new("ark");
         command.args(args).arg(path);
         match flamewm_applications::spawn_reaped(&mut command) {
             Ok(_) => self.model.status = "Opened Ark".into(),
             Err(e) => self.model.status = format!("Ark unavailable: {e}"),
+        }
+    }
+
+    /// Runs an executable the user confirmed in the Run prompt. The program runs from its own folder,
+    /// its startup badge is named after the file, and an early failed exit is reported under that name.
+    pub(crate) fn run_executable(&mut self, path: &Path) {
+        let mut command = Command::new(path);
+        if let Some(folder) = path.parent() {
+            command.current_dir(folder);
+        }
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        match flamewm_applications::spawn_file_with_feedback(&mut command, &name) {
+            Ok(()) => self.model.status = format!("Running {name}"),
+            Err(e) => self.model.status = format!("Run failed: {}", e.message),
         }
     }
 
@@ -356,7 +398,6 @@ impl ExplorerApp {
             && [
                 "open",
                 "openwith",
-                "rename",
                 "properties",
                 "extract",
                 "extracthere",
@@ -441,21 +482,10 @@ impl ExplorerApp {
                 }
             }
             "rename" => {
-                if let Some(path) = selected {
-                    // Inline rename: the name cell becomes the field, with the stem selected (folders select all).
-                    let name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let folder = self
-                        .model
-                        .tab()
-                        .entry_for_path(&path)
-                        .is_some_and(|entry| entry.directory);
-                    let select = flamewm_explorer::rename_selection(&name, folder);
-                    self.rename_target = Some(path);
-                    self.begin_edit(EditMode::Rename, name, Some(select));
+                if paths.len() > 1 {
+                    self.begin_bulk_rename(paths);
+                } else if let Some(path) = selected {
+                    self.begin_inline_rename(path);
                 }
             }
             "trash" => self.request_trash(paths),
@@ -710,4 +740,36 @@ fn read_for_dialog(path: &Path) -> Result<properties::Properties, String> {
         .map(properties::Properties::with_child_count)
         .map(properties::Properties::with_storage)
         .map_err(|e| e.to_string())
+}
+
+/// The command that starts a new Explorer process on `directory`. Split out so tests can check the
+/// program and arguments without spawning a window.
+fn explorer_window_command(executable: &Path, directory: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command.arg(directory);
+    command
+}
+
+#[cfg(test)]
+mod new_window_tests {
+    use std::ffi::OsStr;
+
+    use super::explorer_window_command;
+    use std::path::Path;
+
+    #[test]
+    fn new_window_starts_this_binary_on_the_directory() {
+        let command = explorer_window_command(
+            Path::new("/opt/flamewm/flamewm-explorer"),
+            Path::new("/home/user/Projects"),
+        );
+        assert_eq!(
+            command.get_program(),
+            OsStr::new("/opt/flamewm/flamewm-explorer")
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new("/home/user/Projects")]
+        );
+    }
 }

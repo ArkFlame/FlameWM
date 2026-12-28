@@ -25,6 +25,7 @@ DOCUMENTS = {
     "ui/shell/index.html": (None, ["ui/shell/flamewm.css"]),
     "ui/assistant/osd.html": ("crates/flamewm-assistant/src", ["ui/assistant/osd.css"]),
     "ui/index.html": (None, ["ui/flamewm.css"]),
+    "ui/calculator/calculator.html": ("crates/flamewm-calculator-app/src", ["ui/calculator/calculator.css"]),
 }
 
 # Documents checked for keyboard focus coverage only (no document-call or action mapping yet).

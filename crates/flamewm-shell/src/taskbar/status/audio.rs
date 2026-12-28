@@ -392,10 +392,7 @@ fn default_endpoint_of_kind(
     snapshot: &AudioSnapshot,
     kind: AudioEndpointKind,
 ) -> Option<&AudioEndpointSnapshot> {
-    snapshot
-        .endpoints()
-        .iter()
-        .find(|endpoint| endpoint.is_default && endpoint.kind == kind)
+    snapshot.default_endpoint(kind)
 }
 
 /// Live `(sink name, volume_percent, muted)` of the default output sink, allocation-free: the
@@ -415,6 +412,17 @@ pub fn default_sink_level(snapshot: &AudioSnapshot) -> Option<(&str, u8, bool)> 
             endpoint.muted,
         )
     })
+}
+
+/// Live `(source name, muted)` of the default input (microphone), for the microphone-mute OSD. Same
+/// availability gate as [`default_sink_level`]: a cached source must not read as a fresh mute change.
+#[must_use]
+pub fn default_source_mute(snapshot: &AudioSnapshot) -> Option<(&str, bool)> {
+    if snapshot.availability != ServiceAvailability::Available {
+        return None;
+    }
+    default_endpoint_of_kind(snapshot, AudioEndpointKind::Source)
+        .map(|endpoint| (endpoint.name.as_str(), endpoint.muted))
 }
 
 /// Resolve a stable endpoint/stream row id into one revision-fenced action.

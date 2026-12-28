@@ -92,9 +92,21 @@ fn focus_is_stranded(alive: bool, being_removed: bool) -> bool {
     !alive || being_removed
 }
 
-/// Ungrabs every popup of the chain topmost-first, each sending its `popup_done`. The root comes
-/// back once none remain, which ends the loop. Shared by a dismissal and a lock, which differ only
-/// in what they do with keyboard focus afterwards.
+/// Sends `popup_done` to every live popup tracked under `root` and removes it from the tree. Children
+/// come before parents, and each dismissal takes its subtree out of the tree, so each popup is told once.
+fn dismiss_all_popups(root: &WlSurface) {
+    for (popup, _) in PopupManager::popups_for_surface(root) {
+        let _ = PopupManager::dismiss_popup(root, &popup);
+    }
+}
+
+/// Ungrabs the chain topmost-first. Each `Topmost` ungrab dismisses one grabbed popup with its whole
+/// subtree: smithay's `PopupNode::send_done` sends `popup_done` to every popup in that subtree, children
+/// first, and removes the subtree from the tree (`third_party/smithay/src/desktop/wayland/popup/manager.rs`,
+/// `PopupNode::dismiss_popup`). A submenu or tooltip hanging off a grabbed popup is therefore told once,
+/// by that call; nothing here sends it again. The loop ends when the root comes back, and `ungrab`
+/// returns `None` once the root is dead, so it never spins. Shared by a dismissal and a lock, which
+/// differ only in what they do with keyboard focus afterwards.
 fn ungrab_chain(mut state: PopupGrabState) {
     while let Some(next) = state.grab.ungrab(PopupUngrabStrategy::Topmost) {
         if next == state.root {
@@ -191,6 +203,29 @@ impl State {
             && self.model.is_hidden(id)
         {
             self.dismiss_popup_grab();
+        }
+    }
+
+    /// Ends a chain that smithay no longer holds (`has_ended`: its grabbed popups are all gone) before a
+    /// new grab starts. Left in place it would overwrite the state and orphan its live popups on another
+    /// root, which no later outside press or root event would reach. Its keyboard grab would also refuse
+    /// the new grab. A chain smithay still holds stays as it is: a grab from another root then fails with
+    /// smithay's `NotTheTopmostPopup`, which is what the protocol asks for.
+    pub(crate) fn end_stale_popup_chain(&mut self, new_root: &WlSurface) {
+        // A destroyed grabbed popup stays in smithay's active list until `cleanup`, so `has_ended` would
+        // report a dead chain as live. Prune first, as smithay's own `grab` does.
+        self.popups.cleanup();
+        let Some(state) = self.popup_grab.take_if(|state| state.grab.has_ended()) else {
+            return;
+        };
+        // A dead root has no readable popup tree (`with_states` unwraps the surface's user data).
+        if state.root != *new_root && state.root.alive() {
+            dismiss_all_popups(&state.root);
+        }
+        if let Some(keyboard) = self.seat.get_keyboard()
+            && keyboard.is_grabbed()
+        {
+            keyboard.unset_grab(self);
         }
     }
 

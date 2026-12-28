@@ -19,7 +19,8 @@ pub use item::{
     RegistrationError, Status, parse_registration,
 };
 pub use menu::{
-    MenuEntry, MenuNode, MenuValue, TrayMenuRow, clean_label, parse_layout, top_level_rows,
+    MenuEntry, MenuNode, MenuToggle, MenuValue, TrayMenuRow, TrayRowKind, clean_label, menu_rows,
+    parse_layout,
 };
 pub use overflow::{OverflowPlan, plan_overflow};
 pub use registry::{ItemState, MAX_HOSTS, MAX_ITEMS, Registration, Registry, RegistryError};

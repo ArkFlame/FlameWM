@@ -1,4 +1,6 @@
 //! Pure projection from lock state and settings to the text shown on screen.
+use std::borrow::Cow;
+
 use crate::clock::{format_clock, format_date};
 use crate::native_time::LocalTime;
 use crate::osk::Osk;
@@ -17,7 +19,9 @@ pub struct LockView {
     pub username: String,
     pub show_username: bool,
     pub mask: String,
-    pub status: &'static str,
+    /// The attempt status line: borrowed text for the fixed statuses, owned when the greeter appends
+    /// greetd's refusal description.
+    pub status: Cow<'static, str>,
     /// The last attempt failed: the password field takes the red-tinted glass.
     pub failed: bool,
     /// The accent (`accent` setting): the focus border and the submit button.
@@ -58,9 +62,9 @@ impl LockView {
             show_username: settings.show_username,
             mask: password.masked(),
             status: if status.text().is_empty() && caps_lock {
-                CAPS_LOCK_HINT
+                Cow::Borrowed(CAPS_LOCK_HINT)
             } else {
-                status.text()
+                Cow::Borrowed(status.text())
             },
             failed: status == Status::Failed,
             accent: crate::settings::accent_rgb(settings),

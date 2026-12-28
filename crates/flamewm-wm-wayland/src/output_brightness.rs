@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use flamewm_api::output_brightness::{clamp_percent, is_panel_connector, step_percent};
+use flamewm_api::output_brightness::{
+    clamp_percent, is_panel_connector, software_gain, step_percent,
+};
 use flamewm_api::{ErrorCode, FlameError};
 use flamewm_integrations_linux::ddc_brightness::{DDC_PROGRAM, DdcWriter, ddc_bus, run_ddcutil};
 use flamewm_integrations_linux::output_brightness_store::{
@@ -53,11 +55,15 @@ pub struct OutputBrightness {
     ddc: Option<DdcWriter>,
     /// DDC state per connector. Absent until the first probe.
     buses: BTreeMap<String, Bus>,
-    /// Advances on every stored level change. The control mirror rebuilds its level list on it.
+    /// Advances on every stored level change, and on an idle dim change, which the scene stamp needs
+    /// (the control mirror rebuilds its level list on it too: a harmless extra rebuild per dim edge).
     revision: u64,
     /// Outputs whose CRTC gamma table carried their gain on the last paint. Those outputs need no
     /// overlay; every other output dims through `veil_dim_percent`.
     lut_carried: BTreeSet<String>,
+    /// Whether the idle dim is on. Transient: it scales the gain only. The stored levels, the level
+    /// file and the DDC monitors keep their values, and a restart starts with it off.
+    idle_dimmed: bool,
 }
 
 impl OutputBrightness {
@@ -78,6 +84,7 @@ impl OutputBrightness {
             buses: BTreeMap::new(),
             revision: 0,
             lut_carried: BTreeSet::new(),
+            idle_dimmed: false,
         }
     }
 
@@ -120,13 +127,32 @@ impl OutputBrightness {
         Some(bus)
     }
 
-    /// Software gain the paint path applies to `connector`: the level, unless DDC carries it.
+    /// Software gain the paint path applies to `connector`: the level, unless DDC carries it, scaled
+    /// by the idle dim while it is on.
     pub fn gamma_gain(&mut self, connector: &str) -> u8 {
-        if self.bus(connector).is_some() {
+        let hardware = if self.bus(connector).is_some() {
             100
         } else {
             self.store.level(connector)
+        };
+        software_gain(hardware, self.idle_dimmed)
+    }
+
+    /// Whether the idle dim is applied now.
+    #[must_use]
+    pub fn idle_dimmed(&self) -> bool {
+        self.idle_dimmed
+    }
+
+    /// Turns the idle dim on or off. Only the gain changes; the store is not written. Returns whether
+    /// the state changed, so the caller repaints once.
+    pub fn set_idle_dim(&mut self, dimmed: bool) -> bool {
+        if self.idle_dimmed == dimmed {
+            return false;
         }
+        self.idle_dimmed = dimmed;
+        self.revision += 1;
+        true
     }
 
     /// Applies one brightness key to `connector` and returns the new level. A DDC monitor is written
@@ -183,27 +209,33 @@ impl OutputBrightness {
     /// Black overlay, in percent, that dims `connector` when its gain is not on the gamma table.
     /// Reads the DDC bus cache, so `gamma_gain` must have resolved `connector` first (the paint loop
     /// does, before the render reads this).
-    /// Panels dim through the backlight, DDC monitors through their own controls, and a table
-    /// carrying the gain needs no overlay: those all answer 0.
+    /// A table carrying the gain needs no overlay and answers 0. Otherwise the overlay is the
+    /// complement of the gain: it is 0 at full brightness, and it is the only dim for a panel or DDC
+    /// monitor while the idle dim is on (their levels are carried by hardware, so the gain is 100).
     #[must_use]
     pub fn veil_dim_percent(&self, connector: &str) -> u8 {
-        let found = matches!(self.buses.get(connector), Some(Bus::Found(_)));
-        if is_panel_connector(connector) || found {
-            return 0;
-        }
         if self.lut_carried.contains(connector) {
             return 0;
         }
-        100 - self.store.level(connector)
+        let found = matches!(self.buses.get(connector), Some(Bus::Found(_)));
+        let hardware = if is_panel_connector(connector) || found {
+            100
+        } else {
+            self.store.level(connector)
+        };
+        100 - software_gain(hardware, self.idle_dimmed)
     }
 
-    /// Whether any output may need the overlay. The offload path draws Glow-only solids, so it
-    /// falls back to Glow while this holds.
+    /// Whether any output may need the overlay. The idle dim reaches every output, including those
+    /// with no stored level, so it holds the overlay on while it is on. The offload path draws
+    /// Glow-only solids, so it falls back to Glow while this holds.
     #[must_use]
     pub fn any_veil_dim(&self) -> bool {
-        self.store
-            .entries()
-            .any(|(connector, _)| self.veil_dim_percent(connector) > 0)
+        self.idle_dimmed
+            || self
+                .store
+                .entries()
+                .any(|(connector, _)| self.veil_dim_percent(connector) > 0)
     }
 
     /// Queues the level file on the shared disk-IO worker: a key press never waits on the disk. The
@@ -246,8 +278,27 @@ impl State {
 
     /// Steps the brightness of one external output and asks for a paint so the gain takes effect.
     pub(crate) fn step_output_brightness(&mut self, connector: &str, up: bool) {
+        // A manual change is taken from the stored level at full strength, never from the dimmed one.
+        self.restore_idle_dim();
         self.output_brightness.step(connector, up);
         self.output_brightness_changed();
+    }
+
+    /// Dims or restores the outputs for the idle timer. Repaints only on a change.
+    pub(crate) fn set_idle_dim(&mut self, dimmed: bool) {
+        if self.output_brightness.set_idle_dim(dimmed) {
+            self.output_brightness_changed();
+        }
+    }
+
+    /// Input ends the idle dim. The idle timer was armed for the dim deadline of the idle period that
+    /// just ended, so it is re-armed here; the next dim then comes on its own schedule.
+    pub(crate) fn restore_idle_dim(&mut self) {
+        if !self.output_brightness.idle_dimmed() {
+            return;
+        }
+        self.set_idle_dim(false);
+        crate::idle_notify::reschedule_idle_timer(self);
     }
 
     /// Applies an absolute level from the Settings slider. Panels keep the backlight path, and a
@@ -258,6 +309,7 @@ impl State {
         {
             return;
         }
+        self.restore_idle_dim();
         self.output_brightness.set(connector, percent);
         self.output_brightness_changed();
     }
@@ -282,9 +334,60 @@ mod veil_tests {
             buses: BTreeMap::new(),
             revision: 0,
             lut_carried: BTreeSet::new(),
+            idle_dimmed: false,
         };
         brightness.store.set(connector, percent);
         brightness
+    }
+
+    #[test]
+    fn idle_dim_scales_the_gain_and_the_veil_but_never_the_store() {
+        let mut brightness = with_level("HDMI-A-1", 60);
+        assert!(brightness.set_idle_dim(true));
+        assert_eq!(brightness.gamma_gain("HDMI-A-1"), 18);
+        assert_eq!(brightness.veil_dim_percent("HDMI-A-1"), 82);
+        assert_eq!(brightness.level("HDMI-A-1"), 60, "stored level kept");
+        assert!(brightness.set_idle_dim(false));
+        assert_eq!(brightness.gamma_gain("HDMI-A-1"), 60);
+        assert_eq!(brightness.veil_dim_percent("HDMI-A-1"), 40);
+    }
+
+    #[test]
+    fn idle_dim_change_bumps_the_revision_once_and_reports_it() {
+        let mut brightness = with_level("HDMI-A-1", 60);
+        let before = brightness.revision();
+        assert!(brightness.set_idle_dim(true));
+        assert_eq!(brightness.revision(), before + 1);
+        assert!(!brightness.set_idle_dim(true), "unchanged is not a change");
+        assert_eq!(brightness.revision(), before + 1);
+    }
+
+    #[test]
+    fn idle_dim_reaches_a_full_level_output_and_the_panel() {
+        let mut brightness = with_level("HDMI-A-1", 100);
+        assert!(!brightness.any_veil_dim());
+        brightness.set_idle_dim(true);
+        assert!(brightness.any_veil_dim());
+        assert_eq!(brightness.veil_dim_percent("HDMI-A-1"), 70);
+        assert_eq!(brightness.veil_dim_percent("eDP-1"), 70);
+    }
+
+    #[test]
+    fn idle_dim_on_a_ddc_output_scales_the_hardware_level_through_the_veil() {
+        let mut brightness = with_level("DP-2", 30);
+        brightness.buses.insert("DP-2".to_owned(), Bus::Found(7));
+        assert_eq!(brightness.veil_dim_percent("DP-2"), 0);
+        brightness.set_idle_dim(true);
+        assert_eq!(brightness.veil_dim_percent("DP-2"), 70);
+    }
+
+    #[test]
+    fn idle_dim_keeps_the_gain_on_a_gamma_table_that_carries_it() {
+        let mut brightness = with_level("HDMI-A-1", 60);
+        brightness.record_lut("HDMI-A-1", true);
+        brightness.set_idle_dim(true);
+        assert_eq!(brightness.veil_dim_percent("HDMI-A-1"), 0);
+        assert_eq!(brightness.gamma_gain("HDMI-A-1"), 18);
     }
 
     #[test]

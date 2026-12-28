@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_api::clipboard::ClipboardRequest;
 use flamewm_api::resource_status::StatusPublisher;
 use flamewm_control_dbus::PendingSession;
 
@@ -280,6 +281,21 @@ fn with_control(
     }
 }
 
+/// Applies the clipboard-history requests the control bus queued during `on_ready`, through the keeper,
+/// oldest first. A failed request is reported once; the shell lists the history again on its next request.
+fn apply_clipboard_request(host: &mut PlatformHost<X11Desktop>) {
+    while let Some(request) = host.take_clipboard_request() {
+        let result = match request {
+            ClipboardRequest::Select(id) => flamewm_clipboard::select_history(None, id),
+            ClipboardRequest::Remove(id) => flamewm_clipboard::remove_history(None, id),
+            ClipboardRequest::Clear => flamewm_clipboard::clear_history(None),
+        };
+        if let Err(error) = result {
+            eprintln!("flamewm: clipboard history request failed: {error}");
+        }
+    }
+}
+
 pub(super) fn register_control(
     reactor: &Rc<RefCell<Reactor>>,
     server: &Rc<ControlServer>,
@@ -324,10 +340,13 @@ pub(super) fn register_control(
             // Revisions detect a change without copying the snapshots; each one is cloned only when it moved.
             let panels_before = host.panels_revision();
             let displays_before = host.displays_revision();
+            // The host checks a select request against the list it holds, so the list is current first.
+            host.set_clipboard_history(flamewm_clipboard::history_snapshot());
             if let Err(error) = server.on_ready(host, now_ms.get()) {
                 drop_control_link(&slot, error);
                 return FdAction::Remove;
             }
+            apply_clipboard_request(host);
             if flamewm_x11_desktop::session_logout_requested() {
                 server.flush_before_logout();
             }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::dmabuf::ScanoutOutput;
 use flamewm_wm_wayland::output_power::{Apply, Capability, HwWrite, PowerMode, PowerProperty};
+use flamewm_wm_wayland::protocols::gamma_wire;
 use smithay::backend::allocator::Modifier;
 use smithay::reexports::drm::control::{AtomicCommitFlags, ResourceHandle, atomic, property};
 
@@ -72,6 +73,18 @@ pub(super) struct GammaProps {
     lut: Option<property::Handle>,
     /// CRTC `GAMMA_LUT_SIZE` entries; a table is only sent when it matches this exactly.
     size: u32,
+}
+
+/// Table lengths `create_lut_blob` can build a blob for. Keep in step with its match arms.
+const LUT_BLOB_LENGTHS: [usize; 8] = [256, 512, 1024, 1025, 2048, 4096, 4097, 262_145];
+
+impl GammaProps {
+    /// Entries of the hardware table when this CRTC has one the blob path can carry, else `None`. This
+    /// is the size a wlr-gamma-control object advertises; any other size is refused up front.
+    pub(super) fn table_len(self) -> Option<usize> {
+        let len = self.size as usize;
+        (self.lut.is_some() && LUT_BLOB_LENGTHS.contains(&len)).then_some(len)
+    }
 }
 
 /// Looks up the hardware gamma handles of a freshly scanned CRTC.
@@ -310,6 +323,61 @@ pub(super) fn sync_blue_light(
     decide_blue_light_path(gamma_lut_enabled(), has_props, lut.failed)
 }
 
+/// Settles the wlr-gamma-control ramps for this paint, before the built-in pass (V16-121 stage 4). A
+/// held output carries its client's ramp in the CRTC table: it is written when the ramp changes, and
+/// again after a resume or DRM rebuild (both clear `external_applied`). A refused write sends `failed`
+/// to the control and returns the output to the built-in table. A released output is cleared here, so
+/// the built-in pass writes its own curve. Commits happen on change only, never per frame.
+pub(super) fn settle_external_ramps(
+    device: &DrmDevice,
+    surfaces: &mut [OutputSurface],
+    state: &mut State,
+) {
+    let changed = state.gamma.take_changed();
+    let display = state.display.clone();
+    for out in surfaces.iter_mut() {
+        let name = out.output.name();
+        let wanted = state.gamma.holds_output(&name) && state.gamma.ramp(&name).is_some();
+        if !wanted {
+            if out.external_applied {
+                release_external(device, out);
+            }
+            continue;
+        }
+        let edited = changed.iter().any(|c| c == &name);
+        if out.external_applied && !edited {
+            continue;
+        }
+        let Some(ramp) = state.gamma.ramp(&name) else {
+            continue;
+        };
+        let curves = [ramp.red.clone(), ramp.green.clone(), ramp.blue.clone()];
+        match gamma_commit(device, out.crtc, out.gamma, Some(&curves)) {
+            Ok(()) => out.external_applied = true,
+            Err(step) => {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: control ramp not applied to crtc {:?} (step {step}); \
+                     the output returns to the built-in table",
+                    out.crtc,
+                );
+                state.gamma.forget_ramp(&name);
+                gamma_wire::output_refused(state, &display, &name);
+                release_external(device, out);
+            }
+        }
+    }
+}
+
+/// Clears a table this module wrote and marks the built-in baseline unknown, so the next built-in pass
+/// writes its own curve (or identity) instead of trusting a table that is no longer there.
+fn release_external(device: &DrmDevice, out: &mut OutputSurface) {
+    out.external_applied = false;
+    out.blue_light.applied = None;
+    if let Err(step) = gamma_commit(device, out.crtc, out.gamma, None) {
+        flamewm_api::diag_eprintln!("flamewm-wayland: gamma reset failed at {step}");
+    }
+}
+
 /// Whether power writes may touch the device now. False while the seat is paused or the session
 /// is not active (VT switched away): the CRTC then belongs to another session.
 pub(super) const fn power_writes_allowed(paused: bool, session_active: bool) -> bool {
@@ -515,6 +583,11 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
         // A real unplug forgets the output's power state; a re-plug starts on again.
         state.output_power_objects.forget(&gone.output.name());
         state.output_power.disconnect(&gone.output.name());
+        // A vanished output takes its wlr-gamma-control object (sent `failed`) and its ramp with it.
+        let gone_name = gone.output.name();
+        let display = state.display.clone();
+        gamma_wire::output_removed(state, &display, &gone_name);
+        state.gamma.forget_output(&gone_name);
         // A replugged monitor may come back on another DDC bus: resolve it again on its next paint.
         state.output_brightness.forget(&gone.output.name());
         if let Some(global) = gone.global {
@@ -584,7 +657,12 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
     // The first output built becomes `State::output`, which sits at (0, 0) with every other output
     // at non-negative coordinates, so the leftmost (then topmost) saved output is built first. The
     // user's primary is only remembered: it may sit anywhere.
-    let store = flamewm_session_core::display_layout::load_store();
+    // Greeter mode lays outputs out without the signed-in user's saved display arrangement.
+    let store = if crate::greeter::is_active() {
+        flamewm_session_core::display_layout::LayoutStore::default()
+    } else {
+        flamewm_session_core::display_layout::load_store()
+    };
     let connector_name = |item: &PendingConnector| {
         crate::backend::drm_output_name(item.info.interface().as_str(), item.info.interface_id())
     };
@@ -655,6 +733,7 @@ pub(super) fn scan_connectors(d: &mut Drm, state: &mut State) -> Result<(), Box<
                     // hotplug has no teardown funnel to clear a flag spent on pre-existing debt;
                     // clearing it here bounds the cost to one extra idle paint for that debt.
                     reset_retry_idle_fallback();
+                    state.gamma.set_table(&out.output.name(), out.gamma.table_len());
                     d.surfaces.push(out);
                     sync_pointer_layout(d, state);
                     break;
@@ -1185,11 +1264,15 @@ pub(super) fn build_output(
         let global = output.create_global::<State>(&state.display);
         (output, Some(global))
     } else {
+        // A renamed anchor is a new smithay `Output` with its own layer maps. Carry the panels of the
+        // object it replaces, or they stay mapped on an output nothing drives.
+        let previous = state.output.clone();
         state.rename_primary_output(
             &crate::backend::drm_output_name(info.interface().as_str(), info.interface_id()),
             "DRM",
             info.size().map_or((0, 0), |(w, h)| (w as i32, h as i32)),
         );
+        state.carry_layers_from(&previous);
         let before = presentation_scale::scale_snapshot(state);
         state.output.change_current_state(
             Some(mode),
@@ -1204,6 +1287,15 @@ pub(super) fn build_output(
         presentation_scale::notify_scale_change(state, &before);
         (state.output.clone(), None)
     };
+    // One line per connector: the scanned mode, the saved scale and the logical size it implies, so a
+    // blurry output can be matched to its mode and scale in the session log (see the XWayland line).
+    let (logical_w, logical_h) =
+        presentation_scale::logical_output_size((mode.size.w, mode.size.h), percent);
+    flamewm_api::diag_eprintln!(
+        "flamewm-wayland: output-scale name={connector_name} physical={}x{} scale_percent={percent} logical={logical_w}x{logical_h} secondary={secondary}",
+        mode.size.w,
+        mode.size.h
+    );
     // Anvil disables overlay planes on NVIDIA: using them there breaks the atomic commit and the
     // first frame never reaches the panel. Dropping them costs one extra composition, not correctness.
     let nvidia = is_nvidia(&d.device);
@@ -1403,6 +1495,7 @@ pub(super) fn build_output(
         generation,
         flips: FlipFifo::default(),
         stall_token: None,
+        stall_deadline: None,
         recoveries: 0,
         vrr_support: None,
         vrr_enabled: false,
@@ -1413,6 +1506,7 @@ pub(super) fn build_output(
         gamma: scan_gamma_props(&d.device, crtc),
         blue_light: BlueLightLut::default(),
         blue_light_lut: false,
+        external_applied: false,
         cursor_change: CursorChange::None,
         refresh_token: None,
         last_present: None,
@@ -1772,6 +1866,14 @@ pub(super) fn sync_pointer_layout(d: &Drm, state: &mut State) {
             }
         }
     }
+    // Windows an unplug moved off this layout go back to their places, now that it is whole again.
+    // Must precede the refresh below, which homes each window by where it ends up.
+    if topology_changed {
+        state.return_displaced_windows();
+    }
+    // The largest output scale sets the XWayland client scale. An unplug can lower it, and nothing
+    // else on this path recomputes it, so X clients stayed at the removed output's scale.
+    state.sync_xwayland_client_scale();
     // An output that went away takes its surface entries with it; they fall back to the primary.
     let mut live = state.layout_outputs.clone();
     live.push(state.output.name());

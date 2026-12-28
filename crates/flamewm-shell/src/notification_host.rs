@@ -3,7 +3,7 @@ use std::borrow::Cow;
 
 #[path = "notification_placement.rs"]
 mod placement;
-use placement::NotificationPlacement;
+use placement::{NotificationPlacement, TOAST_STACK_LIMIT};
 
 pub(super) const NOTIFICATION_ARTIFACT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/flamewm-notification.rwr"));
@@ -50,8 +50,10 @@ struct CenterAnchor {
 
 pub(super) struct NotificationHost {
     provider: flamewm_integrations_linux::notifications::NotificationProvider,
-    surface: SurfaceHandle,
-    visible: Option<flamewm_integrations_linux::notifications::NotificationView>,
+    /// One overlay surface per stack slot, nearest the panel edge first.
+    toasts: Vec<SurfaceHandle>,
+    /// The toasts on screen in stack order: `toasts[i]` shows `visible[i]`. Overflow is not listed.
+    visible: Vec<flamewm_integrations_linux::notifications::NotificationView>,
     center: Option<SurfaceHandle>,
     /// Toast home: the primary output.
     placement: NotificationPlacement,
@@ -82,8 +84,8 @@ pub(super) struct NotificationHost {
     /// Loads toast icons by theme name; spawned at connect so its wake fd can be registered.
     icons: Option<IconLoader>,
     icon_root: PathBuf,
-    /// When the outstanding icon request for the visible toast was made; `None` when none is.
-    icon_wait: Option<Instant>,
+    /// Per stack slot: when its outstanding icon request was made; `None` when none is.
+    icon_wait: [Option<Instant>; TOAST_STACK_LIMIT],
     /// True when the loader's wake fd is registered on the reactor, so icon arrival wakes the
     /// tick instead of a short poll. A loader spawned later has no registered source.
     icon_event_wake: bool,
@@ -97,6 +99,13 @@ pub(super) struct NotificationHost {
     /// Set while the session is locked. Toasts keep queuing in the provider (and the history) but
     /// none is mapped, so an X11 lock never has notification text painted over or beside it.
     locked: bool,
+    /// The toast the pointer rests on, if any. While set, the provider holds expiry for the whole stack.
+    toast_hover: Option<SurfaceHandle>,
+    /// Active toasts in the provider, shown or not. The stack shows "+N" for those it leaves out.
+    toast_total: usize,
+    /// Set when a toast surface call failed midway: the model and the surfaces may disagree, so the
+    /// next pass reprojects every slot and hides every unused one instead of diffing.
+    surfaces_stale: bool,
 }
 
 /// Template ids of the toast's action buttons, in client order. Fixed ids: a projection borrows
@@ -141,6 +150,11 @@ fn icon_spawn_due(retry_at: Option<Instant>, now: Instant) -> bool {
 /// at this floor keeps a failure bounded instead of turning dispatch into a busy loop.
 const TOAST_RETRY_FLOOR: Duration = Duration::from_millis(50);
 
+/// Delay before a failed toast pass runs again. It rides its own clock, so a stale stack converges
+/// even when no other event wakes the host. Slower than the floor: a surface that keeps failing
+/// costs a few wakes a second, not a spin.
+const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Next instant to check an unregistered icon loader, strictly after `now` and never past the
 /// expiry limit, so the wait clears on schedule. The step backs off (25, 100, then 250 ms), so a
 /// slow loader costs about a dozen wakes over the whole wait. A finished loader is collected by
@@ -177,9 +191,10 @@ fn game_exit_flush_due(was_active: bool, now_active: bool, deferred: bool) -> bo
 /// are the only lost capability: the shell, panel, dock and window management keep running.
 fn record_notifications_unavailable(cause: String) {
     use flamewm_session_core::diagnostics::{
-        append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
+        append_record, current_user_fallback_log_path, session_log_path, BlastRadius, FailureCode,
+        FailureRecord,
     };
-    let fallback = PathBuf::from("/tmp/flamewm-session.log");
+    let fallback = current_user_fallback_log_path();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let log = session_log_path(
         std::env::var_os("XDG_STATE_HOME").as_deref(),
@@ -207,13 +222,12 @@ fn record_notifications_unavailable(cause: String) {
 /// held, so the degrade decision can be tested without a session bus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NotificationStartup {
-    /// Session bus connected and `RequestName` returned 1: keep the notification host.
-    Owned,
-    /// Connected, but `org.freedesktop.Notifications` is already owned by another daemon.
-    NameAlreadyOwned,
-    /// Connected, but the name request failed or returned a malformed reply.
+    /// Session bus connected and the `RequestName` call is queued. Its reply settles on a later
+    /// turn, and either reply keeps the host (see `notification_degrade_cause`).
+    Requested,
+    /// Connected, but the name request could not be queued.
     NameRequestFailed(String),
-    /// No session bus: `NotificationProvider::connect()` failed.
+    /// No session bus: the worker's connect failed.
     SessionBusUnavailable(String),
 }
 
@@ -224,7 +238,7 @@ enum NotificationStartup {
 /// request degrades, so either never aborts the shell, WM, panel or dock.
 fn notification_degrade_cause(startup: &NotificationStartup) -> Option<String> {
     match startup {
-        NotificationStartup::Owned | NotificationStartup::NameAlreadyOwned => None,
+        NotificationStartup::Requested => None,
         NotificationStartup::NameRequestFailed(message) => {
             Some(format!("notification D-Bus name request failed: {message}"))
         }
@@ -232,6 +246,131 @@ fn notification_degrade_cause(startup: &NotificationStartup) -> Option<String> {
             "notification D-Bus session bus unavailable: {message}"
         )),
     }
+}
+
+/// Stack rank of a toast: critical before the rest, then the newest (highest id) first.
+fn stack_rank(id: u32, critical: bool) -> (bool, std::cmp::Reverse<u32>) {
+    (!critical, std::cmp::Reverse(id))
+}
+
+/// Keeps the toasts that the stack shows, in stack order: the best `TOAST_STACK_LIMIT` by rank.
+fn stack_order(
+    mut views: Vec<notifications::NotificationView>,
+) -> Vec<notifications::NotificationView> {
+    views.sort_by_key(|view| {
+        stack_rank(
+            view.id,
+            view.urgency == notifications::NotificationUrgency::Critical,
+        )
+    });
+    views.truncate(TOAST_STACK_LIMIT);
+    views
+}
+
+/// The views game mode may show: critical only. Normal and low toasts stay queued in the provider
+/// and the history until the game exits. Critical ones still show, as they do under Do Not Disturb.
+fn game_mode_views(
+    mut views: Vec<notifications::NotificationView>,
+) -> Vec<notifications::NotificationView> {
+    views.retain(|view| view.urgency == notifications::NotificationUrgency::Critical);
+    views
+}
+
+/// Logical toast heights in stack order: a notification without actions gets the compact card.
+fn stack_heights(views: &[notifications::NotificationView]) -> Vec<u32> {
+    views
+        .iter()
+        .map(|view| {
+            if view.actions.is_empty() {
+                NOTIFICATION_COMPACT_HEIGHT
+            } else {
+                NOTIFICATION_HEIGHT
+            }
+        })
+        .collect()
+}
+
+/// One toast surface for a stack slot: the notification template, sized to `toast` and scaled for
+/// the output of its panel.
+fn create_toast_surface(
+    runtime: &mut SurfaceRuntime,
+    toast: flamewm_api::Rect,
+    scale_percent: u16,
+) -> Result<SurfaceHandle, String> {
+    let document = decode_document(NOTIFICATION_ARTIFACT)
+        .map_err(|error| format!("decode notification UI: {error:?}"))?;
+    let surface = runtime
+        .create_surface(
+            UiTemplate::new(document),
+            SurfaceConfig {
+                width: toast.width as u32,
+                height: toast.height as u32,
+                title: "FlameWM notification".to_owned(),
+                role: SurfaceRole::Overlay,
+                input: SurfaceInputMode::Interactive,
+                initially_visible: false,
+                x: toast.x,
+                y: toast.y,
+                identity: None,
+            },
+        )
+        .map_err(|error| format!("create notification surface: {error:?}"))?;
+    if let Err(error) = runtime.apply_output_scale(
+        surface,
+        flamewm_shell::runtime::panel_ui_scale(scale_percent),
+    ) {
+        let _ = runtime.destroy(surface);
+        return Err(format!("scale notification surface: {error:?}"));
+    }
+    Ok(surface)
+}
+
+/// Writes one toast's text, action labels, state flags and progress into its surface.
+fn project_toast_text(
+    runtime: &mut SurfaceRuntime,
+    toast: SurfaceHandle,
+    notification: &notifications::NotificationView,
+    app_line: &str,
+) -> Result<(), String> {
+    runtime
+        .with_document(toast, |document| {
+            document.text_ref("notification-app", app_line)?;
+            document.text_ref(
+                "notification-summary",
+                &display_text(&notification.summary, 120),
+            )?;
+            document.text_ref("notification-body", &display_text(&notification.body, 500))?;
+            document.visible("notification-actions", !notification.actions.is_empty())?;
+            for (index, id) in TOAST_ACTION_IDS.into_iter().enumerate() {
+                match notification.actions.get(index) {
+                    Some(action) => {
+                        document.visible(id, true)?;
+                        document.text_ref(id, &display_text(&action.label, 24))?;
+                    }
+                    None => document.visible(id, false)?,
+                }
+            }
+            // Mute needs a stable identity; an unidentified source can only be closed.
+            document.visible("notification-mute", notification.app_key.is_some())?;
+            document.visible("notification-progress", notification.progress.is_some())?;
+            document.visible(
+                "notification-urgency-critical",
+                notification.urgency == notifications::NotificationUrgency::Critical,
+            )?;
+            document.visible(
+                "notification-urgency-low",
+                notification.urgency == notifications::NotificationUrgency::Low,
+            )?;
+            if let Some(progress) = notification.progress {
+                document.size(
+                    "notification-progress-fill",
+                    3.32 * f32::from(progress),
+                    4.0,
+                )?;
+            }
+            Ok(())
+        })
+        .map_err(|error| format!("project notification: {error:?}"))
 }
 
 impl NotificationHost {
@@ -243,36 +382,32 @@ impl NotificationHost {
         self.provider.history().dnd()
     }
 
-    pub(super) fn connect(
+    /// Builds the host over a session connection a worker opened (see `start_bus_dial`). It runs on
+    /// the shell's first tick after the dial, the only place that holds the runtime the surfaces
+    /// need. The name request is queued, so this never waits on the daemon: its reply settles on a
+    /// later `on_ready`, and a refused name leaves the provider unavailable with its owner watch
+    /// running.
+    pub(super) fn connect_opened(
         runtime: &mut SurfaceRuntime,
         snapshot: &ShellSnapshot,
         icon_root: PathBuf,
+        opened: flamewm_api::FlameResult<flamewm_dbus_reactor::BusPump>,
     ) -> Result<Option<Self>, String> {
-        let mut provider =
-            match flamewm_integrations_linux::notifications::NotificationProvider::connect() {
-                Ok(provider) => provider,
-                Err(error) => {
-                    let startup = NotificationStartup::SessionBusUnavailable(error.message);
-                    if let Some(cause) = notification_degrade_cause(&startup) {
-                        record_notifications_unavailable(cause);
-                    }
-                    return Ok(None);
-                }
-            };
-        let owned = match provider.start() {
-            Ok(owned) => owned,
+        let mut provider = match opened {
+            Ok(pump) => flamewm_integrations_linux::notifications::NotificationProvider::from_pump(
+                pump,
+            ),
             Err(error) => {
-                let startup = NotificationStartup::NameRequestFailed(error.message);
+                let startup = NotificationStartup::SessionBusUnavailable(error.message);
                 if let Some(cause) = notification_degrade_cause(&startup) {
                     record_notifications_unavailable(cause);
                 }
                 return Ok(None);
             }
         };
-        let startup = if owned {
-            NotificationStartup::Owned
-        } else {
-            NotificationStartup::NameAlreadyOwned
+        let startup = match provider.request_name() {
+            Ok(()) => NotificationStartup::Requested,
+            Err(error) => NotificationStartup::NameRequestFailed(error.message),
         };
         if let Some(cause) = notification_degrade_cause(&startup) {
             record_notifications_unavailable(cause);
@@ -289,31 +424,17 @@ impl NotificationHost {
             let _ = provider.stop();
             return Ok(None);
         };
-        let toast = placement.toast;
-        let document = decode_document(NOTIFICATION_ARTIFACT)
-            .map_err(|error| format!("decode notification UI: {error:?}"))?;
-        let surface = runtime
-            .create_surface(
-                UiTemplate::new(document),
-                SurfaceConfig {
-                    width: toast.width as u32,
-                    height: toast.height as u32,
-                    title: "FlameWM notification".to_owned(),
-                    role: SurfaceRole::Overlay,
-                    input: SurfaceInputMode::Interactive,
-                    initially_visible: false,
-                    x: toast.x,
-                    y: toast.y,
-                    identity: None,
-                },
-            )
-            .map_err(|error| format!("create notification surface: {error:?}"))?;
-        if let Err(error) = runtime.apply_output_scale(
-            surface,
-            flamewm_shell::runtime::panel_ui_scale(placement.scale_percent),
-        ) {
-            let _ = runtime.destroy(surface);
-            return Err(format!("scale notification surface: {error:?}"));
+        let mut toasts: Vec<SurfaceHandle> = Vec::with_capacity(TOAST_STACK_LIMIT);
+        for _ in 0..TOAST_STACK_LIMIT {
+            match create_toast_surface(runtime, placement.toast, placement.scale_percent) {
+                Ok(surface) => toasts.push(surface),
+                Err(error) => {
+                    for surface in toasts {
+                        let _ = runtime.destroy(surface);
+                    }
+                    return Err(error);
+                }
+            }
         }
         // Spawn the named-icon loader here so its wake fd can be registered with the reactor
         // alongside the other fd sources. It stays idle until a toast asks for an icon.
@@ -325,26 +446,28 @@ impl NotificationHost {
         let backdrop = settings_projection::surface_backdrop_percents(&defaults);
         // The toast root is projected with the same defaults, so it is never an opaque CSS card
         // before the first settings snapshot arrives.
-        if let Err(error) = runtime.with_document(surface, |document| {
-            settings_projection::project(
-                document,
-                &defaults,
-                settings_projection::SurfaceKind::NotificationToast,
-            )
-        }) {
-            flamewm_api::diag_eprintln!(
-                "flamewm-shell: notification toast default projection failed (nonfatal): {error:?}"
-            );
-        }
-        if let Err(error) = runtime.set_popup_backdrop(surface, Some(backdrop)) {
-            flamewm_api::diag_eprintln!(
-                "flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}"
-            );
+        for &toast in &toasts {
+            if let Err(error) = runtime.with_document(toast, |document| {
+                settings_projection::project(
+                    document,
+                    &defaults,
+                    settings_projection::SurfaceKind::NotificationToast,
+                )
+            }) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification toast default projection failed (nonfatal): {error:?}"
+                );
+            }
+            if let Err(error) = runtime.set_popup_backdrop(toast, Some(backdrop)) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}"
+                );
+            }
         }
         Ok(Some(Self {
             provider,
-            surface,
-            visible: None,
+            toasts,
+            visible: Vec::new(),
             center: None,
             placement,
             center_placement: placement,
@@ -363,22 +486,42 @@ impl NotificationHost {
             icon_spawn_retry_at,
             icons,
             icon_root,
-            icon_wait: None,
+            icon_wait: [None; TOAST_STACK_LIMIT],
             game_active: false,
             game_deferred: false,
             locked: false,
+            toast_hover: None,
+            toast_total: 0,
+            surfaces_stale: false,
         }))
     }
 
-    /// Feeds the shell's game-mode state. Entering only sets the flag. Exiting, after suppressed
-    /// turns, runs one flush: the toast, icon and centre are projected from the queued provider
-    /// state in a single pass.
+    /// Feeds automatic Do Not Disturb: the user's setting and the `fullscreen` verdict. The shell
+    /// passes true for any state that silences popups on its own: a fullscreen focus or a locked
+    /// session. Only new normal popups read it, so no projection or flush is due on a change.
+    pub(super) fn set_auto_dnd(&mut self, enabled: bool, fullscreen: bool) {
+        self.provider.set_auto_dnd(enabled, fullscreen);
+    }
+
+    /// Feeds the shell's game-mode state. Entering runs one critical-only pass: normal toasts on
+    /// screen are hidden and stay in the history and the provider. Exiting, after suppressed turns,
+    /// runs one flush: the toast, icon and centre are projected from the queued provider state in a
+    /// single pass.
     pub(super) fn set_game_mode(&mut self, runtime: &mut SurfaceRuntime, active: bool) {
         let was_active = self.game_active;
         if was_active == active {
             return;
         }
         self.game_active = active;
+        if active {
+            self.active_dirty = true;
+            if let Err(error) = self.tick(runtime, None) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification game-mode update failed: {error}"
+                );
+            }
+            return;
+        }
         if game_exit_flush_due(was_active, active, self.game_deferred) {
             self.game_deferred = false;
             self.active_dirty = true;
@@ -402,12 +545,17 @@ impl NotificationHost {
             if self.center_open {
                 self.toggle_center(runtime);
             }
-            if let Err(error) = runtime.hide(self.surface) {
-                flamewm_api::diag_eprintln!(
-                    "flamewm-shell: notification hide on lock failed: {error:?}"
-                );
+            for &toast in &self.toasts {
+                if let Err(error) = runtime.hide(toast) {
+                    // The model is cleared below: a surface that stayed mapped needs the full pass.
+                    self.surfaces_stale = true;
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: notification hide on lock failed: {error:?}"
+                    );
+                }
             }
-            self.visible = None;
+            self.visible.clear();
+            self.set_toast_hover(None);
             self.game_deferred = true;
         } else if self.game_deferred && !self.game_active {
             self.game_deferred = false;
@@ -486,17 +634,24 @@ impl NotificationHost {
         Ok(())
     }
 
-    /// Installs the centre's opt-in desktop-layer backdrop. The runtime expects it before each
-    /// first show, so the open path reapplies it as well as settings updates.
-    /// Toast rect for the visible notification in `placement`: the compact height when it has no
-    /// action row.
-    fn toast_rect_in(&self, placement: &NotificationPlacement) -> flamewm_api::Rect {
-        match self.visible.as_ref() {
-            Some(notification) if notification.actions.is_empty() => placement.toast_compact,
-            _ => placement.toast,
+    /// Holds toast expiry while the pointer rests on a toast of the stack, and resumes it once the
+    /// pointer is on none. `hover` names the toast under the pointer, `None` when on none. The
+    /// pause covers the whole stack. Idempotent, so a repeated enter or leave costs nothing.
+    fn set_toast_hover(&mut self, hover: Option<SurfaceHandle>) {
+        if self.toast_hover == hover {
+            return;
         }
+        self.toast_hover = hover;
+        self.provider.set_expiry_paused(hover.is_some(), Instant::now());
     }
 
+    /// Stack slot that owns `surface`, when it is one of the toast surfaces.
+    fn toast_slot(&self, surface: SurfaceHandle) -> Option<usize> {
+        self.toasts.iter().position(|toast| *toast == surface)
+    }
+
+    /// Installs the centre's opt-in desktop-layer backdrop. The runtime expects it before each
+    /// first show, so the open path reapplies it as well as settings updates.
     fn apply_backdrop(&self, runtime: &mut SurfaceRuntime) {
         let Some(center) = self.center else {
             return;
@@ -541,29 +696,29 @@ impl NotificationHost {
                 );
             }
         }
-        if let Err(error) = runtime.with_document(self.surface, |document| {
-            settings_projection::project(
-                document,
-                settings,
-                settings_projection::SurfaceKind::NotificationToast,
-            )
-        }) {
-            self.settings_projected = None;
-            flamewm_api::diag_eprintln!(
-                "flamewm-shell: notification toast settings projection failed (nonfatal): {error:?}"
-            );
-        }
-        if let Err(error) = runtime.set_popup_backdrop(
-            self.surface,
-            Some(settings_projection::surface_backdrop_percents(settings)),
-        ) {
-            flamewm_api::diag_eprintln!(
-                "flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}"
-            );
+        let toast_backdrop = settings_projection::surface_backdrop_percents(settings);
+        for &toast in &self.toasts {
+            if let Err(error) = runtime.with_document(toast, |document| {
+                settings_projection::project(
+                    document,
+                    settings,
+                    settings_projection::SurfaceKind::NotificationToast,
+                )
+            }) {
+                self.settings_projected = None;
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification toast settings projection failed (nonfatal): {error:?}"
+                );
+            }
+            if let Err(error) = runtime.set_popup_backdrop(toast, Some(toast_backdrop)) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification toast backdrop failed (nonfatal): {error:?}"
+                );
+            }
         }
         self.apply_backdrop(runtime);
-        if self.visible.is_some() {
-            if let Err(error) = runtime.redraw(self.surface) {
+        for &toast in self.toasts.iter().take(self.visible.len()) {
+            if let Err(error) = runtime.redraw(toast) {
                 flamewm_api::diag_eprintln!(
                     "flamewm-shell: notification toast redraw failed (nonfatal): {error:?}"
                 );
@@ -618,17 +773,33 @@ impl NotificationHost {
             }
             Ok::<(), flamewm_ui_x11::UiBackendError>(())
         };
-        if let Err(error) = update(
-            runtime,
-            self.surface,
-            placement.scale_percent,
-            self.toast_rect_in(&placement),
-            self.visible.is_some(),
-        ) {
-            flamewm_api::diag_eprintln!(
-                "flamewm-shell: notification toast placement failed (nonfatal): {error:?}"
-            );
-            return;
+        let rects = placement.toast_stack(&stack_heights(&self.visible));
+        for (slot, &toast) in self.toasts.iter().enumerate() {
+            // A slot the new stack no longer fits is hidden here; the next tick drops its toast.
+            let rect = rects.get(slot).copied();
+            let shown = rect.is_some() && slot < self.visible.len();
+            if let Err(error) = update(
+                runtime,
+                toast,
+                placement.scale_percent,
+                rect.unwrap_or(placement.toast),
+                shown,
+            ) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification toast placement failed (nonfatal): {error:?}"
+                );
+                return;
+            }
+            if !shown && slot < self.visible.len() {
+                if let Err(error) = runtime.hide(toast) {
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: notification toast hide failed (nonfatal): {error:?}"
+                    );
+                }
+            }
+        }
+        if rects.len() < self.visible.len() {
+            self.active_dirty = true;
         }
         if let Some(center) = self.center {
             if let Err(error) = update(
@@ -701,6 +872,20 @@ impl NotificationHost {
             let payload = event.action.text.as_deref().unwrap_or_default();
             return self.center_key(payload, runtime);
         }
+        if self.toast_slot(event.surface).is_some()
+            && event.action.phase == flamewm_ui_x11::ActionPhase::Hover
+        {
+            // Any hover node of a toast counts: leaving the card for one of its buttons sends a
+            // leave and then an enter in the same turn. A leave ends the pause only from the toast
+            // the pointer was on, so the pause holds across the move between stacked toasts.
+            let hover = if event.action.inside {
+                Some(event.surface)
+            } else {
+                self.toast_hover.filter(|hover| *hover != event.surface)
+            };
+            self.set_toast_hover(hover);
+            return false;
+        }
         if event.action.phase != flamewm_ui_x11::ActionPhase::Release || !event.action.inside {
             return false;
         }
@@ -742,12 +927,12 @@ impl NotificationHost {
             }
             return true;
         }
-        if event.surface != self.surface {
+        let Some(slot) = self.toast_slot(event.surface) else {
             return false;
-        }
+        };
         // The card body carries no action: a click on it changes nothing, not even dismissal.
         // Only the explicit close and mute controls and the client's own buttons act.
-        if let Some(notification) = self.visible.as_ref() {
+        if let Some(notification) = self.visible.get(slot) {
             let id = notification.id;
             let app_key = notification.app_key.clone();
             let outcome = match event.action.action.as_str() {
@@ -790,6 +975,8 @@ impl NotificationHost {
             self.center_anchor = None;
             self.center_focus = None;
             self.center_revision = None;
+            // The toasts were hidden while the centre was open: only a dirty stack re-shows them.
+            self.active_dirty = true;
             self.center_active.clear();
             self.center_active_controls.clear();
             let Some(center) = self.center.take() else {
@@ -846,6 +1033,8 @@ impl NotificationHost {
         self.center_open = true;
         self.center_focus = None;
         self.center_revision = None;
+        // Opening hides the toasts; without a dirty stack the tick below would leave them up.
+        self.active_dirty = true;
         // Opening after a toast may have expired: project against the live active set. A closed
         // centre keeps the last known ids; a queued provider update reprojects on the next tick.
         let active = self.center_open.then(|| self.provider.active());
@@ -1313,16 +1502,17 @@ impl NotificationHost {
             .map_err(|error| format!("project notification center: {error:?}"))
     }
 
-    /// Shows the toast icon for a newly visible notification: `image-data` pixels are already
+    /// Shows the toast icon of the notification in stack `slot`: `image-data` pixels are already
     /// downscaled; a named icon is requested from the loader and shown when it arrives.
     fn project_icon(
         &mut self,
         runtime: &mut SurfaceRuntime,
+        slot: usize,
         notification: Option<&notifications::NotificationView>,
     ) -> Result<(), String> {
-        self.icon_wait = None;
+        self.icon_wait[slot] = None;
         let Some(notification) = notification else {
-            return self.set_icon(runtime, None);
+            return self.set_icon(runtime, slot, None);
         };
         if let Some(image) = &notification.image {
             let icon = RuntimeImage {
@@ -1332,10 +1522,10 @@ impl NotificationHost {
                 // `RuntimeImage` owns a `Vec`, so the shared pixels are copied once here.
                 pixels: image.rgba.to_vec(),
             };
-            return self.set_icon(runtime, Some(icon));
+            return self.set_icon(runtime, slot, Some(icon));
         }
         let Some(name) = notification.icon_name.as_deref() else {
-            return self.set_icon(runtime, None);
+            return self.set_icon(runtime, slot, None);
         };
         let now = Instant::now();
         if self.icons.is_none() && icon_spawn_due(self.icon_spawn_retry_at, now) {
@@ -1350,73 +1540,95 @@ impl NotificationHost {
                 .then(|| now + ICON_SPAWN_RETRY_INTERVAL);
         }
         let Some(loader) = self.icons.as_mut() else {
-            return self.set_icon(runtime, None);
+            return self.set_icon(runtime, slot, None);
         };
         loader.request(
-            IconTarget::TaskSlot(0),
+            IconTarget::TaskSlot(slot as u8),
             name,
             notifications::NOTIFICATION_ICON_EDGE,
             notifications::NOTIFICATION_ICON_EDGE,
         );
-        self.icon_wait = Some(Instant::now());
-        self.set_icon(runtime, None)
+        self.icon_wait[slot] = Some(Instant::now());
+        self.set_icon(runtime, slot, None)
     }
 
-    /// Applies a finished named icon when it belongs to the visible toast. With a registered
-    /// wake fd, the icon's arrival schedules the tick that collects it; unregistered loaders
-    /// keep the bounded short poll.
+    /// Applies finished named icons to the stack slots that asked for them. With a registered
+    /// wake fd, an icon's arrival schedules the tick that collects it; unregistered loaders keep
+    /// the bounded short poll.
     fn poll_icon(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
-        let Some(requested_at) = self.icon_wait else {
-            return Ok(());
-        };
-        let wanted = self
-            .visible
-            .as_ref()
-            .and_then(|notification| notification.icon_name.as_deref());
-        if wanted.is_none() {
-            // No visible toast wants an icon: the outstanding request belongs to a toast that
-            // has already gone. Stop the icon wake instead of polling until the wait limit
-            // expires with nothing visible to update.
-            self.icon_wait = None;
+        if self.icon_wait.iter().all(Option::is_none) {
             return Ok(());
         }
+        // A slot whose toast is gone, or no longer wants an icon, drops its wait: the outstanding
+        // request belongs to a toast nobody can see. Stop the icon wake instead of polling until
+        // the wait limit expires with nothing to update.
+        for slot in 0..TOAST_STACK_LIMIT {
+            let wanted = self
+                .visible
+                .get(slot)
+                .and_then(|notification| notification.icon_name.as_deref());
+            if wanted.is_none() {
+                self.icon_wait[slot] = None;
+            }
+        }
         let Some(loader) = self.icons.as_mut() else {
-            self.icon_wait = None;
+            self.icon_wait = [None; TOAST_STACK_LIMIT];
             return Ok(());
         };
-        let mut arrived = None;
+        let mut arrived = Vec::new();
         for result in loader.drain_ready() {
-            let matches = result.target == IconTarget::TaskSlot(0)
+            let IconTarget::TaskSlot(target) = result.target else {
+                continue;
+            };
+            let slot = usize::from(target);
+            let wanted = self
+                .visible
+                .get(slot)
+                .and_then(|notification| notification.icon_name.as_deref());
+            let matches = slot < TOAST_STACK_LIMIT
                 && wanted == Some(result.name.as_str())
                 && result.width == notifications::NOTIFICATION_ICON_EDGE
                 && result.height == notifications::NOTIFICATION_ICON_EDGE;
             if matches {
-                arrived = Some(result.raster);
+                arrived.push((slot, result.raster));
             }
         }
-        if let Some(raster) = arrived {
-            self.icon_wait = None;
+        for (slot, raster) in arrived {
+            self.icon_wait[slot] = None;
             let icon = raster.map(RuntimeImage::from);
-            self.set_icon(runtime, icon)
-        } else if icon_wait_expired(requested_at, Instant::now()) {
-            // The loader never answered (dropped or mismatched request): stop the icon poll and
-            // keep the fallback glyph instead of waking for as long as the toast is visible.
-            self.icon_wait = None;
-            Ok(())
-        } else {
-            // Either the icon worker's fd wakes the tick (`icon_event_wake`) or `next_wake`
-            // arms the bounded poll schedule from `icon_wait`.
-            Ok(())
+            // One failed slot must not leave the other arrivals' icons unapplied.
+            if let Err(error) = self.set_icon(runtime, slot, icon) {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-shell: notification icon failed (nonfatal): {error}"
+                );
+            }
         }
+        // The loader never answered (dropped or mismatched request): stop that slot's icon poll
+        // and keep the fallback glyph instead of waking for as long as the toast is visible.
+        // A request still inside its window is either woken by the icon worker's fd
+        // (`icon_event_wake`) or polled on the schedule `next_wake` arms.
+        let now = Instant::now();
+        for slot in 0..TOAST_STACK_LIMIT {
+            if let Some(requested_at) = self.icon_wait[slot] {
+                if icon_wait_expired(requested_at, now) {
+                    self.icon_wait[slot] = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn set_icon(
         &mut self,
         runtime: &mut SurfaceRuntime,
+        slot: usize,
         icon: Option<RuntimeImage>,
     ) -> Result<(), String> {
+        let Some(&toast) = self.toasts.get(slot) else {
+            return Ok(());
+        };
         runtime
-            .with_document(self.surface, |document| match icon {
+            .with_document(toast, |document| match icon {
                 Some(icon) => {
                     document.image_rgba8("notification-icon", icon)?;
                     document.visible("notification-icon", true)
@@ -1432,14 +1644,23 @@ impl NotificationHost {
         wake: Option<&flamewm_reactor::WakeDeadline>,
     ) -> Result<(), String> {
         if self.game_active || self.locked {
-            // Game mode: no expiry, icon poll, projection or deadline publish. The provider keeps
-            // its queued updates; the exit flush applies them all at once. The slot is private,
-            // so it is cleared rather than left armed: nothing can retract it later.
+            // Game mode and the lock: no expiry, icon poll, periodic projection or deadline wake.
+            // The provider keeps its queued updates; the exit flush applies them all at once. The
+            // one pass allowed here is the critical-only pass that game mode runs on entry, or
+            // after a failure. The slot is private, so it is cleared rather than left armed.
             self.game_deferred = true;
+            let pass_due =
+                self.game_active && !self.locked && (self.active_dirty || self.surfaces_stale);
+            let result = if pass_due {
+                self.sync_toasts(runtime, true)
+            } else {
+                Ok(())
+            };
             if let Some(wake) = wake {
-                wake.set(None);
+                // A failed pass retries on its own clock; a clean one leaves no wake armed.
+                wake.set(result.is_err().then(|| Instant::now() + SURFACE_RETRY_INTERVAL));
             }
-            return Ok(());
+            return result;
         }
         // Publish one exact deadline after every path below, including a failed step: the slot
         // belongs to this host, so replacing it cannot clobber another owner, and clearing it
@@ -1451,10 +1672,10 @@ impl NotificationHost {
         result
     }
 
-    /// Earliest instant this host must run again: the next toast expiry or the bounded icon
-    /// poll. An already-due instant is pushed one retry floor out, so a provider that cannot
-    /// expire (or a loader that never answers) costs a bounded retry instead of a zero-timeout
-    /// spin. `None` means no wake is armed at all.
+    /// Earliest instant this host must run again: the next toast expiry, the bounded icon poll, or
+    /// the retry of a failed toast pass. An already-due instant is pushed one retry floor out, so a
+    /// provider that cannot expire (or a loader that never answers) costs a bounded retry instead
+    /// of a zero-timeout spin. `None` means no wake is armed at all.
     fn next_wake(&self, now: Instant) -> Option<Instant> {
         let toast = self.provider.next_deadline().map(|at| {
             if at > now {
@@ -1463,14 +1684,17 @@ impl NotificationHost {
                 now + TOAST_RETRY_FLOOR
             }
         });
-        let icon = self.icon_wait.and_then(|requested_at| {
-            (!self.icon_event_wake && !icon_wait_expired(requested_at, now))
-                .then(|| icon_poll_deadline(requested_at, now))
-        });
-        match (toast, icon) {
-            (Some(toast), Some(icon)) => Some(toast.min(icon)),
-            (toast, icon) => toast.or(icon),
+        let mut icon: Option<Instant> = None;
+        if !self.icon_event_wake {
+            for requested_at in self.icon_wait.iter().flatten().copied() {
+                if !icon_wait_expired(requested_at, now) {
+                    let at = icon_poll_deadline(requested_at, now);
+                    icon = Some(icon.map_or(at, |best| best.min(at)));
+                }
+            }
         }
+        let retry = self.surfaces_stale.then(|| now + SURFACE_RETRY_INTERVAL);
+        [toast, icon, retry].into_iter().flatten().min()
     }
 
     fn tick_toasts(&mut self, runtime: &mut SurfaceRuntime) -> Result<(), String> {
@@ -1488,86 +1712,141 @@ impl NotificationHost {
         if !self.provider.drain_ui_updates().is_empty() {
             self.active_dirty = true;
         }
-        self.poll_icon(runtime)?;
-        if !self.active_dirty {
+        self.sync_toasts(runtime, false)?;
+        expiry_error.map_or(Ok(()), Err)
+    }
+
+    /// Runs one surface pass. A failure leaves the surfaces in an unknown state, so it marks the
+    /// stack stale and dirty: the next pass reprojects everything, and `next_wake` arms it.
+    fn sync_toasts(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        suppressed: bool,
+    ) -> Result<(), String> {
+        let result = self.sync_toast_surfaces(runtime, suppressed);
+        if result.is_err() {
+            self.surfaces_stale = true;
+            self.active_dirty = true;
+        }
+        result
+    }
+
+    /// Projects the provider state onto the toast stack and the open centre. `suppressed` is the
+    /// game-mode pass: critical toasts only, and no icon poll. Its centre refresh runs only while
+    /// the centre is already open.
+    fn sync_toast_surfaces(
+        &mut self,
+        runtime: &mut SurfaceRuntime,
+        suppressed: bool,
+    ) -> Result<(), String> {
+        if !suppressed {
+            self.poll_icon(runtime)?;
+        }
+        let stale = std::mem::take(&mut self.surfaces_stale);
+        if !self.active_dirty && !stale {
+            if suppressed {
+                return Ok(());
+            }
             // History-only changes (dismiss, mute, DND, clear) still reproject the centre.
-            self.refresh_center(runtime, None)?;
-            return expiry_error.map_or(Ok(()), Err);
+            return self.refresh_center(runtime, None);
         }
         self.active_dirty = false;
-        // `active()` yields the BTreeMap values in ascending server-assigned id order, and ids
-        // increase per allocation, so the last entry is the newest toast. A replacement or a
-        // coalesced repeat keeps its id and place by design, and the centre lists history
-        // newest-first, so both surfaces agree on newest-first ordering. Only an open centre
-        // needs the whole active set; otherwise just the newest view is copied.
-        // An open centre hides the toast, as Windows does with the action centre: the
-        // notification stays in the centre list and the toast returns when the centre closes.
-        let next = if self.center_open {
-            let active = self.provider.active();
+        // `active()` yields the BTreeMap values in ascending server-assigned id order, so the last
+        // entry is the newest toast. A replacement or a coalesced repeat keeps its id and place by
+        // design. The centre lists history newest-first, so the stack and the centre agree.
+        // An open centre hides the toasts, as Windows does with the action centre: the
+        // notification stays in the centre list and the toasts return when the centre closes.
+        // Otherwise the stack takes the best views by rank and the rest count as "+N".
+        let active = self.provider.active();
+        let newest_id = active.iter().map(|view| view.id).max();
+        let (mut next, total) = if self.center_open {
+            // The centre lists every active toast, so it never sees the game-mode filter.
             self.refresh_center(runtime, Some(&active))?;
-            None
+            (Vec::new(), 0)
         } else {
-            self.provider.newest_active()
-        };
-        if self.visible == next {
-            return expiry_error.map_or(Ok(()), Err);
-        }
-        self.visible.clone_from(&next);
-        self.project_icon(runtime, next.as_ref())?;
-        if let Some(notification) = next {
-            // "App · 18:34": the receive time of the newest toast, in local time.
-            let app_line = match self
-                .provider
-                .newest_active_received_ms()
-                .and_then(clock_text)
-            {
-                Some(stamp) => format!("{} · {stamp}", display_text(&notification.app_name, 80)),
-                None => display_text(&notification.app_name, 80).into_owned(),
+            let shown = if suppressed {
+                game_mode_views(active)
+            } else {
+                active
             };
+            let total = shown.len();
+            (stack_order(shown), total)
+        };
+        // The stack keeps only the toasts its work area fits, nearest the panel edge first.
+        let rects = self.placement.toast_stack(&stack_heights(&next));
+        next.truncate(rects.len());
+        if next.is_empty() {
+            // A hidden toast reports no pointer leave, so the pause ends with the toasts.
+            self.set_toast_hover(None);
+        }
+        if let Some(hover) = self.toast_hover {
+            // A pointer on a slot the stack no longer shows gets no leave: release the pause.
+            if self.toast_slot(hover).is_none_or(|slot| slot >= next.len()) {
+                self.set_toast_hover(None);
+            }
+        }
+        if !stale && self.visible == next && self.toast_total == total {
+            return Ok(());
+        }
+        // "+N" is `total - shown`: it moves when the total changes or the shown count does. A stale
+        // pass counts every shown slot as changed, since the surfaces may not show `visible`.
+        let label_changed = stale || self.toast_total != total || self.visible.len() != next.len();
+        let previous = std::mem::replace(&mut self.visible, next);
+        self.toast_total = total;
+        // A normal pass hides the slots it gave up. A stale pass hides every slot past the stack.
+        let hide_end = if stale {
+            TOAST_STACK_LIMIT
+        } else {
+            previous.len()
+        };
+        let previous = if stale { Vec::new() } else { previous };
+        // Slots the stack no longer uses are hidden.
+        for slot in self.visible.len()..hide_end {
             runtime
-                .with_document(self.surface, |document| {
-                    document.text_ref("notification-app", &app_line)?;
-                    document.text_ref(
-                        "notification-summary",
-                        &display_text(&notification.summary, 120),
-                    )?;
-                    document
-                        .text_ref("notification-body", &display_text(&notification.body, 500))?;
-                    document.visible("notification-actions", !notification.actions.is_empty())?;
-                    for (index, id) in TOAST_ACTION_IDS.into_iter().enumerate() {
-                        match notification.actions.get(index) {
-                            Some(action) => {
-                                document.visible(id, true)?;
-                                document.text_ref(id, &display_text(&action.label, 24))?;
-                            }
-                            None => document.visible(id, false)?,
-                        }
-                    }
-                    // Mute needs a stable identity; an unidentified source can only be closed.
-                    document.visible("notification-mute", notification.app_key.is_some())?;
-                    document.visible("notification-progress", notification.progress.is_some())?;
-                    document.visible(
-                        "notification-urgency-critical",
-                        notification.urgency == notifications::NotificationUrgency::Critical,
-                    )?;
-                    document.visible(
-                        "notification-urgency-low",
-                        notification.urgency == notifications::NotificationUrgency::Low,
-                    )?;
-                    if let Some(progress) = notification.progress {
-                        document.size(
-                            "notification-progress-fill",
-                            3.32 * f32::from(progress),
-                            4.0,
-                        )?;
-                    }
-                    Ok(())
-                })
-                .map_err(|error| format!("project notification: {error:?}"))?;
-            let rect = self.toast_rect_in(&self.placement);
+                .hide(self.toasts[slot])
+                .map_err(|error| format!("hide notification: {error:?}"))?;
+            self.icon_wait[slot] = None;
+        }
+        // Project what changed in each shown slot. The views are cloned out of `visible` so that
+        // the icon path can borrow the host mutably.
+        let clock = self.provider.newest_active_received_ms().and_then(clock_text);
+        let shown = self.visible.len();
+        let overflow = total.saturating_sub(shown);
+        for slot in 0..shown {
+            let Some(notification) = self.visible.get(slot).cloned() else {
+                continue;
+            };
+            let changed = previous.get(slot) != Some(&notification);
+            if changed {
+                self.project_icon(runtime, slot, Some(&notification))?;
+            }
+            if changed || label_changed {
+                // "App · 18:34 · +2": the newest toast shows its local receive time; the last
+                // toast of the stack shows how many active toasts the stack leaves out.
+                let stamp = if Some(notification.id) == newest_id {
+                    clock.as_deref()
+                } else {
+                    None
+                };
+                let more = if slot + 1 == shown && overflow > 0 {
+                    format!(" · +{overflow}")
+                } else {
+                    String::new()
+                };
+                let app_name = display_text(&notification.app_name, 80);
+                let app_line = match stamp {
+                    Some(stamp) => format!("{app_name} · {stamp}{more}"),
+                    None => format!("{app_name}{more}"),
+                };
+                project_toast_text(runtime, self.toasts[slot], &notification, &app_line)?;
+            }
+        }
+        // Each shown toast takes its stacked rect and comes up; `rects` has one entry per toast.
+        for (slot, rect) in rects.iter().enumerate() {
+            let toast = self.toasts[slot];
             runtime
                 .move_resize(
-                    self.surface,
+                    toast,
                     rect.x,
                     rect.y,
                     rect.width as u32,
@@ -1575,14 +1854,10 @@ impl NotificationHost {
                 )
                 .map_err(|error| format!("resize notification: {error:?}"))?;
             runtime
-                .show(self.surface)
+                .show(toast)
                 .map_err(|error| format!("show notification: {error:?}"))?;
-        } else {
-            runtime
-                .hide(self.surface)
-                .map_err(|error| format!("hide notification: {error:?}"))?;
         }
-        expiry_error.map_or(Ok(()), Err)
+        Ok(())
     }
 }
 
@@ -1617,6 +1892,55 @@ mod bus_retry_tests {
         assert_eq!(bus_retry_delay(4), Duration::from_secs(300));
         assert_eq!(bus_retry_delay(5), Duration::from_secs(300));
         assert_eq!(bus_retry_delay(u32::MAX), Duration::from_secs(300));
+    }
+}
+
+#[cfg(test)]
+mod toast_stack_tests {
+    use super::*;
+
+    #[test]
+    fn critical_toasts_lead_then_the_newest_first() {
+        let mut keys = vec![(1_u32, false), (3, true), (2, false), (4, true)];
+        keys.sort_by_key(|&(id, critical)| stack_rank(id, critical));
+        assert_eq!(keys, vec![(4, true), (3, true), (2, false), (1, false)]);
+    }
+
+    fn view(
+        id: u32,
+        urgency: notifications::NotificationUrgency,
+    ) -> notifications::NotificationView {
+        notifications::NotificationView {
+            id,
+            app_name: String::new(),
+            app_key: None,
+            summary: String::new(),
+            body: String::new(),
+            urgency,
+            progress: None,
+            actions: Vec::new(),
+            default_action: false,
+            image: None,
+            icon_name: None,
+        }
+    }
+
+    #[test]
+    fn game_mode_keeps_only_critical_toasts_in_stack_order() {
+        use notifications::NotificationUrgency as Urgency;
+        let views = vec![
+            view(1, Urgency::Normal),
+            view(2, Urgency::Critical),
+            view(3, Urgency::Low),
+            view(4, Urgency::Critical),
+            view(5, Urgency::Normal),
+        ];
+        let kept: Vec<u32> = stack_order(game_mode_views(views))
+            .iter()
+            .map(|view| view.id)
+            .collect();
+        assert_eq!(kept, vec![4, 2]);
+        assert!(game_mode_views(vec![view(6, Urgency::Low)]).is_empty());
     }
 }
 
@@ -1712,15 +2036,13 @@ mod notification_startup_tests {
     use super::*;
 
     #[test]
-    fn owned_or_taken_name_keeps_the_host_and_each_failure_degrades_with_one_notice() {
-        // Both the owned and taken paths keep the host: a taken name is retried when its owner
-        // leaves, via the registered NameOwnerChanged watch.
-        for startup in [
-            NotificationStartup::Owned,
-            NotificationStartup::NameAlreadyOwned,
-        ] {
-            assert_eq!(notification_degrade_cause(&startup), None);
-        }
+    fn queued_name_request_keeps_the_host_and_each_failure_degrades_with_one_notice() {
+        // A queued request keeps the host whatever the daemon answers later: a taken name is retried
+        // when its owner leaves, via the registered NameOwnerChanged watch.
+        assert_eq!(
+            notification_degrade_cause(&NotificationStartup::Requested),
+            None
+        );
 
         // Each failure degrades with exactly one notice and never an abort path.
         let failures = [

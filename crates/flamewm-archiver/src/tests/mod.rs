@@ -52,6 +52,26 @@ pub fn make_zip(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
     zip.finish().expect("finish");
 }
 
+/// Signature of a central-directory file header (`PK\x01\x02`).
+const CENTRAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+
+/// Rewrites the first central-directory entry of a zip as a unix directory: host Unix, with `S_IFDIR`
+/// in the external attributes, and the name unchanged. The writer cannot store that combination,
+/// since `unix_permissions` strips the type bits and `add_directory` appends a slash, so the header
+/// bytes are patched after writing.
+pub fn mark_first_entry_unix_dir(path: &Path) {
+    let mut bytes = fs::read(path).expect("read zip");
+    let at = bytes
+        .windows(4)
+        .position(|window| window.starts_with(&CENTRAL_HEADER_SIG))
+        .expect("central directory header");
+    // Offsets inside the header: version made by at 4 (host system in the high byte), external
+    // attributes at 38.
+    bytes[at + 5] = 3;
+    bytes[at + 38..at + 42].copy_from_slice(&(0o040_755u32 << 16).to_le_bytes());
+    fs::write(path, bytes).expect("write zip");
+}
+
 /// Writes a tar (raw or compressed) from raw header fields, so hostile names can be stored
 /// verbatim. `kind` is `b'0'` (regular), `b'5'` (directory) or `b'2'` (symlink to `data` as UTF-8).
 /// The compression follows the `archive` extension, so a `.tar.xz` fixture really is xz.

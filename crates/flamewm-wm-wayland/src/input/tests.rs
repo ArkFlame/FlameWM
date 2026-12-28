@@ -9,8 +9,8 @@ use super::*;
 use crate::model::{Mode, Rect, TITLEBAR_HEIGHT, WindowModel};
 use crate::state::Grab;
 use flamewm_platform::shortcuts::{
-    ACTION_BRIGHTNESS_DOWN, ACTION_BRIGHTNESS_UP, ACTION_VOLUME_DOWN, ACTION_VOLUME_MUTE,
-    ACTION_VOLUME_UP,
+    ACTION_BRIGHTNESS_DOWN, ACTION_BRIGHTNESS_UP, ACTION_MIC_MUTE, ACTION_VOLUME_DOWN,
+    ACTION_VOLUME_MUTE, ACTION_VOLUME_UP,
 };
 use flamewm_platform::system::MediaAudioKey;
 use flamewm_window_core::SnapTarget;
@@ -40,6 +40,10 @@ fn media_shortcut_actions_route_to_the_system_service() {
     assert_eq!(
         media_key(ACTION_VOLUME_MUTE),
         Some(MediaKey::Audio(MediaAudioKey::VolumeMute))
+    );
+    assert_eq!(
+        media_key(ACTION_MIC_MUTE),
+        Some(MediaKey::Audio(MediaAudioKey::MicMute))
     );
     assert_eq!(
         media_key("WindowClose"),
@@ -329,6 +333,38 @@ fn keyboard_layout_reaches_the_xkb_config() {
     assert_eq!(xkb_config("us").layout, "us");
     assert_eq!(
         xkb_config("not-a-layout").layout,
+        flamewm_api::settings::DEFAULT_KEYBOARD_LAYOUT
+    );
+}
+
+/// The login screen's layout is the export's last `keyboardLayout` line, quotes removed. A line that
+/// is missing, or a value outside the supported set, resolves to the default layout.
+#[test]
+fn greeter_layout_is_read_from_the_export_text() {
+    assert_eq!(
+        export_keyboard_layout("lockBackgroundMode=blur\nkeyboardLayout=\"fr\"\n"),
+        Some("fr")
+    );
+    assert_eq!(
+        export_keyboard_layout("keyboardLayout=de\nkeyboardLayout=fr\n"),
+        Some("fr")
+    );
+    assert_eq!(export_keyboard_layout("accent=#ff0000\n"), None);
+    let unlisted = export_keyboard_layout("keyboardLayout=not-a-layout").unwrap();
+    assert_eq!(
+        resolved_layout(unlisted),
+        flamewm_api::settings::DEFAULT_KEYBOARD_LAYOUT
+    );
+}
+
+/// Greeter mode without a readable export starts on the default layout, never on the saved one.
+#[test]
+fn greeter_layout_falls_back_when_the_export_is_absent() {
+    let missing = std::env::temp_dir()
+        .join(format!("flamewm-wayland-absent-export-{}", std::process::id()))
+        .join("lock.toml");
+    assert_eq!(
+        greeter_keyboard_layout_at(&missing),
         flamewm_api::settings::DEFAULT_KEYBOARD_LAYOUT
     );
 }

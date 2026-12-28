@@ -53,6 +53,9 @@ impl ShellRuntime {
                 "session.hibernate" => Some(ShellControl::SessionAction(SessionAction::Hibernate)),
                 "session.reboot" => Some(ShellControl::SessionAction(SessionAction::Reboot)),
                 "session.shutdown" => Some(ShellControl::SessionAction(SessionAction::Shutdown)),
+                // Start's confirm strip. Not `start.*`: that prefix would launch an application.
+                "session.confirm" => Some(ShellControl::StartSessionConfirm),
+                "session.cancel" => Some(ShellControl::StartSessionCancel),
                 // Routed to the Start favorite toggle by the event router, never a launch.
                 "start.menu.favorite" => None,
                 value if value.starts_with("start.") => {

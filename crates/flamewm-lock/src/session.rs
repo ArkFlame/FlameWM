@@ -122,7 +122,9 @@ fn fetch_snapshot(deadline: Instant) -> Option<flamewm_api::settings::SettingsSn
     let client = match ControlClient::connect(BusKind::Session) {
         Ok(client) => client,
         Err(error) => {
-            eprintln!("flamewm-lock: settings service unavailable, using defaults: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-lock: settings service unavailable, using defaults: {error:?}"
+            );
             return None;
         }
     };
@@ -131,7 +133,9 @@ fn fetch_snapshot(deadline: Instant) -> Option<flamewm_api::settings::SettingsSn
     let response = match client.call_with_timeout(&ControlRequest::GetSettings, timeout) {
         Ok(response) => response,
         Err(error) => {
-            eprintln!("flamewm-lock: settings request failed, using defaults: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-lock: settings request failed, using defaults: {error:?}"
+            );
             return None;
         }
     };
@@ -196,7 +200,9 @@ pub(crate) fn fetch_displays(deadline: Instant) -> Option<DisplaySnapshot> {
     let client = match ControlClient::connect(BusKind::Session) {
         Ok(client) => client,
         Err(error) => {
-            eprintln!("flamewm-lock: display service unavailable, using full root: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-lock: display service unavailable, using full root: {error:?}"
+            );
             return None;
         }
     };
@@ -205,7 +211,9 @@ pub(crate) fn fetch_displays(deadline: Instant) -> Option<DisplaySnapshot> {
     let response = match client.call_with_timeout(&ControlRequest::GetDisplays, timeout) {
         Ok(response) => response,
         Err(error) => {
-            eprintln!("flamewm-lock: display request failed, using full root: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-lock: display request failed, using full root: {error:?}"
+            );
             return None;
         }
     };

@@ -89,7 +89,8 @@ pub use context_menu::project_context_menu;
 pub use media::{project_media, project_media_focus, MEDIA_STOP_IDS};
 pub(crate) use network::bluetooth_link_action;
 pub use network::{
-    airplane_active, bluetooth_row_status, bluetooth_trust_action, project_bluetooth_devices,
+    airplane_active, bluetooth_row_status, bluetooth_trust_action, captive_portal_url,
+    project_bluetooth_devices,
     project_bluetooth_popup, project_bluetooth_power, project_bluetooth_row, project_network,
     project_network_details, project_network_focus, project_network_full, project_network_status,
     project_vpn_rows, vpn_toggle_action, BluetoothPage,

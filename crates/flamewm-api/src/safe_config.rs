@@ -292,17 +292,17 @@ pub fn load_or_default<T: Default, E>(
             if let Ok(value) = parse(&text) {
                 value
             } else {
-                eprintln!("{}", quarantine_and_warn(path, "unparsable", blast_radius));
+                crate::diag_eprintln!("{}", quarantine_and_warn(path, "unparsable", blast_radius));
                 T::default()
             }
         }
         Err(ReadFailure::NotFound) => T::default(),
         Err(ReadFailure::Io) => {
-            eprintln!("{}", io_failure_warn(path, blast_radius));
+            crate::diag_eprintln!("{}", io_failure_warn(path, blast_radius));
             T::default()
         }
         Err(failure) => {
-            eprintln!(
+            crate::diag_eprintln!(
                 "{}",
                 quarantine_and_warn(path, failure_reason(failure), blast_radius)
             );

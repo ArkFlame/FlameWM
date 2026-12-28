@@ -9,7 +9,10 @@ impl ExplorerApp {
         select: Option<(usize, usize)>,
     ) {
         // A new rename starts clean: the previous attempt's refusal must not linger in the status strip.
-        if matches!(mode, EditMode::Rename | EditMode::PlaceName) {
+        if matches!(
+            mode,
+            EditMode::Rename | EditMode::BulkRename | EditMode::PlaceName
+        ) {
             self.activity = None;
         }
         self.edit = Some(mode);
@@ -40,6 +43,7 @@ impl ExplorerApp {
             },
             EditMode::Search => self.start_search(content.to_owned()),
             EditMode::Mode => self.apply_mode(content),
+            EditMode::Select => self.select_matching(content),
             EditMode::PlaceName => {
                 self.context_place = None;
                 if let Some(path) = self.rename_target.take() {
@@ -53,6 +57,160 @@ impl ExplorerApp {
                     self.commit_rename(path, content);
                 }
             }
+            EditMode::BulkRename => self.commit_bulk_rename(content),
+        }
+    }
+
+    /// Starts the inline rename of `path`: the name cell becomes the field, with the stem selected (folders select all).
+    pub(crate) fn begin_inline_rename(&mut self, path: PathBuf) {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let folder = self
+            .model
+            .tab()
+            .entry_for_path(&path)
+            .is_some_and(|entry| entry.directory);
+        let select = flamewm_explorer::rename_selection(&name, folder);
+        self.rename_target = Some(path);
+        self.begin_edit(EditMode::Rename, name, Some(select));
+    }
+
+    /// Opens the batch-rename field for several selected items. The typed pattern names them all, `#` runs
+    /// becoming counters (see `bulk_rename::plan`). Items from one folder only, and never in a remote folder.
+    pub(crate) fn begin_bulk_rename(&mut self, paths: Vec<PathBuf>) {
+        if remote::is_remote(self.model.tab().path()) {
+            self.model.status = "Batch rename is not available in remote folders yet".into();
+            return;
+        }
+        let folder = self.model.tab().path().to_path_buf();
+        if paths.iter().any(|path| path.parent() != Some(folder.as_path())) {
+            self.model.status = "Select items from one folder to rename them together".into();
+            return;
+        }
+        let count = paths.len();
+        let text = "Item #".to_owned();
+        let len = text.chars().count();
+        self.bulk_rename = Some(paths);
+        self.begin_edit(EditMode::BulkRename, text, Some((0, len)));
+        self.model.status = format!("Type a name pattern for {count} items; # is the number");
+    }
+
+    /// Plans the batch from the typed pattern and hands the accepted renames to the file worker. A refusal
+    /// keeps the field and its items, so the typed pattern is never lost and Enter retries.
+    pub(crate) fn commit_bulk_rename(&mut self, content: &str) {
+        let Some(sources) = self.bulk_rename.clone() else {
+            self.edit = None;
+            return;
+        };
+        let Some(names) = sources
+            .iter()
+            .map(|path| path.file_name().and_then(|name| name.to_str()))
+            .collect::<Option<Vec<&str>>>()
+        else {
+            self.model.status = "Some names are not UTF-8: rename those items one at a time".into();
+            return;
+        };
+        // The folder's names are read only for the plan, so no borrow of the model outlives it.
+        let planned = {
+            let existing: std::collections::HashSet<&str> = self
+                .model
+                .tab()
+                .entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect();
+            flamewm_explorer::bulk_rename::plan(&names, content, 1, &existing)
+        };
+        let planned = match planned {
+            Ok(planned) => planned,
+            Err(error) => {
+                self.activity = Some(error.clone());
+                self.model.status = error;
+                return;
+            }
+        };
+        let mut renames: Vec<flamewm_explorer::bulk_rename::Rename> =
+            Vec::with_capacity(sources.len());
+        for ((from, old), new) in sources.iter().zip(&names).zip(planned) {
+            if *old != new {
+                renames.push((from.clone(), from.with_file_name(new)));
+            }
+        }
+        if renames.is_empty() {
+            self.bulk_rename = None;
+            self.edit = None;
+            self.model.status = "Names unchanged".into();
+            return;
+        }
+        if self.refuse_if_busy() {
+            return;
+        }
+        self.activity = None;
+        self.op_path = sources
+            .first()
+            .and_then(|path| path.parent())
+            .map(|p| (p.to_path_buf(), flamewm_explorer::access::Operation::Open));
+        if self.tx.send(WorkerJob::BulkRename { renames }).is_ok() {
+            self.busy = true;
+            self.model.status = "Renaming…".into();
+        } else {
+            self.model.status = "File worker unavailable".into();
+        }
+    }
+
+    /// Chooses the row to keep selected after `removed` left the folder, as Dolphin and Nautilus do, and
+    /// records it to be selected by the listing that follows. Call it before that rescan, while the rows
+    /// still on screen are the ones the removal ran against. `failed` paths stayed, so they are not removed.
+    pub(crate) fn plan_selection_after_removal(&mut self, removed: &[PathBuf], failed: &[PathBuf]) {
+        let tab = self.model.tab();
+        let mut rows: Vec<usize> = removed
+            .iter()
+            .filter(|path| !failed.contains(path))
+            .filter_map(|path| tab.visible_index_of(path))
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let len = tab.filtered_count();
+        let Some(next) = flamewm_explorer::removal_selection::row_after_removal(len, &rows) else {
+            return;
+        };
+        // Survivors keep their order, so the `next`-th survivor is the row that sits at `next` in the new list.
+        let survivor = (0..len).filter(|row| rows.binary_search(row).is_err()).nth(next);
+        let Some(path) = survivor
+            .and_then(|row| tab.visible_nth(row))
+            .map(|entry| entry.path.clone())
+        else {
+            return;
+        };
+        self.pending_selection = Some(PendingSelection {
+            folder: tab.path().to_path_buf(),
+            path,
+            rename: false,
+        });
+    }
+
+    /// Applies the selection a finished action left pending, once a listing of its folder arrives. The first
+    /// current listing of that folder ends the request, whether or not the row is there: a listing that
+    /// started before the action is stale and never reaches here, because `apply_listing` drops it.
+    pub(crate) fn apply_pending_selection(&mut self, listed: &Path) {
+        let Some(pending) = self.pending_selection.take() else {
+            return;
+        };
+        if pending.folder.as_path() != listed || listed != self.model.tab().path() {
+            return;
+        }
+        let Some(index) = self.model.tab().visible_index_of(&pending.path) else {
+            return;
+        };
+        let rows = self.visible_rows();
+        let tab = self.model.tab_mut();
+        tab.select_one(pending.path.clone());
+        tab.reveal(index, rows);
+        if pending.rename && self.dialog.is_none() && self.edit.is_none() {
+            self.begin_inline_rename(pending.path);
         }
     }
 
@@ -112,6 +270,21 @@ impl ExplorerApp {
                 self.model.status = "File worker unavailable".into();
             }
         }
+    }
+
+    /// Ctrl+S: selects the visible rows whose names match the typed pattern. An empty pattern changes nothing.
+    pub(crate) fn select_matching(&mut self, content: &str) {
+        let pattern = content.trim();
+        if pattern.is_empty() {
+            self.model.status = "Type a pattern to select, such as *.png".into();
+            return;
+        }
+        let count = self.model.tab_mut().select_matching_filtered(pattern);
+        self.model.status = if count == 0 {
+            format!("No items match \"{pattern}\"")
+        } else {
+            format!("Selected {count} matching \"{pattern}\"")
+        };
     }
 }
 

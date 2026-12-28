@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -12,12 +11,16 @@ use std::thread;
 use std::time::Duration;
 
 use flamewm_api::paths::XdgDirs;
+use flamewm_applications::terminal;
 use flamewm_session_core::{tokenize_exec, unescape_string_value};
 
 use super::session_env::apply_session_environment;
 
 const DELAY_KEY: &str = "X-GNOME-Autostart-Delay";
 const FALLBACK_DELAY_KEY: &str = "X-FlameWM-Delay";
+/// Longest start delay honoured, in seconds. A larger value is clamped so one entry cannot stay
+/// parked for the whole session.
+const MAX_DELAY_SECS: u64 = 600;
 
 #[derive(Debug, Default)]
 struct Entry {
@@ -27,10 +30,14 @@ struct Entry {
     /// Path of the desktop file, for `%k`; set by the caller, which knows where it was read from.
     location: Option<String>,
     hidden: bool,
+    /// `Terminal=true`: the argv runs inside the terminal emulator FlameWM resolves for menu launches.
+    terminal: bool,
     enabled: bool,
     only_show_in: Vec<String>,
     not_show_in: Vec<String>,
     try_exec: Option<String>,
+    /// `Path=`: the working directory the program starts in, as menu launches apply it.
+    path: Option<String>,
     delay: u64,
 }
 
@@ -62,10 +69,13 @@ fn parse_entry(text: &str) -> Option<Entry> {
             "Name" => entry.name = Some(unescape_string_value(value)),
             "Icon" => entry.icon = Some(unescape_string_value(value)),
             "Hidden" => entry.hidden = value.eq_ignore_ascii_case("true"),
+            "Terminal" => entry.terminal = value.eq_ignore_ascii_case("true"),
             "X-GNOME-Autostart-enabled" => entry.enabled = !value.eq_ignore_ascii_case("false"),
             "OnlyShowIn" => entry.only_show_in = list_value(value),
             "NotShowIn" => entry.not_show_in = list_value(value),
             "TryExec" => entry.try_exec = Some(value.to_owned()),
+            // A string value like Exec and Name: escapes are decoded first.
+            "Path" => entry.path = Some(unescape_string_value(value)),
             DELAY_KEY => gnome_delay = Some(value.parse().unwrap_or(0)),
             FALLBACK_DELAY_KEY => fallback_delay = Some(value.parse().unwrap_or(0)),
             _ => {}
@@ -122,19 +132,33 @@ fn command_words(exec: &str, entry: &Entry) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The `Command` for one expanded `Exec` argv: the first word is the program, the rest its
+/// arguments. An empty argv gives `None`; it never panics.
+fn launch_command(args: &[String]) -> Option<Command> {
+    let (program, rest) = args.split_first()?;
+    let mut command = Command::new(program);
+    command
+        .args(rest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Some(command)
+}
+
+/// The start delay actually used: the requested one, clamped to [`MAX_DELAY_SECS`].
+fn capped_delay(requested: u64) -> u64 {
+    requested.min(MAX_DELAY_SECS)
+}
+
 fn executable_exists(program: &str) -> bool {
-    fn is_executable(path: &Path) -> bool {
-        path.metadata()
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    }
     let path = Path::new(program);
     if path.components().count() > 1 {
-        return is_executable(path);
+        return flamewm_api::paths::is_executable_file(path);
     }
     env::var_os("PATH")
         .into_iter()
         .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
-        .any(|dir| is_executable(&dir.join(program)))
+        .any(|dir| flamewm_api::paths::is_executable_file(&dir.join(program)))
 }
 
 fn eligible(entry: &Entry, desktops: &[String]) -> bool {
@@ -200,13 +224,20 @@ fn entries(roots: &[PathBuf]) -> BTreeMap<OsString, PathBuf> {
 
 /// Launches the XDG autostart entries with the Desktop role's session environment (`environment`),
 /// so they see the same XDG overlays, keyring variables and appearance values as the session's own children.
-pub(crate) fn run(home: &Path, environment: &BTreeMap<String, String>) {
+///
+/// Returns the threads of the delayed launches. A caller that exits after `run` must join them, or
+/// a delayed entry never starts; a caller that lives for the session may drop them.
+pub(crate) fn run(
+    home: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Vec<thread::JoinHandle<()>> {
+    let mut delayed = Vec::new();
     if env::var("FLAMEWM_NO_AUTOSTART").as_deref() == Ok("1") {
-        return;
+        return delayed;
     }
     let roots = autostart_roots(home, environment);
-    // OnlyShowIn/NotShowIn match the identity the children receive (FlameWM), as dex's
-    // `--environment FlameWM` did; the inherited XDG_CURRENT_DESKTOP of the launching display manager
+    // OnlyShowIn/NotShowIn match the identity the children receive (FlameWM), as the former
+    // `dex --environment FlameWM` did; the inherited XDG_CURRENT_DESKTOP of the launching display manager
     // must not decide which entries run.
     let desktops = environment
         .get("XDG_CURRENT_DESKTOP")
@@ -221,38 +252,56 @@ pub(crate) fn run(home: &Path, environment: &BTreeMap<String, String>) {
             Ok(text) => text,
             Err(failure) => {
                 let reason = flamewm_api::safe_config::failure_reason(failure);
-                eprintln!("autostart {id}: cannot read: {reason}");
+                flamewm_api::diag_eprintln!("autostart {id}: cannot read: {reason}");
                 continue;
             }
         };
         let Some(mut entry) = parse_entry(&text) else {
-            eprintln!("autostart {id}: missing or invalid Exec");
+            flamewm_api::diag_eprintln!("autostart {id}: missing or invalid Exec");
             continue;
         };
         entry.location = Some(path.to_string_lossy().into_owned());
         if !eligible(&entry, &desktops) {
-            eprintln!("autostart {id}: skipped by entry eligibility");
+            flamewm_api::diag_eprintln!("autostart {id}: skipped by entry eligibility");
             continue;
         }
-        let delay = entry.delay;
+        let delay = capped_delay(entry.delay);
+        if delay != entry.delay {
+            flamewm_api::diag_eprintln!(
+                "autostart {id}: delay {}s capped at {MAX_DELAY_SECS}s",
+                entry.delay
+            );
+        }
         let thread_id = id.clone();
         let environment = Arc::clone(&environment);
         let launch = move || {
             if delay > 0 {
                 thread::sleep(Duration::from_secs(delay));
             }
-            let Some(mut args) = command_words(entry.exec.as_deref().unwrap_or_default(), &entry)
+            let Some(words) = command_words(entry.exec.as_deref().unwrap_or_default(), &entry)
             else {
-                eprintln!("autostart {id}: invalid Exec");
+                flamewm_api::diag_eprintln!("autostart {id}: invalid Exec");
                 return;
             };
-            let program = args.remove(0);
-            let mut command = Command::new(program);
-            command
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+            // Terminal=true runs the argv inside the terminal that menu launches use.
+            let argv = if entry.terminal {
+                match terminal::wrap_terminal_entry(&words) {
+                    Ok(argv) => argv,
+                    Err(error) => {
+                        flamewm_api::diag_eprintln!("autostart {id}: Terminal=true: {error}");
+                        return;
+                    }
+                }
+            } else {
+                words
+            };
+            let Some(mut command) = launch_command(&argv) else {
+                flamewm_api::diag_eprintln!("autostart {id}: invalid Exec");
+                return;
+            };
+            if let Some(dir) = entry.path.as_deref().filter(|dir| !dir.is_empty()) {
+                command.current_dir(dir);
+            }
             apply_session_environment(&mut command, &environment);
             flamewm_session_core::apply_app_identity(&mut command);
             match command.spawn() {
@@ -264,20 +313,26 @@ pub(crate) fn run(home: &Path, environment: &BTreeMap<String, String>) {
                             let _ = child.wait();
                         });
                 }
-                Err(error) => eprintln!("autostart {id}: launch failed: {error}"),
+                Err(error) => flamewm_api::diag_eprintln!("autostart {id}: launch failed: {error}"),
             }
         };
         if delay > 0 {
-            if let Err(error) = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("autostart-{thread_id}"))
                 .spawn(launch)
             {
-                eprintln!("autostart {thread_id}: could not schedule delayed launch: {error}");
+                Ok(handle) => delayed.push(handle),
+                Err(error) => {
+                    flamewm_api::diag_eprintln!(
+                        "autostart {thread_id}: could not schedule delayed launch: {error}"
+                    );
+                }
             }
         } else {
             launch();
         }
     }
+    delayed
 }
 
 #[cfg(test)]
@@ -293,6 +348,22 @@ mod tests {
         assert!(!eligible(&entry, &["FlameWM".into()]));
         let entry = parse_entry("[Desktop Entry]\nExec=app\nNotShowIn=FlameWM;\n").unwrap();
         assert!(!eligible(&entry, &["FlameWM".into()]));
+    }
+
+    #[test]
+    fn path_key_is_the_start_directory() {
+        let entry = parse_entry("[Desktop Entry]\nExec=app\nPath=/srv/files\n").unwrap();
+        assert_eq!(entry.path.as_deref(), Some("/srv/files"));
+        assert_eq!(parse_entry("[Desktop Entry]\nExec=app\n").unwrap().path, None);
+    }
+
+    #[test]
+    fn terminal_key_is_set_only_for_true() {
+        let is_terminal = |text: &str| parse_entry(text).unwrap().terminal;
+        assert!(is_terminal("[Desktop Entry]\nExec=htop\nTerminal=true\n"));
+        assert!(is_terminal("[Desktop Entry]\nExec=htop\nTerminal= TRUE \n"));
+        assert!(!is_terminal("[Desktop Entry]\nExec=htop\nTerminal=false\n"));
+        assert!(!is_terminal("[Desktop Entry]\nExec=htop\n"));
     }
 
     #[test]
@@ -464,6 +535,43 @@ mod tests {
             command_words(spaced.exec.as_deref().unwrap(), &spaced).unwrap(),
             ["app", "/opt/my apps/app.desktop"]
         );
+    }
+
+    #[test]
+    fn icon_only_exec_without_an_icon_gives_no_command_and_no_panic() {
+        // `%i` with no Icon expands to nothing, so the argv is empty: no program, no spawn.
+        let entry = parse_entry("[Desktop Entry]\nExec=%i\n").unwrap();
+        assert!(
+            command_words(entry.exec.as_deref().unwrap(), &entry)
+                .and_then(|args| launch_command(&args))
+                .is_none()
+        );
+        assert!(launch_command(&[]).is_none());
+    }
+
+    #[test]
+    fn icon_only_exec_with_an_icon_expands_to_the_icon_flag() {
+        let entry = parse_entry("[Desktop Entry]\nExec=%i\nIcon=flame\n").unwrap();
+        assert_eq!(
+            command_words(entry.exec.as_deref().unwrap(), &entry).unwrap(),
+            ["--icon", "flame"]
+        );
+    }
+
+    #[test]
+    fn launch_command_takes_the_first_word_as_the_program() {
+        let args: Vec<String> = vec!["app".into(), "--flag".into(), "x y".into()];
+        let command = launch_command(&args).expect("argv has a program");
+        assert_eq!(command.get_program(), "app");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--flag", "x y"]);
+    }
+
+    #[test]
+    fn start_delay_is_clamped_to_the_cap() {
+        assert_eq!(capped_delay(u64::MAX), MAX_DELAY_SECS);
+        assert_eq!(capped_delay(MAX_DELAY_SECS), MAX_DELAY_SECS);
+        assert_eq!(capped_delay(5), 5);
+        assert_eq!(capped_delay(0), 0);
     }
 
     #[test]

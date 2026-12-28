@@ -21,6 +21,12 @@ pub(crate) fn open_request(
         .ensure(runtime, request.kind)
         .map_err(OpenFailure::refused)?;
     let ensure_elapsed = ensure_start.elapsed();
+    // Lay the popup out at its output's scale before projection and measurement, as the parent
+    // does for its own surfaces. Legacy OPEN frames carry no scale and keep 100%.
+    let scale = crate::runtime::panel_ui_scale(request.scale_percent.unwrap_or(100));
+    runtime
+        .apply_output_scale(surface, scale)
+        .map_err(|error| OpenFailure::refused(format!("{error:?}")))?;
     let project_start = std::time::Instant::now();
     let _project = crate::runtime::shell_span("shell.quick.project").start();
     if request.kind == QuickControlKind::Bluetooth {
@@ -34,9 +40,7 @@ pub(crate) fn open_request(
     let (rect, measure_elapsed, place_elapsed) =
         fitted_rect(runtime, surface, request).map_err(OpenFailure::refused)?;
     if request.kind == QuickControlKind::Bluetooth {
-        let scale = runtime
-            .surface_ui_scale(surface)
-            .map_err(|error| OpenFailure::refused(format!("{error:?}")))?;
+        // `scale` is the document's ui scale now (`apply_output_scale` above).
         let viewport = (rect.width as f32 / scale, rect.height as f32 / scale);
         runtime
             .with_document(surface, |document| {

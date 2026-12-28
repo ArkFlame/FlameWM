@@ -986,6 +986,15 @@ impl X11Surface {
         conn.flush()
     }
 
+    // FlameWM patch: lets a caller ask for a close only when `WM_DELETE_WINDOW` is listed, because
+    // `close` destroys a window that does not list it.
+    /// Whether the client lists `WM_DELETE_WINDOW`, so [`X11Surface::close`] asks it to close
+    /// instead of destroying it.
+    pub fn supports_delete_window(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.protocols.contains(&WMProtocol::DeleteWindow)
+    }
+
     /// Get the client PID associated with the X11 window.
     pub fn get_client_pid(&self) -> Result<u32, Box<dyn std::error::Error>> {
         if let Some(connection) = self.conn.upgrade() {

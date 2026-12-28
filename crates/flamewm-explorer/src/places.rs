@@ -684,17 +684,8 @@ pub fn drive_in(sys_block_root: &Path, block_name: &str) -> String {
         .unwrap_or_else(|| block_name.to_owned())
 }
 
-/// Eject a device: unmount its filesystem, then power off the drive that holds it. `run` performs one udisks action
-/// on a device path. A filesystem that is already unmounted is not an error; a busy one gets a plain message.
-pub fn eject_with(
-    device: &str,
-    drive: &str,
-    run: impl FnMut(&str, &str) -> Result<String, String>,
-) -> Result<String, String> {
-    eject_filesystem_then_drive(device, drive, run)
-}
-
-/// Unmount the filesystem, then power off its drive.
+/// Eject a device: unmount its filesystem, then power off the drive that holds it. `run` performs one udisks
+/// action on a device path. A filesystem that is already unmounted is not an error; a busy one gets a plain message.
 fn eject_filesystem_then_drive(
     device: &str,
     drive: &str,
@@ -712,7 +703,14 @@ fn eject_filesystem_then_drive(
     {
         return Err(explain(error));
     }
-    run("eject", drive).map_err(explain)
+    // The filesystem is unmounted by now, so its cached writes have been flushed. Only the power-off failed,
+    // and the message says so: the user needs to know the data is safe while the drive is still powered.
+    run("eject", drive).map_err(|error| {
+        format!(
+            "unmounted, but the drive did not power off: {}. Wait for its activity light to go out before unplugging",
+            explain(error)
+        )
+    })
 }
 
 /// Another partition of `drive` that is still mounted, as `(device, mount_point)`.
@@ -797,25 +795,81 @@ pub fn eject_device_in(
     eject_filesystem_then_drive(device, &format!("/dev/{drive}"), &mut run)
 }
 
-/// Records a user mount (`remember`) or unmount/eject (`!remember`) of `device` in the remembered list.
-/// Reads the state file fresh: the session's remount worker saves the same file.
-pub fn set_remembered(device: &str, remember: bool) {
+/// Filesystem UUID of `device` (`/dev/sdb1`) from udev's by-uuid links. Read it while the device is present:
+/// after an eject the link is gone.
+#[must_use]
+pub fn uuid_of(device: &str) -> Option<String> {
     let block = device.trim_start_matches("/dev/");
-    let Some((uuid, _)) = uuid_blocks(&by_uuid_dir())
+    uuid_blocks(&by_uuid_dir())
         .into_iter()
-        .find(|(_, name)| name == block)
-    else {
-        return;
-    };
-    // The session's remount worker writes the same file, so the edit runs under the state lock.
-    let _ = removable_mounts::update(&removable_mounts::state_path(), |known| {
+        .find_map(|(uuid, name)| (name == block).then_some(uuid))
+}
+
+/// Records a user mount (`remember`) or unmount/eject (`!remember`) of the filesystem `uuid` in the
+/// remembered list. Reads the state file fresh: the session's remount worker saves the same file, under
+/// the same lock. A failed update is reported on stderr, since the device action has already run.
+pub fn set_remembered(uuid: &str, remember: bool) {
+    let result = removable_mounts::update(&removable_mounts::state_path(), |known| {
         let changed = if remember {
-            known.remember(&uuid)
+            known.remember(uuid)
         } else {
-            known.forget(&uuid)
+            known.forget(uuid)
         };
         (changed, ())
     });
+    if let Err(error) = result {
+        eprintln!("removable-mounts: updating the remembered drives failed: {error}");
+    }
+}
+
+/// Whether the remembered list should hold a UUID after one user mount, unmount or eject. A mount is
+/// remembered. A successful unmount or eject forgets it, so the remount pass does not mount it back. A refused
+/// unmount or eject keeps it remembered while the filesystem is still mounted, as it was before the action, so
+/// the next replug mounts it again. `None` leaves the list alone (a refused mount changes nothing).
+#[must_use]
+pub fn remembered_after_action(verb: &str, succeeded: bool, still_mounted: bool) -> Option<bool> {
+    match (verb, succeeded) {
+        ("mount", true) => Some(true),
+        ("mount", false) => None,
+        (_, true) => Some(false),
+        (_, false) => Some(still_mounted),
+    }
+}
+
+/// True when the mount table lists `device` (`/dev/sdb1`) as mounted now.
+#[must_use]
+pub fn filesystem_mounted(device: &str) -> bool {
+    let name = device.trim_start_matches("/dev/");
+    mounted_block_devices(&read_mountinfo())
+        .iter()
+        .any(|(block, _)| block.as_str() == name)
+}
+
+/// Mount point of the filesystem on `device` in a mountinfo table, when it is mounted.
+#[must_use]
+pub fn mount_point_in(mountinfo: &str, device: &str) -> Option<PathBuf> {
+    let name = device.trim_start_matches("/dev/");
+    mounted_block_devices(mountinfo)
+        .into_iter()
+        .find(|(block, _)| block.as_str() == name)
+        .map(|(_, mount)| mount)
+}
+
+/// Writes everything on the filesystem mounted from `device` to disk before the device is unmounted or
+/// powered off, so an eject that reports done has its data on the drive. A device that is not mounted has
+/// nothing to flush. A failure is returned, and the caller leaves the drive as it is.
+pub fn flush_mounted(device: &str) -> Result<(), String> {
+    let Some(mount) = mount_point_in(&read_mountinfo(), device) else {
+        return Ok(());
+    };
+    let handle = fs::File::open(&mount)
+        .map_err(|error| format!("could not open {} to flush it: {error}", mount.display()))?;
+    rustix::fs::syncfs(&handle).map_err(|error| {
+        format!(
+            "could not flush {} to disk ({error}); the drive was left as it is",
+            mount.display()
+        )
+    })
 }
 
 #[cfg(test)]

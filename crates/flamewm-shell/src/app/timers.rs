@@ -277,7 +277,7 @@ impl ShellLoop {
                 for result in results {
                     match apply_quick_open_result(&mut self.popup_session, result) {
                         QuickOpenResolution::Presented | QuickOpenResolution::Stale => {}
-                        QuickOpenResolution::Failed => {
+                        QuickOpenResolution::Failed | QuickOpenResolution::ClosedByHelper => {
                             self.quick_audio_open = false;
                             self.quick_kind_open = None;
                         }
@@ -314,6 +314,9 @@ impl ShellLoop {
                         }),
                 )
             });
+            // Notifications read the raw verdict for automatic Do Not Disturb; it is not gated
+            // by the game-mode switch below.
+            self.game_mode.note_fullscreen(verdict);
             // The Performance "Fullscreen game mode" switch gates every shell consumer, which
             // all read `GameMode::active`.
             let enabled = self.fullscreen_gamemode_enabled();
@@ -654,6 +657,8 @@ impl ShellLoop {
         self.tick_switcher(runtime, now_instant);
         self.tick_dock_bounce(runtime, now_instant);
         self.tick_dock_preview(runtime, now_instant);
+        self.tick_taskbar_tip(runtime, now_instant);
+        self.tick_quick_close_retry(now_instant);
         self.tick_drag_hover(now_instant);
         // A bluetooth prompt past its timeout is rejected only by `expire_due`, which the bus
         // pump and the card routes call. Nothing else consumes its deadline, so a due deadline
@@ -832,6 +837,8 @@ impl ShellLoop {
             self.switcher.deadline(),
             self.zone_settle_at,
             self.drag_hover_at,
+            self.taskbar_tip.wake_at(),
+            self.quick_close_retry_at.map(|at| at.max(now)),
             self.clock_next_at.map(|at| at.max(now)),
             // Game mode suspends the weather and usage schedulers (their ticks do not run), so a
             // deadline they report would sit in the past and busy-spin the loop until exit.
@@ -1007,10 +1014,18 @@ impl ShellLoop {
             (system.brightness.availability == flamewm_api::system::ServiceAvailability::Available)
                 .then(|| flamewm_shell::osd::Level::brightness(system.brightness.percent))
         };
-        match self
-            .osd
-            .update(runtime, volume, brightness, target, settings, now)
-        {
+        // The default input's mute flag, from the same live-server gate as the sink. A different
+        // default source is named first, so it re-baselines and its first reading never shows.
+        let input = flamewm_shell::taskbar::status::audio::default_source_mute(&system.audio);
+        self.osd
+            .observe_input_source(input.map(|(name, _)| name));
+        let microphone = input.map(|(_, muted)| flamewm_shell::osd::Level::microphone(muted));
+        let feed = flamewm_shell::osd::Feed {
+            volume,
+            brightness,
+            microphone,
+        };
+        match self.osd.update(runtime, feed, target, settings, now) {
             Ok(()) => self.osd_primed = true,
             Err(error) => {
                 flamewm_api::diag_eprintln!("flamewm-shell: OSD failed (nonfatal): {error:?}");

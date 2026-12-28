@@ -182,7 +182,7 @@ fn worker_started() -> bool {
 
 fn report(owner: &str, result: FlameResult<()>) {
     if let Err(error) = result {
-        eprintln!("flamewm: background {owner} save failed: {error:?}");
+        crate::diag_eprintln!("flamewm: background {owner} save failed: {error:?}");
     }
 }
 

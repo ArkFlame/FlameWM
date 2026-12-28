@@ -269,7 +269,7 @@ use validate::*;
 
 #[cfg(not(test))]
 pub(crate) use persist::cleanup_own_temps;
-pub(crate) use persist::{PersistOutcome, persist_settings};
+pub(crate) use persist::{PersistOutcome, degraded_notice, persist_settings};
 
 #[cfg(test)]
 mod tests;
@@ -287,6 +287,8 @@ mod accessibility_night_tests;
 #[cfg(test)]
 mod dock_settings_tests;
 #[cfg(test)]
+mod backend_matrix_tests;
+#[cfg(test)]
 mod edge_hot_corner_tests;
 #[cfg(test)]
 mod effective_cow_tests;
@@ -298,6 +300,12 @@ mod switch_contract_tests;
 mod switch_group_tests;
 #[cfg(test)]
 mod switch_migration_tests;
+#[cfg(test)]
+mod switcher_all_workspaces_settings_tests;
+#[cfg(test)]
+mod taskbar_middle_click_settings_tests;
+#[cfg(test)]
+mod taskbar_tasks_all_screens_settings_tests;
 #[cfg(test)]
 mod usage_settings_tests;
 #[cfg(test)]

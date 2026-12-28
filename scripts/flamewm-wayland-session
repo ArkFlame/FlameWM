@@ -141,6 +141,25 @@ if [[ "$(type -t session_is_chain_child)" != function ]]; then
     fi
     exit 78
 fi
+# Shared chain helpers (stage record, crash guard, bounded waits, owned-process cleanup). Fail open: a missing or
+# unreadable file is reported once and the no-op stand-ins below keep login running; only cleanup and the guard
+# are skipped. The stand-ins must cover every chain_* helper this script calls outside flamewm-session-chain.sh.
+_flamewm_chain="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-chain.sh"
+if [[ -r "$_flamewm_chain" ]]; then . "$_flamewm_chain"; fi
+if [[ "$(type -t chain_cleanup)" != function ]]; then
+    printf 'flamewm-wayland-session: chain helper missing or unreadable: %s (owned-process cleanup and crash guard disabled)\n' "$_flamewm_chain" >&2
+    chain_now_ms() { printf '0'; }
+    chain_ms() { printf '0'; }
+    chain_record() { printf '%s\n' "FLAMEWM-SESSION-CHAIN stage=${1:-} status=${2:-} cause=${3:-} code=${4:-} ms=0" >&2; }
+    chain_guard_trip() { return 1; }
+    chain_clear_guard() { :; }
+    chain_wait() { local rc=0; while :; do wait "$1"; rc=$?; kill -s 0 "$1" 2>/dev/null || break; done; return "$rc"; }
+    chain_pause() { sleep "${1:-0}" 2>/dev/null || :; }
+    chain_lifecycle() { :; }
+    chain_descendants() { :; }
+    chain_survivor_info() { printf ''; }
+    chain_cleanup() { :; }
+fi
 
 case "${1:-}" in
     -h|--help)
@@ -278,50 +297,8 @@ fi
 [[ -n "${FLAMEWM_SESSION_HEALTH_FILE:-}" ]] && export FLAMEWM_SESSION_HEALTH_FILE
 unset _health_dir
 
-chain_now_ms() {
-    local value sec frac
-    if [[ -r /proc/uptime ]] && read -r value _ < /proc/uptime 2>/dev/null; then
-        sec="${value%%.*}"; frac="${value#*.}000"
-        printf '%s' "$(( 10#${sec:-0} * 1000 + 10#${frac:0:3} ))"
-    else
-        printf '%s' "$(( $(date +%s) * 1000 ))"
-    fi
-}
 CHAIN_START_MS="$(chain_now_ms)"
-chain_ms() { printf '%s' "$(( $(chain_now_ms) - CHAIN_START_MS ))"; }
 
-# One machine-readable record per stage outcome. Always written to stderr (the VT) and to the
-# private chain log when the log directory is writable; an unwritable log dir never blocks startup.
-chain_record() { # stage status cause code works degraded [extra]
-    local line prefix
-    prefix="$(date '+%F %T' 2>/dev/null)"
-    line="$prefix FLAMEWM-SESSION-CHAIN stage=$1 status=$2 cause=$3 code=$4 blast_radius=works:$5|degraded:$6 ms=$(chain_ms)"
-    # ms is session-relative; stage_ms is the duration of the stage this record closes (when known).
-    [[ -n "${CHAIN_STAGE_MS:-}" ]] && line+=" stage_ms=$CHAIN_STAGE_MS"
-    [[ -n "${7:-}" ]] && line+=" detail=$7"
-    printf '%s\n' "$line" >&2
-    [[ -n "$CHAIN_LOG" ]] && printf '%s\n' "$line" >>"$CHAIN_LOG" 2>/dev/null || :
-}
-
-chain_guard_trip() {
-    local now last
-    CHAIN_ATTEMPTS=1
-    [[ -n "$CHAIN_STATE" ]] || return 1
-    now="$(date +%s)"
-    if [[ -r "$CHAIN_STATE" ]]; then
-        read -r last CHAIN_ATTEMPTS < "$CHAIN_STATE" 2>/dev/null || { last=0; CHAIN_ATTEMPTS=1; }
-        [[ "$last" =~ ^[0-9]+$ ]] || last=0
-        [[ "$CHAIN_ATTEMPTS" =~ ^[0-9]+$ ]] || CHAIN_ATTEMPTS=1
-        if (( now - last <= CHAIN_GUARD_WINDOW_S )); then
-            CHAIN_ATTEMPTS=$(( CHAIN_ATTEMPTS + 1 ))
-        else
-            CHAIN_ATTEMPTS=1
-        fi
-    fi
-    ( umask 077; printf '%s %s\n' "$now" "$CHAIN_ATTEMPTS" > "$CHAIN_STATE" ) 2>/dev/null || :
-    (( CHAIN_ATTEMPTS > CHAIN_GUARD_MAX ))
-}
-chain_clear_guard() { [[ -n "$CHAIN_STATE" ]] && rm -f "$CHAIN_STATE" 2>/dev/null || :; }
 
 # ---- Runtime-crash restart for the DRM stage ----------------------------------------------------
 # A compositor that dies by signal (ABRT from the freeze watchdog or an assert, SEGV, BUS) AFTER it
@@ -511,15 +488,6 @@ chain_forward() {
     [[ -n "$CHAIN_CHILD" ]] && kill -s "$sig" "$CHAIN_CHILD" 2>/dev/null || :
 }
 
-# `wait` is re-entered so a forwarded signal cannot be mistaken for the child's final status.
-chain_wait() {
-    local pid="$1" rc=0
-    while :; do
-        wait "$pid"; rc=$?
-        kill -s 0 "$pid" 2>/dev/null || break
-    done
-    return "$rc"
-}
 
 # Named causes combine the stage's exit code with the hard-fail evidence left in its session log:
 # runtime dir, seat/DRM, D-Bus, socket and presentation are all visible there without a trace tool.
@@ -613,36 +581,7 @@ flamewm_foreign_drm_master_active() {
 
 
 # ---- Recovery, cleanup and exit: the path from "every stage failed" to the display manager ----------
-# Every wait below is bounded and polls with `read -t` on a private pipe (no sleep, no unbounded wait).
-# Fork-free bounded pause: `read -t` on a pipe whose write end this shell holds, opened once on first use.
-# The read waits the full interval because nothing ever closes that write end (no EOF, no external sleep).
-_chain_pause_fd=""
-chain_pause() {
-    if [[ -z "$_chain_pause_fd" ]]; then exec {_chain_pause_fd}<> <(:); fi
-    read -r -t "$1" -u "$_chain_pause_fd" 2>/dev/null || :
-}
 
-# Run a command with a hard bound. Without `timeout`, poll the pid with `read -t` and escalate
-# TERM then KILL, so a stuck loginctl can never hold the logout forever.
-chain_run_bounded() { # seconds command...
-    local seconds="$1" pid waited=0
-    shift
-    if command -v timeout >/dev/null 2>&1; then
-        timeout --foreground -k 2 "$seconds" "$@"
-        return $?
-    fi
-    "$@" & pid=$!
-    while (( waited < seconds * 10 )) && kill -s 0 "$pid" 2>/dev/null; do
-        chain_pause 0.1
-        waited=$(( waited + 1 ))
-    done
-    if kill -s 0 "$pid" 2>/dev/null; then
-        kill -TERM "$pid" 2>/dev/null || :
-        chain_pause 0.2
-        kill -KILL "$pid" 2>/dev/null || :
-    fi
-    wait "$pid" 2>/dev/null
-}
 
 # A requested logout is recorded by the compositor in FLAMEWM_SESSION_LOGOUT_MARKER. Consume the
 # record: one logout can only excuse one stage exit, and a later crash is a crash again.
@@ -669,83 +608,8 @@ logout_requested() {
     logout_marker_present || [[ "${FLAMEWM_LOGOUT_REQUESTED:-0}" == 1 ]]
 }
 
-# Lifecycle record: recovery_start, recovery_outcome, recovery_helper_exit, cleanup_start, cleanup_end,
-# session_exit. Same line format as the stage records so one grep reads the whole story.
-chain_lifecycle() { # event [detail]
-    chain_record lifecycle ok "$1" 0 "login_handoff" "none" "${2:-}"
-}
 
-# Own descendants only. Two sources, both scoped to this session and never by name or by user:
-#   1. a breadth-first walk of this shell's process tree (pgrep -P);
-#   2. processes whose environment carries this run's private FLAMEWM_SESSION_TOKEN, which finds
-#      orphans that were reparented to init after their parent exited (a compositor's leftover helpers).
-# Another session's processes and unrelated concurrent processes carry neither, so they are never touched.
-chain_descendants() {
-    local -a queue=("$$")
-    local p c f e
-    if command -v pgrep >/dev/null 2>&1; then
-        while (( ${#queue[@]} > 0 )); do
-            p="${queue[0]}"; queue=("${queue[@]:1}")
-            for c in $(pgrep -P "$p" 2>/dev/null); do
-                printf '%s\n' "$c"
-                queue+=("$c")
-            done
-        done
-    fi
-    # Exact NUL-delimited entry match: a token that is a prefix of another session's token must never match.
-    if [[ -n "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
-        for e in /proc/[0-9]*/environ; do
-            session_environ_has_token "$e" "$FLAMEWM_SESSION_TOKEN" 2>/dev/null || continue
-            f="${e#/proc/}"; f="${f%%/*}"
-            [[ "$f" =~ ^[0-9]+$ ]] && printf '%s\n' "$f"
-        done
-    fi
-}
 
-# Describe a surviving process for the log, from /proc with no external command: its command name, its scheduler
-# state, and whether it ignores SIGTERM (SigIgn bit 14 is signal 15). Tells a stuck child from a slow one.
-chain_survivor_info() { # pid
-    local pid="$1" comm="?" stat="" rest="" state="?" line ign="" term=0
-    read -r comm 2>/dev/null < "/proc/$pid/comm" || comm="?"
-    if read -r stat 2>/dev/null < "/proc/$pid/stat"; then
-        rest="${stat##*) }"; state="${rest%% *}"
-    fi
-    while IFS= read -r line; do
-        case "$line" in SigIgn:*) ign="${line#SigIgn:}"; break ;; esac
-    done 2>/dev/null < "/proc/$pid/status"
-    ign="${ign//[[:space:]]/}"
-    if [[ "$ign" =~ ^[0-9a-fA-F]+$ ]] && (( (16#$ign >> 14) & 1 )); then term=1; fi
-    printf 'comm=%s,state=%s,ignores_term=%s' "$comm" "$state" "$term"
-}
-
-# TERM every owned descendant, wait a bounded grace, KILL the survivors. Optional-service shutdown can
-# never block the logout: the whole function is bounded by grace + 1 s.
-chain_cleanup() { # grace-seconds
-    local grace="${1:-3}" pid t0 n=0 killed=0 i
-    local -a pids=() alive=()
-    [[ "$grace" =~ ^[0-9]+$ ]] || grace=3
-    mapfile -t pids < <(chain_descendants | sort -un)
-    local keep=()
-    for pid in "${pids[@]}"; do [[ "$pid" == "$$" || "$pid" == "$CHAIN_WATCHDOG_PID" ]] || keep+=("$pid"); done
-    pids=("${keep[@]}")
-    chain_lifecycle cleanup_start "descendants=${#pids[@]},grace_s=$grace"
-    t0="$(chain_now_ms)"
-    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null && n=$(( n + 1 )); done
-    # Check liveness at least once and after every pause, so a zero grace still
-    # SIGKILLs survivors and the final list is never stale.
-    for (( i = 0; ; i++ )); do
-        alive=()
-        for pid in "${pids[@]}"; do kill -s 0 "$pid" 2>/dev/null && alive+=("$pid"); done
-        (( ${#alive[@]} == 0 || i >= grace * 10 )) && break
-        chain_pause 0.1
-    done
-    # Name each survivor before its KILL, so the log says which child ignored the TERM and why.
-    for pid in "${alive[@]}"; do
-        chain_lifecycle cleanup_survivor "pid=$pid,$(chain_survivor_info "$pid")"
-        kill -KILL "$pid" 2>/dev/null && killed=$(( killed + 1 ))
-    done
-    chain_lifecycle cleanup_end "termed=$n,killed=$killed,took_ms=$(( $(chain_now_ms) - t0 ))"
-}
 
 # Hand the logind session back to the display manager. This process does NOT call
 # `loginctl terminate-session`: that call signals every process in this logind session, including
@@ -761,7 +625,7 @@ chain_cleanup() { # grace-seconds
 chain_release_session() {
     local sid="${XDG_SESSION_ID:-}" backend="${CHAIN_BACKEND_ARG:-${FLAMEWM_WAYLAND_BACKEND:-drm}}"
     case "$backend" in winit|nested) backend=winit ;; native|drm|'') backend=drm ;; esac
-    chain_lifecycle session_release done "session_id=${sid:-none},backend=$backend,owner=display_manager,exit=0"
+    chain_lifecycle session_release "session_id=${sid:-none},backend=$backend,owner=display_manager,exit=0"
     return 0
 }
 
@@ -841,7 +705,7 @@ chain_recover() { # last-rc
 chain_finish() { # rc
     CHAIN_PHASE="teardown"
     chain_arm_deadline 30
-    chain_cleanup "${FLAMEWM_SESSION_CLEANUP_GRACE_S:-1}"
+    chain_cleanup
     if [[ -n "$CHAIN_WATCHDOG_PID" ]]; then
         kill -TERM "$CHAIN_WATCHDOG_PID" 2>/dev/null || :
         CHAIN_WATCHDOG_PID=""
@@ -1287,6 +1151,9 @@ fi
 # values to the login session, and a stale `XDG_SESSION_TYPE=x11` or another desktop's name would
 # make clients pick the wrong toolkit path or the wrong integration. Applications receive the Plasma
 # identity per launch (flamewm_session_core::apply_app_identity), not from this session.
+# The keyring choice (keyring_provider) honours an inherited Plasma identity, so keep it before it is unset.
+keyring_inherited_desktop="${XDG_CURRENT_DESKTOP:-}"
+keyring_inherited_kde="${KDE_SESSION_VERSION:-}"
 unset KDE_FULL_SESSION KDE_SESSION_VERSION KDE_SESSION_UID
 export XDG_SESSION_TYPE=wayland
 desktop_note=""
@@ -1710,6 +1577,171 @@ trap 'on_signal TERM' TERM
 trap 'on_signal INT' INT
 trap 'on_signal HUP' HUP
 
+# BEGIN session-keyring (scripts/tests/session-keyring.sh loads this block)
+# Secret Service for the Wayland session, the same choice flamewm-session makes on X11
+# (flamewm_session_core::select_keyring): KWallet wins and its PAM handoff runs later; otherwise
+# gnome-keyring-daemon starts and the variables it prints are exported before the compositor is
+# spawned, so the compositor and its autostart inherit them. Nothing here reads a wallet or a secret.
+# Nothing here may block or fail the login: every external call is bounded and every failure is a log line.
+FLAMEWM_KEYRING_BIN_DIR="${FLAMEWM_KEYRING_BIN_DIR:-/usr/bin}"
+FLAMEWM_KEYRING_SERVICE_DIR="${FLAMEWM_KEYRING_SERVICE_DIR:-/usr/share/dbus-1/services}"
+
+# keyring_service_runs FILE DAEMON -> 0 when an Exec= line of the D-Bus service file launches DAEMON.
+# A service file alone is not proof: KDE ships org.kde.kwalletd5.service with Exec=/usr/bin/kwalletd6.
+keyring_service_runs() {
+    local line arg
+    local -a words=()
+    [[ -r "$1" ]] || return 1
+    while IFS= read -r line; do
+        [[ "$line" == Exec=* ]] || continue
+        read -r -a words <<< "${line#Exec=}"
+        for arg in ${words[@]+"${words[@]}"}; do
+            [[ "${arg##*/}" == "$2" ]] && return 0
+        done
+    done < <(head -c 262144 -- "$1" 2>/dev/null)
+    return 1
+}
+
+# keyring_kwallet_generation DESKTOP KDE_VERSION -> prints 5 or 6, or nothing.
+# Mirrors resolve_kwallet_version: an inherited KDE identity names the generation, otherwise an
+# installed daemon does, and KWallet 6 wins when both generations are present.
+keyring_kwallet_generation() {
+    local bin="$FLAMEWM_KEYRING_BIN_DIR" svc="$FLAMEWM_KEYRING_SERVICE_DIR"
+    if [[ ":$1:" == *:KDE:* ]]; then
+        case "$2" in
+            5 | 6) printf '%s' "$2"; return 0 ;;
+        esac
+    fi
+    if [[ -f "$bin/kwalletd6" ]] || keyring_service_runs "$svc/org.kde.kwalletd6.service" kwalletd6; then
+        printf '6'
+        return 0
+    fi
+    if [[ -f "$bin/kwalletd5" ]] || keyring_service_runs "$svc/org.kde.kwalletd5.service" kwalletd5; then
+        printf '5'
+    fi
+    return 0
+}
+
+# keyring_provider DESKTOP KDE_VERSION -> prints kwallet:5, kwallet:6, gnome or absent.
+keyring_provider() {
+    local generation
+    generation="$(keyring_kwallet_generation "$1" "$2")"
+    if [[ -n "$generation" ]]; then
+        printf 'kwallet:%s' "$generation"
+    elif command -v gnome-keyring-daemon >/dev/null 2>&1; then
+        printf 'gnome'
+    else
+        printf 'absent'
+    fi
+    return 0
+}
+
+# keyring_parse FILE -> prints the KEY=VALUE lines when all are inside the session contract; returns 1
+# (the caller must then ignore the output) on any other line. Same rules as parse_gnome_keyring_environment.
+keyring_parse() {
+    local line key value rest socket pid protocol
+    local -A seen=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] || continue
+        [[ "$line" == *=* ]] || return 1
+        key="${line%%=*}"
+        value="${line#*=}"
+        [[ -n "$key" && -n "$value" && "$value" != *[[:cntrl:]]* && -z "${seen[$key]:-}" ]] || return 1
+        case "$key" in
+            GNOME_KEYRING_CONTROL | SSH_AUTH_SOCK)
+                [[ "$value" == /* ]] || return 1
+                ;;
+            SSH_AGENT_PID)
+                [[ "$value" =~ ^[0-9]{1,10}$ ]] && (( 10#$value > 0 && 10#$value <= 4294967295 )) || return 1
+                ;;
+            GPG_AGENT_INFO)
+                # socket:pid:protocol, split from the right as the Rust parser does.
+                protocol="${value##*:}"
+                rest="${value%:*}"
+                pid="${rest##*:}"
+                socket="${rest%:*}"
+                [[ "$rest" == *:* && "$socket" == /* && "$pid" =~ ^[0-9]+$ && "$protocol" =~ ^[0-9]+$ ]] || return 1
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+        seen[$key]=1
+        printf '%s\n' "$line"
+    done < <(head -c 4096 -- "$1" 2>/dev/null)
+    return 0
+}
+
+# keyring_start_session DESKTOP KDE_VERSION -> starts gnome-keyring-daemon when it is the provider and
+# exports the variables it prints. The daemon writes to a file, not a pipe: a daemonizing child can keep
+# a pipe open, and a bounded run must not wait on that. Output is kept only when it passes keyring_parse.
+keyring_start_session() {
+    local provider out rc parsed line
+    provider="$(keyring_provider "$1" "$2")"
+    if [[ "$provider" != gnome ]]; then
+        log "keyring: provider=$provider; gnome-keyring not started"
+        return 0
+    fi
+    if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "$XDG_RUNTIME_DIR" ]]; then
+        log "keyring: no runtime directory; gnome-keyring not started"
+        return 0
+    fi
+    out="$XDG_RUNTIME_DIR/flamewm-keyring.$$.env"
+    run_bounded 5 gnome-keyring-daemon --start --components=pkcs11,secrets,ssh < /dev/null > "$out"
+    rc=$?
+    if (( rc != 0 )); then
+        log "keyring: gnome-keyring-daemon exit=$rc; no keyring variables exported"
+    elif ! parsed="$(keyring_parse "$out")"; then
+        log "keyring: gnome-keyring-daemon printed an unexpected environment; none exported"
+    elif [[ -z "$parsed" ]]; then
+        log "keyring: gnome-keyring-daemon printed no variables"
+    else
+        while IFS= read -r line; do
+            export "$line"
+        done <<< "$parsed"
+        log "keyring: gnome-keyring started"
+    fi
+    rm -f -- "$out" 2>/dev/null || :
+    return 0
+}
+
+# keyring_askpass_path -> prints an askpass program confirmed on this machine, or fails. Nothing is
+# guessed: `ssh-askpass` must resolve on PATH to an executable file (Debian alternatives), or an installed
+# askpass package must list an executable askpass file in `dpkg -L`.
+keyring_askpass_path() {
+    local candidate pkg status file
+    candidate="$(command -v ssh-askpass 2>/dev/null)" || candidate=""
+    if [[ -n "$candidate" && -f "$candidate" && -x "$candidate" ]]; then
+        printf '%s' "$candidate"
+        return 0
+    fi
+    command -v dpkg-query >/dev/null 2>&1 || return 1
+    for pkg in ssh-askpass ssh-askpass-gnome ksshaskpass; do
+        status="$(run_bounded 2 dpkg-query -W -f '${db:Status-Status}' "$pkg" 2>/dev/null)" || continue
+        [[ "$status" == installed ]] || continue
+        while IFS= read -r file; do
+            if [[ -f "$file" && -x "$file" && "${file##*/}" == *askpass* ]]; then
+                printf '%s' "$file"
+                return 0
+            fi
+        done < <(run_bounded 2 dpkg -L "$pkg" 2>/dev/null)
+    done
+    return 1
+}
+
+# keyring_export_askpass: SSH_ASKPASS only when the user has not set one and a confirmed program exists.
+keyring_export_askpass() {
+    local path
+    [[ -n "${SSH_ASKPASS:-}" ]] && return 0
+    path="$(keyring_askpass_path)" || return 0
+    if [[ -n "$path" && "$path" != *[[:cntrl:]]* ]]; then
+        export SSH_ASKPASS="$path"
+        log "askpass: SSH_ASKPASS=$path"
+    fi
+    return 0
+}
+# END session-keyring
+
 start_ms="$(now_ms)"
 # Prepare the same FlameWM-owned overlays used by the X11 session.
 compat_exported=0
@@ -1727,6 +1759,10 @@ if [[ -x "$SESSION_HELPER" ]] \
 else
     log "Wayland application compatibility unavailable; continuing"
 fi
+# Keyring variables and the askpass choice are exported before the compositor, so its children and the
+# autostart it spawns inherit them. Bounded and never fatal (see the session-keyring block above).
+keyring_start_session "$keyring_inherited_desktop" "$keyring_inherited_kde"
+keyring_export_askpass
 # This wrapper supervises the compositor, so it is the session's logout owner. The compositor
 # only accepts SessionAction::Logout when it was started as that owner's child
 # (crates/flamewm-wm-wayland/src/control.rs:managed_logout), which otherwise reads as
@@ -1893,23 +1929,48 @@ if [[ "$backend" == drm ]] && (( socket_ok )) && [[ -n "$LOG_FILE" && -z "$xwayl
     failure_reported=1
 fi
 
+# KWallet handoff gate. The services bridge starts before the PAM handoff, so polkit and the WM-side
+# services do not wait behind it. The bridge holds only the XDG autostart runner until the marker written
+# after the handoff exists (flamewm_desktop_services.wait_for_handoff, which needs
+# FLAMEWM_KWALLET_HANDOFF_PENDING=1). The marker name carries this run's FLAMEWM_SESSION_TOKEN, so
+# sessions that share one XDG_RUNTIME_DIR never open each other's gate. The Python side derives the same
+# name (handoff_marker in tools/flamewm_desktop_services.py). A marker left by an earlier run with this
+# token is removed first, or the gate would open before this login's handoff has run.
+KWALLET_HANDOFF_MARKER="${XDG_RUNTIME_DIR:-}/flamewm-kwallet-handoff.${FLAMEWM_SESSION_TOKEN:-}.done"
+KWALLET_HANDOFF_PENDING=0
+if (( socket_ok )) && [[ -x "$SESSION_HELPER" && -n "${XDG_RUNTIME_DIR:-}" && -n "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
+    KWALLET_HANDOFF_PENDING=1
+    rm -f -- "$KWALLET_HANDOFF_MARKER"
+fi
+
+# Services bridge: started after DISPLAY is exported (or XWayland was found unavailable above), and before
+# the KWallet handoff below. The bridge captures its environment at start and waits for the WM on DISPLAY;
+# starting it earlier made it see no DISPLAY and skip autostart/providers for the whole session.
+# bridge_pid stays "" when it is not started, and the cleanup block at the end is a no-op then.
+if (( xwayland_failed == 0 )); then
+    if [[ -x "$BRIDGE" ]]; then
+        # The bridge runs the XDG autostart entries through flamewm-session --run-autostart; this names
+        # the same binary the wrapper uses, for the bridge only. The gate flag is set on this command only,
+        # so it is not exported into the session environment.
+        FLAMEWM_KWALLET_HANDOFF_PENDING="$KWALLET_HANDOFF_PENDING" \
+        FLAMEWM_SESSION_BINARY="$SESSION_HELPER" "$BRIDGE" --run & bridge_pid=$!
+        log "service bridge started pid=$bridge_pid display=${DISPLAY:-<unset>} handoff_gate=$KWALLET_HANDOFF_PENDING"
+    else
+        log "service bridge not started: $BRIDGE is not executable"
+    fi
+fi
+
 # Finish the existing PAM handoff with the actual display environment.
 if (( socket_ok )) && [[ -x "$SESSION_HELPER" ]]; then
     if ! WAYLAND_DISPLAY="$SOCKET_NAME" run_bounded 6 "$SESSION_HELPER" --finish-kwallet-login; then
         log "KWallet PAM handoff unavailable; wallet may require manual unlock"
     fi
 fi
-
-# Services bridge: started only now, after DISPLAY is exported (or XWayland was found unavailable above).
-# The bridge captures its environment at start and waits for the WM on DISPLAY; starting it earlier
-# made it see no DISPLAY and skip autostart/providers for the whole session. bridge_pid stays "" when
-# it is not started, and the cleanup block at the end is a no-op then.
-if (( xwayland_failed == 0 )); then
-    if [[ -x "$BRIDGE" ]]; then
-        "$BRIDGE" --run & bridge_pid=$!
-        log "service bridge started pid=$bridge_pid display=${DISPLAY:-<unset>}"
-    else
-        log "service bridge not started: $BRIDGE is not executable"
+# Open the autostart gate on every outcome (handoff success, failure or timeout). The bridge's wait is 10 s,
+# longer than the 6 s handoff bound, so a healthy handoff always finishes before the gate times out.
+if (( KWALLET_HANDOFF_PENDING )); then
+    if ! : > "$KWALLET_HANDOFF_MARKER" 2>/dev/null; then
+        log "KWallet handoff marker not written; autostart waits for its 10s budget"
     fi
 fi
 

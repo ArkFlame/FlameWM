@@ -6,9 +6,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use flamewm_api::repeat_log::RepeatLog;
-use flamewm_api::settings::{
-    AppearanceMode, SettingValue, SettingsSnapshot, boolean_value, text_value,
-};
+use flamewm_api::settings::{AppearanceMode, SettingValue, SettingsSnapshot, text_value};
 use flamewm_integrations_linux::icons::resolve_icon_theme;
 use flamewm_session_core::{
     AppearancePlan, AppearanceProbe, SessionPaths, build_launch_plan_with_appearance,
@@ -21,8 +19,8 @@ use flamewm_wm::{
     persisted_cursor_theme, run_with_settings_observer,
 };
 use flamewm_xsettings::{
-    HostScheme, X11XSettingsManager, XSettingsInput, claim_x11_manager,
-    host_scheme_from_kdeglobals, published_settings,
+    X11XSettingsManager, XSettingsInput, claim_x11_manager, host_scheme, input_from_settings,
+    published_settings,
 };
 
 pub fn main() {
@@ -33,18 +31,18 @@ pub fn main() {
             .ok()
             .and_then(|path| path.parent().map(|dir| dir.join("flamewm-update")));
         let Some(helper) = helper else {
-            eprintln!("flamewm: cannot locate the update helper");
+            flamewm_api::diag_eprintln!("flamewm: cannot locate the update helper");
             std::process::exit(1);
         };
         let error = std::process::Command::new(helper)
             .args(env::args_os().skip(2))
             .exec();
-        eprintln!("flamewm: cannot start the update helper: {error}");
+        flamewm_api::diag_eprintln!("flamewm: cannot start the update helper: {error}");
         std::process::exit(1);
     }
     // Boost the WM thread for input latency. Launched programs are reset to default priority by
     // `flamewm_applications::spawn_in_own_group`, so the boost is not inherited by apps.
-    eprintln!(
+    flamewm_api::diag_eprintln!(
         "{}",
         flamewm_integrations_linux::realtime::boost_shell_thread().line()
     );
@@ -76,9 +74,9 @@ pub fn main() {
         None => run_with_settings_observer(WmConfig::from_env(), cursor_only_observer(), None),
     };
     if let Err(error) = result {
-        eprintln!("flamewm: {error}");
+        flamewm_api::diag_eprintln!("flamewm: {error}");
         let line = flamewm_wm_x11::startup_failure::startup_failure_report(error.as_ref());
-        eprintln!("{line}");
+        flamewm_api::diag_eprintln!("{line}");
         // p105: a fatal X11 startup must leave a durable record, not only a stderr line.
         append_startup_failure_record(&startup_failure_log_path(), &line);
         std::process::exit(1);
@@ -113,7 +111,7 @@ fn append_startup_failure_record(path: &Path, line: &str) {
         false,
     );
     if let Err(error) = append_record(path, &record) {
-        eprintln!("flamewm: startup failure record write failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm: startup failure record write failed: {error}");
     }
 }
 
@@ -195,7 +193,7 @@ fn materialize_appearance_files(
     };
     let plan = plan_appearance(&session_paths(), inherited, appearance, probe);
     if let Err(error) = materialize_owned_files(&plan) {
-        eprintln!("flamewm: appearance files not written: {error}");
+        flamewm_api::diag_eprintln!("flamewm: appearance files not written: {error}");
     }
 }
 
@@ -226,7 +224,7 @@ fn claim_xsettings_manager(appearance: AppearanceMode) -> Option<X11XSettingsMan
     match claim_x11_manager(&published_settings(&input)) {
         Ok(manager) => Some(manager),
         Err(error) => {
-            eprintln!("flamewm: XSettings manager not claimed: {error}");
+            flamewm_api::diag_eprintln!("flamewm: XSettings manager not claimed: {error}");
             None
         }
     }
@@ -299,12 +297,14 @@ impl AppearanceSync {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
-                        eprintln!("flamewm: stale owned {relative} not removed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm: stale owned {relative} not removed: {error}"
+                        );
                     }
                 }
             }
         } else if let Err(error) = materialize_owned_files(&plan) {
-            eprintln!("flamewm: appearance files not written: {error}");
+            flamewm_api::diag_eprintln!("flamewm: appearance files not written: {error}");
         }
         Some(plan)
     }
@@ -339,21 +339,6 @@ pub fn xsettings_input_from_snapshot(snapshot: &SettingsSnapshot) -> XSettingsIn
     input
 }
 
-/// Host colour preference from `[General] ColorScheme=` in `kdeglobals` under the
-/// XDG config dir. Read only: this never opens the file for writing.
-fn host_scheme(inherited: &BTreeMap<String, String>) -> HostScheme {
-    let xdg = flamewm_api::paths::XdgDirs::from_lookup(|key| {
-        inherited.get(key).map(std::ffi::OsString::from)
-    });
-    let Some(config) = xdg.config_dir() else {
-        return HostScheme::Unknown;
-    };
-    flamewm_api::safe_config::read_text(&config.join("kdeglobals"))
-        .map_or(HostScheme::Unknown, |text| {
-            host_scheme_from_kdeglobals(&text)
-        })
-}
-
 /// Pure core of [`xsettings_input_from_snapshot`]: the published cursor theme is
 /// the session resolution applied to the `cursorTheme` setting, so XSETTINGS and
 /// the WM session env cannot disagree. An unset setting uses the session theme.
@@ -362,27 +347,12 @@ fn xsettings_input_with_cursor_env(
     session_theme: &str,
     search_path: &str,
 ) -> XSettingsInput {
-    let mut input = XSettingsInput::default();
+    let mut input = input_from_settings(snapshot);
     let requested = text_value(snapshot, "cursorTheme").unwrap_or(session_theme);
     input.cursor_theme = resolve_cursor_theme(requested, search_path);
-    if let Some(appearance) = text_value(snapshot, "appearance").and_then(AppearanceMode::parse) {
-        input.appearance = appearance;
-    }
     // Publish the resolved family (empty = Breeze, dark/light by appearance), never the raw setting.
     let configured_icon = text_value(snapshot, "iconTheme").unwrap_or_default();
     input.icon_theme = resolve_icon_theme(configured_icon, input.appearance.as_str());
-    if let Some(font_family) = text_value(snapshot, "fontFamily") {
-        font_family.clone_into(&mut input.font_family);
-    }
-    if let Some(font_bold) = boolean_value(snapshot, "fontBold") {
-        input.font_bold = font_bold;
-    }
-    if let Some(points) = font_size_points(snapshot) {
-        input.font_size_points = points;
-    }
-    if let Some(size) = cursor_size(snapshot) {
-        input.cursor_size = size;
-    }
     input
 }
 
@@ -494,26 +464,6 @@ mod raw_settings_key_tests {
     }
 }
 
-/// `cursorSize` is one of the supported pixel sizes; anything else keeps the `XSettings` default.
-fn cursor_size(snapshot: &SettingsSnapshot) -> Option<u32> {
-    match snapshot.values.get("cursorSize") {
-        Some(SettingValue::Integer(size)) => u32::try_from(*size)
-            .ok()
-            .filter(|size| matches!(*size, 24 | 32 | 48 | 64)),
-        _ => None,
-    }
-}
-
-/// `fontSizeOffset` is relative; `XSettings` publishes an absolute point size, so
-/// the offset is applied to the default base size and clamped to 1..=72.
-fn font_size_points(snapshot: &SettingsSnapshot) -> Option<u32> {
-    let base = i64::from(XSettingsInput::default().font_size_points);
-    match snapshot.values.get("fontSizeOffset") {
-        Some(SettingValue::Integer(offset)) => u32::try_from((base + offset).clamp(1, 72)).ok(),
-        _ => None,
-    }
-}
-
 /// Settings observer used when no XSETTINGS manager is claimed: still applies
 /// the Flame `cursorTheme` to live cursor owners at every settings sync point.
 fn cursor_only_observer() -> SettingsObserver {
@@ -553,7 +503,7 @@ fn apply_live_cursor(input: &XSettingsInput) -> Vec<String> {
         log.clear();
     } else if log.should_emit(&errors.join("; ")) {
         for error in &errors {
-            eprintln!("flamewm: cursor theme reload failed: {error}");
+            flamewm_api::diag_eprintln!("flamewm: cursor theme reload failed: {error}");
         }
     }
     errors
@@ -636,7 +586,9 @@ fn xsettings_owner(
             && !reported
         {
             reported = true;
-            eprintln!("flamewm: XSettings republish failed (later errors suppressed): {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm: XSettings republish failed (later errors suppressed): {error}"
+            );
         }
     });
     let wake = wake_fd.map(|fd| SettingsWake {

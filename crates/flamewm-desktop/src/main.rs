@@ -178,7 +178,7 @@ fn settings_sync_failure_line(result: &flamewm_api::FlameResult<usize>) -> Optio
 
 fn report_action_failure(context: &str, error: String) {
     action_failure_counter().increment();
-    eprintln!("desktop: {context} failed: {error}; keeping event loop alive");
+    flamewm_api::diag_eprintln!("desktop: {context} failed: {error}; keeping event loop alive");
 }
 
 mod refresh;
@@ -199,7 +199,7 @@ pub fn main() -> Result<(), String> {
         4096,
     );
     for (path, owner) in &tree.foreign {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-desktop: {}",
             flamewm_api::user_dirs::foreign_message(path, *owner)
         );
@@ -264,7 +264,7 @@ pub fn main() -> Result<(), String> {
         flamewm_widgets_core::widgets::state_path().map_err(|error| format!("{error:?}"))?;
     // A fresh profile starts with an empty desktop: widgets are opt-in through Add Widgets.
     let widget_store = flamewm_widgets_core::widgets::load(&widget_path).unwrap_or_else(|error| {
-        eprintln!("desktop: widget state unreadable, starting empty: {error:?}");
+        flamewm_api::diag_eprintln!("desktop: widget state unreadable, starting empty: {error:?}");
         flamewm_widgets_core::widgets::WidgetStore::default()
     });
     let dirty = Arc::new(AtomicBool::new(false));
@@ -401,7 +401,7 @@ pub fn main() -> Result<(), String> {
                 || {
                     let report = report_window();
                     if !report.is_empty() {
-                        eprintln!("{report}");
+                        flamewm_api::diag_eprintln!("{report}");
                     }
                 },
             )
@@ -443,7 +443,7 @@ pub fn main() -> Result<(), String> {
     let workspace_mutations = match MutationDispatcher::start(BusKind::Session, 16) {
         Ok(dispatcher) => Some(dispatcher),
         Err(error) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "desktop: degraded workspace mutation dispatcher: {}",
                 error.message
             );
@@ -490,7 +490,10 @@ pub fn main() -> Result<(), String> {
                         );
                     }
                     if let Err(error) = result.outcome {
-                        eprintln!("desktop: workspace mutation failed: {}", error.message);
+                        flamewm_api::diag_eprintln!(
+                            "desktop: workspace mutation failed: {}",
+                            error.message,
+                        );
                     }
                 }
                 FdAction::Continue
@@ -519,7 +522,7 @@ pub fn main() -> Result<(), String> {
     // path, so the exit flush after it runs; the default disposition would end the process first.
     let shutdown_requested = std::rc::Rc::new(std::cell::Cell::new(false));
     if let Err(error) = register_shutdown_signals(&mut reactor, &shutdown_requested) {
-        eprintln!("desktop: shutdown signal handling unavailable: {error}");
+        flamewm_api::diag_eprintln!("desktop: shutdown signal handling unavailable: {error}");
     }
     let run_result = run_with_controller_events_role_with_presses_and_reactor_geometry(
         document,
@@ -541,7 +544,9 @@ pub fn main() -> Result<(), String> {
                 let mut guard = press_cell.borrow_mut();
                 let state = &mut *guard;
                 if let Err(error) = drop_dialog::on_outside_press(state, press.x, press.y) {
-                    eprintln!("desktop: drop dialog dismiss failed (continuing): {error}");
+                    flamewm_api::diag_eprintln!(
+                        "desktop: drop dialog dismiss failed (continuing): {error}"
+                    );
                 }
                 let closed = close_menus_on_outside_press(
                     press,
@@ -590,7 +595,7 @@ pub fn main() -> Result<(), String> {
                     && !widgets::is_obscured(&state)
                     && let Err(error) = refresh_all(document, &mut state)
                 {
-                    eprintln!("desktop: refresh failed (continuing): {error}");
+                    flamewm_api::diag_eprintln!("desktop: refresh failed (continuing): {error}");
                 }
                 let result = match event {
                     UiControllerEvent::Action(action) => {
@@ -613,7 +618,9 @@ pub fn main() -> Result<(), String> {
                 event_watch.set(menus_open(&state.menu_rects));
                 // A failed handler must not tear down the loop: the desktop would stop answering clicks.
                 if let Err(error) = result {
-                    eprintln!("desktop: event handler failed (continuing): {error}");
+                    flamewm_api::diag_eprintln!(
+                        "desktop: event handler failed (continuing): {error}"
+                    );
                 }
                 Ok(())
             }
@@ -639,7 +646,7 @@ pub fn main() -> Result<(), String> {
                 if !readiness_reported {
                     readiness_reported = true;
                     if let Err(error) = flamewm_session_core::component_reload::report_ready() {
-                        eprintln!("desktop: component readiness: {error}");
+                        flamewm_api::diag_eprintln!("desktop: component readiness: {error}");
                     }
                 }
                 if !widgets::is_obscured(&flush_cell.borrow()) && panels_flag.replace(false) {
@@ -648,7 +655,7 @@ pub fn main() -> Result<(), String> {
                     // Read the live root extent once per burst instead of polling: a stale root
                     // leaves the window, wallpaper canvas and grid at the old size.
                     let (root_width, root_height) = root_geometry().unwrap_or_else(|error| {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "desktop: root size read failed: {error}; keeping {}x{}",
                             state.surface.width, state.surface.height
                         );
@@ -693,10 +700,14 @@ pub fn main() -> Result<(), String> {
                         } = &mut *state;
                         if let Err(error) = request_wallpaper(wallpaper_loader, settings, &monitors)
                         {
-                            eprintln!("desktop: wallpaper topology refresh failed: {error:?}");
+                            flamewm_api::diag_eprintln!(
+                                "desktop: wallpaper topology refresh failed: {error:?}"
+                            );
                         }
                         if let Err(error) = rescan_desktop(&mut state) {
-                            eprintln!("desktop: output layout refresh failed: {error}");
+                            flamewm_api::diag_eprintln!(
+                                "desktop: output layout refresh failed: {error}"
+                            );
                         }
                         sync_document(document, &mut state)?;
                         state.settings_visual_dirty = true;
@@ -707,13 +718,17 @@ pub fn main() -> Result<(), String> {
                 // Game mode arrives on the control signal, not as a UI event: fold it into the suspend
                 // edge here. A no-op unless the combined coverage/game verdict changed.
                 if let Err(error) = widgets::apply_suspend_sources(document, &mut state) {
-                    eprintln!("desktop: widget suspend failed (continuing): {error}");
+                    flamewm_api::diag_eprintln!(
+                        "desktop: widget suspend failed (continuing): {error}"
+                    );
                 }
                 // Menu-popup actions arrive from their own connection; run them like window events.
                 if let Some(popup) = state.menu_popup.as_mut()
                     && let Err(error) = popup.pump_if_live_due()
                 {
-                    eprintln!("desktop: live menu refresh failed (continuing): {error}");
+                    flamewm_api::diag_eprintln!(
+                        "desktop: live menu refresh failed (continuing): {error}"
+                    );
                 }
                 let popup_actions = state
                     .menu_popup
@@ -723,17 +738,21 @@ pub fn main() -> Result<(), String> {
                 if !popup_actions.is_empty()
                     && let Err(error) = refresh_all(document, &mut state)
                 {
-                    eprintln!("desktop: refresh failed (continuing): {error}");
+                    flamewm_api::diag_eprintln!("desktop: refresh failed (continuing): {error}");
                 }
                 for action in &popup_actions {
                     if let Err(error) =
                         handle_event(action, document, &mut state, popup_dispatcher.as_ref())
                     {
-                        eprintln!("desktop: menu popup action failed (continuing): {error}");
+                        flamewm_api::diag_eprintln!(
+                            "desktop: menu popup action failed (continuing): {error}"
+                        );
                     }
                 }
                 if let Err(error) = drop_dialog::poll(&mut state) {
-                    eprintln!("desktop: drop dialog progress failed (continuing): {error}");
+                    flamewm_api::diag_eprintln!(
+                        "desktop: drop dialog progress failed (continuing): {error}"
+                    );
                 }
                 // Apply the gated tile/overlay step, then arm the loop wake for the deferred tile
                 // step (None clears the slot). A motion inside the frame interval is applied on
@@ -742,19 +761,27 @@ pub fn main() -> Result<(), String> {
                     if state.rubber_pending.is_some()
                         && let Err(error) = apply_pending_rubber(document, &mut state)
                     {
-                        eprintln!("desktop: rubber update failed (continuing): {error}");
+                        flamewm_api::diag_eprintln!(
+                            "desktop: rubber update failed (continuing): {error}"
+                        );
                     }
                     let rubber_live =
                         state.rubber_pending.is_some() && state.selection_start.is_some();
                     marquee_wake.set(state.marquee.next_wake(rubber_live));
                     if let Err(error) = drag::apply_pending_motion(document, &mut state) {
-                        eprintln!("desktop: drag ghost update failed (continuing): {error}");
+                        flamewm_api::diag_eprintln!(
+                            "desktop: drag ghost update failed (continuing): {error}"
+                        );
                     }
                     if let Err(error) = sticky::apply_pending_gesture(document, &mut state) {
-                        eprintln!("desktop: sticky gesture update failed (continuing): {error}");
+                        flamewm_api::diag_eprintln!(
+                            "desktop: sticky gesture update failed (continuing): {error}"
+                        );
                     }
                     if let Err(error) = widgets::apply_pending_drag(document, &mut state) {
-                        eprintln!("desktop: widget drag update failed (continuing): {error}");
+                        flamewm_api::diag_eprintln!(
+                            "desktop: widget drag update failed (continuing): {error}"
+                        );
                     }
                 }
                 reactor_watch.set(menus_open(&state.menu_rects));
@@ -792,7 +819,7 @@ pub fn main() -> Result<(), String> {
                 if state.downloads.take_notice()
                     && let Err(error) = show_downloads_notice(document, &mut state)
                 {
-                    eprintln!("desktop: downloads notice failed: {error}");
+                    flamewm_api::diag_eprintln!("desktop: downloads notice failed: {error}");
                 }
                 // A symlinked launcher's target lives outside the folder, so no watch event names it.
                 // Once the recheck is due, its name goes to this turn's refresh; the reactor wakes at
@@ -805,13 +832,15 @@ pub fn main() -> Result<(), String> {
                     // results are applied, so the bounded result cache cannot back up while the
                     // desktop is covered.
                     if let Err(error) = apply_pending_icon_results(document, &mut state) {
-                        eprintln!("desktop: icon apply failed (continuing): {error}");
+                        flamewm_api::diag_eprintln!(
+                            "desktop: icon apply failed (continuing): {error}"
+                        );
                     }
                 } else if let Err(error) = refresh_all(document, &mut state) {
-                    eprintln!("desktop: refresh failed (continuing): {error}");
+                    flamewm_api::diag_eprintln!("desktop: refresh failed (continuing): {error}");
                 }
                 if background_due && let Err(error) = widgets::poll(document, &mut state) {
-                    eprintln!("desktop: widget refresh failed: {error}");
+                    flamewm_api::diag_eprintln!("desktop: widget refresh failed: {error}");
                 }
                 let result = sticky::flush_persist_if_due(document, &mut state);
                 match result {
@@ -825,7 +854,7 @@ pub fn main() -> Result<(), String> {
                         }
                     }
                     Err(error) => {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "desktop: sticky persist flush failed: {error}; retry stays armed"
                         );
                     }
@@ -840,7 +869,7 @@ pub fn main() -> Result<(), String> {
     // Queued sticky and widget saves land before exit. Bounded, so a hung disk cannot block it.
     flamewm_api::disk_io::wait_idle(std::time::Duration::from_secs(2));
     if let Err(error) = LayoutStore::flush_pending() {
-        eprintln!("desktop: layout flush at exit failed: {error:?}");
+        flamewm_api::diag_eprintln!("desktop: layout flush at exit failed: {error:?}");
     }
     run_result?;
     Ok(())
@@ -890,11 +919,13 @@ fn query_game_mode_on(client: &Result<ControlClient, String>, settings: &Setting
             .iter()
             .any(|window| is_game_window(settings, window)),
         Ok(response) => {
-            eprintln!("desktop: startup GetWindows returned {response:?}; game mode clear");
+            flamewm_api::diag_eprintln!(
+                "desktop: startup GetWindows returned {response:?}; game mode clear"
+            );
             false
         }
         Err(error) => {
-            eprintln!("desktop: startup GetWindows failed: {}", error.message);
+            flamewm_api::diag_eprintln!("desktop: startup GetWindows failed: {}", error.message);
             false
         }
     }
@@ -927,11 +958,31 @@ fn register_media_widget(
                 state.widgets.mpris = Some(provider);
                 widgets::refresh_media(&mut state);
             }
-            Err(error) => eprintln!("desktop: media widget unavailable: {}", error.message),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "desktop: media widget unavailable: {}",
+                error.message
+            ),
         },
-        Err(error) => eprintln!("desktop: media widget unavailable: {}", error.message),
+        Err(error) => flamewm_api::diag_eprintln!(
+            "desktop: media widget unavailable: {}",
+            error.message
+        ),
     }
 }
+
+/// Control signals the desktop reads. The bus queues every broadcast for each matching peer, so a
+/// match-all rule charged the desktop for system and topology snapshots its handler never reads.
+const DESKTOP_CONTROL_SIGNAL_RULES: &[(&str, &str)] = &[
+    (flamewm_control_core::IFACE_SETTINGS, "SettingsSnapshotChanged"),
+    (flamewm_control_core::IFACE_WORKSPACES, "WorkspacesSnapshotChanged"),
+    (flamewm_control_core::IFACE_PANELS, "PanelsSnapshotChanged"),
+    (flamewm_control_core::IFACE_PANELS, "PanelsChanged"),
+    (flamewm_control_core::IFACE_DISPLAYS, "DisplaysSnapshotChanged"),
+    (flamewm_control_core::IFACE_DISPLAYS, "DisplayTransactionChanged"),
+    (flamewm_control_core::IFACE_WEATHER, "FeedChanged"),
+    (flamewm_control_core::IFACE_WINDOWS, "WindowsSnapshotChanged"),
+    (flamewm_control_core::IFACE_RESOURCE_SCHEDULER, "StatusChanged"),
+];
 
 fn register_workspace_signals(
     reactor: &mut Reactor,
@@ -945,7 +996,10 @@ fn register_workspace_signals(
     // Best-effort workspace signal subscription: startup query already ran.
     // WorkspacesSnapshotChanged is the live workspace authority; the legacy
     // revision-only signal is intentionally not a fetch trigger.
-    match ControlSignalClient::connect(BusKind::Session) {
+    match ControlSignalClient::connect_scoped_signals(
+        BusKind::Session,
+        DESKTOP_CONTROL_SIGNAL_RULES,
+    ) {
         Ok(client) => {
             let client: &'static ControlSignalClient = Box::leak(Box::new(client));
             let workspace_cell = std::rc::Rc::clone(state_cell);
@@ -981,7 +1035,7 @@ fn register_workspace_signals(
                                         &snapshot,
                                         &monitors,
                                     ) {
-                                        eprintln!(
+                                        flamewm_api::diag_eprintln!(
                                             "desktop: wallpaper settings request failed: {error:?}"
                                         );
                                     }
@@ -1105,7 +1159,9 @@ fn register_workspace_signals(
             // lifetime and owns the pump fd.
         }
         Err(error) => {
-            eprintln!("desktop: degraded workspaces signal subscription: {error:?}");
+            flamewm_api::diag_eprintln!(
+                "desktop: degraded workspaces signal subscription: {error:?}"
+            );
         }
     }
 }
@@ -1209,7 +1265,9 @@ fn register_shutdown_signals(
             }
             if signalled && !requested.get() {
                 requested.set(true);
-                eprintln!("desktop: shutdown signal received; flushing layout and sticky notes");
+                flamewm_api::diag_eprintln!(
+                    "desktop: shutdown signal received; flushing layout and sticky notes"
+                );
             }
             FdAction::Continue
         });
@@ -1344,7 +1402,9 @@ fn register_drop_dialog_wakes(
             reactor.register_raw_fd_with_action(fd, calloop::Interest::READ, move |_, _| {
                 let mut state = window_cell.borrow_mut();
                 if let Err(error) = drop_dialog::on_window_event(&mut state) {
-                    eprintln!("desktop: drop dialog event failed (continuing): {error}");
+                    flamewm_api::diag_eprintln!(
+                        "desktop: drop dialog event failed (continuing): {error}"
+                    );
                 }
                 FdAction::Continue
             });
@@ -1355,7 +1415,9 @@ fn register_drop_dialog_wakes(
         reactor.register_raw_fd_with_action(jobs_fd, calloop::Interest::READ, move |_, _| {
             let mut state = jobs_cell.borrow_mut();
             if let Err(error) = drop_dialog::on_jobs_done(&mut state) {
-                eprintln!("desktop: drop completion failed (continuing): {error}");
+                flamewm_api::diag_eprintln!(
+                    "desktop: drop completion failed (continuing): {error}"
+                );
             }
             FdAction::Continue
         });
@@ -1451,7 +1513,9 @@ fn register_menu_popup_wake(
             if let Some(popup) = state.menu_popup.as_mut()
                 && let Err(error) = popup.pump()
             {
-                eprintln!("desktop: menu popup pump failed (continuing): {error}");
+                flamewm_api::diag_eprintln!(
+                    "desktop: menu popup pump failed (continuing): {error}"
+                );
             }
             FdAction::Continue
         });
@@ -1491,7 +1555,7 @@ fn register_icon_and_wallpaper_wakes(
             if let wallpaper_loader::PollOutcome::Failed { generation } = &outcome
                 && let Some(diagnostic) = &state.wallpaper_loader.state().diagnostic
             {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "desktop: wallpaper generation {generation} failed for {}: {}",
                     diagnostic.path.display(),
                     diagnostic.message

@@ -1,0 +1,16 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>FlameWM taskbar tip</title>
+  <link rel="stylesheet" href="../base/tokens.css">
+  <style>
+    body { margin:0; background:transparent; width:100%; height:100%; }
+    #taskbar-tip { box-sizing:border-box; width:100%; height:100%; padding:0px 12px; display:flex; align-items:center; justify-content:center; background:var(--glass-fill); border:1px solid var(--rim-glass); border-radius:var(--radius-md); color:#ffffff; }
+    #taskbar-tip-text { display:block; min-width:0; max-width:100%; font-size:var(--fs-sm); color:#ffffff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  </style>
+</head>
+<body>
+  <div id="taskbar-tip"><span id="taskbar-tip-text">&#8203;</span></div>
+</body>
+</html>

@@ -7,6 +7,13 @@
 //! silently, so owner exit never reaches `SelectionHandler::new_selection`; only an explicit clear (a
 //! focused client sending a null selection) does, which drops the cached targets. A target larger than
 //! its cap, idle for `READ_IDLE_TIMEOUT`, or still arriving after its max lifetime is not kept.
+//!
+//! X11 owners (XWayland) are read the same way, through the XWM's transfer, from `XwmHandler::new_selection`.
+//! An X11 owner that exits is an XFixes "owner gone" event that smithay reports as `cleared_selection`,
+//! which cannot tell an exit from an explicit release: kept text survives both, and the X side claims
+//! the selection again so X clients can still paste it. Only a compositor-owned Wayland selection is
+//! treated as the X mirror, so that NONE never clears a newer Wayland copy, including the echo of our own
+//! release.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -39,18 +46,15 @@ use crate::state::State;
 
 /// Text mime types in preference order; the first one a source offers is the one read.
 pub const TEXT_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
-/// Largest text target kept. Bigger text is dropped and the selection is not re-published.
-pub const MAX_TEXT_BYTES: usize = 1 << 20;
-/// Largest file list or PNG image kept, and the largest history item. Same as the X11 keeper.
+/// Largest kept target (text, file list or PNG image) and largest history item. Same as the X11 keeper.
+/// A bigger target is not kept; a selection keeps the targets that fit.
 pub const MAX_ITEM_BYTES: usize = 16 << 20;
 /// A source that sends nothing for this long is not kept. Every arriving chunk restarts it, so a
 /// slow but steady source is not cut off.
 pub const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Absolute cap on one text target's read, from its request, however steadily the source sends.
-pub const READ_MAX_LIFETIME: Duration = Duration::from_secs(10);
-/// Absolute cap on one binary target's read (file list or image), so a 16 MiB transfer can finish.
-/// Matches the X11 keeper's INCR transfer lifetime.
-pub const BLOB_READ_MAX_LIFETIME: Duration = Duration::from_secs(30);
+/// Absolute cap on one target's read, from its request, however steadily the source sends. Matches the
+/// X11 keeper's INCR transfer lifetime, so a `MAX_ITEM_BYTES` target has time to finish.
+pub const READ_MAX_LIFETIME: Duration = Duration::from_secs(30);
 /// Bytes one readiness turn may read before it yields the loop. Level-triggered, so the rest of a
 /// large selection is read on the next turn.
 const READ_TURN_BYTES: usize = 256 << 10;
@@ -59,8 +63,8 @@ pub const HISTORY_LEN: usize = 20;
 /// Total bytes across history items, the X11 keeper's cap. Items are shared with the current selection,
 /// so this cap bounds retained clipboard RAM without copying anything when an item is kept or re-selected.
 pub const MAX_HISTORY_BYTES: usize = 32 << 20;
-/// Preview length in characters for one history entry.
-pub const PREVIEW_CHARS: usize = 120;
+// The history preview is shared with the X11 keeper (`flamewm-api`), so both backends list alike.
+pub use flamewm_api::clipboard::{PREVIEW_CHARS, preview};
 /// KDE/KeePassXC convention (`x-kde-passwordManagerHint`): a source offering it holds a secret.
 pub const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 /// Targets kept beside text, named as the X11 keeper's codec names them.
@@ -76,44 +80,11 @@ pub fn is_sensitive(offered: &[String]) -> bool {
     offered.iter().any(|mime| mime == PASSWORD_HINT)
 }
 
-/// Single-line preview of a history entry: the first non-empty line, trimmed, at most
-/// `PREVIEW_CHARS` characters (ellipsis when cut).
-pub fn preview(text: &str) -> String {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    // Count only past the cap: a long single-line selection is not scanned to its end.
-    if line.chars().take(PREVIEW_CHARS + 1).count() <= PREVIEW_CHARS {
-        return line.to_owned();
-    }
-    flamewm_api::format::truncate_chars(line, PREVIEW_CHARS - 1)
-}
-
-/// Largest kept size of one target: text targets get `MAX_TEXT_BYTES`, the rest `MAX_ITEM_BYTES`.
-fn target_limit(mime: &str) -> usize {
-    if TEXT_MIMES.contains(&mime) {
-        MAX_TEXT_BYTES
-    } else {
-        MAX_ITEM_BYTES
-    }
-}
-
-/// How long one target's read may run from its request: text as before, binary targets longer.
-fn read_max_lifetime(mime: &str) -> Duration {
-    if TEXT_MIMES.contains(&mime) {
-        READ_MAX_LIFETIME
-    } else {
-        BLOB_READ_MAX_LIFETIME
-    }
-}
-
-/// Whether bytes read for `mime` are kept: non-empty, within the target's cap, and a PNG file when the
+/// Whether bytes read for `mime` are kept: non-empty, within `MAX_ITEM_BYTES`, and a PNG file when the
 /// mime is `image/png`.
 fn usable_target(mime: &str, bytes: &[u8]) -> bool {
     !bytes.is_empty()
-        && bytes.len() <= target_limit(mime)
+        && bytes.len() <= MAX_ITEM_BYTES
         && (mime != IMAGE_PNG || bytes.starts_with(PNG_SIGNATURE))
 }
 
@@ -214,29 +185,36 @@ fn preview_of(targets: &[Kept]) -> Option<String> {
         return Some(files);
     }
     if let Some(png) = target(targets, IMAGE_PNG) {
-        return Some(format!(
-            "Image (PNG, {} KB)",
-            (png.bytes.len() / 1024).max(1)
-        ));
+        return Some(flamewm_api::clipboard::image_preview(png.bytes.as_slice()));
     }
     let text = targets.iter().find(|kept| kept.utf8)?;
     Some(preview(std::str::from_utf8(text.bytes.as_slice()).ok()?))
 }
 
-/// The preview and total size of a selection the history may keep, or None: no targets, a target that
-/// is not usable, a total over `MAX_ITEM_BYTES`, or nothing to preview.
+/// The targets of a selection the history keeps, in read order: each usable target, skipping any that
+/// would take the total past `MAX_ITEM_BYTES`. A target left out does not drop the others.
+fn fitting_targets(targets: Vec<Kept>) -> Vec<Kept> {
+    let mut total = 0;
+    targets
+        .into_iter()
+        .filter(|kept| {
+            let len = kept.bytes.len();
+            if !usable_target(kept.mime, kept.bytes.as_slice()) || total + len > MAX_ITEM_BYTES {
+                return false;
+            }
+            total += len;
+            true
+        })
+        .collect()
+}
+
+/// The preview and total size of the targets a history entry keeps, or None: no targets, or nothing to
+/// preview. The caller passes `fitting_targets`, so the total is within `MAX_ITEM_BYTES`.
 fn admit(targets: &[Kept]) -> Option<(String, usize)> {
-    if targets.is_empty()
-        || !targets
-            .iter()
-            .all(|kept| usable_target(kept.mime, kept.bytes.as_slice()))
-    {
+    if targets.is_empty() {
         return None;
     }
     let len: usize = targets.iter().map(|kept| kept.bytes.len()).sum();
-    if len > MAX_ITEM_BYTES {
-        return None;
-    }
     Some((preview_of(targets)?, len))
 }
 
@@ -322,10 +300,11 @@ impl Drop for HistoryItem {
 }
 
 impl ClipHistory {
-    /// Adds the selection's targets at the front, moving an equal entry there with a fresh id. Returns
-    /// false when `admit` refuses them. The targets share their bytes with the slot, so history never
-    /// duplicates a payload.
+    /// Adds the selection's fitting targets at the front, moving an equal entry there with a fresh id.
+    /// Returns false when none of them is kept. The targets share their bytes with the slot, so history
+    /// never duplicates a payload.
     pub fn push(&mut self, targets: Vec<Kept>) -> bool {
+        let targets = fitting_targets(targets);
         let Some((preview, len)) = admit(&targets) else {
             return false;
         };
@@ -383,6 +362,19 @@ impl ClipHistory {
         self.items.clear();
         self.bytes = 0;
         self.revision += 1;
+    }
+
+    /// Drops entry `id`; its preview is wiped on drop. False when no entry has that id. The other
+    /// entries keep their ids and order. The CLIPBOARD selection is not a history entry, so it stays.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let Some(pos) = self.items.iter().position(|item| item.id == id) else {
+            return false;
+        };
+        if let Some(old) = self.items.remove(pos) {
+            self.bytes -= old.len;
+            self.revision += 1;
+        }
+        true
     }
 }
 
@@ -468,6 +460,11 @@ impl SelectionSlot {
         stored
     }
 
+    /// True when a finished read kept targets for the current selection.
+    pub fn holds_targets(&self) -> bool {
+        !self.kept.is_empty()
+    }
+
     /// Shared handles to every kept target, for history. Copies refcounts, not bytes.
     pub fn targets(&self) -> Vec<Kept> {
         self.kept.clone()
@@ -536,14 +533,20 @@ impl TextPersistence {
     }
 }
 
-/// One selection read in progress: the targets not yet requested, the targets already kept, and the
-/// seat they are requested from. Targets are requested one at a time, each after the previous finished.
+/// Where a selection's targets are read from: a Wayland client's offer, or the X11 owner the XWM proxies.
+enum ReadSource {
+    Wayland(Seat<State>),
+    X11,
+}
+
+/// One selection read in progress: the targets not yet requested, the targets already kept, and where
+/// they are requested from. Targets are requested one at a time, each after the previous finished.
 struct TargetRead {
     ty: SelectionTarget,
     generation: u64,
     rest: std::vec::IntoIter<&'static str>,
     kept: Vec<Kept>,
-    seat: Seat<State>,
+    source: ReadSource,
 }
 
 impl State {
@@ -555,6 +558,16 @@ impl State {
         offered: &[String],
         seat: Seat<Self>,
     ) {
+        self.read_selection(ty, offered, ReadSource::Wayland(seat));
+    }
+
+    /// An X11 owner of `ty` offered `offered`, proxied by the XWM: read its targets the same way, so the
+    /// text outlives the X11 client that copied it.
+    pub(crate) fn read_x11_selection(&mut self, ty: SelectionTarget, offered: &[String]) {
+        self.read_selection(ty, offered, ReadSource::X11);
+    }
+
+    fn read_selection(&mut self, ty: SelectionTarget, offered: &[String], source: ReadSource) {
         let wanted = targets_to_read(ty, offered, self.session_locked);
         if wanted.is_empty() {
             self.compat.clipboard.slot_mut(ty).clear();
@@ -573,7 +586,7 @@ impl State {
                 generation,
                 rest: wanted.into_iter(),
                 kept: Vec::new(),
-                seat,
+                source,
             });
         });
     }
@@ -604,9 +617,7 @@ impl State {
             self.finish_selection_read(read);
             return;
         };
-        let (ty, generation, seat) = (read.ty, read.generation, read.seat.clone());
-        let limit = target_limit(mime);
-        let max_lifetime = read_max_lifetime(mime);
+        let (ty, generation) = (read.ty, read.generation);
         let Ok((reader, writer)) = std::io::pipe() else {
             self.finish_target_read(read, mime, None);
             return;
@@ -618,15 +629,24 @@ impl State {
             return;
         }
         let writer = OwnedFd::from(writer);
-        let requested = match ty {
-            SelectionTarget::Clipboard => {
-                request_data_device_client_selection(&seat, mime.to_owned(), writer)
-                    .map_err(|error| error.to_string())
-            }
-            SelectionTarget::Primary => {
-                request_primary_client_selection(&seat, mime.to_owned(), writer)
-                    .map_err(|error| error.to_string())
-            }
+        let requested = match &read.source {
+            ReadSource::Wayland(seat) => match ty {
+                SelectionTarget::Clipboard => {
+                    request_data_device_client_selection(seat, mime.to_owned(), writer)
+                        .map_err(|error| error.to_string())
+                }
+                SelectionTarget::Primary => {
+                    request_primary_client_selection(seat, mime.to_owned(), writer)
+                        .map_err(|error| error.to_string())
+                }
+            },
+            // The XWM asks the X11 owner for `mime` and streams its data into `writer`.
+            ReadSource::X11 => match self.xwm.as_mut() {
+                Some(xwm) => xwm
+                    .send_selection(ty, mime.to_owned(), writer, self.loop_handle.clone())
+                    .map_err(|error| error.to_string()),
+                None => Err("no X11 owner bridge".to_owned()),
+            },
         };
         if let Err(error) = requested {
             flamewm_api::diag_eprintln!("flamewm-wayland: keep {ty:?} {mime}: {error}");
@@ -650,7 +670,8 @@ impl State {
             let progress = progress.clone();
             let pending = pending.clone();
             move |_, (), state: &mut State| {
-                let deadline = (progress.get() + READ_IDLE_TIMEOUT).min(started + max_lifetime);
+                let deadline =
+                    (progress.get() + READ_IDLE_TIMEOUT).min(started + READ_MAX_LIFETIME);
                 let now = Instant::now();
                 if now < deadline {
                     return TimeoutAction::ToDuration(deadline - now);
@@ -696,7 +717,7 @@ impl State {
                     &mut bytes.0,
                     &mut chunk.0,
                     READ_TURN_BYTES,
-                    limit,
+                    MAX_ITEM_BYTES,
                 );
                 if bytes.0.len() != before {
                     progress.set(Instant::now());
@@ -828,6 +849,15 @@ impl State {
     /// Empties the clipboard history. The current selection is left as it is.
     pub(crate) fn clear_clipboard_history(&mut self) {
         self.compat.clipboard.history.clear();
+    }
+
+    /// Drops one history entry, as the shell asked. The current selection is left as it is. False when
+    /// the id is unknown or the session is locked.
+    pub(crate) fn remove_clipboard_history(&mut self, id: u64) -> bool {
+        if !history_visible(self.session_locked) {
+            return false;
+        }
+        self.compat.clipboard.history.remove(id)
     }
 }
 
@@ -1182,13 +1212,17 @@ mod tests {
 
     #[test]
     fn target_at_cap_is_usable_and_one_byte_over_is_not() {
-        assert!(usable_target("text/plain", &vec![b'a'; MAX_TEXT_BYTES]));
+        assert!(usable_target("text/plain", &vec![b'a'; MAX_ITEM_BYTES]));
         assert!(!usable_target(
             "text/plain",
-            &vec![b'a'; MAX_TEXT_BYTES + 1]
+            &vec![b'a'; MAX_ITEM_BYTES + 1]
         ));
         assert!(usable_target(URI_LIST, &vec![b'a'; MAX_ITEM_BYTES]));
         assert!(!usable_target(URI_LIST, &vec![b'a'; MAX_ITEM_BYTES + 1]));
+        assert!(
+            usable_target("text/plain", &vec![b'a'; 2 << 20]),
+            "text past the old 1 MiB cap is kept"
+        );
         assert!(!usable_target("text/plain", &[]), "empty text");
         assert!(
             !usable_target(IMAGE_PNG, b"GIF89a"),
@@ -1410,7 +1444,7 @@ mod tests {
             &mut bytes,
             &mut chunk,
             usize::MAX,
-            MAX_TEXT_BYTES,
+            MAX_ITEM_BYTES,
         );
         assert_eq!(turn, Turn::Blocked);
         assert_eq!(bytes, b"abcdef");
@@ -1441,7 +1475,7 @@ mod tests {
                 &mut bytes,
                 &mut chunk,
                 usize::MAX,
-                MAX_TEXT_BYTES
+                MAX_ITEM_BYTES
             ),
             Turn::Eof
         );
@@ -1452,7 +1486,7 @@ mod tests {
     fn a_turn_yields_after_its_byte_budget_and_keeps_what_it_read() {
         let mut bytes = Vec::new();
         let mut chunk = [0_u8; 1024];
-        let turn = read_turn(&mut Endless, &mut bytes, &mut chunk, 4096, MAX_TEXT_BYTES);
+        let turn = read_turn(&mut Endless, &mut bytes, &mut chunk, 4096, MAX_ITEM_BYTES);
         assert_eq!(turn, Turn::Yield);
         assert_eq!(bytes.len(), 4096);
     }
@@ -1475,7 +1509,7 @@ mod tests {
                 &mut bytes,
                 &mut chunk,
                 usize::MAX,
-                MAX_TEXT_BYTES
+                MAX_ITEM_BYTES
             ),
             Turn::Blocked
         );
@@ -1484,8 +1518,10 @@ mod tests {
 
     #[test]
     fn a_selection_past_the_cap_is_abandoned_mid_turn() {
-        let steps: Vec<std::io::Result<Vec<u8>>> =
-            (0..17).map(|_| Ok(vec![b'a'; 64 << 10])).collect();
+        // Exactly `MAX_ITEM_BYTES` in 64 KiB chunks, then one more chunk past the cap.
+        let steps: Vec<std::io::Result<Vec<u8>>> = (0..=(MAX_ITEM_BYTES >> 16))
+            .map(|_| Ok(vec![b'a'; 64 << 10]))
+            .collect();
         let mut reader = Script(steps.into());
         let mut bytes = Vec::new();
         let mut chunk = vec![0_u8; 64 << 10];
@@ -1495,7 +1531,7 @@ mod tests {
                 &mut bytes,
                 &mut chunk,
                 usize::MAX,
-                MAX_TEXT_BYTES
+                MAX_ITEM_BYTES
             ),
             Turn::Abandon
         );
@@ -1528,7 +1564,7 @@ mod tests {
                 &mut bytes,
                 &mut chunk,
                 usize::MAX,
-                MAX_TEXT_BYTES
+                MAX_ITEM_BYTES
             ),
             Turn::Abandon
         );
@@ -1592,12 +1628,60 @@ mod tests {
         assert!(!history.push(text_targets("")));
         assert!(!history.push(vec![Kept::new(
             "text/plain",
-            vec![b'x'; MAX_TEXT_BYTES + 1],
+            vec![b'x'; MAX_ITEM_BYTES + 1],
         )]));
-        assert!(history.push(vec![Kept::new("text/plain", vec![b'x'; MAX_TEXT_BYTES])]));
+        assert!(history.push(vec![Kept::new("text/plain", vec![b'x'; MAX_ITEM_BYTES])]));
         assert_eq!(history.summaries().len(), 1);
         history.clear();
         assert_eq!(history.summaries().len(), 0);
+    }
+
+    #[test]
+    fn history_keeps_the_targets_that_fit_beside_one_too_big_for_the_total() {
+        let mut history = ClipHistory::default();
+        let list = Kept::new(URI_LIST, b"file:///tmp/a".to_vec());
+        let text = Kept::new("text/plain", vec![b'a'; MAX_ITEM_BYTES]);
+        assert!(history.push(vec![list, text]), "the file list still fits");
+        let item = history.items.front().unwrap();
+        assert_eq!(item.targets.len(), 1);
+        assert_eq!(item.targets[0].mime, URI_LIST);
+        assert_eq!(item.preview, "/tmp/a");
+        assert_eq!(history.bytes, b"file:///tmp/a".len());
+    }
+
+    #[test]
+    fn an_unusable_target_is_left_out_and_the_rest_kept() {
+        let mut history = ClipHistory::default();
+        let text = Kept::new("text/plain", b"hello".to_vec());
+        let bad_png = Kept::new(IMAGE_PNG, b"not png".to_vec());
+        assert!(history.push(vec![text, bad_png]));
+        let item = history.items.front().unwrap();
+        assert_eq!(item.targets.len(), 1);
+        assert_eq!(item.preview, "hello");
+    }
+
+    #[test]
+    fn a_target_that_would_pass_the_total_is_skipped_not_the_selection() {
+        let mut history = ClipHistory::default();
+        // The text fills the cap but 8 bytes; the 16-byte list would take the total past it.
+        let text = Kept::new("text/plain", vec![b'a'; MAX_ITEM_BYTES - 8]);
+        let list = Kept::new(URI_LIST, b"file:///abcdefgh".to_vec());
+        assert!(history.push(vec![text, list]));
+        let item = history.items.front().unwrap();
+        assert_eq!(item.targets.len(), 1);
+        assert_eq!(item.targets[0].mime, "text/plain");
+        assert_eq!(history.bytes, MAX_ITEM_BYTES - 8);
+    }
+
+    #[test]
+    fn a_selection_with_no_fitting_target_is_refused() {
+        let mut history = ClipHistory::default();
+        assert!(!history.push(vec![
+            Kept::new(IMAGE_PNG, b"not png".to_vec()),
+            Kept::new("text/plain", vec![b'x'; MAX_ITEM_BYTES + 1]),
+        ]));
+        assert!(history.summaries().is_empty());
+        assert_eq!(history.bytes, 0);
     }
 
     #[test]
@@ -1672,5 +1756,18 @@ mod tests {
         let generation = slot.begin();
         assert!(slot.complete(generation, vec![text_kept(b"next")]));
         assert_eq!(slot.text("text/plain"), Some(&b"next"[..]));
+    }
+
+    #[test]
+    fn a_slot_holds_targets_only_between_a_kept_read_and_the_next_clear() {
+        let mut slot = SelectionSlot::default();
+        assert!(!slot.holds_targets());
+        let generation = slot.begin();
+        // A read still in flight keeps nothing yet, so an owner that exits now has nothing to keep.
+        assert!(!slot.holds_targets());
+        assert!(slot.complete(generation, vec![text_kept(b"copied")]));
+        assert!(slot.holds_targets());
+        slot.clear();
+        assert!(!slot.holds_targets());
     }
 }

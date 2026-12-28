@@ -14,9 +14,12 @@ pub enum SettingValue {
 pub const START_SHOW_ALL_PROGRAMS_BUTTON_KEY: &str = "start.showAllProgramsButton";
 pub const START_START_IN_ALL_PROGRAMS_KEY: &str = "start.startInAllPrograms";
 pub const START_SHOW_SEARCH_BOX_KEY: &str = "start.showSearchBox";
+/// Log Out, Restart and Shut Down from Start wait for a confirm strip while this is on.
+pub const START_CONFIRM_SESSION_ACTIONS_KEY: &str = "start.confirmSessionActions";
 pub const START_SHOW_ALL_PROGRAMS_BUTTON_DEFAULT: bool = false;
 pub const START_START_IN_ALL_PROGRAMS_DEFAULT: bool = false;
 pub const START_SHOW_SEARCH_BOX_DEFAULT: bool = false;
+pub const START_CONFIRM_SESSION_ACTIONS_DEFAULT: bool = true;
 
 /// `zoomLevel` bounds: the magnifier factor. 1.0 is off.
 pub const ZOOM_LEVEL_MIN: f64 = 1.0;
@@ -252,6 +255,21 @@ pub fn idle_display_off_minutes(snapshot: &SettingsSnapshot) -> u16 {
     )
 }
 
+/// Upper bound of `idleDimMinutes`, the same cap the platform validator applies on load.
+pub const IDLE_DIM_MINUTES_MAX: u16 = 240;
+
+/// Default `idleDimMinutes`: five minutes, KDE powerdevil's AC default for `DimDisplayIdleTimeoutSec`.
+pub const IDLE_DIM_MINUTES_DEFAULT: u16 = 5;
+
+/// `idleDimMinutes`: minutes of idle time before the outputs dim to `IDLE_DIM_PERCENT` of their
+/// level. Input restores them. Zero is off. A missing or ill-typed value reads as the default.
+#[must_use]
+pub fn idle_dim_minutes(snapshot: &SettingsSnapshot) -> u16 {
+    let minutes = setting_integer(snapshot, "idleDimMinutes", i64::from(IDLE_DIM_MINUTES_DEFAULT))
+        .clamp(0, i64::from(IDLE_DIM_MINUTES_MAX));
+    u16::try_from(minutes).unwrap_or(0)
+}
+
 /// Upper bound of `lockTimeoutMinutes`, the same cap the platform validator applies on load.
 pub const LOCK_TIMEOUT_MINUTES_MAX: u16 = 240;
 
@@ -395,6 +413,33 @@ mod typed_reader_tests {
             SettingValue::Text("10".into()),
         );
         assert_eq!(idle_display_off_minutes(&snapshot), 0, "ill-typed is off");
+    }
+
+    #[test]
+    fn idle_dim_defaults_to_five_minutes_and_clamps() {
+        let mut snapshot = SettingsSnapshot::new(1);
+        assert_eq!(idle_dim_minutes(&snapshot), 5, "missing is the default");
+        snapshot
+            .values
+            .insert("idleDimMinutes".into(), SettingValue::Integer(15));
+        assert_eq!(idle_dim_minutes(&snapshot), 15);
+        snapshot
+            .values
+            .insert("idleDimMinutes".into(), SettingValue::Integer(9_999));
+        assert_eq!(idle_dim_minutes(&snapshot), IDLE_DIM_MINUTES_MAX);
+        snapshot
+            .values
+            .insert("idleDimMinutes".into(), SettingValue::Integer(0));
+        assert_eq!(idle_dim_minutes(&snapshot), 0, "zero is off");
+        snapshot
+            .values
+            .insert("idleDimMinutes".into(), SettingValue::Integer(-5));
+        assert_eq!(idle_dim_minutes(&snapshot), 0, "negative is off");
+        snapshot.values.insert(
+            "idleDimMinutes".into(),
+            SettingValue::Text("10".into()),
+        );
+        assert_eq!(idle_dim_minutes(&snapshot), 5, "ill-typed is the default");
     }
 
     #[test]
@@ -662,6 +707,18 @@ pub const DOUBLE_CLICK_MS_MIN: u16 = 100;
 
 /// Inclusive upper bound of `pointerDoubleClickMs`; see [`DOUBLE_CLICK_MS_MIN`].
 pub const DOUBLE_CLICK_MS_MAX: u16 = 2000;
+
+/// Inclusive bounds of `keyboardRepeatDelayMs`, the hold time before a key repeats (KDE Plasma's
+/// keyboard kcfg). Every reader clamps or validates against these, so they live here once.
+pub const KEYBOARD_REPEAT_DELAY_MS_MIN: u16 = 100;
+pub const KEYBOARD_REPEAT_DELAY_MS_MAX: u16 = 5000;
+/// Inclusive bounds of `keyboardRepeatRate`, repeats per second. Wayland's `repeat_info` takes a
+/// whole number, so the floor is 1, not a fraction.
+pub const KEYBOARD_REPEAT_RATE_MIN: u16 = 1;
+pub const KEYBOARD_REPEAT_RATE_MAX: u16 = 200;
+/// Default `keyboardRepeatDelayMs` and `keyboardRepeatRate`: KDE Plasma's 600 ms and 25 per second.
+pub const DEFAULT_KEYBOARD_REPEAT_DELAY_MS: u16 = 600;
+pub const DEFAULT_KEYBOARD_REPEAT_RATE: u16 = 25;
 
 /// Default `pointerDoubleClickMs`: Plasma's 400 ms.
 pub const DEFAULT_DOUBLE_CLICK_MS: u16 = 400;

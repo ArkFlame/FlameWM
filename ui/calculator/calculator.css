@@ -1,0 +1,24 @@
+/* Calculator window. Tokens come from base/tokens.css; the accent and focus tokens are built into the
+   renderer. calculator-app projects --text, --muted, --rim and --error for the session appearance;
+   the :root values are the Dark defaults. Flex only, 13px body, keys in fixed 4-column rows. */
+:root { --text:#f7f9ff; --muted:#c3c9d6; --rim:#ffffff26; --error:#ff858d; }
+body { position:relative; width:100%; height:100%; margin:0; overflow:hidden; font-size:var(--fs-md); color:var(--text); display:flex; flex-direction:column; padding:12px 14px 14px 14px; gap:10px; }
+
+/* Display: the expression is the big line and truncates with an ellipsis; the preview and error sit
+   under it. Each line keeps its height so the keypad never moves when they change. */
+.display { display:flex; flex-direction:column; align-items:flex-end; gap:2px; min-height:92px; padding:6px 4px; }
+.expression { max-width:100%; font-size:var(--fs-2xl); font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.preview { min-height:20px; max-width:100%; color:var(--muted); font-size:var(--fs-lg); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.error { min-height:18px; max-width:100%; color:var(--error); font-size:var(--fs-sm); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+/* Keypad: nine rows of equal keys with 6px gaps. The last row holds only "=", which takes the width. */
+.keypad { display:flex; flex-direction:column; flex-grow:1; gap:6px; }
+.row { flex-grow:1; display:flex; flex-direction:row; gap:6px; }
+.key { flex-grow:1; width:0px; min-width:0px; display:flex; align-items:center; justify-content:center; padding:0px; border:1px solid transparent; border-radius:var(--r-md); background-color:var(--chip-fill); color:var(--text); font-size:var(--fs-lg); white-space:nowrap; }
+.key:hover { background-color:var(--chip-fill-strong); }
+.key.function { color:var(--muted); }
+.key.primary { background-color:var(--accent-strong); color:#ffffff; font-weight:600; }
+.key.primary:hover { background-color:var(--accent); }
+
+/* Keyboard focus: the focus ring replaces the transparent 1px border every key already reserves. */
+.key:focus-visible { border-color:var(--focus-ring); }

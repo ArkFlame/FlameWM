@@ -23,6 +23,7 @@ use smithay::wayland::tablet_manager::{TabletManagerState, TabletSeatHandler};
 use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
+use smithay::wayland::xdg_foreign::XdgForeignState;
 use smithay::{
     delegate_alpha_modifier, delegate_content_type, delegate_cursor_shape,
     delegate_ext_data_control, delegate_idle_inhibit, delegate_pointer_gestures,
@@ -111,6 +112,8 @@ impl<K: Eq + Hash> InhibitSet<K> {
 pub struct CompatState {
     pub primary_selection: PrimarySelectionState,
     pub xdg_activation: XdgActivationState,
+    /// `xdg-foreign-unstable-v2` exporter and importer. Handler and delegation: `crate::xdg_foreign`.
+    pub xdg_foreign: XdgForeignState,
     /// `ext-data-control-v1`, the clipboard-manager protocol. Shares the primary-selection state.
     pub data_control: DataControlState,
     /// Keyed by weak handles so an inhibitor never keeps its surface alive; dead ones are pruned.
@@ -145,6 +148,7 @@ impl CompatState {
         Self {
             primary_selection,
             xdg_activation: XdgActivationState::new::<State>(display),
+            xdg_foreign: XdgForeignState::new::<State>(display),
             data_control,
             idle_inhibitors: InhibitSet::default(),
             clipboard: crate::clipboard::TextPersistence::default(),
@@ -213,6 +217,13 @@ impl XdgActivationHandler for State {
         // Single use, whether or not this request is honored: the token is spent on first presentation.
         self.compat.xdg_activation.remove_token(&token);
         if !activation_allowed(token_data.serial.is_some(), age) {
+            // A refused request asks for attention instead of focus. A window that already holds
+            // focus has nothing to ask for.
+            if let Some(id) = self.window_for_surface(&surface)
+                && self.focused != Some(id)
+            {
+                self.model.set_urgent(id, true);
+            }
             return;
         }
         if let Some(id) = self.window_for_surface(&surface) {
@@ -220,6 +231,9 @@ impl XdgActivationHandler for State {
             // minimised or other-workspace window would otherwise take keys while staying hidden.
             self.model.reveal(id);
             self.set_focus(Some(id));
+            // The hand-off this serves is a launch that completed: its child exits 0 without a new
+            // window, so the launch watch must hear that the request was honoured.
+            flamewm_applications::launch_watch::note_honoured_activation();
         }
     }
 }
@@ -240,11 +254,17 @@ delegate_tablet_manager!(State);
 delegate_pointer_gestures!(State);
 
 impl State {
+    /// Whether an idle inhibition holds: a live surface inhibitor, or a session-bus inhibition
+    /// (`flamewm-inhibit`). Prunes dead surfaces as it reads them.
+    fn any_idle_inhibition(&mut self) -> bool {
+        let surfaces = self.compat.idle_inhibitors.is_inhibited(Weak::is_alive);
+        surfaces || flamewm_inhibit::is_inhibited()
+    }
+
     /// Publishes the inhibitor set to the power registry and to ext-idle-notify, so both idle
     /// timers see it. smithay ignores repeated identical values, so every publish may call it.
     pub(crate) fn publish_idle_inhibition(&mut self) {
-        let set = &mut self.compat.idle_inhibitors;
-        let any = set.is_inhibited(Weak::is_alive);
+        let any = self.any_idle_inhibition();
         let was = self.output_power.idle_inhibited();
         self.output_power.set_idle_inhibited(any);
         crate::idle_notify::set_inhibited(self, any);
@@ -258,7 +278,7 @@ impl State {
     /// from its own callback: a client killed mid-inhibit must not leave a stale level that makes
     /// the timer drop and never blank the outputs.
     pub(crate) fn sync_idle_inhibition_liveness(&mut self) -> bool {
-        let any = self.compat.idle_inhibitors.is_inhibited(Weak::is_alive);
+        let any = self.any_idle_inhibition();
         if any != self.output_power.idle_inhibited() {
             self.output_power.set_idle_inhibited(any);
             crate::idle_notify::set_inhibited(self, any);

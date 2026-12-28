@@ -3,6 +3,7 @@
 use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::secret::{wipe, wipe_bytes};
 
@@ -65,6 +66,75 @@ pub enum Outcome {
     Unavailable,
 }
 
+/// Most PAM workers one lock loop runs at once. A worker that a PAM module has stalled keeps its
+/// slot after the attempt is cancelled, so the thread count stays bounded however often Enter is
+/// pressed.
+pub const MAX_LIVE_WORKERS: usize = 2;
+
+/// Counts the PAM workers still running for one lock loop.
+pub struct WorkerSlots {
+    live: Mutex<usize>,
+    freed: Condvar,
+    max: usize,
+}
+
+impl WorkerSlots {
+    #[must_use]
+    pub fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            live: Mutex::new(0),
+            freed: Condvar::new(),
+            max,
+        })
+    }
+
+    fn live(&self) -> MutexGuard<'_, usize> {
+        // The count is plain data, so it stays valid if a holder panicked: read it anyway.
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Blocks until a slot is free or `timeout` passes. Returns `true` when a slot is free.
+    #[cfg(test)]
+    pub fn wait_for_free(&self, timeout: std::time::Duration) -> bool {
+        let (live, _) = self
+            .freed
+            .wait_timeout_while(self.live(), timeout, |live| *live >= self.max)
+            .unwrap_or_else(PoisonError::into_inner);
+        *live < self.max
+    }
+}
+
+/// One claimed worker slot. It moves into the worker thread and gives the slot back on drop, so a
+/// worker that fails to start or unwinds frees its slot too.
+pub struct WorkerSlot {
+    pool: Arc<WorkerSlots>,
+}
+
+impl WorkerSlot {
+    /// Claims a slot, or `None` when every slot of `pool` is taken.
+    #[must_use]
+    pub fn claim(pool: &Arc<WorkerSlots>) -> Option<Self> {
+        let mut live = pool.live();
+        if *live >= pool.max {
+            return None;
+        }
+        *live += 1;
+        Some(Self {
+            pool: Arc::clone(pool),
+        })
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        {
+            let mut live = self.pool.live();
+            *live = live.saturating_sub(1);
+        }
+        self.pool.freed.notify_one();
+    }
+}
+
 /// Answers PAM prompts. `ECHO_OFF` gets the password, `ECHO_ON` the username,
 /// informational messages get no reply, and unknown styles are rejected.
 pub fn build_replies(
@@ -110,7 +180,13 @@ pub fn pam_failure_blast_radius() -> flamewm_session_core::diagnostics::BlastRad
 
 /// Appends one typed failure record for a PAM or session-lock backend failure. This is pure
 /// diagnostics: it never changes the lock decision and never writes the typed password.
+///
+/// Unit tests drive the PAM flow with mocks and fault-injected names, many times per run. They
+/// must not append those records to the developer's live session log, so test builds skip the write.
 pub fn record_failure(stage: &str, cause: impl std::fmt::Display) {
+    if cfg!(test) {
+        return;
+    }
     use flamewm_session_core::diagnostics::{FailureCode, FailureRecord, append_record};
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let log = failure_log_path(
@@ -126,7 +202,7 @@ pub fn record_failure(stage: &str, cause: impl std::fmt::Display) {
         false,
     );
     if let Err(error) = append_record(&log, &record) {
-        eprintln!("flamewm-lock: failure record write failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm-lock: failure record write failed: {error}");
     }
 }
 
@@ -848,5 +924,44 @@ mod tests {
         let mut session = mock(Ok(()), PAM_USER_UNKNOWN, PAM_SUCCESS);
         assert_eq!(run_flow(&mut session), Outcome::Denied);
         assert_eq!(session.ended_with, Some(PAM_AUTH_ERR));
+    }
+
+    #[test]
+    fn worker_slots_cap_live_workers_and_free_on_drop() {
+        let pool = WorkerSlots::new(2);
+        let first = WorkerSlot::claim(&pool).expect("first slot");
+        let second = WorkerSlot::claim(&pool).expect("second slot");
+        assert!(WorkerSlot::claim(&pool).is_none(), "a third worker is refused");
+        drop(first);
+        assert!(
+            WorkerSlot::claim(&pool).is_some(),
+            "a given-back slot is claimable again"
+        );
+        drop(second);
+    }
+
+    #[test]
+    fn a_panicking_worker_gives_its_slot_back() {
+        let pool = WorkerSlots::new(1);
+        let slot = WorkerSlot::claim(&pool).expect("slot");
+        let joined = std::thread::spawn(move || {
+            let _slot = slot;
+            panic!("worker failure");
+        })
+        .join();
+        assert!(joined.is_err(), "the worker unwound");
+        assert!(
+            WorkerSlot::claim(&pool).is_some(),
+            "unwinding frees the slot"
+        );
+    }
+
+    #[test]
+    fn wait_for_free_wakes_when_a_slot_is_given_back() {
+        let pool = WorkerSlots::new(1);
+        let slot = WorkerSlot::claim(&pool).expect("slot");
+        assert!(!pool.wait_for_free(std::time::Duration::from_millis(10)));
+        drop(slot);
+        assert!(pool.wait_for_free(std::time::Duration::from_secs(1)));
     }
 }

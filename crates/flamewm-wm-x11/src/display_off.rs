@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use x11rb::connection::RequestConnection;
 use x11rb::protocol::dpms::ConnectionExt as _;
 
+use crate::inhibit;
+
 /// Live `idleDisplayOffMinutes` (0 = off), published from the settings sync point.
 static DESIRED_MINUTES: AtomicU16 = AtomicU16::new(0);
 /// Minutes last applied. Equal to `DESIRED_MINUTES` when a turn has nothing to write.
@@ -49,12 +51,22 @@ pub(crate) fn timeouts_for(minutes: u16) -> (u16, u16, u16) {
     (0, 0, minutes.saturating_mul(60))
 }
 
+/// The minutes the server should be given this turn. A held inhibition (a fullscreen video, a call)
+/// keeps the outputs on, so it reads as 0, which restores the server's own timeouts.
+fn effective_minutes(desired: u16, inhibited: bool) -> u16 {
+    if inhibited { 0 } else { desired }
+}
+
 /// Writes the live minutes when they changed; two atomic loads and no X round trip otherwise.
 /// A failed write is recorded as applied only once it succeeds. It is retried after
 /// [`RETRY_INTERVAL`], or at once when the setting changes, so a transient refusal does not
-/// leave the server with the wrong timeouts until the next settings change.
+/// leave the server with the wrong timeouts until the next settings change. Taking or releasing an
+/// inhibition changes the minutes the same way, so the write follows it on the next turn.
 pub(crate) fn apply(conn: &impl RequestConnection) -> Result<(), Box<dyn Error>> {
-    let desired = DESIRED_MINUTES.load(Ordering::Relaxed);
+    let desired = effective_minutes(
+        DESIRED_MINUTES.load(Ordering::Relaxed),
+        inhibit::is_inhibited(),
+    );
     if desired == APPLIED_MINUTES.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -146,7 +158,17 @@ fn saved_state() -> MutexGuard<'static, Option<Saved>> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{RETRY_INTERVAL, retry_pending, timeouts_for};
+    use super::{RETRY_INTERVAL, effective_minutes, retry_pending, timeouts_for};
+
+    #[test]
+    fn an_inhibition_holds_the_display_on() {
+        assert_eq!(effective_minutes(15, true), 0);
+        assert_eq!(effective_minutes(15, false), 15);
+        assert_eq!(effective_minutes(0, false), 0);
+        // Off while inhibited, so the write for the setting follows on release.
+        assert_eq!(timeouts_for(effective_minutes(15, true)), (0, 0, 0));
+        assert_eq!(timeouts_for(effective_minutes(15, false)), (0, 0, 900));
+    }
 
     #[test]
     fn failed_write_waits_out_the_interval_for_the_same_setting() {

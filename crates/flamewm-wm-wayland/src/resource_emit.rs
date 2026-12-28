@@ -195,10 +195,10 @@ impl ResourceEmitter {
 }
 
 /// Preferences from the settings file, or defaults when none exists. The loader moves a corrupt
-/// file aside and reports it once.
+/// file aside and reports it once. Greeter mode reads no settings file and keeps the defaults.
 pub(crate) fn startup_prefs() -> ResourceSchedulerPrefs {
     let path = crate::control::settings_path();
-    let settings = if path.is_file() {
+    let settings = if !crate::greeter::is_active() && path.is_file() {
         let epoch_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());

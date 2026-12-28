@@ -11,12 +11,14 @@
 //!
 //! This module only sends `SIGTERM` to the groups. It does not ask windows to close
 //! (`xdg_toplevel.close` or `WM_DELETE_WINDOW`), so an app with no `SIGTERM` handler gets no chance
-//! to prompt to save. The compositor must send those close requests before it calls
-//! [`stop_launched_apps`].
+//! to prompt to save. The compositor sends those close requests and waits for the windows to go
+//! first (see [`crate::session_exit`]); only then does it call [`stop_launched_apps`].
 //!
 //! Known gap: a process that calls `setsid()` leaves its group and is not reached here.
+use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -75,6 +77,26 @@ fn track_group(pid: u32) {
 pub fn stop_launched_apps() {
     let tracked = std::mem::take(&mut *groups());
     stop_groups(tracked, LOGOUT_GRACE);
+}
+
+/// Runs [`stop_launched_apps`] on a worker thread, so a loop that calls this keeps serving while the
+/// applications take up to [`LOGOUT_GRACE`] to exit. The receiver yields once the groups are stopped.
+/// If the worker panics its sender is dropped, which also ends a wait on the receiver. Fails only
+/// when the thread cannot start; the caller then stops the groups itself.
+pub fn stop_launched_apps_in_background() -> io::Result<Receiver<()>> {
+    run_in_background(stop_launched_apps)
+}
+
+/// Runs `work` on a named worker thread and returns a receiver that yields once it has returned.
+fn run_in_background(work: impl FnOnce() + Send + 'static) -> io::Result<Receiver<()>> {
+    let (done, finished) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("flamewm-logout-apps".into())
+        .spawn(move || {
+            work();
+            let _ = done.send(());
+        })
+        .map(|_worker| finished)
 }
 
 fn stop_groups(tracked: Vec<Pid>, grace: Duration) {
@@ -154,6 +176,25 @@ mod tests {
             std::thread::sleep(POLL);
         }
         assert!(!alive(group));
+    }
+
+    #[test]
+    fn background_stop_reports_only_after_the_work_has_returned() {
+        let (release, released) = mpsc::channel::<()>();
+        let finished = run_in_background(move || {
+            let _ = released.recv();
+        })
+        .expect("worker thread");
+        // The work is still blocked on `released`, so the caller sees no completion yet.
+        assert!(finished.try_recv().is_err());
+        release.send(()).expect("release the worker");
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(()));
+    }
+
+    #[test]
+    fn a_panicking_background_stop_still_ends_the_wait() {
+        let finished = run_in_background(|| panic!("worker failed")).expect("worker thread");
+        assert!(finished.recv_timeout(Duration::from_secs(5)).is_err());
     }
 
     #[test]

@@ -6,6 +6,9 @@ use std::path::{Component, Path, PathBuf};
 /// `path` with `.` and `..` folded away, lexically and without touching the filesystem. Borrowed when there is
 /// nothing to fold, so the common case allocates nothing. A typed address such as `/x/q/../dir` keeps its `..`,
 /// and the self-placement check below compares components, so it needs the folded form.
+/// This is a pre-flight approximation: a `..` after a symlink folds somewhere else than the kernel resolves it.
+/// The authoritative checks resolve symlinks (`jobs::reject_into_self`, the canonical guard in `lib.rs`, and the
+/// kernel's rename EINVAL), so a lexical miss can only give a wrong NoOp or Run verdict here, never a placement.
 fn folded(path: &Path) -> Cow<'_, Path> {
     if !path.components().any(|c| c == Component::ParentDir) {
         return Cow::Borrowed(path);

@@ -93,9 +93,9 @@ pub(super) fn on_first_frame_deadline(state: &mut State, drm: &Rc<RefCell<Drm>>)
 
 /// The steady-state pageflip watchdog fired for the output on `crtc`.
 ///
-/// A flip is queued at most once per output and its timer is armed at the first paint after the queue,
-/// so a timer can outlive the flip it was armed for. The elapsed time is therefore checked against the
-/// window before anything is decided: a younger flip re-arms for the rest of its own window. What is
+/// One persistent source serves each output. It is not re-inserted per flip, so it can outlive the flip
+/// it was armed for. Its deadline is checked first, and the oldest flip's age is checked against the window
+/// before anything is decided: a younger flip moves the deadline to its own window. What is
 /// decided is [`stall_action`]: a late vblank clears the flag and nothing happens, a flip still in flight
 /// gets a bounded device reset and repaint (logged with the driver), and a run of stalls that survives
 /// the budget stops the compositor with [`PAGEFLIP_STALL`] so the session wrapper can fall back.
@@ -126,23 +126,35 @@ pub(super) fn on_pageflip_stall(
         // firing source is dropped; the current surface's token may belong to a live flip.
         return TimeoutAction::Drop;
     }
-    // The watchdog guards the oldest flip in flight: that is the one the next vblank answers.
-    let Some(queued_at) = d.surfaces[index].flips.oldest().map(|slot| slot.queued_at) else {
-        // No flip for this generation: the fired source is dropped by the loop, so its token is stale.
-        // Forget it, or `arm_stall_watchdog` would refuse every later flip on this surface.
-        d.surfaces[index].stall_token = None;
+    let now = Instant::now();
+    let out = &mut d.surfaces[index];
+    // The persistent source waits for its deadline. Nothing is judged before it passes.
+    if let Some(deadline) = out.stall_deadline
+        && deadline > now
+    {
+        return TimeoutAction::ToDuration(deadline.saturating_duration_since(now));
+    }
+    // The deadline passed, or none was pending: judge the oldest flip, which is the one the next vblank
+    // answers. Nothing in flight means nothing to judge: the source is dropped and its token forgotten,
+    // so an idle output keeps no 5 s wake and the next flip re-arms it through `arm_stall_watchdog`.
+    let Some(oldest) = out.flips.oldest() else {
+        out.stall_deadline = None;
+        out.stall_token = None;
         return TimeoutAction::Drop;
     };
-    let elapsed = queued_at.elapsed();
-    if elapsed < PAGEFLIP_STALL_WINDOW {
-        // A younger flip shares this timer's CRTC: keep the token and wait out the rest of its window.
-        // `elapsed < window` above, so the saturating form is exact and cannot panic.
-        return TimeoutAction::ToDuration(PAGEFLIP_STALL_WINDOW.saturating_sub(elapsed));
+    let due = oldest.queued_at + PAGEFLIP_STALL_WINDOW;
+    if due > now {
+        // A younger flip shares this source: move the deadline to the oldest flip's window and wait.
+        out.stall_deadline = Some(due);
+        return TimeoutAction::ToDuration(due.saturating_duration_since(now));
     }
-    d.surfaces[index].stall_token = None;
+    // The oldest flip has been in flight for the whole window, so this source is judged and spent.
+    let elapsed = now.saturating_duration_since(oldest.queued_at);
+    out.stall_deadline = None;
+    out.stall_token = None;
     // Kept on the single flag: defer_sync/park can clear it while FIFO entries remain (depth>=2 unverified).
-    let in_flight = d.surfaces[index].frames.queued;
-    let recoveries = d.surfaces[index].recoveries;
+    let in_flight = out.frames.queued;
+    let recoveries = out.recoveries;
     let action = stall_action(in_flight, recoveries);
     if action == StallAction::Ignore {
         return TimeoutAction::Drop;
@@ -233,6 +245,22 @@ fn driver_name(device: &DrmDevice) -> String {
     }
 }
 
+/// `Instant` of a kernel CLOCK_MONOTONIC flip stamp `tv`. The clock is read once, right after
+/// `observed` (the wake), so the flip happened `now - tv` before `observed`. `None` for a stamp that
+/// is zero, in the future, or more than a second old: such a stamp does not describe this flip.
+fn kernel_flip_instant(tv: Duration, observed: std::time::Instant) -> Option<std::time::Instant> {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let now = Duration::new(
+        u64::try_from(now.tv_sec).ok()?,
+        u32::try_from(now.tv_nsec).ok()?,
+    );
+    let age = now.checked_sub(tv)?;
+    if age > Duration::from_secs(1) {
+        return None;
+    }
+    observed.checked_sub(age)
+}
+
 pub(super) fn on_drm_event(
     state: &mut State,
     drm: &Rc<RefCell<Drm>>,
@@ -254,10 +282,21 @@ pub(super) fn on_drm_event(
             } else {
                 None
             };
+            // Resize pacing anchors this output's vblank grid on its own last flip (docs/fusion/hunks/
+            // resize-pacing.md). The flip instant is the kernel stamp when the event carries a monotonic
+            // one, else the wake. Not gated on the flip-trace sample: the anchor must track flips even
+            // with telemetry off.
+            let observed = std::time::Instant::now();
+            let flip_at = vblank
+                .and_then(|m| match m.time {
+                    DrmEventTime::Monotonic(tv) => kernel_flip_instant(tv, observed),
+                    DrmEventTime::Realtime(_) => None,
+                })
+                .unwrap_or(observed);
             d.on_vblank(state, crtc, drm, vblank);
-            // Resize pacing anchors its vblank grid on the panel's last flip (docs/fusion/hunks/resize-pacing.md).
-            // Not gated on the flip-trace sample: the anchor must track flips even with telemetry off.
-            state.note_output_flip(std::time::Instant::now());
+            if let Some(out) = d.surfaces.iter().find(|out| out.crtc == crtc) {
+                state.note_output_flip(&out.output, flip_at);
+            }
             if let Some((seq, tv)) = sample
                 && let Some(out) = d.surfaces.iter().find(|out| out.crtc == crtc)
             {
@@ -310,6 +349,12 @@ fn activation_unlocks_rebuild(drm: &Rc<RefCell<Drm>>) -> bool {
     d.unlock_error_rebuild()
 }
 
+/// An activation has work only when the scanout was paused (the seat was taken away) or a DRM error
+/// quiesced the outputs. Otherwise the device is live and the kept-fd resume would only reset it.
+pub(super) const fn activation_needs_resume(paused: bool, error_quiesced: bool) -> bool {
+    paused || error_quiesced
+}
+
 /// Restores the notifier, deadline and full redraw after a successful activation. A kept token or
 /// deadline makes the corresponding step a no-op.
 fn finish_activation(state: &mut State, drm: &Rc<RefCell<Drm>>) {
@@ -357,6 +402,11 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
                 // pointer after the switch back. Cancel it as Escape does (the window returns to its start).
                 let _ = state.cancel_pointer_grab();
                 State::clear_forwarded_buttons();
+                // Still DRM master until the ack below: clear every night-light and client ramp table, so the
+                // session we switch to is not tinted. Resume rewrites them.
+                if kind.needs_ack() {
+                    d.reset_blue_light();
+                }
                 d.quiesce();
                 // The reply is owed only for `pause`: logind waits for it to finish a VT switch,
                 // so it has to leave this callback after scanout stopped. `force` and `gone` are
@@ -387,6 +437,16 @@ pub(super) fn on_logind_event(state: &mut State, drm: &Rc<RefCell<Drm>>, event: 
             finish_activation(state, drm);
         }
         LogindEvent::ActivateSession => {
+            // A device that never paused and saw no DRM error holds its master and compositors: a
+            // kept-fd resume would reset them for nothing. Checked before the error gate, which consumes
+            // its one rebuild per epoch.
+            let (paused, error_quiesced) = {
+                let d = drm.borrow();
+                (d.paused, d.error_quiesced)
+            };
+            if !activation_needs_resume(paused, error_quiesced) {
+                return;
+            }
             if !activation_unlocks_rebuild(drm) {
                 return;
             }
@@ -474,7 +534,7 @@ pub(super) fn next_retry_step(failed: u32) -> (Duration, u32) {
 /// Once the bounded schedule is spent the attempts continue at the idle delay, and the exhaustion
 /// ERROR and Fail stage line are emitted once for the chain. A chain that is already pending is
 /// superseded: its timer is removed, so at most one chain runs.
-fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
+pub(super) fn arm_kept_fd_retry(drm: &Rc<RefCell<Drm>>, failed: u32) {
     let handle = {
         let mut d = drm.borrow_mut();
         if let Err(error) = d.rearm_drm_notifier(drm) {
@@ -558,6 +618,11 @@ fn on_kept_fd_retry(state: &mut State, drm: &Rc<RefCell<Drm>>, failed: u32) {
     };
     if resumed {
         stage_line(Stage::Drm, StageStatus::Ok, "session resumed");
+        // The same restore the direct activation runs: a retried resume must not leave the cursor and
+        // pointer capture unrestored.
+        state.drop_dead_hidden_cursor();
+        state.refresh_capture();
+        state.apply_pointer_capture();
         finish_activation(state, drm);
         render_all(state, drm);
     } else {
@@ -1277,9 +1342,9 @@ fn send_frame_callbacks_with(
     // needs a cover on every output: an entry is painted on any output the walk does not cover. Menus and
     // tooltips stay visible above the cover and keep the refresh cadence. Desktop entries are left as they
     // are: `xwayland_occlusion` suspends them. Computed only when an unmanaged entry exists.
-    let all_covered = occluded_throttle_enabled()
-        && !state.unmanaged.is_empty()
-        && crate::scene::covered_on_every_output(state);
+    let cover_gate = occluded_throttle_enabled() && !state.unmanaged.is_empty();
+    let docks_covered = cover_gate && crate::scene::docks_covered_on_every_output(state);
+    let all_covered = cover_gate && crate::scene::covered_on_every_output(state);
     let unmanaged_x11 = state.unmanaged.iter().filter_map(|entry| {
         let surface = entry.surface.wl_surface()?;
         // Only a surface that still holds a callback is answered below.
@@ -1287,7 +1352,8 @@ fn send_frame_callbacks_with(
             return None;
         }
         let (name, home) = unmanaged_home(state, entry);
-        let hidden = (entry.kind == crate::xwayland::Kind::Dock || entry.below) && all_covered;
+        let hidden = (entry.kind == crate::xwayland::Kind::Dock && docks_covered)
+            || (entry.below && all_covered);
         Some((hidden, surface, home, state.output_handle(name)))
     });
     for (is_covered, surface, home, on) in managed_x11.chain(unmanaged_x11) {
@@ -1324,8 +1390,12 @@ fn send_frame_callbacks_with(
         }
         // Only a genuinely opaque cover hides the lower layers visually. A translucent fullscreen
         // surface still needs those layers' normal callback cadence so their content can keep moving.
+        // A Top layer is hidden only by the active cover (its panels paint above an unfocused game).
         let opaque_cover = occluded_throttle_enabled()
             && crate::scene::walk_cover_on(state, layer_output)
+                .is_some_and(|cover| super::surface_opaque(state, cover));
+        let opaque_top_cover = occluded_throttle_enabled()
+            && crate::scene::walk_active_cover_on(state, layer_output)
                 .is_some_and(|cover| super::surface_opaque(state, cover));
         // One refresh read for every layer of this output.
         let millihertz = output_millihertz(layer_output);
@@ -1335,11 +1405,11 @@ fn send_frame_callbacks_with(
             if !has_pending_frame_callback(surface) {
                 continue;
             }
-            let hidden = opaque_cover
-                && matches!(
-                    layer.layer(),
-                    Layer::Top | Layer::Bottom | Layer::Background
-                );
+            let hidden = match layer.layer() {
+                Layer::Top => opaque_top_cover,
+                Layer::Bottom | Layer::Background => opaque_cover,
+                _ => false,
+            };
             let throttle = toplevel_throttle(hidden, millihertz);
             send_frames_surface_tree(surface, layer_output, time, throttle, |_, _| {
                 callback_primary(hidden, layer_output)
@@ -1436,6 +1506,10 @@ fn on_throttle_recheck(
     crtc: u32,
     generation: u64,
 ) -> TimeoutAction {
+    // This source is consumed by its firing: the token is dropped by returning `Drop`. Its map entry goes first, on
+    // every path, so a consumed token is never handed to `handle.remove` and a fired source never blocks a later
+    // arm for the same CRTC.
+    THROTTLE_RECHECKS.with(|cell| cell.borrow_mut().remove(&crtc));
     let Ok(d) = drm.try_borrow_mut() else {
         // Busy with a paint on this thread: re-run from an idle callback (which cannot find the
         // device borrowed) instead of re-arming a 1 ms timer.
@@ -1445,9 +1519,6 @@ fn on_throttle_recheck(
         });
         return TimeoutAction::Drop;
     };
-    // This source is consumed by its firing: the token is dropped by returning `Drop`. Its map entry goes on every
-    // path below, so a fired source never blocks a later arm for the same CRTC.
-    THROTTLE_RECHECKS.with(|cell| cell.borrow_mut().remove(&crtc));
     let Some(index) = d.surfaces.iter().position(|out| {
         u32::from(out.crtc) == crtc
             && timer_generation_matches((crtc, generation), u32::from(out.crtc), out.generation)
@@ -1893,5 +1964,15 @@ mod kept_fd_retry_tests {
         let total: Duration = delays.iter().sum();
         // Old schedule: 250+500+1000+2000 = 3750 ms. The new one may add at most 50 ms.
         assert!(total <= Duration::from_millis(3750 + 50));
+    }
+
+    /// A session activation on a device that is live (never paused, no DRM error) must not reach the
+    /// kept-fd resume. A pause or a quiesced error still must.
+    #[test]
+    fn activation_resumes_only_a_paused_or_quiesced_device() {
+        assert!(!activation_needs_resume(false, false));
+        assert!(activation_needs_resume(true, false));
+        assert!(activation_needs_resume(false, true));
+        assert!(activation_needs_resume(true, true));
     }
 }

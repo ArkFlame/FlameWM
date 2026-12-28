@@ -30,6 +30,7 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "a11y-shake-locate-on",
     "lock-date-on",
     "lock-username-on",
+    "lock-on-sleep-on",
     "sticky-toggle-on",
     "downloads-organize-on",
     "focus-mouse-on",
@@ -103,6 +104,7 @@ pub(crate) const ACCENT_NODE_IDS: &[&str] = &[
     "start-all-programs-button-on",
     "start-in-all-programs-on",
     "start-search-box-on",
+    "start-confirm-session-on",
 ];
 /// Boolean ON/OFF twins: (setting key, ON id, OFF id, default when the key is absent).
 pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
@@ -348,6 +350,18 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         false,
     ),
     (
+        "switcherAllWorkspaces",
+        "switcher-all-workspaces-on",
+        "switcher-all-workspaces-off",
+        false,
+    ),
+    (
+        "taskbarTasksAllScreens",
+        "taskbar-tasks-all-screens-on",
+        "taskbar-tasks-all-screens-off",
+        false,
+    ),
+    (
         "workspaceWrap",
         "workspace-wrap-on",
         "workspace-wrap-off",
@@ -486,6 +500,12 @@ pub(crate) const SETTING_TWINS: &[(&str, &str, &str, bool)] = &[
         "start-search-box-on",
         "start-search-box-off",
         false,
+    ),
+    (
+        "start.confirmSessionActions",
+        "start-confirm-session-on",
+        "start-confirm-session-off",
+        true,
     ),
 ];
 /// Progressive-disclosure switch groups with a UI body: (group, switch key, body node id). The body

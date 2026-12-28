@@ -33,6 +33,8 @@ use x11rb::protocol::sync::{ConnectionExt as _, CreateAlarmAux, Int64, TESTTYPE,
 use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
+use crate::inhibit;
+
 /// Lower bound on the delay to the next idle check.
 const MIN_IDLE_RECHECK: Duration = Duration::from_secs(1);
 /// Upper bound on the delay to the next idle check; also used while a lock
@@ -65,6 +67,14 @@ pub(crate) fn set_live_lock_timeout(minutes: u16) {
 
 fn live_lock_timeout() -> u16 {
     LIVE_LOCK_TIMEOUT_MINUTES.load(Ordering::Relaxed)
+}
+
+/// The lock timeout in force this turn. A held inhibition (a fullscreen video, a call) reads as a
+/// zero timeout: nothing is armed, and the latch clears the same way it does when the timeout is off.
+/// When the last inhibition goes, the timeout is set again and the alarm pair is re-armed from the
+/// real idle time.
+pub(crate) fn effective_lock_timeout(configured: u16, inhibited: bool) -> u16 {
+    if inhibited { 0 } else { configured }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,7 +247,7 @@ fn publish_pair(pair: Option<AlarmPair>) {
 
 /// Returns the SYNC `IDLETIME` counter id, or `None` when the extension or the
 /// counter is missing. Any request error is returned to the caller.
-fn probe_idle_counter(conn: &RustConnection) -> Result<Option<u32>, Box<dyn Error>> {
+pub(crate) fn probe_idle_counter(conn: &RustConnection) -> Result<Option<u32>, Box<dyn Error>> {
     if !conn.query_extension(b"SYNC")?.reply()?.present {
         return Ok(None);
     }
@@ -250,7 +260,7 @@ fn probe_idle_counter(conn: &RustConnection) -> Result<Option<u32>, Box<dyn Erro
         .map(|counter| counter.counter))
 }
 
-fn query_counter_ms(conn: &RustConnection, counter: u32) -> Result<u64, Box<dyn Error>> {
+pub(crate) fn query_counter_ms(conn: &RustConnection, counter: u32) -> Result<u64, Box<dyn Error>> {
     let value = conn.sync_query_counter(counter)?.reply()?.counter_value;
     Ok(int64_ms(value.hi, value.lo))
 }
@@ -278,7 +288,7 @@ fn create_alarm(
 }
 
 /// Best-effort destroy. A stale or never-created id returns `BadAlarm`, which is ignored.
-fn destroy_pair(conn: &RustConnection, pair: AlarmPair) {
+pub(crate) fn destroy_pair(conn: &RustConnection, pair: AlarmPair) {
     for id in [pair.positive, pair.negative] {
         if let Ok(cookie) = conn.sync_destroy_alarm(id) {
             let _ = cookie.check();
@@ -288,7 +298,7 @@ fn destroy_pair(conn: &RustConnection, pair: AlarmPair) {
 
 /// Creates the positive and negative transition alarms. On any error both ids
 /// are destroyed, so a partial pair is never left armed.
-fn arm_pair(
+pub(crate) fn arm_pair(
     conn: &RustConnection,
     counter: u32,
     timeout_minutes: u16,
@@ -324,10 +334,10 @@ fn arm_pair(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AlarmPair {
-    timeout: u16,
-    positive: u32,
-    negative: u32,
+pub(crate) struct AlarmPair {
+    pub(crate) timeout: u16,
+    pub(crate) positive: u32,
+    pub(crate) negative: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,7 +374,7 @@ pub(crate) struct IdleLock {
     lock_requested: bool,
     /// The last lock start failed; the next check comes after `LOCK_RETRY`.
     lock_retry: bool,
-    /// Set by a timer or query failure. Cleared when the live timeout changes.
+    /// Set when a timer cannot be registered. Cleared when the live timeout changes.
     disabled: bool,
     /// Timeout seen by the previous turn, to detect a change.
     seen_timeout: u16,
@@ -393,7 +403,7 @@ impl IdleLock {
         conn: &RustConnection,
         root: Window,
     ) {
-        let timeout = live_lock_timeout();
+        let timeout = effective_lock_timeout(live_lock_timeout(), inhibit::is_inhibited());
         if timeout != self.seen_timeout {
             // A new timeout is a new request: a path disabled under the old value retries.
             self.seen_timeout = timeout;
@@ -505,9 +515,10 @@ impl IdleLock {
         let idle_ms = match query_idle_ms(conn, root) {
             Ok(idle_ms) => idle_ms,
             Err(error) => {
-                eprintln!("flamewm: idle lock disabled, MIT-SCREEN-SAVER query failed: {error}");
-                self.disabled = true;
-                self.stop_timer(reactor);
+                // A transient query error is retried on the max recheck. Disabling here would leave the
+                // session without auto-lock until the timeout setting changes.
+                eprintln!("flamewm: idle lock check failed, retrying: {error}");
+                self.start_timer(reactor, MAX_IDLE_RECHECK);
                 return;
             }
         };
@@ -774,6 +785,18 @@ mod tests {
         assert_eq!(resolve_edge(4, 3, 4), Some(AlarmEdge::Negative));
         assert_eq!(resolve_edge(9, 3, 4), None);
         assert_eq!(resolve_edge(0, 0, 0), None);
+    }
+
+    #[test]
+    fn an_inhibition_reads_the_lock_timeout_as_off() {
+        assert_eq!(effective_lock_timeout(5, true), 0);
+        assert_eq!(effective_lock_timeout(5, false), 5);
+        assert_eq!(effective_lock_timeout(0, false), 0);
+        // Under an inhibition no lock is requested, however long the user has been idle.
+        assert_eq!(
+            idle_decision(effective_lock_timeout(1, true), 10 * MINUTE_MS, false),
+            IdleDecision::Nothing
+        );
     }
 
     #[test]

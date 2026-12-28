@@ -542,6 +542,16 @@ pub fn route_helper_event(
                 cancel_network_secret(snapshot, dispatcher);
                 return true;
             }
+            "network.hidden.open" => {
+                open_hidden_join(snapshot);
+                *reprojection = true;
+                return true;
+            }
+            "network.portal.open" => {
+                open_captive_portal(snapshot);
+                *reprojection = true;
+                return true;
+            }
             "network.disconnect" => {
                 // Cancel the pending secret prompt, then fall through to the shared
                 // labelled network-action dispatch below so a refused enqueue still
@@ -695,6 +705,20 @@ fn network_action_label(action: &str) -> Option<&'static str> {
     }
 }
 
+/// Opens the validated sign-in URL with the desktop's handler. A failed spawn is reported on the
+/// popup's action line; a missing or unsafe URL does nothing.
+fn open_captive_portal(snapshot: &mut QuickControlSnapshot) {
+    let Some(url) = crate::projection::captive_portal_url(&snapshot.system.network) else {
+        return;
+    };
+    if let Err(error) = flamewm_applications::open_target(std::ffi::OsStr::new(url)) {
+        snapshot.network_action_error = Some(format!(
+            "Could not open the sign-in page: {}",
+            error.message
+        ));
+    }
+}
+
 /// The password surface owns input until it closes. Key text never enters the
 /// document or logs, and a cancelled identity cannot immediately reopen.
 fn route_password_event(
@@ -706,6 +730,9 @@ fn route_password_event(
 ) -> bool {
     let action = event.action.action.as_str();
     let release = event.action.phase == ActionPhase::Release;
+    // The dialog's mode and the stop under focus decide where keys and clicks go.
+    let hidden = hidden_join_active(snapshot);
+    let focus_stop = password_stop(hidden, surfaces.password_focus);
     let mut cancel = release
         && (action == OUTSIDE_RELEASE_ACTION
             || (action != "keyboard.input"
@@ -717,7 +744,7 @@ fn route_password_event(
             if let Some(next) = flamewm_shell::focus_keys::tab_focus_after(
                 payload,
                 Some(surfaces.password_focus),
-                3,
+                password_stops(hidden).len(),
             ) {
                 surfaces.password_focus = next;
                 *reprojection = true;
@@ -727,23 +754,34 @@ fn route_password_event(
     }
     if action == "keyboard.input" && release {
         if let Some(text) = event.action.text.as_deref() {
+            let printable = !text.chars().any(char::is_control);
             match text {
                 "\u{1b}" => cancel = true,
                 "\r" | "\n" => {
-                    if surfaces.password_focus == 1 {
+                    if focus_stop == PasswordStop::Cancel {
                         cancel = true;
                     } else {
                         submit = true;
                     }
                 }
-                "\u{8}" | "\u{7f}" if surfaces.password_focus == 0 => {
+                "\u{8}" | "\u{7f}" if focus_stop == PasswordStop::Ssid => {
+                    snapshot.network_hidden_ssid.pop();
+                    *reprojection = true;
+                }
+                "\u{8}" | "\u{7f}" if focus_stop == PasswordStop::Secret => {
                     snapshot.network_secret.pop();
                     snapshot.network_secret_masked_len = snapshot.network_secret.chars().count();
                     *reprojection = true;
                 }
-                " " if surfaces.password_focus == 1 => cancel = true,
-                " " if surfaces.password_focus == 2 => submit = true,
-                text if surfaces.password_focus == 0 && !text.chars().any(char::is_control) => {
+                " " if focus_stop == PasswordStop::Cancel => cancel = true,
+                " " if focus_stop == PasswordStop::Submit => submit = true,
+                text if printable && focus_stop == PasswordStop::Ssid => {
+                    if push_hidden_ssid(snapshot, text) {
+                        snapshot.network_secret_error = false;
+                    }
+                    *reprojection = true;
+                }
+                text if printable && focus_stop == PasswordStop::Secret => {
                     if snapshot.network_secret.push_within_limit(text) {
                         snapshot.network_secret_masked_len =
                             snapshot.network_secret.chars().count();
@@ -758,7 +796,11 @@ fn route_password_event(
     if release && Some(event.surface) == surfaces.password_dialog && event.action.inside {
         match action {
             "wifi.password.focus" => {
-                surfaces.password_focus = 0;
+                surfaces.password_focus = password_stop_index(hidden, PasswordStop::Secret);
+                *reprojection = true;
+            }
+            "wifi.ssid.focus" => {
+                surfaces.password_focus = password_stop_index(hidden, PasswordStop::Ssid);
                 *reprojection = true;
             }
             "wifi.password.cancel" => cancel = true,
@@ -768,10 +810,18 @@ fn route_password_event(
     }
     if cancel {
         surfaces.password_dismissed = surfaces.password_identity;
-        cancel_network_secret(snapshot, dispatcher);
+        if hidden {
+            close_hidden_join(snapshot);
+        } else {
+            cancel_network_secret(snapshot, dispatcher);
+        }
         *reprojection = true;
     } else if submit {
-        submit_network_secret(snapshot, dispatcher);
+        if hidden {
+            submit_hidden_join(snapshot, dispatcher);
+        } else {
+            submit_network_secret(snapshot, dispatcher);
+        }
         *reprojection = true;
     }
     true

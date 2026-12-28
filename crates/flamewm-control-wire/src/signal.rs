@@ -379,14 +379,15 @@ fn decode_signal_call(call: &WireCall) -> Result<ControlSignal, ControlError> {
         }
         (IFACE_ROOT, "WindowSwitcherChanged") => {
             expect_arity(call, 4)?;
+            let (entries, selected) = switcher_entries(
+                required_array(&call.args[3], "entries")?,
+                required_u32(&call.args[2], "selected")?,
+            );
             Ok(ControlSignal::WindowSwitcherChanged {
                 open: required_bool(&call.args[0], "open")?,
                 immediate: required_bool(&call.args[1], "immediate")?,
-                selected: required_u32(&call.args[2], "selected")?,
-                entries: required_array(&call.args[3], "entries")?
-                    .iter()
-                    .map(switcher_entry)
-                    .collect::<Result<Vec<_>, _>>()?,
+                selected,
+                entries,
             })
         }
         (IFACE_SHORTCUTS, "ShortcutsChanged") => Ok(ControlSignal::ShortcutsChanged {
@@ -407,8 +408,8 @@ fn decode_signal_call(call: &WireCall) -> Result<ControlSignal, ControlError> {
 
 pub(crate) fn switcher_entry_wire_value(entry: &SwitcherEntry) -> WireValue {
     let mut dict = dict_of([
-        ("title", WireValue::String(entry.title.clone())),
-        ("appId", WireValue::String(entry.app_id.clone())),
+        ("title", WireValue::String(super::encode::wire_text(&entry.title))),
+        ("appId", WireValue::String(super::encode::wire_text(&entry.app_id))),
     ]);
     // Flags are written only when set; an older shell ignores them and a legacy payload decodes to false.
     if entry.minimised {
@@ -456,6 +457,26 @@ pub(crate) fn switcher_entry(value: &WireValue) -> Result<SwitcherEntry, Control
     })
 }
 
+/// Decodes the switcher rows one by one. A malformed row is skipped, so one bad preview cannot drop
+/// the whole list. `selected` is remapped to the same row, or to the next surviving row when that
+/// one was skipped, and clamped to the last entry.
+fn switcher_entries(items: &[WireValue], selected: u32) -> (Vec<SwitcherEntry>, u32) {
+    let selected = usize::try_from(selected).unwrap_or(usize::MAX);
+    let mut entries = Vec::with_capacity(items.len());
+    let mut selected_out = None;
+    for (index, item) in items.iter().enumerate() {
+        if index == selected {
+            selected_out = Some(entries.len());
+        }
+        if let Ok(entry) = switcher_entry(item) {
+            entries.push(entry);
+        }
+    }
+    let last = entries.len().saturating_sub(1);
+    let selected_out = selected_out.unwrap_or(entries.len()).min(last);
+    (entries, u32::try_from(selected_out).unwrap_or(u32::MAX))
+}
+
 fn switcher_thumb(value: &WireValue) -> Result<flamewm_api::switcher::SwitcherThumb, ControlError> {
     let dict = required_dict(value, "switcher thumb")?;
     // A payload without `generation` (the legacy shape) is untracked: pixels are required.
@@ -475,6 +496,7 @@ fn switcher_thumb(value: &WireValue) -> Result<flamewm_api::switcher::SwitcherTh
         generation,
         rgba,
     };
+    // `is_well_formed` uses the overflow-checked `rgba_byte_len`, so a huge declared size is refused.
     if !thumb.is_well_formed() {
         return Err(invalid("switcher thumb size does not match its pixels"));
     }

@@ -8,8 +8,8 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use flamewm_session_core::SessionPaths;
 use flamewm_session_core::diagnostics::{
@@ -18,7 +18,9 @@ use flamewm_session_core::diagnostics::{
     open_log_no_follow, runtime_dir_finding, session_log_path, truncate_if_full,
 };
 use flamewm_wm_x11::dependencies::{INVENTORY, Impact, install_hint, log_missing_once};
-use flamewm_wm_x11::startup_safety::{retry_until_ready, run_with_deadline};
+use flamewm_wm_x11::startup_safety::{
+    DeadlineSocket, connect_x_server, retry_until_ready, run_with_socket_deadline,
+};
 use rustix::fs::{Access, access};
 use rustix::process::getuid;
 use std::time::Duration;
@@ -96,7 +98,7 @@ fn open_log(path: &Path) -> std::io::Result<File> {
 /// Writes one line to the session log and to stderr (which the display manager captures).
 pub fn log(component: &str, message: &str) {
     let line = log_line(flamewm_api::clock::unix_seconds(), component, message);
-    eprintln!("{line}");
+    flamewm_api::diag_eprintln!("{line}");
     if let Some(session_log) = SESSION_LOG.get() {
         let mut file: &File = &session_log.file;
         let _ = writeln!(file, "{line}");
@@ -141,9 +143,10 @@ pub fn log_location() -> Option<(PathBuf, bool)> {
 }
 
 /// Connects to the X server and asks for every required extension, all inside one worker thread
-/// so the caller can enforce `X_PROBE_LIMIT`. Returns presence in `X_EXTENSIONS` order.
-fn probe_x_extensions() -> Result<Vec<bool>, String> {
-    let (connection, _) = x11rb::connect(None).map_err(|error| error.to_string())?;
+/// so the caller can enforce `X_PROBE_LIMIT`. The socket is published to `socket` before the
+/// handshake, so a timed-out probe can be woken. Returns presence in `X_EXTENSIONS` order.
+fn probe_x_extensions(socket: Arc<DeadlineSocket>) -> Result<Vec<bool>, String> {
+    let (connection, _) = connect_x_server(&socket)?;
     Ok(X_EXTENSIONS
         .iter()
         .map(|requirement| {
@@ -159,7 +162,7 @@ fn probe_x_extensions() -> Result<Vec<bool>, String> {
 /// One bounded attempt at the X handshake and the required extensions. A wedged attempt is left
 /// behind on its worker thread; the next attempt runs on a fresh one.
 fn probe_x_once() -> Result<Vec<bool>, String> {
-    match run_with_deadline(X_PROBE_LIMIT, probe_x_extensions) {
+    match run_with_socket_deadline(X_PROBE_LIMIT, probe_x_extensions) {
         Ok(result) => result,
         Err(error) => Err(format!(
             "X server did not answer within {}s ({error})",

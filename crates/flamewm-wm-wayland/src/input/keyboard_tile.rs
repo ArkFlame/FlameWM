@@ -124,6 +124,49 @@ impl State {
             self.apply_geometry(partner);
         }
     }
+
+    /// `TileWorkspace`: arranges the eligible windows of the current workspace on the focused
+    /// window's output with the workspace layout. Each window becomes a snapped placement whose
+    /// target is the nearest canonical one, with its exact tile kept on the model. Windows float
+    /// until this runs. Fewer than two eligible windows is a no-op.
+    pub(super) fn tile_workspace(&mut self) {
+        self.refresh_dock_struts();
+        let Some(focus) = self.focused else {
+            return;
+        };
+        let work = self.work_area_of(focus);
+        let work_api = flamewm_api::Rect::new(work.x, work.y, work.w, work.h);
+        // Topmost first, so the stacking order is the stack order; the focused window is the master.
+        let mut members: Vec<WindowId> = self
+            .model
+            .visible_top_first_iter()
+            .filter(|&id| {
+                self.model
+                    .get(id)
+                    .is_some_and(|w| matches!(w.mode, Mode::Normal | Mode::Snapped(_)))
+                    && self.work_area_of(id) == work
+            })
+            .collect();
+        if let Some(index) = members.iter().position(|&id| id == focus) {
+            members[..=index].rotate_right(1);
+        }
+        if members.len() < 2 {
+            return;
+        }
+        let tiles = flamewm_window_core::tiling::workspace_tiles(work_api, members.len());
+        for (id, tile) in members.into_iter().zip(tiles) {
+            let target = flamewm_window_core::tiling::nearest_snap_target(tile, work_api);
+            let Some((mode, rect, restore)) = self.model.get(id).map(|w| (w.mode, w.rect, w.restore))
+            else {
+                continue;
+            };
+            let client_min = self.client_size_limits(id).0;
+            let restore = floating_source(mode, rect, restore);
+            self.model
+                .snap_to_tile(id, target, tile, work, restore, client_min);
+            self.apply_geometry(id);
+        }
+    }
 }
 
 #[cfg(test)]

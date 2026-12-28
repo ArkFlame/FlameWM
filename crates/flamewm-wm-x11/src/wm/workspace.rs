@@ -16,6 +16,17 @@ fn net_wm_desktop_value(sticky: bool, workspace: usize) -> u32 {
 
 impl<C: Connection> Wm<'_, C> {
     pub(super) fn switch_workspace(&mut self, target: usize) -> Result<(), ReplyError> {
+        self.switch_workspace_focusing(target, None)
+    }
+
+    /// Switches to `target` and gives input to `focus` when that window is on the target desktop.
+    /// An activation passes its window here, so the desktop's remembered window never takes focus
+    /// first. Without a usable `focus`, the remembered window or the most recently used one does.
+    pub(super) fn switch_workspace_focusing(
+        &mut self,
+        target: usize,
+        focus: Option<Window>,
+    ) -> Result<(), ReplyError> {
         if target >= self.workspace_count || target == self.current_workspace {
             return Ok(());
         }
@@ -36,19 +47,23 @@ impl<C: Connection> Wm<'_, C> {
         let visibility_changed = visibility.as_ref().copied().unwrap_or(true);
         let previous_active = self.active;
         self.active = None;
+        let on_target = |w: &Window| {
+            self.clients
+                .get(w)
+                .is_some_and(|state| state.visible_on(target))
+        };
+        let requested = focus.filter(on_target);
         let restored = self
             .workspace_focus
             .get(target)
             .copied()
             .flatten()
-            .filter(|w| {
-                self.clients
-                    .get(w)
-                    .is_some_and(|state| state.visible_on(target))
-            });
-        // No remembered focus here (never focused, or its window was cleared): hand input to the
-        // most recently used visible window, as `unmanage` and `commit_minimize` do.
-        let target_focus = restored.or_else(|| self.next_focus_candidate(x11rb::NONE));
+            .filter(on_target);
+        // No requested or remembered focus (never focused, or its window was cleared): hand input
+        // to the most recently used visible window, as `unmanage` and `commit_minimize` do.
+        let target_focus = requested
+            .or(restored)
+            .or_else(|| self.next_focus_candidate(x11rb::NONE));
         // A failed focus step (e.g. a window whose DestroyNotify is still queued returns
         // BadWindow) must not skip the publish below: hold its result and report it last.
         let focus = match target_focus {

@@ -6,6 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{Scratch, make_tree};
 use crate::sevenz::{self, parse_listing};
-use crate::{ArchiveError, CancelToken, Kind, Progress, create, extract, list};
+use crate::{ArchiveError, CancelToken, Kind, Progress, Summary, create, extract, list};
 
 const LISTING: &str = "\
 7-Zip 26.00 (x64)
@@ -86,6 +87,92 @@ fn listing_parses_dirs_files_and_symlinks() {
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Stages `stage/item` (a file and a subfolder holding one file), records and moves it to
+/// `dest/item`, the way `stage_and_move` does. Returns the destination handle the rollback works
+/// from, the moved target's full path, and the recorded nodes, whose paths are relative to the
+/// destination.
+fn moved_item(root: &Path) -> (OwnedFd, PathBuf, Vec<sevenz::MovedNode>) {
+    let stage = root.join("stage");
+    fs::create_dir_all(stage.join("item/sub")).expect("stage");
+    fs::write(stage.join("item/a.txt"), b"ours").expect("a");
+    fs::write(stage.join("item/sub/b.txt"), b"ours too").expect("b");
+    let dest = root.join("dest");
+    fs::create_dir_all(&dest).expect("dest");
+    let target = dest.join("item");
+    let mut nodes = Vec::new();
+    let mut summary = Summary::default();
+    sevenz::record_tree(&stage.join("item"), Path::new("item"), &mut nodes, &mut summary)
+        .expect("record");
+    assert_eq!((summary.files, summary.dirs), (2, 2));
+    assert_eq!(summary.bytes, 4 + 8);
+    fs::rename(stage.join("item"), &target).expect("move");
+    let root_fd = crate::safe_path::open_dir(&dest).expect("open dest");
+    (root_fd, target, nodes)
+}
+
+#[test]
+fn rollback_removes_everything_a_clean_move_created() {
+    let dir = scratch("rollback-clean");
+    let (root, target, mut nodes) = moved_item(dir.path());
+    let mut made = Vec::new();
+    sevenz::rollback_moved(&root, &mut nodes, &mut made);
+    assert!(!target.exists(), "the moved tree is gone");
+    assert!(
+        target.parent().expect("dest").is_dir(),
+        "dest itself is not ours to remove"
+    );
+}
+
+#[test]
+fn rollback_keeps_files_another_writer_added_under_a_moved_directory() {
+    let dir = scratch("rollback-foreign");
+    let (root, target, mut nodes) = moved_item(dir.path());
+    // A concurrent writer fills the moved folder after the move.
+    fs::write(target.join("foreign.txt"), b"theirs").expect("foreign");
+    fs::create_dir(target.join("foreign_dir")).expect("foreign dir");
+    fs::write(target.join("foreign_dir/c.txt"), b"theirs").expect("c");
+    // It also replaces one of this run's files at the same path. Ours is moved aside rather than
+    // unlinked, so its inode stays allocated and the new file cannot reuse its number.
+    fs::rename(target.join("sub/b.txt"), dir.path().join("set-aside")).expect("move ours aside");
+    fs::write(target.join("sub/b.txt"), b"replaced").expect("replace");
+
+    let mut made = Vec::new();
+    sevenz::rollback_moved(&root, &mut nodes, &mut made);
+
+    assert!(
+        !target.join("a.txt").exists(),
+        "our untouched file is removed"
+    );
+    assert_eq!(
+        fs::read(target.join("foreign.txt")).expect("kept"),
+        b"theirs"
+    );
+    assert_eq!(
+        fs::read(target.join("foreign_dir/c.txt")).expect("kept"),
+        b"theirs"
+    );
+    assert_eq!(
+        fs::read(target.join("sub/b.txt")).expect("kept"),
+        b"replaced"
+    );
+    assert!(target.is_dir(), "a directory with foreign contents stays");
+}
+
+#[test]
+fn rollback_leaves_a_recorded_path_alone_when_its_identity_changed() {
+    let dir = scratch("rollback-swap");
+    let (root, target, mut nodes) = moved_item(dir.path());
+    // Another writer puts its own file at a recorded path. Ours is moved aside, not unlinked, so
+    // the new file cannot take over its inode number.
+    fs::rename(target.join("a.txt"), dir.path().join("set-aside")).expect("move ours aside");
+    fs::write(target.join("a.txt"), b"theirs").expect("their a.txt");
+
+    let mut made = Vec::new();
+    sevenz::rollback_moved(&root, &mut nodes, &mut made);
+
+    assert_eq!(fs::read(target.join("a.txt")).expect("kept"), b"theirs");
+}
 
 /// PID alone is not unique when test processes share TMPDIR or reuse PIDs. A fresh tag per
 /// fixture keeps each executable script's inode private, so no foreign writer can make `execve`

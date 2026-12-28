@@ -100,7 +100,11 @@ use crate::{
     },
 };
 use atomic_float::AtomicF64;
-use calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use calloop::{
+    generic::Generic,
+    timer::{TimeoutAction, Timer},
+    Interest, LoopHandle, Mode, PostAction, RegistrationToken,
+};
 use rustix::fs::OFlags;
 use std::{
     cmp::Reverse,
@@ -111,6 +115,7 @@ use std::{
         net::UnixStream,
     },
     sync::{atomic::Ordering, Arc},
+    time::Duration,
 };
 use tracing::{debug, debug_span, error, info, trace, warn};
 use wayland_server::Resource;
@@ -149,6 +154,8 @@ const INCR_CHUNK_SIZE: usize = 64 * 1024;
 /// Most bytes one Wayland-to-X paste may buffer for a requestor that reads slowly or never deletes the INCR
 /// property; past it the transfer is refused instead of growing compositor memory without bound.
 const MAX_OUTGOING_SELECTION_BYTES: usize = 64 * 1024 * 1024;
+/// How long a paste waits for the owner's TARGETS reply before its file descriptor is dropped.
+const PENDING_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[allow(missing_docs)]
 mod atoms {
@@ -399,6 +406,31 @@ pub trait XwmHandler {
     fn disconnected(&mut self, _xwm: XwmId) {}
 }
 
+/// X11 WM setup after every blocking reply, not yet tied to a compositor loop.
+///
+/// Built by [`X11Wm::prepare`], which may run on any thread, and consumed by [`X11Wm::attach`].
+/// Dropping it without attaching closes the X connection.
+#[derive(Debug)]
+pub struct PreparedX11Wm {
+    id: XwmId,
+    conn: Arc<RustConnection>,
+    screen: Screen,
+    atoms: Atoms,
+    xsettings: XSettings,
+    randr_primary: u32,
+    wm_window: X11Window,
+    xfixes_data: QueryExtensionReply,
+    clipboard: XWmSelection,
+    primary: XWmSelection,
+    span: tracing::Span,
+}
+
+// `prepare` hands the setup from a helper thread to the compositor loop, so this must hold.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<PreparedX11Wm>();
+};
+
 /// The runtime state of an reparenting XWayland window manager.
 #[derive(Debug)]
 pub struct X11Wm {
@@ -446,9 +478,26 @@ struct XWmSelection {
     owner: X11Window,
     mime_types: Vec<String>,
     timestamp: u32,
+    /// Mime-type targets of the current X11 owner, with their atoms. Read from the owner's TARGETS
+    /// reply at copy time, so a paste resolves its atom without an X11 round trip.
+    targets: Vec<(Atom, String)>,
+    /// Timestamp of the TARGETS request sent to the current owner; `None` when no reply is expected.
+    targets_request: Option<u32>,
+    /// Pastes that arrived before the TARGETS reply, in arrival order.
+    pending_sends: Vec<PendingSend>,
+    /// Source of `PendingSend::id`, so a timeout removes only its own entry.
+    next_pending_send_id: u64,
 
     incoming: Vec<IncomingTransfer>,
     outgoing: Vec<OutgoingTransfer>,
+}
+
+/// A paste whose X11 atom is not known until the owner's TARGETS reply arrives.
+#[derive(Debug)]
+struct PendingSend {
+    id: u64,
+    mime_type: String,
+    fd: OwnedFd,
 }
 
 struct IncomingTransfer {
@@ -663,9 +712,32 @@ impl XWmSelection {
             owner: window,
             mime_types: Vec::new(),
             timestamp: x11rb::CURRENT_TIME,
+            targets: Vec::new(),
+            targets_request: None,
+            pending_sends: Vec::new(),
+            next_pending_send_id: 0,
             incoming: Vec::new(),
             outgoing: Vec::new(),
         })
+    }
+
+    /// Drops everything cached about the previous owner: its targets, an unanswered TARGETS request, and the
+    /// pastes that were waiting for that request (their file descriptors close, so the readers see EOF).
+    fn forget_owner(&mut self) {
+        self.targets.clear();
+        self.targets_request = None;
+        self.pending_sends.clear();
+    }
+}
+
+/// Atom for `mime_type` on the owner's side, from its cached TARGETS list. `None` if the owner did not offer it.
+fn cached_target_atom(atoms: &Atoms, targets: &[(Atom, String)], mime_type: &str) -> Option<Atom> {
+    match mime_type {
+        "text/plain;charset=utf-8" => Some(atoms.UTF8_STRING),
+        "text/plain" => Some(atoms.TEXT),
+        x => targets
+            .iter()
+            .find_map(|(atom, name)| (name.as_str() == x).then_some(*atom)),
     }
 }
 
@@ -764,6 +836,15 @@ impl X11Wm {
         D: xwayland_shell::XWaylandShellHandler,
         D: 'static,
     {
+        let prepared = Self::prepare(connection).map_err(|error| -> Box<dyn std::error::Error> { error })?;
+        Self::attach(prepared, handle, client)
+    }
+
+    /// Runs every blocking X11 setup request and reply that `start_wm` needs, without a loop handle or a client.
+    ///
+    /// The result is `Send`, so the reply waits can run on a helper thread while the compositor loop keeps
+    /// dispatching Wayland. Pass the result to [`X11Wm::attach`] on the loop thread.
+    pub fn prepare(connection: UnixStream) -> Result<PreparedX11Wm, Box<dyn std::error::Error + Send + Sync>> {
         let id = XwmId(xwm_id::next());
         let span = debug_span!("xwayland_wm", id = id.0);
         let _guard = span.enter();
@@ -896,25 +977,69 @@ impl X11Wm {
         conn.flush()?;
 
         let conn = Arc::new(conn);
-        let source = X11Source::new(Arc::clone(&conn), win, atoms._SMITHAY_CLOSE_CONNECTION);
-
-        let client_data = client.get_data::<XWaylandClientData>().unwrap();
-        let client_scale = client_data.compositor_state.clone_client_scale();
-
-        // We need this for the commit hook.
-        client_data.user_data().insert_if_missing(|| id);
-
-        let _xfixes_data = conn
+        let xfixes_data = conn
             .query_extension(x11rb::protocol::xfixes::X11_EXTENSION_NAME.as_bytes())?
             .reply_unchecked()?
             .ok_or(ConnectionError::UnsupportedExtension)?;
-        if !_xfixes_data.present {
+        if !xfixes_data.present {
             return Err(ConnectionError::UnsupportedExtension.into());
         }
         conn.xfixes_query_version(1, 0)?.reply_unchecked()?; // we just need version 1 for clipboard monitoring
 
         let clipboard = XWmSelection::new(&conn, &screen, &atoms, atoms.CLIPBOARD)?;
         let primary = XWmSelection::new(&conn, &screen, &atoms, atoms.PRIMARY)?;
+
+        drop(_guard);
+        Ok(PreparedX11Wm {
+            id,
+            conn,
+            screen,
+            atoms,
+            xsettings,
+            randr_primary,
+            wm_window: win,
+            xfixes_data,
+            clipboard,
+            primary,
+            span,
+        })
+    }
+
+    /// Ties a [`PreparedX11Wm`] to the compositor loop and starts its X11 event source.
+    ///
+    /// Runs on the loop thread and sends no request that waits for a reply. Events that [`X11Wm::prepare`]
+    /// read while it waited stay queued in the connection; the event thread started by `X11Source` reads them first.
+    pub fn attach<D>(
+        prepared: PreparedX11Wm,
+        handle: LoopHandle<'static, D>,
+        client: wayland_server::Client,
+    ) -> Result<Self, Box<dyn std::error::Error>>
+    where
+        D: XwmHandler,
+        D: xwayland_shell::XWaylandShellHandler,
+        D: 'static,
+    {
+        let PreparedX11Wm {
+            id,
+            conn,
+            screen,
+            atoms,
+            xsettings,
+            randr_primary,
+            wm_window,
+            xfixes_data,
+            clipboard,
+            primary,
+            span,
+        } = prepared;
+        let _guard = span.enter();
+        let source = X11Source::new(Arc::clone(&conn), wm_window, atoms._SMITHAY_CLOSE_CONNECTION);
+
+        let client_data = client.get_data::<XWaylandClientData>().unwrap();
+        let client_scale = client_data.compositor_state.clone_client_scale();
+
+        // We need this for the commit hook.
+        client_data.user_data().insert_if_missing(|| id);
 
         drop(_guard);
         let wm = Self {
@@ -925,8 +1050,8 @@ impl X11Wm {
             atoms,
             xsettings,
             randr_primary,
-            wm_window: win,
-            _xfixes_data,
+            wm_window,
+            _xfixes_data: xfixes_data,
             clipboard,
             primary,
             unpaired_surfaces: Default::default(),
@@ -1181,6 +1306,8 @@ impl X11Wm {
 
         if let Some(mime_types) = mime_types {
             selection.mime_types = mime_types;
+            // We own the selection now: the cached targets of the previous X11 owner no longer apply.
+            selection.forget_owner();
             self.conn
                 .set_selection_owner(selection.window, selection.atom, x11rb::CURRENT_TIME)?;
         } else if selection.owner == selection.window {
@@ -1215,38 +1342,64 @@ impl X11Wm {
             "Send request from XWayland",
         );
 
-        let atom = match &*mime_type {
-            "text/plain;charset=utf-8" => self.atoms.UTF8_STRING,
-            "text/plain" => self.atoms.TEXT,
-            x => {
-                let prop = self
-                    .conn
-                    .get_property(true, selection.window, self.atoms.TARGETS, AtomEnum::ANY, 0, 4096)?
-                    .reply_unchecked()?
-                    .ok_or(SelectionError::UnableToDetermineAtom)?;
-                if prop.type_ != AtomEnum::ATOM.into() {
-                    return Err(SelectionError::UnableToDetermineAtom);
-                }
-                let values = prop.value32().ok_or(SelectionError::UnableToDetermineAtom)?;
-
-                let Some(atom) = values
-                    .filter_map(|atom| {
-                        let cookie = self.conn.get_atom_name(atom).ok()?;
-                        let reply = cookie.reply_unchecked().ok()?;
-                        std::str::from_utf8(&reply?.name)
-                            .ok()
-                            .map(|name| (atom, name.to_string()))
-                    })
-                    .find_map(|(atom, name)| if name == x { Some(atom) } else { None })
-                else {
-                    return Err(SelectionError::UnableToDetermineAtom);
+        let selection_type = selection.type_;
+        let atom = match cached_target_atom(&self.atoms, &selection.targets, &mime_type) {
+            Some(atom) => atom,
+            None if selection.targets_request.is_some() => {
+                // The owner's TARGETS reply is still in flight. Park the paste until the reply is accepted, or drop
+                // it after PENDING_SEND_TIMEOUT so the reader sees EOF rather than waiting on a silent owner.
+                let id = selection.next_pending_send_id;
+                selection.next_pending_send_id = id.wrapping_add(1);
+                selection.pending_sends.push(PendingSend { id, mime_type, fd });
+                let timer = loop_handle.insert_source(
+                    Timer::from_duration(PENDING_SEND_TIMEOUT),
+                    move |_, _, data| {
+                        // `xwm_state` may answer with a retired or a newer manager: only this one holds the paste.
+                        let xwm = data.xwm_state(xwm_id);
+                        if xwm.id() == xwm_id {
+                            let selection = match selection_type {
+                                SelectionTarget::Clipboard => &mut xwm.clipboard,
+                                SelectionTarget::Primary => &mut xwm.primary,
+                            };
+                            selection.pending_sends.retain(|pending| pending.id != id);
+                        }
+                        TimeoutAction::Drop
+                    },
+                );
+                return match timer {
+                    Ok(_) => Ok(()),
+                    Err(err) => {
+                        // No timer means no timeout: the paste must not wait for a reply that may never come.
+                        selection.pending_sends.retain(|pending| pending.id != id);
+                        Err(err.error.into())
+                    }
                 };
-
-                atom
             }
+            None => return Err(SelectionError::UnableToDetermineAtom),
         };
 
         debug!("Mime-type {:?} / Atom {:?}", mime_type, atom);
+
+        self.start_transfer(selection_type, atom, fd, loop_handle)
+    }
+
+    /// Starts the X11 transfer that delivers the owner's `atom` into `fd`. Shared by pastes that resolved their atom
+    /// at once and by pastes that waited for the owner's TARGETS reply.
+    fn start_transfer<D>(
+        &mut self,
+        selection_type: SelectionTarget,
+        atom: Atom,
+        fd: OwnedFd,
+        loop_handle: LoopHandle<'_, D>,
+    ) -> Result<(), SelectionError>
+    where
+        D: XwmHandler + 'static,
+    {
+        let xwm_id = self.id();
+        let selection = match selection_type {
+            SelectionTarget::Clipboard => &mut self.clipboard,
+            SelectionTarget::Primary => &mut self.primary,
+        };
 
         let incoming_window = self.conn.generate_id()?;
         self.conn.create_window(
@@ -1274,7 +1427,6 @@ impl X11Wm {
             warn!(?err, "Failed to restrict wl file descriptor");
         }
 
-        let selection_type = selection.type_;
         let loop_handle_clone = loop_handle.clone();
         let token = loop_handle
             .insert_source(
@@ -1327,6 +1479,36 @@ impl X11Wm {
 
         self.conn.flush()?;
         Ok(())
+    }
+
+    /// Starts the pastes that waited for the owner's TARGETS reply. A paste whose mime type the owner did not offer
+    /// is dropped, so its reader sees EOF.
+    fn flush_pending_sends<D>(&mut self, selection_type: SelectionTarget, loop_handle: &LoopHandle<'_, D>)
+    where
+        D: XwmHandler + 'static,
+    {
+        let atoms = &self.atoms;
+        let selection = match selection_type {
+            SelectionTarget::Clipboard => &mut self.clipboard,
+            SelectionTarget::Primary => &mut self.primary,
+        };
+        if selection.pending_sends.is_empty() {
+            return;
+        }
+
+        let mut ready = Vec::with_capacity(selection.pending_sends.len());
+        for pending in std::mem::take(&mut selection.pending_sends) {
+            match cached_target_atom(atoms, &selection.targets, &pending.mime_type) {
+                Some(atom) => ready.push((atom, pending)),
+                None => warn!(mime_type = %pending.mime_type, "Owner did not offer the pasted mime-type"),
+            }
+        }
+
+        for (atom, pending) in ready {
+            if let Err(err) = self.start_transfer(selection_type, atom, pending.fd, loop_handle.clone()) {
+                warn!(?err, "Failed to start a paste that waited for TARGETS");
+            }
+        }
     }
 
     /// Updates XSETTINGS with the newly provided name/value-pairs.
@@ -1479,11 +1661,15 @@ where
             }
 
             let geo = conn.get_geometry(n.window)?.reply()?;
+            // Same conversion as `ConfigureNotify` below. The scale is fractional at 125%, so an
+            // integer cast here would keep the X pixels and the window would start 25% too large.
             let geometry = Rectangle::<i32, Client>::new(
                 (geo.x as i32, geo.y as i32).into(),
                 (geo.width as i32, geo.height as i32).into(),
             )
-            .to_logical(xwm.client_scale.load(Ordering::Acquire) as i32);
+            .to_f64()
+            .to_logical(xwm.client_scale.load(Ordering::Acquire))
+            .to_i32_round();
 
             let surface = X11Surface::new(
                 Some(xwm),
@@ -1753,11 +1939,16 @@ where
                     )?;
                     {
                         let mut state = surface.state.lock().unwrap();
+                        // The stored origin is logical; the X root wants native pixels.
+                        let native_loc = state
+                            .geometry
+                            .loc
+                            .to_client_precise_round::<f64, i32>(xwm.client_scale.load(Ordering::Acquire));
                         conn.reparent_window(
                             n.window,
                             xwm.screen.root,
-                            state.geometry.loc.x as i16,
-                            state.geometry.loc.y as i16,
+                            native_loc.x as i16,
+                            native_loc.y as i16,
                         )?;
                         if let Some(frame) = state.mapped_onto.take() {
                             conn.destroy_window(frame)?;
@@ -1825,7 +2016,17 @@ where
                 _ => return Ok(()),
             };
 
+            // A new owner (or none) makes the cached targets, an in-flight TARGETS reply and the pastes parked
+            // for them stale: those pastes close, so their readers see EOF. The same owner announcing again (a new
+            // timestamp) keeps its parked pastes; the reply to the request sent below starts them.
+            let owner_changed = selection.owner != n.owner;
             selection.owner = n.owner;
+            if owner_changed || n.owner == x11rb::NONE || selection.owner == selection.window {
+                selection.forget_owner();
+            } else {
+                selection.targets.clear();
+                selection.targets_request = None;
+            }
             if selection.owner == selection.window {
                 selection.timestamp = n.timestamp;
                 return Ok(());
@@ -1847,6 +2048,8 @@ where
                 xwm.atoms._WL_SELECTION,
                 n.timestamp,
             )?;
+            // Recorded only once the request is out, so a failed request leaves no reply to wait for.
+            selection.targets_request = Some(n.timestamp);
         }
         Event::SelectionNotify(n) => {
             let selection = match n.selection {
@@ -1857,6 +2060,16 @@ where
 
             match n.target {
                 x if x == xwm.atoms.TARGETS => {
+                    // Only the reply to our request is accepted: its time matches, or it is CurrentTime from an
+                    // owner that does not echo the request time. The request is consumed whatever the reply holds,
+                    // so a malformed reply cannot leave later pastes parked behind it.
+                    let accepted = selection
+                        .targets_request
+                        .is_some_and(|time| n.time == time || n.time == x11rb::CURRENT_TIME);
+                    if accepted {
+                        selection.targets_request = None;
+                    }
+                    let selection_type = selection.type_;
                     if let Some(prop) = conn
                         .get_property(
                             true,
@@ -1870,51 +2083,60 @@ where
                     {
                         if prop.type_ == AtomEnum::ATOM.into() {
                             if let Some(values) = prop.value32() {
-                                let mime_types = values
-                                    .filter_map(|val| {
-                                        match val {
-                                            val if val == xwm.atoms.UTF8_STRING => {
-                                                Some(Ok(String::from("text/plain;charset=utf-8")))
-                                            }
-                                            val if val == xwm.atoms.TEXT => {
-                                                Some(Ok(String::from("text/plain")))
-                                            }
-                                            val if val == xwm.atoms.TARGETS || val == xwm.atoms.TIMESTAMP => {
-                                                None
-                                            }
-                                            val => {
-                                                let cookie = match conn.get_atom_name(val) {
-                                                    Ok(cookie) => cookie,
-                                                    Err(err) => return Some(Err(err)),
-                                                };
-                                                let reply = match cookie.reply_unchecked() {
-                                                    Ok(reply) => reply,
-                                                    Err(err) => return Some(Err(err)),
-                                                };
-                                                if let Some(reply) = reply {
-                                                    if let Ok(name) = std::str::from_utf8(&reply.name) {
-                                                        if name.contains('/') {
-                                                            // hopefully a mime-type
-                                                            Some(Ok(String::from(name)))
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
+                                let values: Vec<Atom> = values.collect();
+                                // Queue every name lookup before reading any reply: one round trip, not one each.
+                                let names = values
+                                    .iter()
+                                    .map(|&val| {
+                                        if val == xwm.atoms.TARGETS
+                                            || val == xwm.atoms.TIMESTAMP
+                                            || val == xwm.atoms.UTF8_STRING
+                                            || val == xwm.atoms.TEXT
+                                        {
+                                            Ok(None)
+                                        } else {
+                                            conn.get_atom_name(val).map(Some)
+                                        }
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?;
+
+                                let mut mime_types = Vec::with_capacity(values.len());
+                                let mut targets = Vec::new();
+                                for (val, cookie) in values.into_iter().zip(names) {
+                                    if val == xwm.atoms.UTF8_STRING {
+                                        mime_types.push(String::from("text/plain;charset=utf-8"));
+                                    } else if val == xwm.atoms.TEXT {
+                                        mime_types.push(String::from("text/plain"));
+                                    } else if let Some(cookie) = cookie {
+                                        if let Some(reply) = cookie.reply_unchecked()? {
+                                            if let Ok(name) = std::str::from_utf8(&reply.name) {
+                                                if name.contains('/') {
+                                                    // hopefully a mime-type
+                                                    mime_types.push(String::from(name));
+                                                    targets.push((val, String::from(name)));
                                                 }
                                             }
                                         }
-                                    })
-                                    .collect::<Result<Vec<String>, _>>()?;
+                                    }
+                                }
 
-                                let selection = selection.type_;
+                                // A late or duplicate reply must not overwrite the atoms of the current owner.
+                                if accepted {
+                                    selection.targets = targets;
+                                }
+
                                 drop(_guard);
-                                state.new_selection(xwm_id, selection, mime_types);
+                                state.new_selection(xwm_id, selection_type, mime_types);
+                                if accepted {
+                                    state.xwm_state(xwm_id).flush_pending_sends(selection_type, loop_handle);
+                                }
+                                return Ok(());
                             }
                         }
+                    }
+                    // No usable target list: the pastes parked for it can never resolve, so readers see EOF now.
+                    if accepted {
+                        selection.pending_sends.clear();
                     }
                 }
                 x if x == AtomEnum::NONE.into() => {

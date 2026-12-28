@@ -27,6 +27,30 @@ fn housekeeping_due(last: Instant, now: Instant) -> bool {
     now.saturating_duration_since(last) >= HOUSEKEEPING
 }
 
+/// Attempts per root-size change. They run back to back inside the turn that saw the change, so a
+/// failed resize never waits for a later reactor wake and never holds the unlock.
+const ROOT_GEOMETRY_ATTEMPTS: u32 = 3;
+
+/// One failed root resize is logged at most once a minute: a pending resize is retried on every turn.
+static ROOT_GEOMETRY_LOG: flamewm_api::diag::Throttle =
+    flamewm_api::diag::Throttle::new(Duration::from_secs(60));
+
+/// Runs `attempt` until it succeeds, at most `attempts` times (and at least once). Returns the
+/// last error when every attempt fails.
+fn bounded_attempts(
+    attempts: u32,
+    mut attempt: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut last = attempt();
+    for _ in 1..attempts {
+        if last.is_ok() {
+            break;
+        }
+        last = attempt();
+    }
+    last
+}
+
 impl LockLoop {
     /// One loop turn: wake the screen on input (consuming it), apply keys, clicks,
     /// PAM and power results, animate the screensaver, keep the grabs and stacking,
@@ -59,12 +83,24 @@ impl LockLoop {
         self.state.tick(now);
         let handles_before: Vec<_> = self.surfaces.iter().map(|surface| surface.handle).collect();
 
-        if let Some((width, height)) = self.pending_root_geometry
-            && self.refresh_root_geometry(runtime, width, height)
-        {
-            self.pending_root_geometry = None;
+        if let Some((width, height)) = self.pending_root_geometry.take() {
+            // Resolved inside this turn, so the authentication outcome below is not held back. A resize
+            // that still fails after its bounded attempts stays pending: the next turn (the safety timer
+            // or the next wake) retries it, so the lock coverage catches up with the root.
+            if let Err(error) = bounded_attempts(ROOT_GEOMETRY_ATTEMPTS, || {
+                self.refresh_root_geometry(runtime, width, height)
+            }) {
+                self.pending_root_geometry = Some((width, height));
+                if ROOT_GEOMETRY_LOG.admit(now).is_some() {
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-lock: root {width}x{height} not applied after {attempts} attempts, retrying: {error}",
+                        attempts = ROOT_GEOMETRY_ATTEMPTS
+                    );
+                }
+            }
         }
         self.apply_control_signals();
+        // Monitor reprojection waits for the root resize, as the root is the coverage the monitors sit on.
         if self.pending_root_geometry.is_none()
             && let Some(snapshot) = self.pending_display_snapshot.take()
         {
@@ -96,6 +132,8 @@ impl LockLoop {
         }
         let activity =
             self.input_activity.replace(false) || moved || batch.presses > 0 || !clicks.is_empty();
+        // Read before the wake: a dark panel lets typing through to the password below.
+        let dark_before = self.saver.phase() == Phase::DisplayOff;
         let consumed = if activity {
             self.wake(runtime)
         } else {
@@ -118,6 +156,21 @@ impl LockLoop {
                     self.power_event(event);
                 }
             }
+        } else if dark_before
+            && batch
+                .keys
+                .iter()
+                .any(|&key| input::reaches_password_after_wake(key))
+        {
+            // The wake from a dark panel consumes the pointer and the wake itself. Typing after it
+            // belongs to the password. A power strip left open is closed first, so a blind Enter
+            // cannot confirm an action that was set up before the panel went dark.
+            self.power_event(PowerEvent::Cancel);
+            for &key in &batch.keys {
+                if input::reaches_password_after_wake(key) {
+                    self.key(key, now);
+                }
+            }
         }
         wipe_keys(&mut batch.keys);
         while let Ok((attempt, outcome)) = self.outcome_rx.try_recv() {
@@ -128,19 +181,12 @@ impl LockLoop {
                 continue;
             }
             if self.state.finish(outcome, now) {
-                if self.pending_root_geometry.is_some() {
-                    self.pending_auth_success = true;
-                } else {
-                    self.unlocked = true;
-                }
+                self.unlocked = true;
             }
         }
         // Every path below (including the unlock return) must leave the reactor deadline consistent
         // with the authentication state, or a past-due deadline would keep waking the loop.
         self.arm_auth_deadline();
-        if self.pending_root_geometry.is_none() && self.pending_auth_success {
-            self.unlocked = true;
-        }
         if self.unlocked {
             // Probe retirement is owned by the lock entry (`run::run`), which already
             // reset the cache in this process. The lock never reads a session probe, so
@@ -153,7 +199,7 @@ impl LockLoop {
             if std::mem::take(&mut self.display_on_pending)
                 && !self.session.borrow_mut().set_display_power(true)
             {
-                eprintln!("flamewm-lock: unlocked; display power on refused");
+                flamewm_api::diag_eprintln!("flamewm-lock: unlocked; display power on refused");
             }
             self.set_display_retry_deadline(None);
             // The password was accepted: a teardown failure must not make `run()` fail, because a
@@ -196,8 +242,6 @@ impl LockLoop {
         Ok(())
     }
 
-    /// Cheap, side-effect-free state that must be handled on the next full turn. A refused DPMS-on
-    /// counts only once its retry is due; until then the reactor deadline wakes the loop.
     /// Points the reactor's still-checking wake at the running attempt's threshold, or clears it when
     /// no attempt is waiting. Once the threshold has been applied the deadline is `None`, so it never
     /// stays past due.
@@ -207,6 +251,8 @@ impl LockLoop {
         }
     }
 
+    /// Cheap, side-effect-free state that must be handled on the next full turn. A refused DPMS-on
+    /// counts only once its retry is due; until then the reactor deadline wakes the loop.
     fn pending_work(&self, now: Instant) -> bool {
         let keys = self.keys.borrow();
         let clicks = self.clicks.borrow();
@@ -219,7 +265,6 @@ impl LockLoop {
             || self.pending_root_geometry.is_some()
             || self.pending_display_snapshot.is_some()
             || !self.visibility_inbox.borrow().is_empty()
-            || self.pending_auth_success
             || self.background_stale
             || (self.display_on_pending
                 && super::idle::display_retry_due(self.display_retry_last, now))
@@ -303,5 +348,42 @@ mod tests {
             "the safety net must not be lengthened"
         );
         assert!(SAFETY_NET >= HOUSEKEEPING);
+    }
+
+    #[test]
+    fn failing_root_geometry_is_attempted_a_bounded_number_of_times() {
+        let mut calls = 0;
+        let result = bounded_attempts(ROOT_GEOMETRY_ATTEMPTS, || {
+            calls += 1;
+            Err(format!("failure {calls}"))
+        });
+        assert_eq!(calls, ROOT_GEOMETRY_ATTEMPTS);
+        assert_eq!(result, Err(format!("failure {ROOT_GEOMETRY_ATTEMPTS}")));
+    }
+
+    #[test]
+    fn root_geometry_attempts_stop_at_the_first_success() {
+        let mut calls = 0;
+        let result = bounded_attempts(ROOT_GEOMETRY_ATTEMPTS, || {
+            calls += 1;
+            if calls < 2 {
+                Err("busy".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn zero_attempts_still_try_once() {
+        let mut calls = 0;
+        let result = bounded_attempts(0, || {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, 1);
     }
 }

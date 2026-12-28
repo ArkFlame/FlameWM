@@ -11,9 +11,10 @@ pub(super) struct FocusDelivery {
 }
 
 /// `input` is the `WM_HINTS` input flag: `None` when absent or unreadable. An explicit value
-/// decides: Input=False (the No Input model) never gets a WM `SetInputFocus`, and a client that
-/// listens for `WM_TAKE_FOCUS` gets the protocol message instead; it focuses itself. An absent
-/// flag keeps the legacy default: the WM focuses unless the client listens for `WM_TAKE_FOCUS`.
+/// decides `SetInputFocus`: Input=False (the No Input model) never gets one. `WM_TAKE_FOCUS` is
+/// separate: a client that listens for it is sent the message whatever its input flag, so with
+/// Input=True it gets both `SetInputFocus` and the message. An absent flag keeps the legacy
+/// default: the WM focuses unless the client listens for `WM_TAKE_FOCUS`.
 pub(super) fn focus_delivery(input: Option<bool>, has_take_focus: bool) -> FocusDelivery {
     FocusDelivery {
         set_input_focus: input.unwrap_or(!has_take_focus),

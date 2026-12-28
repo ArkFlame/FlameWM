@@ -460,24 +460,76 @@ fn screencopy_vetoes_output<'a>(
         .any(|target| target.is_none_or(|name| name == output))
 }
 
-/// Physical tolerance for the 1:1 test. The stretch is a float ratio, so exact equality is too strict.
+/// Physical tolerance for the 1:1 test. Sizes are float products (`logical * scale`), so exact equality
+/// is too strict; 1e-6 px is far below one physical pixel.
 const PHYSICAL_ONE_TO_ONE_EPSILON: f64 = 1e-6;
 
-/// Whether the fullscreen buffer maps 1:1 onto the output's physical pixels, so the primary plane can
-/// scan it out without a resample. With a fit the buffer is drawn at `stretch` logical units per client
-/// pixel, which is `stretch * output_scale` physical: 1.0 exactly when buffer and mode have the same
-/// size. A 1920x1080 game on a 1536x864 logical output at 125% has stretch 0.8, and 0.8 * 1.25 = 1.0.
-/// Without a fit the client fills the output in logical units, which is 1:1 only at scale 1. A
-/// letterboxed fit has bars, so it never covers the output.
-fn physical_one_to_one(fit: Option<crate::presentation::FullscreenFit>, output_scale: f64) -> bool {
-    match fit {
-        None => output_scale == 1.0,
-        Some(fit) => {
-            !fit.letterboxed
-                && (fit.stretch.0 * output_scale - 1.0).abs() < PHYSICAL_ONE_TO_ONE_EPSILON
-                && (fit.stretch.1 * output_scale - 1.0).abs() < PHYSICAL_ONE_TO_ONE_EPSILON
-        }
-    }
+/// Whether the committed buffer maps 1:1 onto the output's physical pixels, so the primary plane can
+/// scan it out with no resample. `buffer` is the whole committed buffer in pixels (`scanout_one_to_one`),
+/// `drawn` the logical size the surface is drawn at (the fit rect when fitted, else its own drawn size),
+/// `mode` the output's current mode. The drawn size times the output scale must equal both the buffer and
+/// the mode. A 1920x1080 buffer drawn at 1536x864 logical on a 125% output is exact; a 1280x720 buffer
+/// drawn at the same size is resampled, and so is a buffer stretched up with a viewport. A drawn size
+/// that leaves part of the mode uncovered (bars, a smaller surface) fails the mode test.
+fn physical_one_to_one(
+    buffer: (f64, f64),
+    drawn: (f64, f64),
+    output_scale: f64,
+    mode: (i32, i32),
+) -> bool {
+    let physical = (drawn.0 * output_scale, drawn.1 * output_scale);
+    let same = |a: f64, b: f64| (a - b).abs() < PHYSICAL_ONE_TO_ONE_EPSILON;
+    same(buffer.0, physical.0)
+        && same(buffer.1, physical.1)
+        && same(physical.0, f64::from(mode.0))
+        && same(physical.1, f64::from(mode.1))
+}
+
+/// The 1:1 pre-check for the window `id` on `output`, read from the committed surface and not from the
+/// fit alone. The buffer is the whole committed buffer in its drawn orientation: a `wp_viewport` source
+/// crop or a non-`Normal` buffer transform fails (the plane path can neither crop nor rotate here). The
+/// drawn size is the fit rect when the window is fitted, else the surface's own drawn size. `false`
+/// whenever a fact is missing (no surface, no mode, no buffer).
+fn scanout_one_to_one(
+    state: &State,
+    id: Option<crate::model::WindowId>,
+    output: &Output,
+) -> bool {
+    let Some(id) = id else {
+        return false;
+    };
+    let Some(surface) = state.window_wl_surface(id) else {
+        return false;
+    };
+    let Some(mode) = output.current_mode() else {
+        return false;
+    };
+    let whole_buffer = with_renderer_surface_state(&surface, |renderer| {
+        let logical = renderer.buffer_size()?;
+        let whole = smithay::utils::Rectangle::from_size(logical.to_f64());
+        let uncropped = renderer.view()?.src == whole;
+        (uncropped && renderer.buffer_transform() == Transform::Normal).then(|| {
+            let scale = f64::from(renderer.buffer_scale());
+            (f64::from(logical.w) * scale, f64::from(logical.h) * scale)
+        })
+    })
+    .flatten();
+    let Some(buffer) = whole_buffer else {
+        return false;
+    };
+    let drawn = match state.window_fit(id) {
+        Some(fit) => (fit.rect.size.w, fit.rect.size.h),
+        None => match crate::render::drawn_surface_size(&surface) {
+            Some((w, h)) => (f64::from(w), f64::from(h)),
+            None => return false,
+        },
+    };
+    physical_one_to_one(
+        buffer,
+        drawn,
+        output.current_scale().fractional_scale(),
+        (mode.size.w, mode.size.h),
+    )
 }
 
 /// Reasons a fullscreen buffer cannot be scanned out directly, in the same order as jay's
@@ -1119,7 +1171,9 @@ fn scanout_candidate(
                 _ => return false,
             };
             // A Top layer under an exact-output requested fullscreen window is held back beneath
-            // it by the scene (scene.rs 3b): it is not drawn above the game, so it cannot veto.
+            // it by the scene (scene.rs 3b): it is not drawn above the game, so it cannot veto. An
+            // inactive game does not hold it back; that layer is then above the game, which makes the
+            // frame occluded (`unoccluded`, checked first in `scanout_eligible`), so it still falls back.
             if scanout_hidden_layer::hidden_by_fullscreen(
                 tier,
                 top.as_ref().map(|top| {
@@ -1217,10 +1271,7 @@ fn scanout_candidate(
                 && !state.window_fit(top.id).is_some_and(|fit| fit.letterboxed)
         }),
         same_transform: output.current_transform() == Transform::Normal,
-        physical_one_to_one: physical_one_to_one(
-            top.as_ref().and_then(|top| state.window_fit(top.id)),
-            output.current_scale().fractional_scale(),
-        ),
+        physical_one_to_one: scanout_one_to_one(state, top.as_ref().map(|top| top.id), output),
         // Every item above the candidate in this output's own paint order vetoes scanout:
         // Overlay layers, unmanaged menus/tooltips and popup trees are all included.
         unoccluded: top.as_ref().is_some_and(|top| !top.occluded),
@@ -1668,8 +1719,14 @@ struct OutputSurface {
     /// Flips in flight, oldest first, each with the generation that queued it and when. Empty while no
     /// flip is outstanding; the steady-state watchdog measures the oldest one's stall.
     flips: FlipFifo,
-    /// The armed watchdog timer for the flip in flight. Removed by its vblank, taken by its firing.
+    /// The one persistent pageflip watchdog source of this output. It is not inserted or removed per flip:
+    /// it stays registered and re-checks its deadline when it fires. Removed only by a surface cancel or
+    /// reset, or when it judges a stall.
     stall_token: Option<RegistrationToken>,
+    /// When the watchdog next judges the oldest flip in flight. Set by the first flip after idle, moved
+    /// forward by the source when the oldest flip is still inside its window. `None` once the source has
+    /// found nothing in flight, and on every cancel, reset and stall judgement.
+    stall_deadline: Option<Instant>,
     /// Device resets spent on the current stall run; a presented flip starts the count again.
     recoveries: u32,
     /// Cached connector VRR capability. `None` until the first successful query; a failed query is
@@ -1691,6 +1748,8 @@ struct OutputSurface {
     blue_light: gamma::BlueLightLut,
     /// This paint's blue-light path is the hardware table, so the veil is not the tint here.
     blue_light_lut: bool,
+    /// A wlr-gamma-control ramp is in this CRTC table. Cleared on resume and rebuild, so it is rewritten.
+    external_applied: bool,
     /// Held scanout decision: a menu or notification over a fullscreen game does not drop the fast
     /// path or VRR for the frames it covers.
     scanout_hold: ScanoutHysteresis,
@@ -2031,10 +2090,15 @@ fn scene_layout_snapshot(state: &State) -> Vec<(String, crate::model::Rect)> {
 /// that window's client run would leave the sampler stale. A backdrop captures the scene BENEATH
 /// its site (`refresh_dock_backdrops` walks `scene_order[site.index + 1..]`), so the changed
 /// window's own sampler, and every sampler below it, stay pixel-identical. Only samplers above it
-/// matter: window backdrops of windows higher in the bottom-to-top stack, and Dock tiles. (Popup
-/// and titlebar tiles sample only the desktop capture, never a window, so they are irrelevant.)
+/// matter: window and titlebar backdrops of windows higher in the bottom-to-top stack, and Dock tiles.
+/// (Popup tiles sample the desktop capture, handled below.)
 /// Each sampler carries its owner, so the verdict is per exact sampler instead of per overlapping
 /// window above; a sampler without an owner stays conservative.
+///
+/// Popup tiles sample the desktop capture, which holds every managed window, so a window beneath a
+/// tile is a real reader. Each tile is recorded as a sampler and checked by its element index here, so
+/// a patch inside its rect (padded by the blur reach, see `render::sampler_rect`) refuses. Titlebar
+/// tiles blur the scene beneath their window, so they are gated as window samplers.
 fn backdrop_above_blocks(
     state: &State,
     scene: &SceneCache,
@@ -2064,8 +2128,12 @@ fn backdrop_above_blocks(
     for sampler in &scene.samplers {
         let above = match sampler.owner {
             // A window's own backdrop captures the scene beneath it, never its own client.
-            render::SamplerOwner::Window(id) if id == window => false,
-            render::SamplerOwner::Window(id) => {
+            render::SamplerOwner::Window(id) | render::SamplerOwner::Titlebar(id)
+                if id == window =>
+            {
+                false
+            }
+            render::SamplerOwner::Window(id) | render::SamplerOwner::Titlebar(id) => {
                 match managed.iter().position(|m| m.id == id) {
                     Some(index) => {
                         let managed = &managed[index];
@@ -2085,26 +2153,47 @@ fn backdrop_above_blocks(
             // is ambiguous and stays conservative).
             render::SamplerOwner::Dock(index) => {
                 state.unmanaged.get(index).is_none_or(|entry| !entry.below)
-                    && crate::scene::fullscreen_cover_on(state, &state.output).is_none()
+                    && crate::scene::walk_active_cover_on(state, &state.output).is_none()
             }
+            // A popup tile is painted above the managed stack unless it is a `below` surface, which sits under
+            // every window. Painted order is still checked by the element index in `sampler_reaches`, so a
+            // window stacked above the popup never reaches its tile. A missing entry stays conservative.
+            render::SamplerOwner::Popup(index) => {
+                state.unmanaged.get(index).is_none_or(|entry| !entry.below)
+            }
+            // A native popup is never `below`, so it may be stacked above the changed window. Whether its
+            // tile reaches the changed pixels is decided by the element index in `sampler_reaches`, as for an
+            // X11 popup tile.
+            render::SamplerOwner::NativePopup => true,
             // No identity and no element index: refuse conservatively.
             render::SamplerOwner::Unknown => true,
         };
         if !above {
             continue;
         }
-        // Painted behind the changed window's client: it read none of the changed pixels. Sampler
-        // element indices are cursor-relative like the runs, so both are absolutized the same way.
-        if let (Some(element), Some(run)) = (sampler.element, changed_run.as_ref())
-            && element.saturating_add(scene.cursor_len) > run.end
-        {
-            continue;
-        }
-        if sampler.rect.overlaps(changed) {
+        if sampler_reaches(sampler, scene.cursor_len, changed_run.as_ref(), changed) {
             return true;
         }
     }
     false
+}
+
+/// Whether one sampler reads the `changed` pixels, given that its owner is stacked above the changed window.
+/// Painted behind the changed window's client run it read none of them. Sampler element indices are
+/// cursor-relative like the runs, so `changed_run` is already absolute and the comparison adds the cursor
+/// length. Split out of `backdrop_above_blocks` so the walk-order rule is testable without a `State`.
+fn sampler_reaches(
+    sampler: &render::SceneSampler,
+    cursor_len: usize,
+    changed_run: Option<&std::ops::Range<usize>>,
+    changed: smithay::utils::Rectangle<i32, Physical>,
+) -> bool {
+    if let (Some(element), Some(run)) = (sampler.element, changed_run)
+        && element.saturating_add(cursor_len) > run.end
+    {
+        return false;
+    }
+    sampler.rect.overlaps(changed)
 }
 
 pub struct Drm {
@@ -2273,6 +2362,7 @@ fn cancel_surface_timers(handle: &LoopHandle<'static, State>, out: &mut OutputSu
     // timer insert fails. Without this, a flag spent on the dropped surfaces' debt survives the
     // rebuild and suppresses the one fallback the new debt is owed.
     RETRY_IDLE_FALLBACK_PASSES.set(0);
+    out.stall_deadline = None;
     if let Some(token) = out.stall_token.take() {
         handle.remove(token);
     }
@@ -2693,23 +2783,34 @@ fn arm_fence_repaint(
     }
 }
 
-/// Arms the bounded pageflip watchdog for one in-flight flip. Shared by the paint pass and the
-/// vblank that found no submission, so an unsubmitted vblank re-arms only this bounded timer.
+/// Arms the bounded pageflip watchdog for the flips in flight. Shared by the paint pass and the vblank
+/// that found no submission. One persistent source per output: a flip sets the deadline only when none is
+/// pending, and inserts a source only when none is registered. Flips never insert or remove it, so the
+/// steady state costs no timer work per frame.
 fn arm_stall_watchdog(
     handle: &LoopHandle<'static, State>,
     out: &mut OutputSurface,
     drm: &Rc<RefCell<Drm>>,
 ) {
-    if out.flips.is_empty() || out.stall_token.is_some() {
+    let Some(oldest) = out.flips.oldest() else {
+        return;
+    };
+    // The source checks the oldest flip, so this deadline is never later than that flip's window. A
+    // deadline left by an earlier flip is earlier still, and the source moves it when it fires.
+    let due = oldest.queued_at + PAGEFLIP_STALL_WINDOW;
+    let deadline = *out.stall_deadline.get_or_insert(due);
+    if out.stall_token.is_some() {
         return;
     }
     let crtc = u32::from(out.crtc);
     let generation = out.generation;
     let again = Rc::clone(drm);
-    match handle.insert_source(
-        Timer::from_duration(PAGEFLIP_STALL_WINDOW),
-        move |_, (), state| on_pageflip_stall(state, &again, crtc, generation),
-    ) {
+    let delay = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    match handle.insert_source(Timer::from_duration(delay), move |_, (), state| {
+        on_pageflip_stall(state, &again, crtc, generation)
+    }) {
         Ok(token) => out.stall_token = Some(token),
         Err(error) => flamewm_api::diag_eprintln!(
             "flamewm-wayland: pageflip watchdog could not be armed: {error}"
@@ -2865,7 +2966,8 @@ impl Drm {
         out.frames.park(&mut out.flips);
         out.frames.wake(&mut out.flips);
         out.flips.clear();
-        // The flip the watchdog guarded is gone: remove its timer so a later flip can arm its own.
+        // The flip the watchdog guarded is gone: remove its source so a later flip can arm its own.
+        out.stall_deadline = None;
         if let Some(token) = out.stall_token.take() {
             self.handle.remove(token);
         }
@@ -2910,13 +3012,15 @@ impl Drm {
         Ok(())
     }
 
-    /// Returns every CRTC with a night-light or brightness table to the identity ramp.
+    /// Returns every CRTC with a night-light, brightness or client gamma table to the identity ramp.
     pub(super) fn reset_blue_light(&mut self) {
         for surface in &self.surfaces {
-            if surface
-                .blue_light
-                .applied
-                .is_some_and(|intensity| intensity > 0 || surface.blue_light.gain < 100)
+            let carries_tint = surface.external_applied
+                || surface
+                    .blue_light
+                    .applied
+                    .is_some_and(|intensity| intensity > 0 || surface.blue_light.gain < 100);
+            if carries_tint
                 && let Err(step) =
                     outputs::gamma_commit(&self.device, surface.crtc, surface.gamma, None)
             {
@@ -3091,18 +3195,24 @@ impl Drm {
                 .any(|surface| &surface.output == output)
         });
         veil_changed |= previous_count != state.blue_light_lut_outputs.len();
+        // wlr-gamma-control ramps settle first: a held output's table is its client's, so the built-in
+        // pass below leaves it alone.
+        outputs::settle_external_ramps(&self.device, &mut self.surfaces, state);
         for out in &mut self.surfaces {
             // A failed write stays failed until a rescan or resume resets the state: clearing it
             // here retried on every paint and flooded the CRTC with commits (EBUSY stalls).
             let gain = state.output_brightness.gamma_gain(&out.output.name());
-            out.blue_light_lut = outputs::sync_blue_light(
-                &self.device,
-                out.crtc,
-                out.gamma,
-                &mut out.blue_light,
-                state.blue_light_intensity,
-                gain,
-            ) == gamma::BlueLightPath::Lut;
+            // A held output has no warmth veil: its client's ramp is the tint, and it is in the table.
+            let held = state.gamma.holds_output(&out.output.name());
+            out.blue_light_lut = held
+                || outputs::sync_blue_light(
+                    &self.device,
+                    out.crtc,
+                    out.gamma,
+                    &mut out.blue_light,
+                    state.blue_light_intensity,
+                    gain,
+                ) == gamma::BlueLightPath::Lut;
             let index = state
                 .blue_light_lut_outputs
                 .iter()
@@ -3118,10 +3228,11 @@ impl Drm {
                 }
                 _ => {}
             }
-            // An output whose table does not carry its gain gets the overlay dim instead.
+            // An output whose table does not carry its gain gets the overlay dim instead. A client's
+            // ramp replaces the built-in curve, so it never carries the brightness gain either.
             state
                 .output_brightness
-                .record_lut(&out.output.name(), out.blue_light_lut);
+                .record_lut(&out.output.name(), out.blue_light_lut && !held);
         }
         if veil_changed {
             // Invalidate cached scenes when an output changes between LUT and veil.
@@ -3945,8 +4056,8 @@ impl Drm {
             outputs::commit_power(self, state, Some(queued_this_pass.as_slice()));
         }
 
-        // Steady-state pageflip watchdog: each flip queued after the first presented frame gets one stall
-        // timer. Before that the first-frame deadline is the bound, so nothing is armed here.
+        // Steady-state pageflip watchdog: each output keeps one persistent stall source once a flip is in
+        // flight after the first presented frame. Before that the first-frame deadline is the bound.
         if self.first_frame.ready() {
             for out in &mut self.surfaces {
                 arm_stall_watchdog(&self.handle, out, drm);
@@ -5284,9 +5395,9 @@ impl Drm {
                         );
                     }
                 }
-                // The stall source is not removed per flip: it stays registered and, when it fires, reads
-                // the in-flight flips and re-arms for the rest of the window of the newest flip
-                // (`on_pageflip_stall`). A flip with no pending watchdog costs no insert or remove.
+                // The stall source is not touched per flip: it stays registered for the life of the surface.
+                // When it fires it re-reads the oldest flip in flight and moves its deadline
+                // (`on_pageflip_stall`), so a completed flip costs no insert or remove.
                 if let Some(feedback) = feedback {
                     let time = match vblank.map(|m| m.time) {
                         Some(DrmEventTime::Monotonic(time)) => Some(time),
@@ -5742,6 +5853,9 @@ mod tests {
         use crate::fullscreen_stretch::fullscreen_fit_scaled;
         use crate::presentation::AspectPolicy;
         let target = (0.0, 0.0, 1536.0, 864.0);
+        let drawn_of = |fit: Option<crate::presentation::FullscreenFit>| {
+            fit.map(|fit| (fit.rect.size.w, fit.rect.size.h))
+        };
         // 1920x1080 on 1536x864 logical at 125%: stretch 0.8, physical 1.0, no bars.
         let exact = fullscreen_fit_scaled(
             true,
@@ -5750,21 +5864,88 @@ mod tests {
             AspectPolicy::Stretch,
             1.25,
         );
-        assert!(super::physical_one_to_one(exact, 1.25));
+        assert!(super::physical_one_to_one(
+            (1920.0, 1080.0),
+            drawn_of(exact).unwrap(),
+            1.25,
+            (1920, 1080)
+        ));
         // 1280x720 stretched to the same target draws at 1.5 physical: a resample, not 1:1.
         let resampled =
             fullscreen_fit_scaled(true, Some((1280, 720)), target, AspectPolicy::Stretch, 1.25);
-        assert!(!super::physical_one_to_one(resampled, 1.25));
-        // Integer 1280x720 at 125% is letterboxed, so it never covers the output.
+        assert!(!super::physical_one_to_one(
+            (1280.0, 720.0),
+            drawn_of(resampled).unwrap(),
+            1.25,
+            (1920, 1080)
+        ));
+        // Integer 1280x720 at 125% is letterboxed: the drawn rect is smaller than the mode.
         let bars =
             fullscreen_fit_scaled(true, Some((1280, 720)), target, AspectPolicy::Integer, 1.25);
-        assert!(!super::physical_one_to_one(bars, 1.25));
+        assert!(bars.is_some_and(|fit| fit.letterboxed));
+        assert!(!super::physical_one_to_one(
+            (1280.0, 720.0),
+            drawn_of(bars).unwrap(),
+            1.25,
+            (1920, 1080)
+        ));
     }
 
     #[test]
-    fn physical_one_to_one_without_a_fit_needs_unit_scale() {
-        assert!(super::physical_one_to_one(None, 1.0));
-        assert!(!super::physical_one_to_one(None, 1.25));
+    fn physical_one_to_one_without_a_fit_needs_the_buffer_at_the_mode_size() {
+        // Client fills the output at 1x: buffer, drawn size and mode all 1920x1080.
+        assert!(super::physical_one_to_one(
+            (1920.0, 1080.0),
+            (1920.0, 1080.0),
+            1.0,
+            (1920, 1080)
+        ));
+        // A 1280x720 buffer viewport-stretched to 1920x1080 is upscaled: never 1:1.
+        assert!(!super::physical_one_to_one(
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            1.0,
+            (1920, 1080)
+        ));
+        // At 125% a 1536x864 buffer drawn at 1536x864 logical lands at 1920 physical: a resample.
+        assert!(!super::physical_one_to_one(
+            (1536.0, 864.0),
+            (1536.0, 864.0),
+            1.25,
+            (1920, 1080)
+        ));
+    }
+
+    #[test]
+    fn physical_one_to_one_needs_the_drawn_size_to_cover_the_mode() {
+        // Drawn size times scale is 1920x1080 but the output mode is larger: partial coverage.
+        assert!(!super::physical_one_to_one(
+            (1920.0, 1080.0),
+            (1536.0, 864.0),
+            1.25,
+            (2560, 1440)
+        ));
+        // HiDPI client at scale 2: 3840x2160 buffer drawn at 1920x1080 logical is exact on a 3840 mode.
+        assert!(super::physical_one_to_one(
+            (3840.0, 2160.0),
+            (1920.0, 1080.0),
+            2.0,
+            (3840, 2160)
+        ));
+        // The same buffer on a 1x output is downscaled by half.
+        assert!(!super::physical_one_to_one(
+            (3840.0, 2160.0),
+            (1920.0, 1080.0),
+            1.0,
+            (1920, 1080)
+        ));
+        // A non-finite output scale never passes.
+        assert!(!super::physical_one_to_one(
+            (1920.0, 1080.0),
+            (1920.0, 1080.0),
+            f64::NAN,
+            (1920, 1080)
+        ));
     }
 
     #[test]
@@ -6655,5 +6836,85 @@ mod escalation_tests {
     fn hung_fence_guard_is_a_long_bound_so_slow_fences_stay_asynchronous() {
         // A short guard cancels a slow-but-live fence and re-renders behind a blocking wait.
         assert!(HUNG_FENCE_GUARD >= Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod sampler_walk_order_tests {
+    use super::sampler_reaches;
+    use crate::render::{SamplerOwner, SceneSampler};
+    use smithay::utils::{Physical, Rectangle};
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// A popup tile sampler at `element` (cursor-relative) covering a 100x100 area at the origin.
+    fn tile(element: Option<usize>) -> SceneSampler {
+        SceneSampler {
+            owner: SamplerOwner::Popup(0),
+            element,
+            rect: rect(0, 0, 100, 100),
+        }
+    }
+
+    #[test]
+    fn a_tile_in_front_of_a_window_client_reaches_the_window_pixels() {
+        // Element 2 is before the window's client run (10..20): the tile blurs the window beneath it.
+        let window = 10..20;
+        assert!(sampler_reaches(
+            &tile(Some(2)),
+            0,
+            Some(&window),
+            rect(50, 50, 10, 10)
+        ));
+    }
+
+    #[test]
+    fn a_tile_painted_behind_the_window_client_reads_none_of_its_pixels() {
+        let window = 10..20;
+        assert!(!sampler_reaches(
+            &tile(Some(25)),
+            0,
+            Some(&window),
+            rect(50, 50, 10, 10)
+        ));
+    }
+
+    #[test]
+    fn the_cursor_slice_length_shifts_the_relative_tile_index() {
+        // Cursor 3: relative 2 is absolute 5 (before the run 4..8, so it reaches); relative 6 is absolute 9 (after it).
+        let window = 4..8;
+        assert!(sampler_reaches(
+            &tile(Some(2)),
+            3,
+            Some(&window),
+            rect(50, 50, 10, 10)
+        ));
+        assert!(!sampler_reaches(
+            &tile(Some(6)),
+            3,
+            Some(&window),
+            rect(50, 50, 10, 10)
+        ));
+    }
+
+    #[test]
+    fn a_tile_outside_the_changed_rect_never_reaches_it() {
+        let window = 10..20;
+        assert!(!sampler_reaches(
+            &tile(Some(2)),
+            0,
+            Some(&window),
+            rect(200, 200, 5, 5)
+        ));
+    }
+
+    #[test]
+    fn without_a_run_or_an_element_index_only_the_rect_decides() {
+        let overlapping = rect(50, 50, 10, 10);
+        let window = 10..20;
+        assert!(sampler_reaches(&tile(Some(25)), 0, None, overlapping));
+        assert!(sampler_reaches(&tile(None), 0, Some(&window), overlapping));
     }
 }

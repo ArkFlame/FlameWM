@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=FlameWM XEmbed tray bridge
+Comment=Exports XEmbed tray icons as StatusNotifierItems so the tray host lists them
+Exec=/usr/bin/flamewm-xembed-tray
+TryExec=/usr/bin/flamewm-xembed-tray
+OnlyShowIn=FlameWM;
+NoDisplay=true

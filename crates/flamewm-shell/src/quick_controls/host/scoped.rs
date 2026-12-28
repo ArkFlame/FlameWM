@@ -51,6 +51,20 @@ pub(crate) fn scoped_result(
     })
 }
 
+/// The helper closed its own popup during one event (Escape or an outside release). Reports the
+/// lease that was presented and clears it, so a later CLOSE2 for that lease is a no-op. `None`
+/// when no popup closed, or when it was unscoped and has no lease to report.
+pub(crate) fn self_close_result(
+    open_before: Option<QuickControlKind>,
+    open_after: Option<QuickControlKind>,
+    active_sequence: &mut Option<u64>,
+) -> Option<OpenResult> {
+    if open_before.is_none() || open_after.is_some() {
+        return None;
+    }
+    active_sequence.take().map(OpenResult::Closed)
+}
+
 pub(crate) fn send_open_result(result: Option<OpenResult>) {
     use std::io::Write;
     if let Some(result) = result {
@@ -80,5 +94,43 @@ impl OpenFailure {
 impl core::fmt::Display for OpenFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(&self.reason)
+    }
+}
+
+#[cfg(test)]
+mod self_close_tests {
+    use super::*;
+
+    #[test]
+    fn self_close_reports_the_presented_lease_once() {
+        let mut active = Some(9);
+        assert_eq!(
+            self_close_result(Some(QuickControlKind::Audio), None, &mut active),
+            Some(OpenResult::Closed(9))
+        );
+        assert_eq!(active, None);
+        assert_eq!(
+            self_close_result(Some(QuickControlKind::Audio), None, &mut active),
+            None
+        );
+    }
+
+    #[test]
+    fn no_report_while_open_or_without_a_scoped_lease() {
+        let mut active = Some(4);
+        assert_eq!(
+            self_close_result(
+                Some(QuickControlKind::Audio),
+                Some(QuickControlKind::Audio),
+                &mut active
+            ),
+            None
+        );
+        assert_eq!(active, Some(4));
+        let mut unscoped = None;
+        assert_eq!(
+            self_close_result(Some(QuickControlKind::Network), None, &mut unscoped),
+            None
+        );
     }
 }

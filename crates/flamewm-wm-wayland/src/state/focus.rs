@@ -287,6 +287,10 @@ impl State {
         }
         let previous = self.focused;
         self.focused = id;
+        // A window that takes focus has its attention request answered.
+        if let Some(focused) = id {
+            self.model.set_urgent(focused, false);
+        }
         self.dismiss_popup_grab_if_root_hidden();
         if previous != id {
             // A release the old focus never delivered must not swallow the next Alt+Enter, and a

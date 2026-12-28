@@ -303,6 +303,41 @@ pub fn items_text(total: usize, selected: usize) -> String {
     }
 }
 
+/// Folds a select-by-pattern query per character, like typeahead folds its prefix, so it compares
+/// with `wildcard_matches` without a `str::to_lowercase` word-final-sigma surprise.
+#[must_use]
+pub fn fold_wildcard(pattern: &str) -> Vec<char> {
+    pattern.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Dolphin-style "select items matching": `*` matches any run of characters (none included), `?`
+/// exactly one. Case-insensitive; `pattern` comes from `fold_wildcard`. Greedy with one backtrack
+/// point, so it runs in O(name * pattern) worst case and never recurses.
+#[must_use]
+pub fn wildcard_matches(pattern: &[char], name: &str) -> bool {
+    let name: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+    let (mut p, mut n) = (0usize, 0usize);
+    let (mut star, mut mark): (Option<usize>, usize) = (None, 0);
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            mark = n;
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if let Some(s) = star {
+            // Let the last `*` absorb one more character and retry the rest of the pattern.
+            p = s + 1;
+            mark += 1;
+            n = mark;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
+}
+
 /// Free and total bytes of the filesystem holding `path`. A worker-only blocking `statvfs`:
 /// `statvfs` can stall for seconds on a stale network mount, so the UI thread never calls it (it
 /// uses `SpaceCache` instead).

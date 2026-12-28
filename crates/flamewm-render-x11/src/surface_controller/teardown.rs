@@ -45,6 +45,9 @@ impl Drop for SurfaceController {
             // SAFETY: the display has been checked above and is still owned here.
             unsafe { popup.scene.release(self.display) };
         }
+        // Restore the focus that open handoffs displaced while their windows still exist.
+        // SAFETY: the display was verified live at the top of this drop and is still open here.
+        unsafe { self.focus_handoffs.release_all(self.display) };
         let mut deferred_native = std::mem::take(&mut self.deferred_native_libraries);
         for instance in self.surfaces.values_mut() {
             // SAFETY: the display owner has verified a live connection, and
@@ -72,21 +75,24 @@ pub(super) fn mark_x_error(error: String) -> String {
     error
 }
 
-/// Releases a popup's held pointer grab and restores focus. No-op when not grabbed.
+/// Releases a popup's held pointer grab and its input-focus handoff, if it holds either. Focus is
+/// restored by the handoff stack, so a surface closed under another handoff keeps the outer one.
 pub(super) fn drop_popup_grab(
     display: *mut Display,
     root: Window,
     selection: &mut RawPressSelection,
+    handoffs: &mut FocusHandoffs,
     id: SurfaceId,
     app: &mut crate::app::X11App,
 ) {
     if app.pointer_grabbed {
-        unsafe {
-            release_popup_presses(display, root, selection, id);
-            popup_restore_focus(display, app);
-        }
+        unsafe { release_popup_presses(display, root, selection, id) };
         app.pointer_grabbed = false;
     }
+    // SAFETY: the controller owns the live display; release is a no-op without a frame.
+    unsafe { handoffs.release(display, id) };
+    // The focus frame is gone, so a later primary press must not re-take focus for this surface.
+    app.keyboard_focus_held = false;
 }
 
 /// Keeps a dock's strut, rounded mask, and root-space origin in step with its window rect.

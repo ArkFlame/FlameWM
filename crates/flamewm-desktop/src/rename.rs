@@ -149,7 +149,7 @@ pub(crate) fn confirm_rename(
         Ok(name) => name,
         Err(error) => {
             rename_failure_counter().increment();
-            eprintln!("desktop: rename rejected: {error:?}; keeping editor open");
+            flamewm_api::diag_eprintln!("desktop: rename rejected: {error:?}; keeping editor open");
             return Ok(());
         }
     };
@@ -169,12 +169,12 @@ pub(crate) fn confirm_rename(
         .map(|parent| parent.join(&validated));
     let Some(target) = target else {
         rename_failure_counter().increment();
-        eprintln!("desktop: rename rejected: no parent; keeping editor open");
+        flamewm_api::diag_eprintln!("desktop: rename rejected: no parent; keeping editor open");
         return Ok(());
     };
     if let Err(error) = rename_entry_no_replace(&rename.source_path, &target) {
         rename_failure_counter().increment();
-        eprintln!("desktop: rename failed: {error:?}; keeping editor open");
+        flamewm_api::diag_eprintln!("desktop: rename failed: {error:?}; keeping editor open");
         return Ok(());
     }
     // The file is renamed on disk from here on. The editor must close whatever the follow-up steps
@@ -186,14 +186,18 @@ pub(crate) fn confirm_rename(
     if let Err(error) = rescan_desktop(state) {
         complete = false;
         rename_failure_counter().increment();
-        eprintln!("desktop: rename rescan failed: {error:?}; the file was renamed");
+        flamewm_api::diag_eprintln!(
+            "desktop: rename rescan failed: {error:?}; the file was renamed"
+        );
     }
     // `sync_document` below repaints every projection, so the launcher-changed flag is not needed.
     let _ = refresh_launchers(state);
     if let Err(error) = LayoutStore::persist(&state.layout_path, state.model.positions()) {
         complete = false;
         rename_failure_counter().increment();
-        eprintln!("desktop: rename persist failed: {error:?}; the file was renamed");
+        flamewm_api::diag_eprintln!(
+            "desktop: rename persist failed: {error:?}; the file was renamed"
+        );
     }
     if complete {
         rename_success_counter().increment();

@@ -6,7 +6,8 @@
 //! temporary, owned output mode switch restores on focus loss or Alt+Tab. Minimize releases the mode
 //! but keeps the window fullscreen-flagged, so unminimize re-acquires it. Unmap, exit, and output
 //! loss (VT switch, hotplug, suspend) end the fullscreen in both modes.
-#![cfg_attr(not(test), allow(dead_code))] // wiring hunk H2 in docs/fusion/vendor-fullscreen-scout.md
+// No production caller yet: the policy is exercised by the tests only, so the module is test-only.
+#![cfg(test)]
 
 /// How the fullscreen is presented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

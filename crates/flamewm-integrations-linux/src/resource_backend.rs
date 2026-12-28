@@ -3,6 +3,8 @@
 //! Mutation authority exists only as values minted by `resource_supervisor`, whose
 //! proof types have private constructors. This module never contacts D-Bus.
 
+use flamewm_dbus_reactor::BusWatch;
+
 use crate::resource_supervisor::{HotGroupProof, RecoveryProof, RestoreProof};
 
 /// Why a resource operation is unavailable.
@@ -260,6 +262,17 @@ pub trait ResourceBackend {
 
     /// Returns completed operations at the supplied monotonic time in milliseconds.
     fn poll(&mut self, now_ms: u64) -> Vec<Completion>;
+
+    /// Descriptor whose readiness means `poll` has replies to drain; `None` for a backend without a bus.
+    fn wait_source(&self) -> Option<BusWatch> {
+        None
+    }
+
+    /// Earliest monotonic millisecond, on the clock `poll` receives, at which `poll` has work even if
+    /// no descriptor is ready. `None` when only descriptor readiness matters.
+    fn next_deadline_ms(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A backend that reports unavailable without observing or changing resources.

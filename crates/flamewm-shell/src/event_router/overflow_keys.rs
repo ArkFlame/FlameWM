@@ -11,6 +11,7 @@ use crate::taskbar::context_menu::{
     task_menu_for_entry, taskbar_menu, workspace_menu, TASK_OVERFLOW_MENU_ROWS,
 };
 use crate::tray_host::{TRAY_MENU_ACTION_PREFIX, TRAY_MENU_ROWS};
+use flamewm_tray::{TrayMenuRow, TrayRowKind};
 
 /// Action ids of the open menu's keyboard rows, in visual order. Each id is dispatched the same way
 /// a mouse release on that row is (`context_menu_request_for_action`). Empty when no keyboard path.
@@ -66,7 +67,7 @@ pub(crate) fn menu_row_actions(
             START_MENU_FAVORITE_ACTION.to_owned(),
             START_MENU_PROPERTIES_ACTION.to_owned(),
         ],
-        ContextMenuKind::TrayItem { rows, .. } => tray_row_actions(rows.len()),
+        ContextMenuKind::TrayItem { rows, .. } => tray_row_actions(rows),
     }
 }
 
@@ -75,10 +76,15 @@ fn taskbar_row_action(id: &str) -> String {
     format!("taskbar.menu.{}", id.strip_prefix("taskbar-").unwrap_or(id))
 }
 
-/// Dbusmenu row actions (`tray.menu.<n>`) for the rows the tray projection shows.
-fn tray_row_actions(rows: usize) -> Vec<String> {
-    (0..rows.min(TRAY_MENU_ROWS))
-        .map(|index| format!("{TRAY_MENU_ACTION_PREFIX}{index}"))
+/// Dbusmenu row actions (`tray.menu.<n>`) for the rows the tray projection shows that take a
+/// key press: dividers and disabled rows are skipped. `n` is the row's index in the level, the
+/// same index the projection and `menu_row_target` use.
+fn tray_row_actions(rows: &[TrayMenuRow]) -> Vec<String> {
+    rows.iter()
+        .take(TRAY_MENU_ROWS)
+        .enumerate()
+        .filter(|(_, row)| row.enabled && row.kind != TrayRowKind::Separator)
+        .map(|(index, _)| format!("{TRAY_MENU_ACTION_PREFIX}{index}"))
         .collect()
 }
 
@@ -312,9 +318,22 @@ mod tests {
 
     #[test]
     fn tray_rows_follow_the_projected_row_count() {
-        assert_eq!(tray_row_actions(2), ["tray.menu.0", "tray.menu.1"]);
-        assert_eq!(tray_row_actions(0), Vec::<String>::new());
-        assert_eq!(tray_row_actions(TRAY_MENU_ROWS + 5).len(), TRAY_MENU_ROWS);
+        let row = |kind, enabled| TrayMenuRow {
+            id: 0,
+            label: String::new(),
+            enabled,
+            kind,
+        };
+        let action = row(TrayRowKind::Action, true);
+        let divider = row(TrayRowKind::Separator, false);
+        let disabled = row(TrayRowKind::Action, false);
+        assert_eq!(
+            tray_row_actions(&[action.clone(), divider, disabled, action.clone()]),
+            ["tray.menu.0", "tray.menu.3"]
+        );
+        assert_eq!(tray_row_actions(&[]), Vec::<String>::new());
+        let many = vec![action; TRAY_MENU_ROWS + 5];
+        assert_eq!(tray_row_actions(&many).len(), TRAY_MENU_ROWS);
     }
 
     #[test]

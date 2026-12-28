@@ -864,8 +864,14 @@ pub fn launch(entry: &DesktopEntry, path: &Path) -> Result<(), String> {
     // The file-handler view shares the process-wide in-flight owner: only a
     // second launch of the same app for the same target is coalesced. Opening
     // the same app on a different file is an independent operation.
+    // A handler that rejects the file and exits at once is reported under the file's name.
+    let file_name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
     flamewm_applications::shared_application_catalog()
-        .launch_coalesced_target(entry.id(), path, || entry.launch(&options))
+        .launch_coalesced_target(entry.id(), path, || entry.launch_file(&options, &file_name))
         .unwrap_or(Ok(()))
         .map_err(|error| error.to_string())
 }

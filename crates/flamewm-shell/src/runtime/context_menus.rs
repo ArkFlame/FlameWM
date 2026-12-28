@@ -100,11 +100,30 @@ impl ShellRuntime {
                     key,
                     menu_path,
                     rows,
+                    trail: Vec::new(),
                 },
                 revision: self.snapshot.panels.revision,
                 output: output.or_else(|| self.selected_output()),
                 interaction: None,
                 anchor: Some(pointer),
+            }));
+    }
+
+    /// Replaces the open dbusmenu popup with `kind`, a submenu entered or left, at the same anchor
+    /// and output. The popup re-projects in place, so the rows of the new level show at once.
+    pub fn replace_tray_menu(
+        &mut self,
+        kind: ContextMenuKind,
+        anchor: Option<flamewm_api::Point>,
+        output: Option<flamewm_api::OutputId>,
+    ) {
+        self.controls
+            .push_back(ShellControl::OpenContextMenu(ContextMenuState {
+                kind,
+                revision: self.snapshot.panels.revision,
+                output: output.or_else(|| self.selected_output()),
+                interaction: None,
+                anchor,
             }));
     }
 

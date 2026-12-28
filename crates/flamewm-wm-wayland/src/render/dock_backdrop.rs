@@ -165,6 +165,7 @@ fn element_kind(element: &Elem) -> &'static str {
         Elem::BlueLight(_) => "BlueLight",
         Elem::Backing(_) => "Backing",
         Elem::Translucent(_) => "Translucent",
+        Elem::Animated(_) => "Animated",
         Elem::_GenericCatcher(_) => "GenericCatcher",
     }
 }

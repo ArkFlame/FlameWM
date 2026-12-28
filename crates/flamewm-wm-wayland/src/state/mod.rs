@@ -4,9 +4,10 @@
 pub(crate) mod component_reload;
 mod focus;
 mod frame_pacing;
-// No animation consumer yet (docs/fusion/hunks/spring-motion.md); drop this once one lands.
-#[allow(dead_code)]
+mod layout;
 mod spring;
+mod windows;
+pub(crate) mod transition;
 #[cfg(feature = "drm")]
 pub(crate) use frame_pacing::scene_owed_to_output;
 #[cfg(feature = "drm")]
@@ -25,7 +26,7 @@ mod process;
 mod redraw;
 pub(crate) use redraw::{
     CommitDamage, Invalidation, InvalidationKind, InvalidationReason, InvalidationTarget,
-    SceneDamage, SceneRect, note_commit_damage, take_commit_damage,
+    SceneDamage, SceneRect, note_commit_damage, scoped_window_rect, take_commit_damage,
 };
 mod resize_pacing;
 
@@ -88,6 +89,11 @@ const SURFACE_WINDOW_CACHE_MAX: usize = 256;
 /// screencopy copies faster than the compositor paints; the bound stops either queue growing
 /// without limit.
 const MAX_PENDING_PAINT_ITEMS: usize = 8;
+/// Key repeat `(delay_ms, rate)` used when the settings do not set it: KDE Plasma's defaults.
+pub(crate) const DEFAULT_KEYBOARD_REPEAT: (u16, u16) = (
+    flamewm_api::settings::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
+    flamewm_api::settings::DEFAULT_KEYBOARD_REPEAT_RATE,
+);
 
 /// True when another item may be queued before the paint bound is reached.
 pub(crate) fn has_paint_queue_room(len: usize) -> bool {
@@ -299,10 +305,8 @@ pub(crate) struct RelativeCoalescer<T> {
     first_time: u32,
     pending: bool,
     target: Option<T>,
-    /// Bumped by every `take`, so a timer armed for an earlier batch recognises itself as stale.
+    /// Bumped by every `take`; an age timer of an earlier batch sees the change and does nothing.
     generation: u32,
-    /// The age-bound timer armed for the pending batch, removed when the batch flushes.
-    timer: Option<RegistrationToken>,
 }
 
 /// One flushed batch: the summed delta, the summed unaccelerated delta, the newest time and the
@@ -319,7 +323,6 @@ impl<T> Default for RelativeCoalescer<T> {
             pending: false,
             target: None,
             generation: 0,
-            timer: None,
         }
     }
 }
@@ -344,17 +347,6 @@ impl<T> RelativeCoalescer<T> {
     /// The current batch generation. A timer captures it when armed and does nothing once it differs.
     pub(crate) fn generation(&self) -> u32 {
         self.generation
-    }
-
-    /// Records the age-bound timer armed for the pending batch.
-    pub(crate) fn arm_timer(&mut self, token: RegistrationToken) {
-        self.timer = Some(token);
-    }
-
-    /// Forgets the armed timer and returns its token. The caller removes it from the loop, or, when
-    /// the timer itself is the one firing, lets calloop drop it and only forgets the token.
-    pub(crate) fn take_timer(&mut self) -> Option<RegistrationToken> {
-        self.timer.take()
     }
 
     /// Adds one device report to the pending batch. The first report fixes the batch's target and
@@ -385,10 +377,9 @@ impl<T> RelativeCoalescer<T> {
             return None;
         }
         let batch = (self.delta, self.unaccel, self.time, self.target.take());
-        // The generation advances and the timer slot survives: a flush removes the timer itself.
+        // The generation advances, so the age timer of this batch fires as a no-op after a flush.
         *self = Self {
             generation: self.generation.wrapping_add(1),
-            timer: self.timer,
             ..Self::default()
         };
         Some(batch)
@@ -425,7 +416,7 @@ use smithay::output::{Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::ping::Ping;
 use smithay::reexports::calloop::{
-    Interest, LoopHandle, LoopSignal, Mode as CalloopMode, PostAction, RegistrationToken,
+    Interest, LoopHandle, LoopSignal, Mode as CalloopMode, PostAction,
 };
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::{
@@ -599,6 +590,9 @@ pub struct State {
     /// A lock request whose `locked` answer waits for the cover frame to reach every output. See
     /// [`crate::session_lock::PendingLock`].
     pub pending_lock: Option<crate::session_lock::PendingLock>,
+    /// Every output has presented a covered frame since the current lock request. Set once and
+    /// cleared by the next request; read through [`State::lock_frame_presented`].
+    pub lock_cover_presented: bool,
     /// The pointer gesture that is open (swipe, pinch or hold), if any. Orphan updates and ends
     /// are dropped against it. Not a bool: `input/gestures.rs` calls `begin`, `updates` and `end`.
     pub(crate) gesture_open: crate::input::gestures::GestureOpen,
@@ -647,6 +641,8 @@ pub struct State {
     pub seat: Seat<State>,
     /// The `keyboardLayout` the seat keymap was last compiled from; a settings edit recompiles it.
     pub keyboard_layout: String,
+    /// The key repeat `(delay_ms, rate)` the seat was last given; a changed pair is resent to it.
+    pub keyboard_repeat: (u16, u16),
     pub output: Output,
     /// Global of `output`; kept so the primary output can be replaced under its real backend name.
     pub output_global: Option<smithay::reexports::wayland_server::backend::GlobalId>,
@@ -682,6 +678,8 @@ pub struct State {
     /// Outputs currently using a hardware gamma table. Other outputs need the software veil.
     /// The DRM backend updates this before building each frame.
     pub blue_light_lut_outputs: Vec<Output>,
+    /// wlr-gamma-control holders, ramps and hardware table sizes (see `gamma_control`).
+    pub gamma: crate::gamma_control::GammaState,
     /// Smithay toplevels keyed by the model identifier.
     pub toplevels: Vec<(WindowId, ToplevelSurface)>,
     /// Layer-shell surfaces created and not yet destroyed, mapped or not (for the per-client cap).
@@ -730,6 +728,11 @@ pub struct State {
         crate::output_layout::SurfaceOutputs<smithay::reexports::wayland_server::backend::ObjectId>,
     /// Scale of every DRM output by name, kept in step with `layout_outputs`; empty means primary only.
     pub output_scales: Vec<(String, f64)>,
+    /// Windows an unplug moved off an output, filed per window until that output is back.
+    pub(crate) layout_displaced: crate::output_layout::DisplacedWindows,
+    /// Output and focused window of the last `FocusNextMonitor` or `FocusPrevMonitor` step that moved
+    /// no focus, so a run of steps through an output without windows keeps counting from there.
+    pub(crate) monitor_focus_cursor: Option<(String, Option<crate::model::WindowId>)>,
     /// Debug-only extra outputs for the nested backend (`debug_outputs`); empty unless env-enabled.
     pub(crate) debug_outputs: crate::debug_outputs::VirtualOutputs,
     /// What clients asked the pointer to show (`wl_pointer.set_cursor`, `XWayland` included).
@@ -770,6 +773,9 @@ pub struct State {
     pub show_content_while_dragging: bool,
     /// `snapPreviewEnabled`: draw the snap-zone ring while a move targets a zone (X11 default on).
     pub snap_preview_enabled: bool,
+    /// `switcherAllWorkspaces`: Alt+Tab lists windows of every workspace (off: the current one only).
+    /// Set on every settings sync, so an edit applies from the next open.
+    pub switcher_all_workspaces: bool,
     /// `stickyKeys`: modifier latch that steers shortcut lookup, as on X11.
     pub(crate) sticky: flamewm_platform::sticky_keys::StickyKeys,
     /// Mouse and touchpad settings as last synced; libinput pointers and click handling read it.
@@ -780,6 +786,8 @@ pub struct State {
     pub(crate) shake: crate::input::shake_locate::ShakeState,
     /// `hotCorner.*`: dwell detection and the actions run when a dwell completes.
     pub(crate) hot_corner: crate::input::hot_corner::HotCornerState,
+    /// Present Windows overview (`hotCorner` Overview): open state, grid and highlight.
+    pub(crate) overview: crate::overview::OverviewState,
     pub(crate) desktop_edge: crate::input::desktop_edge::DesktopEdgeState,
     /// `colourFilter`: the compositor colour filter (none by default). Synced from settings.
     pub colour_filter: crate::colour_filter::ColourFilter,
@@ -798,6 +806,8 @@ pub struct State {
     pub output_power: flamewm_wm_wayland::output_power::PowerRegistry,
     /// Idle display-off delay (`idleDisplayOffMinutes`); `None` leaves the feature off.
     pub idle_off_after: Option<std::time::Duration>,
+    /// Idle dim delay (`idleDimMinutes`); `None` leaves the dim off.
+    pub idle_dim_after: Option<std::time::Duration>,
     /// The screensaver's display-off delay, which applies only while the session is locked.
     pub locked_off_after: Option<std::time::Duration>,
     /// Idle auto-lock delay (`lockTimeoutMinutes`); `None` leaves manual lock only.
@@ -860,10 +870,14 @@ pub struct State {
     last_invalidation: RefCell<Option<Invalidation>>,
     /// Monotonic revision assigned to each accepted invalidation.
     invalidation_revision: Cell<u64>,
-    /// 60/s repaint gate for pointer-driven resize motion (`resize_pacing`), and whether its
-    /// trailing-edge timer is armed. `Copy` so the gate lives in a `Cell` beside the other flags.
+    /// 60/s repaint gate for pointer-driven resize motion (`resize_pacing`). `Copy` so the gate lives
+    /// in a `Cell` beside the other flags.
     resize_pacing: Cell<resize_pacing::ResizePaintGate<()>>,
-    resize_paint_timer_armed: Cell<bool>,
+    /// Last completed flip per output: the vblank grid each output's paced repaints anchor on.
+    output_grids: RefCell<resize_pacing::OutputGrids<Output>>,
+    /// The armed trailing-edge timer of `resize_pacing` and the deadline it was armed for. `None` when
+    /// no timer is armed.
+    resize_paint_timer: Cell<Option<(smithay::reexports::calloop::RegistrationToken, std::time::Instant)>>,
     /// Why a running session has to end as a startup failure, set by the tty backend's first-frame
     /// deadline (`startup::FirstFrameGate`) and read by `main` after the loop, so the process exits
     /// non-zero.
@@ -892,6 +906,8 @@ pub struct State {
     /// The previous X11 window manager after its `XWayland` connection closed. smithay's commit hook
     /// can still ask for it while the dying client drains; it is dropped on the next `XWayland` start.
     pub retired_xwm: Option<X11Wm>,
+    /// XSETTINGS for `XWayland` clients: the settings-derived input and the table last written.
+    pub xsettings: crate::xwayland_xsettings::Live,
     /// Managed X11 windows, keyed by the model identifier.
     pub x11: Vec<(WindowId, X11Surface)>,
     /// Model revision at the last `sync_x11_minimized` pass; a pass runs only when it moved.
@@ -900,9 +916,10 @@ pub struct State {
     pub titles: HashMap<WindowId, String>,
     /// Override-redirect windows, docks and the desktop; the last entry is the topmost.
     pub unmanaged: Vec<Unmanaged>,
-    /// Fullscreen window covering each output at the last `cover_flipped` check, indexed like
-    /// `output_handles` (one slot for the primary when that list is empty). Sized once, then compared.
-    pub(crate) cover_owners: RefCell<Vec<Option<WindowId>>>,
+    /// Fullscreen window covering each output at the last `cover_flipped` check, with whether it is the
+    /// active fullscreen (its panels yield). Indexed like `output_handles` (one slot for the primary when
+    /// that list is empty). Sized once, then compared.
+    pub(crate) cover_owners: RefCell<Vec<Option<(WindowId, bool)>>>,
     /// DISPLAY number of the running `XWayland` server.
     pub display_number: Option<u32>,
     pub props: Option<Props>,
@@ -916,6 +933,8 @@ pub struct State {
     pub children: RefCell<Vec<LiveChild>>,
     /// `com.arkflame.FlameWM1` service; installed after the loop exists (see `control::install`).
     pub control: Option<std::rc::Rc<crate::control::Service>>,
+    /// A logout or power request waiting for application windows to close (see `control::exit`).
+    pub(crate) pending_exit: Option<crate::control::exit::PendingExit>,
     /// `wp_linux_drm_syncobj_v1` global, owned by the live scanout device. `None` in the nested
     /// backend and whenever the primary card is gone.
     #[cfg(feature = "drm")]
@@ -940,1342 +959,6 @@ mod blue_light_tests {
         lut_outputs.clear();
         assert!(blue_light_veil_required(100, &lut_outputs, &"HDMI-A-1"));
         assert!(!blue_light_veil_required(0, &lut_outputs, &"HDMI-A-1"));
-    }
-}
-
-impl State {
-    /// Whether this output needs a software tint for the current intensity.
-    pub(crate) fn blue_light_veil_for(&self, output: &Output) -> bool {
-        blue_light_veil_required(
-            self.blue_light_intensity,
-            &self.blue_light_lut_outputs,
-            output,
-        )
-    }
-
-    pub fn new(
-        display: DisplayHandle,
-        loop_signal: LoopSignal,
-        socket_name: String,
-        loop_handle: LoopHandle<'static, State>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let compositor = CompositorState::new::<State>(&display);
-        let session_lock = None;
-        let locked_outputs = Vec::new();
-        let xdg_shell = XdgShellState::new::<State>(&display);
-        let _xdg_decoration = XdgDecorationState::new::<State>(&display);
-        let layer_shell = WlrLayerShellState::new_with_filter::<State, _>(&display, |client| {
-            crate::compat::global_visible(client, "zwlr_layer_shell_v1")
-        });
-        let shm = ShmState::new::<State>(&display, vec![]);
-        let _outputs = OutputManagerState::new_with_xdg_output::<State>(&display);
-        let mut seat_state = SeatState::new();
-        let data_device = DataDeviceState::new::<State>(&display);
-        let compat = crate::compat::CompatState::new(&display);
-        let keyboard_shortcuts_inhibit =
-            smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState::new::<State>(
-                &display,
-            );
-        let _viewporter = ViewporterState::new::<State>(&display);
-        let idle_notify = crate::idle_notify::init(&display, loop_handle.clone());
-        let tearing_global = Some(crate::handlers::init_tearing_global(&display));
-        crate::handlers::init_security_context(&display);
-        crate::handlers::init_pointer_protocols(&display);
-        crate::handlers::init_text_input_protocols(&display);
-        crate::presentation_scale::init(&display);
-        let foreign_toplevels =
-            ForeignToplevelListState::new_with_filter::<State>(&display, |client| {
-                crate::compat::global_visible(client, "ext_foreign_toplevel_list_v1")
-            });
-        let xwayland_shell = XWaylandShellState::new::<State>(&display);
-
-        let output = Output::new(
-            crate::backend::PENDING_OUTPUT_NAME.to_owned(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "FlameWM".to_owned(),
-                model: "Nested".to_owned(),
-            },
-        );
-        let output_global = Some(output.create_global::<State>(&display));
-
-        let mut seat = seat_state.new_wl_seat(&display, "seat0");
-        // xkbcommon can refuse a keymap (missing xkeyboard-config data, a layout it cannot compile).
-        // Without a keyboard the compositor cannot start, so the saved layout degrades to the default
-        // one and only a failure of the default itself is fatal.
-        // Repeat delay 600 ms and rate 25/s: KDE Plasma's default, so held keys feel as they do there.
-        if let Err(error) = seat.add_keyboard(crate::input::saved_xkb_config(), 600, 25) {
-            flamewm_api::diag_eprintln!(
-                "flamewm-wayland: keymap for the saved layout failed ({error}); using the default layout"
-            );
-            seat.add_keyboard(crate::input::default_xkb_config(), 600, 25)?;
-        }
-        seat.add_pointer();
-
-        let shortcuts = Shortcuts::from_bindings(ShortcutRegistry::default().bindings());
-        let damage = OutputDamageTracker::from_output(&output);
-        // `titlebars` and `windowMargin` are saved settings; without this the model draws a
-        // titlebar and ignores the margin no matter what Settings holds.
-        let (titlebars, window_margin) = crate::input::saved_model_settings();
-        let (show_content_while_dragging, snap_preview_enabled) =
-            crate::input::saved_drag_feedback();
-        let aids = crate::input::aids::Aids::saved();
-        let mut model = WindowModel::new(4);
-        model.configure(titlebars, window_margin);
-        let primary_name = output.name();
-
-        // `mut` is only needed by the drm-only `arm_idle_timer` call below.
-        #[cfg_attr(not(feature = "drm"), allow(unused_mut))]
-        let mut state = Self {
-            session_lock,
-            locked_outputs,
-            lock_cover: crate::lock_cover::LockCover::default(),
-            session_locked: false,
-            pending_lock: None,
-            gesture_open: Default::default(),
-            capture_resync_pending: None,
-            switcher_active: false,
-            screencopy_pending: Vec::new(),
-            display,
-            loop_signal,
-            socket_name,
-            compositor,
-            xdg_shell,
-            layer_shell,
-            shm,
-            dmabuf_state: DmabufState::new(),
-            dmabuf_global: None,
-            output_global,
-            pending_dmabufs: Vec::new(),
-            mode_lease: Default::default(),
-            seat_state,
-            data_device,
-            compat,
-            keyboard_shortcuts_inhibit,
-            active_shortcuts_inhibitor: None,
-            popups: PopupManager::default(),
-            popup_grab: None,
-            shell_dismiss_pending: false,
-            seat,
-            keyboard_layout: crate::input::resolved_layout(&crate::input::saved_keyboard_layout())
-                .to_owned(),
-            output,
-            output_size: Size::from((1280, 800)),
-            primary_name,
-            preferred_primary: None,
-            cached_work_areas: Vec::new(),
-            layer_layout_dirty: Cell::new(true),
-            arranged_output_size: Cell::new((0, 0)),
-            dock_reserve: None,
-            damage,
-            model,
-            blue_light_intensity: 0,
-            output_brightness: crate::output_brightness::OutputBrightness::load(),
-            blue_light_lut_outputs: Vec::new(),
-            toplevels: Vec::new(),
-            layer_surfaces: Vec::new(),
-            surface_window_cache: RefCell::default(),
-            next_id: 1,
-            focused: None,
-            foreign_toplevels,
-            foreign_toplevel_handles: HashMap::new(),
-            shortcuts,
-            pointer: Point::from((0.0, 0.0)),
-            raw_pointer: Point::from((0.0, 0.0)),
-            pointer_hit: None,
-            focus_revision: FocusRevision::default(),
-            lock_hint: None,
-            pointer_layout: Vec::new(),
-            layout_outputs: Vec::new(),
-            output_handles: Vec::new(),
-            output_scale_slots: Vec::new(),
-            drm_layout_initialized: false,
-            surface_outputs: Default::default(),
-            output_scales: Vec::new(),
-            debug_outputs: Default::default(),
-            client_cursor_status: CursorImageStatus::default_named(),
-            decor_cursor: None,
-            cursor_status: CursorImageStatus::default_named(),
-            cursors: crate::cursor::Cursors::from_env(),
-            dnd_icon: None,
-            decorations: RefCell::default(),
-            grab: None,
-            pressed_hit: None,
-            pending_configure: None,
-            geometry_txn: GeometryTransaction::default(),
-            holds: Default::default(),
-            geometry_timer_armed: Cell::new(false),
-            relative_motion: RelativeCoalescer::default(),
-            snap_preview: Default::default(),
-            launch_badge: RefCell::new(Default::default()),
-            desktop_marquee: Default::default(),
-            show_content_while_dragging,
-            snap_preview_enabled,
-            sticky: flamewm_platform::sticky_keys::StickyKeys::new(aids.sticky_keys),
-            pointer_controls: aids.pointer,
-            workspace_wrap: aids.workspace_wrap,
-            shake: crate::input::shake_locate::ShakeState::new(aids.shake_to_locate),
-            hot_corner: crate::input::hot_corner::HotCornerState::new(aids.hot_corners),
-            desktop_edge: crate::input::desktop_edge::DesktopEdgeState::default(),
-            colour_filter: Default::default(),
-            colour_program: None,
-            zoom_level: flamewm_api::settings::ZOOM_LEVEL_MIN,
-            zoom_follow: Default::default(),
-            zoom_origin: None,
-            fullscreen_scaling: crate::control::startup_settings()
-                .map_or_else(Default::default, |settings| {
-                    settings.effective().fullscreen_scaling
-                }),
-            output_power: Default::default(),
-            output_power_objects: Default::default(),
-            idle_off_after: flamewm_wm_wayland::output_power::idle_off_after(
-                crate::control::startup_settings()
-                    .map_or(0, |settings| settings.effective().idle_display_off_minutes),
-            ),
-            locked_off_after: flamewm_wm_wayland::output_power::idle_off_after(
-                crate::control::startup_settings().map_or(0, |settings| {
-                    let saver = settings.effective();
-                    let ribbons = saver.screensaver_mode.as_str() == "ribbons";
-                    match (
-                        saver.screensaver_enabled,
-                        saver.screensaver_after_lock_minutes,
-                    ) {
-                        (false, _) | (_, 0) => 0,
-                        (true, after) if !ribbons => after,
-                        (true, _) if saver.screensaver_display_off_minutes == 0 => 0,
-                        (true, after) => after + saver.screensaver_display_off_minutes,
-                    }
-                }),
-            ),
-            idle_lock_after: flamewm_wm_wayland::output_power::idle_lock_after(
-                crate::control::startup_settings()
-                    .map_or(0, |settings| settings.effective().lock_timeout_minutes),
-            ),
-            idle_lock_latched: false,
-            idle_lock_retry_at: None,
-            idle_last_input: std::time::Instant::now(),
-            idle_timer: None,
-            last_title_click: None,
-            focus_follows_mouse: crate::input::saved_focus_follows_mouse(),
-            super_tap: false,
-            super_forwarded: false,
-            swallowed_keys: Vec::new(),
-            kbd_grab: None,
-            backend: None,
-            dump: None,
-            dumped: false,
-            exit_after_dump: false,
-            // The first frame is always painted.
-            redraw_dirty: Cell::new(true),
-            scene_dirty: Cell::new(true),
-            stamp_generation: Cell::new(1),
-            phase_action_at: Cell::new(None),
-            winit_frame_at: Cell::new(None),
-            winit_frame_armed: Cell::new(false),
-            mirror_dirty: Cell::new(true),
-            last_invalidation: RefCell::new(None),
-            invalidation_revision: Cell::new(0),
-            resize_pacing: Cell::new(resize_pacing::ResizePaintGate::default()),
-            resize_paint_timer_armed: Cell::new(false),
-            startup_failure: Cell::new(None),
-            drm_waker: None,
-            idle_notify,
-            tearing_global,
-            tearing_policy: flamewm_wm_wayland::protocols::tearing::TearingPolicy::from_env_value(
-                std::env::var("FLAMEWM_TEARING").ok().as_deref(),
-            ),
-            async_flip_supported: false,
-            swipe: Default::default(),
-            loop_handle,
-            xwayland_shell,
-            xwm: None,
-            retired_xwm: None,
-            x11: Vec::new(),
-            x11_minimized_revision: 0,
-            titles: HashMap::new(),
-            unmanaged: Vec::new(),
-            cover_owners: RefCell::new(Vec::new()),
-            display_number: None,
-            props: None,
-            xwayland_client: None,
-            autostart: std::env::var("FLAMEWM_WAYLAND_AUTOSTART")
-                .map(|value| {
-                    value
-                        .split(':')
-                        .filter(|p| !p.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            component_owner: None,
-            children: RefCell::new(Vec::new()),
-            control: None,
-            #[cfg(feature = "drm")]
-            drm_syncobj: None,
-            #[cfg(feature = "drm")]
-            drm_syncobj_device: None,
-        };
-        // Arm the idle-off clock at startup so an untouched session still idles off.
-        #[cfg(feature = "drm")]
-        state.arm_idle_timer();
-        Ok(state)
-    }
-
-    /// Collects exited children. Called from the pidfd wake-up and before each spawn, so a child
-    /// whose pidfd watch failed is still reaped instead of lingering as a zombie.
-    pub fn reap_children(&self) {
-        self.children
-            .borrow_mut()
-            .retain_mut(|live| match live.child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(status)) => {
-                    // A failed launch otherwise leaves no trace; log it under the program's name.
-                    let lived = live.started.elapsed();
-                    if let Some(report) = process::exit_report(&live.program, status, lived) {
-                        flamewm_api::diag_eprintln!("flamewm-wayland: {report}");
-                        // Dying within the early window means the launch itself failed: show it.
-                        if lived < process::EARLY_EXIT_WINDOW {
-                            self.notify_launch_failure(&live.program, &report);
-                        }
-                    }
-                    // A launch that exits non-zero withdraws its feedback now, as X11 does.
-                    if !status.success() {
-                        self.withdraw_feedback(live.startup_id.take().as_deref());
-                    } else if let Some(baseline) = live.window_baseline.take() {
-                        // A clean exit of a GUI launch is judged by the window that must follow it.
-                        self.await_launch_window(&live.program, baseline, live.startup_id.take());
-                    } else if let Some(id) = live.startup_id.take() {
-                        // A non-window launch has nothing left to show once its process is gone.
-                        self.launch_badge.borrow_mut().finish(&id);
-                    }
-                    false
-                }
-                Err(error) => {
-                    flamewm_api::diag_eprintln!(
-                        "flamewm-wayland: {} exit status unknown: {error}",
-                        live.program
-                    );
-                    false
-                }
-            });
-    }
-
-    /// Fails and clears every dmabuf waiting for the renderer. Called when the native session is
-    /// quiesced: those imports can never be settled after the devices are stopped.
-    pub(crate) fn fail_pending_dmabufs(&mut self) {
-        for (_, notifier) in std::mem::take(&mut self.pending_dmabufs) {
-            notifier.failed();
-        }
-    }
-
-    /// Replaces the primary output with one carrying the name of the backend that really started
-    /// (a DRM connector such as `eDP-1`, `winit`, `headless`). Smithay outputs cannot be renamed, so
-    /// the old global is withdrawn and a new one created; backends call this before any client can
-    /// have bound the output. A no-op when the name already matches.
-    pub fn rename_primary_output(&mut self, name: &str, model: &str, size_mm: (i32, i32)) {
-        // `primary_name` is the cached copy of `output.name()` (updated below on every rename), so
-        // the no-op check costs no `Output` lock and no `String` clone.
-        if self.primary_name == name {
-            return;
-        }
-        let output = Output::new(
-            name.to_owned(),
-            PhysicalProperties {
-                size: size_mm.into(),
-                subpixel: Subpixel::Unknown,
-                make: "FlameWM".to_owned(),
-                model: model.to_owned(),
-            },
-        );
-        if let Some(old) = self.output_global.take() {
-            self.display.remove_global::<State>(old);
-        }
-        self.output_global = Some(output.create_global::<State>(&self.display));
-        self.damage = OutputDamageTracker::from_output(&output);
-        self.output = output;
-        self.bump_stamp_generation();
-        // The cache is documented as the primary output's name: a backend rename must refresh it,
-        // or every primary-name comparison falls back to a full handle scan.
-        name.clone_into(&mut self.primary_name);
-    }
-
-    /// Output resized by the nested host window: update the mode and re-fit fullscreen windows.
-    pub fn on_resized(&mut self, width: i32, height: i32) {
-        let mode = smithay::output::Mode {
-            size: (width, height).into(),
-            refresh: 60_000,
-        };
-        self.output
-            .change_current_state(Some(mode), None, None, None);
-        self.output.set_preferred(mode);
-        // Layout is logical: the mode is physical, so divide by the output scale.
-        let percent = (self.output_scale() * 100.0).round() as u16;
-        let (w, h) = crate::output_layout::logical_size((width, height), percent);
-        self.output_size = Size::from((w, h));
-        self.bump_stamp_generation();
-        // Includes fullscreen and maximized windows on inactive workspaces, and keeps the
-        // fullscreen restore rect in step with the output and current layer/dock reservations.
-        self.reflow_if_work_area_changed();
-        self.request_redraw();
-    }
-
-    /// Advances the stamp generation every non-model `SceneCache` input changed under. Sites
-    /// that assign `output_size`, the layout/scales rows, a Dock row or the flat-glass flag
-    /// call this once per change batch; a no-op call is harmless (one exact re-compare).
-    pub(crate) fn bump_stamp_generation(&self) {
-        // Skip the reserved 0: wrapping past `u64::MAX` lands on 1, never on a value a
-        // `Default` cache could carry.
-        let next = self.stamp_generation.get().wrapping_add(1);
-        self.stamp_generation.set(if next == 0 { 1 } else { next });
-    }
-
-    /// Current stamp generation. Paired with `model.revision()` it keys the DRM scene cache's
-    /// fast-path stamp check; 0 is reserved and never returned here.
-    #[cfg_attr(not(feature = "drm"), allow(dead_code))]
-    pub(crate) fn stamp_generation(&self) -> u64 {
-        self.stamp_generation.get()
-    }
-
-    pub fn window_title(&self, id: WindowId) -> &str {
-        self.titles.get(&id).map_or("FlameWM", String::as_str)
-    }
-
-    pub fn alloc_id(&mut self) -> WindowId {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
-    pub fn toplevel(&self, id: WindowId) -> Option<&ToplevelSurface> {
-        // `toplevels` is kept sorted by id: ids come from the monotonic `alloc_id`, entries are
-        // appended in that order and only ever removed, so a binary search replaces the linear
-        // scan this runs on every commit and every scene walk.
-        self.toplevels
-            .binary_search_by_key(&id, |(wid, _)| *wid)
-            .ok()
-            .map(|index| &self.toplevels[index].1)
-    }
-
-    /// The client's declared `xdg_toplevel` `(min, max)` sizes, `(0, 0)` per axis when it set none.
-    /// Windows without a toplevel (`XWayland`) report no limits.
-    pub(crate) fn client_size_limits(&self, id: WindowId) -> ((i32, i32), (i32, i32)) {
-        if let Some(surface) = self.toplevel(id) {
-            return smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {
-                let mut cached = states
-                    .cached_state
-                    .get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
-                let current = cached.current();
-                (
-                    (current.min_size.w, current.min_size.h),
-                    (current.max_size.w, current.max_size.h),
-                )
-            });
-        }
-        // XWayland: the ICCCM `WM_NORMAL_HINTS` minimum and maximum, parsed by smithay.
-        self.x11_window(id).map_or(((0, 0), (0, 0)), |window| {
-            let size = |s: Option<smithay::utils::Size<i32, smithay::utils::Logical>>| {
-                s.map_or((0, 0), |s| (s.w, s.h))
-            };
-            (size(window.min_size()), size(window.max_size()))
-        })
-    }
-
-    /// Escape during a pointer move or resize: puts the window back at its pre-grab rect and ends
-    /// the grab. Only a window that started floating is restored; a snapped, maximized or
-    /// fullscreen start (already detached by the first motion) is left to the normal release, and
-    /// `false` lets the key reach its usual consumers.
-    pub(crate) fn cancel_pointer_grab(&mut self) -> bool {
-        let (id, start, restore, moved) = match self.grab {
-            Some(Grab::Move {
-                id,
-                start,
-                start_mode: Mode::Normal,
-                restore,
-                ..
-            }) => (id, start, restore, true),
-            Some(Grab::Resize { id, start, .. }) => (id, start, start, false),
-            _ => return false,
-        };
-        self.grab = None;
-        self.refresh_cursor_status();
-        self.snap_preview.hide();
-        self.last_title_click = None;
-        if moved {
-            self.model.restore_grab_start(id, start, restore);
-        } else {
-            self.model.set_rect(id, start);
-        }
-        self.apply_geometry(id);
-        if self.pending_configure == Some(id) {
-            self.pending_configure = None;
-        }
-        if moved {
-            self.refresh_window_outputs();
-        }
-        self.request_paint();
-        self.resolve_pointer_hover();
-        true
-    }
-
-    /// A resize that starts on a maximized window returns it to the placement it had before maximize
-    /// first, so the grab measures from that rect rather than leaving the window maximized.
-    pub(crate) fn detach_maximized_for_resize(&mut self, id: WindowId) {
-        if self.model.detach_maximized(id) {
-            self.apply_geometry(id);
-        }
-    }
-
-    /// An interactive resize rectangle snapped to an X11 client's resize grid, then held inside the
-    /// client's declared size limits. Both move/resize paths (pointer and button release) use it.
-    pub(crate) fn limit_resize(
-        &self,
-        id: WindowId,
-        edge: ResizeEdge,
-        start: Rect,
-        rect: Rect,
-    ) -> Rect {
-        let rect = match self.client_resize_grid(id) {
-            Some(grid) => edge.snapped_to_grid(start, rect, grid),
-            None => rect,
-        };
-        let (min, max) = self.client_size_limits(id);
-        edge.limited(start, rect, min, max)
-    }
-
-    /// Announces a new window to `ext-foreign-toplevel-list` clients.
-    pub fn foreign_toplevel_open(&mut self, id: WindowId, facts: ToplevelFacts) {
-        let shown = foreign_facts_visible(self.session_locked, &facts).into_owned();
-        let handle = self
-            .foreign_toplevels
-            .new_toplevel::<State>(shown.title.as_str(), shown.app_id.as_str());
-        handle.send_done();
-        self.foreign_toplevel_handles
-            .insert(id, (handle, shown, facts));
-    }
-
-    /// Sends only the fields that changed since the last announcement, then one `done`.
-    pub fn foreign_toplevel_sync(&mut self, id: WindowId, facts: ToplevelFacts) {
-        let locked = self.session_locked;
-        let Some((handle, sent, real)) = self.foreign_toplevel_handles.get_mut(&id) else {
-            return;
-        };
-        *real = facts;
-        push_foreign_facts(handle, sent, real, locked);
-    }
-
-    /// Re-sends every foreign-toplevel handle after the session lock turned on or off, so titles
-    /// are blanked while locked and the real values come back on unlock. Call after the flag moves.
-    pub fn foreign_toplevel_lock_changed(&mut self) {
-        let locked = self.session_locked;
-        for (handle, sent, real) in self.foreign_toplevel_handles.values_mut() {
-            push_foreign_facts(handle, sent, real, locked);
-        }
-    }
-
-    /// Tells `ext-foreign-toplevel-list` clients that a window is gone.
-    pub fn foreign_toplevel_close(&mut self, id: WindowId) {
-        if let Some((handle, _, _)) = self.foreign_toplevel_handles.remove(&id) {
-            self.foreign_toplevels.remove_toplevel(&handle);
-        }
-    }
-
-    /// Cover-flip detector for the redraw path. True when the fullscreen window covering any output
-    /// differs from the last call, or the output count changed. Commits under a cover owe no repaint
-    /// (`surface_is_hidden`), so the caller requests a full redraw on a flip: the uncovered layers and
-    /// docks then paint their latest buffers. Allocation-free per frame: the table is sized once and
-    /// compared, and a frame with no fullscreen window and no recorded cover returns early.
-    pub(crate) fn cover_flipped(&self) -> bool {
-        let outputs = self.output_handles.len().max(1);
-        let mut owners = self.cover_owners.borrow_mut();
-        let resized = owners.len() != outputs;
-        if resized {
-            owners.clear();
-            owners.resize(outputs, None);
-        }
-        if !resized
-            && owners.iter().all(Option::is_none)
-            && !self
-                .model
-                .managed()
-                .iter()
-                .any(|window| window.mode == Mode::Fullscreen)
-        {
-            return false;
-        }
-        let mut flipped = resized;
-        for (index, slot) in owners.iter_mut().enumerate() {
-            let output = self.output_handles.get(index).unwrap_or(&self.output);
-            // The walk's cover, not `covering_fullscreen`: that one runs `xwayland_occlusion::update` while
-            // `cover_owners` is borrowed, and it would flip on a windowless cover that hides nothing.
-            let now = crate::scene::walk_cover_on(self, output);
-            if *slot != now {
-                *slot = now;
-                flipped = true;
-            }
-        }
-        flipped
-    }
-
-    /// Cached lookup for commit classification. The first lookup of a surface scans the managed
-    /// windows once; later commits answer from the map. A model revision change (map, unmap,
-    /// destroy, workspace, minimise) or a managed-set change drops stale answers, and an X11
-    /// window still awaiting `wl_surface` association keeps every answer provisional so the
-    /// surface it gains is found on its next commit.
-    pub(crate) fn window_for_surface_cached(&self, surface: &WlSurface) -> Option<WindowId> {
-        let key = surface.id();
-        let model_revision = self.model.revision();
-        let managed_count = self.toplevels.len() + self.x11.len();
-        if let SurfaceWindowLookup::Hit(window) =
-            self.surface_window_cache
-                .borrow()
-                .get(&key, model_revision, managed_count)
-        {
-            return window;
-        }
-        let window = self.window_for_surface(surface);
-        let pending_associations = self
-            .x11
-            .iter()
-            .filter(|(_, window)| window.wl_surface().is_none())
-            .count();
-        self.surface_window_cache.borrow_mut().insert(
-            key,
-            CachedSurfaceWindow {
-                window,
-                model_revision,
-                managed_count,
-                pending_associations,
-            },
-        );
-        window
-    }
-
-    /// Records a managed window's surface at map time so its first commit needs no scan.
-    pub(crate) fn cache_surface_window(&self, surface: &WlSurface, id: WindowId) {
-        let pending_associations = self
-            .x11
-            .iter()
-            .filter(|(_, window)| window.wl_surface().is_none())
-            .count();
-        self.surface_window_cache.borrow_mut().insert(
-            surface.id(),
-            CachedSurfaceWindow {
-                window: Some(id),
-                model_revision: self.model.revision(),
-                managed_count: self.toplevels.len() + self.x11.len(),
-                pending_associations,
-            },
-        );
-    }
-
-    /// Forgets one surface so the next lookup rescans (unmap, destroy, reassociation).
-    pub(crate) fn invalidate_surface_window(&self, surface: &WlSurface) {
-        self.surface_window_cache
-            .borrow_mut()
-            .invalidate(&surface.id());
-    }
-
-    pub fn window_for_surface(&self, surface: &WlSurface) -> Option<WindowId> {
-        self.toplevels
-            .iter()
-            .find(|(_, top)| top.wl_surface() == surface)
-            .map(|(id, _)| *id)
-            .or_else(|| {
-                self.x11
-                    .iter()
-                    .find(|(_, window)| window.wl_surface().as_ref() == Some(surface))
-                    .map(|(id, _)| *id)
-            })
-    }
-
-    /// Surface drawn for a managed window, whichever protocol it arrived on.
-    pub fn window_wl_surface(&self, id: WindowId) -> Option<WlSurface> {
-        match self.toplevel(id) {
-            Some(top) => Some(top.wl_surface().clone()),
-            None => self.x11_window(id)?.wl_surface(),
-        }
-    }
-
-    /// Usable area: the output minus layer-shell exclusive zones (panels).
-    /// Layer-shell zones and X11 docks (`_NET_WM_STRUT*`) both shrink the usable area.
-    pub fn work_area(&self) -> Rect {
-        // The zone stays empty until arrange() runs; a layer event marks the map dirty and this
-        // read pays for the one arrange. Repeated reads (pointer motion of a grab, maximize,
-        // fullscreen) then only query the already-arranged zone instead of walking every layer
-        // surface tree again.
-        self.arrange_layers_if_dirty();
-        let map = layer_map_for_output(&self.output);
-        let zone: Rectangle<i32, Logical> = map.non_exclusive_zone();
-        let size = (self.output_size.w, self.output_size.h);
-        let struts = self.struts_on(&self.primary_name, size);
-        let output = Rect::new(0, 0, self.output_size.w, self.output_size.h);
-        let area = primary_work_area(
-            output,
-            Rect::new(zone.loc.x, zone.loc.y, zone.size.w, zone.size.h),
-            &struts,
-            self.dock_reserve,
-        );
-        let origin = self.output.current_location();
-        Rect::new(
-            area.x.saturating_add(origin.x),
-            area.y.saturating_add(origin.y),
-            area.w,
-            area.h,
-        )
-    }
-
-    /// Marks the layer maps as needing one `arrange` before the next work-area read.
-    /// Layer layout changes also move pixels, so this funnels into a paint request:
-    /// without it, an output retirement could rearrange layers on the next
-    /// work-area read while the cached scene still served the old arrangement.
-    pub(crate) fn mark_layer_layout_dirty(&self) {
-        self.layer_layout_dirty.set(true);
-        self.request_paint();
-    }
-
-    /// Arranges every layer map once after a layer change. `arrange` walks each layer surface tree
-    /// and its popups, so it must not run per work-area read: only a layer event or an output size
-    /// change makes it stale.
-    pub(crate) fn arrange_layers_if_dirty(&self) {
-        let size = (self.output_size.w, self.output_size.h);
-        if !self.layer_layout_dirty.replace(false) && self.arranged_output_size.get() == size {
-            return;
-        }
-        self.arranged_output_size.set(size);
-        layer_map_for_output(&self.output).arrange();
-        for out in &self.output_handles {
-            layer_map_for_output(out).arrange();
-        }
-    }
-
-    /// Sanitized unmanaged struts that reserve space on output `name`, in its local coordinates.
-    fn struts_on(&self, name: &str, size: (i32, i32)) -> Vec<[i32; 4]> {
-        // Most sessions have no strut at all (or the dock publishes none): building the owned
-        // list, the per-output Vec and the sanitized copy for nothing is the common-case waste.
-        if self.unmanaged.iter().all(|entry| entry.strut.is_none()) {
-            return Vec::new();
-        }
-        // `_NET_WM_STRUT*` are X pixels; XWayland runs at the client scale, so the layout (logical)
-        // reservation is the pixel value divided by that scale. Identity at 100% and when not sharp.
-        let scale = self.xwayland_scale();
-        let owned: Vec<(Rect, [i32; 4])> = self
-            .unmanaged
-            .iter()
-            .filter_map(|entry| {
-                let strut = entry
-                    .strut?
-                    .map(|px| scale.from_x11(flamewm_space::Px::new(px)).value);
-                let geometry = entry.placed_geometry();
-                let rect = Rect::new(
-                    geometry.loc.x,
-                    geometry.loc.y,
-                    geometry.size.w,
-                    geometry.size.h,
-                );
-                Some((rect, strut))
-            })
-            .collect();
-        // EWMH struts are measured from the layout's edges; the work area of `name` needs its own.
-        let output = self.output_rect_on(name);
-        let layout = crate::output_layout::layout_bounds(&self.pointer_layout).unwrap_or(output);
-        crate::output_layout::struts_on_output(
-            &self.pointer_layout,
-            &self.layout_outputs,
-            &self.primary_name,
-            &owned,
-            name,
-        )
-        .into_iter()
-        .map(|strut| crate::output_layout::strut_to_output_edges(strut, layout, output))
-        .filter_map(|strut| flamewm_window_core::strut::sanitize_strut(strut, None, size))
-        .collect()
-    }
-
-    /// Output-local layout rect of `name`: its row in the placed layout, or the primary output.
-    pub fn output_rect_on(&self, name: &str) -> Rect {
-        self.layout_outputs
-            .iter()
-            .position(|n| n == name)
-            .and_then(|index| self.pointer_layout.get(index).copied())
-            .unwrap_or_else(|| self.output_rect())
-    }
-
-    /// Output-local layout rect of a live output handle: the same row lookup as
-    /// [`Self::output_rect_on`], without allocating the output's name.
-    pub fn output_rect_of_handle(&self, output: &Output) -> Rect {
-        if output == &self.output {
-            return self.output_rect_on(&self.primary_name);
-        }
-        self.layout_outputs
-            .iter()
-            .position(|name| self.output_handle_ref(name) == output)
-            .and_then(|index| self.pointer_layout.get(index).copied())
-            .unwrap_or_else(|| self.output_rect())
-    }
-
-    /// Work area of output `name`: its layer zone and the unmanaged struts whose window sits on it,
-    /// lifted to layout coordinates. The Dock stays on the primary output.
-    pub fn work_area_on(&self, name: &str) -> Rect {
-        if name == self.primary_name {
-            return self.work_area();
-        }
-        let out = self.output_handle(name);
-        self.arrange_layers_if_dirty();
-        let map = layer_map_for_output(&out);
-        let zone = map.non_exclusive_zone();
-        let zone = Rect::new(zone.loc.x, zone.loc.y, zone.size.w, zone.size.h);
-        let output = self.output_rect_on(name);
-        let struts = self.struts_on(name, (output.w, output.h));
-        let zone = reserve_struts(zone, struts.into_iter());
-        crate::output_layout::zone_in_layout(output, zone)
-    }
-
-    /// Full geometry of the output the window's rect sits on, the primary output when none does.
-    ///
-    /// Fullscreen uses this rect, not the work area: `KWin`'s `FullScreenArea` is `output->geometryF()`
-    /// and ignores panels and struts, so a game gets the whole screen and a panel cannot sit over it.
-    pub fn output_rect_of(&self, id: crate::model::WindowId) -> Rect {
-        let Some(rect) = self.model.get(id).map(|w| w.rect) else {
-            return self.output_rect();
-        };
-        let name = crate::output_layout::output_name_for_rect(
-            &self.pointer_layout,
-            &self.layout_outputs,
-            rect,
-            &self.primary_name,
-        );
-        self.output_rect_on(name)
-    }
-
-    /// Output rect (global logical) that holds `rect`, the primary output when none does.
-    /// Used for override-redirect windows, which have no model entry.
-    pub fn output_rect_for_rect(&self, rect: Rect) -> Rect {
-        let name = crate::output_layout::output_name_for_rect(
-            &self.pointer_layout,
-            &self.layout_outputs,
-            rect,
-            &self.primary_name,
-        );
-        self.output_rect_on(name)
-    }
-
-    /// Name of the output the window's rect sits on, the primary output when none does.
-    pub fn window_output_name(&self, id: crate::model::WindowId) -> &str {
-        let rect = self.model.get(id).map_or(Rect::new(0, 0, 0, 0), |w| w.rect);
-        crate::output_layout::output_name_for_rect(
-            &self.pointer_layout,
-            &self.layout_outputs,
-            rect,
-            &self.primary_name,
-        )
-    }
-
-    /// Work area of the output the window's rect sits on, the primary output when none does.
-    pub fn work_area_of(&self, id: crate::model::WindowId) -> Rect {
-        let Some(rect) = self.model.get(id).map(|w| w.rect) else {
-            return self.work_area();
-        };
-        let name = crate::output_layout::output_name_for_rect(
-            &self.pointer_layout,
-            &self.layout_outputs,
-            rect,
-            &self.primary_name,
-        );
-        self.work_area_on(name)
-    }
-
-    /// Work area of the output under the pointer, where snapping and move-snap apply.
-    ///
-    /// Runs on every pointer motion of a move/resize grab, so it stays allocation-free: the
-    /// output's name is borrowed from the layout instead of being cloned into a `String`.
-    pub fn pointer_work_area(&self) -> Rect {
-        match crate::output_layout::output_at(&self.pointer_layout, self.pointer.x, self.pointer.y)
-            .and_then(|index| self.layout_outputs.get(index))
-        {
-            Some(name) => self.work_area_on(name),
-            None => self.work_area(),
-        }
-    }
-
-    /// Refits placements on each output whose work area changed, once per change. Outputs whose
-    /// work area is untouched keep their placements, so a strut on one output never moves another.
-    pub(crate) fn reflow_if_work_area_changed(&mut self) {
-        let primary = self.primary_name.clone();
-        let mut names = self.layout_outputs.clone();
-        if !names.contains(&primary) {
-            names.push(primary);
-        }
-        let current: Vec<(String, Rect)> = names
-            .iter()
-            .map(|name| {
-                let work = self.work_area_on(name);
-                (name.clone(), work)
-            })
-            .collect();
-        self.model.set_primary_output(&self.primary_name);
-        for (name, work) in &current {
-            self.model.record_work_area(name, *work);
-        }
-        self.model.retain_work_areas(&names);
-        // An output that returned gets its suspended fullscreen windows back, re-requested with its
-        // full rect (G05). Only the windows suspended on that output are touched.
-        for name in &names {
-            for id in self.model.suspended_fullscreen_on(name) {
-                // Compositor re-request, not a client ask: must not set `fullscreen_requested`.
-                self.reapply_fullscreen_on(id, Some(name.as_str()), true);
-            }
-        }
-        let changed = changed_work_areas(&self.cached_work_areas, &current);
-        self.cached_work_areas = current;
-        // A shrunk or unplugged output can leave the pointer past its edge; keep it on screen. Clamp
-        // against the whole layout, as pointer motion does, so a point on a secondary output stays.
-        let (px, py) = outputs::pointer_after_reflow(
-            (self.pointer.x, self.pointer.y),
-            &self.pointer_layout,
-            self.output_rect(),
-        );
-        self.pointer = Point::from((px, py));
-        self.pointer_hit = None;
-        let mut fitted = Vec::new();
-        for (name, previous, work) in &changed {
-            let rect = self.output_rect_on(name);
-            // One pass classifies the managed stack for this output. The previous code walked the
-            // whole stack three times and tested membership with `Vec::contains`, which made each
-            // output's reflow O(windows²).
-            let mut ids: Vec<WindowId> = Vec::new();
-            let mut floating: Vec<WindowId> = Vec::new();
-            let mut fullscreen: Vec<WindowId> = Vec::new();
-            for window in self.model.managed() {
-                if !self.rect_on_output(window.rect, name) {
-                    continue;
-                }
-                ids.push(window.id);
-                match window.mode {
-                    Mode::Normal => floating.push(window.id),
-                    Mode::Fullscreen => fullscreen.push(window.id),
-                    Mode::Snapped(_) | Mode::Maximized => {}
-                }
-            }
-            ids.sort_unstable();
-            fitted.extend(refit_model_placements(
-                &mut self.model,
-                *previous,
-                *work,
-                |window| ids.binary_search(&window.id).is_ok(),
-            ));
-            // Fullscreen follows the whole output, not the work area the refit just laid out.
-            for id in fullscreen {
-                self.model.set_rect(id, rect);
-                if !fitted.contains(&id) {
-                    fitted.push(id);
-                }
-            }
-            fitted.extend(
-                floating
-                    .into_iter()
-                    .filter(|id| self.model.clamp_floating_window_into(*id, rect)),
-            );
-        }
-        for id in fitted {
-            self.apply_geometry(id);
-        }
-        if !changed.is_empty() {
-            self.request_redraw();
-        }
-    }
-
-    /// Whether `rect` sits on output `name`, by the same rule `work_area_of` applies.
-    fn rect_on_output(&self, rect: Rect, name: &str) -> bool {
-        crate::output_layout::output_name_for_rect(
-            &self.pointer_layout,
-            &self.layout_outputs,
-            rect,
-            &self.primary_name,
-        ) == name
-    }
-
-    /// Sends the configure a resize grab deferred. Called once per paint, so a burst of pointer
-    /// motion between frames costs one configure.
-    pub fn flush_pending_configure(&mut self) {
-        // A client that acked off the commit path still gets exactly one final paint; an
-        // unresponsive one is recovered by the bounded timer below.
-        self.settle_geometry_transaction(Instant::now());
-        if self.grab.is_none() {
-            // A finished (or cancelled) drag must not leave a trailing slot for the next one;
-            // release already committed the final geometry and asked for its paint.
-            let mut gate = self.resize_pacing.get();
-            gate.clear();
-            self.resize_pacing.set(gate);
-        }
-        let Some(id) = self.pending_configure else {
-            return;
-        };
-        if self.resize_configure_held(id) {
-            // The client still owes the ack for its last size: keep the newest geometry queued. No
-            // poll timer: the next flush comes from the ack's paint or the geometry deadline timer.
-            return;
-        }
-        self.pending_configure = None;
-        self.apply_geometry(id);
-    }
-
-    /// True while an interactive resize of `id` must hold its next configure: the client has not yet
-    /// acknowledged a configure we already sent, and a newer size would only queue behind it. A
-    /// release clears `grab` first, so the final size is never held.
-    fn resize_configure_held(&self, id: WindowId) -> bool {
-        if !matches!(self.grab, Some(Grab::Resize { id: grabbed, .. }) if grabbed == id) {
-            return false;
-        }
-        // The hold lasts only while the tracked configure is outstanding. Its ack or the geometry
-        // deadline (`GEOMETRY_ACK_TIMEOUT`, settled before this check) releases it, so an
-        // unresponsive client can never hold the final size past that bound.
-        if self.geometry_txn.waiting_id() != Some(id) {
-            return false;
-        }
-        let Some(surface) = self.toplevel(id) else {
-            return false;
-        };
-        with_states(surface.wl_surface(), |states| {
-            states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .is_some_and(|data| {
-                    data.lock()
-                        .is_ok_and(|role| !role.pending_configures().is_empty())
-                })
-        })
-    }
-
-    /// True when `surface` belongs to the window whose geometry configure is still awaited. Other
-    /// surfaces (layers, popups, other windows) must not settle that transaction.
-    ///
-    /// Compares against the awaited window's live surface from `window_wl_surface`, the same
-    /// toplevel-or-X11 source that `window_for_surface` scans, but by id instead of a full scan.
-    /// A surface stored at `begin` would go stale: an X11 window may gain its `wl_surface` later.
-    pub(crate) fn geometry_awaits_surface(&self, surface: &WlSurface) -> bool {
-        let Some(waiting) = self.geometry_txn.waiting_id() else {
-            return false;
-        };
-        self.window_wl_surface(waiting)
-            .is_some_and(|own| own == *surface)
-    }
-
-    /// Records the one configure that is now outstanding and arms its bounded recovery timer.
-    fn note_geometry_configure(&mut self, id: WindowId, key: GeometryKey, serial: Serial) {
-        self.geometry_txn
-            .begin(id, key, u32::from(serial), Instant::now());
-        self.arm_geometry_timeout(GEOMETRY_ACK_TIMEOUT);
-    }
-
-    fn arm_geometry_timeout(&mut self, wait: Duration) {
-        if self.geometry_timer_armed.replace(true) {
-            return;
-        }
-        let inserted = self.loop_handle.insert_source(
-            smithay::reexports::calloop::timer::Timer::from_duration(wait),
-            |_, (), state| {
-                state.geometry_timer_armed.set(false);
-                let now = Instant::now();
-                state.settle_geometry_transaction(now);
-                // Settle only requests a repaint. When the deadline settled the transaction and a
-                // newer size is queued, send it now: flush re-enters settle as a no-op (nothing is
-                // waiting any more), and it cannot re-arm a hold that is not outstanding.
-                if needs_flush_after_deadline(
-                    state.pending_configure.is_some(),
-                    !state.geometry_txn.is_waiting(),
-                ) {
-                    state.flush_pending_configure();
-                }
-                // An older timer can fire inside a newer configure's window (it was armed before that
-                // configure began). Re-arm for the rest of this configure's own deadline, so the bound
-                // holds for every configure and no hold waits on a poll.
-                if let Some(left) = state.geometry_txn.remaining(now) {
-                    state.arm_geometry_timeout(left);
-                }
-                smithay::reexports::calloop::timer::TimeoutAction::Drop
-            },
-        );
-        if inserted.is_err() {
-            self.geometry_timer_armed.set(false);
-            // A timer that cannot be installed must not become an unbounded wait.
-            self.geometry_txn.finish();
-            self.request_redraw();
-        }
-    }
-
-    /// Keeps the drawn frame of `id` until the client answers with the new size.
-    fn hold_geometry(&mut self, id: WindowId) {
-        let Some(target) = self.model.get(id).map(crate::geometry_hold::Geom::of) else {
-            return;
-        };
-        let buffer = self.window_buffer_size(id);
-        // A repeat of the held target keeps its armed timer and deadline: no second timer.
-        let repeat = self.holds.is_sent(id, target);
-        if !self.holds.request(id, target, buffer, Instant::now()) || repeat {
-            return;
-        }
-        // Each new target gets its own bound. A timer that cannot be installed means no hold.
-        let timer = smithay::reexports::calloop::timer::Timer::from_duration(
-            crate::geometry_hold::HOLD_TIMEOUT,
-        );
-        let inserted = self.loop_handle.insert_source(timer, |_, (), state| {
-            if state.holds.expire(Instant::now()) {
-                state.request_redraw();
-            }
-            smithay::reexports::calloop::timer::TimeoutAction::Drop
-        });
-        if inserted.is_err() {
-            self.holds.forget(id);
-        }
-    }
-
-    fn window_buffer_size(&self, id: WindowId) -> Option<(i32, i32)> {
-        let surface = self.window_wl_surface(id)?;
-        smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |state| {
-            state.surface_size().map(|size| (size.w, size.h))
-        })
-        .flatten()
-    }
-
-    /// Shows a held window at its new geometry once its commit answers the request.
-    pub(crate) fn release_geometry_hold(&mut self, surface: &WlSurface) {
-        let Some(id) = self.window_for_surface(surface) else {
-            return;
-        };
-        if !self.holds.is_held(id) {
-            return;
-        }
-        let Some(current) = self.model.get(id).map(crate::geometry_hold::Geom::of) else {
-            return;
-        };
-        let acked = self.toplevel(id).map(|toplevel| {
-            with_states(toplevel.wl_surface(), |states| {
-                states
-                    .data_map
-                    .get::<XdgToplevelSurfaceData>()
-                    .and_then(|data| data.lock().ok())
-                    .is_some_and(|data| data.pending_configures().is_empty())
-            })
-        });
-        let buffer = self.window_buffer_size(id);
-        if self.holds.committed(id, acked, buffer, current) {
-            self.request_redraw();
-        }
-    }
-
-    /// True when Smithay no longer lists the tracked serial as unacknowledged.
-    fn geometry_configure_acked(&self, id: WindowId, serial: Option<u32>) -> bool {
-        let Some(serial) = serial else {
-            return true;
-        };
-        let Some(surface) = self.toplevel(id) else {
-            return true;
-        };
-        with_states(surface.wl_surface(), |states| {
-            states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .and_then(|data| data.lock().ok())
-                .is_some_and(|data| {
-                    !data
-                        .pending_configures()
-                        .iter()
-                        .any(|configure| u32::from(configure.serial) == serial)
-                })
-        })
-    }
-
-    /// Completes a geometry transaction on ack, surface destruction or the bounded deadline.
-    /// Final model state is already installed; only the deferred repaint happens here.
-    pub(crate) fn settle_geometry_transaction(&mut self, now: Instant) {
-        let Some(id) = self.geometry_txn.waiting_id() else {
-            return;
-        };
-        let serial = self.geometry_txn.waiting_serial();
-        let done = self.geometry_txn.expired(now)
-            || self.toplevel(id).is_none()
-            || self.geometry_configure_acked(id, serial);
-        if !done {
-            return;
-        }
-        self.geometry_txn.finish();
-        // Ack or deadline: the fullscreen request settles either way, keeping the last valid rect.
-        self.model.settle_fullscreen(id);
-        self.request_redraw();
-    }
-
-    /// Pushes the model rectangle, state flags and server-side decoration mode to the client.
-    ///
-    /// Returns `true` when a configure was sent and its repaint was deferred until ack/timeout.
-    pub fn apply_geometry(&mut self, id: WindowId) -> bool {
-        self.apply_geometry_with(id, false)
-    }
-
-    /// Answers a client's own state request (fullscreen or unfullscreen) with a configure for the
-    /// current model, even when the model did not change (no-op or refused request). A client that
-    /// asked for a state waits for the configure, so it is never skipped.
-    pub fn answer_geometry_request(&mut self, id: WindowId) -> bool {
-        self.apply_geometry_with(id, true)
-    }
-
-    fn apply_geometry_with(&mut self, id: WindowId, force: bool) -> bool {
-        let Some(managed) = self.model.get(id) else {
-            self.geometry_txn.forget(id);
-            return false;
-        };
-        // Copy the few fields used below instead of cloning the whole `Managed` (which owns its
-        // output name): the borrow also has to end before `settle_fullscreen` takes `&mut self`.
-        let mode = managed.mode;
-        let rect = managed.rect;
-        let client_side = managed.client_side;
-        let fullscreen_pending = managed.fullscreen_phase == crate::model::FullscreenPhase::Pending;
-        let advertised = managed.fullscreen_advertised();
-        let activated = self.focused == Some(id);
-        if let Some(window) = self.x11_window(id).cloned() {
-            let _ = window.set_activated(activated);
-            let maximized = mode == Mode::Maximized;
-            if window.is_maximized() != maximized {
-                let _ = window.set_maximized(maximized);
-            }
-            let fullscreen = mode == Mode::Fullscreen;
-            if window.is_fullscreen() != fullscreen {
-                let _ = window.set_fullscreen(fullscreen);
-            }
-            let current = window.geometry();
-            // Entering fullscreen sizes the window to the whole output: a window that was maximized
-            // keeps its work-area size otherwise and leaves the taskbar strip and a right edge gap
-            // uncovered. After entry a client that picks its own mode keeps that size, and the
-            // stretch fills the output. Every other X11 window takes the managed rect.
-            // The model is logical; X11 takes native pixels (logical times the client scale).
-            let native = crate::xwayland::logical_to_x11(
-                Rectangle::new((rect.x, rect.y).into(), (rect.w, rect.h).into()),
-                self.xwayland_scale(),
-            );
-            let size = x11_target_size(
-                fullscreen,
-                fullscreen_pending,
-                (current.size.w, current.size.h),
-                (native.size.w, native.size.h),
-            );
-            let target = Rectangle::<i32, Logical>::new(native.loc, Size::from(size));
-            // ConfigureWindow is an X round trip: a focus-only update (activated) leaves the
-            // geometry untouched and must not send it again.
-            if current != target {
-                self.hold_geometry(id);
-                // Record the send, as `configure_x11` does: a later repeat of this rect must not be
-                // judged against a stale cached rect.
-                if window.configure(target).is_ok()
-                    && let Some(props) = self.props.as_ref()
-                {
-                    props.note_configure(window.window_id(), target);
-                }
-            }
-            // X11 has no configure ack; its final state is applied on this call.
-            self.model.settle_fullscreen(id);
-            return false;
-        }
-        let Some(surface) = self.toplevel(id).cloned() else {
-            self.geometry_txn.forget(id);
-            return false;
-        };
-        // Only an explicit request is advertised as xdg `fullscreen`; a borderless placement fills
-        // the output without that state.
-        let key = GeometryKey::new(
-            (rect.w, rect.h),
-            activated,
-            mode == Mode::Maximized,
-            advertised,
-            client_side,
-        );
-        // Smithay still sends the mandatory initial configure; afterwards an identical key is a
-        // duplicate round trip, even when several callers apply the same model change in one turn.
-        if geometry_configure_skipped(
-            force,
-            surface.has_pending_changes(),
-            self.geometry_txn.is_duplicate(id, key),
-        ) {
-            return false;
-        }
-        surface.with_pending_state(|state| {
-            state.size = Some(Size::from((rect.w, rect.h)));
-            state.decoration_mode = Some(decoration_mode_for(client_side));
-            set_state(&mut state.states, xdg_toplevel::State::Activated, activated);
-            set_state(
-                &mut state.states,
-                xdg_toplevel::State::Maximized,
-                mode == Mode::Maximized,
-            );
-            set_state(
-                &mut state.states,
-                xdg_toplevel::State::Fullscreen,
-                advertised,
-            );
-        });
-        // A forced answer sends its configure even when Smithay has nothing pending, so the client
-        // always gets the reply to its newest request.
-        let sent = if force {
-            Some(surface.send_configure())
-        } else {
-            surface.send_pending_configure()
-        };
-        if let Some(serial) = sent {
-            self.hold_geometry(id);
-            self.note_geometry_configure(id, key, serial);
-            true
-        } else {
-            // Smithay coalesced this into a state the client already owes or has acked.
-            self.geometry_txn.note_current(id, key);
-            self.model.settle_fullscreen(id);
-            false
-        }
-    }
-
-    pub fn layer_initial_configure_sent(surface: &WlSurface) -> bool {
-        with_states(surface, |states| {
-            states
-                .data_map
-                .get::<LayerSurfaceData>()
-                .is_none_or(|data| data.lock().map_or(true, |d| d.initial_configure_sent))
-        })
-    }
-
-    /// Compositor state for a client: our own clients carry `ClientState`, `XWayland` carries its own.
-    pub fn client_compositor_state(client: &Client) -> &CompositorClientState {
-        if let Some(data) = client.get_data::<ClientState>() {
-            return &data.compositor;
-        }
-        if let Some(data) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
-            return &data.compositor_state;
-        }
-        missing_client_compositor_state()
-    }
-
-    /// Advertise `wp_linux_drm_syncobj_v1` against the live scanout card. Called from the DRM paint
-    /// path, so renderer rebuild/resume automatically retargets imported timelines to the new fd.
-    #[cfg(feature = "drm")]
-    pub(crate) fn ensure_drm_syncobj(&mut self, device: &smithay::backend::drm::DrmDeviceFd) {
-        use smithay::wayland::drm_syncobj::DrmSyncobjState;
-        if self.drm_syncobj.is_none() {
-            let state = DrmSyncobjState::new::<State>(&self.display, device.clone());
-            self.drm_syncobj = Some(state);
-            self.drm_syncobj_device = Some(device.clone());
-        } else if self.drm_syncobj_device.as_ref() != Some(device) {
-            if let Some(state) = self.drm_syncobj.as_mut() {
-                state.update_device(device.clone());
-            }
-            self.drm_syncobj_device = Some(device.clone());
-        }
-    }
-
-    /// Withdraw the global when the scanout card is gone; clients must fall back to implicit sync.
-    #[cfg(feature = "drm")]
-    pub(crate) fn disable_drm_syncobj(&mut self) {
-        if let Some(state) = self.drm_syncobj.take() {
-            let global = state.into_global();
-            self.display.remove_global::<State>(global);
-        }
-        self.drm_syncobj_device = None;
     }
 }
 
@@ -2482,502 +1165,31 @@ impl Drop for State {
 }
 
 #[cfg(test)]
-mod paint_queue_tests {
-    use super::{MAX_PENDING_PAINT_ITEMS, has_paint_queue_room};
-
-    #[test]
-    fn paint_queue_refuses_overflow() {
-        assert!(has_paint_queue_room(MAX_PENDING_PAINT_ITEMS - 1));
-        assert!(!has_paint_queue_room(MAX_PENDING_PAINT_ITEMS));
-        assert!(!has_paint_queue_room(MAX_PENDING_PAINT_ITEMS + 1));
-    }
-}
+mod paint_queue_tests;
 
 #[cfg(test)]
-mod geometry_answer_tests {
-    use super::{
-        GeometryKey, GeometryTransaction, geometry_configure_skipped, needs_flush_after_deadline,
-    };
-
-    #[test]
-    fn deadline_flushes_only_a_queued_size_whose_transaction_settled() {
-        assert!(needs_flush_after_deadline(true, true));
-        assert!(
-            !needs_flush_after_deadline(true, false),
-            "ack still owed: keep holding"
-        );
-        assert!(!needs_flush_after_deadline(false, true), "nothing queued");
-        assert!(!needs_flush_after_deadline(false, false));
-    }
-    use crate::model::WindowId;
-
-    fn key(w: i32) -> GeometryKey {
-        GeometryKey::new((w, 1080), true, false, true, false)
-    }
-
-    #[test]
-    fn a_plain_reapply_of_the_sent_geometry_is_skipped() {
-        assert!(geometry_configure_skipped(false, false, true));
-    }
-
-    #[test]
-    fn a_forced_answer_is_never_skipped() {
-        // A no-op or refused fullscreen request must still get its configure, even when identical.
-        assert!(!geometry_configure_skipped(true, false, true));
-        assert!(!geometry_configure_skipped(true, false, false));
-        assert!(!geometry_configure_skipped(true, true, true));
-    }
-
-    #[test]
-    fn a_changed_or_pending_geometry_is_never_skipped() {
-        assert!(!geometry_configure_skipped(false, true, true));
-        assert!(!geometry_configure_skipped(false, false, false));
-    }
-
-    #[test]
-    fn a_refused_request_keeps_the_last_sent_key_for_the_answer() {
-        // The refused fullscreen answer re-sends the last valid key; the txn records that key as sent.
-        let mut txn = GeometryTransaction::default();
-        let id: WindowId = WindowId::default();
-        txn.note_current(id, key(1920));
-        assert!(txn.is_duplicate(id, key(1920)));
-        assert!(!geometry_configure_skipped(
-            true,
-            false,
-            txn.is_duplicate(id, key(1920))
-        ));
-    }
-}
+mod geometry_answer_tests;
 
 #[cfg(test)]
-mod primary_work_area_tests {
-    use super::*;
-
-    const OUTPUT: Rect = Rect::new(0, 0, 1280, 800);
-
-    fn inside(rect: Rect) -> bool {
-        rect.w >= 0
-            && rect.h >= 0
-            && rect.x >= 0
-            && rect.y >= 0
-            && rect.x + rect.w <= OUTPUT.w
-            && rect.y + rect.h <= OUTPUT.h
-    }
-
-    #[test]
-    fn wrapped_negative_zone_falls_back_to_the_full_output() {
-        // Negative y and height from a hostile exclusive_zone: no usable zone, so full output.
-        assert_eq!(
-            primary_work_area(OUTPUT, Rect::new(0, -40, 1280, -800), &[], None),
-            OUTPUT
-        );
-    }
-
-    #[test]
-    fn hostile_strut_near_i32_max_keeps_the_area_inside_the_output() {
-        let struts = [[0, 0, i32::MAX, i32::MAX]];
-        let area = primary_work_area(OUTPUT, Rect::new(0, 0, 1280, 800), &struts, None);
-        assert!(inside(area), "{area:?} escaped the output");
-        assert_eq!(area.h, 0);
-    }
-
-    #[test]
-    fn healthy_zone_passes_through_unchanged() {
-        let zone = Rect::new(0, 32, 1280, 768);
-        assert_eq!(primary_work_area(OUTPUT, zone, &[], None), zone);
-    }
-}
+mod primary_work_area_tests;
 
 #[cfg(test)]
-mod dock_work_area_tests {
-    use super::*;
-    use flamewm_window_core::dock_reserve::{ReserveEdge, dock_extent};
-
-    const OUTPUT: Rect = Rect::new(0, 0, 1280, 800);
-
-    /// The `work_area()` pipeline with the unmanaged struts (already sanitized) and the Dock.
-    fn work_area(zone: Rect, struts: &[[i32; 4]], dock: Option<(ReserveEdge, i32)>) -> Rect {
-        work_area_with_dock(zone, struts, dock)
-    }
-
-    #[test]
-    fn dock_strut_on_its_edge_is_not_reserved_twice() {
-        // Bottom Dock at 58 px publishes its strut as [l, r, t, b] = [0, 0, 0, 58].
-        let dock = Some((ReserveEdge::Bottom, dock_extent(32)));
-        assert_eq!(
-            work_area(OUTPUT, &[[0, 0, 0, dock_extent(32)]], dock),
-            Rect::new(0, 0, 1280, 800 - dock_extent(32))
-        );
-    }
-
-    #[test]
-    fn dock_strut_with_a_taskbar_reserves_the_edge_once() {
-        // Taskbar 44 px and Dock strut 58 px on the same edge: max per edge gives 58, not 102.
-        let struts = [[0, 0, 0, 44], [0, 0, 0, dock_extent(32)]];
-        let dock = Some((ReserveEdge::Bottom, dock_extent(32)));
-        assert_eq!(
-            work_area(OUTPUT, &struts, dock),
-            Rect::new(0, 0, 1280, 800 - dock_extent(32))
-        );
-    }
-
-    #[test]
-    fn dock_stacks_above_a_bottom_taskbar() {
-        let taskbar = [[0, 0, 0, 44]];
-        let work = work_area(
-            OUTPUT,
-            &taskbar,
-            Some((ReserveEdge::Bottom, dock_extent(48))),
-        );
-        assert_eq!(work, Rect::new(0, 0, 1280, 800 - 44 - dock_extent(48)));
-    }
-
-    #[test]
-    fn dock_alone_cuts_only_its_edge() {
-        let work = work_area(OUTPUT, &[], Some((ReserveEdge::Left, dock_extent(48))));
-        assert_eq!(
-            work,
-            Rect::new(dock_extent(48), 0, 1280 - dock_extent(48), 800)
-        );
-    }
-
-    #[test]
-    fn hidden_dock_and_no_taskbar_leave_the_output_whole() {
-        assert_eq!(work_area(OUTPUT, &[], None), OUTPUT);
-    }
-
-    #[test]
-    fn taskbar_on_each_edge_cuts_only_its_own_side() {
-        assert_eq!(
-            work_area(OUTPUT, &[[0, 0, 44, 0]], None),
-            Rect::new(0, 44, 1280, 756),
-            "top"
-        );
-        assert_eq!(
-            work_area(OUTPUT, &[[0, 0, 0, 44]], None),
-            Rect::new(0, 0, 1280, 756),
-            "bottom"
-        );
-        assert_eq!(
-            work_area(OUTPUT, &[[72, 0, 0, 0]], None),
-            Rect::new(72, 0, 1208, 800),
-            "left"
-        );
-        assert_eq!(
-            work_area(OUTPUT, &[[0, 72, 0, 0]], None),
-            Rect::new(0, 0, 1208, 800),
-            "right"
-        );
-    }
-
-    #[test]
-    fn fullscreen_reflows_above_a_taskbar_that_appears_later() {
-        // Fullscreen starts on the bare output, then a bottom taskbar reserves its strip.
-        let mut model = WindowModel::new(1);
-        model.configure(false, 0);
-        model.add(1, Rect::new(80, 80, 600, 400), 0);
-        model.set_fullscreen(1, OUTPUT, true);
-        assert_eq!(model.get(1).unwrap().rect, OUTPUT);
-
-        let work = work_area(OUTPUT, &[[0, 0, 0, 44]], None);
-        assert_eq!(
-            refit_model_placements(&mut model, OUTPUT, work, |_| true),
-            vec![1]
-        );
-        // Fullscreen covers the whole output: a taskbar appearing later does not shrink the game.
-        assert_eq!(model.get(1).unwrap().rect, OUTPUT);
-        assert_eq!(model.get(1).unwrap().mode, Mode::Fullscreen);
-    }
-
-    /// `KWin`'s `Workspace::rearrange` keeps one client area per screen and reports only the
-    /// screens whose area changed. A panel on output B must reflow B alone, not output A.
-    #[test]
-    fn strut_on_the_secondary_output_reflows_only_that_output() {
-        let primary = Rect::new(0, 0, 1280, 800);
-        let secondary = Rect::new(1280, 0, 1920, 1080);
-        let secondary_with_panel = Rect::new(1280, 0, 1920, 1036);
-        let previous = [("A".to_owned(), primary), ("B".to_owned(), secondary)];
-        let current = [
-            ("A".to_owned(), primary),
-            ("B".to_owned(), secondary_with_panel),
-        ];
-        assert_eq!(
-            changed_work_areas(&previous, &current),
-            vec![("B".to_owned(), secondary, secondary_with_panel)]
-        );
-    }
-}
+mod dock_work_area_tests;
 
 #[cfg(test)]
-mod x11_target_size_tests {
-    use super::x11_target_size;
-
-    #[test]
-    fn entering_fullscreen_covers_the_output_not_the_old_work_area() {
-        assert_eq!(
-            x11_target_size(true, true, (1920, 1040), (1920, 1080)),
-            (1920, 1080)
-        );
-    }
-
-    #[test]
-    fn a_fullscreen_client_keeps_its_own_mode_after_entry() {
-        assert_eq!(
-            x11_target_size(true, false, (800, 600), (1920, 1080)),
-            (800, 600)
-        );
-        assert_eq!(
-            x11_target_size(true, false, (0, 0), (1920, 1080)),
-            (1920, 1080)
-        );
-    }
-
-    #[test]
-    fn windowed_x11_takes_the_managed_rect() {
-        assert_eq!(
-            x11_target_size(false, false, (800, 600), (640, 480)),
-            (640, 480)
-        );
-    }
-}
+mod x11_target_size_tests;
 
 #[cfg(test)]
-mod missing_client_state_tests {
-    use super::missing_client_compositor_state;
-
-    #[test]
-    fn missing_client_data_falls_back_to_one_shared_default() {
-        let first = std::ptr::from_ref(missing_client_compositor_state());
-        let second = std::ptr::from_ref(missing_client_compositor_state());
-        assert_eq!(first, second);
-    }
-}
+mod missing_client_state_tests;
 
 #[cfg(test)]
-mod geometry_transaction_tests {
-    use std::time::{Duration, Instant};
-
-    use super::{GEOMETRY_ACK_TIMEOUT, GeometryKey, GeometryTransaction};
-
-    #[test]
-    fn repeated_identical_geometry_is_suppressed_until_state_changes() {
-        let start = Instant::now();
-        let key = GeometryKey::new((800, 600), true, false, false, false);
-        let mut txn = GeometryTransaction::default();
-
-        assert!(!txn.is_duplicate(7, key));
-        txn.begin(7, key, 41, start);
-        assert!(txn.is_duplicate(7, key));
-        assert!(txn.is_waiting());
-        assert_eq!(txn.waiting_id(), Some(7));
-
-        // A second caller applying the same model state must not send another configure.
-        txn.note_current(7, key);
-        assert!(txn.is_duplicate(7, key));
-
-        let resized = GeometryKey::new((1024, 768), true, false, false, false);
-        assert!(!txn.is_duplicate(7, resized));
-        txn.begin(7, resized, 42, start);
-        assert!(txn.is_duplicate(7, resized));
-    }
-
-    #[test]
-    fn unacknowledged_configure_recovers_at_the_deadline() {
-        let start = Instant::now();
-        let key = GeometryKey::new((800, 600), false, true, false, false);
-        let mut txn = GeometryTransaction::default();
-        txn.begin(9, key, 43, start);
-
-        assert!(!txn.expired(start));
-        assert!(
-            !txn.expired(
-                (start + GEOMETRY_ACK_TIMEOUT)
-                    .checked_sub(Duration::from_millis(1))
-                    .unwrap()
-            )
-        );
-        assert!(txn.expired(start + GEOMETRY_ACK_TIMEOUT));
-
-        txn.finish();
-        assert!(!txn.is_waiting());
-        assert_eq!(txn.waiting_id(), None);
-        // A late ack cannot revive the finished transaction or send a duplicate configure.
-        assert!(txn.is_duplicate(9, key));
-    }
-
-    #[test]
-    fn a_stale_timer_wake_leaves_the_newer_configure_its_full_deadline() {
-        let start = Instant::now();
-        let key = GeometryKey::new((800, 600), false, true, false, false);
-        let mut txn = GeometryTransaction::default();
-        txn.begin(9, key, 44, start);
-
-        // A timer armed for an older configure fires 100 ms into this one's window.
-        let wake = start + Duration::from_millis(100);
-        assert!(!txn.expired(wake));
-        assert_eq!(
-            txn.remaining(wake),
-            Some(
-                GEOMETRY_ACK_TIMEOUT
-                    .checked_sub(Duration::from_millis(100))
-                    .unwrap()
-            )
-        );
-        assert_eq!(txn.remaining(start + GEOMETRY_ACK_TIMEOUT), None);
-    }
-
-    #[test]
-    fn destroyed_window_drops_its_waiting_configure() {
-        let key = GeometryKey::new((640, 480), true, false, true, false);
-        let mut txn = GeometryTransaction::default();
-        txn.begin(11, key, 44, Instant::now());
-        assert!(txn.is_waiting());
-
-        txn.forget(11);
-        assert!(!txn.is_waiting());
-        assert!(!txn.is_duplicate(11, key));
-    }
-
-    #[test]
-    fn hiding_one_window_does_not_cancel_another_windows_configure() {
-        let key = GeometryKey::new((640, 480), true, false, false, false);
-        let mut txn = GeometryTransaction::default();
-        txn.begin(12, key, 45, Instant::now());
-
-        // Refocus may already have issued a configure to the next visible window.
-        txn.forget(11);
-        assert_eq!(txn.waiting_id(), Some(12));
-        txn.forget(12);
-        assert!(!txn.is_waiting());
-    }
-}
+mod geometry_transaction_tests;
 
 #[cfg(test)]
-mod surface_window_cache_tests {
-    use super::SurfaceWindowLookup::{Hit, Miss};
-    use super::{CachedSurfaceWindow, SURFACE_WINDOW_CACHE_MAX, SurfaceWindowCache};
-
-    fn entry(
-        window: Option<u64>,
-        revision: u64,
-        count: usize,
-        pending: usize,
-    ) -> CachedSurfaceWindow {
-        CachedSurfaceWindow {
-            window,
-            model_revision: revision,
-            managed_count: count,
-            pending_associations: pending,
-        }
-    }
-
-    #[test]
-    fn map_populates_and_unmap_changes_invalidate_the_answer() {
-        let mut cache = SurfaceWindowCache::<u64>::default();
-        cache.insert(7, entry(Some(3), 5, 2, 0));
-        assert_eq!(cache.get(&7, 5, 2), Hit(Some(3)));
-        // A stale model revision (workspace, minimise, destroy) or a changed managed set must not
-        // answer from the cache, even though the surface id is unchanged.
-        assert_eq!(cache.get(&7, 6, 2), Miss);
-        assert_eq!(cache.get(&7, 5, 1), Miss);
-        assert_eq!(cache.get(&8, 5, 2), Miss);
-    }
-
-    #[test]
-    fn invalidation_removes_one_surface_and_clear_removes_all() {
-        let mut cache = SurfaceWindowCache::<u64>::default();
-        cache.insert(7, entry(Some(3), 1, 2, 0));
-        cache.insert(8, entry(None, 1, 2, 0));
-        cache.invalidate(&7);
-        assert_eq!(cache.get(&7, 1, 2), Miss);
-        assert_eq!(cache.get(&8, 1, 2), Hit(None));
-        cache.clear();
-        assert_eq!(cache.get(&8, 1, 2), Miss);
-        assert!(cache.is_empty());
-    }
-
-    #[test]
-    fn pending_x11_association_keeps_the_answer_provisional() {
-        let mut cache = SurfaceWindowCache::<u64>::default();
-        // An unassociated X11 surface can still be answered `None`; once it associates, that same
-        // surface gains an owner without any model revision or window-count change.
-        cache.insert(7, entry(None, 1, 2, 1));
-        assert_eq!(cache.get(&7, 1, 2), Miss, "provisional answer is a miss");
-        cache.insert(7, entry(Some(9), 1, 2, 0));
-        assert_eq!(cache.get(&7, 1, 2), Hit(Some(9)));
-    }
-
-    #[test]
-    fn repeat_commits_do_not_rescan_managed_windows() {
-        let mut cache = SurfaceWindowCache::<u64>::default();
-        let mut scans = 0;
-        let mut lookup = |key: u64, revision: u64, count: usize| -> Option<u64> {
-            if let Hit(window) = cache.get(&key, revision, count) {
-                return window;
-            }
-            scans += 1;
-            let found = (key == 7).then_some(3);
-            cache.insert(key, entry(found, revision, count, 0));
-            found
-        };
-        for _ in 0..20 {
-            assert_eq!(lookup(7, 1, 2), Some(3));
-            assert_eq!(lookup(8, 1, 2), None);
-        }
-        assert_eq!(scans, 2, "one scan per distinct surface, repeats are O(1)");
-    }
-
-    #[test]
-    fn cache_is_bounded() {
-        let mut cache = SurfaceWindowCache::<u64>::default();
-        for key in 0..(SURFACE_WINDOW_CACHE_MAX as u64 + 5) {
-            cache.insert(key, entry(Some(key + 100), 1, 2, 0));
-        }
-        assert!(cache.len() <= SURFACE_WINDOW_CACHE_MAX);
-        // The oldest entries were dropped when the bound was hit.
-        assert_eq!(cache.get(&0, 1, 2), Miss);
-    }
-}
+mod surface_window_cache_tests;
 
 #[cfg(test)]
-mod foreign_redaction_tests {
-    use super::*;
-
-    fn facts(title: &str, app_id: &str) -> ToplevelFacts {
-        ToplevelFacts {
-            title: title.to_owned(),
-            app_id: app_id.to_owned(),
-        }
-    }
-
-    #[test]
-    fn unlocked_facts_pass_through_unchanged() {
-        assert_eq!(
-            foreign_facts_visible(false, &facts("Firefox", "firefox")).into_owned(),
-            facts("Firefox", "firefox")
-        );
-    }
-
-    #[test]
-    fn locked_facts_are_blanked() {
-        assert_eq!(
-            foreign_facts_visible(true, &facts("Firefox", "firefox")).into_owned(),
-            ToplevelFacts::default()
-        );
-    }
-
-    #[test]
-    fn lock_then_unlock_produces_blank_then_real_delta() {
-        let real = facts("term", "foot");
-        let mut sent = foreign_facts_visible(false, &real).into_owned();
-        let locked_shown = foreign_facts_visible(true, &real);
-        assert!(!diff_toplevel_facts(&sent, &locked_shown).is_empty());
-        sent = locked_shown.into_owned();
-        let unlocked_shown = foreign_facts_visible(false, &real);
-        let delta = diff_toplevel_facts(&sent, &unlocked_shown);
-        assert!(delta.title && delta.app_id);
-    }
-}
+mod foreign_redaction_tests;
 
 #[cfg(test)]
 mod tests;

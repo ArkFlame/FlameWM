@@ -88,6 +88,23 @@ pub(crate) fn empty_randr_resources() -> (u32, Vec<u32>, Vec<randr::ModeInfo>) {
     (0, Vec::new(), Vec::new())
 }
 
+/// Pure: the reply of one per-output `RandR` query, or `None` after reporting it. A failed query
+/// drops only that output (typically unplugged between the resource list and the query); the rest
+/// of the snapshot is still built, and the hotplug event that follows re-runs the refresh.
+pub(crate) fn output_reply_or_skip<T, E: std::fmt::Display>(
+    output: u32,
+    query: &str,
+    reply: Result<T, E>,
+) -> Option<T> {
+    match reply {
+        Ok(value) => Some(value),
+        Err(error) => {
+            eprintln!("flamewm: RandR {query} for output {output} failed, skipping it: {error}");
+            None
+        }
+    }
+}
+
 impl X11Desktop {
     /// Outputs the user asked to change since the last call. The WM adopts them as the desktop
     /// baseline so a stale saved topology never overrides a user change made during a game.
@@ -124,23 +141,33 @@ impl DisplayPort for X11Desktop {
         // Send the primary query and every output query before awaiting any reply: the
         // per-output GetOutputInfo requests then share one round trip instead of one each.
         let primary_cookie = self.conn.randr_get_output_primary(self.root).ok();
-        let output_cookies = output_ids
+        let output_total = output_ids.len();
+        let output_cookies: Vec<_> = output_ids
             .iter()
-            .map(|&output| {
-                self.conn
+            .filter_map(|&output| {
+                let cookie = self
+                    .conn
                     .randr_get_output_info(output, config_timestamp)
-                    .map_err(FlameError::io)
+                    .map_err(ReplyError::from);
+                output_reply_or_skip(output, "GetOutputInfo request", cookie)
+                    .map(|cookie| (output, cookie))
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
+        // Outputs whose query failed; a snapshot where every query failed is an error (below).
+        let mut failed = output_total - output_cookies.len();
         let primary_output = primary_cookie
             .and_then(|cookie| cookie.reply().ok())
             .map_or(0, |reply| reply.output);
         // A multi-output server can have connected but disabled CRTCs. Only a
         // genuinely single RandR output may use Xephyr's CRTC=0 fallback.
-        let single_randr_output = output_ids.len() == 1;
-        let mut outputs = Vec::with_capacity(output_ids.len());
-        for (output, cookie) in output_ids.into_iter().zip(output_cookies) {
-            let info = cookie.reply().map_err(FlameError::io)?;
+        let single_randr_output = output_total == 1;
+        let mut outputs = Vec::with_capacity(output_total);
+        for (output, cookie) in output_cookies {
+            let info_reply = cookie.reply();
+            let Some(info) = output_reply_or_skip(output, "GetOutputInfo", info_reply) else {
+                failed += 1;
+                continue;
+            };
             // X lists any output scanning out from a CRTC as a monitor, even when the
             // driver cannot sense a sink (virtual heads, some docks). Follow that rule.
             if u8::from(info.connection) != u8::from(randr::Connection::CONNECTED) && info.crtc == 0
@@ -152,12 +179,15 @@ impl DisplayPort for X11Desktop {
             // A realised output scale presents the logical framebuffer, not the physical mode.
             let scale = crate::output_scale::applied_for(&String::from_utf8_lossy(&info.name));
             let (geometry, current_mode) = if crtc != 0 {
-                let c = self
+                let crtc_reply = self
                     .conn
                     .randr_get_crtc_info(crtc, config_timestamp)
-                    .map_err(FlameError::io)?
-                    .reply()
-                    .map_err(FlameError::io)?;
+                    .map_err(ReplyError::from)
+                    .and_then(x11rb::cookie::Cookie::reply);
+                let Some(c) = output_reply_or_skip(output, "GetCrtcInfo", crtc_reply) else {
+                    failed += 1;
+                    continue;
+                };
                 let (width, height) = scale.map_or((c.width, c.height), |(plan, _)| {
                     (plan.logical_width, plan.logical_height)
                 });
@@ -198,6 +228,13 @@ impl DisplayPort for X11Desktop {
 
                 rotation: flamewm_api::display::Rotation::Normal,
             });
+        }
+        // Every output query failed: the server is not answering RandR. Report it as an error so the
+        // runtime re-arms the refresh, instead of publishing the root fallback as the real topology.
+        if failed > 0 && failed == output_total {
+            return Err(FlameError::io(
+                "RandR output queries failed for every output",
+            ));
         }
         if outputs.is_empty() {
             let root_size = self.root_size();
@@ -326,5 +363,24 @@ impl DisplayPort for X11Desktop {
         change: &flamewm_api::display::TopologyChange,
     ) -> FlameResult<TransactionId> {
         self.begin_topology(change)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_reply_or_skip;
+
+    #[test]
+    fn a_good_output_reply_passes_through_unchanged() {
+        assert_eq!(output_reply_or_skip(7, "GetOutputInfo", Ok::<u8, &str>(3)), Some(3));
+    }
+
+    #[test]
+    fn a_failed_output_query_skips_only_that_output() {
+        // A failed query is an absent output for this snapshot, not an error for the whole snapshot.
+        assert_eq!(
+            output_reply_or_skip(7, "GetCrtcInfo", Err::<u8, &str>("BadCrtc")),
+            None
+        );
     }
 }

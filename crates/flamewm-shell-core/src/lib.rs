@@ -9,6 +9,7 @@ pub mod popup;
 pub mod popup_session;
 pub mod quickswitch;
 pub mod selection;
+pub mod session_confirm;
 pub mod start_menu;
 pub mod status;
 pub mod workspaces;
@@ -50,6 +51,8 @@ pub struct AudioView {
     pub label: String,
     pub volume_percent: u8,
     pub muted: bool,
+    /// The default input (microphone) is muted; drives the tray badge. Never true without a backend.
+    pub input_muted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,6 +522,32 @@ mod tests {
             let audio = StatusViews::from_snapshot_gated(&system).audio;
             assert_eq!(audio.icon, expected, "{percent}% muted={muted}");
         }
+    }
+
+    #[test]
+    fn input_mute_follows_the_default_source_only() {
+        use flamewm_api::system::{AudioEndpointKind, AudioEndpointSnapshot};
+        let endpoint = |id, kind, muted, is_default| AudioEndpointSnapshot {
+            id,
+            kind,
+            name: format!("node{id}"),
+            description: String::new(),
+            volume_percent: 50,
+            muted,
+            is_default,
+        };
+        let mut system = SystemSnapshot::default();
+        system.audio.availability = ServiceAvailability::Available;
+        // A muted non-default source and an unmuted default sink do not count.
+        system.audio.endpoints = vec![
+            endpoint(1, AudioEndpointKind::Source, true, false),
+            endpoint(2, AudioEndpointKind::Sink, false, true),
+        ];
+        assert!(!StatusViews::from_snapshot_gated(&system).audio.input_muted);
+        system.audio.endpoints[0].is_default = true;
+        assert!(StatusViews::from_snapshot_gated(&system).audio.input_muted);
+        system.audio.availability = ServiceAvailability::Unavailable;
+        assert!(!StatusViews::from_snapshot_gated(&system).audio.input_muted);
     }
 
     #[test]

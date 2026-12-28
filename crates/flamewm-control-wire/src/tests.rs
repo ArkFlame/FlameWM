@@ -552,6 +552,7 @@ fn system_fixture() -> SystemSnapshot {
                 active: true,
             }],
             wifi_profiles: Vec::new(),
+            captive_portal: Some("https://login.example/portal".to_owned()),
         },
         media: MediaSnapshot {
             availability: ServiceAvailability::Available,
@@ -784,6 +785,23 @@ fn system_actions_and_change_signal_round_trip_through_wire_mapping() {
         decode_signal(&encode_signal(&signal)).expect("decode signal"),
         signal
     );
+}
+
+#[test]
+fn join_hidden_wifi_round_trips_and_never_logs_its_secret() {
+    for secret in [None, Some("correct horse".to_owned())] {
+        let request = ControlRequest::SystemAction {
+            action: SystemAction::JoinHiddenWifi {
+                ssid: "Office".to_owned(),
+                secret,
+                generation: 4,
+            },
+            expected_revision: 9,
+        };
+        let call = assert_request_round_trip(&request);
+        assert_eq!(call.member, "JoinHiddenWifi");
+        assert!(!format!("{call:?}").contains("correct horse"));
+    }
 }
 
 #[test]
@@ -1147,7 +1165,173 @@ fn switcher_thumb_round_trips_and_rejects_mismatched_pixels() {
             }),
         }],
     });
-    assert!(decode_signal(&wire).is_err(), "2x2 needs 16 bytes, got 8");
+    // The malformed row is skipped; the signal itself still decodes, with no entries left.
+    let Ok(ControlSignal::WindowSwitcherChanged { entries, .. }) = decode_signal(&wire) else {
+        panic!("a malformed row must not fail the whole signal");
+    };
+    assert!(entries.is_empty(), "2x2 needs 16 bytes, got 8");
+}
+
+// The declared size is checked without overflow: 2^31 x 2^31 x 4 is 2^64, which wraps to 0 and
+// would match an empty payload. The decoder must refuse that row, not accept it.
+#[test]
+fn switcher_thumb_with_overflowing_size_is_refused() {
+    let wire = encode_signal(&ControlSignal::WindowSwitcherChanged {
+        open: true,
+        immediate: false,
+        selected: 0,
+        entries: vec![SwitcherEntry {
+            title: String::new(),
+            app_id: String::new(),
+            minimised: false,
+            other_workspace: false,
+            thumb: Some(flamewm_api::switcher::SwitcherThumb {
+                width: 1 << 31,
+                height: 1 << 31,
+                generation: 0,
+                rgba: std::sync::Arc::new(Vec::new()),
+            }),
+        }],
+    });
+    let Ok(ControlSignal::WindowSwitcherChanged { entries, .. }) = decode_signal(&wire) else {
+        panic!("the signal decodes; only the overflowing row is dropped");
+    };
+    assert!(entries.is_empty(), "2^31 x 2^31 must not wrap to an empty match");
+}
+
+// One malformed row must not drop the good rows. `selected` keeps naming the same window; when the
+// selected row itself is skipped it names the next surviving row.
+#[test]
+fn malformed_switcher_row_is_skipped_and_selection_follows_the_survivors() {
+    let good = |title: &str| {
+        WireValue::Dict(
+            [
+                ("title".to_owned(), WireValue::String(title.to_owned())),
+                ("appId".to_owned(), WireValue::String(String::new())),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    };
+    // A thumb whose rgba is a string: not bytes, so the row is malformed.
+    let bad = WireValue::Dict(
+        [
+            ("title".to_owned(), WireValue::String("Broken".to_owned())),
+            ("appId".to_owned(), WireValue::String(String::new())),
+            (
+                "thumb".to_owned(),
+                WireValue::Dict(
+                    [
+                        ("width".to_owned(), WireValue::U32(1)),
+                        ("height".to_owned(), WireValue::U32(1)),
+                        ("rgba".to_owned(), WireValue::String("nope".to_owned())),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let rows = vec![good("A"), bad, good("C")];
+    let signal = |selected: u32| WireSignal {
+        interface: IFACE_ROOT.to_owned(),
+        member: "WindowSwitcherChanged".to_owned(),
+        args: vec![
+            WireValue::Bool(true),
+            WireValue::Bool(false),
+            WireValue::U32(selected),
+            WireValue::Array(rows.clone()),
+        ],
+    };
+    let decode = |selected: u32| -> (Vec<String>, u32) {
+        match decode_signal(&signal(selected)) {
+            Ok(ControlSignal::WindowSwitcherChanged {
+                entries, selected, ..
+            }) => (
+                entries.into_iter().map(|entry| entry.title).collect(),
+                selected,
+            ),
+            other => panic!("expected a switcher signal, got {other:?}"),
+        }
+    };
+
+    // Selecting the last good row ("C") keeps it selected at its new position 1.
+    assert_eq!(decode(2), (vec!["A".to_owned(), "C".to_owned()], 1));
+    // Selecting the skipped row moves the selection to the next surviving row ("C").
+    assert_eq!(decode(1), (vec!["A".to_owned(), "C".to_owned()], 1));
+    // Selecting the first row keeps it.
+    assert_eq!(decode(0).1, 0);
+    // A selection past the end clamps to the last surviving row.
+    assert_eq!(decode(9).1, 1);
+}
+
+// Titles and app ids cross D-Bus as C strings. An interior NUL must become `?`, not truncate the
+// text, and the wire value must never carry a NUL.
+#[test]
+fn switcher_title_with_nul_keeps_the_rest_of_the_text() {
+    let signal = ControlSignal::WindowSwitcherChanged {
+        open: true,
+        immediate: false,
+        selected: 0,
+        entries: vec![SwitcherEntry {
+            title: "Mail\0secret".to_owned(),
+            app_id: "org.example\0app".to_owned(),
+            minimised: false,
+            other_workspace: false,
+            thumb: None,
+        }],
+    };
+    let wire = encode_signal(&signal);
+    let entries = wire.args.get(3).expect("entries arg");
+    let WireValue::Array(rows) = entries else {
+        panic!("entries must be an array");
+    };
+    let WireValue::Dict(row) = &rows[0] else {
+        panic!("entry must be a dict");
+    };
+    assert_eq!(row.get("title"), Some(&WireValue::String("Mail?secret".to_owned())));
+    assert_eq!(row.get("appId"), Some(&WireValue::String("org.example?app".to_owned())));
+}
+
+// A Bluetooth record with a NUL in its name must not cut the later records off on the wire.
+#[test]
+fn bluetooth_record_nul_keeps_every_record_on_the_wire() {
+    let mut snapshot = SystemSnapshot::default();
+    snapshot.bluetooth.devices = vec![
+        flamewm_api::system::BluetoothDevice {
+            path: "/org/bluez/hci0/dev_01".to_owned(),
+            address: "AA:BB:CC:DD:EE:01".to_owned(),
+            name: "Speaker\0One".to_owned(),
+            icon: "audio-card".to_owned(),
+            ..Default::default()
+        },
+        flamewm_api::system::BluetoothDevice {
+            path: "/org/bluez/hci0/dev_02".to_owned(),
+            address: "AA:BB:CC:DD:EE:02".to_owned(),
+            name: "Keyboard".to_owned(),
+            icon: "input-keyboard".to_owned(),
+            ..Default::default()
+        },
+    ];
+    let dict = system_dict(&snapshot);
+    for (key, value) in &dict {
+        if let WireValue::String(text) = value {
+            assert!(!text.contains('\0'), "{key} carries a NUL");
+        }
+    }
+    let records = dict
+        .get("bluetoothDevices")
+        .and_then(WireValue::as_str)
+        .expect("records");
+    assert_eq!(records.split('\n').count(), 2, "both records survive");
+    assert!(records.contains("AA:BB:CC:DD:EE:02"));
+    let icons = dict
+        .get("bluetoothDeviceIcons")
+        .and_then(WireValue::as_str)
+        .expect("icons");
+    assert_eq!(icons, "audio-card\ninput-keyboard");
 }
 
 // Unchanged previews travel as references: no `rgba` on the wire, the generation names the pixels.
@@ -1671,6 +1855,12 @@ fn clipboard_history_requests_and_reply_round_trip_through_wire() {
     );
     let select = assert_request_round_trip(&ControlRequest::SelectClipboardHistory { id: 7 });
     assert_eq!(select.member, "Select");
+    let remove = assert_request_round_trip(&ControlRequest::RemoveClipboardHistory { id: 9 });
+    assert_eq!(
+        (remove.interface.as_str(), remove.member.as_str()),
+        (IFACE_CLIPBOARD, "Remove")
+    );
+    assert_reply_round_trip(&remove, &ControlResponse::Unit);
     assert_request_round_trip(&ControlRequest::ClearClipboardHistory);
     let entries = vec![flamewm_api::clipboard::ClipboardHistoryEntry {
         id: 3,

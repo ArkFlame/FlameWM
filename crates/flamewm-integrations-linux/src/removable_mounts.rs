@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,9 +74,15 @@ pub fn parse(text: &str) -> Vec<String> {
     out
 }
 
-#[must_use]
-pub fn load(path: &Path) -> Vec<String> {
-    parse(&fs::read_to_string(path).unwrap_or_default())
+/// Reads the remembered UUIDs. A missing file is an empty list. Any other read error is returned, so
+/// the caller never saves an empty list over a state file it could not read. Bytes that are not
+/// UTF-8 are decoded lossily: `parse` keeps the valid UUID lines, so only an I/O failure is unreadable.
+pub fn read_known(path: &Path) -> io::Result<Vec<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(parse(&String::from_utf8_lossy(&bytes))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Per-save sequence number, so two saves in one process never share a temporary file.
@@ -128,10 +134,14 @@ fn open_lock(path: &Path) -> Option<fs::File> {
 /// One read-modify-write of the state file. `edit` sees the file as it is now, under the exclusive
 /// lock, so the explorer and the session worker cannot drop each other's change. The file is saved
 /// when `edit` reports a change. Without a lock (an unwritable state directory) the edit still runs,
-/// as it did before the lock existed, and the save reports any error.
+/// as it did before the lock existed, and the save reports any error. A state file that cannot be read
+/// fails the update before `edit` runs, and the file is left as it is.
 pub fn update<T>(path: &Path, edit: impl FnOnce(&mut Memory) -> (bool, T)) -> io::Result<T> {
     let _lock = open_lock(path);
-    let mut memory = Memory::load(path);
+    let mut memory = Memory {
+        known: read_known(path)?,
+        seen_mounted: BTreeSet::new(),
+    };
     let (changed, value) = edit(&mut memory);
     if changed {
         save(path, &memory.known)?;
@@ -140,14 +150,6 @@ pub fn update<T>(path: &Path, edit: impl FnOnce(&mut Memory) -> (bool, T)) -> io
 }
 
 impl Memory {
-    #[must_use]
-    pub fn load(path: &Path) -> Self {
-        Self {
-            known: load(path),
-            seen_mounted: BTreeSet::new(),
-        }
-    }
-
     /// Adds `uuid` to the remembered list; returns true when the list changed.
     pub fn remember(&mut self, uuid: &str) -> bool {
         if !valid_uuid(uuid) || self.known.iter().any(|known| known == uuid) {
@@ -303,8 +305,9 @@ pub fn udisks_args(action: &str, device: &str) -> Result<Vec<String>, String> {
     ])
 }
 
-/// Upper bound for one `udisksctl` call. udisks2 can block while a filesystem is flushed, but a
-/// remount pass holds the shared state mutex, so a hung child must not stall the worker forever.
+/// Upper bound for one `udisksctl` call. udisks2 can block while a filesystem is flushed, and the
+/// mount calls run on the remount worker's thread, which serves every device event, so a hung child
+/// must not stall that thread forever.
 pub const UDISKS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Runs `program args` and waits at most `timeout`. On timeout the child is killed and reaped. Output
 /// comes from the shared bounded helper, so a grandchild that keeps a pipe open cannot block the
@@ -319,8 +322,16 @@ pub fn run_bounded(program: &str, args: &[String], timeout: Duration) -> Result<
     )
 }
 
+/// True for udisks2's AlreadyMounted error, by its D-Bus error name or its message.
+fn already_mounted(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("alreadymounted") || lower.contains("already mounted")
+}
+
 /// Runs `udisksctl` for one device operation. Returns trimmed stdout on success, a bounded stderr message on failure.
 /// Callers run this on a worker thread: the wait is bounded by [`UDISKS_TIMEOUT`].
+/// The explorer and the session both mount remembered drives, so a mount that finds the device already
+/// mounted by the other one has what it asked for and succeeds.
 pub fn udisks_action(action: &str, device: &str) -> Result<String, String> {
     let args = udisks_args(action, device)?;
     let output = run_bounded("udisksctl", &args, UDISKS_TIMEOUT)?;
@@ -331,7 +342,12 @@ pub fn udisks_action(action: &str, device: &str) -> Result<String, String> {
             .take(512)
             .collect())
     } else {
-        Err(bounded_message(&String::from_utf8_lossy(&output.stderr)))
+        let message = bounded_message(&String::from_utf8_lossy(&output.stderr));
+        if action == "mount" && already_mounted(&message) {
+            Ok(String::new())
+        } else {
+            Err(message)
+        }
     }
 }
 
@@ -442,7 +458,8 @@ impl Retries {
             });
         failure.count = failure.count.saturating_add(1);
         failure.next_try = now + backoff(failure.count);
-        if failure.message == error {
+        // The first failure is always reported, even with an empty message.
+        if failure.count > 1 && failure.message == error {
             return false;
         }
         failure.message = error.to_owned();
@@ -468,26 +485,38 @@ pub struct Session {
     pub retries: Retries,
 }
 
-/// One remount pass. Under the state lock it reloads the file (the explorer may have forgotten or
-/// remembered a UUID since the last pass), applies the plan and saves when it changed. Then it asks
-/// udisks2 to mount what the plan lists, skipping UUIDs still inside their failure backoff.
+/// One remount pass. Under the state lock it reads the mount table, reloads the file (the explorer may
+/// have forgotten or remembered a UUID since the last pass), applies the plan and saves when it changed.
+/// Then it asks udisks2 to mount what the plan lists, skipping UUIDs still inside their failure backoff.
 /// Blocks on udisks2, so it runs on a background thread only.
 pub fn remount_pass(state: &Mutex<Session>) {
-    let Ok(mut session) = state.lock() else {
-        return;
-    };
+    // A poisoned lock only means another pass panicked; the session holds plain maps and sets, so keep serving.
+    let mut session = state.lock().unwrap_or_else(PoisonError::into_inner);
     let path = state_path();
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let devices = removable_devices(
-        &uuid_blocks(&by_uuid_dir()),
-        &mounted_block_devices(&mountinfo),
-        is_removable,
-    );
     let now = Instant::now();
+    let mut devices = Vec::new();
     let mut settled = Plan::default();
     let saved = {
         let session = &mut *session;
+        // The mount table is read under the file lock: an explorer unmount records its forget under the same
+        // lock, so a plan can never judge a device by a table that predates that record.
         update(&path, |disk| {
+            let mountinfo = match fs::read_to_string("/proc/self/mountinfo") {
+                Ok(text) => text,
+                Err(error) => {
+                    // Without the mount table every mounted drive would read as unmounted and be forgotten.
+                    eprintln!("removable-mounts: mount table unreadable, pass skipped: {error}");
+                    return (false, ());
+                }
+            };
+            devices = removable_devices(
+                &uuid_blocks(&by_uuid_dir()),
+                &mounted_block_devices(&mountinfo),
+                is_removable,
+            );
+            // Pruned only once the devices are read: an empty list would drop every failed
+            // mount's backoff, so each would be retried at the next device event.
+            session.retries.retain_present(&devices);
             disk.seen_mounted.clone_from(&session.memory.seen_mounted);
             settled = plan(disk, &devices);
             let changed = disk.apply(&settled, &devices);
@@ -497,12 +526,8 @@ pub fn remount_pass(state: &Mutex<Session>) {
         })
     };
     if let Err(error) = saved {
-        eprintln!(
-            "removable-mounts: saving {} failed: {error}",
-            path.display()
-        );
+        eprintln!("removable-mounts: updating {} failed: {error}", path.display());
     }
-    session.retries.retain_present(&devices);
     let due: Vec<(String, String)> = settled
         .mount
         .iter()
@@ -519,9 +544,7 @@ pub fn remount_pass(state: &Mutex<Session>) {
     drop(session);
     for (uuid, block) in due {
         let result = udisks_action("mount", &format!("/dev/{block}"));
-        let Ok(mut session) = state.lock() else {
-            return;
-        };
+        let mut session = state.lock().unwrap_or_else(PoisonError::into_inner);
         match result {
             Ok(_) => session.retries.clear(&uuid),
             Err(error) => {
@@ -531,6 +554,7 @@ pub fn remount_pass(state: &Mutex<Session>) {
                     .record_failure(&uuid, &error, Instant::now())
                 {
                     eprintln!("{}", mount_failure_line(&block, &error));
+                    crate::mount_notice::mount_failed(&block, &error);
                 }
             }
         }
@@ -742,6 +766,14 @@ mod tests {
     }
 
     #[test]
+    fn empty_error_message_is_still_reported_once() {
+        let mut retries = Retries::default();
+        let start = Instant::now();
+        assert!(retries.record_failure("abc", "", start));
+        assert!(!retries.record_failure("abc", "", start));
+    }
+
+    #[test]
     fn vanished_device_loses_its_backoff() {
         let mut retries = Retries::default();
         let start = Instant::now();
@@ -792,7 +824,7 @@ mod tests {
                 expected.forget(&uuid);
             }
         }
-        assert_eq!(load(&path), expected.known);
+        assert_eq!(read_known(&path).expect("state file reads"), expected.known);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -811,7 +843,50 @@ mod tests {
         // makes the old `File::create` fail deterministically.
         fs::create_dir_all(path.with_extension("tmp")).expect("occupy the legacy temp name");
         save(&path, &["abc-123".to_owned()]).expect("save beside a busy temp name");
-        assert_eq!(load(&path), vec!["abc-123".to_owned()]);
+        assert_eq!(
+            read_known(&path).expect("state file reads"),
+            vec!["abc-123".to_owned()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_state_file_is_not_read_as_empty_nor_overwritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-removable-unreadable-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("removable-mounts");
+        // A directory where the state file belongs: reading it fails with a kind other than NotFound.
+        // (A file with mode 000 would do the same, but the test runner may be root.)
+        fs::create_dir_all(&path).expect("occupy the state path");
+        let ran = std::cell::Cell::new(false);
+        let result = update(&path, |memory| {
+            ran.set(true);
+            (memory.remember("abc"), ())
+        });
+        assert!(result.is_err(), "a read failure must fail the update");
+        assert!(
+            !ran.get(),
+            "the edit must not run against an empty list in place of an unreadable file"
+        );
+        assert!(path.is_dir(), "the unreadable state must be left in place");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_file_with_non_utf8_bytes_keeps_its_valid_uuid_lines() {
+        let dir =
+            std::env::temp_dir().join(format!("flamewm-removable-utf8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create state dir");
+        let path = dir.join("removable-mounts");
+        fs::write(&path, b"abc\n\xff\xfe\ndef\n").expect("write state file");
+        assert_eq!(
+            read_known(&path).expect("non-UTF-8 bytes still read"),
+            vec!["abc".to_owned(), "def".to_owned()]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -884,5 +959,17 @@ mod tests {
         assert!(!udisks_ignored_in(&dir, "../179:2"));
         assert!(!udisks_ignored_in(&dir, ""));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn already_mounted_is_recognised_by_error_name_or_message() {
+        assert!(already_mounted(
+            "Error mounting /dev/sdb1: GDBus.Error:org.freedesktop.UDisks2.Error.AlreadyMounted: Device /dev/sdb1 is already mounted at `/media/u/USB'."
+        ));
+        assert!(already_mounted("Device is already mounted"));
+        assert!(!already_mounted(
+            "Error mounting /dev/sdb1: Wrong medium type"
+        ));
+        assert!(!already_mounted(""));
     }
 }

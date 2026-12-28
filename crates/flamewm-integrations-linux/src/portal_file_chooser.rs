@@ -578,6 +578,13 @@ fn array_item(
         .map_err(|error| FlameError::invalid(format!("{what} are invalid: {error:?}")))
 }
 
+/// The `parent_window` identifier of an X11 window: `x11:` followed by the XID in hexadecimal.
+/// Window identifiers are defined by xdg-desktop-portal (`doc/window-identifiers.rst`).
+#[must_use]
+pub fn x11_parent_window(xid: u32) -> String {
+    format!("x11:{xid:x}")
+}
+
 fn validate_parent_window(parent_window: &str) -> FlameResult<()> {
     if parent_window.contains('\0') {
         return Err(FlameError::invalid(
@@ -797,6 +804,13 @@ mod tests {
             )
         );
         assert_eq!(response_match_rule(path), rule);
+    }
+
+    // The portal spec names X11 windows as `x11:<XID in hexadecimal>`, e.g. `x11:1234`.
+    #[test]
+    fn x11_parent_window_uses_the_portal_hex_form() {
+        assert_eq!(x11_parent_window(0x0320_0007), "x11:3200007");
+        assert_eq!(x11_parent_window(0x1234), "x11:1234");
     }
 
     #[test]

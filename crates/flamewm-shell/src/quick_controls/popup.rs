@@ -147,6 +147,7 @@ mod tests {
             panel_edge: edge,
             dock: None,
             scope: None,
+            scale_percent: None,
         }
     }
 

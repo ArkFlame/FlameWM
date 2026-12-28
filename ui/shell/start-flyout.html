@@ -26,6 +26,13 @@
       <button id="start-session-reboot" class="start-app" data-action="session.reboot"><img class="symbolic-icon" src="assets/breeze/system-reboot.svg"><div>Restart</div></button>
       <button id="start-session-shutdown" class="start-app" data-action="session.shutdown"><img class="symbolic-icon" src="assets/breeze/system-shutdown.svg"><div>Shut Down</div></button>
     </div>
+    <div id="start-group-confirm" class="start-group">
+      <div id="start-confirm-prompt" class="start-confirm-prompt">Are you sure?</div>
+      <div class="start-confirm-actions">
+        <button id="start-confirm-ok" class="start-app" data-action="session.confirm"><div id="start-confirm-ok-label">Log Out</div></button>
+        <button id="start-confirm-cancel" class="start-app" data-action="session.cancel"><div>Cancel</div></button>
+      </div>
+    </div>
     <div id="start-status-label" class="start-status">&#8203;</div>
     <div id="start-scroll-thumb" class="start-scroll-thumb" aria-hidden="true"></div>
     </div>

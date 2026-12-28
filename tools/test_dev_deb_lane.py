@@ -19,7 +19,7 @@ BINARIES = ("flamewm-apps", "flamewm-assistant", "flamewm-imageviewer", "flamewm
 COPIED = ("Cargo.toml", "LICENSE", "README.md", "packaging/flamewm.desktop",
           "packaging/flamewm-session.desktop", "packaging/flamewm-wayland.desktop", "packaging/flamewm-screenshot.desktop",
           "packaging/flamewm-explorer.desktop", "packaging/flamewm-terminal.desktop", "packaging/flamewm-task-manager.desktop",
-          "packaging/flamewm-finder.desktop", "packaging/ark-ai.desktop","packaging/flamewm-imageviewer.desktop",
+          "packaging/flamewm-calculator.desktop", "packaging/flamewm-finder.desktop", "packaging/ark-ai.desktop","packaging/flamewm-imageviewer.desktop",
           "packaging/flamewm-archiver.desktop", "packaging/flamewm-mimeapps.list", "packaging/icons/flamewm-finder.svg",
           "packaging/icons/flamewm-imageviewer.svg", "packaging/icons/flamewm-archiver.svg", "packaging/target-baseline.toml",
           "packaging/pam.d/flamewm-lock", "packaging/menus/flamewm-applications.menu",

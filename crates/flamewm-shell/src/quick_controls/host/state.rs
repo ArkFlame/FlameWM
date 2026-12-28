@@ -20,6 +20,8 @@ pub(crate) struct HostState {
     pub(crate) cursor_theme: crate::cursor_theme::CursorThemeSync,
     /// Lazily built icon resolver for playback-stream app icons in the audio popup.
     pub(crate) audio_icons: crate::projection::AudioIcons,
+    /// A one-shot wake is pending that reprojects the open audio popup once its icon build lands.
+    pub(crate) audio_icon_retry_armed: bool,
     pub(crate) latest_sequence: u64,
     pub(crate) active_sequence: Option<u64>,
     /// Local date the pending calendar midnight wake was armed for. `None` when no wake is

@@ -5,7 +5,9 @@
 //! input, so a preview never locks the session.
 
 use std::process::{Child, Command};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 
 use super::*;
 
@@ -25,10 +27,11 @@ impl Kind {
         }
     }
 
-    /// The single live child of this kind. A preview of each kind runs at most once.
-    fn slot(self) -> &'static Mutex<Option<Child>> {
-        static LOCK: Mutex<Option<Child>> = Mutex::new(None);
-        static SCREENSAVER: Mutex<Option<Child>> = Mutex::new(None);
+    /// Set while the single live preview of this kind runs. Its waiter thread clears it when the
+    /// preview exits, so no exited child is kept around.
+    fn running(self) -> &'static AtomicBool {
+        static LOCK: AtomicBool = AtomicBool::new(false);
+        static SCREENSAVER: AtomicBool = AtomicBool::new(false);
         match self {
             Self::Lock => &LOCK,
             Self::Screensaver => &SCREENSAVER,
@@ -46,11 +49,6 @@ pub(super) fn start(state: &State, kind: Kind) {
         );
         return;
     };
-    let mut slot: MutexGuard<'static, Option<Child>> =
-        kind.slot().lock().unwrap_or_else(PoisonError::into_inner);
-    if !reap_or_keep(&mut slot) {
-        return;
-    }
     let mut command = Command::new(&program);
     command.arg(kind.flag());
     match (kind, state.display_number) {
@@ -71,33 +69,54 @@ pub(super) fn start(state: &State, kind: Kind) {
             return;
         }
     }
-    match command.spawn() {
-        Ok(child) => *slot = Some(child),
-        Err(error) => flamewm_api::diag_eprintln!(
+    let running = kind.running();
+    // A request while the previous preview is still on screen does nothing: requests never stack.
+    if running.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(error) = spawn_preview(command, running) {
+        running.store(false, Ordering::Release);
+        flamewm_api::diag_eprintln!(
             "flamewm-wayland: {} preview launch failed: {error}",
             kind.flag()
-        ),
+        );
     }
 }
 
-/// Reaps a preview that has exited and clears its slot. `true` when no preview of this kind is
-/// still running, so a new one may start.
-fn reap_or_keep(slot: &mut Option<Child>) -> bool {
-    match slot.as_mut().map(Child::try_wait) {
-        None => true,
-        Some(Ok(None)) => false,
-        Some(_) => {
-            *slot = None;
-            true
-        }
+/// Spawns `command` and a thread that waits for the child and then clears `running`. The thread
+/// starts before the child and receives it over a channel, so a thread that cannot start leaves no
+/// unreaped child behind. The handle is only for tests: dropping it detaches the waiter.
+fn spawn_preview(
+    mut command: Command,
+    running: &'static AtomicBool,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    let (sender, receiver) = mpsc::channel::<Child>();
+    let waiter = thread::Builder::new()
+        .name("flamewm-preview-wait".into())
+        .spawn(move || {
+            // Without a child (the spawn below failed) the sender is dropped and the caller clears
+            // `running` itself; clearing it here could free a slot a newer request has since claimed.
+            if let Ok(mut child) = receiver.recv() {
+                let _ = child.wait();
+                running.store(false, Ordering::Release);
+            }
+        })?;
+    let child = command.spawn()?;
+    if let Err(mpsc::SendError(mut child)) = sender.send(child) {
+        // The waiter ended before it received the child: stop the child, do not leave it unreaped.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("preview waiter stopped"));
     }
+    Ok(waiter)
 }
 
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{Child, Kind, reap_or_keep};
+    use super::{Kind, spawn_preview};
 
     #[test]
     fn the_flags_are_the_locker_preview_flags() {
@@ -106,23 +125,31 @@ mod tests {
     }
 
     #[test]
-    fn an_exited_preview_frees_its_slot() {
-        let mut child: Option<Child> = Some(Command::new("true").spawn().expect("spawn true"));
-        child.as_mut().expect("child").wait().expect("wait");
-        assert!(reap_or_keep(&mut child));
-        assert!(child.is_none());
+    fn an_exited_preview_clears_its_running_flag() {
+        static RUNNING: AtomicBool = AtomicBool::new(true);
+        let waiter = spawn_preview(Command::new("true"), &RUNNING).expect("spawn true");
+        waiter.join().expect("waiter");
+        assert!(!RUNNING.load(Ordering::Acquire), "an exited preview frees its kind");
     }
 
     #[test]
-    fn a_running_preview_blocks_a_second_one() {
-        let mut child: Option<Child> =
-            Some(Command::new("sleep").arg("30").spawn().expect("sleep"));
+    fn a_running_preview_keeps_its_flag_until_it_exits() {
+        static RUNNING: AtomicBool = AtomicBool::new(true);
+        let mut sleep = Command::new("sleep");
+        sleep.arg("0.2");
+        let waiter = spawn_preview(sleep, &RUNNING).expect("spawn sleep");
         assert!(
-            !reap_or_keep(&mut child),
+            RUNNING.load(Ordering::Acquire),
             "a live preview must not be doubled"
         );
-        let running = child.as_mut().expect("still tracked");
-        running.kill().expect("kill");
-        running.wait().expect("reap");
+        waiter.join().expect("waiter");
+        assert!(!RUNNING.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_preview_that_cannot_start_is_an_error() {
+        static RUNNING: AtomicBool = AtomicBool::new(true);
+        let missing = Command::new("/nonexistent/flamewm-no-such-preview");
+        assert!(spawn_preview(missing, &RUNNING).is_err());
     }
 }

@@ -539,13 +539,19 @@ pub fn run(lock: File, listener: UnixListener, socket: SocketFile) -> Result<(),
             },
         )
         .map_err(|error| format!("Wayland socket source: {}", error.error))?;
-    handle
+    let control_token = handle
         .insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
             |_, listener, app: &mut App| {
                 // Commands are read and applied by the loop, so this callback returns at once.
                 app.control.accept(listener, Instant::now());
-                Ok(PostAction::Continue)
+                // Out of descriptors the backlog stays readable: unpolling the listener here stops
+                // it waking the loop at once, and the loop re-enables it when the back-off ends.
+                Ok(if app.control.is_paused() {
+                    PostAction::Disable
+                } else {
+                    PostAction::Continue
+                })
             },
         )
         .map_err(|error| format!("control socket source: {}", error.error))?;
@@ -562,6 +568,11 @@ pub fn run(lock: File, listener: UnixListener, socket: SocketFile) -> Result<(),
         }
         for command in app.control.drain(Instant::now()) {
             app.command(command);
+        }
+        if app.control.resume_due(Instant::now()) {
+            handle
+                .enable(&control_token)
+                .map_err(|error| format!("control socket source: {error}"))?;
         }
         match app.repaint() {
             Ok(()) => frame_failing = false,
@@ -584,6 +595,7 @@ pub fn run(lock: File, listener: UnixListener, socket: SocketFile) -> Result<(),
             frame_failing.then_some(FRAME_RETRY),
             app.repeat_timeout(),
             app.control.is_waiting().then_some(POLL_INTERVAL),
+            app.control.pause_remaining(Instant::now()),
         ]
         .into_iter()
         .flatten()

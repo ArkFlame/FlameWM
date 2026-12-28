@@ -1,7 +1,62 @@
+use std::fs::{self, File};
+use std::io::{self, BufReader};
 use std::path::PathBuf;
 
 use super::{Scratch, make_tree};
+use crate::create::spool_read_source;
 use crate::{ArchiveError, CancelToken, Format, Progress, add, create, extract, list, remove};
+
+/// One spool record in the layout `spool_write_source` writes: two `u32` lengths, `is_dir`, `size`,
+/// `mode`, then the body bytes as given (the caller states how many the lengths claim).
+fn spool_record(disk_len: u32, name_len: u32, body: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&disk_len.to_le_bytes());
+    bytes.extend_from_slice(&name_len.to_le_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(&5u64.to_le_bytes());
+    bytes.extend_from_slice(&0o644u32.to_le_bytes());
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+#[test]
+fn spool_record_reads_back_and_consumes_exactly_its_bytes() {
+    let dir = Scratch::new("spool-record");
+    let spool = dir.path().join("spool");
+    fs::write(&spool, spool_record(3, 1, b"a/bb")).unwrap();
+    let mut reader = BufReader::new(File::open(&spool).unwrap());
+    let mut remaining = fs::metadata(&spool).unwrap().len();
+    let source = spool_read_source(&mut reader, &mut remaining)
+        .unwrap()
+        .expect("one record");
+    assert_eq!(source.disk, PathBuf::from("a/b"));
+    assert_eq!(source.name, PathBuf::from("b"));
+    assert_eq!(source.size, 5);
+    assert_eq!(source.mode, 0o644);
+    assert_eq!(remaining, 0);
+    assert!(
+        spool_read_source(&mut reader, &mut remaining)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn spool_length_beyond_the_rest_of_the_file_is_invalid_data() {
+    let dir = Scratch::new("spool-oversized");
+    let spool = dir.path().join("spool");
+    // (disk, name) lengths that each claim far more than the ten body bytes on disk.
+    let claims: [(u32, u32); 3] = [(1u32 << 30, 0u32), (0u32, 1u32 << 30), (u32::MAX, u32::MAX)];
+    for (disk_len, name_len) in claims {
+        fs::write(&spool, spool_record(disk_len, name_len, &[b'x'; 10])).unwrap();
+        let mut reader = BufReader::new(File::open(&spool).unwrap());
+        let mut remaining = fs::metadata(&spool).unwrap().len();
+        match spool_read_source(&mut reader, &mut remaining) {
+            Err(ArchiveError::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::InvalidData),
+            other => panic!("expected InvalidData, got {other:?}"),
+        }
+    }
+}
 
 /// Every format `create` can write; used by the round-trip and mode tests so a new format cannot
 /// be added to `Format` without being exercised here.

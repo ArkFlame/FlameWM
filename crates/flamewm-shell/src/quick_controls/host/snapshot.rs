@@ -128,6 +128,10 @@ pub struct QuickControlSnapshot {
     pub network_filter_focused: bool,
     pub network_secret_error: bool,
     pub network_secret_submit_id: Option<u64>,
+    /// The hidden-network dialog is open. Its password draft is `network_secret`; the name is below.
+    pub network_hidden_join: bool,
+    /// Network name typed into the hidden-network dialog. Cleared whenever that dialog closes.
+    pub network_hidden_ssid: String,
     /// Last failed popup network action, shown in the popup until the next success.
     pub network_action_error: Option<String>,
     /// Saved profile awaiting the user's second Forget activation.
@@ -193,6 +197,8 @@ impl QuickControlSnapshot {
             network_filter_focused: false,
             network_secret_error: false,
             network_secret_submit_id: None,
+            network_hidden_join: false,
+            network_hidden_ssid: String::new(),
             network_action_error: None,
             network_forget_confirmation: None,
             bluetooth_page: crate::projection::BluetoothPage::default(),
@@ -232,47 +238,35 @@ impl QuickControlSnapshot {
     /// Startup fetch on the drawing thread: a stuck control service must not stall the host for
     /// the default 10 s, so the call is bounded to 250 ms.
     pub fn load(client: &ControlClient) -> Result<Self, HostError> {
-        let system = match client.call_with_timeout(
-            &ControlRequest::GetSystem,
-            std::time::Duration::from_millis(250),
-        ) {
-            Ok(flamewm_control_core::ControlResponse::System(system)) => system,
-            Ok(response) => {
-                return Err(HostError::Control(format!(
-                    "GetSystem returned {response:?}"
-                )));
-            }
-            Err(error) => {
-                return Err(HostError::Control(format!(
-                    "GetSystem failed: {}",
-                    error.message
-                )));
-            }
-        };
+        let system = fetch_system(client)?;
         let mut snapshot = Self::new(system);
         // Audio rows resolve app display names and icons from the desktop-entry catalog. This
         // is additive to the system fetch: a slow or unavailable catalog only degrades audio
         // labels to their proplist identity, never blocks the popup on the default 10 s call.
-        if let Ok(flamewm_control_core::ControlResponse::Applications(applications)) = client
-            .call_with_timeout(
-                &ControlRequest::GetApplications,
-                std::time::Duration::from_millis(250),
-            )
-        {
+        if let Some(applications) = fetch_applications(client) {
             snapshot.applications = applications;
         }
         Ok(snapshot)
     }
 
     pub fn refresh_settings(&mut self, client: &ControlClient) {
-        if let Ok(flamewm_control_core::ControlResponse::Settings(snapshot)) = client
-            .call_with_timeout(
-                &ControlRequest::GetSettings,
-                std::time::Duration::from_millis(250),
-            )
-        {
+        if let Some(snapshot) = fetch_settings(client) {
             self.store_settings(snapshot);
         }
+    }
+
+    /// The snapshot [`Self::from_fetch`] builds from one [`SnapshotFetch`]: the state `load` and
+    /// `refresh_settings` produce, with no client needed on the calling thread.
+    #[must_use]
+    pub(crate) fn from_fetch(fetch: SnapshotFetch) -> Self {
+        let mut snapshot = Self::new(fetch.system);
+        if let Some(applications) = fetch.applications {
+            snapshot.applications = applications;
+        }
+        if let Some(settings) = fetch.settings {
+            snapshot.store_settings(settings);
+        }
+        snapshot
     }
 
     /// Stores one settings snapshot: presentation for the shared menu background and the
@@ -291,6 +285,66 @@ impl QuickControlSnapshot {
         // external change is never suppressed forever by a feed that will not arrive.
         self.awaiting_weather_location = None;
         true
+    }
+}
+
+/// Everything one snapshot reload fetches over the request bus. It holds plain data only, so a worker
+/// thread can send it back to the reactor; [`QuickControlSnapshot`] shares its system snapshot through
+/// an `Rc` and cannot cross threads.
+pub(crate) struct SnapshotFetch {
+    system: flamewm_api::system::SystemSnapshot,
+    applications: Option<Vec<flamewm_api::applications::DesktopApplication>>,
+    settings: Option<SettingsSnapshot>,
+}
+
+impl SnapshotFetch {
+    /// Blocking: call it off the reactor thread. Each call is bounded like `load` and `refresh_settings`.
+    pub(crate) fn fetch(client: &ControlClient) -> Result<Self, HostError> {
+        Ok(Self {
+            system: fetch_system(client)?,
+            applications: fetch_applications(client),
+            settings: fetch_settings(client),
+        })
+    }
+}
+
+/// The system snapshot call of `load`: a failure is an error, since the popup has nothing to show without it.
+fn fetch_system(client: &ControlClient) -> Result<flamewm_api::system::SystemSnapshot, HostError> {
+    match client.call_with_timeout(
+        &ControlRequest::GetSystem,
+        std::time::Duration::from_millis(250),
+    ) {
+        Ok(flamewm_control_core::ControlResponse::System(system)) => Ok(system),
+        Ok(response) => Err(HostError::Control(format!(
+            "GetSystem returned {response:?}"
+        ))),
+        Err(error) => Err(HostError::Control(format!(
+            "GetSystem failed: {}",
+            error.message
+        ))),
+    }
+}
+
+/// The desktop-entry catalog call. Optional: a missing catalog only degrades audio labels.
+fn fetch_applications(
+    client: &ControlClient,
+) -> Option<Vec<flamewm_api::applications::DesktopApplication>> {
+    match client.call_with_timeout(
+        &ControlRequest::GetApplications,
+        std::time::Duration::from_millis(250),
+    ) {
+        Ok(flamewm_control_core::ControlResponse::Applications(applications)) => Some(applications),
+        _ => None,
+    }
+}
+
+fn fetch_settings(client: &ControlClient) -> Option<SettingsSnapshot> {
+    match client.call_with_timeout(
+        &ControlRequest::GetSettings,
+        std::time::Duration::from_millis(250),
+    ) {
+        Ok(flamewm_control_core::ControlResponse::Settings(snapshot)) => Some(snapshot),
+        _ => None,
     }
 }
 
@@ -336,6 +390,17 @@ mod tests {
         assert!(!snapshot.store_settings(SettingsSnapshot::new(4)));
         assert!(snapshot.store_settings(SettingsSnapshot::new(5)));
         assert_eq!(snapshot.settings.revision, 5);
+    }
+
+    #[test]
+    fn a_reload_fetch_carries_its_settings_into_the_snapshot() {
+        let fetch = SnapshotFetch {
+            system: Default::default(),
+            applications: Some(Vec::new()),
+            settings: Some(SettingsSnapshot::new(7)),
+        };
+        let snapshot = QuickControlSnapshot::from_fetch(fetch);
+        assert_eq!(snapshot.settings.revision, 7);
     }
 
     #[test]

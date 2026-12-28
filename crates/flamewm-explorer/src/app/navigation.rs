@@ -196,9 +196,12 @@ impl ExplorerApp {
         fit.clamp(1.0, flamewm_explorer::scroll::max_window_rows() as f32) as usize
     }
 
+    /// Sorts by `column` (clicking the active column flips direction) and remembers the choice for the
+    /// next Explorer window. Every listing that starts after this uses the new order.
     pub(crate) fn sort_by(&mut self, column: Column) {
         self.column_sort = self.column_sort.click(column);
         self.model.tab_mut().sort_entries(self.column_sort);
+        self.save_prefs();
     }
 
     /// Type-ahead moves the selection to the first visible name starting with the typed prefix.
@@ -684,6 +687,15 @@ impl ExplorerApp {
             if flamewm_applications::spawn_reaped_with_feedback(&mut command).is_ok() {
                 return;
             }
+        }
+        // An executable or AppImage never runs from a double-click: the Run prompt asks first, and only
+        // when the file can run here (a no-exec mount opens it like any other file). A .desktop launcher
+        // keeps the XDG path below; it is a launcher entry, not a program image.
+        let launcher_entry = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("desktop"));
+        if !launcher_entry && self.request_run(path) {
+            return;
         }
         // The XDG default application opens the file; with none configured, the user chooses (no browser fallback).
         // xdg-mime and the catalog run on a worker; the result returns through the event loop.

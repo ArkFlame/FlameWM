@@ -5,11 +5,13 @@
 //! crate, which is GPL-3.0-only; linking it would force GPL-3.0 on the greeter.
 //! Field and variant names were checked against greetd's `greetd_ipc/src/lib.rs`.
 
+use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Upper bound on one frame. greetd messages are tiny; anything larger is hostile or broken.
 pub const MAX_FRAME: usize = 64 * 1024;
@@ -19,11 +21,19 @@ pub const SOCKET_ENV: &str = "GREETD_SOCK";
 pub const MAX_AUTH_ROUNDS: usize = 8;
 /// Longest greetd error text shown to the user, in characters.
 const MAX_ERROR_CHARS: usize = 200;
-/// Read and write timeout on the socket, so a stalled greetd cannot freeze the greeter.
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Read and write timeout for each greetd exchange of a login. It covers the longest wait for a PAM
+/// stack's next prompt or its verdict, so a legitimately slow stack is not cut short. The greeter
+/// stops waiting for the login at the same length.
+pub const AUTH_ROUND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Read and write timeout for cleanup: the cancel after a failed login and the release on a fresh
 /// connection. A healthy greetd answers in milliseconds, and a hung one gains nothing from waiting.
 pub const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for greetd to take a new connection. A connect only waits when greetd's listen
+/// backlog is full, which a healthy greetd never leaves for long.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// First and longest pause between connect attempts while the backlog is full.
+const CONNECT_BACKOFF_MIN: Duration = Duration::from_millis(1);
+const CONNECT_BACKOFF_MAX: Duration = Duration::from_millis(50);
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -149,11 +159,56 @@ pub fn socket_path_from_env() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Connects to greetd with bounded read and write timeouts.
+/// Connects to greetd, waiting at most [`CONNECT_TIMEOUT`], then bounds every read and write by
+/// [`AUTH_ROUND_TIMEOUT`]. A stalled greetd becomes an error the caller can show, so the greeter never
+/// waits without limit.
 pub fn connect(path: &Path) -> io::Result<UnixStream> {
-    let mut stream = UnixStream::connect(path)?;
-    stream.set_deadline(IO_TIMEOUT)?;
+    let mut stream = open(path, CONNECT_TIMEOUT)?;
+    stream.set_deadline(AUTH_ROUND_TIMEOUT)?;
     Ok(stream)
+}
+
+/// Opens a blocking stream to a Unix socket without blocking inside `connect`.
+///
+/// The socket is non-blocking while connecting. A full listen backlog returns `EAGAIN` at once, so
+/// this retries with a short, growing pause until `timeout` has passed, then returns `TimedOut`.
+/// The returned stream is blocking and has no deadlines set; the caller chooses them.
+fn open(path: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let address = SocketAddrUnix::new(path)?;
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let started = Instant::now();
+    let mut pause = CONNECT_BACKOFF_MIN;
+    loop {
+        match rustix::net::connect(&fd, &address) {
+            Ok(()) => break,
+            Err(err) if is_transient_connect_error(err) => {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "greetd did not accept the connection in time",
+                    ));
+                }
+                std::thread::sleep(pause.min(timeout - elapsed));
+                pause = (pause * 2).min(CONNECT_BACKOFF_MAX);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+/// Errors that mean "try again": the listen backlog is full, the connect is still in progress, or a
+/// signal interrupted it.
+fn is_transient_connect_error(err: Errno) -> bool {
+    err == Errno::AGAIN || err == Errno::INTR || err == Errno::INPROGRESS
 }
 
 /// A greetd stream whose read and write deadlines can be changed, so cleanup runs on a shorter one.
@@ -274,10 +329,15 @@ fn cancel<S: Read + Write>(stream: &mut S) {
 /// between requests (EOF) cancels nothing. So a login that leaves its session configured keeps it
 /// until someone cancels, and every later `create_session` is refused. The greeter calls this at
 /// startup and after a login whose own stream failed. An error means greetd did not confirm the
-/// cancel, so the caller may ignore it.
+/// cancel, so the caller may ignore it. The connect and the reply each wait at most
+/// [`CLEANUP_TIMEOUT`].
 pub fn release(path: &Path) -> io::Result<()> {
-    let mut stream = UnixStream::connect(path)?;
-    stream.set_deadline(CLEANUP_TIMEOUT)?;
+    release_within(path, CLEANUP_TIMEOUT)
+}
+
+fn release_within(path: &Path, timeout: Duration) -> io::Result<()> {
+    let mut stream = open(path, timeout)?;
+    stream.set_deadline(timeout)?;
     write_request(&mut stream, &Request::CancelSession)?;
     read_response(&mut stream).map(|_| ())
 }
@@ -286,8 +346,19 @@ fn exchange<S: Read + Write>(
     stream: &mut S,
     request: &Request<'_>,
 ) -> Result<Response, LoginError> {
-    write_request(stream, request).map_err(|e| LoginError::Protocol(e.to_string()))?;
-    read_response(stream).map_err(|e| LoginError::Protocol(e.to_string()))
+    write_request(stream, request).map_err(protocol_error)?;
+    read_response(stream).map_err(protocol_error)
+}
+
+/// Turns a socket failure into a protocol error. A deadline that passed is named as such, so the
+/// greeter can tell the user greetd stopped answering rather than showing a raw OS message.
+fn protocol_error(err: io::Error) -> LoginError {
+    match err.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            LoginError::Protocol("greetd did not answer in time".into())
+        }
+        _ => LoginError::Protocol(err.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -488,7 +559,9 @@ mod tests {
     #[test]
     fn a_failed_login_runs_its_cleanup_under_the_cleanup_deadline() {
         let (mut client, mut server) = UnixStream::pair().expect("socket pair");
-        client.set_deadline(IO_TIMEOUT).expect("login deadline");
+        client
+            .set_deadline(AUTH_ROUND_TIMEOUT)
+            .expect("login deadline");
         // greetd refuses create_session, then answers the cancel. Both replies are queued before the
         // login runs, so the test finishes without waiting on a timeout.
         let refusal = br#"{"type":"error","error_type":"auth_error","description":"denied"}"#;
@@ -584,6 +657,167 @@ mod tests {
             MAX_AUTH_ROUNDS
         );
         assert_eq!(written.matches("cancel_session").count(), 1);
+    }
+
+    /// A socket path in the temp directory, removed when the test ends.
+    struct TempSocket(PathBuf);
+
+    impl TempSocket {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("flamewm-dm-ipc-{}-{name}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+    }
+
+    impl Drop for TempSocket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Reads one length-prefixed request frame from the server side of a connection.
+    fn read_request_frame(stream: &mut UnixStream) -> Vec<u8> {
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).expect("request length");
+        let mut body = vec![0u8; u32::from_ne_bytes(len) as usize];
+        stream.read_exact(&mut body).expect("request body");
+        body
+    }
+
+    /// A listener whose queue holds no connection at all. Once one client is queued, the next
+    /// non-blocking connect finds the queue full and fails with `EAGAIN`.
+    fn listener_with_no_queue(path: &Path) -> std::os::fd::OwnedFd {
+        let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)
+            .expect("listening socket");
+        rustix::net::bind(&fd, &SocketAddrUnix::new(path).expect("address")).expect("bind");
+        rustix::net::listen(&fd, 0).expect("listen");
+        fd
+    }
+
+    #[test]
+    fn connect_returns_a_blocking_stream_with_bounded_io() {
+        let socket = TempSocket::new("blocking");
+        let listener = std::os::unix::net::UnixListener::bind(&socket.0).expect("listener");
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept");
+            let _ = read_request_frame(&mut peer);
+            // Reply after a pause. A non-blocking stream would fail the client's read with
+            // WouldBlock instead of waiting for this reply.
+            std::thread::sleep(Duration::from_millis(50));
+            let success = br#"{"type":"success"}"#;
+            peer.write_all(&(success.len() as u32).to_ne_bytes())
+                .expect("reply length");
+            peer.write_all(success).expect("reply body");
+        });
+        let mut stream = connect(&socket.0).expect("connect");
+        write_request(&mut stream, &Request::CancelSession).expect("request");
+        assert_eq!(read_response(&mut stream).expect("reply"), Response::Success);
+        assert_eq!(
+            stream.read_timeout().expect("read timeout"),
+            Some(AUTH_ROUND_TIMEOUT)
+        );
+        assert_eq!(
+            stream.write_timeout().expect("write timeout"),
+            Some(AUTH_ROUND_TIMEOUT)
+        );
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn only_backlog_and_interrupt_errors_are_retried() {
+        assert!(is_transient_connect_error(Errno::AGAIN));
+        assert!(is_transient_connect_error(Errno::INTR));
+        assert!(is_transient_connect_error(Errno::INPROGRESS));
+        assert!(!is_transient_connect_error(Errno::NOENT));
+        assert!(!is_transient_connect_error(Errno::CONNREFUSED));
+    }
+
+    #[test]
+    fn connect_reports_a_missing_socket_at_once() {
+        let socket = TempSocket::new("missing");
+        let started = Instant::now();
+        let err = connect(&socket.0).expect_err("no socket exists");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(started.elapsed() < CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn connect_gives_up_when_the_listen_queue_stays_full() {
+        let socket = TempSocket::new("full-queue");
+        let _listener = listener_with_no_queue(&socket.0);
+        // Nothing accepts this connection, so it keeps the queue full.
+        let _queued = open(&socket.0, CONNECT_TIMEOUT).expect("first connect is queued");
+        let started = Instant::now();
+        let err = open(&socket.0, Duration::from_millis(50)).expect_err("queue is full");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < CONNECT_TIMEOUT,
+            "the wait stops at the connect timeout, not at the OS default"
+        );
+    }
+
+    #[test]
+    fn release_gives_up_when_the_listen_queue_stays_full() {
+        let socket = TempSocket::new("release-full");
+        let _listener = listener_with_no_queue(&socket.0);
+        let _queued = open(&socket.0, CONNECT_TIMEOUT).expect("first connect is queued");
+        let started = Instant::now();
+        let err = release_within(&socket.0, Duration::from_millis(50)).expect_err("queue is full");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn release_sends_one_cancel_and_reads_the_reply() {
+        let socket = TempSocket::new("release-ok");
+        let listener = std::os::unix::net::UnixListener::bind(&socket.0).expect("listener");
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept");
+            let body = read_request_frame(&mut peer);
+            let success = br#"{"type":"success"}"#;
+            peer.write_all(&(success.len() as u32).to_ne_bytes())
+                .expect("reply length");
+            peer.write_all(success).expect("reply body");
+            body
+        });
+        release(&socket.0).expect("release");
+        assert_eq!(
+            server.join().expect("server thread"),
+            br#"{"type":"cancel_session"}"#
+        );
+    }
+
+    #[test]
+    fn a_silent_greetd_is_abandoned_and_the_cleanup_cancel_is_still_sent() {
+        let (mut client, mut server) = UnixStream::pair().expect("socket pair");
+        client
+            .set_deadline(Duration::from_millis(50))
+            .expect("short deadline");
+        let peer = std::thread::spawn(move || {
+            // Reads the create_session request and never answers it. Answers only the cancel.
+            let _create = read_request_frame(&mut server);
+            let cancel = read_request_frame(&mut server);
+            assert_eq!(cancel, br#"{"type":"cancel_session"}"#);
+            let success = br#"{"type":"success"}"#;
+            server
+                .write_all(&(success.len() as u32).to_ne_bytes())
+                .expect("reply length");
+            server.write_all(success).expect("reply body");
+        });
+        let started = Instant::now();
+        match login(&mut client, "alice", &[], &[], &mut FixedAnswer) {
+            Err(LoginError::Protocol(message)) => {
+                assert_eq!(message, "greetd did not answer in time");
+            }
+            other => panic!("a silent greetd must fail with a protocol error, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < CLEANUP_TIMEOUT,
+            "the abandon path does not wait out the cleanup deadline"
+        );
+        peer.join().expect("peer thread");
     }
 
     #[test]

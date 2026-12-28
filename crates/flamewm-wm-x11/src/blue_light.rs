@@ -23,10 +23,24 @@ use x11rb::protocol::xproto::Window;
 use x11rb::rust_connection::RustConnection;
 
 /// What the last uploaded ramp covered, so an unchanged state never round-trips.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct Applied {
     intensity: u8,
     invert: bool,
+    /// Revision of the per-output brightness levels the ramp was scaled with.
+    gains: u64,
+    /// Whether the ramp carries any per-output software gain (false for the identity ramp).
+    scaled: bool,
+}
+
+impl Applied {
+    /// True when a ramp already on the CRTCs is what `next` would upload.
+    fn covers(self, next: Self) -> bool {
+        self.intensity == next.intensity
+            && self.invert == next.invert
+            && self.gains == next.gains
+            && self.scaled == next.scaled
+    }
 }
 
 thread_local! {
@@ -96,8 +110,10 @@ pub(crate) fn apply_at(
     let next = Applied {
         intensity: resolve_at(config, now).intensity,
         invert: INVERT.with(Cell::get),
+        gains: crate::output_brightness::revision(),
+        scaled: crate::output_brightness::any_dimmed(),
     };
-    if APPLIED.with_borrow(|slot| *slot == Some(next)) {
+    if APPLIED.with_borrow(|slot| slot.is_some_and(|applied| applied.covers(next))) {
         return Ok(false);
     }
     let crtcs = crtcs_for_root(conn, root)?;
@@ -106,13 +122,11 @@ pub(crate) fn apply_at(
     Ok(true)
 }
 
-/// Uploads one combined ramp to every crtc: invert and warmth are a single per-channel function.
-fn upload(conn: &RustConnection, crtcs: &[u32], state: Applied) {
-    // Crtcs of one screen almost always share a ramp size, so each distinct ramp is built once
-    // and reused instead of recomputed per crtc.
-    let mut cached_size = 0;
-    let mut cached: Option<(Vec<u16>, Vec<u16>, Vec<u16>)> = None;
-    for &crtc in crtcs {
+/// Uploads one combined ramp to every crtc: invert and warmth are a single per-channel function, and
+/// an output with a software brightness gain gets that gain scaled into the same ramp.
+fn upload(conn: &RustConnection, crtcs: &[(u32, String)], state: Applied) {
+    for (crtc, connector) in crtcs {
+        let crtc = *crtc;
         let Ok(size) = gamma_size(conn, crtc) else {
             continue;
         };
@@ -120,17 +134,22 @@ fn upload(conn: &RustConnection, crtcs: &[u32], state: Applied) {
             // A virtual or nested server may report no ramp; the filter simply cannot apply there.
             continue;
         }
-        if cached.is_none() || cached_size != size {
-            let (red, green, blue) =
-                flamewm_api::blue_light::gamma_ramp(size, state.intensity, state.invert);
-            cached = Some((red, green, blue));
-            cached_size = size;
-        }
-        let Some((red, green, blue)) = cached.as_ref() else {
-            continue;
+        let (red, green, blue) =
+            flamewm_api::blue_light::gamma_ramp(size, state.intensity, state.invert);
+        let gain = if state.scaled {
+            crate::output_brightness::gain(connector)
+        } else {
+            100
+        };
+        let [red, green, blue] = if gain < 100 {
+            let mut curves = [red, green, blue];
+            flamewm_api::output_brightness::scale_curves(&mut curves, gain);
+            curves
+        } else {
+            [red, green, blue]
         };
         let uploaded = conn
-            .randr_set_crtc_gamma(crtc, red, green, blue)
+            .randr_set_crtc_gamma(crtc, &red, &green, &blue)
             .map_err(x11rb::errors::ReplyError::ConnectionError);
         let uploaded = uploaded.and_then(x11rb::cookie::VoidCookie::check);
         if let Err(error) = uploaded {
@@ -168,13 +187,15 @@ impl GammaResetOnExit {
 impl Drop for GammaResetOnExit {
     fn drop(&mut self) {
         let applied = APPLIED.with_borrow(Clone::clone);
-        if applied.is_none_or(|state| state.intensity == 0 && !state.invert) {
+        if applied.is_none_or(|state| state.intensity == 0 && !state.invert && !state.scaled) {
             return;
         }
         invalidate();
         let identity = Applied {
             intensity: 0,
             invert: false,
+            gains: 0,
+            scaled: false,
         };
         if let Ok(crtcs) = crtcs_for_root(&self.conn, self.root) {
             upload(&self.conn, &crtcs, identity);
@@ -189,13 +210,13 @@ fn gamma_size(conn: &RustConnection, crtc: u32) -> Result<usize, x11rb::errors::
     ))
 }
 
-/// Crtcs currently scanning out on this screen.
+/// Crtcs currently scanning out on this screen, each with the name of the output it drives.
 pub(crate) fn crtcs_for_root(
     conn: &RustConnection,
     root: Window,
-) -> Result<Vec<u32>, x11rb::errors::ReplyError> {
+) -> Result<Vec<(u32, String)>, x11rb::errors::ReplyError> {
     let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
-    let mut crtcs = Vec::with_capacity(resources.outputs.len());
+    let mut crtcs: Vec<(u32, String)> = Vec::with_capacity(resources.outputs.len());
     for output in resources.outputs {
         let Ok(info) = conn
             .randr_get_output_info(output, resources.config_timestamp)?
@@ -203,8 +224,9 @@ pub(crate) fn crtcs_for_root(
         else {
             continue;
         };
-        if info.crtc != 0 && !crtcs.contains(&info.crtc) {
-            crtcs.push(info.crtc);
+        if info.crtc != 0 && !crtcs.iter().any(|(crtc, _)| *crtc == info.crtc) {
+            let name = String::from_utf8_lossy(&info.name).into_owned();
+            crtcs.push((info.crtc, name));
         }
     }
     Ok(crtcs)
@@ -226,7 +248,7 @@ mod tests {
         let crtc = crtcs_for_root(&conn, root)
             .expect("screen resources")
             .first()
-            .copied()
+            .map(|(crtc, _)| *crtc)
             .expect("an active crtc");
         let size = gamma_size(&conn, crtc).expect("gamma size");
         let read_back = || {

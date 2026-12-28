@@ -4,8 +4,6 @@
 //! one relaxed atomic add, and only when that tick is installed: without a consumer nothing reads
 //! the counts, so a bump is a single cached flag read and no read-modify-write on the motion path.
 
-#![cfg_attr(not(feature = "drm"), allow(dead_code))]
-
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 

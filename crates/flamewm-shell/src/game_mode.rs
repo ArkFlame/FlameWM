@@ -6,6 +6,9 @@ pub struct GameMode {
     active: bool,
     /// Latest WM resource-status verdict; `None` while unavailable, so the window scan decides.
     scheduler_fullscreen: Option<bool>,
+    /// The fullscreen-focus verdict before the game-mode switch and exclusions. Notifications read
+    /// it for automatic Do Not Disturb, which does not depend on the game-mode switch.
+    fullscreen_focused: bool,
 }
 
 /// The change one observation caused.
@@ -39,6 +42,17 @@ impl GameMode {
     #[must_use]
     pub fn fullscreen_verdict(self, window_scan: impl FnOnce() -> bool) -> bool {
         self.scheduler_fullscreen.unwrap_or_else(window_scan)
+    }
+
+    /// Records this tick's fullscreen-focus verdict, before the game-mode switch applies.
+    pub fn note_fullscreen(&mut self, focused: bool) {
+        self.fullscreen_focused = focused;
+    }
+
+    /// Whether a focused window is fullscreen, whatever the game-mode switch says.
+    #[must_use]
+    pub const fn fullscreen_focused(self) -> bool {
+        self.fullscreen_focused
     }
 
     /// Folds one observation in and reports the edge it caused.
@@ -80,6 +94,17 @@ mod tests {
         assert_eq!(mode.observe(true), GameModeEdge::Entered);
         assert_eq!(mode.observe(true), GameModeEdge::Unchanged);
         assert!(mode.active());
+    }
+
+    #[test]
+    fn fullscreen_focus_is_recorded_without_the_game_mode_edge() {
+        let mut mode = GameMode::default();
+        assert!(!mode.fullscreen_focused());
+        mode.note_fullscreen(true);
+        assert!(mode.fullscreen_focused());
+        assert!(!mode.active(), "recording focus does not enter game mode");
+        mode.note_fullscreen(false);
+        assert!(!mode.fullscreen_focused());
     }
 
     #[test]

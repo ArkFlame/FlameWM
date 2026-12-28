@@ -7,6 +7,9 @@
 //! (see `CONSENT_SOURCE_AVAILABLE`), so nothing is written without the user's consent. The pixels
 //! come from the full output: zwlr-screencopy on a native Wayland session, the X11 root otherwise.
 //!
+//! `org.freedesktop.impl.portal.Inhibit` (`portal_inhibit.rs`) is served on the same name and path. Its
+//! idle inhibitions are taken from `org.freedesktop.ScreenSaver`, so the window manager's idle lock sees them.
+//!
 //! The bus is driven through `flamewm-dbus-reactor::BusPump`, the owner of D-Bus I/O.
 
 use std::cell::RefCell;
@@ -19,6 +22,7 @@ use flamewm_dbus_reactor::{
 };
 
 use crate::capture::{self, Image};
+use crate::portal_inhibit;
 use crate::portal_settings;
 use crate::screencast;
 use crate::wayland;
@@ -351,7 +355,12 @@ fn current_output_refresh_hz() -> u32 {
 }
 
 /// Messages on the portal object: `ScreenCast` calls first, then Screenshot.
-fn handle(message: &Message, screencast: &RefCell<screencast::Backend>) -> MessageDisposition {
+fn handle(
+    message: &Message,
+    screencast: &RefCell<screencast::Backend>,
+    inhibit: &RefCell<portal_inhibit::Backend>,
+    pump: &BusPump,
+) -> MessageDisposition {
     // A `Start` reads the output's mode now, so the session paces against the current refresh and
     // a mode change applies to the next session. An unknown refresh stores 0 and paces at 60.
     // The read can block this loop for REFRESH_PROBE_TIMEOUT, so a `Start` that cannot open a stream
@@ -370,6 +379,10 @@ fn handle(message: &Message, screencast: &RefCell<screencast::Backend>) -> Messa
     }
     if let Some(settings_answer) = portal_settings::answer(message) {
         return settings_answer;
+    }
+    let inhibit_answer = inhibit.borrow_mut().answer(pump, message);
+    if let Some(inhibit_answer) = inhibit_answer {
+        return inhibit_answer;
     }
     let is_screenshot = message.interface().is_some_and(|i| &*i == INTERFACE)
         && message.member().is_some_and(|m| &*m == MEMBER);
@@ -390,8 +403,15 @@ fn handle(message: &Message, screencast: &RefCell<screencast::Backend>) -> Messa
 fn handle_session(
     message: &Message,
     screencast: &RefCell<screencast::Backend>,
+    inhibit: &RefCell<portal_inhibit::Backend>,
+    pump: &BusPump,
 ) -> MessageDisposition {
     // Not a reply-owing call: a `NameOwnerChanged` for a vanished caller ends its sessions.
+    inhibit.borrow_mut().observe_signal(pump, message);
+    let inhibit_answer = inhibit.borrow_mut().answer(pump, message);
+    if let Some(inhibit_answer) = inhibit_answer {
+        return inhibit_answer;
+    }
     screencast.borrow_mut().observe_signal(message);
     let screencast_answer = screencast.borrow_mut().answer(message);
     match screencast_answer {
@@ -418,7 +438,7 @@ fn screencast_reply(message: &Message, answer: screencast::Answer) -> MessageDis
 }
 
 /// A bus error reply. A reply-less call gets no reply, as the bus requires.
-fn error_reply(message: &Message, name: &str, text: &str) -> MessageDisposition {
+pub(crate) fn error_reply(message: &Message, name: &str, text: &str) -> MessageDisposition {
     if message.get_no_reply() {
         return MessageDisposition::Handled;
     }
@@ -462,11 +482,15 @@ fn reply(message: &Message, response: u32, uri: Option<&str>) -> MessageDisposit
 }
 
 /// Dispatches the portal calls queued on `pump`; the caller owns the wait loop.
-fn dispatch(pump: &BusPump, screencast: &RefCell<screencast::Backend>) -> Result<usize, String> {
+fn dispatch(
+    pump: &BusPump,
+    screencast: &RefCell<screencast::Backend>,
+    inhibit: &RefCell<portal_inhibit::Backend>,
+) -> Result<usize, String> {
     pump.on_ready_with_object_path(
         OBJECT_PATH,
-        |message| handle(message, screencast),
-        |message| handle_session(message, screencast),
+        |message| handle(message, screencast, inhibit, pump),
+        |message| handle_session(message, screencast, inhibit, pump),
     )
     .map_err(|e| e.to_string())
 }
@@ -512,14 +536,15 @@ pub fn serve() -> Result<(), String> {
     pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
     watch_owner_changes(&pump)?;
     let screencast = RefCell::new(screencast::Backend::new());
+    let inhibit = RefCell::new(portal_inhibit::Backend::default());
     let mut scheme_watch = portal_settings::ColorSchemeWatch::new(Instant::now());
     // `own_name` may leave activation calls in libdbus's queue with a quiet fd; drain them once.
-    dispatch(&pump, &screencast)?;
+    dispatch(&pump, &screencast, &inhibit)?;
     loop {
         let wake = next_wake(screencast.borrow().next_expiry(), scheme_watch.next_check());
         let timeout = poll_timeout(Some(wake), Instant::now());
         wait_for_bus(&pump, timeout)?;
-        dispatch(&pump, &screencast)?;
+        dispatch(&pump, &screencast, &inhibit)?;
         // A wake with no call is the armed expiry: end idle sessions and their streams.
         screencast.borrow_mut().sweep(Instant::now());
         // Settings are checked on every wake; the watch acts only once its own deadline has passed.
@@ -785,12 +810,13 @@ mod tests {
         let pump = BusPump::connect_address(address).map_err(|e| e.to_string())?;
         pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
         let screencast = RefCell::new(screencast::Backend::new());
-        dispatch(&pump, &screencast)?;
+        let inhibit = RefCell::new(portal_inhibit::Backend::default());
+        dispatch(&pump, &screencast, &inhibit)?;
         let _ = ready.send(());
         loop {
             let timeout = poll_timeout(screencast.borrow().next_expiry(), Instant::now());
             wait_for_bus(&pump, timeout)?;
-            dispatch(&pump, &screencast)?;
+            dispatch(&pump, &screencast, &inhibit)?;
             screencast.borrow_mut().sweep(Instant::now());
             if stop.try_recv().is_ok() {
                 return Ok(());
@@ -808,13 +834,14 @@ mod tests {
         let pump = BusPump::connect_address(&address).map_err(|e| e.to_string())?;
         pump.own_name(BUS_NAME).map_err(|e| e.to_string())?;
         let screencast = RefCell::new(screencast::Backend::new());
-        dispatch(&pump, &screencast)?;
+        let inhibit = RefCell::new(portal_inhibit::Backend::default());
+        dispatch(&pump, &screencast, &inhibit)?;
         let _ = ready.send(());
         loop {
             let timeout = poll_timeout(screencast.borrow().next_expiry(), Instant::now());
             wait_for_bus(&pump, timeout)?;
             let _ = wake.send(());
-            dispatch(&pump, &screencast)?;
+            dispatch(&pump, &screencast, &inhibit)?;
             screencast.borrow_mut().sweep(Instant::now());
             if stop.try_recv().is_ok() {
                 return Ok(());

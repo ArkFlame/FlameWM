@@ -59,11 +59,17 @@ Checked against source, not runtime. No build or session was run.
 - Secret Service: the X11 path starts `gnome-keyring-daemon --start
   --components=pkcs11,secrets,ssh` when no KWallet is selected
   (`crates/flamewm-wm/src/bin/flamewm-session.rs`, `start_session_keyring`).
-  The Wayland script never starts it. It only runs the KWallet PAM handoff. So a
-  Wayland login without KWallet has no Secret Service and no `SSH_AUTH_SOCK`.
-- SSH askpass: no `SSH_ASKPASS` is set anywhere in the crates, scripts or
-  packaging, and no askpass package is listed. A passphrase prompt from a GUI
-  app or `ssh-add` has no tty and fails silently in both sessions.
+  Wayland (`scripts/flamewm-wayland-session`, `keyring_start_session`, block
+  `session-keyring`) now does the same before the compositor is spawned: it
+  starts gnome-keyring when KWallet is not the provider, bounded to 5 s, and
+  exports the variables it prints, including `SSH_AUTH_SOCK`. The X11 path is
+  unchanged. Not yet verified at runtime (no session run).
+- SSH askpass: Wayland sets `SSH_ASKPASS` only when the user has not set one and
+  a program is confirmed on this machine: `ssh-askpass` on PATH, or an executable
+  named `*askpass*` in the `dpkg -L` list of an installed `ssh-askpass`,
+  `ssh-askpass-gnome` or `ksshaskpass` package. Nothing is guessed or installed.
+  The X11 path does not set it yet. Debian's `ssh-askpass` package is not installed
+  here, so its file list is unverified.
 - pkexec: `distro/config/packages/desktop.list` lists `polkitd` only. Its
   comment on the pkexec package is still unresolved. The Debian package that
   ships pkexec is not verified here, so any dependency change waits for the

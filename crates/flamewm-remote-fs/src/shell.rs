@@ -124,7 +124,7 @@ pub fn remove(path: &str, recursive: bool) -> String {
 pub fn rename(from: &str, to: &str) -> String {
     let (f, t) = (path_arg(from), path_arg(to));
     format!(
-        "if [ -d {f} ] && [ ! -L {f} ]; then mkdir -- {t} 2>/dev/null || exit 17; rmdir -- {t}; \
+        "if [ -d {f} ] && [ ! -L {f} ]; then mkdir -- {t} 2>/dev/null || exit 17; rmdir -- {t} || exit 17; \
          LC_ALL=C mv -- {f} {t}; \
          else (set -C; : > {t}) 2>/dev/null || exit 17; \
          LC_ALL=C mv -f -- {f} {t} || {{ rm -f -- {t}; exit 1; }}; fi"
@@ -165,17 +165,26 @@ pub fn commit_atomic(tmp: &str, dst: &str) -> String {
     )
 }
 
-/// Move a fully streamed `tmp` to `dst` only if nothing exists at `dst`. The name is claimed with
-/// `set -C` before the move, so a file created after the caller's free-name probe is refused with
-/// exit 17 (`exists`) and left untouched. Only our own empty placeholder is ever replaced, and it
-/// is removed again if the move fails. Use [`commit_atomic`] for edit saves, which must replace.
+/// Move a fully streamed `tmp` to `dst` only if nothing exists at `dst`, and never leave an empty
+/// `dst` behind. `ln` makes the new name and refuses an existing one in one step, so `dst` only
+/// ever holds the complete file; a connection that drops mid-commit leaves no placeholder. A
+/// directory at `dst` is refused first, because `ln` would otherwise create the link inside it.
+/// Where the host refuses hard links, the name is claimed with `set -C` and `mv -f` replaces that
+/// placeholder. A trap removes the placeholder if the shell is signalled before the move. It acts
+/// only while `tmp` still exists, because the move is the one step that removes `tmp`. Use
+/// [`commit_atomic`] for edit saves, which must replace.
 #[must_use]
 pub fn commit_no_replace(tmp: &str, dst: &str) -> String {
     let (t, d) = (path_arg(tmp), path_arg(dst));
+    let on_signal = quote(&format!("[ -e {t} ] && rm -f -- {d}; exit 1"));
     format!(
-        "(set -C; : > {d}) 2>/dev/null || exit 17; \
+        "if [ -d {d} ]; then exit 17; fi; \
          chmod +rw -- {t} 2>/dev/null; \
-         LC_ALL=C mv -f -- {t} {d} || {{ rm -f -- {d}; exit 1; }}"
+         if ln -- {t} {d} 2>/dev/null; then rm -f -- {t}; \
+         elif [ -e {d} ] || [ -L {d} ]; then exit 17; \
+         else (set -C; : > {d}) 2>/dev/null || exit 17; \
+         trap {on_signal} HUP INT TERM; \
+         LC_ALL=C mv -f -- {t} {d} || {{ rm -f -- {d}; exit 1; }}; fi"
     )
 }
 
@@ -184,19 +193,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_replace_commit_claims_the_name_before_moving() {
+    fn no_replace_commit_links_first_and_claims_only_as_a_fallback() {
         let cmd = commit_no_replace("/srv/a.part", "/srv/a");
-        let claim = cmd.find("set -C").expect("claim");
-        let mv = cmd.find("mv -f -- ").expect("move");
-        assert!(claim < mv, "{cmd}");
+        let link = cmd.find("if ln -- '/srv/a.part' '/srv/a'").expect("link");
+        let claim = cmd.find("(set -C; : > '/srv/a')").expect("claim");
+        let mv = cmd.find("LC_ALL=C mv -f -- '/srv/a.part' '/srv/a'").expect("move");
+        assert!(link < claim && claim < mv, "{cmd}");
         assert!(
-            cmd.starts_with("(set -C; : > '/srv/a') 2>/dev/null || exit 17;"),
+            cmd.starts_with("if [ -d '/srv/a' ]; then exit 17; fi; chmod +rw -- '/srv/a.part' 2>/dev/null; "),
             "{cmd}"
         );
+        assert!(cmd.ends_with("; fi"), "{cmd}");
+    }
+
+    #[test]
+    fn no_replace_fallback_traps_signals_only_after_the_claim_and_only_while_tmp_exists() {
+        let cmd = commit_no_replace("/srv/a.part", "/srv/a");
+        let claim = cmd.find("(set -C; : > '/srv/a')").expect("claim");
+        let trap = cmd.find("trap '").expect("trap");
+        let mv = cmd.find("LC_ALL=C mv -f").expect("move");
+        assert!(claim < trap && trap < mv, "{cmd}");
+        assert!(cmd.contains("HUP INT TERM"), "{cmd}");
+        // The trap body is itself quoted, so the paths it names stay literal when it runs.
         assert!(
-            !cmd.contains("[ -e") && !cmd.contains("-d '/srv/a'"),
+            cmd.contains(
+                "trap '[ -e '\\''/srv/a.part'\\'' ] && rm -f -- '\\''/srv/a'\\''; exit 1' HUP INT TERM"
+            ),
             "{cmd}"
         );
+    }
+
+    #[test]
+    fn no_replace_commit_keeps_metacharacters_literal_in_the_trap() {
+        let cmd = commit_no_replace("/srv/x$(touch y)", "/srv/`id`");
+        // The trap body is one single-quoted word, so its paths are re-quoted and never expand early.
+        assert!(cmd.contains("'\\''/srv/x$(touch y)'\\''"), "{cmd}");
+        assert!(cmd.contains("rm -f -- '\\''/srv/`id`'\\''"), "{cmd}");
     }
 
     #[test]
@@ -212,7 +244,7 @@ mod tests {
     fn rename_of_a_directory_claims_with_mkdir_not_a_file() {
         let cmd = rename("/srv/dir", "/srv/new");
         assert!(
-            cmd.starts_with("if [ -d '/srv/dir' ] && [ ! -L '/srv/dir' ]; then mkdir -- '/srv/new' 2>/dev/null || exit 17; rmdir -- '/srv/new';"),
+            cmd.starts_with("if [ -d '/srv/dir' ] && [ ! -L '/srv/dir' ]; then mkdir -- '/srv/new' 2>/dev/null || exit 17; rmdir -- '/srv/new' || exit 17;"),
             "{cmd}"
         );
         // A regular-file placeholder is what `mv` refuses to replace with a directory.

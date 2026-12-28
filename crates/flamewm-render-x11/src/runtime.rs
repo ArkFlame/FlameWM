@@ -187,6 +187,51 @@ where
     )
 }
 
+thread_local! {
+    /// Normal-role windows whose loop runs on this thread, oldest first. Each entry is held by a
+    /// [`PortalParentScope`] for as long as its window loop runs.
+    static NORMAL_WINDOWS: std::cell::RefCell<Vec<Window>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Lists one Normal window in [`current_normal_window_xid`] until the scope is dropped.
+struct PortalParentScope {
+    window: Window,
+}
+
+impl PortalParentScope {
+    fn enter(window: Window) -> Self {
+        NORMAL_WINDOWS.with(|windows| windows.borrow_mut().push(window));
+        Self { window }
+    }
+}
+
+impl Drop for PortalParentScope {
+    fn drop(&mut self) {
+        let _ = NORMAL_WINDOWS.try_with(|windows| {
+            let mut windows = windows.borrow_mut();
+            if let Some(index) = windows.iter().rposition(|window| *window == self.window) {
+                windows.remove(index);
+            }
+        });
+    }
+}
+
+/// X window id (XID) of the newest live Normal-role window whose loop runs on the calling thread.
+/// A portal `parent_window` of the form `x11:<hex XID>` names it. `None` when no such window
+/// is open on this thread.
+pub fn current_normal_window_xid() -> Option<u32> {
+    NORMAL_WINDOWS
+        .try_with(|windows| {
+            windows
+                .borrow()
+                .last()
+                .and_then(|window| u32::try_from(*window).ok())
+        })
+        .ok()
+        .flatten()
+}
+
 /// The batched reactor loop on a connection the caller already opened (see [`SharedDisplay`]). The
 /// loop takes the connection over and closes it when it returns.
 #[allow(clippy::too_many_arguments)]
@@ -221,6 +266,9 @@ where
                 return Err(error);
             }
         };
+        // A Normal window is the parent for portal dialogs for as long as its loop runs.
+        let portal_parent = (config.role == X11WindowRole::Normal)
+            .then(|| PortalParentScope::enter(app.window));
         let x_fd = XConnectionNumber(display);
         let token =
             match reactor.register_raw_fd_with_action(x_fd, calloop::Interest::READ, |_, _| {
@@ -253,6 +301,7 @@ where
             )
         };
         let remove_result = reactor.remove(token).map_err(|error| error.to_string());
+        drop(portal_parent);
         let deferred_native = app.take_deferred_native_libraries();
         drop(app);
         XCloseDisplay(display);

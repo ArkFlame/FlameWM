@@ -1,7 +1,7 @@
 //! Archive creation from files and directory trees.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -258,11 +258,6 @@ fn spool_path_for(partial: &Path) -> PathBuf {
     PathBuf::from(spool)
 }
 
-/// Counts `inputs` like [`count_inputs`] (same `Walk` order and skipped semantics)
-/// while spooling each yielded `Source` to `spool_path`, so the write pass reuses
-/// the metadata from this single stat per entry instead of re-walking. The spool
-/// record is disk/name byte lengths, `is_dir`, size and mode (all little-endian),
-/// then the disk and name path bytes. Any failure removes the spool.
 /// True when `disk` is one of the files this run is writing (the destination archive, its
 /// `.partial`, or the spool). Archiving a folder into itself must not store the previous archive
 /// (the output would double each run) nor the empty spool and partial it is creating. Only an
@@ -286,6 +281,11 @@ pub(crate) fn is_own_output(disk: &Path, outputs: &[&Path]) -> bool {
     })
 }
 
+/// Counts `inputs` like [`count_inputs`] (same `Walk` order and skipped semantics)
+/// while spooling each yielded `Source` to `spool_path`, so the write pass reuses
+/// the metadata from this single stat per entry instead of re-walking. The spool
+/// record is disk/name byte lengths, `is_dir`, size and mode (all little-endian),
+/// then the disk and name path bytes. Any failure removes the spool.
 fn count_and_spool(
     inputs: &[PathBuf],
     spool_path: &Path,
@@ -358,8 +358,17 @@ fn spool_write_source(spool: &mut BufWriter<File>, source: &Source) -> Result<()
     Ok(())
 }
 
+/// Bytes of the fixed part of a spool record: two `u32` lengths, `is_dir`, `size` and `mode`.
+const SPOOL_HEADER_LEN: u64 = 21;
+
 /// Reads one spool record; `Ok(None)` is a clean end of spool at a record boundary.
-fn spool_read_source(spool: &mut BufReader<File>) -> Result<Option<Source>> {
+/// `remaining` counts the spool bytes not yet read. It starts at the file length, and each record
+/// takes its own bytes off it, so the lengths in a record can be checked before anything is
+/// allocated.
+pub(crate) fn spool_read_source(
+    spool: &mut BufReader<File>,
+    remaining: &mut u64,
+) -> Result<Option<Source>> {
     let mut first = [0u8; 1];
     if spool.read(&mut first)? == 0 {
         return Ok(None);
@@ -375,9 +384,22 @@ fn spool_read_source(spool: &mut BufReader<File>) -> Result<Option<Source>> {
     size_bytes.copy_from_slice(&rest[5..13]);
     let mut mode_bytes = [0u8; 4];
     mode_bytes.copy_from_slice(&rest[13..17]);
-    let mut disk = vec![0u8; u32::from_le_bytes(len_bytes) as usize];
+    // Both lengths come from the spool file. A truncated or corrupt record must fail here, before
+    // either buffer is allocated, instead of asking for up to 4 GiB per field.
+    let disk_len = u64::from(u32::from_le_bytes(len_bytes));
+    let name_len = u64::from(u32::from_le_bytes(name_len_bytes));
+    *remaining = remaining.saturating_sub(SPOOL_HEADER_LEN);
+    let body = disk_len.saturating_add(name_len);
+    if body > *remaining {
+        return Err(ArchiveError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "spool record is longer than the rest of the spool",
+        )));
+    }
+    *remaining -= body;
+    let mut disk = vec![0u8; disk_len as usize];
     spool.read_exact(&mut disk)?;
-    let mut name = vec![0u8; u32::from_le_bytes(name_len_bytes) as usize];
+    let mut name = vec![0u8; name_len as usize];
     spool.read_exact(&mut name)?;
     Ok(Some(Source {
         disk: PathBuf::from(<std::ffi::OsString as OsStringExt>::from_vec(disk)),
@@ -475,8 +497,10 @@ fn write_walk(
     summary: &mut Summary,
 ) -> Result<()> {
     let mut writer = Writer::from_file(format, partial_file, password)?;
-    let mut spool = BufReader::new(File::open(spool_path)?);
-    while let Some(source) = spool_read_source(&mut spool)? {
+    let spool_file = File::open(spool_path)?;
+    let mut remaining = spool_file.metadata()?.len();
+    let mut spool = BufReader::new(spool_file);
+    while let Some(source) = spool_read_source(&mut spool, &mut remaining)? {
         write_one(&mut writer, &source, rep, summary)?;
     }
     // Last cancel point before the trailer. The final entry's `finish_entry` can emit a

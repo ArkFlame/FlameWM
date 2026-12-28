@@ -254,47 +254,218 @@ pub(crate) fn raw_press_outside_event(
     ))
 }
 
-/// Popup focus handoff, called where the popup takes its pointer grab. Focus
-/// moves to the popup so Escape reaches it from any pointer position, and the
-/// displaced focus is kept on the app. Passive WM key grabs (Super) keep firing
-/// because the popup sits under the root; no active keyboard grab is taken.
-/// X errors (e.g. BadMatch) are non-fatal: the process error handler ignores
-/// protocol errors.
-pub(crate) unsafe fn popup_take_focus(display: *mut Display, app: &mut X11App) {
-    if x_io_broken() {
-        return;
-    }
-    // SAFETY: display is the live controller connection; out-pointers are locals.
-    unsafe {
-        if app.saved_input_focus.is_none() {
-            let mut focus: Window = 0;
-            let mut revert: std::os::raw::c_int = 0;
-            XGetInputFocus(display, &mut focus, &mut revert);
-            app.saved_input_focus = Some((focus, revert));
+/// One input-focus handoff: a surface that took X focus (a popup with a pointer grab, or a card
+/// with typed input) and the focus it displaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FocusHandoff {
+    surface: SurfaceId,
+    window: Window,
+    /// Focus in place when this handoff took it: (window, revert_to).
+    previous: (Window, std::os::raw::c_int),
+}
+
+/// Input-focus handoffs of one controller, innermost last. Each frame keeps the focus it
+/// displaced, so surfaces may close in any order and focus only ever lands on a window that is
+/// still open, or on the window that had focus before the first handoff.
+#[derive(Debug, Default)]
+pub(crate) struct FocusHandoffs {
+    frames: Vec<FocusHandoff>,
+}
+
+impl FocusHandoffs {
+    /// Gives `window` of `surface` input focus. Focus moves to the popup so Escape reaches it from
+    /// any pointer position. A surface that already holds a frame keeps the focus it displaced and
+    /// only takes focus back, so a re-take (a click on a card) never stacks a second frame.
+    /// Passive WM key grabs (Super) keep firing because the popup sits under the root; no active
+    /// keyboard grab is taken. X errors (e.g. BadMatch) are non-fatal: the process error handler
+    /// ignores protocol errors.
+    ///
+    /// # Safety
+    /// `display` must be the live controller connection.
+    pub(crate) unsafe fn take(
+        &mut self,
+        display: *mut Display,
+        surface: SurfaceId,
+        window: Window,
+    ) {
+        if x_io_broken() {
+            return;
         }
-        XSetInputFocus(display, app.window, REVERT_TO_POINTER_ROOT, CURRENT_TIME);
+        // SAFETY: display is the live controller connection (caller contract).
+        unsafe {
+            if !self.frames.iter().any(|frame| frame.surface == surface) {
+                let previous = read_input_focus(display);
+                self.frames.push(FocusHandoff {
+                    surface,
+                    window,
+                    previous,
+                });
+            }
+            XSetInputFocus(display, window, REVERT_TO_POINTER_ROOT, CURRENT_TIME);
+        }
+    }
+
+    /// Closes the frame of `surface`, if it holds one. See `focus_after_close` for where focus goes.
+    /// Idempotent.
+    ///
+    /// # Safety
+    /// `display` must be the live controller connection.
+    pub(crate) unsafe fn release(&mut self, display: *mut Display, surface: SurfaceId) {
+        let Some(removed) = remove_frame(&mut self.frames, surface) else {
+            return;
+        };
+        if x_io_broken() {
+            return;
+        }
+        // SAFETY: display is the live controller connection (caller contract).
+        unsafe {
+            let (current, _) = read_input_focus(display);
+            if let Some((window, revert)) = focus_after_close(removed, current, &self.frames) {
+                XSetInputFocus(display, window, revert, CURRENT_TIME);
+            }
+        }
+    }
+
+    /// Closes every frame, innermost first. Used when the controller closes, before its windows go.
+    ///
+    /// # Safety
+    /// `display` must be the live controller connection.
+    pub(crate) unsafe fn release_all(&mut self, display: *mut Display) {
+        while let Some(surface) = self.frames.last().map(|frame| frame.surface) {
+            // SAFETY: display is the live controller connection (caller contract).
+            unsafe { self.release(display, surface) };
+        }
     }
 }
 
-/// Restore the focus displaced by `popup_take_focus`, only while the popup
-/// still holds focus, so WM focus changes made during the popup are kept. A
-/// stale saved window fails with BadWindow (ignored); the X server then leaves
-/// focus on PointerRoot once the popup is unmapped.
-pub(crate) unsafe fn popup_restore_focus(display: *mut Display, app: &mut X11App) {
-    let Some((previous, revert)) = app.saved_input_focus.take() else {
-        return;
-    };
-    if x_io_broken() {
-        return;
-    }
-    // SAFETY: display is the live controller connection; out-pointers are locals.
-    unsafe {
-        let mut current: Window = 0;
-        let mut current_revert: std::os::raw::c_int = 0;
-        XGetInputFocus(display, &mut current, &mut current_revert);
-        if current == app.window {
-            XSetInputFocus(display, previous, revert, CURRENT_TIME);
+/// Current input focus and its revert-to mode.
+///
+/// # Safety
+/// `display` must be the live controller connection.
+unsafe fn read_input_focus(display: *mut Display) -> (Window, std::os::raw::c_int) {
+    let mut focus: Window = 0;
+    let mut revert: std::os::raw::c_int = 0;
+    // SAFETY: display is live (caller contract); out-pointers are locals.
+    unsafe { XGetInputFocus(display, &mut focus, &mut revert) };
+    (focus, revert)
+}
+
+/// Removes the frame of `surface` and returns it. Frames above it that would restore the removed
+/// window inherit the removed frame's displaced focus instead, so none of them can restore a
+/// window that has closed.
+fn remove_frame(frames: &mut Vec<FocusHandoff>, surface: SurfaceId) -> Option<FocusHandoff> {
+    let index = frames.iter().position(|frame| frame.surface == surface)?;
+    let removed = frames.remove(index);
+    for frame in &mut frames[index..] {
+        if frame.previous.0 == removed.window {
+            frame.previous = removed.previous;
         }
+    }
+    Some(removed)
+}
+
+/// Where focus goes when the frame `removed` closes, given the window that holds focus now and the
+/// frames still open. Focus moves only when the closing window held it: to the innermost open
+/// handoff, else back to the focus the closed frame displaced. None keeps focus where it is (the
+/// window manager or the user moved it meanwhile).
+fn focus_after_close(
+    removed: FocusHandoff,
+    current: Window,
+    remaining: &[FocusHandoff],
+) -> Option<(Window, std::os::raw::c_int)> {
+    if current != removed.window {
+        return None;
+    }
+    Some(match remaining.last() {
+        Some(open) => (open.window, REVERT_TO_POINTER_ROOT),
+        None => removed.previous,
+    })
+}
+
+#[cfg(test)]
+mod focus_handoff_tests {
+    use super::*;
+
+    const ROOT_FOCUS: (Window, std::os::raw::c_int) = (0x10, REVERT_TO_POINTER_ROOT);
+
+    fn frame(
+        surface: u64,
+        window: Window,
+        previous: (Window, std::os::raw::c_int),
+    ) -> FocusHandoff {
+        FocusHandoff {
+            surface: SurfaceId(surface),
+            window,
+            previous,
+        }
+    }
+
+    #[test]
+    fn closing_the_outer_card_first_leaves_the_inner_card_restoring_the_root_focus() {
+        // A took focus from the root window, then B took it from A.
+        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS), frame(2, 0xB, (0xA, 1))];
+        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
+        assert_eq!(removed.window, 0xA);
+        // B's restore target is the root focus, never the closed A.
+        assert_eq!(frames, vec![frame(2, 0xB, ROOT_FOCUS)]);
+        // Focus was on B, so it stays put.
+        assert_eq!(focus_after_close(removed, 0xB, &frames), None);
+    }
+
+    #[test]
+    fn closing_the_inner_card_first_hands_focus_to_the_outer_card_then_to_the_root() {
+        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS), frame(2, 0xB, (0xA, 1))];
+        let removed = remove_frame(&mut frames, SurfaceId(2)).expect("B holds a frame");
+        assert_eq!(
+            focus_after_close(removed, 0xB, &frames),
+            Some((0xA, REVERT_TO_POINTER_ROOT))
+        );
+        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
+        assert_eq!(focus_after_close(removed, 0xA, &frames), Some(ROOT_FOCUS));
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn focus_clicked_back_onto_a_card_moves_to_the_open_card_above_when_that_card_closes() {
+        // A was clicked back to focus while B stayed open above it; A closes first.
+        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS), frame(2, 0xB, (0xA, 1))];
+        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
+        assert_eq!(
+            focus_after_close(removed, 0xA, &frames),
+            Some((0xB, REVERT_TO_POINTER_ROOT))
+        );
+        assert_eq!(frames, vec![frame(2, 0xB, ROOT_FOCUS)]);
+    }
+
+    #[test]
+    fn a_frame_removed_from_the_middle_is_replaced_as_restore_target_by_its_own_previous() {
+        // A took focus from the root, B from A, C from B. Close B, then A.
+        let mut frames = vec![
+            frame(1, 0xA, ROOT_FOCUS),
+            frame(2, 0xB, (0xA, 1)),
+            frame(3, 0xC, (0xB, 1)),
+        ];
+        assert!(remove_frame(&mut frames, SurfaceId(2)).is_some());
+        assert_eq!(
+            frames,
+            vec![frame(1, 0xA, ROOT_FOCUS), frame(3, 0xC, (0xA, 1))]
+        );
+        assert!(remove_frame(&mut frames, SurfaceId(1)).is_some());
+        assert_eq!(frames, vec![frame(3, 0xC, ROOT_FOCUS)]);
+    }
+
+    #[test]
+    fn a_closing_card_that_is_not_focused_leaves_the_focus_alone() {
+        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS)];
+        let removed = remove_frame(&mut frames, SurfaceId(1)).expect("A holds a frame");
+        assert_eq!(focus_after_close(removed, 0xC, &frames), None);
+    }
+
+    #[test]
+    fn removing_an_unknown_surface_changes_nothing() {
+        let mut frames = vec![frame(1, 0xA, ROOT_FOCUS)];
+        assert!(remove_frame(&mut frames, SurfaceId(9)).is_none());
+        assert_eq!(frames, vec![frame(1, 0xA, ROOT_FOCUS)]);
     }
 }
 

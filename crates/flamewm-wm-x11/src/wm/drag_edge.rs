@@ -50,17 +50,6 @@ pub(super) fn drag_edge_destination(
     RootPoint::new(x, y)
 }
 
-/// Position-less dwell step. It never applies the [`edge::DRAG_EDGE_RESET_PX`] rule, so a moving
-/// pointer must use [`drag_edge_ready_at`] instead.
-pub(super) fn drag_edge_ready(
-    previous: Option<EdgeDragPending>,
-    client: Window,
-    side: DragEdge,
-    now: std::time::Instant,
-) -> (Option<EdgeDragPending>, bool) {
-    edge::drag_edge_ready(previous, client, side, now)
-}
-
 /// Dwell step at the pointer: a pointer that drifts beyond the reset distance from where the dwell
 /// began restarts it, as KWin does.
 pub(super) fn drag_edge_ready_at(
@@ -71,76 +60,6 @@ pub(super) fn drag_edge_ready_at(
     now: std::time::Instant,
 ) -> (Option<EdgeDragPending>, bool) {
     edge::drag_edge_ready_at(previous, client, side, (pointer.x, pointer.y), now)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    const CLIENT: Window = 42;
-
-    fn dwell() -> Duration {
-        Duration::from_millis(u64::from(DRAG_EDGE_DWELL_MS))
-    }
-
-    #[test]
-    fn pointer_within_reset_distance_completes_the_dwell() {
-        let t0 = Instant::now();
-        let (pending, ready) =
-            drag_edge_ready_at(None, CLIENT, DragEdge::Right, RootPoint::new(1919, 500), t0);
-        assert!(!ready);
-        // Exactly the reset distance (30 px) away still counts as the same dwell.
-        let (_, ready) = drag_edge_ready_at(
-            pending,
-            CLIENT,
-            DragEdge::Right,
-            RootPoint::new(1919, 530),
-            t0 + dwell(),
-        );
-        assert!(ready);
-    }
-
-    #[test]
-    fn pointer_beyond_reset_distance_restarts_the_dwell() {
-        let t0 = Instant::now();
-        let (pending, _) =
-            drag_edge_ready_at(None, CLIENT, DragEdge::Right, RootPoint::new(1919, 500), t0);
-        // 31 px away at the moment the dwell would have completed: restarts from here.
-        let drift_at = t0 + dwell();
-        let (pending, ready) = drag_edge_ready_at(
-            pending,
-            CLIENT,
-            DragEdge::Right,
-            RootPoint::new(1919, 531),
-            drift_at,
-        );
-        assert!(!ready);
-        let (pending, ready) = drag_edge_ready_at(
-            pending,
-            CLIENT,
-            DragEdge::Right,
-            RootPoint::new(1919, 531),
-            drift_at + dwell() - Duration::from_millis(1),
-        );
-        assert!(!ready);
-        let (_, ready) = drag_edge_ready_at(
-            pending,
-            CLIENT,
-            DragEdge::Right,
-            RootPoint::new(1919, 531),
-            drift_at + dwell(),
-        );
-        assert!(ready);
-    }
-
-    #[test]
-    fn position_less_step_completes_the_dwell_without_a_pointer() {
-        let t0 = Instant::now();
-        let (pending, _) = drag_edge_ready(None, CLIENT, DragEdge::Right, t0);
-        let (_, ready) = drag_edge_ready(pending, CLIENT, DragEdge::Right, t0 + dwell());
-        assert!(ready);
-    }
 }
 
 /// Arms exactly one reactor deadline while a titlebar move is held at an edge.
@@ -204,4 +123,66 @@ pub(super) fn defer_drag_arrival_paint(
         .effects
         .retain(|effect| !matches!(effect, FrameEffect::PaintChrome));
     Some((commit, paint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const CLIENT: Window = 42;
+
+    fn dwell() -> Duration {
+        Duration::from_millis(u64::from(DRAG_EDGE_DWELL_MS))
+    }
+
+    #[test]
+    fn pointer_within_reset_distance_completes_the_dwell() {
+        let t0 = Instant::now();
+        let (pending, ready) =
+            drag_edge_ready_at(None, CLIENT, DragEdge::Right, RootPoint::new(1919, 500), t0);
+        assert!(!ready);
+        // Exactly the reset distance (30 px) away still counts as the same dwell.
+        let (_, ready) = drag_edge_ready_at(
+            pending,
+            CLIENT,
+            DragEdge::Right,
+            RootPoint::new(1919, 530),
+            t0 + dwell(),
+        );
+        assert!(ready);
+    }
+
+    #[test]
+    fn pointer_beyond_reset_distance_restarts_the_dwell() {
+        let t0 = Instant::now();
+        let (pending, _) =
+            drag_edge_ready_at(None, CLIENT, DragEdge::Right, RootPoint::new(1919, 500), t0);
+        // 31 px away at the moment the dwell would have completed: restarts from here.
+        let drift_at = t0 + dwell();
+        let (pending, ready) = drag_edge_ready_at(
+            pending,
+            CLIENT,
+            DragEdge::Right,
+            RootPoint::new(1919, 531),
+            drift_at,
+        );
+        assert!(!ready);
+        let (pending, ready) = drag_edge_ready_at(
+            pending,
+            CLIENT,
+            DragEdge::Right,
+            RootPoint::new(1919, 531),
+            drift_at + dwell() - Duration::from_millis(1),
+        );
+        assert!(!ready);
+        let (_, ready) = drag_edge_ready_at(
+            pending,
+            CLIENT,
+            DragEdge::Right,
+            RootPoint::new(1919, 531),
+            drift_at + dwell(),
+        );
+        assert!(ready);
+    }
 }

@@ -34,6 +34,8 @@ pub const WORKSPACE_OSD_KEY: &str = "workspaceOsd";
 pub enum OsdKind {
     Volume,
     Brightness,
+    /// Default input (microphone) mute state; the card shows "On" or "Muted", never a percent.
+    Microphone,
 }
 
 impl OsdKind {
@@ -41,6 +43,7 @@ impl OsdKind {
         match self {
             Self::Volume => 0,
             Self::Brightness => 1,
+            Self::Microphone => 2,
         }
     }
 }
@@ -81,6 +84,18 @@ impl Level {
         }
     }
 
+    /// Default input mute state. A live input shows a full track labelled "On"; a muted one an
+    /// empty track labelled "Muted". Only the mute flag is observed, so input volume moves no card.
+    #[must_use]
+    pub fn microphone(muted: bool) -> Self {
+        Self {
+            kind: OsdKind::Microphone,
+            volume: 100,
+            muted,
+            max: 100,
+        }
+    }
+
     /// Filled track width in logical px, full at `max`. Muted shows an empty track.
     #[must_use]
     pub fn fill_width(self) -> i32 {
@@ -97,6 +112,9 @@ impl Level {
     fn label_ref(self, buf: &mut [u8; 4]) -> &str {
         if self.muted {
             return "Muted";
+        }
+        if self.kind == OsdKind::Microphone {
+            return "On";
         }
         let mut value = u32::from(self.volume);
         let mut divisor = 100;
@@ -117,6 +135,14 @@ impl Level {
         // Only ASCII digits and '%' were written, so the slice is valid UTF-8.
         std::str::from_utf8(&buf[..len]).unwrap_or("")
     }
+}
+
+/// The levels one shell turn feeds the card. A `None` kind has nothing to show this turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Feed {
+    pub volume: Option<Level>,
+    pub brightness: Option<Level>,
+    pub microphone: Option<Level>,
 }
 
 /// One output as the OSD sees it: geometry, shell scale, and identity flags.
@@ -191,7 +217,7 @@ enum Stage {
 #[derive(Debug)]
 pub struct OsdState {
     /// Last observed level per `OsdKind` slot; the first observation of each kind is a baseline.
-    last: [Option<Level>; 2],
+    last: [Option<Level>; 3],
     /// Last observed active workspace index; the first observation is the baseline.
     last_workspace: Option<usize>,
     stage: Stage,
@@ -204,19 +230,23 @@ pub struct OsdState {
     /// Default output sink whose level `last[Volume]` describes. A switch, or the sink vanishing
     /// (a session drop or VT switch), re-baselines it: the sink coming back is not a user change.
     volume_sink: Option<String>,
+    /// Default input source whose mute state `last[Microphone]` describes. A different source
+    /// re-baselines it, so a new default microphone never shows a card for a state it did not change.
+    input_source: Option<String>,
 }
 
 impl OsdState {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            last: [None, None],
+            last: [None, None, None],
             last_workspace: None,
             stage: Stage::Hold,
             deadline: None,
             fade: FADE,
             brightness_source: None,
             volume_sink: None,
+            input_source: None,
         }
     }
 
@@ -246,6 +276,15 @@ impl OsdState {
         if self.volume_sink.as_deref() != sink {
             self.volume_sink = sink.map(str::to_owned);
             self.last[OsdKind::Volume.slot()] = None;
+        }
+    }
+
+    /// Names the default input source the next microphone mute state comes from; `None` when there
+    /// is no default input. Same baseline rule as [`OsdState::observe_volume_sink`].
+    pub fn observe_input_source(&mut self, source: Option<&str>) {
+        if self.input_source.as_deref() != source {
+            self.input_source = source.map(str::to_owned);
+            self.last[OsdKind::Microphone.slot()] = None;
         }
     }
 
@@ -371,33 +410,41 @@ impl OsdController {
         self.state.observe_volume_sink(sink);
     }
 
+    /// Forwards [`OsdState::observe_input_source`]; see there.
+    pub fn observe_input_source(&mut self, source: Option<&str>) {
+        self.state.observe_input_source(source);
+    }
+
     /// Feeds one snapshot level per kind, hides at the deadline, then re-arms the timer.
     /// `None` means the kind has no state to show (no default endpoint, no backlight).
     /// `settings` styles the card (accent, surface fill, backdrop) on every show; `None`
-    /// keeps the stylesheet defaults. When both kinds changed in one tick the card is
-    /// painted once, brightness last.
+    /// keeps the stylesheet defaults. When several kinds changed in one tick the card shows
+    /// the first of them in the order brightness, microphone, volume; each still rebaselines.
     pub fn update(
         &mut self,
         runtime: &mut SurfaceRuntime,
-        volume: Option<Level>,
-        brightness: Option<Level>,
+        feed: Feed,
         target: impl FnOnce() -> (Rect, f32),
         settings: Option<&SettingsSnapshot>,
         now: Instant,
     ) -> Result<(), UiBackendError> {
-        let result = self.observe(runtime, volume, brightness, target, settings, now);
+        let result = self.observe(runtime, feed, target, settings, now);
         result.and_then(|()| self.expire(runtime, now))
     }
 
     fn observe(
         &mut self,
         runtime: &mut SurfaceRuntime,
-        volume: Option<Level>,
-        brightness: Option<Level>,
+        feed: Feed,
         target: impl FnOnce() -> (Rect, f32),
         settings: Option<&SettingsSnapshot>,
         now: Instant,
     ) -> Result<(), UiBackendError> {
+        let Feed {
+            volume,
+            brightness,
+            microphone,
+        } = feed;
         if let Some(settings) = settings {
             // The fade only follows `reducedMotion`/`animationSpeed`: re-derive it when the
             // settings snapshot moves, not on every sampled tick of a held key or a fade.
@@ -409,6 +456,7 @@ impl OsdController {
         }
         let volume_changed = volume.is_some_and(|level| self.state.observe(level, now));
         let brightness_changed = brightness.is_some_and(|level| self.state.observe(level, now));
+        let microphone_changed = microphone.is_some_and(|level| self.state.observe(level, now));
         // A cap change keeps the sink reading, so `observe` reports nothing, yet a visible card's
         // track was scaled against the old cap. Repaint it in place; a hidden card stays hidden.
         let volume_rescaled = !volume_changed
@@ -423,6 +471,7 @@ impl OsdController {
             });
         let Some(level) = brightness
             .filter(|_| brightness_changed)
+            .or_else(|| microphone.filter(|_| microphone_changed))
             .or_else(|| volume.filter(|_| volume_changed || volume_rescaled))
         else {
             // No level moved this tick. A settings change still restyles a card that
@@ -699,20 +748,42 @@ fn workspace_label_from_name(index: usize, name: &str) -> String {
     }
 }
 
-/// Visible state of the three OSD icons: exactly one of the volume pair, or the
-/// brightness glyph.
-fn icons(kind: OsdKind, muted: bool) -> (bool, bool, bool) {
-    match kind {
-        OsdKind::Volume => (!muted, muted, false),
-        OsdKind::Brightness => (false, false, true),
+/// The one glyph a level card shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Glyph {
+    VolumeHigh,
+    VolumeMuted,
+    Brightness,
+    MicLive,
+    MicMuted,
+}
+
+/// Glyph nodes in `ui/shell/osd.html`, each paired with the glyph that lights it.
+const GLYPH_NODES: [(&str, Glyph); 5] = [
+    ("osd-icon-high", Glyph::VolumeHigh),
+    ("osd-icon-muted", Glyph::VolumeMuted),
+    ("osd-icon-brightness", Glyph::Brightness),
+    ("osd-icon-mic", Glyph::MicLive),
+    ("osd-icon-mic-muted", Glyph::MicMuted),
+];
+
+/// The glyph a level card shows: exactly one of the volume pair, the brightness glyph, or one of
+/// the microphone pair.
+fn glyph(kind: OsdKind, muted: bool) -> Glyph {
+    match (kind, muted) {
+        (OsdKind::Volume, false) => Glyph::VolumeHigh,
+        (OsdKind::Volume, true) => Glyph::VolumeMuted,
+        (OsdKind::Brightness, _) => Glyph::Brightness,
+        (OsdKind::Microphone, false) => Glyph::MicLive,
+        (OsdKind::Microphone, true) => Glyph::MicMuted,
     }
 }
 
-/// Workspace card: the number and name only. The volume icons, track and fill stay hidden.
+/// Workspace card: the number and name only. The glyphs, track and fill stay hidden.
 fn paint_workspace(document: &mut impl UiDocumentAccess, label: &str) -> Result<(), String> {
-    document.visible("osd-icon-high", false)?;
-    document.visible("osd-icon-muted", false)?;
-    document.visible("osd-icon-brightness", false)?;
+    for (id, _) in GLYPH_NODES {
+        document.visible(id, false)?;
+    }
     document.visible("osd-track", false)?;
     document.visible("osd-fill", false)?;
     document.visible("osd-text", false)?;
@@ -728,7 +799,7 @@ fn paint(
     level: Level,
     previous: Option<Level>,
 ) -> Result<(), String> {
-    let shown = icons(level.kind, level.muted);
+    let shown = glyph(level.kind, level.muted);
     match previous {
         None => {
             document.visible("osd-workspace", false)?;
@@ -737,7 +808,7 @@ fn paint(
             document.visible("osd-text", true)?;
             paint_icons(document, shown)?;
         }
-        Some(previous) if icons(previous.kind, previous.muted) != shown => {
+        Some(previous) if glyph(previous.kind, previous.muted) != shown => {
             paint_icons(document, shown)?;
         }
         Some(_) => {}
@@ -747,14 +818,12 @@ fn paint(
     document.text_ref("osd-text", level.label_ref(&mut label))
 }
 
-/// Writes the three glyph visibilities as one group: exactly one is shown.
-fn paint_icons(
-    document: &mut impl UiDocumentAccess,
-    (high, muted, brightness): (bool, bool, bool),
-) -> Result<(), String> {
-    document.visible("osd-icon-high", high)?;
-    document.visible("osd-icon-muted", muted)?;
-    document.visible("osd-icon-brightness", brightness)
+/// Writes every glyph visibility as one group: exactly `shown` is lit.
+fn paint_icons(document: &mut impl UiDocumentAccess, shown: Glyph) -> Result<(), String> {
+    for (id, node_glyph) in GLYPH_NODES {
+        document.visible(id, node_glyph == shown)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1127,9 +1196,11 @@ mod tests {
 
     #[test]
     fn exactly_one_icon_is_visible_per_kind() {
-        assert_eq!(icons(OsdKind::Volume, false), (true, false, false));
-        assert_eq!(icons(OsdKind::Volume, true), (false, true, false));
-        assert_eq!(icons(OsdKind::Brightness, false), (false, false, true));
+        assert_eq!(glyph(OsdKind::Volume, false), Glyph::VolumeHigh);
+        assert_eq!(glyph(OsdKind::Volume, true), Glyph::VolumeMuted);
+        assert_eq!(glyph(OsdKind::Brightness, false), Glyph::Brightness);
+        assert_eq!(glyph(OsdKind::Microphone, false), Glyph::MicLive);
+        assert_eq!(glyph(OsdKind::Microphone, true), Glyph::MicMuted);
     }
 
     /// A level card painted over another level card with the same glyph already has its track,
@@ -1179,13 +1250,18 @@ mod tests {
             Some(Level::brightness(70)),
         )
         .expect("kind switch paint");
-        assert_eq!(rec.recorded.visible.len(), 3, "only the glyphs moved");
+        assert_eq!(
+            rec.recorded.visible.len(),
+            GLYPH_NODES.len(),
+            "only the glyphs moved"
+        );
         assert_eq!(rec.recorded.visible.get("osd-icon-high"), Some(&false));
         assert_eq!(rec.recorded.visible.get("osd-icon-muted"), Some(&true));
         assert_eq!(
             rec.recorded.visible.get("osd-icon-brightness"),
             Some(&false)
         );
+        assert_eq!(rec.recorded.visible.get("osd-icon-mic-muted"), Some(&false));
     }
 
     /// The card resolves its brightness glyph at build time, so a renamed asset
@@ -1197,6 +1273,57 @@ mod tests {
         assert!(source.contains(r#"id="osd-icon-brightness""#));
         assert!(source.contains("assets/breeze/video-display-brightness.svg"));
         assert!(source.contains(r"<title>FlameWM OSD</title>"));
+    }
+
+    /// Every glyph node the paint writes must exist in the document, or the paint fails.
+    #[test]
+    fn osd_document_declares_every_glyph_node() {
+        let source = include_str!("../../../ui/shell/osd.html");
+        for (id, _) in GLYPH_NODES {
+            assert!(source.contains(&format!(r#"id="{id}""#)), "{id} missing");
+        }
+        assert!(source.contains("assets/breeze/audio-input-microphone.svg"));
+        assert!(source.contains("assets/breeze/audio-input-microphone-muted.svg"));
+    }
+
+    #[test]
+    fn microphone_mute_shows_on_and_muted_with_a_full_or_empty_track() {
+        let live = Level::microphone(false);
+        assert_eq!(live.kind, OsdKind::Microphone);
+        assert_eq!(label(live), "On");
+        assert_eq!(live.fill_width(), TRACK_W);
+        let muted = Level::microphone(true);
+        assert_eq!(label(muted), "Muted");
+        assert_eq!(muted.fill_width(), 0);
+    }
+
+    #[test]
+    fn microphone_baseline_is_per_source_and_mute_changes_show() {
+        let t0 = Instant::now();
+        let mut state = OsdState::new();
+        state.observe_input_source(Some("alsa_input.mic"));
+        assert!(!state.observe(Level::microphone(false), t0), "baseline");
+        assert!(state.observe(Level::microphone(true), t0), "mute shows");
+        assert!(!state.observe(Level::microphone(true), t0), "repeat is quiet");
+        // A different default source starts a fresh baseline: its first reading never shows.
+        state.observe_input_source(Some("alsa_input.usb"));
+        assert!(!state.observe(Level::microphone(false), t0));
+        state.observe_input_source(None);
+        state.observe_input_source(Some("alsa_input.usb"));
+        assert!(!state.observe(Level::microphone(true), t0), "return is not a change");
+    }
+
+    #[test]
+    fn microphone_card_paints_its_own_glyph_pair() {
+        use crate::test_recorder::{NullDocument, Recording};
+        let mut inner = NullDocument;
+        let mut rec = Recording::new(&mut inner);
+        paint(&mut rec, Level::microphone(true), Some(Level::new(40, false, 100)))
+            .expect("microphone paint");
+        assert_eq!(rec.recorded.visible.get("osd-icon-mic-muted"), Some(&true));
+        assert_eq!(rec.recorded.visible.get("osd-icon-mic"), Some(&false));
+        assert_eq!(rec.recorded.visible.get("osd-icon-high"), Some(&false));
+        assert_eq!(rec.recorded.texts.get("osd-text").map(String::as_str), Some("Muted"));
     }
 
     #[test]

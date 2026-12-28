@@ -89,6 +89,11 @@ impl LockLoop {
     }
 
     pub(super) fn submit(&mut self) {
+        // The slot is claimed before the password leaves the field. With every slot taken the typed
+        // text stays where it is and nothing new is shown; the same submit works once a worker returns.
+        let Some(slot) = pam::WorkerSlot::claim(&self.worker_slots) else {
+            return;
+        };
         let secret = self.state.begin_authentication(std::time::Instant::now());
         let attempt = self.state.attempt();
         let user = self.username.clone();
@@ -103,6 +108,9 @@ impl LockLoop {
                     pam::authenticate(&user, secret.as_str())
                 }))
                 .unwrap_or(Outcome::Unavailable);
+                // The slot goes back before the verdict is sent, so a verdict the loop has applied
+                // always finds a free slot.
+                drop(slot);
                 drop(secret);
                 // The receiver lives as long as the loop; a send error means it is gone.
                 let _ = outcome_tx.send((attempt, outcome));
@@ -115,6 +123,12 @@ impl LockLoop {
             let _ = self.waker.wake();
         }
     }
+}
+
+/// Keys that still reach the password when a dark panel wakes. Escape and the function keys stay
+/// consumed: they drive the cancel path and the power row, which a blind keypress must not hit.
+pub(super) fn reaches_password_after_wake(key: Key) -> bool {
+    matches!(key, Key::Char(_) | Key::Backspace | Key::Enter)
 }
 
 /// Enter confirms an open power strip only while the password field is empty. With text typed, Enter

@@ -473,14 +473,16 @@ impl State {
         let resizing = matches!(self.grab, Some(Grab::Resize { .. }));
         if cursor_paint_paced(resizing, self.scene_dirty.get(), ring_visible) {
             let now = std::time::Instant::now();
+            let output = self.paced_output();
             let mut gate = self.resize_pacing.get();
-            gate.set_interval(self.paint_interval());
+            gate.set_interval(self.paint_interval(output));
             let decision = gate.note(now, ());
             if let super::resize_pacing::PaintDecision::Wait(due) = decision {
-                // A resize scene rebuild lands on the vblank grid, as before. Every other deadline
-                // (pixel commits, hover, popups, ring and cursor) stays exact: see `wait_target`.
+                // A resize scene rebuild lands on the vblank grid of the output it paints. Every other
+                // deadline (pixel commits, hover, popups, ring and cursor) stays exact: see `wait_target`.
                 let snap = resizing && self.scene_dirty.get();
-                let target = gate.wait_target(due, snap);
+                let flip = self.output_grids.borrow().anchor(output);
+                let target = gate.wait_target(due, snap, flip);
                 self.resize_pacing.set(gate);
                 self.arm_resize_paint_timer(target.saturating_duration_since(now));
                 return;
@@ -492,30 +494,49 @@ impl State {
         self.ping_drm();
     }
 
-    /// Minimum spacing of scene repaints: one frame of the output refresh. The ceiling follows the
-    /// panel (60, 75, 144 Hz), so a high-refresh output is not capped at 60/s. A pixel-only game
-    /// fast-path request rebuilds one window's run and may follow the faster 360 Hz ceiling. Cursor
-    /// only motion is not gated by this interval and still tracks at input rate.
-    fn paint_interval(&self) -> Duration {
+    /// The output whose refresh and flip grid pace a repaint: the output that holds the visible
+    /// ring's centre. The primary when no ring shows or its centre lies on no output.
+    fn paced_output(&self) -> &Output {
+        let centre = self
+            .desktop_marquee
+            .shown_rect()
+            .or_else(|| self.snap_preview.rect())
+            .map(|rect| (rect.x + rect.w / 2, rect.y + rect.h / 2));
+        let Some((x, y)) = centre else {
+            return &self.output;
+        };
+        self.layout_outputs
+            .iter()
+            .find(|name| {
+                let rect = self.output_rect_on(name);
+                x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h
+            })
+            .map_or(&self.output, |name| self.output_handle_ref(name))
+    }
+
+    /// Minimum spacing of scene repaints on `output`: one frame of that output's refresh. The ceiling
+    /// follows the panel (60, 75, 144 Hz), so a high-refresh output is not capped at 60/s, and a
+    /// second output keeps its own rate. A pixel-only game fast-path request rebuilds one window's
+    /// run and may follow the faster 360 Hz ceiling. Cursor only motion is not gated by this interval
+    /// and still tracks at input rate.
+    fn paint_interval(&self, output: &Output) -> Duration {
         let pixel_fast = self.pixel_scene_window().is_some();
-        let refresh_mhz = self
-            .output
+        let refresh_mhz = output
             .current_mode()
             .map(|mode| mode.refresh)
             .filter(|mhz| *mhz > 0);
-        let ceiling_mhz = super::resize_pacing::scene_paint_ceiling_mhz(refresh_mhz, pixel_fast);
-        super::resize_pacing::frame_period(ceiling_mhz)
+        super::resize_pacing::paced_period(refresh_mhz, pixel_fast)
     }
 
-    /// Output frame clock hook: called once per completed flip with the flip instant. It becomes
-    /// the vblank grid anchor for every paced repaint, and a trailing paint whose deadline already
-    /// passed is served on this flip instead of waiting for the armed timer. Coalesced: a flip with
-    /// nothing due costs one gate write and no redraw request.
+    /// Output frame clock hook: called once per completed flip of `output` with the flip instant. It
+    /// becomes that output's vblank grid anchor, and a trailing paint whose deadline already passed is
+    /// served on this flip instead of waiting for the armed timer. Coalesced: a flip with nothing due
+    /// costs one gate write and no redraw request.
     // Called from `drm/events.rs` on every VBlank event; that caller exists only with the `drm` feature.
     #[cfg_attr(not(feature = "drm"), allow(dead_code))]
-    pub fn note_output_flip(&self, at: std::time::Instant) {
+    pub fn note_output_flip(&self, output: &Output, at: std::time::Instant) {
+        self.output_grids.borrow_mut().note_flip(output, at);
         let mut gate = self.resize_pacing.get();
-        gate.note_output_flip(at);
         let due = gate.take_due(at).is_some();
         self.resize_pacing.set(gate);
         if due {
@@ -544,16 +565,23 @@ impl State {
     }
 
     /// Arms one bounded timer so a paced resize request still gets its trailing paint even when no
-    /// other event wakes the loop. Idle time never arms a timer (`remaining` is `None` then).
+    /// other event wakes the loop. Idle time never arms a timer (`remaining` is `None` then). Only one
+    /// timer is kept: a deadline earlier than the armed one (a ring moved onto a faster output) replaces
+    /// it, so the trailing paint never waits for a later deadline.
     pub(super) fn arm_resize_paint_timer(&self, wait: Duration) {
-        if self.resize_paint_timer_armed.replace(true) {
-            return;
+        let deadline = std::time::Instant::now() + wait;
+        if let Some((token, armed_for)) = self.resize_paint_timer.take() {
+            if armed_for <= deadline {
+                self.resize_paint_timer.set(Some((token, armed_for)));
+                return;
+            }
+            self.loop_handle.remove(token);
         }
         let armed = self.loop_handle.insert_source(
             smithay::reexports::calloop::timer::Timer::from_duration(wait),
             |_, (), state| {
                 let _span = crate::profile::timer();
-                state.resize_paint_timer_armed.set(false);
+                let _ = state.resize_paint_timer.take();
                 let now = std::time::Instant::now();
                 let mut gate = state.resize_pacing.get();
                 // Repaint only for a due trailing slot or an owed scene build; any other wake is a
@@ -574,12 +602,14 @@ impl State {
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
             },
         );
-        if armed.is_err() {
-            self.resize_paint_timer_armed.set(false);
-            // Without a timer, fall back to the unpaced paint rather than lose the last frame.
-            self.redraw_dirty.set(true);
-            self.request_winit_frame();
-            self.ping_drm();
+        match armed {
+            Ok(token) => self.resize_paint_timer.set(Some((token, deadline))),
+            Err(_) => {
+                // Without a timer, fall back to the unpaced paint rather than lose the last frame.
+                self.redraw_dirty.set(true);
+                self.request_winit_frame();
+                self.ping_drm();
+            }
         }
     }
 

@@ -13,6 +13,7 @@ name = "flamewm-apps"
 path = "src/main.rs"
 
 [dependencies]
+flamewm-calculator-app = { path = "../flamewm-calculator-app" }
 flamewm-desktop = { path = "../flamewm-desktop" }
 flamewm-explorer = { path = "../flamewm-explorer" }
 flamewm-finder = { path = "../flamewm-finder" }

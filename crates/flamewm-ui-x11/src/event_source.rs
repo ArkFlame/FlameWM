@@ -63,26 +63,35 @@ where
     T: FnMut(&mut SurfaceRuntime) -> Result<(), UiBackendError>,
     K: FnMut(&SurfaceRuntime) -> bool,
 {
-    loop {
-        let (events, drained) = runtime
-            .controller
-            .run_with_reactor_step(reactor)
-            .map_err(UiBackendError::Renderer)?;
-        for event in events {
-            on_event(to_surface_event(event), runtime)?;
+    // A glyph's fallback face that arrives after a frame drew without it wakes this loop through the
+    // registered wake: the step returns, every surface is marked full and repainted.
+    crate::fallback_repaint::while_registered(reactor, |reactor, repaint| {
+        loop {
+            let (events, drained) = runtime
+                .controller
+                .run_with_reactor_step(reactor)
+                .map_err(UiBackendError::Renderer)?;
+            let repainted = repaint.take();
+            if repainted {
+                runtime.mark_all_full()?;
+            }
+            for event in events {
+                on_event(to_surface_event(event), runtime)?;
+            }
+            if !keep_running(runtime) {
+                break;
+            }
+            on_tick(runtime)?;
+            if (drained > 0 || repainted) && runtime.has_surfaces() {
+                runtime.redraw_dirty()?;
+            }
+            if !keep_running(runtime) {
+                break;
+            }
         }
-        if !keep_running(runtime) {
-            break;
-        }
-        on_tick(runtime)?;
-        if drained > 0 && runtime.has_surfaces() {
-            runtime.redraw_dirty()?;
-        }
-        if !keep_running(runtime) {
-            break;
-        }
-    }
-    Ok(())
+        Ok::<(), UiBackendError>(())
+    })
+    .map_err(UiBackendError::Renderer)?
 }
 
 #[cfg(test)]

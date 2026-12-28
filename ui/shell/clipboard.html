@@ -8,17 +8,20 @@
 </head>
 <body class="popup-body">
   <section id="clipboard-popup" class="launcher-popup" data-action="clipboard.surface">
-    <div id="clipboard-title" class="launcher-query">Clipboard history</div>
+    <div id="clipboard-header" class="clipboard-header">
+      <div id="clipboard-title" class="launcher-query">Clipboard history</div>
+      <button id="clipboard-clear" class="clipboard-clear" data-action="clipboard.clear"><div id="clipboard-clear-label" class="clipboard-clear-label">Clear all</div></button>
+    </div>
     <div id="clipboard-list" class="launcher-list" role="listbox" aria-label="Clipboard history">
       <div id="clipboard-highlight" class="launcher-highlight"></div>
-      <div id="clipboard-row-1" class="launcher-row" role="option" aria-selected="false"><div id="clipboard-row-1-label" class="launcher-label">&#8203;</div></div>
-      <div id="clipboard-row-2" class="launcher-row" role="option" aria-selected="false"><div id="clipboard-row-2-label" class="launcher-label">&#8203;</div></div>
-      <div id="clipboard-row-3" class="launcher-row" role="option" aria-selected="false"><div id="clipboard-row-3-label" class="launcher-label">&#8203;</div></div>
-      <div id="clipboard-row-4" class="launcher-row" role="option" aria-selected="false"><div id="clipboard-row-4-label" class="launcher-label">&#8203;</div></div>
-      <div id="clipboard-row-5" class="launcher-row" role="option" aria-selected="false"><div id="clipboard-row-5-label" class="launcher-label">&#8203;</div></div>
-      <div id="clipboard-row-6" class="launcher-row" role="option" aria-selected="false"><div id="clipboard-row-6-label" class="launcher-label">&#8203;</div></div>
-      <div id="clipboard-row-7" class="launcher-row" role="option" aria-selected="false"><div id="clipboard-row-7-label" class="launcher-label">&#8203;</div></div>
-      <div id="clipboard-row-8" class="launcher-row" role="option" aria-selected="false"><div id="clipboard-row-8-label" class="launcher-label">&#8203;</div></div>
+      <button id="clipboard-row-1" class="launcher-row" role="option" aria-selected="false" data-action="clipboard.row.1"><div id="clipboard-row-1-label" class="launcher-label">&#8203;</div></button>
+      <button id="clipboard-row-2" class="launcher-row" role="option" aria-selected="false" data-action="clipboard.row.2"><div id="clipboard-row-2-label" class="launcher-label">&#8203;</div></button>
+      <button id="clipboard-row-3" class="launcher-row" role="option" aria-selected="false" data-action="clipboard.row.3"><div id="clipboard-row-3-label" class="launcher-label">&#8203;</div></button>
+      <button id="clipboard-row-4" class="launcher-row" role="option" aria-selected="false" data-action="clipboard.row.4"><div id="clipboard-row-4-label" class="launcher-label">&#8203;</div></button>
+      <button id="clipboard-row-5" class="launcher-row" role="option" aria-selected="false" data-action="clipboard.row.5"><div id="clipboard-row-5-label" class="launcher-label">&#8203;</div></button>
+      <button id="clipboard-row-6" class="launcher-row" role="option" aria-selected="false" data-action="clipboard.row.6"><div id="clipboard-row-6-label" class="launcher-label">&#8203;</div></button>
+      <button id="clipboard-row-7" class="launcher-row" role="option" aria-selected="false" data-action="clipboard.row.7"><div id="clipboard-row-7-label" class="launcher-label">&#8203;</div></button>
+      <button id="clipboard-row-8" class="launcher-row" role="option" aria-selected="false" data-action="clipboard.row.8"><div id="clipboard-row-8-label" class="launcher-label">&#8203;</div></button>
       <div id="clipboard-empty" class="launcher-empty">No clipboard history</div>
     </div>
   </section>

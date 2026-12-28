@@ -15,6 +15,8 @@ use flamewm_settings_core::xdg_applications::ApplicationSettings;
 pub struct Group {
     pub label: &'static str,
     pub mimes: &'static [&'static str],
+    /// Shown in place of a handler while no installed application opens the group's primary type.
+    pub none_installed: &'static str,
 }
 
 /// Rows on the page; `ui/settings.html` declares one slot per group. The file manager is not a
@@ -27,10 +29,12 @@ pub const GROUPS: [Group; 7] = [
             "x-scheme-handler/https",
             "text/html",
         ],
+        none_installed: "No browser installed",
     },
     Group {
         label: "Mail",
         mimes: &["x-scheme-handler/mailto"],
+        none_installed: "No mail app installed",
     },
     Group {
         label: "Terminal",
@@ -38,22 +42,34 @@ pub const GROUPS: [Group; 7] = [
             "x-scheme-handler/terminal",
             "application/x-terminal-emulator",
         ],
+        none_installed: "No terminal installed",
     },
     Group {
         label: "Image viewer",
-        mimes: &["image/png", "image/jpeg", "image/webp", "image/gif"],
+        mimes: &[
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/gif",
+            "image/svg+xml",
+            "image/x-portable-pixmap",
+        ],
+        none_installed: "No image viewer installed",
     },
     Group {
         label: "Video",
         mimes: &["video/mp4", "video/x-matroska", "video/webm"],
+        none_installed: "No video player installed",
     },
     Group {
         label: "Audio",
         mimes: &["audio/mpeg", "audio/flac", "audio/ogg"],
+        none_installed: "No audio player installed",
     },
     Group {
         label: "Text editor",
         mimes: &["text/plain"],
+        none_installed: "No text editor installed",
     },
 ];
 
@@ -84,6 +100,7 @@ pub struct MimeSelector {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupSelector {
     pub label: &'static str,
+    pub none_installed: &'static str,
     pub mimes: Vec<MimeSelector>,
 }
 
@@ -142,6 +159,7 @@ pub fn selector_with(settings: &ApplicationSettings, slot: usize) -> Result<Grou
     }
     Ok(GroupSelector {
         label: group.label,
+        none_installed: group.none_installed,
         mimes,
     })
 }
@@ -403,6 +421,86 @@ mod tests {
         let (root, settings) = fixture("slot");
         assert!(cycle_with(&settings, GROUPS.len()).is_err());
         assert!(current_label_with(&settings, GROUPS.len()).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn image_viewer_group_lists_every_mime_the_viewer_declares() {
+        let desktop = include_str!("../../../packaging/flamewm-imageviewer.desktop");
+        let declared: Vec<&str> = desktop
+            .lines()
+            .find_map(|line| line.strip_prefix("MimeType="))
+            .expect("the viewer desktop entry declares MimeType")
+            .split(';')
+            .filter(|mime| !mime.is_empty())
+            .collect();
+        let group = GROUPS
+            .iter()
+            .find(|g| g.label == "Image viewer")
+            .expect("Image viewer group");
+        for mime in &declared {
+            assert!(
+                group.mimes.contains(mime),
+                "{mime} is declared by flamewm-imageviewer.desktop but missing from the Image viewer group"
+            );
+        }
+        assert!(group.mimes.contains(&"image/svg+xml"));
+        assert!(group.mimes.contains(&"image/x-portable-pixmap"));
+    }
+
+    #[test]
+    fn text_editor_group_without_an_installed_editor_has_no_choices() {
+        let (root, settings) = fixture("editor-none");
+        let slot = GROUPS
+            .iter()
+            .position(|g| g.label == "Text editor")
+            .unwrap();
+        // The packaged default names an editor that is not installed. The facade still reports it
+        // as the configured fallback, so the page hides it behind the group notice (defaults_text).
+        std::fs::write(
+            settings.config_dirs[0].join("mimeapps.list"),
+            "[Default Applications]\ntext/plain=org.gnome.TextEditor.desktop;\n",
+        )
+        .unwrap();
+        let selector = selector_with(&settings, slot).unwrap();
+        assert_eq!(selector.none_installed, "No text editor installed");
+        assert!(selector.mimes[0].choices.is_empty());
+        assert_eq!(
+            selector.mimes[0].current,
+            EffectiveHandler::Handler {
+                id: "org.gnome.TextEditor.desktop".to_owned(),
+                name: "org.gnome.TextEditor.desktop".to_owned(),
+            }
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn text_editor_group_resolves_to_the_installed_packaged_default() {
+        let (root, settings) = fixture("editor-one");
+        let slot = GROUPS
+            .iter()
+            .position(|g| g.label == "Text editor")
+            .unwrap();
+        std::fs::write(
+            settings.config_dirs[0].join("mimeapps.list"),
+            "[Default Applications]\ntext/plain=org.gnome.TextEditor.desktop;\n",
+        )
+        .unwrap();
+        desktop(
+            &settings,
+            "org.gnome.TextEditor.desktop",
+            "[Desktop Entry]\nType=Application\nName=Text Editor\nExec=/bin/true\nMimeType=text/plain;\n",
+        );
+        let selector = selector_with(&settings, slot).unwrap();
+        assert_eq!(
+            selector.mimes[0].current,
+            EffectiveHandler::Handler {
+                id: "org.gnome.TextEditor.desktop".to_owned(),
+                name: "Text Editor".to_owned(),
+            }
+        );
+        assert_eq!(selector.mimes[0].choices.len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

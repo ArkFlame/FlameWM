@@ -6,8 +6,6 @@
 //! `struct drm_color_lut { __u16 red, green, blue, reserved; }`, eight bytes per entry, one
 //! entry per `GAMMA_LUT_SIZE`. The commit side lives in `outputs.rs` next to the power writes.
 
-#![allow(dead_code)] // some helpers are only reached from tests on non-DRM builds
-
 /// Environment switch for the hardware `GAMMA_LUT` path. Only the exact value `0` turns it off.
 pub(super) const GAMMA_LUT_ENV: &str = "FLAMEWM_GAMMA_LUT";
 
@@ -34,6 +32,8 @@ pub(super) fn gamma_lut_enabled() -> bool {
 }
 
 /// One `struct drm_color_lut` entry: four `u16` fields in declaration order, no padding.
+// The fields reach the kernel as raw bytes through `create_property_blob`, never by name.
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ColorLut {
@@ -106,6 +106,7 @@ pub(super) fn pack_lut(curves: &[Vec<u16>; 3]) -> Option<Vec<ColorLut>> {
 
 /// The `drm_color_lut` byte layout of the three curves: each field as little-endian `u16`,
 /// `LUT_ENTRY_BYTES` per entry. `None` for the same shape errors as `pack_lut`.
+#[cfg(test)]
 pub(super) fn pack_lut_bytes(curves: &[Vec<u16>; 3]) -> Option<Vec<u8>> {
     let entries = pack_lut(curves)?;
     let mut bytes = Vec::with_capacity(entries.len() * LUT_ENTRY_BYTES);

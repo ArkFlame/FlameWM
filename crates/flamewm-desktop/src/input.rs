@@ -177,7 +177,9 @@ fn paste_paths_now(directory: &Path, paths: &[PathBuf], cut: bool) {
         match outcome {
             Ok(pasted) => {
                 if let Some(warning) = pasted.warning {
-                    eprintln!("desktop: paste file moved with a warning: {warning}");
+                    flamewm_api::diag_eprintln!(
+                        "desktop: paste file moved with a warning: {warning}"
+                    );
                 }
             }
             Err(error) => report_action_failure("paste file", error),

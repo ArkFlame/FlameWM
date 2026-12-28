@@ -346,7 +346,7 @@ fn model_edges(
 struct TransientParent(std::cell::Cell<Option<crate::model::WindowId>>);
 
 /// Window id named as this surface's xdg parent, if `set_parent` was used at map time.
-fn transient_parent_of(surface: &WlSurface) -> Option<crate::model::WindowId> {
+pub(crate) fn transient_parent_of(surface: &WlSurface) -> Option<crate::model::WindowId> {
     with_states(surface, |states| {
         states
             .data_map
@@ -634,22 +634,24 @@ impl State {
                     .map(smithay::desktop::LayerSurface::layer)
             };
             return match layer {
-                // Top, Bottom and Background are all skipped by the scene walk once the cover is hit.
-                // The walk's own cover (with a wl_surface): the same predicate the callback throttle uses.
-                Some(Layer::Top | Layer::Bottom | Layer::Background) => {
+                // A Top layer yields only to the active cover; Bottom and Background are skipped by the walk
+                // under any cover. Both are the predicates the scene walk and the callback throttle use.
+                Some(Layer::Top) => crate::scene::walk_active_cover_on(self, &out).is_some(),
+                Some(Layer::Bottom | Layer::Background) => {
                     crate::scene::walk_cover_on(self, &out).is_some()
                 }
                 _ => false,
             };
         }
-        // Unmanaged X11 entry: the scene walks every unmanaged entry on each output, so a dock or a
-        // below-window is hidden only when every output is covered (`scene::covered_on_every_output`).
+        // Unmanaged X11 entry: the scene walks every unmanaged entry on each output, so a dock is hidden only
+        // when every output has the active cover, and a below-window when every output has any cover.
         self.unmanaged
             .iter()
             .find(|entry| entry.surface.wl_surface().as_ref() == Some(surface))
             .is_some_and(|entry| {
-                (entry.kind == crate::xwayland::Kind::Dock || entry.below)
-                    && crate::scene::covered_on_every_output(self)
+                (entry.kind == crate::xwayland::Kind::Dock
+                    && crate::scene::docks_covered_on_every_output(self))
+                    || (entry.below && crate::scene::covered_on_every_output(self))
             })
     }
 }
@@ -1169,6 +1171,7 @@ impl XdgShellHandler for State {
         };
         let rect = self.model.cascade_rect(workspace, area);
         self.model.add(id, rect, workspace);
+        crate::state::transition::note_opening(id);
         // xdg-decoration objects can only be created after the toplevel exists, so at this point no
         // object is bound. KWin-style default: the client draws its own frame until it asks otherwise.
         self.model
@@ -1254,6 +1257,23 @@ impl XdgShellHandler for State {
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
+        // The titlebar reads `titles`, not the surface, so a native `xdg_toplevel.set_title` must land there too.
+        if let Some(id) = self.window_for_surface(surface.wl_surface()) {
+            let title = smithay::wayland::compositor::with_states(surface.wl_surface(), |states| {
+                states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgToplevelSurfaceData>()
+                    .map(|data| {
+                        data.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .title
+                            .clone()
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default()
+            });
+            self.store_window_title(id, title);
+        }
         self.request_mirror_sync();
         self.foreign_toplevel_refresh(&surface);
     }
@@ -1295,8 +1315,14 @@ impl XdgShellHandler for State {
         surface.with_pending_state(|state| {
             state.geometry = popup_geometry(positioner, target);
         });
+        // Tracked before the configure, so a popup smithay cannot attach is refused with `popup_done`
+        // and never configured: the client has nothing to map and must destroy it.
+        if self.popups.track_popup(PopupKind::Xdg(surface.clone())).is_err() {
+            surface.send_popup_done();
+            self.forget_surface_output(surface.wl_surface());
+            return;
+        }
         let _ = surface.send_configure();
-        let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, serial: Serial) {
@@ -1385,6 +1411,7 @@ impl XdgShellHandler for State {
             surface.send_popup_done();
             return;
         };
+        self.end_stale_popup_chain(&root);
         let seat = self.seat.clone();
         let mut grab = match self
             .popups
@@ -1402,7 +1429,9 @@ impl XdgShellHandler for State {
             // A keyboard already held by a different grab yields only to this same input event.
             let prior = grab.previous_serial().unwrap_or(serial);
             if keyboard.is_grabbed() && !(keyboard.has_grab(serial) || keyboard.has_grab(prior)) {
-                grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+                // Topmost dismisses only this popup, which `grab_popup` appended last. `All` would also
+                // dismiss the chain that still holds the keyboard and leave its state pointing at dead popups.
+                grab.ungrab(smithay::desktop::PopupUngrabStrategy::Topmost);
                 return;
             }
             // The keyboard leaves the focused window here: run the same release path as every other
@@ -1476,6 +1505,8 @@ impl XdgShellHandler for State {
         self.release_mode_lease(id, crate::mode_lease_queue::EndReason::Exit);
         // A destroyed window's surface must not keep an owner in the commit cache.
         self.invalidate_surface_window(surface.wl_surface());
+        // Live titles are stored for Wayland windows too now, so a destroyed one must not keep its entry.
+        self.titles.remove(&id);
         // Close xdg transients deepest-first so no dialog is orphaned when its parent goes away.
         // Sending `close` lets each client destroy its own surface, which recurses through this
         // callback for deeper children.
@@ -1795,10 +1826,18 @@ impl WlrLayerShellHandler for State {
             return;
         }
         self.layer_surfaces.push(surface.clone());
+        // No requested output: the on-screen keyboard follows the focused window, other layers the pointer.
         let requested = output
             .as_ref()
             .and_then(smithay::output::Output::from_resource)
-            .map(|out| out.name());
+            .map(|out| out.name())
+            .or_else(|| {
+                if crate::output_layout::follows_focus(&namespace) {
+                    self.focused_output_name()
+                } else {
+                    None
+                }
+            });
         let live: Vec<String> = if requested.is_some() {
             self.output_handles
                 .iter()

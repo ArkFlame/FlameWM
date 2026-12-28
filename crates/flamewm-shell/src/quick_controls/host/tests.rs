@@ -282,6 +282,7 @@ fn open_cmd(kind: QuickControlKind) -> Command {
         panel_edge: flamewm_api::PanelEdge::Bottom,
         dock: None,
         scope: None,
+        scale_percent: None,
     })
 }
 

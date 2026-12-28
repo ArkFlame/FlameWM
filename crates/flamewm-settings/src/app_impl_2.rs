@@ -68,7 +68,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         if self.wallpaper_chooser.is_some() {
             return Err("file chooser is already open".to_owned());
         }
-        self.wallpaper_chooser = Some(file_chooser::WallpaperChooserWorker::start()?);
+        let parent_window = file_chooser::portal_parent_window();
+        self.wallpaper_chooser = Some(file_chooser::WallpaperChooserWorker::start(parent_window)?);
         self.chooser_target = target;
         Ok(())
     }
@@ -134,7 +135,8 @@ impl<T: ControlTransport> SettingsApplication<T> {
         }
         let icons_dir = theme_picker::user_icons_dir_from_env()
             .ok_or_else(|| "no user data home: set XDG_DATA_HOME or HOME".to_owned())?;
-        self.theme_install = Some(theme_picker::start_install(icons_dir, folder)?);
+        let parent_window = file_chooser::portal_parent_window();
+        self.theme_install = Some(theme_picker::start_install(icons_dir, folder, parent_window)?);
         self.theme_status = Some("Choose a theme archive or folder".to_owned());
         Ok(())
     }
@@ -849,6 +851,33 @@ impl<T: ControlTransport> SettingsApplication<T> {
         )
     }
 
+    /// Steps a decimal setting stored as text (`zoomLevel`). `delta`, `minimum` and `maximum` are in
+    /// hundredths, so a 0.25 step is exact; the written text is the shortest form that parses back.
+    pub(crate) fn step_decimal(
+        &mut self,
+        key: &str,
+        delta: i64,
+        minimum: i64,
+        maximum: i64,
+    ) -> Result<(), String> {
+        let stored = self.text_setting(key)?;
+        let current = stored
+            .parse::<f64>()
+            .map(|value| (value * 100.0).round() as i64)
+            .map_err(|_| format!("{key} is not a number"))?;
+        let next = current.saturating_add(delta).clamp(minimum, maximum);
+        if next == current {
+            return Ok(());
+        }
+        self.submit_job(
+            SettingsJob::SetSetting {
+                key: key.to_owned(),
+                value: SettingValue::Text(decimal_text(next)),
+            },
+            JobFollow::None,
+        )
+    }
+
     pub(crate) fn set_taskbar_size(&mut self, direction: i8) -> Result<(), String> {
         let height = self.integer_setting("taskbarHeight")?;
         let sizes = [34_i64, 44, 52, 64, 72];
@@ -897,6 +926,14 @@ impl<T: ControlTransport> SettingsApplication<T> {
     /// hung filesystem syscall can stall it, and rescan abandons that receiver.
     pub(crate) fn prepare_font_scan(&mut self) {
         self.prepare_font_scan_inner(false);
+    }
+
+    /// Starts the font scan only while the Fonts page is the page shown. Only that page reads the scan, so a
+    /// Settings window opened on any other page never forks `fc-list` or walks the font directories.
+    pub(crate) fn prepare_font_scan_if_shown(&mut self) {
+        if self.client.ui().page == SettingsPage::Fonts {
+            self.prepare_font_scan();
+        }
     }
 
     fn prepare_font_scan_inner(&mut self, force: bool) {

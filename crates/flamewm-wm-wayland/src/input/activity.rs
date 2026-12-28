@@ -133,6 +133,8 @@ impl State {
         crate::idle_notify::note_activity(self);
         #[cfg(feature = "drm")]
         self.on_input_for_power();
+        // After the idle clock restarts, so the timer re-armed here sees the new last-input time.
+        self.restore_idle_dim();
     }
 
     /// Activity from one motion report (relative, absolute, touch or tablet axis). Reports within
@@ -141,7 +143,8 @@ impl State {
     pub(crate) fn note_relative_input_activity(&mut self) {
         let now = Instant::now();
         let last = LAST_RELATIVE_NOTE.with(Cell::get);
-        let wakes = self.output_power.wakes_on_input();
+        // A dimmed output takes the first movement at once, as an output that is off does.
+        let wakes = self.output_power.wakes_on_input() || self.output_brightness.idle_dimmed();
         if !relative_note_due(last, now, wakes) {
             return;
         }

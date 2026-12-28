@@ -225,6 +225,12 @@ pub fn decode_call(call: &WireCall) -> Result<ControlRequest, ControlError> {
                 id: required_u64(&call.args[0], "id")?,
             })
         }
+        (IFACE_CLIPBOARD, "Remove") => {
+            expect_arity(call, 1)?;
+            Ok(ControlRequest::RemoveClipboardHistory {
+                id: required_u64(&call.args[0], "id")?,
+            })
+        }
         (IFACE_CLIPBOARD, "Clear") => nullary(call, ControlRequest::ClearClipboardHistory),
         (IFACE_DESKTOP, "BeginMarquee") => {
             // Ring only: the wire carries the rect and nothing else (no fill parameter).
@@ -511,6 +517,9 @@ pub fn encode_call(request: &ControlRequest) -> Result<WireCall, ControlError> {
         ControlRequest::ListClipboardHistory => nullary_call(IFACE_CLIPBOARD, "List"),
         ControlRequest::SelectClipboardHistory { id } => {
             WireCall::new(IFACE_CLIPBOARD, "Select", vec![WireValue::U64(*id)])
+        }
+        ControlRequest::RemoveClipboardHistory { id } => {
+            WireCall::new(IFACE_CLIPBOARD, "Remove", vec![WireValue::U64(*id)])
         }
         ControlRequest::ClearClipboardHistory => nullary_call(IFACE_CLIPBOARD, "Clear"),
         ControlRequest::DesktopMarqueeBegin { rect } => {

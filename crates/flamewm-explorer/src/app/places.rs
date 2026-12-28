@@ -77,17 +77,36 @@ impl ExplorerApp {
             }
         );
         self.spawn_background(move || {
+            // Read the UUID while the device is still present: an eject removes its by-uuid link.
+            let uuid = bookmarks::uuid_of(&device);
             // A user unmount or eject is an explicit choice: no automatic remount until the user mounts it again.
-            if verb != "mount" {
-                bookmarks::set_remembered(&device, false);
+            if let Some(uuid) = uuid.as_deref()
+                && verb != "mount"
+            {
+                bookmarks::set_remembered(uuid, false);
             }
-            let done = if verb == "eject" {
-                bookmarks::eject_device_confirmed(&device)
+            // Writes must reach the drive before it is unmounted or powered off: a failed flush refuses the action.
+            let flushed = if verb == "mount" {
+                Ok(())
             } else {
-                bookmarks::udisks_action(verb, &device)
+                bookmarks::flush_mounted(&device)
             };
-            if done.is_ok() && verb == "mount" {
-                bookmarks::set_remembered(&device, true);
+            let done = match flushed {
+                Err(error) => Err(error),
+                Ok(()) if verb == "eject" => bookmarks::eject_device_confirmed(&device),
+                Ok(()) => bookmarks::udisks_action(verb, &device),
+            };
+            // Settle the record after the action too: a remount pass that read the mount table while the
+            // unmount was running may have remembered the drive again. A refused unmount or eject leaves the
+            // filesystem mounted, so the drive stays remembered and comes back on the next replug.
+            if let Some(uuid) = uuid.as_deref() {
+                let still_mounted =
+                    done.is_err() && verb != "mount" && bookmarks::filesystem_mounted(&device);
+                if let Some(remember) =
+                    bookmarks::remembered_after_action(verb, done.is_ok(), still_mounted)
+                {
+                    bookmarks::set_remembered(uuid, remember);
+                }
             }
             WorkerResult::DeviceDone(match done {
                 Ok(_) => Ok(format!(

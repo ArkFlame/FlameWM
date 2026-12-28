@@ -476,7 +476,7 @@ pub fn configure(
     for id in RETIRED_BROWSER_OVERLAY_IDS {
         let destination = data_dir.join("applications").join(id);
         if let Err(error) = remove_generated_overlay(&destination) {
-            eprintln!("flamewm-session: {id} overlay kept: {error}");
+            flamewm_api::diag_eprintln!("flamewm-session: {id} overlay kept: {error}");
         }
     }
     for plan in processes {
@@ -527,7 +527,7 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
     let generic = std::env::var_os("PAM_KWALLET_LOGIN").filter(|value| !value.is_empty());
     let Some(socket) = pam_kwallet_socket(versioned.as_deref(), generic.as_deref()) else {
         if versioned.is_some() || generic.is_some() {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-session: PAM KWallet handoff socket unavailable; automatic unlock unverified"
             );
             return false;
@@ -535,7 +535,7 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
         // Passwordless login, missing PAM hook, or a session where PAM already
         // completed its handshake: no credential is available to synthesize.
         if environment.contains_key("KDE_SESSION_VERSION") {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-session: no PAM KWallet handoff supplied; wallet unlock status unverified"
             );
         }
@@ -550,7 +550,9 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
         .into_iter()
         .find(|path| installed(Path::new(path)));
         let Some(path) = helper else {
-            eprintln!("flamewm-session: pam_kwallet_init missing; automatic unlock unavailable");
+            flamewm_api::diag_eprintln!(
+                "flamewm-session: pam_kwallet_init missing; automatic unlock unavailable"
+            );
             return false;
         };
         let Ok(mut child) = Command::new(path)
@@ -558,7 +560,9 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
             .env("PAM_KWALLET5_LOGIN", socket)
             .spawn()
         else {
-            eprintln!("flamewm-session: unable to run PAM KWallet handoff helper");
+            flamewm_api::diag_eprintln!(
+                "flamewm-session: unable to run PAM KWallet handoff helper"
+            );
             return false;
         };
         // Waits on the helper's pidfd, so the verdict arrives when the helper exits instead of up to
@@ -566,7 +570,9 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
         match flamewm_wm_x11::startup_safety::wait_bounded(&mut child, Duration::from_secs(3)) {
             Ok(Some(status)) if status.success() => true,
             Ok(Some(_)) => {
-                eprintln!("flamewm-session: PAM KWallet handoff failed; wallet may require manual unlock");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-session: PAM KWallet handoff failed; wallet may require manual unlock"
+                );
                 false
             }
             Err(_) => {
@@ -574,7 +580,9 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
                     &mut child,
                     flamewm_wm_x11::startup_safety::KILL_REAP_LIMIT,
                 );
-                eprintln!("flamewm-session: PAM KWallet handoff failed; wallet may require manual unlock");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-session: PAM KWallet handoff failed; wallet may require manual unlock"
+                );
                 false
             }
             Ok(None) => {
@@ -582,7 +590,9 @@ pub fn finalize_pam_kwallet_login(environment: &BTreeMap<String, String>) -> boo
                     &mut child,
                     flamewm_wm_x11::startup_safety::KILL_REAP_LIMIT,
                 );
-                eprintln!("flamewm-session: PAM KWallet handoff timed out; wallet may require manual unlock");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-session: PAM KWallet handoff timed out; wallet may require manual unlock"
+                );
                 false
             }
         }

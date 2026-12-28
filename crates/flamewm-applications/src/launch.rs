@@ -61,6 +61,19 @@ pub(super) fn launch_argv_for_app(
     working_dir: Option<&Path>,
     expects_window: bool,
 ) -> FlameResult<()> {
+    launch_argv_reporting(argv, app, startup_notify, working_dir, expects_window, None)
+}
+
+/// [`launch_argv_for_app`] for a file the user opened with this application: an early non-zero exit is
+/// reported under `failure_subject` (the file name) in the failure notice.
+pub(super) fn launch_argv_reporting(
+    argv: &[String],
+    app: &DesktopApplication,
+    startup_notify: Option<bool>,
+    working_dir: Option<&Path>,
+    expects_window: bool,
+    failure_subject: Option<&str>,
+) -> FlameResult<()> {
     let program = argv
         .first()
         .ok_or_else(|| FlameError::invalid("empty application argv"))?;
@@ -77,13 +90,14 @@ pub(super) fn launch_argv_for_app(
     } else {
         &app.icon_name
     };
-    spawn_with_startup(
+    spawn_with_startup_reporting(
         &mut command,
         &app.name,
         icon,
         &app.startup_wm_class,
         startup_notify != Some(false),
         expects_window,
+        failure_subject,
     )
 }
 
@@ -177,6 +191,20 @@ pub(super) fn spawn_with_startup(
     enabled: bool,
     expects_window: bool,
 ) -> FlameResult<()> {
+    spawn_with_startup_reporting(command, name, icon, wm_class, enabled, expects_window, None)
+}
+
+/// [`spawn_with_startup`] for a file the user asked to open: an early non-zero exit is reported
+/// under `failure_subject` even though no window is watched.
+pub(super) fn spawn_with_startup_reporting(
+    command: &mut Command,
+    name: &str,
+    icon: &str,
+    wm_class: &str,
+    enabled: bool,
+    expects_window: bool,
+    failure_subject: Option<&str>,
+) -> FlameResult<()> {
     let startup_id = begin_startup_feedback(name, icon, wm_class, enabled);
     flamewm_session_core::apply_app_identity(command);
     // Never pass a stale launch ID from the parent shell to an unrelated child.
@@ -184,17 +212,28 @@ pub(super) fn spawn_with_startup(
     if let Some(id) = &startup_id {
         command.env("DESKTOP_STARTUP_ID", id);
     }
-    let window_watch = expects_window.then_some(name);
+    // Only a window manager adopts windows; a launch from the explorer or another client is not
+    // judged by a count that never moves in that process.
+    let window_watch = (expects_window && launch_watch::observes_windows()).then_some(name);
     // Fallback only when the systemd-run wrapper itself fails to spawn (binary missing); the
     // application is then launched unscoped. A systemd-run that starts and exits non-zero (scope
     // refused) is not retried, so the probe in `set_app_scopes` is what keeps that case rare.
     let spawned = match scoped_command(command) {
-        Some(mut scoped) => spawn_reaped_with_id(&mut scoped, startup_id.clone(), window_watch)
-            .or_else(|error| {
-                eprintln!("flamewm: systemd-run launch failed, starting {name} unscoped: {error}");
-                spawn_reaped_with_id(command, startup_id.clone(), window_watch)
-            }),
-        None => spawn_reaped_with_id(command, startup_id.clone(), window_watch),
+        Some(mut scoped) => {
+            spawn_reaped_reporting(&mut scoped, startup_id.clone(), window_watch, failure_subject)
+                .or_else(|error| {
+                    eprintln!(
+                        "flamewm: systemd-run launch failed, starting {name} unscoped: {error}"
+                    );
+                    spawn_reaped_reporting(
+                        command,
+                        startup_id.clone(),
+                        window_watch,
+                        failure_subject,
+                    )
+                })
+        }
+        None => spawn_reaped_reporting(command, startup_id.clone(), window_watch, failure_subject),
     };
     match spawned {
         Ok(_) => Ok(()),
@@ -228,6 +267,20 @@ pub fn spawn_reaped_with_feedback(command: &mut Command) -> FlameResult<()> {
     spawn_with_startup(command, &program, &icon, "", true, false)
 }
 
+/// [`spawn_reaped_with_feedback`] for a file the user ran: the startup badge is named after the file,
+/// and an early non-zero exit is reported in the failure notice under that name.
+pub fn spawn_file_with_feedback(command: &mut Command, file_name: &str) -> FlameResult<()> {
+    spawn_with_startup_reporting(
+        command,
+        file_name,
+        "application-x-executable",
+        "",
+        true,
+        false,
+        Some(file_name),
+    )
+}
+
 /// Spawns `command` and gives the child to a detached waiter thread that calls
 /// `wait()`, so the child is reaped when it exits. Returns the child pid.
 ///
@@ -237,27 +290,43 @@ pub fn spawn_reaped_with_feedback(command: &mut Command) -> FlameResult<()> {
 /// reap globally and disturb the WM's own children. One blocked-in-`waitpid`
 /// thread per launched application exits as soon as that application exits.
 ///
-/// `window_watch` names a GUI launch: when the child exits cleanly and no window is adopted within
-/// [`launch_watch::WINDOW_GRACE`], the launch failed as far as the user can tell. A single-instance
-/// application that forwards to a copy running elsewhere does exactly that.
+/// `window_watch` names a GUI launch: when the child exits cleanly within
+/// [`launch_watch::WINDOW_GRACE`] of its start and no window is adopted within that grace after the
+/// exit, the launch failed as far as the user can tell. A single-instance application that forwards
+/// to a copy running elsewhere does exactly that. Callers pass a watch only from a window manager
+/// (see [`launch_watch::observes_windows`]); elsewhere the count never moves and every launch would
+/// fail. When no waiter thread can start, nothing is spawned and the error is returned.
 pub(super) fn spawn_reaped_with_id(
     command: &mut Command,
     startup_id: Option<String>,
     window_watch: Option<&str>,
 ) -> FlameResult<u32> {
+    spawn_reaped_reporting(command, startup_id, window_watch, None)
+}
+
+/// [`spawn_reaped_with_id`] that also reports an early non-zero exit under `failure_subject` when no
+/// window is watched: a file the user asked to open that its handler rejects at once.
+pub(super) fn spawn_reaped_reporting(
+    command: &mut Command,
+    startup_id: Option<String>,
+    window_watch: Option<&str>,
+    failure_subject: Option<&str>,
+) -> FlameResult<u32> {
     // Read before the spawn: a window opened during the spawn still belongs to this launch.
     let watch = window_watch.map(|name| (name.to_owned(), launch_watch::OPENED_WINDOWS.count()));
-    let mut child = session_teardown::spawn_in_own_group(command).map_err(|error| {
-        FlameError::new(ErrorCode::IoFailure, format!("launch application: {error}"))
-    })?;
-    let pid = child.id();
-    // If the OS refuses the thread, the closure (and the child handle) is dropped
-    // and this child stays unreaped. The application itself did launch, so the
-    // launch still succeeds; the refusal is logged rather than dropped silently.
-    let started = std::time::Instant::now();
-    if let Err(error) = std::thread::Builder::new()
-        .name(format!("flamewm-reap-{pid}"))
+    let subject = failure_subject.map(str::to_owned);
+    // The waiter thread starts before the application and receives the child over a channel.
+    // When no thread can start, nothing has been spawned, so no unreaped child is left behind.
+    let (child_sender, child_receiver) =
+        std::sync::mpsc::channel::<(std::process::Child, std::time::Instant)>();
+    std::thread::Builder::new()
+        .name("flamewm-reap".into())
         .spawn(move || {
+            // The sender is dropped without a value when the spawn fails: nothing to reap.
+            let Ok((mut child, started)) = child_receiver.recv() else {
+                return;
+            };
+            let pid = child.id();
             let status = match child.wait() {
                 Ok(status) => status,
                 Err(error) => {
@@ -270,11 +339,13 @@ pub(super) fn spawn_reaped_with_id(
                 }
             };
             let windowless = if status.success() {
-                // Only a GUI launch is judged by its window; a clean exit otherwise means nothing.
+                // Only a GUI launch is judged by its window, and only when it exited quickly: a
+                // child that ran a session (and may have opened and closed its window) did not fail.
                 match watch {
                     Some((name, baseline))
-                        if !launch_watch::OPENED_WINDOWS
-                            .opened_since(baseline, launch_watch::WINDOW_GRACE) =>
+                        if launch_watch::is_quick_clean_exit(started.elapsed())
+                            && !launch_watch::OPENED_WINDOWS
+                                .opened_since(baseline, launch_watch::WINDOW_GRACE) =>
                     {
                         eprintln!("flamewm: {name} exited without opening a window");
                         launch_watch::notify_launch_failure(&name, launch_watch::WINDOWLESS_DETAIL);
@@ -287,13 +358,15 @@ pub(super) fn spawn_reaped_with_id(
                 // script) otherwise vanishes without a trace when it has no startup id.
                 if started.elapsed() < EARLY_EXIT_WINDOW {
                     eprintln!("flamewm: launched application {pid} exited early: {status}");
-                    // A GUI launch that dies at once is a failed launch the user should hear about.
-                    if let Some((name, _)) = &watch {
-                        let detail = match status.code() {
-                            Some(code) => format!("It exited with status {code}."),
-                            None => "It was stopped by a signal.".to_owned(),
-                        };
-                        launch_watch::notify_launch_failure(name, &detail);
+                    // A GUI launch, or a file open, that dies at once is a failure the user should hear about.
+                    let detail = match status.code() {
+                        Some(code) => format!("It exited with status {code}."),
+                        None => "It was stopped by a signal.".to_owned(),
+                    };
+                    match (&watch, subject.as_deref()) {
+                        (Some((name, _)), _) => launch_watch::notify_launch_failure(name, &detail),
+                        (None, Some(target)) => launch_watch::notify_open_failure(target, &detail),
+                        (None, None) => {}
                     }
                 }
                 true
@@ -308,8 +381,23 @@ pub(super) fn spawn_reaped_with_id(
                 );
             }
         })
+        .map_err(|error| {
+            FlameError::new(ErrorCode::IoFailure, format!("start application waiter: {error}"))
+        })?;
+    let child = session_teardown::spawn_in_own_group(command).map_err(|error| {
+        FlameError::new(ErrorCode::IoFailure, format!("launch application: {error}"))
+    })?;
+    let pid = child.id();
+    if let Err(std::sync::mpsc::SendError((mut child, _))) =
+        child_sender.send((child, std::time::Instant::now()))
     {
-        eprintln!("flamewm: could not start a waiter for application {pid}: {error}");
+        // The waiter ended before it received the child: stop the child, do not leave it unreaped.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(FlameError::new(
+            ErrorCode::IoFailure,
+            format!("waiter for application {pid} stopped"),
+        ));
     }
     Ok(pid)
 }

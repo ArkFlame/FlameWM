@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=FlameWM Calculator
+GenericName=Calculator
+Comment=Evaluate arithmetic expressions with functions and constants
+Exec=flamewm-calculator
+TryExec=flamewm-calculator
+Icon=accessories-calculator
+Terminal=false
+StartupNotify=true
+StartupWMClass=flamewm-calculator
+Categories=Utility;Calculator;
+Keywords=calculator;math;arithmetic;expression;sqrt;trigonometry;

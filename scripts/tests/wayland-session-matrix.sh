@@ -519,12 +519,27 @@ check_file_has "xwayland-stage" "$LOG" "stage=xwayland status=ok"
 check_file_has "envsync-stage" "$LOG" "stage=envsync status=ok"
 check_file_has "activation-wayland-display" "$RECORD" "dbus-update wayland_display=wayland-flame-"
 check_file_has "activation-xwayland-display" "$RECORD" "display=:97"
-check_file_has "activation-var-list" "$RECORD" "args=[--systemd XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_MENU_PREFIX WAYLAND_DISPLAY DISPLAY]"
+check_file_has "activation-var-list" "$RECORD" "args=[--systemd XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_MENU_PREFIX XDG_SESSION_DESKTOP WAYLAND_DISPLAY DISPLAY]"
 check_file_lacks "no-empty-kde-vars-pushed" "$RECORD" "KDE_FULL_SESSION="
 check_file_lacks "dbus-address-not-logged" "$LOG" "fixture-bus-do-not-log"
 check_file_lacks "xwayland-not-spawned-by-wrapper" "$RECORD" "Xwayland invoked"
 check_file_has "dbus-run-session-not-used" "$LOG" "dbus_session_bus=present"
 check_activation_restore "normal-activation"
+
+# --- 15a. The inherited activation keys (X authority, Qt theme, SSH/GPG agent) are published when set,
+#        and an empty one is never published.
+start_case activation-inherited-keys
+add_env STUB_RUN "socket"
+add_env DBUS_SESSION_BUS_ADDRESS "unix:path=$CASE/fixture-bus-do-not-log"
+add_env XAUTHORITY "$CASE/xauth-fixture"
+add_env QT_QPA_PLATFORMTHEME "kde"
+add_env SSH_AUTH_SOCK ""
+run_wrapper
+check_eq "inherited-exit" 0 "$RUN_RC"
+check_file_has "inherited-publish-args" "$RECORD" "args=[--systemd "
+check_file_has "inherited-xauthority" "$RECORD" " XAUTHORITY"
+check_file_has "inherited-qt-theme" "$RECORD" " QT_QPA_PLATFORMTHEME"
+check_file_lacks "inherited-empty-not-published" "$RECORD" " SSH_AUTH_SOCK"
 
 # --- 15b. XWayland unavailable on the tty backend: the shell would never draw (black screen), so the
 #         session fails loudly with its own exit code instead of continuing.

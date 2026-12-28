@@ -2,7 +2,9 @@
 //!
 //! `present` turns the lock document into an RGBA8 frame; this module puts that frame on screen.
 //! It drives `ext-session-lock-v1` as an ordinary client — connect, lock, and for each configured
-//! lock surface attach a shared-memory buffer holding the painted frame.
+//! lock surface attach a shared-memory buffer holding the painted frame. The frame is painted at
+//! device pixels: `wp_fractional_scale_v1` gives each surface its scale and `wp_viewporter` maps the
+//! buffer back onto the logical size the compositor configured.
 //!
 //! The compositor is the authority: it confirms the lock, decides each surface size, and shows
 //! nothing else while the surfaces are up. This code never draws over another client.
@@ -29,6 +31,14 @@ use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v
 use wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::{
     Event as LockEvent, ExtSessionLockV1,
 };
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::{
+    self, WpFractionalScaleManagerV1,
+};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+    self, WpFractionalScaleV1,
+};
+use wayland_protocols::wp::viewporter::client::wp_viewport::{self, WpViewport};
+use wayland_protocols::wp::viewporter::client::wp_viewporter::{self, WpViewporter};
 
 use crate::present::Frame;
 use crate::seat::{CapabilityChange, advertises_keyboard, capability_change};
@@ -41,17 +51,66 @@ use crate::osk::{Osk, Repeat};
 /// `BTN_LEFT` from linux/input-event-codes.h: the only button the lock acts on.
 const BTN_LEFT: u32 = 0x110;
 
-/// A lock surface the compositor configured, and the size it asked for.
+/// `wp_fractional_scale_v1` sends scales in 120ths: 120 is 1x, 150 is 1.25x.
+const SCALE_ONE: u32 = 120;
+
+/// The largest scale a lock surface is painted at, in 120ths. A scale past this is no display's
+/// scale, and its buffer would grow without bound; the scale already in use stays instead.
+const MAX_SCALE_120: u32 = 4 * SCALE_ONE;
+
+/// A logical length in device pixels at `scale_120`, rounded to nearest. A non-zero length keeps at
+/// least one device pixel; an empty one stays empty.
+fn device_length(logical: u32, scale_120: u32) -> u32 {
+    if logical == 0 {
+        return 0;
+    }
+    let device = (u64::from(logical) * u64::from(scale_120) + u64::from(SCALE_ONE / 2))
+        / u64::from(SCALE_ONE);
+    u32::try_from(device).unwrap_or(u32::MAX).max(1)
+}
+
+/// A logical coordinate converted to device pixels, given the device and logical lengths of the axis
+/// it lies on. Pointer events use it so they land on the grid the frame was painted on.
+fn device_point(logical: f64, device: u32, logical_length: u32) -> f64 {
+    logical * f64::from(device) / f64::from(logical_length)
+}
+
+/// The scale objects of one lock surface, and the scale its frame is painted at.
+struct SurfaceScale {
+    /// The `wl_surface` these belong to. Scale events name the surface by this id.
+    surface: ObjectId,
+    /// `wp_fractional_scale_v1`: the compositor's preferred scale for the surface.
+    fractional: Option<WpFractionalScaleV1>,
+    /// `wp_viewport`: maps the device-pixel buffer onto the logical surface size.
+    viewport: Option<WpViewport>,
+    /// The scale the frame is painted at, in 120ths. It stays 1x without a viewport.
+    scale_120: u32,
+}
+
+impl SurfaceScale {
+    /// Destroys the scale objects. They go before their `wl_surface`, as the surface's role does.
+    fn destroy(self) {
+        if let Some(viewport) = &self.viewport {
+            viewport.destroy();
+        }
+        if let Some(fractional) = &self.fractional {
+            fractional.destroy();
+        }
+    }
+}
+
+/// A lock surface the compositor configured, and the logical size it asked for.
 pub struct ConfiguredSurface {
     pub surface: WlSurface,
     pub lock_surface: ExtSessionLockSurfaceV1,
     /// The output this surface covers; removing that output retires the surface.
     pub output: WlOutput,
+    /// Logical size, as configured. The frame is painted at the device size `device_size` gives.
     pub width: u32,
     pub height: u32,
 }
 
-/// What the client state needs from the application: pixels for a configured size.
+/// What the client state needs from the application: pixels for a configured size, in device pixels.
 pub type FrameFn = Box<dyn FnMut(&crate::view::LockView, u32, u32) -> Result<Frame, String>>;
 
 /// Reason the lock could not be presented.
@@ -101,7 +160,7 @@ pub struct LockClient {
     /// The seat's touch device, acquired when advertised like the pointer.
     touch: Option<wayland_client::protocol::wl_touch::WlTouch>,
     /// Where the pointer is over a lock surface: the surface and its position in logical pixels.
-    /// The lock paints at scale 1, so these are the frame's pixels.
+    /// `press_at` converts them to device pixels, the grid the frame is painted on.
     pointer_at: Option<(ObjectId, f64, f64)>,
     /// The on-screen keyboard: hidden until its button is pressed.
     pub(crate) keyboard: Osk,
@@ -130,6 +189,9 @@ pub struct LockClient {
     /// Read end of the completion wake: the PAM worker writes one byte after it sends its
     /// verdict (or drops its end if it dies), so the loop sleeps on the fd instead of polling.
     pub(crate) outcome_wake: Option<std::os::unix::net::UnixStream>,
+    /// Verdicts of cancelled attempts that have not arrived yet. They are not polled for wake-up:
+    /// `poll_outcome` drains them once per loop turn, so a late wrong guess still charges the backoff.
+    pub(crate) abandoned_outcomes: Vec<std::sync::mpsc::Receiver<(u64, crate::pam::Outcome)>>,
     /// User being authenticated.
     pub(crate) username: String,
     /// Hour and minute the clock was last painted with, so the next minute repaints it.
@@ -138,6 +200,8 @@ pub struct LockClient {
     pub(crate) settings: crate::settings::LockSettings,
     /// How a submitted password is checked.
     pub(crate) authenticate: std::sync::Arc<Authenticator>,
+    /// Bounds the PAM workers that may run at once; see `crate::pam::WorkerSlots`.
+    pub(crate) worker_slots: std::sync::Arc<crate::pam::WorkerSlots>,
     /// Current projection of the lock state; refreshed before each paint.
     pub(crate) view: crate::view::LockView,
     /// Set when authentication succeeded; the loop unlocks and exits.
@@ -156,6 +220,11 @@ pub struct LockClient {
     /// committed a saver frame and has not had `done` yet. Cleared when the saver ends.
     saver_callbacks: Vec<(ObjectId, WlCallback)>,
     saver_frames: std::collections::BTreeMap<(u32, u32), crate::ribbons::RibbonFrames>,
+    /// The fractional-scale manager and the viewporter, when the compositor offers them.
+    fractional_manager: Option<WpFractionalScaleManagerV1>,
+    viewporter: Option<WpViewporter>,
+    /// The scale objects of every lock surface this lock created.
+    scales: Vec<SurfaceScale>,
 }
 
 impl LockClient {
@@ -180,10 +249,12 @@ impl LockClient {
             input: crate::seat::SeatInput::default(),
             outcomes: None,
             outcome_wake: None,
+            abandoned_outcomes: Vec::new(),
             username: String::new(),
             shown_minute: None,
             settings: crate::settings::LockSettings::default(),
             authenticate: std::sync::Arc::new(Box::new(crate::pam::authenticate)),
+            worker_slots: crate::pam::WorkerSlots::new(crate::pam::MAX_LIVE_WORKERS),
             view: crate::view::LockView::project(
                 &crate::settings::LockSettings::default(),
                 None,
@@ -198,6 +269,9 @@ impl LockClient {
             saver_next_frame: None,
             saver_callbacks: Vec::new(),
             saver_frames: std::collections::BTreeMap::new(),
+            fractional_manager: None,
+            viewporter: None,
+            scales: Vec::new(),
         }
     }
 
@@ -276,11 +350,19 @@ impl LockClient {
             })
             .collect();
 
+        // Optional scale globals. Without both, surfaces keep the logical buffer they always had.
+        self.fractional_manager = globals
+            .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
+            .ok();
+        self.viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+
         let lock = manager.lock(&qh, ());
         // Surfaces must exist before the lock confirms, so create them now.
         for (name, output) in outputs {
             let surface = compositor.create_surface(&qh, ());
             let lock_surface = lock.get_lock_surface(&surface, &output, &qh, ());
+            let scale = self.scale_objects(&surface, &qh);
+            self.scales.push(scale);
             self.outputs.push((name, output.clone()));
             self.pending.push((surface, lock_surface, output));
         }
@@ -303,6 +385,12 @@ impl LockClient {
         if !paintable(surface.width, surface.height) {
             return Ok(false);
         }
+        // The frame is painted in device pixels. The viewport, when there is one, maps it back onto
+        // the logical size the compositor configured.
+        let (device_width, device_height) = self.device_size(surface);
+        let viewport = self
+            .scale_entry(&surface.surface.id())
+            .and_then(|entry| entry.viewport.clone());
         let shm = self.shm.as_ref().ok_or(LockError::NoGlobal)?;
         let saver = self.saver_next_frame.is_some();
         let surface_id = surface.surface.id();
@@ -315,7 +403,7 @@ impl LockClient {
         // A miss marks the arena deferred, so the caller keeps the dirty flag and retries.
         let Some(slot) = self
             .buffers
-            .acquire(shm, qh, surface.width, surface.height)?
+            .acquire(shm, qh, device_width, device_height)?
         else {
             return Ok(false);
         };
@@ -328,14 +416,14 @@ impl LockClient {
             let settings = &self.settings.saver;
             shared = self
                 .saver_frames
-                .entry((surface.width, surface.height))
+                .entry((device_width, device_height))
                 .or_insert_with(|| {
-                    crate::ribbons::RibbonFrames::new(surface.width, surface.height, settings, now)
+                    crate::ribbons::RibbonFrames::new(device_width, device_height, settings, now)
                 })
                 .frame_shared(now);
-            (surface.width, surface.height, shared.as_slice())
+            (device_width, device_height, shared.as_slice())
         } else {
-            match (self.frame)(&self.view, surface.width, surface.height) {
+            match (self.frame)(&self.view, device_width, device_height) {
                 Ok(frame) => {
                     owned = frame;
                     (owned.width, owned.height, owned.pixels.as_slice())
@@ -346,11 +434,10 @@ impl LockClient {
                 }
             }
         };
-        if width != surface.width || height != surface.height {
+        if width != device_width || height != device_height {
             self.buffers.release_acquired(&slot);
             return Err(LockError::Paint(format!(
-                "frame is {width}x{height} but the surface is {}x{}",
-                surface.width, surface.height
+                "frame is {width}x{height} but the surface is {device_width}x{device_height}"
             )));
         }
         // The RGBA -> ARGB channel swap happens inside `write`, in the same pass as the copy.
@@ -361,7 +448,10 @@ impl LockClient {
         surface.surface.attach(Some(&slot.buffer), 0, 0);
         surface
             .surface
-            .damage_buffer(0, 0, surface.width as i32, surface.height as i32);
+            .damage_buffer(0, 0, device_width as i32, device_height as i32);
+        if let Some(viewport) = &viewport {
+            viewport.set_destination(surface.width as i32, surface.height as i32);
+        }
         if saver {
             // The next saver frame on this surface waits for this callback. The compositor answers
             // it once the frame is shown, and withholds it while the output is powered off.
@@ -370,6 +460,48 @@ impl LockClient {
         }
         surface.surface.commit();
         Ok(true)
+    }
+
+    /// The device-pixel size a configured surface is painted at: its logical size at the scale the
+    /// compositor prefers for it. Without a fractional scale that is the logical size.
+    fn device_size(&self, surface: &ConfiguredSurface) -> (u32, u32) {
+        let scale = self.scale_120(&surface.surface.id());
+        (
+            device_length(surface.width, scale),
+            device_length(surface.height, scale),
+        )
+    }
+
+    /// The scale objects of a lock surface this lock created, if it has any.
+    fn scale_entry(&self, surface: &ObjectId) -> Option<&SurfaceScale> {
+        self.scales.iter().find(|entry| entry.surface == *surface)
+    }
+
+    /// The scale a lock surface is painted at, in 120ths. A surface with no scale objects is 1x.
+    fn scale_120(&self, surface: &ObjectId) -> u32 {
+        self.scale_entry(surface)
+            .map_or(SCALE_ONE, |entry| entry.scale_120)
+    }
+
+    /// The scale objects for a new lock surface. A viewport and a fractional scale come as a pair:
+    /// without both, the surface keeps the logical buffer it always had.
+    fn scale_objects(&self, surface: &WlSurface, qh: &QueueHandle<Self>) -> SurfaceScale {
+        let (fractional, viewport) = match (
+            self.fractional_manager.as_ref(),
+            self.viewporter.as_ref(),
+        ) {
+            (Some(manager), Some(viewporter)) => (
+                Some(manager.get_fractional_scale(surface, qh, surface.id())),
+                Some(viewporter.get_viewport(surface, qh, ())),
+            ),
+            _ => (None, None),
+        };
+        SurfaceScale {
+            surface: surface.id(),
+            fractional,
+            viewport,
+            scale_120: SCALE_ONE,
+        }
     }
 }
 
@@ -431,6 +563,8 @@ impl Dispatch<WlRegistry, GlobalListContents> for LockClient {
                 let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
                 let surface = compositor.create_surface(qh, ());
                 let lock_surface = lock.get_lock_surface(&surface, &output, qh, ());
+                let scale = state.scale_objects(&surface, qh);
+                state.scales.push(scale);
                 state.outputs.push((name, output.clone()));
                 state.pending.push((surface, lock_surface, output));
             }
@@ -565,7 +699,7 @@ impl Dispatch<ExtSessionLockV1, ()> for LockClient {
     ) {
         match event {
             LockEvent::Locked => {
-                eprintln!("flamewm-lock: session locked; painting lock surfaces");
+                flamewm_api::diag_eprintln!("flamewm-lock: session locked; painting lock surfaces");
                 state.locked = true;
             }
             LockEvent::Finished => state.finished = true,
@@ -608,7 +742,9 @@ impl Dispatch<ExtSessionLockSurfaceV1, ()> for LockClient {
         // configure unacked keeps the last acked size the one last painted, so a later repaint never
         // commits a size the compositor has not acked; the next non-zero configure paints as usual.
         if !paintable(width, height) {
-            eprintln!("flamewm-lock: ignoring a {width}x{height} lock surface configure");
+            flamewm_api::diag_eprintln!(
+                "flamewm-lock: ignoring a {width}x{height} lock surface configure"
+            );
             return;
         }
         surface.ack_configure(serial);
@@ -630,21 +766,90 @@ impl Dispatch<ExtSessionLockSurfaceV1, ()> for LockClient {
             height,
         };
         if let Err(error) = state.present(&configured, qh) {
-            eprintln!("flamewm-lock: {error}");
+            flamewm_api::diag_eprintln!("flamewm-lock: {error}");
             state.finished = true;
             return;
         }
-        eprintln!(
-            "flamewm-lock: presented lock surface {}x{}",
-            configured.width, configured.height
+        let (device_width, device_height) = state.device_size(&configured);
+        flamewm_api::diag_eprintln!(
+            "flamewm-lock: presented lock surface {}x{} ({}x{} device pixels)",
+            configured.width, configured.height, device_width, device_height
         );
         state.configured.push(configured);
     }
 }
 
+impl Dispatch<WpFractionalScaleManagerV1, ()> for LockClient {
+    fn event(
+        _: &mut Self,
+        _: &WpFractionalScaleManagerV1,
+        _: wp_fractional_scale_manager_v1::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewporter, ()> for LockClient {
+    fn event(
+        _: &mut Self,
+        _: &WpViewporter,
+        _: wp_viewporter::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewport, ()> for LockClient {
+    fn event(
+        _: &mut Self,
+        _: &WpViewport,
+        _: wp_viewport::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, ObjectId> for LockClient {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let wp_fractional_scale_v1::Event::PreferredScale { scale } = event else {
+            return;
+        };
+        // A zero or oversized scale is not used; the one already painted stays.
+        if scale == 0 || scale > MAX_SCALE_120 {
+            return;
+        }
+        let Some(entry) = state
+            .scales
+            .iter_mut()
+            .find(|entry| entry.surface == *surface)
+        else {
+            return;
+        };
+        // A new scale repaints the surface at its next turn; the loop repaints configured surfaces only.
+        if entry.scale_120 != scale {
+            entry.scale_120 = scale;
+            state.dirty = true;
+        }
+    }
+}
+
 /// Locks the session and runs the Wayland lock loop until the compositor ends it.
 ///
-/// `frame` produces the pixels for each configured surface; the caller supplies the document.
+/// `frame` produces the pixels for each configured surface, at that surface's device-pixel size;
+/// the caller supplies the document.
 ///
 /// # Errors
 /// Returns [`LockError`] when the connection, the global, the handshake or a paint fails.
@@ -1006,7 +1211,10 @@ impl LockClient {
             let pixels = self
                 .configured
                 .iter()
-                .map(|s| u64::from(s.width) * u64::from(s.height))
+                .map(|s| {
+                    let (width, height) = self.device_size(s);
+                    u64::from(width) * u64::from(height)
+                })
                 .sum();
             let interval = crate::ribbons::frame_interval(pixels);
             self.saver_next_frame = Some(next_saver_frame(next, now, interval));
@@ -1108,7 +1316,11 @@ impl LockClient {
         else {
             return;
         };
-        let hit = document::hit_test(&self.keyboard, configured.width, configured.height, x, y);
+        // The layout is hit-tested on the device-pixel grid the frame was painted on.
+        let (width, height) = self.device_size(configured);
+        let x = device_point(x, width, configured.width);
+        let y = device_point(y, height, configured.height);
+        let hit = document::hit_test(&self.keyboard, width, height, x, y);
         match hit {
             Some(Hit::Submit) => self.apply_key(crate::state::Key::Enter),
             Some(Hit::KeyboardButton) => {
@@ -1155,9 +1367,12 @@ impl LockClient {
         let was_checking = self.state.status() == Status::StillChecking;
         let effect = self.state.key(key, now);
         if was_checking && self.state.status() != Status::StillChecking {
-            // Escape cancelled the attempt; the reducer drops its verdict whenever it arrives. Stop
-            // listening now, so a worker that never returns cannot hold the minute clock off.
-            self.outcomes = None;
+            // Escape cancelled the attempt. Stop listening for its wake now, so a worker that never
+            // returns cannot hold the minute clock off. Its verdict is still charged to the backoff when
+            // it arrives (see `drain_abandoned`), and it never unlocks.
+            if let Some(rx) = self.outcomes.take() {
+                self.abandoned_outcomes.push(rx);
+            }
             self.outcome_wake = None;
         }
         match effect {
@@ -1179,6 +1394,11 @@ impl LockClient {
 
     /// Moves the typed secret to the PAM worker and enters the authenticating state.
     fn submit(&mut self) {
+        // The slot is claimed before the password leaves the field. With every slot taken the typed
+        // text stays where it is and nothing new is shown; the same submit works once a worker returns.
+        let Some(slot) = crate::pam::WorkerSlot::claim(&self.worker_slots) else {
+            return;
+        };
         let secret = self.state.begin_authentication(std::time::Instant::now());
         let attempt = self.state.attempt();
         let user = self.username.clone();
@@ -1194,6 +1414,9 @@ impl LockClient {
                     .name("flamewm-lock-pam".to_string())
                     .spawn(move || {
                         let outcome = authenticate(&user, secret.as_str());
+                        // The slot goes back before the verdict is sent, so a verdict the loop has
+                        // applied always finds a free slot.
+                        drop(slot);
                         drop(secret);
                         let _ = tx.send((attempt, outcome));
                         // The byte follows the send, so a woken loop always finds the verdict.
@@ -1225,8 +1448,29 @@ impl LockClient {
         }
     }
 
+    /// Charges the backoff for verdicts of cancelled attempts that have arrived. They never unlock and
+    /// never touch the running attempt. A worker that died without a verdict is dropped uncharged.
+    fn drain_abandoned(&mut self) {
+        let mut late = Vec::new();
+        self.abandoned_outcomes.retain(|rx| match rx.try_recv() {
+            Ok((_, outcome)) => {
+                late.push(outcome);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        });
+        let now = std::time::Instant::now();
+        for outcome in late {
+            // Same probe retirement as the X11 loop, which retires every verdict it reads.
+            crate::pam::retire_probes_after_attempt(outcome);
+            self.state.finish_abandoned(outcome, now);
+        }
+    }
+
     /// Applies a PAM outcome, unlocking when it is the single success path.
     pub(crate) fn poll_outcome(&mut self) {
+        self.drain_abandoned();
         let Some(rx) = self.outcomes.as_ref() else {
             return;
         };
@@ -1236,7 +1480,7 @@ impl LockClient {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 // The helper died without a verdict: do not stay in `Authenticating` forever.
                 crate::pam::record_failure("pam", "PAM worker exited without an outcome");
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm-lock: PAM worker exited without an outcome; screen stays locked"
                 );
                 (self.state.attempt(), crate::pam::Outcome::Unavailable)
@@ -1248,19 +1492,23 @@ impl LockClient {
         // A verdict for a cancelled or superseded attempt is dropped. It cannot unlock, and it
         // must not change the status of the attempt now running.
         if !self.state.attempt_is_current(attempt) {
-            eprintln!("flamewm-lock: dropped a verdict from a cancelled attempt");
+            flamewm_api::diag_eprintln!("flamewm-lock: dropped a verdict from a cancelled attempt");
             self.state
                 .finish_abandoned(outcome, std::time::Instant::now());
             return;
         }
         match outcome {
-            crate::pam::Outcome::Unlocked => eprintln!("flamewm-lock: unlocked"),
-            crate::pam::Outcome::Denied => eprintln!("flamewm-lock: authentication denied"),
+            crate::pam::Outcome::Unlocked => flamewm_api::diag_eprintln!("flamewm-lock: unlocked"),
+            crate::pam::Outcome::Denied => flamewm_api::diag_eprintln!(
+                "flamewm-lock: authentication denied"
+            ),
             crate::pam::Outcome::PasswordExpired => {
-                eprintln!("flamewm-lock: password expired; change it at a console");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-lock: password expired; change it at a console"
+                );
             }
             crate::pam::Outcome::Unavailable => {
-                eprintln!("flamewm-lock: authentication unavailable");
+                flamewm_api::diag_eprintln!("flamewm-lock: authentication unavailable");
             }
         }
         // The status line is painted from the state; without this repaint the screen would keep
@@ -1290,7 +1538,7 @@ impl LockClient {
         let surfaces = std::mem::take(&mut self.configured);
         for surface in &surfaces {
             if let Err(error) = self.present(surface, qh) {
-                eprintln!("flamewm-lock: {error}");
+                flamewm_api::diag_eprintln!("flamewm-lock: {error}");
             }
         }
         for surface in surfaces {
@@ -1326,7 +1574,7 @@ impl LockClient {
         let painted = self.present(&surface, qh);
         self.configured.insert(index, surface);
         if let Err(error) = painted {
-            eprintln!("flamewm-lock: {error}");
+            flamewm_api::diag_eprintln!("flamewm-lock: {error}");
             self.finished = true;
         }
     }
@@ -1357,8 +1605,12 @@ impl LockClient {
                     .map(|configured| (configured.surface, configured.lock_surface)),
             );
         for (surface, lock_surface) in retired {
-            destroy_lock_surface(&surface, &lock_surface);
             let id = surface.id();
+            // The scale objects go with their surface, before the surface itself is destroyed.
+            if let Some(index) = self.scales.iter().position(|entry| entry.surface == id) {
+                self.scales.swap_remove(index).destroy();
+            }
+            destroy_lock_surface(&surface, &lock_surface);
             self.saver_callbacks.retain(|(held, _)| *held != id);
         }
         // The protocol asks for `release` once the output is gone (version 3 and later).
@@ -1532,6 +1784,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_fractional_scale_paints_the_device_grid_and_keeps_the_logical_size() {
+        use super::{SCALE_ONE, device_length, device_point};
+        assert_eq!(device_length(1536, 150), 1920, "1.25x maps 1536 logical to 1920 device");
+        assert_eq!(device_length(864, 150), 1080);
+        assert_eq!(device_length(1536, 180), 2304, "1.5x");
+        assert_eq!(device_length(1536, SCALE_ONE), 1536, "1x is the logical size");
+        assert_eq!(device_length(3, 150), 4, "rounds to the nearest device pixel");
+        assert_eq!(device_length(1, 150), 1, "a visible surface keeps one device pixel");
+        assert_eq!(device_length(0, 150), 0, "an empty surface has no pixels");
+        assert_eq!(
+            device_point(100.0, 1920, 1536),
+            125.0,
+            "a pointer lands on the device grid"
+        );
+        assert_eq!(device_point(0.0, 1920, 1536), 0.0);
+    }
+
     use super::*;
     use crate::state::{Effect, Key, Status};
 
@@ -1661,6 +1931,24 @@ mod tests {
     }
 
     #[test]
+    fn a_late_verdict_from_a_cancelled_attempt_is_drained_and_never_unlocks() {
+        let mut client = client();
+        let stale = running_attempt(&mut client);
+        client.state.cancel_authentication();
+        let (tx, rx) = std::sync::mpsc::channel();
+        client.abandoned_outcomes.push(rx);
+        tx.send((stale, crate::pam::Outcome::Unlocked))
+            .expect("send");
+        client.poll_outcome();
+        assert!(!client.unlock, "a late unlock must not release the lock");
+        assert!(
+            client.abandoned_outcomes.is_empty(),
+            "an arrived verdict is drained"
+        );
+        assert_eq!(client.state.status(), Status::Idle);
+    }
+
+    #[test]
     fn escape_cancel_stops_awaiting_the_abandoned_verdict_and_the_clock_keeps_running() {
         let mut client = client();
         let _ = running_attempt(&mut client);
@@ -1736,5 +2024,64 @@ mod tests {
         client.remove_output(42);
         assert!(client.locked && !client.finished && !client.unlock);
         assert!(client.pending.is_empty() && client.configured.is_empty());
+    }
+
+    /// Cancelled attempts whose workers stay blocked must not add workers: the third submit finds
+    /// both slots taken, keeps the typed text, and runs once a worker returns.
+    #[test]
+    fn a_full_worker_pool_keeps_the_password_in_the_field() {
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate_rx);
+        let mut client = client();
+        client.authenticate = std::sync::Arc::new(Box::new(move |_: &str, _: &str| {
+            // Stands in for a stalled PAM module: blocks until the test sends or hangs up.
+            let _ = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+            crate::pam::Outcome::Denied
+        }));
+        let pool = std::sync::Arc::clone(&client.worker_slots);
+        let cancel_still_checking = |client: &mut LockClient| {
+            client
+                .state
+                .tick(Instant::now() + crate::state::AUTH_STILL_CHECKING);
+            client.apply_key(Key::Escape);
+        };
+
+        client.apply_key(Key::Char('a'));
+        client.apply_key(Key::Enter);
+        cancel_still_checking(&mut client);
+        assert_eq!(client.state.status(), Status::Idle);
+
+        client.apply_key(Key::Char('b'));
+        client.apply_key(Key::Enter);
+        cancel_still_checking(&mut client);
+
+        client.apply_key(Key::Char('c'));
+        client.apply_key(Key::Enter);
+        assert_eq!(
+            client.state.password().as_str(),
+            "c",
+            "a full pool leaves the typed text in the field"
+        );
+        assert_eq!(client.state.status(), Status::Idle);
+        assert!(
+            crate::pam::WorkerSlot::claim(&pool).is_none(),
+            "two workers hold both slots"
+        );
+
+        gate_tx.send(()).expect("release one worker");
+        assert!(
+            pool.wait_for_free(Duration::from_secs(5)),
+            "a returned worker frees its slot"
+        );
+        client.apply_key(Key::Enter);
+        assert!(
+            client.state.password().is_empty(),
+            "the next submit takes the password"
+        );
+        assert_eq!(client.state.status(), Status::Authenticating);
+        drop(gate_tx);
     }
 }

@@ -111,13 +111,14 @@ fn systemctl_word(verb: PowerVerb) -> &'static str {
         PowerVerb::Poweroff => "poweroff",
     }
 }
-/// [`plan_power`] against the running system: `/run/systemd/system` marks a systemd boot, the
-/// owner of `/proc/self` is the effective user.
+/// [`plan_power`] against the running system: `/run/systemd/system` marks a systemd boot, and the
+/// effective uid decides whether the tool runs directly. The uid is asked from the kernel: the owner
+/// of `/proc/self` reads as root for a process that is not dumpable, which would run the tool without
+/// `sudo` and fail.
 #[must_use]
 pub fn power_command(verb: PowerVerb) -> Option<PowerCommand> {
-    use std::os::unix::fs::MetadataExt;
     let systemd_running = std::path::Path::new("/run/systemd/system").is_dir();
-    let is_root = std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0);
+    let is_root = rustix::process::geteuid().as_raw() == 0;
     plan_power(verb, systemd_running, is_root, &|path| {
         std::path::Path::new(path).is_file()
     })

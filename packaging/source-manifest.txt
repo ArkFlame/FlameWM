@@ -116,6 +116,7 @@ ui/
 @exec scripts/flamewm-wayland-session
 @exec scripts/flamewm-session-recovery
 @exec scripts/flamewm-session-concurrency.sh
+@exec scripts/flamewm-session-chain.sh
 @exec scripts/flamewm-session-systemd.sh
 @exec scripts/flamewm-doctor
 @exec scripts/flamewm-update

@@ -225,22 +225,20 @@ where
         };
         // Flush once per reactor turn.
         conn.flush()?;
-        // A request handled earlier in this turn must not park the loop until
-        // another input arrives. The usual bus callback also checks below.
-        if flamewm_x11_desktop::take_session_logout_request() {
-            wm.window_config.borrow_mut().flush_now();
-            flamewm_applications::session_teardown::stop_launched_apps();
+        // A logout or power request handled earlier in this turn must not park the loop until another
+        // input arrives. The exit asks the windows to close first and commits once they are gone; a
+        // committed logout stops the applications and ends the loop (the session supervisor then
+        // reaps its managed dependents). See exit_flow.
+        if wm.service_session_exit()? {
             return Ok(());
         }
-        // Blocking wait: woken by X, provider, audio, or profiler sources.
+        // Blocking wait: woken by X, provider, audio, or profiler sources. A pending exit caps it
+        // so its poll runs on time without any X event.
+        let wait = wm.session_exit_wait(wait);
         reactor.borrow_mut().dispatch(wait)?;
-        // The control reply is sent by the reactor callback before it returns.
-        // Exit successfully on the following turn so the session supervisor
-        // can stop and reap its managed dependents. request_session_logout()
-        // already recorded the deliberate-logout marker for the session wrapper.
-        if flamewm_x11_desktop::take_session_logout_request() {
-            wm.window_config.borrow_mut().flush_now();
-            flamewm_applications::session_teardown::stop_launched_apps();
+        // The control reply is sent by the reactor callback before it returns, so a request made
+        // during the dispatch is started here.
+        if wm.service_session_exit()? {
             return Ok(());
         }
         wm.drain_catalog_icon_results();

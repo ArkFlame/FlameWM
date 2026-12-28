@@ -51,6 +51,12 @@ pub(crate) enum ValueUnit {
     TenthsPixels,
     /// Minutes after midnight, shown as the clock time the schedule uses.
     ClockMinutes,
+    /// Milliseconds, e.g. the key-repeat delay.
+    Milliseconds,
+    /// Repeats per second, e.g. the key-repeat rate.
+    PerSecond,
+    /// A magnifier factor stored in hundredths: 100 is off and shows "Off", 250 shows "2.5x".
+    Multiplier,
 }
 
 impl ValueUnit {
@@ -64,7 +70,22 @@ impl ValueUnit {
             Self::ClockMinutes => {
                 flamewm_api::blue_light::format_minutes(u32::try_from(value).unwrap_or(0))
             }
+            Self::Milliseconds => format!("{value} ms"),
+            Self::PerSecond => format!("{value}/s"),
+            Self::Multiplier if value <= 100 => "Off".to_owned(),
+            Self::Multiplier => format!("{}x", decimal_text(value)),
         }
+    }
+}
+
+/// Text of a decimal setting given in hundredths, the shortest form that parses back to it:
+/// `250` is `2.5`, `125` is `1.25`, `100` is `1`. Non-negative values only (zoom is 1.0..=8.0).
+pub(crate) fn decimal_text(hundredths: i64) -> String {
+    let (whole, fraction) = (hundredths / 100, hundredths % 100);
+    match fraction {
+        0 => whole.to_string(),
+        f if f % 10 == 0 => format!("{whole}.{}", f / 10),
+        f => format!("{whole}.{f:02}"),
     }
 }
 
@@ -79,7 +100,7 @@ pub(crate) struct IntegerStepper {
     pub(crate) maximum: i64,
 }
 
-pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 19] = [
+pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 21] = [
     IntegerStepper {
         slug: "corner-radius",
         key: "cornerRadiusPx",
@@ -233,7 +254,46 @@ pub(crate) const INTEGER_STEPPERS: [IntegerStepper; 19] = [
         minimum: 0,
         maximum: 1_439,
     },
+    IntegerStepper {
+        slug: "repeat-delay",
+        key: "keyboardRepeatDelayMs",
+        unit: ValueUnit::Milliseconds,
+        step: 50,
+        minimum: flamewm_api::settings::KEYBOARD_REPEAT_DELAY_MS_MIN as i64,
+        maximum: flamewm_api::settings::KEYBOARD_REPEAT_DELAY_MS_MAX as i64,
+    },
+    IntegerStepper {
+        slug: "repeat-rate",
+        key: "keyboardRepeatRate",
+        unit: ValueUnit::PerSecond,
+        step: 1,
+        minimum: flamewm_api::settings::KEYBOARD_REPEAT_RATE_MIN as i64,
+        maximum: flamewm_api::settings::KEYBOARD_REPEAT_RATE_MAX as i64,
+    },
 ];
+
+/// A stepper for a decimal setting stored as text. `step`, `minimum` and `maximum` are in hundredths
+/// (zoom 2.25 is `225`), so every step is an exact integer and nothing accumulates float error.
+pub(crate) struct DecimalStepper {
+    pub(crate) slug: &'static str,
+    pub(crate) key: &'static str,
+    pub(crate) unit: ValueUnit,
+    pub(crate) step: i64,
+    pub(crate) minimum: i64,
+    pub(crate) maximum: i64,
+}
+
+pub(crate) const DECIMAL_STEPPERS: [DecimalStepper; 1] = [DecimalStepper {
+    slug: "zoom-level",
+    key: "zoomLevel",
+    unit: ValueUnit::Multiplier,
+    step: 25,
+    minimum: 100,
+    maximum: 800,
+}];
+
+/// `zoomFollowMode` choices, in the order the segmented control shows them.
+pub(crate) const ZOOM_FOLLOW_MODES: [&str; 3] = ["proportional", "centred", "push"];
 
 /// Preset circles offered beside each surface color row; `preset.<index>` selects one.
 pub(crate) const SURFACE_PRESETS: [&str; 6] = [
@@ -460,10 +520,68 @@ pub(crate) fn shortcut_label(owner: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::cycle_text;
+    use super::{ValueUnit, cycle_text, decimal_text};
 
     #[test]
     fn cycle_text_empty_slice_returns_empty_without_panicking() {
         assert_eq!(cycle_text(&[], "anything"), "");
+    }
+
+    #[test]
+    fn decimal_text_is_the_shortest_form_that_parses_back() {
+        assert_eq!(decimal_text(250), "2.5");
+        assert_eq!(decimal_text(125), "1.25");
+        assert_eq!(decimal_text(100), "1");
+        assert_eq!(decimal_text(800), "8");
+    }
+
+    #[test]
+    fn multiplier_reads_off_at_one_and_the_factor_otherwise() {
+        assert_eq!(ValueUnit::Multiplier.label(100), "Off");
+        assert_eq!(ValueUnit::Multiplier.label(250), "2.5x");
+        assert_eq!(ValueUnit::Multiplier.label(225), "2.25x");
+    }
+
+    #[test]
+    fn zoom_and_repeat_actions_parse_to_bounded_steps() {
+        assert!(matches!(
+            crate::actions::parse_action("settings.zoom-level.up"),
+            Ok(crate::SettingsAction::DecimalStep {
+                key: "zoomLevel",
+                delta: 25,
+                minimum: 100,
+                maximum: 800,
+            })
+        ));
+        assert!(matches!(
+            crate::actions::parse_action("settings.zoom-level.down"),
+            Ok(crate::SettingsAction::DecimalStep { delta: -25, .. })
+        ));
+        assert!(matches!(
+            crate::actions::parse_action("settings.repeat-delay.up"),
+            Ok(crate::SettingsAction::IntegerStep {
+                key: "keyboardRepeatDelayMs",
+                delta: 50,
+                minimum: 100,
+                maximum: 5000,
+            })
+        ));
+        assert!(matches!(
+            crate::actions::parse_action("settings.repeat-rate.down"),
+            Ok(crate::SettingsAction::IntegerStep {
+                key: "keyboardRepeatRate",
+                delta: -1,
+                minimum: 1,
+                maximum: 200,
+            })
+        ));
+        assert!(matches!(
+            crate::actions::parse_action("settings.zoom-follow.push"),
+            Ok(crate::SettingsAction::TextSelect {
+                key: "zoomFollowMode",
+                value: "push",
+            })
+        ));
+        assert!(crate::actions::parse_action("settings.zoom-follow.spin").is_err());
     }
 }

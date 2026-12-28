@@ -47,7 +47,7 @@ def session_service_roots(env: dict[str, str]) -> tuple[str, ...]:
 
 
 def flamewm_autostart_environment(env: dict[str, str]) -> dict[str, str]:
-    """Mirror only Pass 30's session-scoped MIME/Brave overlay for dex children.
+    """Mirror only Pass 30's session-scoped MIME/Brave overlay for autostart children.
 
     flamewm-session sets these paths in WM/Desktop/Shell child plans, not in
     its own environment. This companion is a sibling process, so without this
@@ -170,29 +170,30 @@ def notification_fallback_argv(candidate: str, env: dict[str, str]) -> list[str]
 def choose_autostart(
     env: dict[str, str], find: Callable[[str], str | None] = shutil.which,
 ) -> list[str] | None:
-    """The dex command alone, for the phase before dex has run.
+    """The XDG autostart runner command alone, for the phase before it has run.
 
     The full provider plan scans /proc, the D-Bus owner table and the service
     directories; computing it twice per login only to discard everything but
     autostart is wasted startup CPU.
 
-    dex is the autostart owner on Wayland only. On X11, flamewm-session launches
-    the XDG autostart entries itself with the session environment; running dex
-    here as well started every entry twice.
+    The runner is flamewm-session's `--run-autostart` mode, the same
+    implementation the X11 session uses: OnlyShowIn/NotShowIn/Hidden/TryExec,
+    the session environment, the Plasma identity and Terminal=true. dex is no
+    longer started; its children missed that identity and ignored Terminal=true.
+    The runner is the autostart owner on Wayland only. On X11, flamewm-session
+    launches the entries itself; running a second owner started every entry twice.
     """
     if not is_flamewm(env) or env.get("FLAMEWM_WAYLAND_SESSION") != "1":
         return None
-    dex = executable("dex", find)
-    # Use the upstream parser for OnlyShowIn/Hidden/TryExec; do not implement
-    # a second, security-sensitive Desktop Entry parser in FlameWM.
-    return [dex, "--autostart", "--environment", "FlameWM"] if dex else None
+    runner = executable(env.get("FLAMEWM_SESSION_BINARY") or "flamewm-session", find)
+    return [runner, "--run-autostart"] if runner else None
 
 
 def choose_polkit(
     find: Callable[[str], str | None] = shutil.which,
     process_active: Callable[[tuple[str, ...]], bool] = active_process,
 ) -> list[str] | None:
-    """The polkit agent argv alone: it has no dependency on dex or the notifier probes."""
+    """The polkit agent argv alone: it has no dependency on the autostart runner or the notifier probes."""
     if process_active(tuple(Path(x).name for x in POLKIT_CANDIDATES)):
         return None
     for candidate in POLKIT_CANDIDATES:
@@ -299,15 +300,34 @@ def timeline(stage: str, started: float, detail: str = "") -> None:
           file=sys.stderr)
 
 
+def handoff_marker(env: dict[str, str]) -> Path | None:
+    """Marker path for this login: the wrapper's FLAMEWM_SESSION_TOKEN is part of the name.
+
+    Logins that share one XDG_RUNTIME_DIR must not see each other's marker. The token is restricted to
+    [A-Za-z0-9_-] so it cannot add a path separator. Returns None when the name cannot be derived.
+    """
+    runtime = env.get("XDG_RUNTIME_DIR", "")
+    token = env.get("FLAMEWM_SESSION_TOKEN", "")
+    if not runtime or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        return None
+    return Path(runtime) / f"flamewm-kwallet-handoff.{token}.done"
+
+
 def wait_for_handoff(env: dict[str, str], stop: threading.Event, timeout: float = 10.0) -> bool:
-    """Hold dex until the wrapper's KWallet handoff marker exists, or the budget runs out.
+    """Hold the autostart runner until this login's KWallet handoff marker exists, or the budget runs out.
 
     Only active when the wrapper sets FLAMEWM_KWALLET_HANDOFF_PENDING=1; otherwise
-    dex starts at once, so a wrapper without the marker does not stall every login.
+    the runner starts at once, so a wrapper without the marker does not stall every login.
+    The wait is one monotonic deadline, so it ends after `timeout` seconds even if the wrapper died
+    before writing the marker. Returns False then, or when stop is set.
     """
     if env.get("FLAMEWM_KWALLET_HANDOFF_PENDING") != "1" or not env.get("XDG_RUNTIME_DIR"):
         return True
-    marker = Path(env["XDG_RUNTIME_DIR"]) / "flamewm-kwallet-handoff.done"
+    marker = handoff_marker(env)
+    if marker is None:
+        print("flamewm-services: KWallet handoff token missing; starting autostart without the gate",
+              file=sys.stderr)
+        return False
     deadline = time.monotonic() + timeout
     interval = 0.05
     while not stop.is_set():
@@ -315,7 +335,7 @@ def wait_for_handoff(env: dict[str, str], stop: threading.Event, timeout: float 
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            print(f"flamewm-services: KWallet handoff marker missing after {timeout:.0f}s; starting dex",
+            print(f"flamewm-services: KWallet handoff marker missing after {timeout:.0f}s; starting autostart",
                   file=sys.stderr)
             return False
         stop.wait(min(interval, remaining))
@@ -340,8 +360,8 @@ def run_services(env: dict[str, str], stop: threading.Event) -> int:
         # The native session creates these before WM readiness. Import their
         # per-session XDG overlay, not a global KDE desktop identity.
         env = flamewm_autostart_environment(env)
-        # Polkit has no dependency on dex or the notifier: start its agent before
-        # dex so graphical auth prompts have an agent while dex is still running.
+        # Polkit has no dependency on the autostart runner or the notifier: start its agent before
+        # autostart so graphical auth prompts have an agent while the entries are still launching.
         polkit = choose_polkit() if not stop.is_set() else None
         if polkit:
             child = launch_program("polkit", polkit, env)
@@ -353,22 +373,25 @@ def run_services(env: dict[str, str], stop: threading.Event) -> int:
             wait_for_handoff(env, stop)
         if autostart and not stop.is_set():
             child = launch_program("autostart", autostart, env)
-            timeline("dex_launched", started, f"ok={child is not None}")
+            timeline("autostart_launched", started, f"ok={child is not None}")
             if child is not None:
+                # The runner outlives this step while delayed entries are pending, so it is
+                # terminated with the other children at logout instead of after the session.
+                children.append(child)
                 try:
                     status = child.wait(timeout=8)
-                    timeline("dex_returned", started, f"status={status}")
+                    timeline("autostart_returned", started, f"status={status}")
                     if status:
-                        print(f"flamewm-services: dex returned {status}", file=sys.stderr)
+                        print(f"flamewm-services: autostart runner returned {status}", file=sys.stderr)
                 except subprocess.TimeoutExpired:
-                    timeline("dex_timeout", started, "budget=8s")
-                    print("flamewm-services: dex startup exceeded 8s; continuing", file=sys.stderr)
-                    # Keep the timed-out dex reaped off the main flow: an
+                    timeline("autostart_timeout", started, "budget=8s")
+                    print("flamewm-services: autostart runner exceeded 8s; continuing", file=sys.stderr)
+                    # Keep the timed-out runner reaped off the main flow: an
                     # unreaped child would stay a zombie for the whole login.
-                    def reap_dex(proc: subprocess.Popen = child) -> None:
+                    def reap_autostart(proc: subprocess.Popen = child) -> None:
                         status = proc.wait()
-                        timeline("dex_returned_late", started, f"status={status}")
-                    threading.Thread(target=reap_dex, daemon=True, name="dex-reaper").start()
+                        timeline("autostart_returned_late", started, f"status={status}")
+                    threading.Thread(target=reap_autostart, daemon=True, name="autostart-reaper").start()
             # Some autostart executables fork their real agent. Give them one
             # bounded bootstrap window before deciding whether to start another.
             stop.wait(0.35)
@@ -386,7 +409,7 @@ def run_services(env: dict[str, str], stop: threading.Event) -> int:
                 and activate_notification_service()
             )
             timeline("notifier_decided", started, f"owned={owned} active={active}")
-            # polkit was launched before dex; choose_programs' polkit entry is ignored here.
+            # polkit was launched before autostart; choose_programs' polkit entry is ignored here.
             plan = choose_programs(env, notifier_available=lambda: active,
                                    notifier_owned=lambda: active or notification_owned())
             for role in ("notifications", "clipboard", "bluetooth"):
@@ -416,7 +439,7 @@ def doctor(env: dict[str, str]) -> dict:
     return {
         "desktop": env.get("XDG_CURRENT_DESKTOP", ""),
         "flamewm_session": is_flamewm(env),
-        # X11: flamewm-session is the XDG autostart runner; dex runs only in the Wayland session.
+        # flamewm-session is the XDG autostart runner on both sessions; the bridge only starts it on Wayland.
         "xdg_autostart_runner": bool(plan["autostart"]) or (is_flamewm(env) and env.get("FLAMEWM_WAYLAND_SESSION") != "1"),
         "polkit_agent_candidate": (plan["polkit"] or [None])[0],
         "notifications_dbus_activatable": notification_activatable(session_service_roots(env)),

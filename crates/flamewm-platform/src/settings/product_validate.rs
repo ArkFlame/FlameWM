@@ -176,6 +176,20 @@ impl ProductSettings {
                 .min(flamewm_api::settings::SURFACE_PADDING_MAX_PX)
         );
         clamp!(
+            keyboard_repeat_delay_ms,
+            self.keyboard_repeat_delay_ms.clamp(
+                flamewm_api::settings::KEYBOARD_REPEAT_DELAY_MS_MIN,
+                flamewm_api::settings::KEYBOARD_REPEAT_DELAY_MS_MAX,
+            )
+        );
+        clamp!(
+            keyboard_repeat_rate,
+            self.keyboard_repeat_rate.clamp(
+                flamewm_api::settings::KEYBOARD_REPEAT_RATE_MIN,
+                flamewm_api::settings::KEYBOARD_REPEAT_RATE_MAX,
+            )
+        );
+        clamp!(
             widget_opacity_percent,
             self.widget_opacity_percent.clamp(
                 flamewm_api::settings::WIDGET_OPACITY_MIN_PERCENT,
@@ -256,6 +270,7 @@ impl ProductSettings {
             idle_display_off_minutes,
             self.idle_display_off_minutes.min(240)
         );
+        clamp!(idle_dim_minutes, self.idle_dim_minutes.min(240));
         clamp!(
             weather_refresh_minutes,
             self.weather_refresh_minutes.clamp(1, 60)
@@ -422,6 +437,18 @@ impl ProductSettings {
         }
         if !flamewm_api::settings::KEYBOARD_LAYOUTS.contains(&self.keyboard_layout.as_str()) {
             return invalid("keyboardLayout must be a supported xkb layout");
+        }
+        if !(flamewm_api::settings::KEYBOARD_REPEAT_DELAY_MS_MIN
+            ..=flamewm_api::settings::KEYBOARD_REPEAT_DELAY_MS_MAX)
+            .contains(&self.keyboard_repeat_delay_ms)
+        {
+            return invalid("keyboardRepeatDelayMs must be 100..5000");
+        }
+        if !(flamewm_api::settings::KEYBOARD_REPEAT_RATE_MIN
+            ..=flamewm_api::settings::KEYBOARD_REPEAT_RATE_MAX)
+            .contains(&self.keyboard_repeat_rate)
+        {
+            return invalid("keyboardRepeatRate must be 1..200");
         }
         if !flamewm_api::settings::APPEARANCE_STYLES.contains(&self.appearance_style.as_str()) {
             return invalid("appearanceStyle must be default or inir");
@@ -597,5 +624,73 @@ mod tests {
             assert!(stranger.clamp_ranges(), "the clamped path resets it");
             assert!(stranger.validate().is_ok(), "and the reset passes validate");
         }
+    }
+
+    #[test]
+    fn key_repeat_bounds_are_enforced_at_both_edges() {
+        let with = |delay: u16, rate: u16| ProductSettings {
+            keyboard_repeat_delay_ms: delay,
+            keyboard_repeat_rate: rate,
+            ..ProductSettings::default()
+        };
+        assert!(with(100, 1).validate().is_ok());
+        assert!(with(5000, 200).validate().is_ok());
+        assert!(with(99, 25).validate().is_err());
+        assert!(with(5001, 25).validate().is_err());
+        assert!(with(600, 0).validate().is_err());
+        assert!(with(600, 201).validate().is_err());
+    }
+
+    #[test]
+    fn key_repeat_clamp_pins_out_of_range_values_to_the_bounds() {
+        let mut low = ProductSettings {
+            keyboard_repeat_delay_ms: 50,
+            keyboard_repeat_rate: 0,
+            ..ProductSettings::default()
+        };
+        assert!(low.clamp_ranges());
+        assert_eq!(low.keyboard_repeat_delay_ms, 100);
+        assert_eq!(low.keyboard_repeat_rate, 1);
+
+        let mut high = ProductSettings {
+            keyboard_repeat_delay_ms: 9000,
+            keyboard_repeat_rate: 500,
+            ..ProductSettings::default()
+        };
+        assert!(high.clamp_ranges());
+        assert_eq!(high.keyboard_repeat_delay_ms, 5000);
+        assert_eq!(high.keyboard_repeat_rate, 200);
+        assert!(high.validate().is_ok());
+    }
+
+    #[test]
+    fn key_repeat_text_round_trips_through_the_stable_row() {
+        let delay = super::super::stable::stable_setting("keyboardRepeatDelayMs")
+            .expect("keyboardRepeatDelayMs has a stable row");
+        let rate = super::super::stable::stable_setting("keyboardRepeatRate")
+            .expect("keyboardRepeatRate has a stable row");
+        let mut settings = ProductSettings::default();
+        (delay.parse)(&mut settings, "700", "keyboardRepeatDelayMs").expect("700 parses");
+        (rate.parse)(&mut settings, "30", "keyboardRepeatRate").expect("30 parses");
+        assert_eq!(settings.keyboard_repeat_delay_ms, 700);
+        assert_eq!(settings.keyboard_repeat_rate, 30);
+        assert_eq!(
+            (delay.get)(&settings),
+            flamewm_api::settings::SettingValue::Integer(700)
+        );
+        assert_eq!(
+            (rate.get)(&settings),
+            flamewm_api::settings::SettingValue::Integer(30)
+        );
+        assert!((delay.parse)(&mut settings, "70000", "keyboardRepeatDelayMs").is_err());
+        assert!((rate.parse)(&mut settings, "fast", "keyboardRepeatRate").is_err());
+
+        let zoom = super::super::stable::stable_setting("zoomLevel").expect("zoomLevel row");
+        (zoom.parse)(&mut settings, "2.5", "zoomLevel").expect("2.5 parses");
+        assert!((settings.zoom_level - 2.5).abs() < f64::EPSILON);
+        assert_eq!(
+            (zoom.get)(&settings),
+            flamewm_api::settings::SettingValue::Text("2.5".to_owned())
+        );
     }
 }

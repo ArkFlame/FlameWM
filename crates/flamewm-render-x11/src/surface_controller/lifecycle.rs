@@ -39,6 +39,7 @@ impl SurfaceController {
                 popup_live: HashMap::new(),
                 live_in_use: false,
                 press_selection: RawPressSelection::new(press_opcode),
+                focus_handoffs: FocusHandoffs::default(),
                 press_observer_armed: false,
                 raw_press_observations: Vec::new(),
                 desktop: None,
@@ -211,6 +212,7 @@ impl SurfaceController {
                 self.display,
                 self.root_window(),
                 &mut self.press_selection,
+                &mut self.focus_handoffs,
                 id,
                 &mut instance.app,
             );
@@ -245,6 +247,7 @@ impl SurfaceController {
             display,
             root,
             &mut self.press_selection,
+            &mut self.focus_handoffs,
             id,
             &mut instance.app,
         );

@@ -117,6 +117,21 @@ pub(crate) fn system_action_request(
                 required_u64(&call.args[2], "expectedRevision")?,
             )
         }
+        "JoinHiddenWifi" => {
+            // Args: ssid, hasSecret, secret, generation, expectedRevision. The flag keeps an empty
+            // passphrase distinct from an open network.
+            expect_arity(call, 5)?;
+            let secret = required_string(&call.args[2], "secret")?;
+            let has_secret = required_bool(&call.args[1], "hasSecret")?;
+            (
+                SystemAction::JoinHiddenWifi {
+                    ssid: required_string(&call.args[0], "ssid")?.to_owned(),
+                    secret: has_secret.then(|| secret.to_owned()),
+                    generation: required_u64(&call.args[3], "generation")?,
+                },
+                required_u64(&call.args[4], "expectedRevision")?,
+            )
+        }
         "SubmitNetworkSecret" => {
             expect_arity(call, 4)?;
             (
@@ -375,6 +390,19 @@ pub(crate) fn system_action_call(action: &SystemAction, expected_revision: u64) 
             "ConnectWifi",
             vec![
                 WireValue::String(access_point_path.clone()),
+                WireValue::U64(*generation),
+            ],
+        ),
+        SystemAction::JoinHiddenWifi {
+            ssid,
+            secret,
+            generation,
+        } => (
+            "JoinHiddenWifi",
+            vec![
+                WireValue::String(ssid.clone()),
+                WireValue::Bool(secret.is_some()),
+                WireValue::String(secret.clone().unwrap_or_default()),
                 WireValue::U64(*generation),
             ],
         ),

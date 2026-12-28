@@ -5,6 +5,8 @@ use crate::scanout_overlay_veto::LayerTier;
 
 /// A conservative subset of the scene's fullscreen-cover rule: exact output
 /// coverage by a requested fullscreen window hides Top layers, never Overlay.
+/// Focus is not known here: an inactive cover leaves its Top layers painted, and the
+/// frame is then occluded (`unoccluded` in `scanout_eligible`), so scanout still falls back.
 pub(super) fn hidden_by_fullscreen(
     tier: LayerTier,
     candidate: Option<(Mode, FullscreenIntent, Rect)>,

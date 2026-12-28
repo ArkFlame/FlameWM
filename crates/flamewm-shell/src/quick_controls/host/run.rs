@@ -75,6 +75,41 @@ fn ms_until_next_local_midnight(now: chrono::DateTime<chrono::Local>) -> u64 {
     FALLBACK_MS
 }
 
+/// Delay between checks while the audio popup waits on its icon-theme build.
+const AUDIO_ICON_RETRY: Duration = Duration::from_millis(50);
+
+/// Arms one short wake while the open audio popup waits on its icon-theme build. The build runs on
+/// a worker and posts nothing when it lands, and an idle popup parks the reactor, so without this
+/// the app icons would appear only after the next audio change. The wake reprojects the popup; that
+/// projection adopts the build, or re-arms this wake while the build is still running. At most one
+/// wake is pending. A failed registration clears the flag, so the next tick arms again.
+fn arm_audio_icon_retry(
+    state: &std::rc::Rc<std::cell::RefCell<HostState>>,
+    handle: &flamewm_reactor::ReactorHandle,
+) {
+    {
+        let mut host = state.borrow_mut();
+        if host.audio_icon_retry_armed
+            || host.surfaces.open != Some(QuickControlKind::Audio)
+            || !host.audio_icons.is_pending()
+        {
+            return;
+        }
+        host.audio_icon_retry_armed = true;
+    }
+    let timer_state = std::rc::Rc::clone(state);
+    if let Err(error) = handle.register_timer(AUDIO_ICON_RETRY, move || {
+        let mut host = timer_state.borrow_mut();
+        host.audio_icon_retry_armed = false;
+        if host.surfaces.open == Some(QuickControlKind::Audio) {
+            host.system_reprojection_pending = true;
+        }
+    }) {
+        state.borrow_mut().audio_icon_retry_armed = false;
+        flamewm_api::diag_eprintln!("flamewm-quick-control: audio icon retry not armed: {error}");
+    }
+}
+
 /// Arms the open calendar's one-shot midnight wake. The popup's "today" marker only moves at
 /// local midnight, so a long-open popup would otherwise keep yesterday's date until the next
 /// action. At most one wake is pending: the reactor cannot cancel a timer from a handle, so a
@@ -172,6 +207,111 @@ fn arm_calendar_midnight(
     }
 }
 
+/// Owner-query bound for one redial. The redial runs on the reactor thread, so it stays short.
+const SIGNAL_REDIAL_OWNER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Backoff before redial `attempt`: 500 ms, doubling, capped at 30 s.
+fn signal_redial_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(500)
+        .saturating_mul(1_u32 << attempt.min(6))
+        .min(std::time::Duration::from_secs(30))
+}
+
+/// Completion wake for snapshot reloads. A reload runs on a worker over its own connection, so a bus
+/// that is down or slow never stalls the reactor; the wake fd applies the finished one on this thread.
+struct SnapshotReload {
+    wake: crate::weather_host::ResultWake,
+    /// The reload in flight, if any. A request made while one runs is dropped, because that reload
+    /// reads the same bus state.
+    pending: std::cell::RefCell<
+        Option<std::sync::mpsc::Receiver<Result<SnapshotFetch, String>>>,
+    >,
+}
+
+/// Starts a snapshot reload on a worker after the signal bus was re-dialled. The result reaches the
+/// snapshot through [`apply_snapshot_reload`] when the wake fd fires.
+fn reload_snapshot_after_redial(reload: &SnapshotReload) {
+    if reload.pending.borrow().is_some() {
+        return;
+    }
+    let result = crate::weather_host::spawn_worker(
+        "flamewm-quick-control-reload",
+        reload.wake.waker(),
+        || -> Result<SnapshotFetch, String> {
+            let client = ControlClient::connect(BusKind::Session)
+                .map_err(|error| format!("snapshot reload skipped: {}", error.message))?;
+            SnapshotFetch::fetch(&client).map_err(|error| format!("{error:?}"))
+        },
+    );
+    *reload.pending.borrow_mut() = Some(result);
+}
+
+/// Applies a finished reload on the reactor thread. A failed load keeps the old snapshot; the next
+/// signal or redial refreshes it.
+fn apply_snapshot_reload(
+    state: &std::rc::Rc<std::cell::RefCell<HostState>>,
+    outcome: Result<SnapshotFetch, String>,
+) {
+    match outcome {
+        Ok(fetch) => {
+            let fresh = QuickControlSnapshot::from_fetch(fetch);
+            let mut host = state.borrow_mut();
+            host.snapshot = fresh;
+            // The open popup projects the snapshot only when flagged, so the reload must flag it.
+            if host.surfaces.open.is_some() {
+                host.system_reprojection_pending = true;
+            }
+        }
+        Err(message) => {
+            flamewm_api::diag_eprintln!("flamewm-quick-control: snapshot reload failed: {message}");
+        }
+    }
+}
+
+/// Arms one redial of the control signal connection after the backoff for `attempt`. A failed redial
+/// arms the next attempt. A success clears `armed`, so a later disconnect starts a fresh chain.
+fn arm_signal_redial(
+    handle: &flamewm_reactor::ReactorHandle,
+    client: &'static ControlSignalClient,
+    reload: std::rc::Rc<SnapshotReload>,
+    armed: std::rc::Rc<std::cell::Cell<bool>>,
+    attempt: u32,
+) {
+    let retry_handle = handle.clone();
+    let retry_armed = std::rc::Rc::clone(&armed);
+    let armed_timer = handle.register_timer(signal_redial_delay(attempt), move || {
+        match client.reconnect(SIGNAL_REDIAL_OWNER_TIMEOUT) {
+            Ok(()) => {
+                retry_armed.set(false);
+                // Changes made while the bus was down were never signalled to this host: reload the
+                // snapshot from the service now, as startup does, so the panel is not left stale.
+                reload_snapshot_after_redial(&reload);
+                flamewm_api::diag_eprintln!(
+                    "flamewm-quick-control: control signal bus reconnected"
+                );
+            }
+            Err(error) => {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-quick-control: control signal redial failed: {error}"
+                );
+                arm_signal_redial(
+                    &retry_handle,
+                    client,
+                    std::rc::Rc::clone(&reload),
+                    std::rc::Rc::clone(&retry_armed),
+                    attempt.saturating_add(1),
+                );
+            }
+        }
+    });
+    if let Err(error) = armed_timer {
+        flamewm_api::diag_eprintln!(
+            "flamewm-quick-control: control signal redial not armed: {error}"
+        );
+        armed.set(false);
+    }
+}
+
 /// Run the quick-control host loop.
 ///
 /// Connects its own control client, creates the three helper-owned popup
@@ -227,6 +367,7 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
         shutdown: false,
         cursor_theme,
         audio_icons: crate::projection::AudioIcons::default(),
+        audio_icon_retry_armed: false,
         latest_sequence: 0,
         active_sequence: None,
         calendar_day: None,
@@ -247,8 +388,44 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
     // One live control-signal client for the helper lifetime. Its pump owns
     // the watch FD; the existing reactor only borrows that descriptor.
     let signal_client: &'static ControlSignalClient = Box::leak(Box::new(signal_client));
+    // Snapshot reloads after a redial run on a worker; this wake applies each finished one here.
+    let reload = std::rc::Rc::new(SnapshotReload {
+        wake: crate::weather_host::ResultWake::new()
+            .map_err(|error| HostError::Control(format!("create snapshot reload wake: {error}")))?,
+        pending: std::cell::RefCell::new(None),
+    });
+    {
+        let reload_reader = reload.wake.reader();
+        let reload_pending = std::rc::Rc::clone(&reload);
+        let reload_state = std::rc::Rc::clone(&state);
+        reactor
+            .register_raw_fd_with_action(reload.wake.fd(), calloop::Interest::READ, move |_, _| {
+                crate::weather_host::ResultWake::drain(&reload_reader);
+                let finished = match reload_pending.pending.borrow().as_ref() {
+                    Some(result) => result.try_recv(),
+                    None => return flamewm_reactor::FdAction::Continue,
+                };
+                let outcome = match finished {
+                    Ok(outcome) => outcome,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        return flamewm_reactor::FdAction::Continue;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Err("reload worker ended without a result".to_owned())
+                    }
+                };
+                *reload_pending.pending.borrow_mut() = None;
+                apply_snapshot_reload(&reload_state, outcome);
+                flamewm_reactor::FdAction::Continue
+            })
+            .map_err(|error| HostError::Control(format!("register snapshot reload wake: {error}")))?;
+    }
     {
         let signal_state = std::rc::Rc::clone(&state);
+        let redial_reload = std::rc::Rc::clone(&reload);
+        let redial_handle = reactor.handle();
+        // Set while a redial timer is pending, so a burst of dead-connection callbacks arms one timer.
+        let redial_armed = std::rc::Rc::new(std::cell::Cell::new(false));
         // Interest follows the live connection: write interest only while output is queued.
         reactor
             .register_bus_fd(
@@ -258,8 +435,18 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                     let ready = signal_client
                         .on_ready(|signal| apply_control_signal(&signal_state, signal));
                     if ready.is_err() || !signal_client.is_connected() {
-                        // A dead connection stays readable and would keep waking this host.
-                        return flamewm_reactor::FdAction::Remove;
+                        // The bus closed the connection. Its fd is quiet from now on and nothing else
+                        // wakes this source, so the redial runs on a timer with backoff. The live fd is
+                        // re-read after every turn, so the fresh connection's descriptor takes over.
+                        if !redial_armed.replace(true) {
+                            arm_signal_redial(
+                                &redial_handle,
+                                signal_client,
+                                std::rc::Rc::clone(&redial_reload),
+                                std::rc::Rc::clone(&redial_armed),
+                                0,
+                            );
+                        }
                     }
                     flamewm_reactor::FdAction::Continue
                 },
@@ -429,8 +616,19 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
                 &mut state.system_reprojection_pending,
                 &mut state.focus_pending_flag,
             );
+            // Escape or an outside release may have closed the popup inside the route. Tell the
+            // parent which lease ended, so its lease and open flags end with the popup.
+            if let Some(result) = self_close_result(
+                open_before,
+                state.surfaces.open,
+                &mut state.active_sequence,
+            ) {
+                send_open_result(Some(result));
+            }
             if r2_probe && state.system_reprojection_pending {
-                flamewm_api::diag_eprintln!("r2 flag t_us={} audio_tab={:?}", r2_now_us(), state.snapshot.audio_tab);
+                flamewm_api::diag_eprintln!(
+                    "r2 flag t_us={} audio_tab={:?}", r2_now_us(), state.snapshot.audio_tab
+                );
             }
             if state.snapshot.calendar != calendar_before {
                 // Data-only reprojection of the open calendar; no reopen or resize.
@@ -482,6 +680,8 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
             if tick_state.borrow().surfaces.open == Some(QuickControlKind::Calendar) {
                 arm_calendar_midnight(&tick_state, &calendar_wake);
             }
+            // Same reactor handle as the calendar wake: it is only a handle to the reactor's timers.
+            arm_audio_icon_retry(&tick_state, &calendar_wake);
             Ok(())
         },
         move |runtime| !keep_state.borrow().shutdown || runtime.has_surfaces(),
@@ -504,4 +704,19 @@ pub fn run_quick_control_host(packaged_root: std::path::PathBuf) -> Result<(), H
     // This branch is reached only by the dedicated helper process, never by
     // the shell/WM parent.
     std::process::exit(quick_control_exit_code(shutdown));
+}
+
+#[cfg(test)]
+mod signal_redial_tests {
+    use super::signal_redial_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn redial_backoff_doubles_from_500_ms_and_caps_at_30_s() {
+        assert_eq!(signal_redial_delay(0), Duration::from_millis(500));
+        assert_eq!(signal_redial_delay(1), Duration::from_secs(1));
+        assert_eq!(signal_redial_delay(2), Duration::from_secs(2));
+        assert_eq!(signal_redial_delay(6), Duration::from_secs(30));
+        assert_eq!(signal_redial_delay(u32::MAX), Duration::from_secs(30));
+    }
 }

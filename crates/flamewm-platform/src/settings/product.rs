@@ -159,6 +159,9 @@ pub struct ProductSettings {
     pub taskbar_show_notifications: bool,
     /// Hide the notification indicator until the center contains notifications.
     pub taskbar_notifications_only_when_relevant: bool,
+    /// `notificationAutoDnd`: silence new normal popups while a window is fullscreen, the session
+    /// is locked, or an application holds an inhibition. Critical popups always show.
+    pub notification_auto_dnd: bool,
     /// AI usage indicator; the widget also needs at least one provider login on disk.
     pub taskbar_show_usage: bool,
     /// Whole date/time cluster; `taskbar_show_date` and `taskbar_show_seconds` apply inside it.
@@ -173,6 +176,8 @@ pub struct ProductSettings {
     pub start_in_all_programs: bool,
     /// `start.showSearchBox`: keep the search field visible before the first keystroke.
     pub start_show_search_box: bool,
+    /// `start.confirmSessionActions`: Log Out, Restart and Shut Down from Start ask first.
+    pub start_confirm_session_actions: bool,
     pub taskbar_battery_only_when_relevant: bool,
     /// Hide the tray percentage while Full or Not charging; Charging, Discharging and Unknown keep it.
     pub taskbar_hide_battery_percentage_when_idle: bool,
@@ -180,11 +185,20 @@ pub struct ProductSettings {
     pub taskbar_activities: bool,
     /// `taskbarSeparate`: one rounded background per element instead of a unified bar.
     pub taskbar_separate: bool,
+    /// `taskbarTasksAllScreens`: panel A lists the windows of every output, not only its own.
+    /// Default off, which keeps the per-output list.
+    pub taskbar_tasks_all_screens: bool,
+    /// `taskbarMiddleClickAction`: what a middle-click on a task button does. Default
+    /// `newInstance` (Plasma's default), which is not written.
+    pub taskbar_middle_click_action: MiddleClickAction,
     pub weather_enabled: bool,
     /// `weatherTint`: tint the taskbar weather glyph by condition (default on).
     pub weather_tint: bool,
     /// `workspaceOsd`: show a brief workspace number/name card on switch (default off).
     pub workspace_osd: bool,
+    /// `switcherAllWorkspaces`: Alt+Tab lists windows of every workspace (default off: the current
+    /// workspace, its minimised windows and sticky windows only).
+    pub switcher_all_workspaces: bool,
     /// `workspaceWrap`: directional workspace shortcuts wrap at the grid edges (default on).
     pub workspace_wrap: bool,
     /// Encoded weather location (`lat\tlon\tcountry\tname`); empty means unset.
@@ -325,6 +339,12 @@ pub struct ProductSettings {
     /// `keyboardLayout`: xkb layout name the Wayland seat compiles its keymap from; one of
     /// [`flamewm_api::settings::KEYBOARD_LAYOUTS`]. The X11 session's own X server layout wins there.
     pub keyboard_layout: String,
+    /// `keyboardRepeatDelayMs` (100..=5000): hold time before a held key starts repeating. Default
+    /// 600 ms, KDE Plasma's default. Applied by the Wayland seat; the X11 path does not read it yet.
+    pub keyboard_repeat_delay_ms: u16,
+    /// `keyboardRepeatRate` (1..=200): repeats per second of a held key. Default 25. Wayland's
+    /// `repeat_info` is an integer, so the value is stored whole; 0 is not allowed.
+    pub keyboard_repeat_rate: u16,
     pub animations_enabled: bool,
     pub animation_speed: u16,
     pub start_animation: AnimationStyle,
@@ -361,6 +381,9 @@ pub struct ProductSettings {
     pub lock_clock_format: LockClockFormat,
     pub lock_show_date: bool,
     pub lock_show_username: bool,
+    /// `lockOnSleep`: lock the screen before a suspend and hold the suspend until the locker starts.
+    /// Off by default. Both sessions read it once at session start.
+    pub lock_on_sleep: bool,
     pub lock_timeout_minutes: u16,
     pub screensaver_mode: ScreensaverMode,
     pub screensaver_after_lock_minutes: u16,
@@ -371,6 +394,10 @@ pub struct ProductSettings {
     /// `idleDisplayOffMinutes`: the compositor turns outputs off after this much idle time, and
     /// input wakes them. Zero (default) keeps outputs on. Resolved by the screensaver switch.
     pub idle_display_off_minutes: u16,
+    /// `idleDimMinutes`: idle time before the outputs dim to 30% of their level, and input restores
+    /// them. Five minutes by default (KDE powerdevil's AC default). Zero is off. Transient: never
+    /// written to the brightness store.
+    pub idle_dim_minutes: u16,
     pub per_output_scale: BTreeMap<String, u16>,
     pub panel_edges: BTreeMap<String, PanelEdge>,
     pub hot_corner_top_left: HotCornerAction,
@@ -477,6 +504,7 @@ impl Default for ProductSettings {
             taskbar_show_bluetooth: true,
             taskbar_show_notifications: true,
             taskbar_notifications_only_when_relevant: true,
+            notification_auto_dnd: true,
             taskbar_show_usage: true,
             taskbar_show_clock: true,
             taskbar_show_workspaces: true,
@@ -485,13 +513,17 @@ impl Default for ProductSettings {
             start_show_all_programs_button: false,
             start_in_all_programs: false,
             start_show_search_box: false,
+            start_confirm_session_actions: true,
             taskbar_battery_only_when_relevant: true,
             taskbar_hide_battery_percentage_when_idle: true,
             taskbar_activities: true,
             taskbar_separate: false,
+            taskbar_tasks_all_screens: false,
+            taskbar_middle_click_action: MiddleClickAction::NewInstance,
             weather_enabled: true,
             weather_tint: true,
             workspace_osd: false,
+            switcher_all_workspaces: false,
             workspace_wrap: true,
             weather_location: String::new(),
             weather_units: "celsius".to_owned(),
@@ -565,6 +597,8 @@ impl Default for ProductSettings {
             pointer_scroll_speed: flamewm_api::settings::DEFAULT_POINTER_SCROLL_SPEED,
             pointer_double_click_ms: flamewm_api::settings::DEFAULT_DOUBLE_CLICK_MS,
             keyboard_layout: flamewm_api::settings::DEFAULT_KEYBOARD_LAYOUT.to_owned(),
+            keyboard_repeat_delay_ms: flamewm_api::settings::DEFAULT_KEYBOARD_REPEAT_DELAY_MS,
+            keyboard_repeat_rate: flamewm_api::settings::DEFAULT_KEYBOARD_REPEAT_RATE,
             animations_enabled: true,
             animation_speed: 100,
             start_animation: AnimationStyle::None,
@@ -592,6 +626,7 @@ impl Default for ProductSettings {
             lock_clock_format: LockClockFormat::TwentyFour,
             lock_show_date: true,
             lock_show_username: true,
+            lock_on_sleep: false,
             lock_timeout_minutes: 0,
             screensaver_mode: ScreensaverMode::Off,
             screensaver_after_lock_minutes: 1,
@@ -600,6 +635,7 @@ impl Default for ProductSettings {
             screensaver_span_monitors: false,
             screensaver_display_off_minutes: 20,
             idle_display_off_minutes: 0,
+            idle_dim_minutes: 5,
             per_output_scale: BTreeMap::new(),
             panel_edges: BTreeMap::new(),
             hot_corner_top_left: HotCornerAction::None,

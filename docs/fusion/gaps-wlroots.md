@@ -25,7 +25,7 @@ Status vocabulary follows docs/VENDOR_FUSION_CAMPAIGN.md. `EQUIV` = FlameWM has 
 | wlr-foreign-toplevel-management-v1 | wlroots `types/wlr_foreign_toplevel_management_v1.c`; labwc `src/foreign-toplevel/foreign.c` : `foreign_toplevel_create` | ext-foreign-toplevel-list only (`handlers.rs` delegate_foreign_toplevel_list) | PARTIAL |
 | ext-workspace-v1 | wlroots `types/wlr_ext_workspace_v1.c`; labwc `src/workspaces.c` | none | OPEN |
 | ext-data-control-v1 / wlr-data-control-v1 | wlroots `types/wlr_ext_data_control_v1.c`, `wlr_data_control_v1.c` | none (primary-selection and clipboard only) | OPEN |
-| text-input-v3 / input-method-v2 | wlroots `types/wlr_text_input_v3.c`, `wlr_input_method_v2.c`; sway `input/text_input.c`; labwc `src/input/ime.c` | none | OPEN |
+| text-input-v3 / input-method-v2 | wlroots `types/wlr_text_input_v3.c`, `wlr_input_method_v2.c`; sway `input/text_input.c`; labwc `src/input/ime.c` | text-input-v3 advertised (`init_text_input_protocols`); input-method-v2 advertised to unsandboxed, unlocked clients (`input/input_method.rs`), key pass-through through smithay patch 12. Code-complete, not yet run on a live fcitx5/IBus session | CODE-DONE, UNVERIFIED |
 | virtual-keyboard-v1 / virtual-pointer-v1 | wlroots `types/wlr_virtual_keyboard_v1.c`, `wlr_virtual_pointer_v1.c` | none | OPEN |
 | keyboard-shortcuts-inhibit-v1 | wlroots `types/wlr_keyboard_shortcuts_inhibit_v1.c` | none | OPEN (matters for VMs and games) |
 | pointer-gestures-v1 / pointer-warp-v1 | wlroots `types/wlr_pointer_gestures_v1.c`, `wlr_pointer_warp_v1.c` | none | OPEN |

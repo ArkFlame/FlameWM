@@ -1,14 +1,16 @@
 //! Explorer preferences kept in `explorer.toml` under the `FlameWM` config directory.
-#[cfg(test)]
-use std::fs;
 use std::{
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
 use flamewm_api::safe_config::{atomic_write_text, load_or_default, quarantine_before_save};
+use rustix::fs::{FlockOperation, flock};
 
-/// Column widths in pixels as persisted; the Name column takes the remaining width.
+use crate::view::{Column, ColumnSort};
+
+/// Explorer view preferences. Column widths are pixels; the Name column takes the remaining width.
+/// `sort` is the listing order the user last chose, restored by the next Explorer window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Prefs {
     pub show_hidden: bool,
@@ -16,6 +18,7 @@ pub struct Prefs {
     pub col_modified: u32,
     pub col_size: u32,
     pub col_kind: u32,
+    pub sort: ColumnSort,
 }
 
 impl Default for Prefs {
@@ -26,8 +29,26 @@ impl Default for Prefs {
             col_modified: 120,
             col_size: 100,
             col_kind: 130,
+            sort: ColumnSort::default(),
         }
     }
+}
+
+/// The config spelling of a sort column. `parse_column` reads it back.
+#[must_use]
+pub fn column_key(column: Column) -> &'static str {
+    match column {
+        Column::Name => "name",
+        Column::Size => "size",
+        Column::Modified => "modified",
+        Column::Type => "type",
+    }
+}
+
+fn parse_column(value: &str) -> Option<Column> {
+    [Column::Name, Column::Size, Column::Modified, Column::Type]
+        .into_iter()
+        .find(|&column| column_key(column) == value)
 }
 
 /// `FLAMEWM_CONFIG_DIR`, else `$XDG_CONFIG_HOME/flamewm`, else `~/.config/flamewm`.
@@ -57,6 +78,12 @@ pub fn parse(text: &str) -> Prefs {
                 "col_modified" => prefs.col_modified = value.parse().unwrap_or(prefs.col_modified),
                 "col_size" => prefs.col_size = value.parse().unwrap_or(prefs.col_size),
                 "col_kind" => prefs.col_kind = value.parse().unwrap_or(prefs.col_kind),
+                "sort_column" => {
+                    if let Some(column) = parse_column(value) {
+                        prefs.sort.column = column;
+                    }
+                }
+                "sort_descending" => prefs.sort.descending = value == "true",
                 _ => {}
             }
         }
@@ -67,8 +94,17 @@ pub fn parse(text: &str) -> Prefs {
 #[must_use]
 pub fn render(prefs: &Prefs) -> String {
     format!(
-        "show_hidden = {}\nshow_type = {}\ncol_modified = {}\ncol_size = {}\ncol_kind = {}\n",
-        prefs.show_hidden, prefs.show_type, prefs.col_modified, prefs.col_size, prefs.col_kind
+        concat!(
+            "show_hidden = {}\nshow_type = {}\ncol_modified = {}\ncol_size = {}\ncol_kind = {}\n",
+            "sort_column = {}\nsort_descending = {}\n"
+        ),
+        prefs.show_hidden,
+        prefs.show_type,
+        prefs.col_modified,
+        prefs.col_size,
+        prefs.col_kind,
+        column_key(prefs.sort.column),
+        prefs.sort.descending
     )
 }
 
@@ -117,19 +153,44 @@ pub fn load_recent(dir: &Path) -> Vec<String> {
     )
 }
 
-/// Replaces the recent remote list and keeps the stored view preferences.
+/// Lock file that serialises every read-modify-write of `explorer.toml`, so two Explorer windows that save at
+/// once cannot interleave and drop each other's change.
+const LOCK_FILE: &str = "explorer.toml.lock";
+
+/// Runs `body` while holding an exclusive `flock` on the preference lock. The lock is released when the file closes.
+fn with_lock<T>(dir: &Path, body: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    fs::create_dir_all(dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))?;
+    flock(&lock, FlockOperation::LockExclusive)
+        .map_err(|error| io::Error::from_raw_os_error(error.raw_os_error()))?;
+    body()
+}
+
+/// Writes this window's recent remote list, merged with the stored one. Another window may have added locations
+/// since this one loaded, so this window's own list comes first (its newest entries lead) and stored locations it
+/// does not hold follow, up to `RECENT_LIMIT`. The stored view preferences are kept.
 pub fn save_recent(dir: &Path, recent: &[String]) -> io::Result<()> {
-    quarantine_before_save(&prefs_path(dir), |_| true)?;
-    let prefs = load(dir);
-    // The file is read back through a 256 KiB bound and quarantined above it, which would also
-    // reset the view preferences: keep at most `RECENT_LIMIT` locations of a sane length.
-    let kept: Vec<String> = recent
-        .iter()
-        .filter(|url| url.len() <= MAX_RECENT_URL_BYTES)
-        .take(crate::remote::RECENT_LIMIT)
-        .cloned()
-        .collect();
-    atomic_write_text(&prefs_path(dir), &render_with_recent(&prefs, &kept))
+    with_lock(dir, || {
+        quarantine_before_save(&prefs_path(dir), |_| true)?;
+        let prefs = load(dir);
+        let stored = load_recent(dir);
+        // The file is read back through a 256 KiB bound and quarantined above it, which would also
+        // reset the view preferences: keep at most `RECENT_LIMIT` locations of a sane length.
+        let mut kept: Vec<String> = Vec::with_capacity(crate::remote::RECENT_LIMIT);
+        for url in recent.iter().chain(stored.iter()) {
+            if kept.len() == crate::remote::RECENT_LIMIT {
+                break;
+            }
+            if url.len() <= MAX_RECENT_URL_BYTES && !kept.contains(url) {
+                kept.push(url.clone());
+            }
+        }
+        atomic_write_text(&prefs_path(dir), &render_with_recent(&prefs, &kept))
+    })
 }
 
 #[must_use]
@@ -141,12 +202,37 @@ pub fn load(dir: &Path) -> Prefs {
     )
 }
 
-/// Writes atomically through the shared facade so a crash never leaves a half-written preference
-/// file. A bad existing file is quarantined first and its bytes are never overwritten.
-pub fn save(dir: &Path, prefs: &Prefs) -> io::Result<()> {
-    quarantine_before_save(&prefs_path(dir), |_| true)?;
-    let recent = load_recent(dir);
-    atomic_write_text(&prefs_path(dir), &render_with_recent(prefs, &recent))
+/// Merges one window's view into the stored preferences. A field the window changed since `base` (what it last
+/// loaded or wrote) takes the window's value; every other field keeps the stored value, which another window may
+/// have changed since. A new `Prefs` field needs a line here as well.
+fn merge_changed(stored: &Prefs, mine: &Prefs, base: &Prefs) -> Prefs {
+    fn take<T: PartialEq>(stored: T, mine: T, base: T) -> T {
+        if mine == base { stored } else { mine }
+    }
+    Prefs {
+        show_hidden: take(stored.show_hidden, mine.show_hidden, base.show_hidden),
+        show_type: take(stored.show_type, mine.show_type, base.show_type),
+        col_modified: take(stored.col_modified, mine.col_modified, base.col_modified),
+        col_size: take(stored.col_size, mine.col_size, base.col_size),
+        col_kind: take(stored.col_kind, mine.col_kind, base.col_kind),
+        sort: take(stored.sort, mine.sort, base.sort),
+    }
+}
+
+/// Writes one window's view preferences atomically, under the preference lock. `base` is what this window last
+/// loaded or wrote: only the fields it changed since then replace the stored values, so windows never revert each
+/// other's choices. The recent remote list is kept as stored. A bad existing file is quarantined first and its
+/// bytes are never overwritten.
+pub fn save(dir: &Path, prefs: &Prefs, base: &Prefs) -> io::Result<()> {
+    with_lock(dir, || {
+        quarantine_before_save(&prefs_path(dir), |_| true)?;
+        let stored = load(dir);
+        let recent = load_recent(dir);
+        atomic_write_text(
+            &prefs_path(dir),
+            &render_with_recent(&merge_changed(&stored, prefs, base), &recent),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -170,8 +256,12 @@ mod tests {
             col_modified: 150,
             col_size: 90,
             col_kind: 111,
+            sort: ColumnSort {
+                column: Column::Modified,
+                descending: true,
+            },
         };
-        save(&dir, &custom).unwrap();
+        save(&dir, &custom, &Prefs::default()).unwrap();
         assert_eq!(load(&dir), custom);
         save(
             &dir,
@@ -179,6 +269,7 @@ mod tests {
                 show_hidden: false,
                 ..Prefs::default()
             },
+            &custom,
         )
         .unwrap();
         assert!(!load(&dir).show_hidden);
@@ -197,6 +288,7 @@ mod tests {
                 show_hidden: true,
                 ..Prefs::default()
             },
+            &Prefs::default(),
         )
         .unwrap();
         assert_eq!(
@@ -223,6 +315,75 @@ mod tests {
     }
 
     #[test]
+    fn sort_choice_round_trips_for_every_column_and_direction() {
+        for column in [Column::Name, Column::Size, Column::Modified, Column::Type] {
+            for descending in [false, true] {
+                let prefs = Prefs {
+                    sort: ColumnSort { column, descending },
+                    ..Prefs::default()
+                };
+                assert_eq!(parse(&render(&prefs)), prefs, "{column:?} {descending}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_sort_column_keeps_the_default_column_but_keeps_the_direction() {
+        assert_eq!(
+            parse("sort_column = owner\nsort_descending = true").sort,
+            ColumnSort {
+                column: Column::Name,
+                descending: true,
+            }
+        );
+        assert_eq!(
+            parse("sort_column = size").sort,
+            ColumnSort {
+                column: Column::Size,
+                descending: false,
+            }
+        );
+        assert_eq!(column_key(Column::Type), "type");
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-explorer-prefs-merge-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let base = Prefs::default();
+        // Window A sorts by size, window B shows hidden files; each saves only its own change.
+        let window_a = Prefs {
+            sort: ColumnSort {
+                column: Column::Size,
+                descending: true,
+            },
+            ..base
+        };
+        let window_b = Prefs {
+            show_hidden: true,
+            ..base
+        };
+        save(&dir, &window_a, &base).unwrap();
+        save(&dir, &window_b, &base).unwrap();
+        let stored = load(&dir);
+        assert!(
+            stored.show_hidden,
+            "window B's change must survive window A's later save"
+        );
+        assert_eq!(
+            stored.sort, window_a.sort,
+            "window A's change must survive window B's save"
+        );
+        // A window that changed nothing since its last save writes nothing over the stored choices.
+        save(&dir, &window_a, &window_a).unwrap();
+        assert_eq!(load(&dir), stored);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn save_uses_the_shared_atomic_writer_with_owner_only_mode_and_no_stale_temp() {
         let dir = std::env::temp_dir().join(format!(
             "flamewm-explorer-atomic-{}-{}",
@@ -233,7 +394,8 @@ mod tests {
                 .as_nanos()
         ));
         let _ = fs::remove_dir_all(&dir);
-        save(&dir, &Prefs::default()).expect("save through shared atomic writer");
+        save(&dir, &Prefs::default(), &Prefs::default())
+            .expect("save through shared atomic writer");
         let path = prefs_path(&dir);
         assert_eq!(
             fs::read_to_string(&path).expect("read prefs"),
@@ -295,7 +457,7 @@ mod corrupt_file_tests {
             show_hidden: true,
             ..Prefs::default()
         };
-        save(&dir, &custom).expect("save after quarantine");
+        save(&dir, &custom, &Prefs::default()).expect("save after quarantine");
         assert_eq!(load(&dir), custom);
         assert_eq!(fs::read(&copies[0]).expect("copy intact"), bad);
         fs::remove_dir_all(&dir).ok();

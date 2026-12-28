@@ -798,9 +798,9 @@ impl ExplorerApp {
                     (self.context_on_entry && !many && selected.is_some())
                         || (!self.context_on_entry && !self.menu_overflow)
                 }
-                "open" | "openwith" | "rename" => {
-                    self.context_on_entry && !many && selected.is_some()
-                }
+                "open" | "openwith" => self.context_on_entry && !many && selected.is_some(),
+                // One item renames inline; several go through the batch field.
+                "rename" => self.context_on_entry && selected.is_some(),
                 // Offered only for a local regular file whose format has at least one conversion target.
                 "convert" => {
                     self.context_on_entry
@@ -887,6 +887,18 @@ impl ExplorerApp {
             Some(EditMode::Mode) => doc.text_ref(
                 "address-text",
                 &format!("Permissions: {}|", self.field.text),
+            )?,
+            Some(EditMode::Select) => doc.text_ref(
+                "address-text",
+                &format!("Select matching: {}", self.field.display()),
+            )?,
+            Some(EditMode::BulkRename) => doc.text_ref(
+                "address-text",
+                &format!(
+                    "Rename {} items to: {}",
+                    self.bulk_rename.as_ref().map_or(0, Vec::len),
+                    self.field.display()
+                ),
             )?,
             _ => {
                 let address = cached_address(tab.path());
@@ -1993,10 +2005,13 @@ impl ExplorerApp {
                     ],
                 )
             }
-            Dialog::Confirm { title, lines, .. } => (
+            Dialog::Confirm { title, lines, pending } => (
                 title.clone(),
                 lines.clone(),
-                [Some("OK"), None, None, Some("Cancel")],
+                match pending {
+                    Pending::Run(..) => [Some("Run"), Some("Open with…"), None, Some("Cancel")],
+                    _ => [Some("OK"), None, None, Some("Cancel")],
+                },
             ),
             Dialog::HostKey { url, prompt, .. } => match prompt {
                 Some(key) => (

@@ -96,6 +96,8 @@ pub(crate) const NAV_PAGES: [(&str, &str, &[&str]); 20] = [
             "reduce motion",
             "zoom",
             "screen reader",
+            "key repeat",
+            "repeat delay",
         ],
     ),
     (

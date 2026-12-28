@@ -80,6 +80,14 @@ thread_local! {
     static PENDING_CLIPBOARD_LISTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     static CLIPBOARD_LIST_OUTCOMES: RefCell<VecDeque<Result<Vec<flamewm_api::clipboard::ClipboardHistoryEntry>, String>>> = const { RefCell::new(VecDeque::new()) };
     static PENDING_WORKSPACE_REMOVALS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    // Window and workspace mutations whose rejection means the cached topology may be stale.
+    static PENDING_STATE_SENSITIVE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    // Workspace activations in flight: (queue id, target index, already re-sent after a refetch).
+    static PENDING_WORKSPACE_ACTIVATIONS: RefCell<Vec<(u64, usize, bool)>> = const { RefCell::new(Vec::new()) };
+    // Index of an activation the WM rejected as stale; re-sent once with the refetched revision.
+    static WORKSPACE_RETRY_AFTER_REFRESH: Cell<Option<usize>> = const { Cell::new(None) };
+    // Queue id of the one `GetShellBootstrap` refetch in flight; later requests coalesce onto it.
+    static SHELL_REFRESH_IN_FLIGHT: Cell<Option<u64>> = const { Cell::new(None) };
     // Volume, mute, brightness and Bluetooth requests whose failure must reach the desktop.
     static PENDING_FAILURE_NOTICES: RefCell<Vec<(u64, &'static str)>> = const { RefCell::new(Vec::new()) };
     static LAST_FAILURE_NOTICE: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -141,6 +149,22 @@ fn failure_notice_title(request: &ControlRequest) -> Option<&'static str> {
         | SystemAction::SetBluetoothDiscovering { .. }
         | SystemAction::BluetoothDevice(_) => Some("Could not change Bluetooth"),
         _ => None,
+    }
+}
+
+/// Title for a user action with no more specific notice, so a rejected or dropped request is
+/// never silent.
+const GENERIC_ACTION_FAILURE: &str = "Could not complete the action";
+
+/// User-facing text for a failed mutation. A stalled, lost or saturated service is transient: the
+/// mutation worker rebuilds its bus link on a later attempt, so the text asks for a retry instead
+/// of quoting the transport error. Other failures keep the service's own message.
+fn user_failure_message(code: ErrorCode, detail: &str) -> String {
+    match code {
+        ErrorCode::Unavailable | ErrorCode::Timeout | ErrorCode::Busy => {
+            "The desktop service is busy or not responding. Try again in a moment.".to_owned()
+        }
+        _ => detail.to_owned(),
     }
 }
 
@@ -352,8 +376,35 @@ pub fn enqueue_action(
     dispatcher: Option<&Arc<MutationDispatcher>>,
     request: ControlRequest,
 ) -> Option<u64> {
+    enqueue_with_failure_notice(dispatcher, request, None)
+}
+
+/// Enqueue a mutation the user asked for directly (a shell control, an IPC request or a clipboard
+/// choice). A failure with no notice of its own gets the generic one, so a rejected or dropped
+/// request is never silent. Replies that another surface already shows (weather, network, launch,
+/// clipboard list) keep to [`enqueue_action`].
+#[allow(clippy::must_use_candidate)]
+pub fn enqueue_user_action(
+    dispatcher: Option<&Arc<MutationDispatcher>>,
+    request: ControlRequest,
+) -> Option<u64> {
+    enqueue_with_failure_notice(dispatcher, request, Some(GENERIC_ACTION_FAILURE))
+}
+
+fn enqueue_with_failure_notice(
+    dispatcher: Option<&Arc<MutationDispatcher>>,
+    request: ControlRequest,
+    fallback_title: Option<&'static str>,
+) -> Option<u64> {
     let removing_workspace = matches!(&request, ControlRequest::RemoveWorkspace { .. });
-    let failure_title = failure_notice_title(&request);
+    let state_sensitive = is_state_sensitive(&request);
+    // A workspace removal has its own notice, so the fallback does not add a second one.
+    let failure_title =
+        failure_notice_title(&request).or(fallback_title.filter(|_| !removing_workspace));
+    let activated_workspace = match &request {
+        ControlRequest::ActivateWorkspace { index, .. } => Some(*index),
+        _ => None,
+    };
     let Some(dispatcher) = dispatcher else {
         action_fail_counter().increment();
         flamewm_api::diag_eprintln!(
@@ -368,6 +419,17 @@ pub fn enqueue_action(
         return None;
     };
     let id = enqueue_on_queue(dispatcher.queue(), request);
+    if let (true, Some(id)) = (state_sensitive, id) {
+        PENDING_STATE_SENSITIVE.with(|pending| pending.borrow_mut().push(id));
+    }
+    if let Some(index) = activated_workspace {
+        // A newer user activation supersedes a rejected one still waiting for its refetch.
+        WORKSPACE_RETRY_AFTER_REFRESH.with(|slot| slot.set(None));
+        if let Some(id) = id {
+            PENDING_WORKSPACE_ACTIVATIONS
+                .with(|pending| pending.borrow_mut().push((id, index, false)));
+        }
+    }
     if removing_workspace {
         if let Some(id) = id {
             PENDING_WORKSPACE_REMOVALS.with(|pending| pending.borrow_mut().push(id));
@@ -386,6 +448,96 @@ pub fn enqueue_action(
         }
     }
     id
+}
+
+/// Window and workspace mutations. Their cached inputs (`expected_revision`, window generation)
+/// go stale whenever another actor changes the topology, so a rejection means the cache is behind.
+fn is_state_sensitive(request: &ControlRequest) -> bool {
+    matches!(
+        request,
+        ControlRequest::ActivateWindow(_)
+            | ControlRequest::MinimizeWindow(_)
+            | ControlRequest::RestoreWindow(_)
+            | ControlRequest::CloseWindow(_)
+            | ControlRequest::ActivateWorkspace { .. }
+            | ControlRequest::InsertWorkspaceAfter { .. }
+            | ControlRequest::RemoveWorkspace { .. }
+            | ControlRequest::MoveWindowToWorkspace { .. }
+            | ControlRequest::MoveWindowToOutput { .. }
+    )
+}
+
+/// Ask the mutation worker for a fresh `GetShellBootstrap` snapshot. Requests coalesce onto the
+/// one in flight, so a burst of rejections costs one round trip. Nonblocking; the answer is
+/// applied by the drain (see [`drain_results_with_shell_refresh`]).
+pub fn request_shell_refresh(dispatcher: Option<&Arc<MutationDispatcher>>) {
+    if let Some(dispatcher) = dispatcher {
+        request_shell_refresh_on_queue(dispatcher.queue());
+    }
+}
+
+/// Queue-level half of [`request_shell_refresh`], so the coalescing is testable without a bus.
+fn request_shell_refresh_on_queue(queue: &Arc<ControlMutationQueue>) {
+    if SHELL_REFRESH_IN_FLIGHT.with(Cell::get).is_some() {
+        return;
+    }
+    if let Some(id) = enqueue_on_queue(queue, ControlRequest::GetShellBootstrap) {
+        SHELL_REFRESH_IN_FLIGHT.with(|slot| slot.set(Some(id)));
+    }
+}
+
+fn take_pending_state_sensitive(id: u64) -> bool {
+    PENDING_STATE_SENSITIVE.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if let Some(index) = pending.iter().position(|pending_id| *pending_id == id) {
+            pending.swap_remove(index);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Takes the workspace activation recorded for a queue id: its target index and whether it is
+/// already the one retry. `None` for every other request.
+fn take_pending_workspace_activation(id: u64) -> Option<(usize, bool)> {
+    PENDING_WORKSPACE_ACTIVATIONS.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let index = pending
+            .iter()
+            .position(|(pending_id, _, _)| *pending_id == id)?;
+        let (_, target, retried) = pending.swap_remove(index);
+        Some((target, retried))
+    })
+}
+
+/// The single retry of a workspace activation the WM rejected as stale: its target index and
+/// the revision of the refetched snapshot. `None` when nothing was rejected, the refetch has no
+/// workspace list, or the target no longer exists.
+#[must_use]
+fn workspace_retry_after_refresh(
+    rejected: Option<usize>,
+    snapshot: &crate::runtime::ShellSnapshot,
+) -> Option<(usize, u64)> {
+    let index = rejected?;
+    let workspaces = snapshot.workspaces.as_ref()?;
+    (index < workspaces.count).then_some((index, workspaces.revision))
+}
+
+/// Enqueues the one retry; its result is not retried again, so a stale answer cannot loop.
+fn submit_workspace_retry(
+    queue: &Arc<ControlMutationQueue>,
+    index: usize,
+    expected_revision: u64,
+) {
+    let request = ControlRequest::ActivateWorkspace {
+        index,
+        expected_revision,
+    };
+    if let Some(id) = enqueue_on_queue(queue, request) {
+        PENDING_WORKSPACE_ACTIVATIONS
+            .with(|pending| pending.borrow_mut().push((id, index, true)));
+    }
 }
 
 /// Queue-level submit used by tests that cannot open a bus.
@@ -418,12 +570,53 @@ pub fn drain_results(dispatcher: Option<&Arc<MutationDispatcher>>) {
 /// state owner; all other successful responses remain intentionally generic.
 pub fn drain_results_with_settings(
     dispatcher: Option<&Arc<MutationDispatcher>>,
+    apply_settings: impl FnMut(ApiSettingsSnapshot),
+) {
+    drain_results_with_shell_refresh(dispatcher, apply_settings, |_| {});
+}
+
+/// [`drain_results_with_settings`] plus the shell-snapshot refetch: the answer to
+/// [`request_shell_refresh`] is handed to `apply_shell_snapshot`, and a rejected window or
+/// workspace mutation queues a refetch so the next click is judged against current state.
+pub fn drain_results_with_shell_refresh(
+    dispatcher: Option<&Arc<MutationDispatcher>>,
     mut apply_settings: impl FnMut(ApiSettingsSnapshot),
+    mut apply_shell_snapshot: impl FnMut(crate::runtime::ShellSnapshot),
 ) {
     let Some(dispatcher) = dispatcher else {
         return;
     };
     while let Some(result) = dispatcher.try_recv_result() {
+        if SHELL_REFRESH_IN_FLIGHT.with(Cell::get) == Some(result.id) {
+            SHELL_REFRESH_IN_FLIGHT.with(|slot| slot.set(None));
+            let rejected_workspace = WORKSPACE_RETRY_AFTER_REFRESH.with(Cell::take);
+            let retry = match result.outcome {
+                Ok(flamewm_control_core::ControlResponse::ShellBootstrap(bootstrap)) => {
+                    let snapshot = crate::runtime::ShellSnapshot::from_bootstrap(bootstrap);
+                    let retry = workspace_retry_after_refresh(rejected_workspace, &snapshot);
+                    apply_shell_snapshot(snapshot);
+                    retry
+                }
+                Ok(_) => {
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: shell refresh reply had the wrong shape"
+                    );
+                    None
+                }
+                Err(error) => {
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: shell refresh failed: {}",
+                        error.message
+                    );
+                    None
+                }
+            };
+            if let Some((index, expected_revision)) = retry {
+                submit_workspace_retry(dispatcher.queue(), index, expected_revision);
+            }
+            continue;
+        }
+        let state_sensitive = take_pending_state_sensitive(result.id);
         let failure = result.outcome.as_ref().err();
         if let Some(error) = failure.filter(|error| error.code == ErrorCode::StaleRevision) {
             flamewm_api::diag_eprintln!(
@@ -431,6 +624,26 @@ pub fn drain_results_with_settings(
                 result.id,
                 error.message
             );
+        }
+        // A first activation rejected as stale is re-sent once after the refetch that the
+        // state-sensitive branch below requests; the retry itself is never re-sent.
+        if let (Some((index, false)), Some(_)) = (
+            take_pending_workspace_activation(result.id),
+            failure.filter(|error| error.code == ErrorCode::StaleRevision),
+        ) {
+            WORKSPACE_RETRY_AFTER_REFRESH.with(|slot| slot.set(Some(index)));
+        }
+        if let (true, Some(error)) = (state_sensitive, failure) {
+            // The rejection means the cache is behind the WM: refetch so the next click is
+            // judged against current state, and say why this one did not land.
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: window or workspace request {} rejected ({:?}): {}; \
+                 refreshing state",
+                result.id,
+                error.code,
+                error.message
+            );
+            request_shell_refresh(Some(dispatcher));
         }
         if take_pending_workspace_removal(result.id) {
             // A stale workspace removal keeps its notice: the user must reopen the menu and retry.
@@ -445,7 +658,7 @@ pub fn drain_results_with_settings(
             // `StaleRevision` is transient: a slider drag sends each step against the state of the
             // previous one, so a newer request supersedes a rejected one and no notice is due.
             if let Some(error) = failure.filter(|error| error.code != ErrorCode::StaleRevision) {
-                notify_action_failure(title, &error.message);
+                notify_action_failure(title, &user_failure_message(error.code, &error.message));
             }
         }
         let clipboard_list = PENDING_CLIPBOARD_LISTS.with(|pending| {
@@ -579,6 +792,21 @@ mod tests {
             .expect("control action tests must have a production section")
     }
 
+    #[test]
+    fn user_failure_message_asks_for_retry_on_transport_errors_only() {
+        let retry = "The desktop service is busy or not responding. Try again in a moment.";
+        assert_eq!(
+            user_failure_message(ErrorCode::Unavailable, "mutation worker bus unavailable"),
+            retry
+        );
+        assert_eq!(user_failure_message(ErrorCode::Timeout, "stalled"), retry);
+        assert_eq!(user_failure_message(ErrorCode::Busy, "queue full"), retry);
+        assert_eq!(
+            user_failure_message(ErrorCode::NotFound, "window is gone"),
+            "window is gone"
+        );
+    }
+
     fn settings_result_fixture() -> ControlMutationResult {
         let mut snapshot = SettingsSnapshot::new(7);
         snapshot.values.insert(
@@ -600,6 +828,26 @@ mod tests {
         discard_clipboard_lists();
         assert_eq!(take_clipboard_list_outcomes().len(), 0);
         PENDING_CLIPBOARD_LISTS.with(|pending| assert_eq!(pending.borrow().len(), 0));
+    }
+
+    #[test]
+    fn stale_workspace_activation_retries_only_with_refetched_revision_and_existing_target() {
+        let mut snapshot = crate::runtime::ShellSnapshot::default();
+        snapshot.workspaces = Some(flamewm_api::workspace::WorkspaceSnapshot {
+            revision: 9,
+            count: 4,
+            active_index: 0,
+            last_index: None,
+            names: Vec::new(),
+            occupancy: Vec::new(),
+        });
+        assert_eq!(workspace_retry_after_refresh(Some(2), &snapshot), Some((2, 9)));
+        assert_eq!(workspace_retry_after_refresh(Some(4), &snapshot), None);
+        assert_eq!(workspace_retry_after_refresh(None, &snapshot), None);
+        assert_eq!(
+            workspace_retry_after_refresh(Some(0), &crate::runtime::ShellSnapshot::default()),
+            None
+        );
     }
 
     // FAILURE PATH: with no control dispatcher the popup action is not dropped; it becomes a
@@ -653,6 +901,45 @@ mod tests {
             "full queue must be nonfatal None, not panic"
         );
         assert_eq!(queue.pending_len(), 1, "full entry retained, not dropped");
+    }
+
+    #[test]
+    fn only_window_and_workspace_mutations_are_state_sensitive() {
+        assert!(is_state_sensitive(&ControlRequest::ActivateWorkspace {
+            index: 1,
+            expected_revision: 3,
+        }));
+        assert!(is_state_sensitive(&ControlRequest::InsertWorkspaceAfter {
+            index: 0,
+            expected_revision: 3,
+        }));
+        assert!(is_state_sensitive(&ControlRequest::RemoveWorkspace {
+            index: 2,
+            expected_revision: 3,
+        }));
+        assert!(!is_state_sensitive(&ControlRequest::Ping));
+        assert!(!is_state_sensitive(&ControlRequest::GetShellBootstrap));
+        assert!(!is_state_sensitive(&ControlRequest::GetWorkspaces));
+    }
+
+    #[test]
+    fn state_sensitive_result_is_consumed_once_by_id() {
+        PENDING_STATE_SENSITIVE.with(|pending| pending.borrow_mut().extend([51, 52]));
+        assert!(!take_pending_state_sensitive(50));
+        assert!(take_pending_state_sensitive(52));
+        assert!(!take_pending_state_sensitive(52));
+        assert!(take_pending_state_sensitive(51));
+    }
+
+    #[test]
+    fn shell_refresh_requests_coalesce_onto_one_in_flight_fetch() {
+        SHELL_REFRESH_IN_FLIGHT.with(|slot| slot.set(None));
+        let queue = Arc::new(ControlMutationQueue::new(4));
+        request_shell_refresh_on_queue(&queue);
+        request_shell_refresh_on_queue(&queue);
+        assert_eq!(queue.pending_len(), 1, "a burst costs one bootstrap fetch");
+        assert!(SHELL_REFRESH_IN_FLIGHT.with(Cell::get).is_some());
+        SHELL_REFRESH_IN_FLIGHT.with(|slot| slot.set(None));
     }
 
     #[test]

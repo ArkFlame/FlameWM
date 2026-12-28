@@ -30,7 +30,8 @@ pub use cache::*;
 mod resolver;
 pub use resolver::*;
 
-/// Resolution urgency. Required jobs are never discarded by the service.
+/// Resolution urgency. Every accepted job completes with a result: a Low job
+/// pushed out of a full queue completes with `IconError::QueueDisplaced`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconPriority {
     High,
@@ -165,6 +166,7 @@ impl<R: IconResolve> IconService<R> {
             queue: Mutex::new(Queue {
                 high: VecDeque::new(),
                 low: VecDeque::new(),
+                displaced: VecDeque::new(),
                 pending: HashSet::new(),
                 capacity,
                 stopped: false,
@@ -406,7 +408,9 @@ impl<R: IconResolve> IconService<R> {
     }
 
     /// Attempts non-blocking submission. A full high-priority queue returns
-    /// ownership to caller; it is never silently dropped.
+    /// ownership to caller; it is never silently dropped. A High job that
+    /// displaces a queued Low job does not lose the Low job either: its
+    /// requesters receive `Err(IconError::QueueDisplaced)` as a normal result.
     pub fn submit(&self, job: IconJob) -> Result<IconSubmit, IconSubmitError> {
         let submitted = self
             .shared
@@ -472,6 +476,11 @@ impl<R: IconResolve> IconService<R> {
             .unwrap_or_else(PoisonError::into_inner)
             .pending
             .remove(&result.key);
+        // A displaced job never ran: its answer releases requesters but is not
+        // a resolution, so it is never cached (a later request runs for real).
+        if matches!(result.result, Err(IconError::QueueDisplaced)) {
+            return;
+        }
         let mut cache = self
             .result_cache
             .lock()
@@ -871,5 +880,82 @@ mod tests {
         );
         service.take_ready().expect("job completes after poison");
         assert!(service.cached(&key("poisoned-cache")).is_some());
+    }
+
+    /// Parks the `busy` job inside `resolve` until released, so the test can shape the queue.
+    struct GatedResolver {
+        started: Arc<Mutex<mpsc::Sender<()>>>,
+        gate: Arc<Mutex<Receiver<()>>>,
+    }
+
+    impl IconResolve for GatedResolver {
+        fn resolve(&mut self, key: &IconKey) -> Result<Rgba8Raster, IconError> {
+            if key.request == IconRequest::name("busy") {
+                let _ = self.started.lock().expect("started lock").send(());
+                let _ = self.gate.lock().expect("gate lock").recv();
+            }
+            Err(IconError::InvalidSize {
+                logical: 0,
+                physical: 0,
+            })
+        }
+    }
+
+    #[test]
+    fn displaced_low_job_answers_and_a_coalesced_high_receives_that_answer() {
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let started = Arc::new(Mutex::new(started_tx));
+        let gate = Arc::new(Mutex::new(gate_rx));
+        // Capacity 1: the High job arriving while the Low job waits displaces it.
+        let mut service = IconService::new(1, 1, move || GatedResolver {
+            started: Arc::clone(&started),
+            gate: Arc::clone(&gate),
+        });
+        let job = |name: &str, priority| IconJob {
+            key: key(name),
+            priority,
+        };
+        assert_eq!(
+            service.submit(job("busy", IconPriority::High)),
+            Ok(IconSubmit::Enqueued)
+        );
+        started_rx.recv().expect("the worker took the busy job");
+        assert_eq!(
+            service.submit(job("low", IconPriority::Low)),
+            Ok(IconSubmit::Enqueued)
+        );
+        assert_eq!(
+            service.submit(job("high", IconPriority::High)),
+            Ok(IconSubmit::Enqueued),
+            "the High job displaces the queued Low job"
+        );
+        assert_eq!(
+            service.submit(job("low", IconPriority::High)),
+            Ok(IconSubmit::Coalesced),
+            "a request for the displaced key coalesces onto its pending answer"
+        );
+        gate_tx.send(()).expect("release the busy job");
+
+        // Every accepted job answers exactly once: busy, the displaced Low, and High.
+        let mut displaced_answers = 0;
+        for _ in 0..3 {
+            let done = service.take_ready().expect("every accepted job answers");
+            if *done.key == key("low") {
+                assert!(matches!(done.result, Err(IconError::QueueDisplaced)));
+                displaced_answers += 1;
+            }
+        }
+        assert_eq!(displaced_answers, 1);
+        assert!(
+            service.cached(&key("low")).is_none(),
+            "a displaced answer is never cached"
+        );
+        assert_eq!(
+            service.submit(job("low", IconPriority::Low)),
+            Ok(IconSubmit::Enqueued),
+            "the answered key is no longer pending"
+        );
+        assert!(service.take_ready().is_some());
     }
 }

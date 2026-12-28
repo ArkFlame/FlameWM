@@ -7,12 +7,30 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use flamewm_integrations_linux::icon_service::ThemeRebuilder;
 use flamewm_integrations_linux::icons::{IconResolver, IconSize, Rgb8Raster};
+
+/// Worker-side end of the icon wake pipe. A wake byte is written only while no earlier one is
+/// unread (`armed` is set here and cleared by the reader), so a burst of replies costs one byte
+/// and the worker never waits on the pipe. The stream is nonblocking: when the pipe is full it
+/// still holds an unread wake byte, so the reader wakes either way.
+struct WakeWriter {
+    stream: UnixStream,
+    armed: Arc<AtomicBool>,
+}
+
+impl WakeWriter {
+    fn notify(&mut self) {
+        if self.armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.stream.write(&[1]);
+    }
+}
 
 /// Installs a rebuilt lookup index that the rebuild thread published, and notifies the resolver's
 /// generation-keyed caches. Only a newer snapshot is taken, so a result built before a theme change
@@ -21,7 +39,7 @@ fn apply_ready_index(
     resolver: &mut IconResolver,
     rebuilder: &ThemeRebuilder,
     epoch: &AtomicU64,
-    wake: &mut UnixStream,
+    wake: &mut WakeWriter,
 ) -> bool {
     let Some(next) = rebuilder.take() else {
         return false;
@@ -36,7 +54,7 @@ fn apply_ready_index(
     resolver.notify_theme_changed(generation);
     // Release pairs with the Acquire in `observe_index_change`. The wake tells the main thread.
     epoch.store(generation, Ordering::Release);
-    let _ = wake.write_all(&[1]);
+    wake.notify();
     true
 }
 
@@ -331,6 +349,9 @@ pub struct IconLoader {
     index_notifier: IndexNotifier,
     res_rx: Receiver<IconResult>,
     wake_reader: UnixStream,
+    /// Shared with the worker's [`WakeWriter`]: set while a wake byte is unread in the pipe.
+    /// [`Self::wake_drain`] clears it before reading.
+    wake_armed: Arc<AtomicBool>,
     /// Request-invalidation epoch, not the theme generation: bumped on a theme
     /// switch and when an index swap is observed, so in-flight replies go stale.
     generation: u64,
@@ -418,8 +439,15 @@ impl IconLoader {
         let index_notifier: IndexNotifier = Arc::new(Mutex::new(Some(req_tx.clone())));
         let hook_notifier = Arc::clone(&index_notifier);
         let (res_tx, res_rx) = sync_channel::<IconResult>(16);
-        let (wake_reader, mut wake_writer) = UnixStream::pair().ok()?;
+        let (wake_reader, wake_stream) = UnixStream::pair().ok()?;
         wake_reader.set_nonblocking(true).ok()?;
+        // Nonblocking as well: a worker parked on a full wake pipe would stall every icon reply.
+        wake_stream.set_nonblocking(true).ok()?;
+        let wake_armed = Arc::new(AtomicBool::new(false));
+        let mut wake_writer = WakeWriter {
+            stream: wake_stream,
+            armed: Arc::clone(&wake_armed),
+        };
         // Bumped by the worker on every index swap; the main thread observes it in `observe_index_change`.
         let index_epoch = Arc::new(AtomicU64::new(0));
         let worker_epoch = Arc::clone(&index_epoch);
@@ -504,7 +532,7 @@ impl IconLoader {
                         if res_tx.send(res).is_err() {
                             break;
                         }
-                        let _ = wake_writer.write_all(&[1]);
+                        wake_writer.notify();
                     }
                 });
             });
@@ -523,6 +551,7 @@ impl IconLoader {
             index_notifier,
             res_rx,
             wake_reader,
+            wake_armed,
             generation: 1,
             pending: PendingSet::default(),
             queue_full_drops: 0,
@@ -783,6 +812,9 @@ impl IconLoader {
     #[must_use]
     pub fn wake_drain(&self) -> bool {
         use std::io::Read;
+        // Clear the flag before reading: a wake written after this point sees it clear and
+        // writes a fresh byte, so no wake is lost.
+        self.wake_armed.store(false, Ordering::Release);
         // The reader is set nonblocking once in `spawn`; re-arming it per tick was one fcntl
         // syscall on every shell wake, including idle ticks with no icon traffic.
         // One read drains a whole burst of one-byte wake writes.
@@ -830,6 +862,7 @@ pub(crate) fn test_loader() -> (IconLoader, Receiver<WorkerMsg>) {
         index_notifier: Arc::new(Mutex::new(None)),
         res_rx,
         wake_reader,
+        wake_armed: Arc::new(AtomicBool::new(false)),
         generation: 1,
         pending: PendingSet::default(),
         queue_full_drops: 0,
@@ -860,6 +893,59 @@ mod tests {
             .and_then(std::path::Path::parent)
             .expect("workspace root")
             .to_path_buf()
+    }
+
+    #[test]
+    fn wake_writer_coalesces_a_burst_into_one_byte() {
+        use std::io::Read;
+        let (reader, writer) = UnixStream::pair().expect("wake pair");
+        reader.set_nonblocking(true).expect("nonblocking reader");
+        writer.set_nonblocking(true).expect("nonblocking writer");
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut wake = WakeWriter {
+            stream: writer,
+            armed: Arc::clone(&armed),
+        };
+        for _ in 0..1_000 {
+            wake.notify();
+        }
+        let mut buf = [0u8; 256];
+        assert_eq!((&reader).read(&mut buf).expect("one wake byte"), 1);
+        assert!(
+            (&reader).read(&mut buf).is_err(),
+            "the burst leaves exactly one byte"
+        );
+        // The reader clears the flag before draining, so the next reply writes again.
+        armed.store(false, Ordering::Release);
+        wake.notify();
+        assert_eq!((&reader).read(&mut buf).expect("next wake"), 1);
+    }
+
+    #[test]
+    fn full_wake_pipe_refuses_the_write_without_blocking() {
+        use std::io::Read;
+        let (reader, writer) = UnixStream::pair().expect("wake pair");
+        reader.set_nonblocking(true).expect("nonblocking reader");
+        writer.set_nonblocking(true).expect("nonblocking writer");
+        let mut wake = WakeWriter {
+            stream: writer,
+            armed: Arc::new(AtomicBool::new(false)),
+        };
+        // Clearing the flag before each notify forces a real write every time, until the pipe
+        // refuses one. The loop returning at all proves the worker side never blocks.
+        for _ in 0..100_000 {
+            wake.armed.store(false, Ordering::Release);
+            wake.notify();
+        }
+        let mut buf = [0u8; 4096];
+        let mut drained = 0usize;
+        loop {
+            match (&reader).read(&mut buf) {
+                Ok(count) if count > 0 => drained += count,
+                _ => break,
+            }
+        }
+        assert!(drained > 0, "the reader still sees the queued wake bytes");
     }
 
     #[test]
@@ -1206,6 +1292,7 @@ mod tests {
             index_notifier: Arc::new(Mutex::new(None)),
             res_rx,
             wake_reader,
+            wake_armed: Arc::new(AtomicBool::new(false)),
             generation: 1,
             pending: PendingSet::default(),
             queue_full_drops: 0,

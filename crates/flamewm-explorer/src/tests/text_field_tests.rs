@@ -76,3 +76,43 @@ fn shift_extension_cut_and_words() {
         ("he|", "", " big world")
     );
 }
+
+#[test]
+fn ctrl_backspace_and_ctrl_delete_remove_whole_words() {
+    let mut f = TextField::default();
+    f.set("hello big world".into());
+    f.backspace_word();
+    assert_eq!(f.text, "hello big ");
+    assert_eq!(f.caret, 10);
+    f.move_caret(6);
+    f.delete_word();
+    assert_eq!(f.text, "hello  ");
+    assert_eq!(f.caret, 6);
+}
+
+#[test]
+fn ctrl_word_edits_replace_a_selection_and_stop_at_the_ends() {
+    let mut f = TextField::default();
+    f.set("one two".into());
+    f.set_selected("one two".into(), (0, 3));
+    f.delete_word();
+    assert_eq!(f.text, " two");
+    assert_eq!(f.caret, 0);
+    f.move_caret(0);
+    f.backspace_word();
+    assert_eq!(f.text, " two");
+    f.move_caret(usize::MAX);
+    f.delete_word();
+    assert_eq!(f.text, " two");
+    assert_eq!(f.caret, 4);
+}
+
+#[test]
+fn bare_caret_selection_does_not_swallow_the_next_edit() {
+    let mut f = TextField::default();
+    f.set_selected("abc".into(), (2, 2));
+    f.backspace();
+    assert_eq!(f.text, "ac");
+    assert_eq!(f.caret, 1);
+    assert!(!f.has_selection());
+}

@@ -116,6 +116,10 @@ pub struct NetworkManagerProperties {
     /// Device `Interface` name (for example `wlan0`); snapshot-visible, so a
     /// change must reach `WifiDevice`, the AP rows and the snapshot header.
     pub interface: Option<String>,
+    /// Root `Connectivity` (`NMConnectivityState`); a captive portal is reported as 2.
+    pub connectivity: Option<u32>,
+    /// Root `ConnectivityCheckUri`: the probe URL that reaches a portal's login page.
+    pub connectivity_check_uri: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,13 +222,14 @@ enum PendingRequest {
     AddAndActivateSecure {
         attempt: u64,
     },
-    /// Read a saved profile before its psk is replaced. Holds the password in memory only.
+    /// Read a saved profile before its psk is replaced. Holds the password in memory only; the
+    /// guard wipes it on every exit (reply, expiry, teardown or a stale-attempt drop).
     SavedSettings {
         attempt: u64,
         profile: String,
         device: String,
         access_point: String,
-        secret: String,
+        secret: SecretGuard,
     },
     UpdateSavedProfile {
         attempt: u64,
@@ -371,6 +376,10 @@ pub struct NetworkManagerProvider {
     /// An access-point row changed while handling this reactor turn. `on_ready` publishes the
     /// list once at the end of the turn, instead of once per property reply of a scan burst.
     access_points_dirty: bool,
+    /// Root `Connectivity` of the current daemon instance; reset with the other daemon state.
+    connectivity: u32,
+    /// Root `ConnectivityCheckUri` of the current daemon instance; empty when none was reported.
+    connectivity_check_uri: String,
 }
 
 impl NetworkManagerProvider {
@@ -410,6 +419,8 @@ impl NetworkManagerProvider {
             scan_epoch: 0,
             ap_props_epoch: None,
             access_points_dirty: false,
+            connectivity: 0,
+            connectivity_check_uri: String::new(),
         };
         provider.snapshot_cache = provider.controller.snapshot();
         provider
@@ -488,6 +499,8 @@ impl NetworkManagerProvider {
         self.last_injected = None;
         self.ap_props_epoch = None;
         self.secret_agent_registration = None;
+        self.connectivity = 0;
+        self.connectivity_check_uri.clear();
     }
 
     #[must_use]

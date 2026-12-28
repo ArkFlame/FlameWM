@@ -295,7 +295,7 @@ fn realise(
 ) -> Result<(), ReplyError> {
     let crtcs = crate::blue_light::crtcs_for_root(conn, root)?;
     let single = match crtcs.as_slice() {
-        [crtc] => single_output(conn, *crtc)?,
+        [(crtc, _)] => single_output(conn, *crtc)?,
         _ => None,
     };
     let decision = scan_decision(crtcs.len(), single.as_ref(), scales);

@@ -78,6 +78,9 @@ impl Service {
             self.publish_system();
             return;
         }
+        // The stepped level the platform recorded, so the OSD moves with this press. Unchanged
+        // revisions return early, so a press at the end of the range costs nothing.
+        self.publish_system();
         // A call that could not be queued fell back to sysfs in turn; its final state is ready now.
         if self.backlight.borrow().take_completed() {
             self.publish_brightness();
@@ -174,20 +177,31 @@ impl Service {
         }
     }
 
-    /// Arms one calloop timer for the earliest `NetworkManager` request expiry. A lost reply sends no
-    /// bus or fd event, so without this the sweep waits for an unrelated wake. The timer is re-armed
-    /// only when its instant moves. Its callback clears the record before draining, so the drain never
-    /// leaves a stale token behind; the expired entry is cleared by that drain's sweep.
-    pub(super) fn arm_network_wake(&self, state: &State) {
-        let target = self.network.borrow().next_deadline(Instant::now());
-        let armed = self.network_wake.get();
+    /// Arms one calloop timer for the earliest deadline among `NetworkManager` request expiry, the
+    /// Bluetooth object-list expiry, the Bluetooth reconnect and the `UPower` request or reconnect. A
+    /// lost reply sends no bus or fd event, and an absent bus has no fd to wake on, so without this the
+    /// sweep waits for an unrelated wake. The timer is re-armed only when its instant moves. Its callback
+    /// clears the record before draining, so the drains never leave a stale token behind; each drain's
+    /// sweep clears its own expired entry, and the callback re-arms for whichever deadline is still pending.
+    pub(super) fn arm_expiry_wake(&self, state: &State) {
+        let now = Instant::now();
+        let target = [
+            self.network.borrow().next_deadline(now),
+            self.bluetooth.borrow().next_objects_deadline(),
+            self.bluetooth.borrow().next_reconnect_at(),
+            self.power.borrow().next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let armed = self.expiry_wake.get();
         if armed.map(|(at, _)| at) == target {
             return;
         }
         if let Some((_, token)) = armed {
             state.loop_handle.remove(token);
         }
-        self.network_wake.set(None);
+        self.expiry_wake.set(None);
         let Some(at) = target else {
             return;
         };
@@ -195,15 +209,19 @@ impl Service {
             .loop_handle
             .insert_source(Timer::from_deadline(at), |_, (), state| {
                 if let Some(service) = state.control.clone() {
-                    service.network_wake.set(None);
+                    service.expiry_wake.set(None);
                     service.drain_network();
+                    service.drain_bluetooth();
+                    service.drain_power_bus();
+                    // Re-arm for the deadline still pending, so this timer does not hide a later one.
+                    service.arm_expiry_wake(state);
                 }
                 TimeoutAction::Drop
             });
         match inserted {
-            Ok(token) => self.network_wake.set(Some((at, token))),
+            Ok(token) => self.expiry_wake.set(Some((at, token))),
             Err(error) => flamewm_api::diag_eprintln!(
-                "flamewm-wayland: NetworkManager expiry wake could not be armed: {error}"
+                "flamewm-wayland: request expiry wake could not be armed: {error}"
             ),
         }
     }
@@ -222,23 +240,57 @@ impl Service {
     }
 
     fn drain_power_read(&self, relist: bool) {
-        // The poll bumps the revision only when its snapshot changed, so an unchanged read skips the copy.
-        let revision = {
+        {
             let mut sysfs = self.power_sysfs.borrow_mut();
             if relist {
                 sysfs.invalidate_listing();
             }
             sysfs.poll(std::time::Instant::now());
-            sysfs.revision()
-        };
+        }
+        self.publish_power();
+    }
+
+    /// Dispatches `UPower` bus traffic (replies, `PropertiesChanged`, a lost reply's timeout, a due
+    /// reconnect), then publishes the merged battery when the content changed. Runs from the bus watch,
+    /// the expiry timer, and once at install.
+    pub(super) fn drain_power_bus(&self) {
+        {
+            let mut power = self.power.borrow_mut();
+            if let Err(error) = power.on_ready() {
+                flamewm_api::diag_eprintln!("flamewm-wayland: UPower dispatch failed: {error}");
+            }
+            power.tick(Instant::now());
+        }
+        self.publish_power();
+    }
+
+    /// Publishes the battery indicator: sysfs first, `UPower` when sysfs has no battery. This is the
+    /// merge the X11 runtime publishes. The key sums both monotonic revisions, so either source moves it.
+    fn publish_power(&self) {
+        let revision = self
+            .power_sysfs
+            .borrow()
+            .revision()
+            .wrapping_add(self.power.borrow().revision());
         if self.power_published_revision.get() == Some(revision) {
             return;
         }
-        let snapshot = self.power_sysfs.borrow().snapshot();
+        let snapshot = merge_power(
+            self.power_sysfs.borrow().snapshot(),
+            self.power.borrow().snapshot(),
+        );
         self.power_published_revision.set(Some(revision));
         if self.host.borrow_mut().system_mut().update_power(snapshot) {
             self.publish_system();
         }
+    }
+
+    /// Last lid state from `UPower`: `Some(true)` while the lid is shut, `None` until a read or signal
+    /// lands. Callers treat `None` as "not known to be closed". No Wayland policy reads it yet, so its
+    /// availability is the whole contract.
+    #[allow(dead_code, reason = "no Wayland reader for lid state yet")]
+    pub(super) fn lid_closed(&self) -> Option<bool> {
+        self.power.borrow().lid_closed()
     }
 
     /// Kernel `rfkill` uevent: re-reads the Bluetooth switch, then publishes the snapshot if the block
@@ -251,6 +303,13 @@ impl Service {
     /// Dispatches `BlueZ` replies and signals, then publishes the Bluetooth snapshot when it changed.
     /// Same drain order as the X11 runtime: reply consumption, then snapshot.
     pub(super) fn drain_bluetooth(&self) {
+        // A dropped bus is reconnected here once its backoff is due. The reconnect deadline wakes this
+        // path through `arm_expiry_wake`, so an absent bus costs no timer until its next attempt.
+        self.bluetooth.borrow_mut().retry_if_due(Instant::now());
+        // An overdue `GetManagedObjects` is expired and asked again here, as the X11 runtime's timer does.
+        // `on_ready` expires it too, but only clears it: without this re-request, the deadline is gone
+        // and the expiry timer is cancelled, so the object list stays stale until unrelated traffic.
+        self.bluetooth.borrow().expire_objects(Instant::now());
         // Revision is read after the dispatch so replies consumed here are reflected; an equal
         // revision to the last publish means `snapshot()` would return the same content.
         let revision = {

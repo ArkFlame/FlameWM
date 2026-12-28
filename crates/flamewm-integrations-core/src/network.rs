@@ -74,8 +74,63 @@ pub enum NetworkIntent {
     ConnectOpen {
         access_point_path: String,
     },
+    /// Join a network that does not broadcast its SSID. `ssid` holds validated raw bytes.
+    JoinHidden {
+        ssid: Vec<u8>,
+        secret: Option<String>,
+    },
     Disconnect,
     Scan,
+}
+
+/// Longest SSID in bytes that 802.11 allows.
+pub const MAX_SSID_BYTES: usize = 32;
+/// WPA-PSK passphrase bounds in bytes; a 64-digit hex key is the other accepted form.
+pub const MIN_PSK_PASSPHRASE_BYTES: usize = 8;
+pub const MAX_PSK_PASSPHRASE_BYTES: usize = 63;
+const PSK_HEX_KEY_BYTES: usize = 64;
+/// Longest captive-portal URL accepted from `NetworkManager`.
+pub const MAX_CAPTIVE_PORTAL_URL_BYTES: usize = 2048;
+
+/// Raw SSID bytes for a hidden network name: 1 to 32 bytes.
+pub fn hidden_ssid_bytes(ssid: &str) -> FlameResult<Vec<u8>> {
+    if ssid.is_empty() || ssid.len() > MAX_SSID_BYTES {
+        return Err(FlameError::new(
+            ErrorCode::InvalidArgument,
+            "hidden network name must be 1 to 32 bytes",
+        ));
+    }
+    Ok(ssid.as_bytes().to_vec())
+}
+
+/// Accepts a WPA-PSK passphrase of 8 to 63 bytes, or a 64-digit hexadecimal key.
+pub fn validate_wpa_psk(secret: &str) -> FlameResult<()> {
+    let len = secret.len();
+    let passphrase = (MIN_PSK_PASSPHRASE_BYTES..=MAX_PSK_PASSPHRASE_BYTES).contains(&len);
+    let hex_key = len == PSK_HEX_KEY_BYTES && secret.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if passphrase || hex_key {
+        Ok(())
+    } else {
+        Err(FlameError::new(
+            ErrorCode::InvalidArgument,
+            "Wi-Fi password must be 8 to 63 characters or a 64-digit hex key",
+        ))
+    }
+}
+
+/// The URL to open for a captive portal, or `None` when the value is not a safe `http`/`https`
+/// URL. Only printable ASCII without spaces passes, so no control byte or whitespace reaches a
+/// launcher. The URL is passed as one argument and never through a shell.
+#[must_use]
+pub fn captive_portal_open_url(uri: &str) -> Option<String> {
+    if uri.len() > MAX_CAPTIVE_PORTAL_URL_BYTES {
+        return None;
+    }
+    let rest = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))?;
+    let usable = !rest.is_empty() && uri.bytes().all(|byte| byte.is_ascii_graphic());
+    usable.then(|| uri.to_owned())
 }
 
 impl core::fmt::Debug for NetworkIntent {
@@ -108,6 +163,11 @@ impl core::fmt::Debug for NetworkIntent {
             Self::ConnectOpen { access_point_path } => f
                 .debug_struct("ConnectOpen")
                 .field("access_point_path", access_point_path)
+                .finish(),
+            Self::JoinHidden { ssid, secret } => f
+                .debug_struct("JoinHidden")
+                .field("ssid_len", &ssid.len())
+                .field("secret", &secret.as_ref().map(|_| "<redacted>"))
                 .finish(),
             Self::Disconnect => f.write_str("Disconnect"),
             Self::Scan => f.write_str("Scan"),
@@ -281,6 +341,16 @@ impl NetworkController {
                 "secure-new-network intent requires an unknown secured access point",
             ));
         }
+        // 802.1X needs an identity and certificate, not the single pass-phrase this prompt
+        // collects. Refusing here keeps the password box from opening for such a network.
+        if matches!(
+            ap.security,
+            NetworkSecurity::WpaEap | NetworkSecurity::Enterprise192
+        ) {
+            return Err(FlameError::unsupported(
+                "enterprise Wi-Fi (802.1X) is not supported",
+            ));
+        }
         Ok(NetworkIntent::RequestSecret {
             request_id: 0,
             access_point_path: access_point_path.to_owned(),
@@ -327,11 +397,18 @@ impl NetworkController {
         &mut self,
         request_id: u64,
         caller_generation: u64,
-        secret: String,
+        mut secret: String,
     ) -> FlameResult<NetworkIntent> {
-        self.validate_generation(caller_generation)?;
-        self.ensure_available()?;
-        self.validate_secret_request(request_id)?;
+        // A rejected submission never reaches its consumer, so the password is wiped here
+        // rather than freed as plain text when this function returns the error.
+        let checked = self
+            .validate_generation(caller_generation)
+            .and_then(|()| self.ensure_available())
+            .and_then(|()| self.validate_secret_request(request_id));
+        if let Err(error) = checked {
+            flamewm_api::system::wipe_secret_string(&mut secret);
+            return Err(error);
+        }
         self.pending_secret = None;
         Ok(NetworkIntent::SubmitSecret { request_id, secret })
     }
@@ -379,6 +456,33 @@ impl NetworkController {
         Ok(NetworkIntent::ConnectOpen {
             access_point_path: access_point_path.to_owned(),
         })
+    }
+
+    /// Validates a hidden-network join. The SSID and secret are checked before any intent exists;
+    /// a rejected secret is wiped here, as in [`Self::request_submit_secret`].
+    pub fn request_join_hidden(
+        &self,
+        ssid: &str,
+        mut secret: Option<String>,
+        caller_generation: u64,
+    ) -> FlameResult<NetworkIntent> {
+        let checked = self
+            .validate_generation(caller_generation)
+            .and_then(|()| self.ensure_available())
+            .and_then(|()| hidden_ssid_bytes(ssid))
+            .and_then(|bytes| {
+                let secret_ok = secret.as_deref().map_or(Ok(()), validate_wpa_psk);
+                secret_ok.map(|()| bytes)
+            });
+        match checked {
+            Ok(ssid) => Ok(NetworkIntent::JoinHidden { ssid, secret }),
+            Err(error) => {
+                if let Some(text) = secret.as_mut() {
+                    flamewm_api::system::wipe_secret_string(text);
+                }
+                Err(error)
+            }
+        }
     }
 
     pub fn request_disconnect(&self, caller_generation: u64) -> FlameResult<NetworkIntent> {
@@ -510,6 +614,58 @@ mod tests {
                 access_point_path: "/ap/secure".to_owned(),
                 authentication_retry: false,
             }
+        );
+    }
+
+    #[test]
+    fn enterprise_access_point_opens_no_password_prompt() {
+        for security in [NetworkSecurity::WpaEap, NetworkSecurity::Enterprise192] {
+            let mut controller = NetworkController::default();
+            controller.service_appeared();
+            let generation = controller.generation();
+            let _ = controller.inject_status(
+                NetworkStatus {
+                    visible_access_points: vec![AccessPoint {
+                        path: "/ap/enterprise".to_owned(),
+                        device_path: "/nm/dev/0".to_owned(),
+                        interface: "wlan0".to_owned(),
+                        ssid: "Corp".to_owned(),
+                        ssid_bytes: b"Corp".to_vec(),
+                        strength_percent: 70,
+                        secured: true,
+                        security,
+                        known: false,
+                        profile_path: String::new(),
+                    }],
+                    ..NetworkStatus::default()
+                },
+                generation,
+            );
+            let error = controller
+                .request_connect_wifi("/ap/enterprise", generation)
+                .expect_err("802.1X access point is refused");
+            assert_eq!(error.code, ErrorCode::Unsupported);
+            assert_eq!(error.message, "enterprise Wi-Fi (802.1X) is not supported");
+            assert_eq!(controller.snapshot().pending_secret, None);
+        }
+    }
+
+    #[test]
+    fn rejected_secret_submission_is_refused_without_consuming_state() {
+        let mut controller = NetworkController::default();
+        controller.service_appeared();
+        let generation = controller.generation();
+        // No agent request is open, so the submission must be refused and no intent returned.
+        assert!(
+            controller
+                .request_submit_secret(1, generation, "wrong-request".to_owned())
+                .is_err()
+        );
+        // A stale generation is refused before any state is touched.
+        assert!(
+            controller
+                .request_submit_secret(1, generation.wrapping_add(1), "stale".to_owned())
+                .is_err()
         );
     }
 
@@ -677,5 +833,102 @@ mod tests {
             controller.request_scan(),
             Ok(Some(NetworkIntent::Scan))
         ));
+    }
+
+    #[test]
+    fn hidden_ssid_accepts_one_to_thirty_two_bytes_only() {
+        assert!(hidden_ssid_bytes("").is_err());
+        assert_eq!(hidden_ssid_bytes("a").expect("one byte"), b"a".to_vec());
+        assert_eq!(hidden_ssid_bytes(&"x".repeat(32)).expect("32 bytes").len(), 32);
+        assert!(hidden_ssid_bytes(&"x".repeat(33)).is_err());
+        // Two-byte UTF-8 characters count by bytes: sixteen of them fill 32 bytes exactly.
+        assert!(hidden_ssid_bytes(&"é".repeat(16)).is_ok());
+        assert!(hidden_ssid_bytes(&"é".repeat(17)).is_err());
+    }
+
+    #[test]
+    fn wpa_psk_accepts_a_passphrase_or_a_hex_key_only() {
+        assert!(validate_wpa_psk("1234567").is_err());
+        assert!(validate_wpa_psk("12345678").is_ok());
+        assert!(validate_wpa_psk(&"p".repeat(63)).is_ok());
+        assert!(validate_wpa_psk(&"p".repeat(64)).is_err());
+        assert!(validate_wpa_psk(&"0123456789abcdef".repeat(4)).is_ok());
+        assert!(validate_wpa_psk(&"g".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn hidden_join_validates_generation_ssid_and_secret() {
+        let mut controller = NetworkController::default();
+        controller.service_appeared();
+        let generation = controller.generation();
+        assert_eq!(
+            controller.request_join_hidden("Office", None, generation),
+            Ok(NetworkIntent::JoinHidden {
+                ssid: b"Office".to_vec(),
+                secret: None,
+            })
+        );
+        let intent = controller
+            .request_join_hidden("Office", Some("correct horse".to_owned()), generation)
+            .expect("valid hidden join");
+        assert!(!format!("{intent:?}").contains("correct horse"));
+        assert!(controller.request_join_hidden("", None, generation).is_err());
+        assert!(
+            controller
+                .request_join_hidden("Office", Some("short".to_owned()), generation)
+                .is_err()
+        );
+        assert_eq!(
+            controller
+                .request_join_hidden("Office", None, generation.wrapping_add(1))
+                .expect_err("stale generation")
+                .code,
+            ErrorCode::StaleRevision
+        );
+        assert_eq!(
+            NetworkController::default()
+                .request_join_hidden("Office", None, 0)
+                .expect_err("offline")
+                .code,
+            ErrorCode::Unavailable
+        );
+    }
+
+    #[test]
+    fn captive_portal_url_is_http_or_https_without_whitespace() {
+        assert_eq!(
+            captive_portal_open_url("http://nmcheck.example/check?x=1"),
+            Some("http://nmcheck.example/check?x=1".to_owned())
+        );
+        assert!(captive_portal_open_url("https://login.example/").is_some());
+        assert!(captive_portal_open_url("ftp://files.example/").is_none());
+        assert!(captive_portal_open_url("http://").is_none());
+        assert!(captive_portal_open_url("").is_none());
+        assert!(captive_portal_open_url("http://a b.example/").is_none());
+        assert!(captive_portal_open_url("http://a.example/\n--flag").is_none());
+        let too_long = format!("http://{}", "a".repeat(MAX_CAPTIVE_PORTAL_URL_BYTES));
+        assert!(captive_portal_open_url(&too_long).is_none());
+    }
+
+    #[test]
+    fn snapshot_carries_the_captive_portal_marker() {
+        let mut controller = NetworkController::default();
+        controller.service_appeared();
+        let generation = controller.generation();
+        assert_eq!(controller.snapshot().captive_portal, None);
+        let _ = controller.inject_status(
+            NetworkStatus {
+                snapshot: NetworkSnapshot {
+                    captive_portal: Some("http://nmcheck.example/".to_owned()),
+                    ..NetworkSnapshot::default()
+                },
+                ..NetworkStatus::default()
+            },
+            generation,
+        );
+        assert_eq!(
+            controller.snapshot().captive_portal,
+            Some("http://nmcheck.example/".to_owned())
+        );
     }
 }

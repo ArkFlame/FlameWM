@@ -24,6 +24,8 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -35,13 +37,16 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{AtFlags, FileType, Mode, mkdirat, statat, unlinkat};
+use rustix::io::Errno;
+
 use crate::create::count_inputs;
 use crate::error::{ArchiveError, Result};
 use crate::extract::{remove_created_dest, selection_matches_nothing};
 use crate::progress::{CancelToken, MIN_INTERVAL, Progress, Summary};
 use crate::safe_path;
 use crate::visit::{Entry, Kind};
-use crate::writer::{PartialGuard, rename_no_replace, sync_and_rename, unique_partial_path};
+use crate::writer::{PartialGuard, rename_no_replace_at, sync_and_rename, unique_partial_path};
 
 const TOOL_NAMES: [&str; 2] = ["7zz", "7z"];
 /// First wait between two checks of a running child. Short, so a quick tool returns at once.
@@ -967,6 +972,8 @@ pub(crate) fn extract_with(
     let created = !dest.exists();
     safe_path::reject_symlinks(dest, Path::new(""))?;
     fs::create_dir_all(dest)?;
+    // Staging, moves and their rollback resolve names under this handle, not under the path.
+    let root = safe_path::open_dir(dest)?;
     // The external tool expands the whole archive into the stage, so zip and tar's free-space
     // rule applies up front here too: refuse before it fills the disk instead of after. A
     // listing that reported no sizes (`bytes == 0`) cannot be checked.
@@ -980,9 +987,23 @@ pub(crate) fn extract_with(
     // success, so no created stage is ever unguarded: a panic there cannot
     // orphan it in `dest`, and a panic unwinding through `stage_and_move`
     // (e.g. the progress sink in its move loop) is likewise covered.
-    let (stage, _stage_guard) = allocate_stage(dest, created)?;
+    let (stage, _stage_guard) = allocate_stage(&root, dest, created)?;
+    let stage_rel = stage
+        .strip_prefix(dest)
+        .map(Path::to_path_buf)
+        .map_err(|_| ArchiveError::UnsafePath(stage.clone()))?;
     let result = stage_and_move(
-        tool, archive, dest, &stage, &roots, &excluded, progress, cancel, sink,
+        tool,
+        archive,
+        dest,
+        &root,
+        &stage,
+        &stage_rel,
+        &roots,
+        &excluded,
+        progress,
+        cancel,
+        sink,
     );
     let _ = fs::remove_dir_all(&stage);
     match result {
@@ -1003,18 +1024,21 @@ pub(crate) fn extract_with(
 /// (with the sequence restarted at 0) can still collide with the first
 /// candidate, so regenerate on `AlreadyExists` a bounded number of times
 /// instead of failing the whole extract.
-fn allocate_stage(dest: &Path, created: bool) -> Result<(PathBuf, StageGuard)> {
+fn allocate_stage(root: &OwnedFd, dest: &Path, created: bool) -> Result<(PathBuf, StageGuard)> {
     for _attempt in 0..3 {
         let candidate = unique_partial_path(&dest.join("flamewm-7z-stage"));
-        match fs::create_dir(&candidate) {
+        let Some(name) = candidate.file_name() else {
+            break;
+        };
+        match mkdirat(root.as_fd(), name, Mode::from_raw_mode(0o777)) {
             Ok(()) => {
                 let guard = StageGuard(candidate.clone());
                 return Ok((candidate, guard));
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(Errno::EXIST) => {}
             Err(err) => {
                 remove_created_dest(dest, created);
-                return Err(err.into());
+                return Err(safe_path::errno(err));
             }
         }
     }
@@ -1047,7 +1071,9 @@ fn stage_and_move(
     tool: &Path,
     archive: &Path,
     dest: &Path,
+    root: &OwnedFd,
     stage: &Path,
+    stage_rel: &Path,
     roots: &[PathBuf],
     excluded: &[PathBuf],
     totals: Totals,
@@ -1114,18 +1140,16 @@ fn stage_and_move(
             }
             Err(err) => return Err(err.into()),
         };
-        let target = dest.join(&rel);
-        if fs::symlink_metadata(&target).is_ok() {
+        if target_taken(root, &rel)? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("{} already exists", target.display()),
+                format!("{} already exists", dest.join(&rel).display()),
             )
             .into());
         }
-        safe_path::reject_symlinks(dest, &rel)?;
-        // Precheck above proved `target` absent, so every recorded target below
+        // Precheck above proved the target absent, so every recorded target below
         // is this run's own output and safe to remove on rollback.
-        pairs.push((src, target, src_meta.is_dir()));
+        pairs.push((src, rel, src_meta.is_dir()));
     }
 
     let mut summary = Summary {
@@ -1139,32 +1163,27 @@ fn stage_and_move(
     let last_index = pairs.len().saturating_sub(1);
     let mut last_emit: Option<Instant> = None;
     let mut last_sent: Option<Progress> = None;
-    // Top-level items already moved into `dest` by this run, in move order. The
-    // precheck proved each destination absent, so a rollback only removes paths
-    // this call created; pre-existing destination data is never touched.
-    let mut moved: Vec<(PathBuf, bool)> = Vec::new();
+    // Every node this run moved into `dest`, parents before children, each with the identity it had
+    // in the private stage. A rollback removes a node only while it still has that identity, so
+    // anything another writer put into `dest`, including inside a moved directory, is left alone.
+    let mut moved: Vec<MovedNode> = Vec::new();
     // Directories this run created to hold nested targets; a rollback removes them again.
     let mut made: Vec<PathBuf> = Vec::new();
-    for (index, (src, target, is_dir)) in pairs.into_iter().enumerate() {
+    for (index, (src, rel, is_dir)) in pairs.into_iter().enumerate() {
         if cancel.is_cancelled() {
-            rollback_moved(&mut moved, &mut made);
+            rollback_moved(root, &mut moved, &mut made);
             return Err(ArchiveError::Cancelled);
         }
-        if let Some(parent) = target.parent()
-            && let Err(err) = create_dir_all_recorded(parent, &mut made)
-        {
-            rollback_moved(&mut moved, &mut made);
-            return Err(err.into());
-        }
-        if let Err(err) = rename_no_replace(&src, &target, is_dir) {
-            rollback_moved(&mut moved, &mut made);
-            return Err(err.into());
-        }
-        moved.push((target.clone(), is_dir));
-        if let Err(err) = tally(&target, &mut summary) {
-            rollback_moved(&mut moved, &mut made);
+        // The tree is read while `src` is still this run's private stage. The move carries these
+        // identities to `rel`, so a rollback can recognise exactly the nodes this move created.
+        let mut nodes: Vec<MovedNode> = Vec::new();
+        let moved_ok = record_tree(&src, &rel, &mut nodes, &mut summary)
+            .and_then(|()| move_item(root, stage_rel, &rel, is_dir, &mut made));
+        if let Err(err) = moved_ok {
+            rollback_moved(root, &mut moved, &mut made);
             return Err(err);
         }
+        moved.append(&mut nodes);
         let snapshot = Progress {
             bytes_done: summary.bytes,
             bytes_total: totals.bytes,
@@ -1199,36 +1218,91 @@ fn covering_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `create_dir_all` that records each directory it creates, shallowest first, so a rollback can
-/// remove exactly the directories this run made. Recording happens before the create, so a create
-/// that fails part-way still leaves its partial directories on the list.
-fn create_dir_all_recorded(dir: &Path, made: &mut Vec<PathBuf>) -> io::Result<()> {
-    let missing: Vec<PathBuf> = dir
-        .ancestors()
-        .take_while(|path| {
-            fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-        })
-        .map(Path::to_path_buf)
-        .collect();
-    made.extend(missing.into_iter().rev());
-    fs::create_dir_all(dir)
+/// Whether `rel` already names something under `root`, judged without following a symlink. A parent
+/// that does not exist yet means the name is free.
+fn target_taken(root: &OwnedFd, rel: &Path) -> Result<bool> {
+    let (parent_rel, name) = safe_path::split_leaf(rel)?;
+    let parent = match safe_path::open_dir_beneath(root.as_fd(), parent_rel, false) {
+        Ok(parent) => parent,
+        Err(ArchiveError::Io(err)) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    Ok(statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok())
 }
 
-/// Removes the destination items this run moved, newest first, then the directories it created to
-/// hold them, deepest first, restoring the destination to its pre-move state. `moved` holds only
-/// targets that the precheck proved absent and a rename actually created, so no pre-existing data
-/// can be deleted; each path is drained once, keeping the work bounded by the number of items. A
-/// created directory is removed only while empty, so a directory another process filled stays.
-fn rollback_moved(moved: &mut Vec<(PathBuf, bool)>, made: &mut Vec<PathBuf>) {
-    for (path, is_dir) in moved.drain(..).rev() {
-        let _ = if is_dir {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
+/// Moves the staged item `rel` (which lives at `stage_rel` under `root`) to `rel` under `root`.
+/// Missing parent directories are created first, and each one created is recorded in `made`.
+fn move_item(
+    root: &OwnedFd,
+    stage_rel: &Path,
+    rel: &Path,
+    is_dir: bool,
+    made: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let (parent_rel, name) = safe_path::split_leaf(rel)?;
+    let src_parent =
+        safe_path::open_dir_beneath(root.as_fd(), &stage_rel.join(parent_rel), false)?;
+    let dst_parent = safe_path::create_dir_beneath(root.as_fd(), parent_rel, made)?;
+    rename_no_replace_at(src_parent.as_fd(), name, dst_parent.as_fd(), name, is_dir)?;
+    Ok(())
+}
+
+/// One node a 7z move placed in the destination: its path relative to the destination, its kind,
+/// and the device and inode it was moved with. The identity is what separates this run's nodes
+/// from anything else.
+pub(crate) struct MovedNode {
+    pub(crate) path: PathBuf,
+    pub(crate) is_dir: bool,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+}
+
+/// Undoes the moves of a failed or cancelled extraction, newest node first. A node is removed only
+/// while it still has the device, inode and kind recorded when it was moved, so a file another
+/// writer created or replaced at the same path is never deleted. Directories are unlinked with
+/// `AT_REMOVEDIR`, which refuses a non-empty directory: a directory another writer filled keeps its
+/// contents, and a recorded directory keeps any file this run did not create. Last, the
+/// directories this run created to hold nested targets are removed the same way, deepest first.
+///
+/// Every lookup and unlink is made relative to `root`, the destination handle, so a path swapped
+/// in the destination cannot redirect a rollback outside it.
+pub(crate) fn rollback_moved(
+    root: &OwnedFd,
+    moved: &mut Vec<MovedNode>,
+    made: &mut Vec<PathBuf>,
+) {
+    // `moved` lists each parent before its children, so walking it backwards removes children first.
+    for node in moved.drain(..).rev() {
+        let Ok((parent_rel, name)) = safe_path::split_leaf(&node.path) else {
+            continue;
         };
+        let Ok(parent) = safe_path::open_dir_beneath(root.as_fd(), parent_rel, false) else {
+            continue;
+        };
+        let Ok(meta) = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        let is_dir = FileType::from_raw_mode(meta.st_mode) == FileType::Directory;
+        if is_dir != node.is_dir
+            || u64::from(meta.st_dev) != node.dev
+            || u64::from(meta.st_ino) != node.ino
+        {
+            continue;
+        }
+        let flags = if node.is_dir {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        let _ = unlinkat(&parent, name, flags);
     }
     for dir in made.drain(..).rev() {
-        let _ = fs::remove_dir(&dir);
+        let Ok((parent_rel, name)) = safe_path::split_leaf(&dir) else {
+            continue;
+        };
+        if let Ok(parent) = safe_path::open_dir_beneath(root.as_fd(), parent_rel, false) {
+            let _ = unlinkat(&parent, name, AtFlags::REMOVEDIR);
+        }
     }
 }
 
@@ -1261,13 +1335,34 @@ fn prune(dir: &Path, skipped: &mut usize) -> Result<()> {
     Ok(())
 }
 
-/// Adds the counts of a moved tree to `summary`.
-fn tally(path: &Path, summary: &mut Summary) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() {
+/// Records every node of the staged tree `src`, which is about to move to `target`, parents before
+/// children, and adds their counts to `summary`. Reading before the rename keeps the identities tied
+/// to this run: anything another writer adds under `target` later has an identity that is not in
+/// `nodes`. Memory grows with the number of nodes in the moved tree, which the listing cap bounds.
+pub(crate) fn record_tree(
+    src: &Path,
+    target: &Path,
+    nodes: &mut Vec<MovedNode>,
+    summary: &mut Summary,
+) -> Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    let is_dir = meta.is_dir();
+    nodes.push(MovedNode {
+        path: target.to_path_buf(),
+        is_dir,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    });
+    if is_dir {
         summary.dirs += 1;
-        for child in fs::read_dir(path)? {
-            tally(&child?.path(), summary)?;
+        for child in fs::read_dir(src)? {
+            let child = child?;
+            record_tree(
+                &child.path(),
+                &target.join(child.file_name()),
+                nodes,
+                summary,
+            )?;
         }
     } else {
         summary.files += 1;
@@ -1388,7 +1483,8 @@ fn create_with(
 #[cfg(test)]
 mod no_replace_tests {
     use crate::tests::Scratch;
-    use crate::writer::rename_no_replace;
+    use crate::writer::rename_no_replace_at;
+    use rustix::fs::CWD;
     use std::fs;
 
     #[test]
@@ -1400,13 +1496,15 @@ mod no_replace_tests {
         fs::write(&src, b"new").expect("src");
         fs::write(&target, b"old").expect("target");
 
-        let err = rename_no_replace(&src, &target, false).expect_err("must not replace");
+        let err = rename_no_replace_at(CWD, src.as_os_str(), CWD, target.as_os_str(), false)
+            .expect_err("must not replace");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&target).expect("target kept"), b"old");
         assert_eq!(fs::read(&src).expect("src kept"), b"new");
 
         let free = dir.join("free.txt");
-        rename_no_replace(&src, &free, false).expect("free slot");
+        rename_no_replace_at(CWD, src.as_os_str(), CWD, free.as_os_str(), false)
+            .expect("free slot");
         assert_eq!(fs::read(&free).expect("moved"), b"new");
         assert!(fs::symlink_metadata(&src).is_err());
     }

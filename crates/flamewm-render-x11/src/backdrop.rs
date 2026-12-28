@@ -1,5 +1,5 @@
 //! Snap-preview backdrop: root readback under the preview rect.
-//! No compositor, no XSHM. Pure conversion + one X11-backed capture helper.
+//! No compositor. Pure conversion + one X11-backed capture helper (XGetImage readback).
 //! Flow (caller-gated on target/rect change): capture under rect via
 //! XGetImage on the root, convert pixels with live server masks/byte order
 //! (never hardcoded RGB order), retain as preview background, then draw the

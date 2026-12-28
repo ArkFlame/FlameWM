@@ -12,9 +12,9 @@ use crate::quick_controls::QuickControlKind;
 use crate::{ContextMenuKind, ContextMenuState};
 
 /// Window in which the opener release that follows an outside-press dismissal is still the same
-/// click. Stamped at the press, so it must outlast a deliberate hold of the opener. A quick re-click
-/// is swallowed too; that is the accepted trade-off.
-pub const DISMISS_LATCH_TTL: Duration = Duration::from_secs(1);
+/// click. Stamped at the press, so it must outlast a tap or a short hold of the opener, but not a
+/// later deliberate click: a second click after this window opens the popup.
+pub const DISMISS_LATCH_TTL: Duration = Duration::from_millis(500);
 
 /// Tray volume source node; its release toggles the audio popup.
 pub const TRAY_VOLUME_ACTION: &str = "volume.open";

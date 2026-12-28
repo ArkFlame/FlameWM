@@ -35,6 +35,23 @@ pub(crate) fn source_facts_from(
         .collect()
 }
 
+/// The destination as the filesystem resolves it, for `ops::validate`. That check compares paths
+/// lexically, so a symlinked folder that is the source's own folder would otherwise miss the
+/// "already there" no-op and reach the clash prompt. A path that cannot be resolved (remote, gone)
+/// keeps its typed form; the worker's canonical guards decide those.
+pub(crate) fn validation_destination(directory: &Path) -> PathBuf {
+    std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf())
+}
+
+/// The pre-flight verdict for a transfer into `directory`: its access, its canonical form (so a symlinked alias
+/// of a source's own folder is the same folder) and the no-op and self-placement rules. It touches the
+/// filesystem, so it runs on the aux pool, never on the UI thread.
+pub(crate) fn resolve_verdict(kind: ops::Kind, sources: &[ops::Source], directory: &Path) -> Verdict {
+    let writable = crate::probe::metadata(directory)
+        .is_ok_and(|m| m.is_dir() && !m.permissions().readonly());
+    ops::validate(kind, sources, Some(&validation_destination(directory)), writable)
+}
+
 /// How many `sources` carry a name that `taken` reports as already present in the destination.
 /// A source without a file name never clashes.
 pub(crate) fn count_clashes(
@@ -74,34 +91,16 @@ impl ExplorerApp {
         if self.refuse_if_busy() {
             return;
         }
-        let writable = crate::probe::metadata(&directory)
-            .is_ok_and(|m| m.is_dir() && !m.permissions().readonly());
         let kind = if force_copy {
             ops::Kind::Copy
         } else {
             ops::Kind::Move
         };
-        let sources = match ops::validate(
-            kind,
-            &self.source_facts(&sources),
-            Some(&directory),
-            writable,
-        ) {
-            Verdict::Run(sources) => sources,
-            Verdict::NoOp => {
-                self.model.status = (if force_copy {
-                    "Drop cancelled (nothing to copy)"
-                } else {
-                    "Drop cancelled (nothing to move)"
-                })
-                .into();
-                return;
-            }
-            Verdict::Refuse(message) => {
-                self.model.status = message.into();
-                return;
-            }
-        };
+        self.validate_transfer(TransferIntent::Drop { force_copy }, kind, &sources, directory);
+    }
+
+    /// Confirms a validated folder drop with the same dialog as paste.
+    fn confirm_validated_drop(&mut self, sources: Vec<PathBuf>, directory: PathBuf, force_copy: bool) {
         let title = match (force_copy, sources.len()) {
             (true, 1) => "Copy file?",
             (true, _) => "Copy items?",
@@ -253,20 +252,7 @@ impl ExplorerApp {
             return;
         }
         let directory = self.model.tab().path().to_path_buf();
-        let writable = crate::probe::metadata(&directory)
-            .is_ok_and(|m| m.is_dir() && !m.permissions().readonly());
-        match ops::validate(
-            ops::Kind::Copy,
-            &self.source_facts(&sources),
-            Some(&directory),
-            writable,
-        ) {
-            Verdict::Run(sources) => {
-                self.send_transfer(sources, directory, false, Conflict::Duplicate);
-            }
-            Verdict::NoOp => {}
-            Verdict::Refuse(message) => self.model.status = message.into(),
-        }
+        self.validate_transfer(TransferIntent::Duplicate, ops::Kind::Copy, &sources, directory);
     }
 
     /// Replays the paste held in `deferred_transfer` once no operation runs and no dialog is open.
@@ -305,27 +291,79 @@ impl ExplorerApp {
             self.start_remote_copy(sources, directory);
             return;
         }
-        let writable = crate::probe::metadata(&directory)
-            .is_ok_and(|m| m.is_dir() && !m.permissions().readonly());
         let kind = if move_it {
             ops::Kind::Move
         } else {
             ops::Kind::Copy
         };
-        // Redundant transfers (move into its own folder, missing sources) are dropped without a popup.
-        let sources = match ops::validate(
-            kind,
-            &self.source_facts(&sources),
-            Some(&directory),
-            writable,
-        ) {
+        self.validate_transfer(TransferIntent::Paste { move_it }, kind, &sources, directory);
+    }
+
+    /// Runs the pre-flight for a paste, drop or duplicate. The verdict (access, canonical destination, no-op and
+    /// self-placement rules) is resolved on the aux pool, and `finish_validated` resumes the flow with it. Without
+    /// a wake channel (no event loop) the same work runs here.
+    pub(crate) fn validate_transfer(
+        &mut self,
+        intent: TransferIntent,
+        kind: ops::Kind,
+        sources: &[PathBuf],
+        directory: PathBuf,
+    ) {
+        let facts = self.source_facts(sources);
+        self.model.status = "Checking existing names…".into();
+        let (job_facts, job_dir) = (facts.clone(), directory.clone());
+        let queued = self.spawn_background(move || {
+            let verdict = resolve_verdict(kind, &job_facts, &job_dir);
+            WorkerResult::TransferValidated {
+                intent,
+                directory: job_dir,
+                verdict,
+            }
+        });
+        // No worker was started (no event loop, or the wake pipe refused a clone), and the job was dropped unrun.
+        if !queued {
+            let verdict = resolve_verdict(kind, &facts, &directory);
+            self.finish_validated(intent, directory, verdict);
+        }
+    }
+
+    /// Resumes a validated request with its verdict. A request that went stale while the check ran (another
+    /// operation or a dialog started) is dropped rather than shown over the newer state.
+    pub(crate) fn finish_validated(&mut self, intent: TransferIntent, directory: PathBuf, verdict: Verdict) {
+        if self.busy || self.dialog.is_some() {
+            self.model.status = "Transfer cancelled: another operation started first".into();
+            return;
+        }
+        if self.model.status == "Checking existing names…" {
+            self.model.status.clear();
+        }
+        let sources = match verdict {
             Verdict::Run(sources) => sources,
-            Verdict::NoOp => return,
+            Verdict::NoOp => {
+                if let TransferIntent::Drop { force_copy } = intent {
+                    self.model.status = (if force_copy {
+                        "Drop cancelled (nothing to copy)"
+                    } else {
+                        "Drop cancelled (nothing to move)"
+                    })
+                    .into();
+                }
+                return;
+            }
             Verdict::Refuse(message) => {
                 self.model.status = message.into();
                 return;
             }
         };
+        match intent {
+            TransferIntent::Paste { move_it } => self.count_and_plan(sources, directory, move_it),
+            TransferIntent::Drop { force_copy } => self.confirm_validated_drop(sources, directory, force_copy),
+            TransferIntent::Duplicate => self.send_transfer(sources, directory, false, Conflict::Duplicate),
+        }
+    }
+
+    /// Once a paste is known to run: its existing-name count, then the question or the copy.
+    fn count_and_plan(&mut self, sources: Vec<PathBuf>, directory: PathBuf, move_it: bool) {
         // Existing names need one answer for the whole batch; the default keeps both. A paste into
         // the folder on screen answers from its rows (hidden names still stat). Any other folder is
         // stat'ed on the aux pool and `transfer_checked` resumes with the count. The rows answer only
@@ -691,6 +729,45 @@ impl ExplorerApp {
         }
     }
 
+    /// Asks before an executable or AppImage runs. The prompt offers Run and Open with…; a double-click never runs it.
+    /// Returns false, changing nothing, when the file cannot run here (not an executable, or a no-exec
+    /// mount); the caller then opens it like any other file.
+    pub(crate) fn request_run(&mut self, path: &Path) -> bool {
+        let Some(identity) = flamewm_explorer::run_file::run_identity(path)
+            .filter(|_| flamewm_explorer::run_file::path_allows_exec(path))
+        else {
+            return false;
+        };
+        self.context = None;
+        self.context_on_entry = false;
+        let path = path.to_path_buf();
+        let location = parent_dir(std::slice::from_ref(&path));
+        self.confirm_items(
+            "Run this file?",
+            std::slice::from_ref(&path),
+            &location,
+            Pending::Run(path.clone(), identity),
+        );
+        // Cancel (slot 3) holds the focus: a stray Enter closes the prompt instead of running the file.
+        self.dialog_focus = 3;
+        true
+    }
+
+    /// Runs the file a Run prompt was shown for, unless the path now names a different file (replaced,
+    /// rewritten, or no longer executable) since the prompt: that run is refused, never silently redirected.
+    fn run_confirmed(&mut self, path: &Path, shown: flamewm_explorer::run_file::RunIdentity) {
+        if flamewm_explorer::run_file::run_identity(path) != Some(shown) {
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            self.model.status = format!("Run cancelled: {name} changed after the prompt");
+            return;
+        }
+        self.run_executable(path);
+    }
+
     /// The one reusable confirmation: title, item name (or "N items"), and the location shortened to `~`.
     pub(crate) fn confirm_items(
         &mut self,
@@ -732,6 +809,14 @@ impl ExplorerApp {
             // Closing Properties drops its `ScanOwner`, which cancels the folder-size walk.
             (Dialog::Properties { .. }, _) => {}
             (Dialog::Confirm { pending, .. }, "primary") => self.run_pending(pending),
+            // "Open with…" on the Run prompt: the file is not run; the chooser picks an app for it.
+            (
+                Dialog::Confirm {
+                    pending: Pending::Run(path, _),
+                    ..
+                },
+                "secondary",
+            ) => self.request_open_with(path),
             (Dialog::Confirm { .. }, _) => {}
             (
                 Dialog::HostKey {
@@ -812,17 +897,22 @@ impl ExplorerApp {
         }
         match pending {
             Pending::Delete(paths) => {
+                self.removal_paths.clone_from(&paths);
                 if self.tx.send(WorkerJob::Delete { paths }).is_ok() {
                     self.busy = true;
                     self.model.status = "Deleting…".into();
+                } else {
+                    self.removal_paths.clear();
                 }
             }
             Pending::Trash(paths) => {
                 let len = paths.len();
+                self.removal_paths.clone_from(&paths);
                 if self.tx.send(WorkerJob::Trash { paths }).is_ok() {
                     self.busy = true;
                     self.model.status = format!("Moving {len} item(s) to Trash…");
                 } else {
+                    self.removal_paths.clear();
                     self.model.status = "Trash worker unavailable".into();
                 }
             }
@@ -875,6 +965,7 @@ impl ExplorerApp {
                     self.send_remote(RemoteOp::Delete { urls }, "Deleting…");
                 }
             }
+            Pending::Run(path, shown) => self.run_confirmed(&path, shown),
         }
     }
 }
@@ -1027,5 +1118,36 @@ mod busy_guard_tests {
             "no job may be queued behind the running one"
         );
         assert_eq!(app.model.status, "File operation already in progress");
+    }
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::*;
+    use flamewm_explorer::ops::{self, Verdict};
+
+    #[test]
+    fn symlinked_alias_of_the_source_folder_is_already_there() {
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("flamewm-verdict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let alias = base.join("alias");
+        let other = base.join("other");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        std::fs::write(real.join("item"), b"x").unwrap();
+        let source = ops::Source { path: real.join("item"), exists: true, is_dir: false };
+
+        // Moving into the alias of its own folder changes nothing: no prompt, no move.
+        assert_eq!(resolve_verdict(ops::Kind::Move, std::slice::from_ref(&source), &alias), Verdict::NoOp);
+        // A different folder still runs the move.
+        assert_eq!(
+            resolve_verdict(ops::Kind::Move, std::slice::from_ref(&source), &other),
+            Verdict::Run(vec![real.join("item")])
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

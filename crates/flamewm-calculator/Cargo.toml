@@ -1,0 +1,12 @@
+[package]
+name = "flamewm-calculator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure expression evaluator for the FlameWM calculator: no UI, no I/O, no dependencies"
+publish = false
+
+[lints]
+workspace = true

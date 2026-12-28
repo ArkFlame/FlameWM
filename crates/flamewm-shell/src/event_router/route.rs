@@ -2,6 +2,7 @@ use super::overflow_keys::{
     menu_row_actions, overflow_activation_index, overflow_menu_closes_on, overflow_menu_step,
 };
 use super::*;
+use flamewm_integrations_linux::network_manager::MAX_WIFI_SECRET_BYTES;
 
 impl ShellLoop {
     /// Applies root presses seen by the quick-popup observer. A press outside every
@@ -76,6 +77,10 @@ impl ShellLoop {
             && (slot_of(action, "task.slot.").is_some()
                 || action.starts_with(flamewm_shell::tray_host::SLOT_ACTION_PREFIX))
         {
+            if let Some(slot) = slot_of(action, "task.slot.") {
+                let inside = event.action.inside;
+                self.route_task_tip_hover(runtime, event.surface, slot, inside, Instant::now());
+            }
             if !self.surfaces.is_media_open() && self.media_focus.is_some() {
                 self.media_focus = None;
             }
@@ -106,6 +111,7 @@ impl ShellLoop {
         // Presses are queued during the same reactor step, ahead of this release.
         self.drain_raw_press_observations(runtime);
         if event.action.phase == ActionPhase::Press {
+            self.dismiss_taskbar_tip(runtime);
             if let Some(slot) = slot_of(action, "task.slot.") {
                 self.capture_task_target_for_output(slot, &output);
             } else {
@@ -189,6 +195,13 @@ impl ShellLoop {
         if self.route_task_drag(&event, runtime, &output) {
             return Ok(());
         }
+        // Middle release on a task slot opens a new instance; it must not reach the
+        // non-primary drop below, which would discard it.
+        if release_inside && button == PointerButton::Middle {
+            if let Some(slot) = slot_of(action, "task.slot.") {
+                return self.middle_click_task_slot(runtime, slot);
+            }
+        }
         // ESC-V3: keyboard events carry button 0; gating them as
         // non-primary pointer releases drops every real Escape press
         // before the keyboard arms below. Exempt them here.
@@ -208,10 +221,19 @@ impl ShellLoop {
             if self.surfaces.is_bluetooth_open() {
                 return self.route_bluetooth_text(runtime, input);
             }
+            // Clipboard history search: printable text and Backspace. Escape and Return fall through.
+            if self.route_clipboard_text(runtime, input)? {
+                return Ok(());
+            }
             // Start with a query: the Start branch below clears it; the generic close must not run first.
             // In All Programs with no query, Escape returns to Categories instead of closing.
             let in_all_programs = self.start_open
                 && self.start_model.view == flamewm_shell_core::start_menu::StartView::AllPrograms;
+            // An open confirm strip takes Escape first: it drops the question and keeps Start open.
+            if input == "\u{1b}" && self.start_model.session_confirm().is_some() {
+                self.cancel_start_session_confirm(runtime)?;
+                return Ok(());
+            }
             // Escape returns from the flyout to the rail first; a second Escape closes Start.
             if input == "\u{1b}"
                 && self.start_open
@@ -266,7 +288,13 @@ impl ShellLoop {
                     value if !value.is_empty() => {
                         // The byte cap in `push_within_limit` keeps a huge paste or a held key
                         // from growing the buffer, and the per-event mask rebuild, without limit.
-                        let mut clean: String = value.chars().filter(|c| !c.is_control()).collect();
+                        // Every char is at least one byte, so taking `MAX_WIFI_SECRET_BYTES` chars
+                        // keeps everything the cap could accept while bounding this copy too.
+                        let mut clean: String = value
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(MAX_WIFI_SECRET_BYTES)
+                            .collect();
                         self.network_secret.push_within_limit(&clean);
                         flamewm_api::system::wipe_secret_string(&mut clean);
                     }
@@ -394,23 +422,33 @@ impl ShellLoop {
                         .max(0.01);
                     let viewport = (flyout.width / scale, flyout.height / scale);
                     let point = ((x - flyout.x) / scale, (y - flyout.y) / scale);
+                    // While the confirm strip is open the Power rows are hidden, so only its two
+                    // buttons can be under the pointer.
+                    let confirming = self.start_model.session_confirm().is_some();
                     let capabilities = self.shell.snapshot().session;
-                    let row = runtime.with_document(self.surfaces.start_flyout, |document| {
-                        Ok(crate::entry::app::SessionRow::ALL.into_iter().find(|row| {
-                            row.available(capabilities)
-                                && document.layout_box(row.node_id(), viewport).is_some_and(
-                                    |(x, y, w, h)| {
-                                        point.0 >= x
-                                            && point.0 < x + w
-                                            && point.1 >= y
-                                            && point.1 < y + h
-                                    },
-                                )
-                        }))
+                    let action = runtime.with_document(self.surfaces.start_flyout, |document| {
+                        let hit = |node: &str| {
+                            document.layout_box(node, viewport).is_some_and(|(x, y, w, h)| {
+                                point.0 >= x && point.0 < x + w && point.1 >= y && point.1 < y + h
+                            })
+                        };
+                        if confirming {
+                            return Ok([
+                                ("start-confirm-ok", "session.confirm"),
+                                ("start-confirm-cancel", "session.cancel"),
+                            ]
+                            .into_iter()
+                            .find(|button| hit(button.0))
+                            .map(|button| button.1));
+                        }
+                        Ok(crate::entry::app::SessionRow::ALL
+                            .into_iter()
+                            .find(|row| row.available(capabilities) && hit(row.node_id()))
+                            .map(|row| row.action_id()))
                     })?;
-                    if let Some(row) = row {
+                    if let Some(action) = action {
                         self.shell
-                            .dispatch_with_context(row.action_id(), interaction.clone());
+                            .dispatch_with_context(action, interaction.clone());
                         self.apply_controls(runtime)?;
                     }
                     return Ok(());
@@ -594,6 +632,14 @@ impl ShellLoop {
                     }
                 }
                 if key == "Return" || key == "KP_Enter" {
+                    // An open confirm strip takes Enter as its confirm button, like the lock
+                    // screen does while its password field is empty; typed text keeps Enter.
+                    if self.start_model.session_confirm().is_some()
+                        && self.start_query.trim().is_empty()
+                    {
+                        self.confirm_start_session(runtime)?;
+                        return Ok(());
+                    }
                     // A highlighted session row owns Enter ahead of the app slot: dispatch
                     // its action id exactly as a pointer release on the row does below.
                     if let Some(row) = self.start_session_keyboard_row() {
@@ -662,6 +708,22 @@ impl ShellLoop {
                 }
                 ActionPhase::Hover => self.route_launcher_leave(runtime)?,
                 ActionPhase::Motion => {}
+            }
+            return Ok(());
+        }
+
+        // Clipboard history: a row pastes its entry on release inside; "Clear all" arms on the first
+        // release and clears on the second. Presses are not acted on, so a press that starts outside and
+        // ends inside does nothing.
+        if let Some(slot) = slot_of(action, "clipboard.row.") {
+            if event.action.phase == ActionPhase::Release && event.action.inside {
+                self.click_clipboard_row(runtime, slot)?;
+            }
+            return Ok(());
+        }
+        if action == "clipboard.clear" {
+            if event.action.phase == ActionPhase::Release && event.action.inside {
+                self.click_clipboard_clear(runtime)?;
             }
             return Ok(());
         }
@@ -797,8 +859,9 @@ impl ShellLoop {
                 let started = Instant::now();
                 {
                     let _submit = shell_stage!("shell.workspace.action.submit");
-                    if let Some(request) = self.shell.control_request_for_action(action) {
-                        self.submit(request);
+                    match self.shell.control_request_for_action(action) {
+                        Some(request) => self.submit(request),
+                        None => self.note_ignored_workspace_click(action),
                     }
                 }
                 {
@@ -912,6 +975,17 @@ impl ShellLoop {
             return Ok(true);
         }
         if action.starts_with(flamewm_shell::tray_host::TRAY_MENU_ACTION_PREFIX) {
+            // A submenu or `Back` row changes the level on screen. It sends no event and the popup
+            // stays open, so the new level re-projects at the same anchor and output.
+            let level = self.context_menu.as_ref().and_then(|menu| {
+                flamewm_shell::tray_host::drill_tray_menu(&menu.kind, action)
+                    .map(|kind| (kind, menu.anchor, menu.output.clone()))
+            });
+            if let Some((kind, anchor, output)) = level {
+                self.shell.replace_tray_menu(kind, anchor, output);
+                self.apply_controls(runtime)?;
+                return Ok(true);
+            }
             let target = self
                 .context_menu
                 .as_ref()
@@ -921,6 +995,8 @@ impl ShellLoop {
                 self.shell.dispatch("context.menu.close");
                 return Ok(true);
             }
+            // A divider or disabled row takes the press and keeps the popup open.
+            return Ok(true);
         }
         if matches!(
             action,

@@ -13,7 +13,7 @@ use super::switcher_thumb_provider::{CaptureBudget, monotonic_ms};
 use super::switcher_thumb_x11::X11ThumbSource;
 use super::switcher_thumbs::{MAX_THUMBS, THUMB_MAX_H, THUMB_MAX_W, ThumbKey};
 use super::*;
-use flamewm_api::switcher::SwitcherThumb;
+use flamewm_api::switcher::{SwitcherThumb, in_switcher_scope};
 use flamewm_control_wire::{ControlSignal, SwitcherEntry};
 use flamewm_x11_desktop::shortcuts::{MOD_ALT, MOD_LOCK, MOD_NUM_LOCK};
 
@@ -96,14 +96,16 @@ pub(crate) fn switcher_order(
 
 /// Whether a managed normal window belongs in the Alt+Tab list. Minimized windows stay listed:
 /// revealing the desktop minimizes them and the next Alt+Tab must still reach every window.
+/// The workspace term is the shared `in_switcher_scope` rule, widened by `switcherAllWorkspaces`.
 pub(crate) fn switcher_window_eligible(
     kind: WindowKind,
     _minimized: bool,
     sticky: bool,
     workspace: usize,
     current: usize,
+    all_workspaces: bool,
 ) -> bool {
-    kind == WindowKind::Normal && (sticky || workspace == current)
+    kind == WindowKind::Normal && in_switcher_scope(all_workspaces, current, workspace, sticky)
 }
 
 /// Modifier bits that hold the switcher open. Alt is the default chord; `NumLock` and `CapsLock`
@@ -642,7 +644,8 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    /// Managed normal windows on this workspace (iconic ones included) in switcher order.
+    /// Managed normal windows in switcher order: on this workspace (iconic ones included) unless
+    /// `switcherAllWorkspaces` lists every workspace.
     fn switcher_candidates(&mut self) -> Result<Vec<Window>, ReplyError> {
         let clients = &self.clients;
         self.mru.prune(|window| clients.contains_key(&window));
@@ -654,6 +657,7 @@ impl<C: Connection> Wm<'_, C> {
             .filter_map(|frame| self.frame_to_client.get(frame).copied())
             .collect();
         let current = self.current_workspace;
+        let all_workspaces = crate::live_settings::switcher_all_workspaces();
         Ok(switcher_order(self.mru.order(), &stack, |client| {
             self.clients.get(&client).is_some_and(|state| {
                 switcher_window_eligible(
@@ -662,6 +666,7 @@ impl<C: Connection> Wm<'_, C> {
                     state.sticky,
                     state.workspace,
                     current,
+                    all_workspaces,
                 )
             })
         }))
@@ -1122,29 +1127,67 @@ mod tests {
             true,
             false,
             0,
-            0
+            0,
+            false
         ));
         assert!(switcher_window_eligible(
             WindowKind::Normal,
             false,
             false,
             1,
-            1
+            1,
+            false
         ));
         assert!(!switcher_window_eligible(
             WindowKind::Normal,
             false,
             false,
             0,
-            1
+            1,
+            false
         ));
         assert!(!switcher_window_eligible(
             WindowKind::Dock,
             false,
             true,
             0,
-            0
+            0,
+            false
         ));
+    }
+
+    // OBSERVABLE: `switcherAllWorkspaces` lists windows of other workspaces; a Dock is never listed.
+    // MUTATION: ignoring the flag, or dropping the Normal-kind check, fails here.
+    #[test]
+    fn all_workspaces_setting_lists_other_workspace_windows() {
+        assert!(!switcher_window_eligible(
+            WindowKind::Normal,
+            false,
+            false,
+            0,
+            1,
+            false
+        ));
+        assert!(switcher_window_eligible(
+            WindowKind::Normal,
+            false,
+            false,
+            0,
+            1,
+            true
+        ));
+        assert!(!switcher_window_eligible(
+            WindowKind::Dock,
+            false,
+            false,
+            0,
+            1,
+            true
+        ));
+    }
+
+    #[test]
+    fn after_desktop_row_minimizes_every_window_the_next_open_keeps_them() {
         // After the Desktop row minimizes every window, the next open keeps every window.
         let order = switcher_list(switcher_order(&[2, 1], &[1, 2], |_| true));
         assert_eq!(order, vec![2, 1, DESKTOP_ENTRY]);

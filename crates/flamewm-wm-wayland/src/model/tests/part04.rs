@@ -86,7 +86,7 @@ fn switcher_lists_minimised_and_other_workspace_windows_most_recent_first() {
     let mut model = model_with(&[1, 2, 3]);
     model.minimize(2);
     model.switch_workspace(1);
-    assert_eq!(model.switcher_order(), vec![3, 2, 1]);
+    assert_eq!(model.switcher_order_in_scope(true), vec![3, 2, 1]);
     assert!(model.is_hidden(1) && model.is_hidden(2) && model.is_hidden(3));
     assert_eq!(model.visible_top_first().len(), 0);
 }

@@ -1,12 +1,15 @@
 use super::*;
+use flamewm_api::session::PowerVerb;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Mutex;
 
 pub(super) const SESSION_SUPERVISOR_PID: &str = "FLAMEWM_SESSION_SUPERVISOR_PID";
 pub(super) const SESSION_LOGOUT_OWNER: &str = "FLAMEWM_SESSION_LOGOUT_OWNER";
 pub(super) const SESSION_LOGOUT_MARKER: &str = "FLAMEWM_SESSION_LOGOUT_MARKER";
 
 pub(super) static SESSION_LOGOUT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SESSION_POWER_REQUEST: Mutex<Option<PowerVerb>> = Mutex::new(None);
 
 #[must_use]
 pub fn session_logout_supported() -> bool {
@@ -26,9 +29,31 @@ pub fn hibernate_supported() -> bool {
         )
 }
 
+/// Asks the WM loop to start a logout. The loop first asks the application windows to close and
+/// may still cancel, so the wrapper's marker is written only by [`commit_session_logout`].
 pub fn request_session_logout() {
-    record_logout_marker(std::env::var_os(SESSION_LOGOUT_MARKER).as_deref());
     SESSION_LOGOUT_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Records the requested logout for the session wrapper, once the exit is committed.
+pub fn commit_session_logout() {
+    record_logout_marker(std::env::var_os(SESSION_LOGOUT_MARKER).as_deref());
+}
+
+/// Asks the WM loop to run a power transition (`reboot` or `poweroff`) after the windows close.
+/// The last request wins: a power request is a single pending action.
+pub fn request_session_power(verb: PowerVerb) {
+    *SESSION_POWER_REQUEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(verb);
+}
+
+/// Takes the pending power request, if any.
+pub fn take_session_power_request() -> Option<PowerVerb> {
+    SESSION_POWER_REQUEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 /// Record the requested logout for the session wrapper. Best effort: a missing or unwritable
@@ -161,5 +186,22 @@ mod session_logout_tests {
         record_logout_marker(Some(marker.as_os_str()));
         assert_eq!(std::fs::read(&target).unwrap(), b"keep\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod session_power_request_tests {
+    use flamewm_api::session::PowerVerb;
+
+    use super::{request_session_power, take_session_power_request};
+
+    #[test]
+    fn a_power_request_is_taken_once_and_the_last_one_wins() {
+        let _ = take_session_power_request();
+        assert_eq!(take_session_power_request(), None);
+        request_session_power(PowerVerb::Reboot);
+        request_session_power(PowerVerb::Poweroff);
+        assert_eq!(take_session_power_request(), Some(PowerVerb::Poweroff));
+        assert_eq!(take_session_power_request(), None);
     }
 }

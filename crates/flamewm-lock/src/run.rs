@@ -228,7 +228,6 @@ fn lock_on(
         last_pointer: None,
         pending_root_geometry: None,
         pending_display_snapshot: None,
-        pending_auth_success: false,
         live_typography_dirty: false,
         // The first frame painted a solid theme fill; the next turn replaces it with
         // the composed wallpaper through `sync_live_settings`.
@@ -243,6 +242,7 @@ fn lock_on(
         username: username.to_string(),
         outcome_tx,
         outcome_rx,
+        worker_slots: pam::WorkerSlots::new(pam::MAX_LIVE_WORKERS),
         unlocked: false,
     };
     lock.repaint(runtime);
@@ -445,8 +445,8 @@ struct LockLoop {
     /// Last grab/stacking safety-net pass; see [`HOUSEKEEPING`].
     last_housekeeping: Instant,
     last_pointer: Option<PointerState>,
+    /// A root size change read this turn. `tick` takes it and resolves it before the outcomes.
     pending_root_geometry: Option<(u32, u32)>,
-    pending_auth_success: bool,
     live_typography_dirty: bool,
     live_background_dirty: bool,
     caps_lock: bool,
@@ -465,6 +465,8 @@ struct LockLoop {
     /// Verdicts tagged with the attempt id they answer (see `LockState::attempt_is_current`).
     outcome_tx: Sender<(u64, Outcome)>,
     outcome_rx: Receiver<(u64, Outcome)>,
+    /// Bounds the PAM workers that may run at once; see `pam::WorkerSlots`.
+    worker_slots: std::sync::Arc<pam::WorkerSlots>,
     unlocked: bool,
 }
 
@@ -478,7 +480,7 @@ fn arm_minute_clock(handle: &ReactorHandle, flag: Rc<Cell<bool>>) -> calloop::Re
         .register_timer(minute_timer_delay(), move || {
             flag.set(true);
             if let Err(error) = arm_minute_clock(&next, Rc::clone(&flag)) {
-                eprintln!("flamewm-lock: re-arm minute clock: {error}");
+                flamewm_api::diag_eprintln!("flamewm-lock: re-arm minute clock: {error}");
             }
         })
         .map(|_| ())

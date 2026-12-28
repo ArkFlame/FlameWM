@@ -246,6 +246,92 @@ pub fn tile(layout: Layout, work_area: Rect, n: usize, gap: i32) -> Option<Vec<R
     }
 }
 
+/// Layout the tile-workspace action applies. A workspace floats until that action runs.
+pub const WORKSPACE_LAYOUT: Layout = Layout::MasterStack;
+
+/// Un-margined tiles for `n` windows under [`WORKSPACE_LAYOUT`] in `work`, in window order. The
+/// partition has no gap: a backend applies its window margin to each tile, as it does for a snapped
+/// placement, so the margin is never applied twice.
+#[must_use]
+pub fn workspace_tiles(work: Rect, n: usize) -> Vec<Rect> {
+    tile(WORKSPACE_LAYOUT, work, n, 0).unwrap_or_default()
+}
+
+/// Area two rectangles share, in pixels. Zero when they do not overlap.
+fn overlap_area(a: Rect, b: Rect) -> i64 {
+    let w = a.right().min(b.right()) - a.x.max(b.x);
+    let h = a.bottom().min(b.bottom()) - a.y.max(b.y);
+    if w <= 0 || h <= 0 {
+        0
+    } else {
+        i64::from(w) * i64::from(h)
+    }
+}
+
+/// The snap target whose canonical rect in `work` best matches `tile`, scored by intersection over
+/// union. The match is exact for a tile that is a snap rect, and a stack slot of half height lands
+/// on its quarter rather than the whole column. A computed tile is stored under the placement mode
+/// it sits closest to, so the shared snap state machine and the floating restore keep working.
+/// Ties keep the earlier target in the order: left, right, top, bottom half, then the quarters.
+#[must_use]
+pub fn nearest_snap_target(tile: Rect, work: Rect) -> crate::SnapTarget {
+    use crate::SnapTarget::{
+        BottomHalf, BottomLeftQuarter, BottomRightQuarter, LeftHalf, RightHalf, TopHalf,
+        TopLeftQuarter, TopRightQuarter,
+    };
+    let candidates = [
+        LeftHalf,
+        RightHalf,
+        TopHalf,
+        BottomHalf,
+        TopLeftQuarter,
+        TopRightQuarter,
+        BottomLeftQuarter,
+        BottomRightQuarter,
+    ];
+    let size = flamewm_api::Size::new(work.width, work.height);
+    let tile_area = i64::from(tile.width.max(0)) * i64::from(tile.height.max(0));
+    let mut best = LeftHalf;
+    let mut best_score = -1.0_f64;
+    for target in candidates {
+        let canonical = crate::snap_geometry(target, work, size);
+        let overlap = overlap_area(tile, canonical);
+        let canonical_area = i64::from(canonical.width) * i64::from(canonical.height);
+        let union = tile_area + canonical_area - overlap;
+        if union <= 0 {
+            continue;
+        }
+        // Equal rationals divide to the same float, so the tie rule above holds exactly.
+        let score = overlap as f64 / union as f64;
+        if score > best_score {
+            best = target;
+            best_score = score;
+        }
+    }
+    best
+}
+
+/// Maps `tile` from the work area `from` onto `to`, keeping its place relative to the area, so a
+/// tile laid out for one work area follows a reflow to another. Each edge maps on its own, so two
+/// tiles that share an edge still share it afterwards. An empty `from` or an invalid `to` returns
+/// the tile unchanged.
+#[must_use]
+pub fn rescale_tile(tile: Rect, from: Rect, to: Rect) -> Rect {
+    if !from.is_valid() || !to.is_valid() {
+        return tile;
+    }
+    let map = |value: i32, origin: i32, from_len: i32, to_origin: i32, to_len: i32| {
+        let offset = i64::from(value) - i64::from(origin);
+        let mapped = i64::from(to_origin) + offset * i64::from(to_len) / i64::from(from_len);
+        mapped as i32
+    };
+    let left = map(tile.x, from.x, from.width, to.x, to.width);
+    let top = map(tile.y, from.y, from.height, to.y, to.height);
+    let right = map(tile.right(), from.x, from.width, to.x, to.width);
+    let bottom = map(tile.bottom(), from.y, from.height, to.y, to.height);
+    Rect::new(left, top, right - left, bottom - top)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,5 +741,119 @@ mod tests {
             dwindle(area, 3, f32::NAN, 0),
             dwindle(area, 3, DEFAULT_DWINDLE_RATIO, 0)
         );
+    }
+
+    #[test]
+    fn workspace_tiles_partition_the_area_for_every_window_count() {
+        let area = Rect::new(-12, 30, 1281, 801);
+        for n in 1..=8 {
+            let tiles = workspace_tiles(area, n);
+            assert_eq!(tiles.len(), n, "n={n}");
+            assert_no_overlap(&tiles);
+            assert_fills_area(&tiles, area);
+        }
+        assert!(workspace_tiles(area, 0).is_empty());
+        assert!(workspace_tiles(Rect::new(0, 0, 0, 10), 3).is_empty());
+    }
+
+    #[test]
+    fn workspace_layout_is_a_master_on_the_left_and_a_stack_on_the_right() {
+        let area = Rect::new(0, 0, 800, 600);
+        assert_eq!(WORKSPACE_LAYOUT, Layout::MasterStack);
+        assert_eq!(
+            workspace_tiles(area, 3),
+            vec![
+                Rect::new(0, 0, 400, 600),
+                Rect::new(400, 0, 400, 300),
+                Rect::new(400, 300, 400, 300),
+            ]
+        );
+    }
+
+    #[test]
+    fn nearest_snap_target_maps_each_canonical_snap_rect_to_itself() {
+        use crate::SnapTarget::{
+            BottomHalf, BottomLeftQuarter, BottomRightQuarter, LeftHalf, RightHalf, TopHalf,
+            TopLeftQuarter, TopRightQuarter,
+        };
+        let work = Rect::new(3, 5, 1281, 801);
+        for target in [
+            LeftHalf,
+            RightHalf,
+            TopHalf,
+            BottomHalf,
+            TopLeftQuarter,
+            TopRightQuarter,
+            BottomLeftQuarter,
+            BottomRightQuarter,
+        ] {
+            let tile = crate::snap_geometry(
+                target,
+                work,
+                flamewm_api::Size::new(work.width, work.height),
+            );
+            assert_eq!(nearest_snap_target(tile, work), target, "{target:?}");
+        }
+    }
+
+    #[test]
+    fn nearest_snap_target_places_master_and_stack_quarters_on_their_snap_targets() {
+        use crate::SnapTarget::{BottomRightQuarter, LeftHalf, TopRightQuarter};
+        let area = Rect::new(0, 0, 800, 600);
+        let tiles = workspace_tiles(area, 3);
+        assert_eq!(nearest_snap_target(tiles[0], area), LeftHalf);
+        assert_eq!(nearest_snap_target(tiles[1], area), TopRightQuarter);
+        assert_eq!(nearest_snap_target(tiles[2], area), BottomRightQuarter);
+    }
+
+    #[test]
+    fn nearest_snap_target_of_a_third_row_is_the_right_half() {
+        // Middle third of the right column: the right half holds all of it (IoU 1/3), while each
+        // quarter holds only a third of it (IoU 1/4), so the half wins.
+        let area = Rect::new(0, 0, 800, 600);
+        let middle_third = Rect::new(400, 200, 400, 200);
+        assert_eq!(
+            nearest_snap_target(middle_third, area),
+            crate::SnapTarget::RightHalf
+        );
+    }
+
+    #[test]
+    fn rescale_tile_is_the_identity_on_the_same_area() {
+        let area = Rect::new(-40, 24, 333, 101);
+        let tile = Rect::new(-40, 24, 166, 101);
+        assert_eq!(rescale_tile(tile, area, area), tile);
+    }
+
+    #[test]
+    fn rescale_tile_follows_a_resized_and_moved_work_area() {
+        let tile = Rect::new(10, 20, 30, 40);
+        assert_eq!(
+            rescale_tile(tile, Rect::new(0, 0, 100, 100), Rect::new(0, 0, 200, 200)),
+            Rect::new(20, 40, 60, 80)
+        );
+        assert_eq!(
+            rescale_tile(tile, Rect::new(0, 0, 100, 100), Rect::new(50, 50, 100, 100)),
+            Rect::new(60, 70, 30, 40)
+        );
+        // An empty source area leaves the tile alone rather than dividing by zero.
+        assert_eq!(
+            rescale_tile(tile, Rect::new(0, 0, 0, 100), Rect::new(0, 0, 200, 200)),
+            tile
+        );
+    }
+
+    #[test]
+    fn rescale_tile_keeps_shared_edges_shared() {
+        let from = Rect::new(0, 0, 1000, 600);
+        let to = Rect::new(7, 3, 1333, 777);
+        let (a, b) = (
+            Rect::new(0, 0, 333, 600),
+            Rect::new(333, 0, 667, 600),
+        );
+        let (a, b) = (rescale_tile(a, from, to), rescale_tile(b, from, to));
+        assert_eq!(a.right(), b.x);
+        assert_eq!(a.x, to.x);
+        assert_eq!(b.right(), to.right());
     }
 }

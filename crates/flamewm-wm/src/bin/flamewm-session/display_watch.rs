@@ -31,7 +31,9 @@ pub(super) fn spawn() {
         .name("display-layout".to_owned())
         .spawn(run)
     {
-        eprintln!("{SESSION_LOG_PREFIX}: display layout watcher not started: {error}");
+        flamewm_api::diag_eprintln!(
+            "{SESSION_LOG_PREFIX}: display layout watcher not started: {error}"
+        );
     }
 }
 
@@ -39,7 +41,9 @@ fn run() {
     let (connection, screen_num) = match x11rb::connect(None) {
         Ok(pair) => pair,
         Err(error) => {
-            eprintln!("{SESSION_LOG_PREFIX}: display layout watcher has no X connection: {error}");
+            flamewm_api::diag_eprintln!(
+                "{SESSION_LOG_PREFIX}: display layout watcher has no X connection: {error}"
+            );
             return;
         }
     };
@@ -61,7 +65,7 @@ fn run() {
         .map_err(|error| error.to_string())
         .and_then(|cookie| cookie.check().map_err(|error| error.to_string()));
     if let Err(error) = selected {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "{SESSION_LOG_PREFIX}: display layout watcher cannot select RandR events: {error}"
         );
         return;
@@ -70,7 +74,9 @@ fn run() {
     let mut power = match PowerProvider::connect() {
         Ok(power) => Some(power),
         Err(error) => {
-            eprintln!("{SESSION_LOG_PREFIX}: display layout watcher has no lid source: {error}");
+            flamewm_api::diag_eprintln!(
+                "{SESSION_LOG_PREFIX}: display layout watcher has no lid source: {error}"
+            );
             None
         }
     };
@@ -218,7 +224,9 @@ fn query_display() -> DisplayQuery {
         }
         Ok(_) => DisplayQuery::default(),
         Err(error) => {
-            eprintln!("{SESSION_LOG_PREFIX}: display layout query failed: {error}");
+            flamewm_api::diag_eprintln!(
+                "{SESSION_LOG_PREFIX}: display layout query failed: {error}"
+            );
             DisplayQuery::default()
         }
     }
@@ -235,12 +243,14 @@ fn apply((query, lid): &(DisplayQuery, LidState)) {
     command.args(&arguments);
     match output_bounded(&mut command, PRE_WM_COMMAND_LIMIT) {
         Ok(output) if output.status.success() => {}
-        Ok(output) => eprintln!(
+        Ok(output) => flamewm_api::diag_eprintln!(
             "{SESSION_LOG_PREFIX}: display layout adaptation rejected: {}",
             output.status
         ),
         Err(error) => {
-            eprintln!("{SESSION_LOG_PREFIX}: display layout adaptation unavailable: {error}");
+            flamewm_api::diag_eprintln!(
+                "{SESSION_LOG_PREFIX}: display layout adaptation unavailable: {error}"
+            );
         }
     }
 }

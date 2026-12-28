@@ -14,7 +14,9 @@ pub(super) fn watch_control_signals(
     ]) {
         Ok(client) => Rc::new(client),
         Err(error) => {
-            eprintln!("flamewm-lock: live settings/display updates unavailable: {error}");
+            flamewm_api::diag_eprintln!(
+                "flamewm-lock: live settings/display updates unavailable: {error}"
+            );
             return;
         }
     };
@@ -37,7 +39,9 @@ pub(super) fn watch_control_signals(
                 }
             });
             if let Err(error) = &ready {
-                eprintln!("flamewm-lock: read settings/display update failed: {error}");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-lock: read settings/display update failed: {error}"
+                );
             }
             if ready.is_err() || !client.is_connected() {
                 // A dead connection stays readable, so keeping this registration would wake the
@@ -48,7 +52,9 @@ pub(super) fn watch_control_signals(
         },
     );
     if let Err(error) = result {
-        eprintln!("flamewm-lock: live settings/display watch unavailable: {error}");
+        flamewm_api::diag_eprintln!(
+            "flamewm-lock: live settings/display watch unavailable: {error}"
+        );
     }
 }
 

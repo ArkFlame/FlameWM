@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use flamewm_api::panels::PanelEdge;
 use flamewm_api::ports::ShortcutPort;
+use flamewm_api::safe_config::{ReadFailure, read_text};
 use flamewm_api::settings::{SettingValue, SettingsSnapshot, SettingsTransaction};
 use flamewm_api::shortcuts::KeyBinding;
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
@@ -42,6 +43,11 @@ pub struct SettingsService {
     /// The merged snapshot for the current generation. Rebuilt in `bump_generation`, the only place
     /// that follows a store or derived mutation, so `snapshot()` clones it instead of rebuilding.
     snapshot_cache: SettingsSnapshot,
+    /// Startup could not read the file (I/O error), so the store holds defaults rather than the
+    /// user's settings. Saves are refused until a read succeeds; see `ensure_writable`.
+    unreadable_at_load: bool,
+    /// Cleared by `disable_persistence` on the login screen: every save is refused before any write.
+    persistence_enabled: bool,
 }
 
 fn merged_snapshot(
@@ -62,6 +68,8 @@ impl SettingsService {
     pub fn new(path: PathBuf) -> Self {
         let writer = SettingsWriter::spawn(path.clone());
         let store = ConfigStore::default();
+        // Until the file is loaded the store holds defaults, so they are the base a save merges from.
+        writer.adopt_base(store.current());
         let derived = BTreeMap::new();
         let snapshot_cache = merged_snapshot(store.current(), &derived);
         Self {
@@ -71,6 +79,50 @@ impl SettingsService {
             derived,
             change_generation: 0,
             snapshot_cache,
+            unreadable_at_load: false,
+            persistence_enabled: true,
+        }
+    }
+
+    /// Refuses every save from now on. The login screen calls this so it never writes the signed-in
+    /// user's settings file. A refused save returns an error and leaves the live values unchanged.
+    pub fn disable_persistence(&mut self) {
+        self.persistence_enabled = false;
+    }
+
+    /// Records that the startup read failed with an I/O error. Saves are refused from now on until
+    /// the file reads again.
+    pub fn mark_unreadable(&mut self) {
+        self.unreadable_at_load = true;
+    }
+
+    /// Refuses a save while startup could not read the file, so defaults never replace the user's
+    /// settings. Each save reads the file again first: a readable file becomes the live settings, and
+    /// the save then builds on them. Called at the top of every mutator that persists, before any
+    /// candidate is cloned from the store.
+    fn ensure_writable(&mut self) -> FlameResult<()> {
+        if !self.unreadable_at_load {
+            return Ok(());
+        }
+        match read_text(&self.path) {
+            Err(ReadFailure::Io) => Err(FlameError::new(
+                ErrorCode::IoFailure,
+                "settings file could not be read; saving is refused until it can be read",
+            )),
+            Ok(text) => {
+                self.unreadable_at_load = false;
+                // The clamped reader startup uses, so the live settings match what the file holds.
+                // Unusable text is not adopted: the save path moves such bytes aside as before.
+                if let Ok((parsed, _)) = self.store.parse_snapshot_clamped(&text) {
+                    let _ = self.adopt_loaded(parsed);
+                }
+                Ok(())
+            }
+            // Missing or unusable bytes are not an I/O failure; the save path handles them.
+            Err(_) => {
+                self.unreadable_at_load = false;
+                Ok(())
+            }
         }
     }
 
@@ -149,11 +201,18 @@ impl SettingsService {
     }
 
     pub fn load_text(&mut self, text: &str) -> FlameResult<()> {
-        let mut parsed = self.store.parse_snapshot(text)?;
+        let parsed = self.store.parse_snapshot(text)?;
+        self.adopt_loaded(parsed)
+    }
+
+    /// Makes `parsed`, read from the file, the live settings and the base the next save merges from.
+    fn adopt_loaded(&mut self, mut parsed: ProductSettings) -> FlameResult<()> {
         if parsed.revision <= self.store.current().revision {
             parsed.revision = self.store.current().revision.saturating_add(1);
         }
         self.store.apply_snapshot(parsed)?;
+        // The store now reflects the file: the next save merges only the keys changed after this.
+        self.writer.adopt_base(self.store.current());
         self.bump_generation();
         Ok(())
     }
@@ -180,6 +239,7 @@ impl SettingsService {
             }
             return self.apply_derived(&transaction.changes);
         }
+        self.ensure_writable()?;
         if transaction.expected_revision != self.store.current().revision {
             return Err(FlameError::new(
                 ErrorCode::StaleRevision,
@@ -198,9 +258,12 @@ impl SettingsService {
             apply_change(&mut candidate, &change.key, change.value.as_ref())?;
         }
         candidate.validate()?;
+        let resets = transaction_resets(transaction, self.store.current());
         // Writing values that are already held changes nothing: keep the revision, the generation
-        // and the file, so no subscriber wakes for a same-value transaction.
+        // and the file, so no subscriber wakes for a same-value transaction. An explicit reset still
+        // marks its key, so the next save writes it over another process's value.
         if candidate == *self.store.current() {
+            self.writer.mark_dirty(resets);
             return Ok(self.snapshot());
         }
         candidate.revision = self.store.current().revision.saturating_add(1);
@@ -217,9 +280,9 @@ impl SettingsService {
         // Every other change is live now and debounced to disk; a background write failure is
         // reported by the next `flush`.
         let persisted = if changes_shortcuts {
-            self.persist_now(&candidate)
+            self.persist_now(&candidate, resets)
         } else {
-            self.schedule_persist(&candidate)
+            self.schedule_persist(&candidate, resets)
         };
         if let Err(error) = persisted {
             if changes_shortcuts {
@@ -238,18 +301,33 @@ impl SettingsService {
         Ok(self.snapshot())
     }
 
-    fn persist_now(&self, candidate: &ProductSettings) -> FlameResult<()> {
+    /// Writes `candidate` before returning. `resets` are the keys the change reset explicitly. Must run
+    /// before `candidate` is committed to the store: the keys whose stored value differs from the
+    /// current store are read from it.
+    fn persist_now(&self, candidate: &ProductSettings, resets: BTreeSet<String>) -> FlameResult<()> {
         self.check_path()?;
+        self.writer
+            .mark_dirty(dirty_keys(self.store.current(), candidate, resets));
         self.writer.write_now_snapshot(candidate.clone())
     }
 
-    fn schedule_persist(&self, candidate: &ProductSettings) -> FlameResult<()> {
+    /// Queues `candidate` for a debounced write; the same ordering rule as `persist_now` applies.
+    fn schedule_persist(
+        &self,
+        candidate: &ProductSettings,
+        resets: BTreeSet<String>,
+    ) -> FlameResult<()> {
         self.check_path()?;
+        self.writer
+            .mark_dirty(dirty_keys(self.store.current(), candidate, resets));
         self.writer.schedule_snapshot(candidate.clone());
         Ok(())
     }
 
     fn check_path(&self) -> FlameResult<()> {
+        if !self.persistence_enabled {
+            return Err(FlameError::unsupported("settings are not saved on the login screen"));
+        }
         if self.path.as_os_str().is_empty() {
             return Err(FlameError::new(
                 ErrorCode::InvalidArgument,
@@ -262,16 +340,23 @@ impl SettingsService {
     /// Persists hotkey overrides in one write. An empty binding unassigns an action and
     /// `None` removes its override to restore the default. The caller owns the shortcut grabs.
     pub fn persist_hotkeys(&mut self, changes: &[(&str, Option<&str>)]) -> FlameResult<()> {
+        self.ensure_writable()?;
         let mut candidate = self.store.current().clone();
         for &(action, binding) in changes {
             let value = binding.map(|text| SettingValue::Text(text.to_owned()));
             apply_change(&mut candidate, &format!("hotkey.{action}"), value.as_ref())?;
         }
+        let resets: BTreeSet<String> = changes
+            .iter()
+            .filter(|(_, binding)| binding.is_none())
+            .map(|(action, _)| format!("hotkey.{action}"))
+            .collect();
         if candidate.hotkeys == self.store.current().hotkeys {
+            self.writer.mark_dirty(resets);
             return Ok(());
         }
         candidate.revision = self.store.current().revision.saturating_add(1);
-        self.persist_now(&candidate)?;
+        self.persist_now(&candidate, resets)?;
         self.store.apply_snapshot(candidate)?;
         self.bump_generation();
         Ok(())
@@ -282,15 +367,22 @@ impl SettingsService {
     /// The write is debounced on the writer thread, so the compositor loop never waits on fsync; a
     /// failed write is reported by the next `flush`.
     pub fn persist_scale(&mut self, output: &str, scale: Option<u16>) -> FlameResult<()> {
+        self.ensure_writable()?;
         let mut candidate = self.store.current().clone();
         let value = scale.map(|scale| SettingValue::Integer(i64::from(scale)));
         apply_change(&mut candidate, &format!("scale.{output}"), value.as_ref())?;
+        let resets = if scale.is_none() {
+            BTreeSet::from([format!("scale.{output}")])
+        } else {
+            BTreeSet::new()
+        };
         if candidate.per_output_scale == self.store.current().per_output_scale {
+            self.writer.mark_dirty(resets);
             return Ok(());
         }
         // Scale is Displays-domain state: the settings revision stays put so
         // Settings clients holding it are not made stale by an unannounced bump.
-        self.schedule_persist(&candidate)?;
+        self.schedule_persist(&candidate, resets)?;
         self.store.adopt_scales(&candidate);
         self.bump_generation();
         Ok(())
@@ -299,13 +391,14 @@ impl SettingsService {
     /// Persists one panel edge for an output. Like `persist_scale`, the settings revision stays put
     /// because panel edge is Panels-domain state. An unchanged edge writes nothing.
     pub fn persist_panel_edge(&mut self, output: &str, edge: PanelEdge) -> FlameResult<()> {
+        self.ensure_writable()?;
         if self.store.current().panel_edges.get(output) == Some(&edge) {
             return Ok(());
         }
         let mut candidate = self.store.current().clone();
         candidate.panel_edges.insert(output.to_owned(), edge);
         // Debounced like `persist_scale`: the loop never waits on fsync for a panel drag.
-        self.schedule_persist(&candidate)?;
+        self.schedule_persist(&candidate, BTreeSet::new())?;
         self.store.adopt_panel_edges(&candidate);
         self.bump_generation();
         Ok(())
@@ -321,6 +414,7 @@ impl SettingsService {
     /// slot 0's settings are copied to the live primary connector key and kept for the nested
     /// backend. Scales and panel edges are committed together.
     pub fn migrate_wayland_output_slots(&mut self, primary_key: Option<&str>) -> FlameResult<()> {
+        self.ensure_writable()?;
         let mut candidate = self.store.current().clone();
         archive_slot_keys(&mut candidate.per_output_scale);
         archive_slot_keys(&mut candidate.panel_edges);
@@ -333,7 +427,7 @@ impl SettingsService {
         {
             return Ok(());
         }
-        self.persist_now(&candidate)?;
+        self.persist_now(&candidate, BTreeSet::new())?;
         self.store.adopt_scales(&candidate);
         self.store.adopt_panel_edges(&candidate);
         self.bump_generation();
@@ -538,6 +632,80 @@ fn reset_section(settings: &mut ProductSettings, section: &str) -> FlameResult<(
         }
     }
     Ok(())
+}
+
+/// File keys a transaction resets explicitly: each change with no value, and every key the reset
+/// section covers in `current`.
+fn transaction_resets(transaction: &SettingsTransaction, current: &ProductSettings) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = transaction
+        .changes
+        .iter()
+        .filter(|change| change.value.is_none())
+        .map(|change| change.key.clone())
+        .collect();
+    if let Some(section) = transaction.reset_section.as_deref() {
+        keys.extend(section_keys(current, section));
+    }
+    keys
+}
+
+/// File keys that `reset_section` clears for `section`, matching its section names.
+fn section_keys(settings: &ProductSettings, section: &str) -> Vec<String> {
+    let section = section.to_ascii_lowercase();
+    match section.as_str() {
+        "displays" => settings
+            .per_output_scale
+            .keys()
+            .map(|output| format!("scale.{output}"))
+            .collect(),
+        "hotkeys" => settings
+            .hotkeys
+            .keys()
+            .map(|action| format!("hotkey.{action}"))
+            .collect(),
+        _ => STABLE_SETTINGS
+            .iter()
+            .filter(|row| row.section == section)
+            .map(|row| row.key.to_owned())
+            .collect(),
+    }
+}
+
+/// Keys a save must write over the file's value: the explicit `resets`, plus every key whose stored
+/// value differs between `before` and `after`.
+fn dirty_keys(
+    before: &ProductSettings,
+    after: &ProductSettings,
+    mut resets: BTreeSet<String>,
+) -> BTreeSet<String> {
+    for row in STABLE_SETTINGS.iter() {
+        if (row.get)(before) != (row.get)(after) {
+            resets.insert(row.key.to_owned());
+        }
+    }
+    push_changed_keys(&mut resets, "scale.", &before.per_output_scale, &after.per_output_scale);
+    push_changed_keys(&mut resets, "hotkey.", &before.hotkeys, &after.hotkeys);
+    push_changed_keys(&mut resets, "panel.edge.", &before.panel_edges, &after.panel_edges);
+    resets
+}
+
+/// Adds `prefix` + name for every entry of `before` or `after` whose value differs.
+fn push_changed_keys<V: PartialEq>(
+    keys: &mut BTreeSet<String>,
+    prefix: &str,
+    before: &BTreeMap<String, V>,
+    after: &BTreeMap<String, V>,
+) {
+    for (name, value) in before {
+        if after.get(name) != Some(value) {
+            keys.insert(format!("{prefix}{name}"));
+        }
+    }
+    for name in after.keys() {
+        if !before.contains_key(name) {
+            keys.insert(format!("{prefix}{name}"));
+        }
+    }
 }
 
 fn shortcut_bindings(settings: &ProductSettings) -> FlameResult<BTreeMap<String, KeyBinding>> {
@@ -1163,6 +1331,48 @@ mod debounce_and_effect_tests {
         let persisted = std::fs::read_to_string(&path).expect("flushed file");
         assert_eq!(persisted, ConfigStore::serialize(service.current()));
         std::fs::remove_file(path).expect("remove test settings");
+    }
+
+    #[test]
+    fn saves_wait_while_the_file_cannot_be_read_and_resume_once_it_reads() {
+        // A parent that is a regular file makes every open of `path` fail with an I/O error
+        // (ENOTDIR): not "missing", and not unusable bytes, so the gate must refuse the save.
+        let root =
+            std::env::temp_dir().join(format!("flamewm-settings-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("gate root");
+        let parent = root.join("config");
+        std::fs::write(&parent, "not a directory").expect("blocking file");
+        let path = parent.join("settings");
+
+        let mut service = SettingsService::new(path.clone());
+        service.mark_unreadable();
+        let mut port = AcceptingShortcutPort;
+        let before = service.current().revision;
+        let transaction = slider(&service, "glassOpacityPercent", 42);
+        let error = service
+            .apply(&mut port, &transaction)
+            .expect_err("a save must wait while the file cannot be read");
+        assert_eq!(error.code, ErrorCode::IoFailure);
+        assert_eq!(service.current().revision, before, "nothing was committed");
+
+        // The file reads again: its settings are adopted first, so a change built from the defaults
+        // is reported stale instead of overwriting the user's file.
+        std::fs::remove_file(&parent).expect("unblock");
+        std::fs::create_dir_all(&parent).expect("config dir");
+        std::fs::write(&path, "revision=7\n").expect("user settings");
+        let error = service
+            .apply(&mut port, &transaction)
+            .expect_err("the change was built from the defaults");
+        assert_eq!(error.code, ErrorCode::StaleRevision);
+        assert_eq!(service.current().revision, 7, "the file's revision is adopted");
+
+        let fresh = slider(&service, "glassOpacityPercent", 42);
+        service.apply(&mut port, &fresh).expect("save on top of the file");
+        service.flush().expect("flush");
+        let saved = std::fs::read_to_string(&path).expect("saved file");
+        assert!(saved.starts_with("revision=8\n"), "saved: {saved}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

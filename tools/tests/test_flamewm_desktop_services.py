@@ -28,9 +28,9 @@ integration = load(HOOK, 'integration')
 
 class Services(unittest.TestCase):
     def setUp(self):
-        # dex owns autostart only in the Wayland session; X11 is covered by test_x11_autostart_is_not_dex.
+        # The flamewm-session autostart runner owns autostart only in the Wayland session; X11 is covered by test_x11_autostart_is_not_runner.
         self.env = {'XDG_CURRENT_DESKTOP': 'FlameWM', 'PATH': '/usr/bin', 'FLAMEWM_WAYLAND_SESSION': '1'}
-        self.find = lambda program: f'/test/bin/{program}' if program in ('dex', 'lxqt-policykit-agent', 'xfce4-notifyd') else None
+        self.find = lambda program: f'/test/bin/{program}' if program in ('flamewm-session', 'lxqt-policykit-agent', 'xfce4-notifyd') else None
         self.choose = lambda **kwargs: services.choose_programs(
             self.env, find=self.find, process_active=lambda names: False,
             notifier_available=lambda: False, notifier_owned=lambda: False, **kwargs)
@@ -45,17 +45,31 @@ class Services(unittest.TestCase):
 
     def test_no_shell_or_global_kde_impersonation(self):
         selected = self.choose()
-        self.assertEqual(selected['autostart'], ['/test/bin/dex', '--autostart', '--environment', 'FlameWM'])
+        self.assertEqual(selected['autostart'], ['/test/bin/flamewm-session', '--run-autostart'])
         self.assertEqual(selected['polkit'], ['/test/bin/lxqt-policykit-agent'])
         self.assertEqual(selected['notifications'], ['/test/bin/xfce4-notifyd'])
         self.assertEqual(self.env['XDG_CURRENT_DESKTOP'], 'FlameWM')
 
-    def test_x11_autostart_is_not_dex(self):
+    def test_x11_autostart_is_not_runner(self):
         self.env.pop('FLAMEWM_WAYLAND_SESSION')
         self.assertIsNone(services.choose_autostart(self.env, self.find))
         self.assertIsNone(self.choose()['autostart'])
         self.env['FLAMEWM_WAYLAND_SESSION'] = '1'
-        self.assertEqual(self.choose()['autostart'], ['/test/bin/dex', '--autostart', '--environment', 'FlameWM'])
+        self.assertEqual(self.choose()['autostart'], ['/test/bin/flamewm-session', '--run-autostart'])
+
+    def test_wayland_autostart_never_starts_dex(self):
+        find = lambda program: '/test/bin/dex' if program == 'dex' else None
+        self.assertIsNone(services.choose_autostart(self.env, find))
+
+    def test_session_binary_override_selects_the_runner(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runner = Path(folder) / 'flamewm-session'
+            runner.write_text('#!/bin/sh\n')
+            runner.chmod(0o755)
+            env = dict(self.env, FLAMEWM_SESSION_BINARY=str(runner))
+            self.assertEqual(services.choose_autostart(env, lambda program: None), [str(runner), '--run-autostart'])
+            env['FLAMEWM_SESSION_BINARY'] = str(Path(folder) / 'missing')
+            self.assertIsNone(services.choose_autostart(env, lambda program: None))
 
     def test_uses_existing_polkit_agent(self):
         plan = services.choose_programs(self.env, self.find, lambda names: 'lxqt-policykit-agent' in names, lambda: False, lambda: False)
@@ -117,6 +131,7 @@ class Services(unittest.TestCase):
             with mock.patch.object(services, 'wait_for_wm', return_value=True), \
                  mock.patch.object(services, 'session_lock', return_value=file_descriptor), \
                  mock.patch.object(services, 'flamewm_autostart_environment', side_effect=lambda v: v), \
+                 mock.patch.object(services, 'choose_polkit', return_value=None), \
                  mock.patch.object(services, 'choose_autostart', return_value=first), \
                  mock.patch.object(services, 'choose_programs', return_value=second), \
                  mock.patch.object(services, 'launch_program', side_effect=spawn):

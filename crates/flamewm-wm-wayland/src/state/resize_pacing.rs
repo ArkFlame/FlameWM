@@ -29,6 +29,10 @@ pub(super) const PIXEL_PAINT_MAX_MHZ: i32 = 360_000;
 /// Lowest refresh the pacing will trust, in mHz. Anything below falls back to 60 Hz.
 const MIN_PAINT_MHZ: i32 = 30_000;
 
+/// Outputs whose flip grid is kept. A session has a handful of panels; the cap only bounds the
+/// handles kept alive by unplugged outputs.
+const MAX_TRACKED_OUTPUTS: usize = 8;
+
 /// Scene repaint ceiling derived from the output refresh, in mHz.
 ///
 /// `None` (no mode known yet) and out-of-range values fall back to 60 Hz. A 60 Hz output gets 60,
@@ -52,6 +56,49 @@ pub(super) fn scene_paint_ceiling_mhz(refresh_mhz: Option<i32>, pixel_fast: bool
 pub(super) fn frame_period(refresh_mhz: i32) -> Duration {
     let mhz = if refresh_mhz > 0 { refresh_mhz } else { 60_000 };
     Duration::from_nanos(1_000_000_000_000 / u64::try_from(mhz).unwrap_or(60_000))
+}
+
+/// Spacing of paced repaints on one output: its own refresh, clamped to the scene or pixel ceiling.
+/// The refresh is the output the repaint is drawn on, so a second panel keeps its own rate.
+pub(super) fn paced_period(refresh_mhz: Option<i32>, pixel_fast: bool) -> Duration {
+    frame_period(scene_paint_ceiling_mhz(refresh_mhz, pixel_fast))
+}
+
+/// Last completed flip of each output, keyed by output. Every paced repaint is anchored on the grid
+/// of the output it lands on, so a flip on one panel never moves another panel's grid. Lookup is a
+/// linear scan: a session has a handful of outputs.
+#[derive(Debug, Clone)]
+pub(super) struct OutputGrids<K> {
+    flips: Vec<(K, Instant)>,
+}
+
+impl<K> Default for OutputGrids<K> {
+    fn default() -> Self {
+        Self { flips: Vec::new() }
+    }
+}
+
+impl<K: PartialEq + Clone> OutputGrids<K> {
+    /// Records the latest completed flip of `output`, replacing that output's entry only.
+    pub(super) fn note_flip(&mut self, output: &K, at: Instant) {
+        if let Some(entry) = self.flips.iter_mut().find(|(key, _)| key == output) {
+            entry.1 = at;
+            return;
+        }
+        if self.flips.len() == MAX_TRACKED_OUTPUTS {
+            self.flips.remove(0);
+        }
+        self.flips.push((output.clone(), at));
+    }
+
+    /// Last completed flip of `output`, or `None` before its first flip.
+    #[must_use]
+    pub(super) fn anchor(&self, output: &K) -> Option<Instant> {
+        self.flips
+            .iter()
+            .find(|(key, _)| key == output)
+            .map(|(_, at)| *at)
+    }
 }
 
 /// Moves `due` onto the vblank grid: the first `anchor + k * period` at or after `due`.
@@ -96,9 +143,6 @@ pub(super) struct ResizePaintGate<T: Copy> {
     interval: Duration,
     last_paint: Option<Instant>,
     trailing: Option<(Instant, T)>,
-    /// Latest completed output flip, from the output frame clock. Survives `clear`: it describes
-    /// the panel, not the drag. `None` until the first flip is reported.
-    output_flip: Option<Instant>,
 }
 
 impl<T: Copy> Default for ResizePaintGate<T> {
@@ -107,7 +151,6 @@ impl<T: Copy> Default for ResizePaintGate<T> {
             interval: RESIZE_PAINT_INTERVAL,
             last_paint: None,
             trailing: None,
-            output_flip: None,
         }
     }
 }
@@ -166,36 +209,17 @@ impl<T: Copy> ResizePaintGate<T> {
         self.last_paint = None;
     }
 
-    /// Records a completed output flip. Every later vblank grid is anchored on it, so paced
-    /// repaints land on the panel's own frame clock instead of a free-running timer phase.
-    pub(super) fn note_output_flip(&mut self, at: Instant) {
-        self.output_flip = Some(at);
-    }
-
-    /// True once the output frame clock has reported a flip, so the trailing edge can be
-    /// driven by flips rather than by a fixed-delay timer.
-    #[must_use]
-    #[cfg_attr(not(test), allow(dead_code))] // Read by tests; the flip hook needs no branch on it.
-    pub(super) fn frame_driven(&self) -> bool {
-        self.output_flip.is_some()
-    }
-
-    /// Grid anchor for vblank alignment: the last completed output flip when known, otherwise the
-    /// last admitted paint (before the first flip, nothing better is known).
-    #[must_use]
-    pub(super) fn anchor(&self) -> Option<Instant> {
-        self.output_flip.or(self.last_paint)
-    }
-
     /// Timer deadline for a queued trailing paint. `snap` asks for vblank alignment; the caller sets
     /// it only for a scene rebuild during a pointer resize (`redraw.rs`), which keeps its grid.
+    /// `flip` is the drawn output's last completed flip (see [`OutputGrids`]). Before that output's
+    /// first flip the last admitted paint is the only phase known.
     /// Every other deadline stays exact: a timer wake is always a few microseconds late, and
     /// snapping that late deadline (`due = last_paint + interval`) to the grid pushes it a whole
     /// vblank out, so a 60 Hz client committing every frame is painted every other vblank.
     #[must_use]
-    pub(super) fn wait_target(&self, due: Instant, snap: bool) -> Instant {
+    pub(super) fn wait_target(&self, due: Instant, snap: bool, flip: Option<Instant>) -> Instant {
         if snap {
-            snap_to_vblank_grid(due, self.anchor(), self.interval)
+            snap_to_vblank_grid(due, flip.or(self.last_paint), self.interval)
         } else {
             due
         }
@@ -383,8 +407,8 @@ mod tests {
         let PaintDecision::Wait(gate_due) = gate.note(due, 2) else {
             panic!("a second motion inside the interval must wait");
         };
-        assert_eq!(gate.wait_target(gate_due, false), gate_due);
-        assert!(gate.wait_target(gate_due, true) >= gate_due);
+        assert_eq!(gate.wait_target(gate_due, false, None), gate_due);
+        assert!(gate.wait_target(gate_due, true, None) >= gate_due);
     }
 
     #[test]
@@ -392,8 +416,9 @@ mod tests {
         let start = Instant::now();
         let period = frame_period(60_000);
         let mut gate = ResizePaintGate::<()>::default();
+        let mut grids = OutputGrids::<u32>::default();
         gate.set_interval(period);
-        gate.note_output_flip(start);
+        grids.note_flip(&1, start);
         assert_eq!(gate.note(start, ()), PaintDecision::Now);
         // First commit inside the interval waits for the first grid slot; the timer wakes 50 us late.
         let PaintDecision::Wait(first_due) = gate.note(start + Duration::from_millis(8), ()) else {
@@ -401,7 +426,7 @@ mod tests {
         };
         assert_eq!(first_due, start + period);
         let fired = first_due + Duration::from_micros(50);
-        gate.note_output_flip(start + period);
+        grids.note_flip(&1, start + period);
         assert!(gate.take_due(fired).is_some());
         // The next commit inside the interval: the slot stays on the scheduled grid, one period after
         // the previous deadline. The 50 us late wake must not push it out.
@@ -411,8 +436,8 @@ mod tests {
         assert_eq!(due, first_due + period);
         // The exact deadline is `due`. The resize grid snap is a no-op here: the flip anchor sits on
         // the same grid, so snapping does not add a vblank.
-        assert_eq!(gate.wait_target(due, false), due);
-        assert_eq!(gate.wait_target(due, true), due);
+        assert_eq!(gate.wait_target(due, false, grids.anchor(&1)), due);
+        assert_eq!(gate.wait_target(due, true, grids.anchor(&1)), due);
     }
 
     #[test]
@@ -449,18 +474,64 @@ mod tests {
         let period = frame_period(60_000);
         let period_ns = period.as_nanos();
         let mut gate = ResizePaintGate::<()>::default();
+        let mut grids = OutputGrids::<u32>::default();
         gate.set_interval(period);
         let flip = start + Duration::from_millis(3);
-        gate.note_output_flip(flip);
-        assert!(gate.frame_driven());
+        grids.note_flip(&1, flip);
+        assert_eq!(grids.anchor(&1), Some(flip));
         assert!(matches!(gate.note(start, ()), PaintDecision::Now));
         let PaintDecision::Wait(due) = gate.note(start + Duration::from_millis(1), ()) else {
             panic!("a motion inside the interval must wait");
         };
-        let target = gate.wait_target(due, true);
+        let target = gate.wait_target(due, true, grids.anchor(&1));
         assert!(target >= due && target < due + period);
         // The scene paint lands on the panel phase of the flip, not on the last paint's phase.
         assert_eq!(target.duration_since(flip).as_nanos() % period_ns, 0);
+    }
+
+    #[test]
+    fn a_flip_on_one_output_does_not_move_another_outputs_grid() {
+        let start = Instant::now();
+        let mut grids = OutputGrids::<u32>::default();
+        assert_eq!(grids.anchor(&2), None, "no flip reported yet");
+        grids.note_flip(&1, start);
+        let other = start + Duration::from_millis(5);
+        grids.note_flip(&2, other);
+        grids.note_flip(&1, start + Duration::from_millis(9));
+        assert_eq!(grids.anchor(&2), Some(other));
+        assert_eq!(grids.anchor(&1), Some(start + Duration::from_millis(9)));
+    }
+
+    #[test]
+    fn primary_60_and_secondary_144_pace_each_ring_on_its_own_refresh() {
+        assert_eq!(paced_period(Some(144_000), false), frame_period(144_000));
+        assert_eq!(paced_period(Some(144_000), false), Duration::from_nanos(6_944_444));
+        assert_eq!(paced_period(Some(60_000), false), Duration::from_nanos(16_666_666));
+        assert_eq!(paced_period(None, false), frame_period(60_000));
+    }
+
+    #[test]
+    fn snap_lands_on_the_drawn_outputs_own_grid() {
+        let start = Instant::now();
+        let period = paced_period(Some(144_000), false);
+        let mut gate = ResizePaintGate::<()>::default();
+        gate.set_interval(period);
+        let mut grids = OutputGrids::<u32>::default();
+        // Primary flips at `start`; the 144 Hz secondary flips 3 ms later, off the primary's phase.
+        grids.note_flip(&1, start);
+        grids.note_flip(&2, start + Duration::from_millis(3));
+        assert!(matches!(gate.note(start, ()), PaintDecision::Now));
+        let PaintDecision::Wait(due) = gate.note(start + Duration::from_millis(1), ()) else {
+            panic!("a motion inside the interval must wait");
+        };
+        let secondary = grids.anchor(&2).expect("secondary flipped");
+        let target = gate.wait_target(due, true, Some(secondary));
+        assert!(target >= due && target < due + period);
+        assert_eq!(
+            target.duration_since(secondary).as_nanos() % period.as_nanos(),
+            0,
+            "the snapped deadline sits on the secondary's grid"
+        );
     }
 
     #[test]
@@ -470,7 +541,6 @@ mod tests {
         let mut gate = ResizePaintGate::<u32>::default();
         gate.set_interval(period);
         // Idle flip: no trailing payload, so no slot is consumed and nothing is due.
-        gate.note_output_flip(start);
         assert_eq!(gate.take_due(start), None);
         assert!(matches!(gate.note(start, 1), PaintDecision::Now));
         let PaintDecision::Wait(due) = gate.note(start + Duration::from_millis(1), 2) else {
@@ -478,7 +548,6 @@ mod tests {
         };
         // A flip before the deadline does not serve it; the flip at or after it does, once.
         assert_eq!(gate.take_due(start + Duration::from_millis(2)), None);
-        gate.note_output_flip(due + Duration::from_micros(10));
         assert_eq!(gate.take_due(due + Duration::from_micros(10)), Some(2));
         assert_eq!(gate.take_due(due + Duration::from_micros(10)), None);
     }

@@ -64,6 +64,9 @@ pub struct ManagedClient {
     pub transient_for: Option<Window>,
     pub minimized: bool,
     pub sticky: bool,
+    /// The demands-attention state was raised by an ICCCM urgency hint. Clearing the hint drops
+    /// only that state; a demand from any other source stays until its own writer clears it.
+    pub urgency_attention: bool,
     /// Edge-tile resize result for a snapped client; valid only while the placement still matches.
     pub snap_resize: Option<SnapResize>,
     pub ignore_unmap: u8,
@@ -107,6 +110,20 @@ pub struct ManagedClient {
     pub unredirected: bool,
     /// Cached opacity verdict for the opt-in unredirect; cleared on `_NET_WM_WINDOW_OPACITY` change.
     pub opaque_verdict: Option<bool>,
+    /// The output the window last sat on while that output was live, so an unplug that moves the
+    /// window away is undone when the output returns. `None` until the first output change records it.
+    pub home: Option<OutputHome>,
+}
+
+/// Where a managed window last sat on a live output. `rect` is its frame rect there and `work_area`
+/// that output's work area, so the window keeps its offset when it returns. `away` is the frame rect
+/// an output change gave it while `output` was absent; a window the user moved since no longer has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputHome {
+    pub output: flamewm_api::OutputId,
+    pub rect: Rect,
+    pub work_area: Rect,
+    pub away: Option<Rect>,
 }
 
 /// Everything the frame shape depends on besides the window itself.
@@ -242,6 +259,7 @@ mod tests {
             transient_for: None,
             minimized: false,
             sticky: false,
+            urgency_attention: false,
             ignore_unmap: 0,
             frame_map: FrameMap::Unmapped,
             kind: WindowKind::Normal,
@@ -256,6 +274,7 @@ mod tests {
             frame_configured: None,
             unredirected: false,
             opaque_verdict: None,
+            home: None,
         };
         assert!(!client.is_maximized());
         assert!(!client.is_fullscreen());

@@ -19,6 +19,7 @@ chmod 700 "$RT"
 
 cp "$ROOT/scripts/flamewm-wayland-session" "$LIBEXEC/flamewm-wayland-session"
 cp "$ROOT/scripts/flamewm-session-concurrency.sh" "$LIBEXEC/flamewm-session-concurrency.sh"
+cp "$ROOT/scripts/flamewm-session-chain.sh" "$LIBEXEC/flamewm-session-chain.sh"
 chmod 0755 "$LIBEXEC/flamewm-wayland-session"
 
 cat >"$BIN/flamewm-wayland" <<'EOF'

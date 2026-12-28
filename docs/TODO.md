@@ -2,18 +2,23 @@
 
 This is the canonical implementation backlog after 0.0.2. A checked item means active production source exists in this branch; it does not mean every runtime corner is verified in the artifact assembly environment.
 
+Legend (re-checked against source 2026-12-27, workspace 0.2.85): `[x]` production source exists in this
+branch and the item is complete as stated; `[~]` source exists but the item is partial or not proven on
+target; `[ ]` missing or not started. Gaps found by a KDE-like comparison are queued in
+`docs/goals/runs/night/queue.md` (see Phase 11).
+
 ## Phase 0 — independent branch foundation
 
 - [x] Remove `/engine` and all active IceWM/IceWM-Rust runtime dependencies.
 - [x] Keep historical projects under `.vendor/` only.
 - [x] Enforce no active `.vendor` path/source dependency.
 - [x] Correct workspace version/rust-version metadata.
-- [x] Rust 1.85 / edition 2024 workspace contract.
+- [x] Rust 1.89 / edition 2024 workspace contract (`rust-version = "1.89"` in the root `Cargo.toml`).
 - [x] Independent `flamewm-wm` crate using `x11rb`.
 - [x] Flame-owned product/platform/core crate workspace.
 - [x] FlameWM Render 0.0.6 source promoted into active renderer crates.
 - [x] V8 0.0.6 presentation/assets promoted as active visual baseline.
-- [x] `doctor`, `check`, release `xephyr`, `verify-visual`, memory helper.
+- [x] `doctor`, `check`, release `xephyr`, `verify-visual`, memory measurement (`scripts/bench-memory`; `scripts/memory-helper` is absent).
 - [x] SourcePort post-mortem preserved and converted into `docs/PORTING_METHOD.md`.
 - [ ] Target machine: `./scripts/check` compiler/test/release gate PASS.
 - [ ] Target machine: `./scripts/xephyr` interactive PASS.
@@ -89,30 +94,30 @@ This is the canonical implementation backlog after 0.0.2. A checked item means a
 
 ### Required WM completion
 
-- [ ] Full ICCCM WM_NORMAL_HINTS: min/max/base/increments/aspect/gravity.
-- [ ] WM_TRANSIENT_FOR ownership/stacking/placement.
+- [~] Full ICCCM WM_NORMAL_HINTS: min/max/base/increments/aspect/gravity. Parsed and enforced in `flamewm-wm-x11/src/size_hints.rs`; no fixture suite yet proves the full set.
+- [~] WM_TRANSIENT_FOR ownership/stacking/placement. Centring over the parent (`wm/transient_placement.rs`) and grouping (`wm/transient_group.rs`) exist; stacking is not proven.
 - [ ] WM_HINTS input/model/icon urgency semantics.
-- [ ] WM_TAKE_FOCUS and complete focus model.
+- [~] WM_TAKE_FOCUS (`wm/take_focus.rs`) and complete focus model; the full model is not proven.
 - [ ] Focus stealing prevention/user-time policy.
 - [ ] ConfigureRequest semantics for framed/unframed windows including stack/sibling.
 - [ ] Synthetic ConfigureNotify exactness after every WM geometry mutation.
 - [ ] Colormap windows/focus support where needed.
 - [ ] Client leader/window groups.
-- [ ] Modal/sticky/above/below/attention/shaded states as product requires.
-- [ ] `_NET_WM_ALLOWED_ACTIONS`.
-- [ ] `_NET_MOVERESIZE_WINDOW` / `_NET_WM_MOVERESIZE`.
-- [ ] `_NET_REQUEST_FRAME_EXTENTS`.
+- [~] Modal/sticky/above/below/attention/shaded states as product requires. Sticky, above and demands-attention are handled in `atoms.rs`, `wm/events.rs` and `wm/focus_guard.rs`; modal, below and shaded policy are not proven.
+- [x] `_NET_WM_ALLOWED_ACTIONS` (`wm/client_state.rs`).
+- [x] `_NET_MOVERESIZE_WINDOW` / `_NET_WM_MOVERESIZE` (`wm/configure_handlers.rs`, `wm/window_state.rs`).
+- [x] `_NET_REQUEST_FRAME_EXTENTS` (`wm/client_state.rs`, `wm/events.rs`).
 - [ ] `_NET_WM_FULLSCREEN_MONITORS`.
-- [ ] show-desktop semantics.
+- [x] show-desktop semantics (`wm/show_desktop.rs`).
 - [ ] exact stacking order authority instead of ID-sorted placeholder publication.
 - [ ] raise/lower/restack policy.
-- [ ] titlebar double-click maximize.
+- [x] titlebar double-click maximize (`title_double_click` setting, `frame/title_action`).
 - [ ] drag-away restore with pointer-relative anchoring.
 - [ ] live snap preview driven by WM drag state, not only showcase simulation.
 - [ ] edge-dwell dragged-window workspace traversal.
 - [ ] indexed workspace insertion/removal + deterministic window migration.
 - [ ] keyboard workspace directional topology.
-- [ ] RandR output topology and hotplug.
+- [~] RandR output topology and hotplug. Watch and layout code exists (`flamewm-wm/src/bin/flamewm-session/display_watch.rs`, `flamewm-session-core/src/display_layout.rs`); per-output WM policy is not proven.
 - [ ] per-output work areas and struts.
 - [ ] correct behavior on negative/non-zero output origins.
 - [ ] frame re-scaling/re-decoration when crossing outputs.
@@ -151,8 +156,8 @@ This is the canonical implementation backlog after 0.0.2. A checked item means a
 
 ### Required shell integration
 
-- [ ] Replace showcase window registry with real WM window snapshots for task/chrome surfaces.
-- [ ] Real task entries from managed windows.
+- [x] Replace showcase window registry with real WM window snapshots for task/chrome surfaces. No showcase module is left in `flamewm-shell/src`; task snapshot types are used in `runtime.rs` and `runtime/state.rs`.
+- [x] Real task entries from managed windows.
 - [ ] one task entry per open window; grouping disabled by Flame default.
 - [ ] persistent pin identity separate from live window identity.
 - [ ] inactive pinned launchers.
@@ -161,11 +166,11 @@ This is the canonical implementation backlog after 0.0.2. A checked item means a
 - [ ] orientation-aware task reorder axis.
 - [ ] persist pin/order model.
 - [ ] task context menu exact V8 state matrix.
-- [ ] Start application model from `.desktop` files.
-- [ ] Start search text input/filtering.
-- [ ] categories sourced from Freedesktop metadata.
-- [ ] exact application icons through icon-theme lookup/fallback policy.
-- [ ] power/session actions wired to session service.
+- [x] Start application model from `.desktop` files (`flamewm-applications/src/desktop_entry.rs`).
+- [x] Start search text input/filtering (`flamewm-shell/src/launcher.rs`).
+- [x] categories sourced from Freedesktop metadata (`flamewm-applications/src/desktop_entry.rs`).
+- [~] exact application icons through icon-theme lookup/fallback policy (resolver in `flamewm-integrations-linux/src/icon_service/resolver.rs`; exactness not proven).
+- [~] power/session actions wired to session service (`flamewm-platform/src/services/session.rs`; end-to-end path not proven).
 - [x] real taskbar workspace pager from WM snapshot.
 - [x] two-row topology and up/down/left/right navigation.
 - [ ] selected workspace context add/remove.
@@ -174,15 +179,16 @@ This is the canonical implementation backlog after 0.0.2. A checked item means a
 - [ ] semantic Compact/Default/Large taskbar metrics.
 - [ ] taskbar per-output instances.
 - [ ] active-output Start routing.
-- [ ] clock/date from real local time.
+- [x] clock/date from real local time (`chrono::Local` in `flamewm-shell/src/quick_controls/host/run.rs`).
 - [ ] calendar generated from real current month/date.
-- [ ] battery when present.
-- [ ] system tray/XEmbed host.
+- [~] battery when present (`flamewm-integrations-linux/src/device_watch.rs`; the dock reads it, not proven on hardware).
+- [~] StatusNotifier tray host (`flamewm-tray`, `flamewm-shell/src/tray_host.rs`) is in place; the XEmbed item below stays open.
+- [ ] system tray/XEmbed host: pure core `crates/flamewm-xembed-tray` (dock-request decoding, `IconPixmap` ARGB conversion, click-to-button mapping) is in place with unit tests. Still open: own `_NET_SYSTEM_TRAY_S0` on X and XWayland, XComposite redirect and XDamage capture, StatusNotifierItem export and click forwarding, start from both sessions, and `engine.xembed-tray` in `capabilities.rs` once it runs (the capability stays unadvertised until then).
 
 ## Phase 4 — desktop filesystem
 
 - [ ] XDG Desktop directory discovery.
-- [ ] inotify event-driven filesystem watcher.
+- [x] inotify event-driven watcher for the desktop folder (`flamewm-desktop/src/desktop_watch.rs`); other folders are not covered.
 - [ ] stable desktop entry identity.
 - [ ] icon-theme resolution for files/folders/apps.
 - [ ] persisted V8 grid positions.
@@ -193,7 +199,7 @@ This is the canonical implementation backlog after 0.0.2. A checked item means a
 - [ ] rename/create/delete/move reconciliation.
 - [ ] double-click open.
 - [ ] context file/folder actions.
-- [ ] Freedesktop Trash implementation.
+- [x] Freedesktop Trash implementation (`flamewm-explorer/src/trash.rs`: list `info/*.trashinfo`, restore, empty).
 - [ ] drag-to-Trash.
 - [ ] Trash empty/full icon state.
 - [ ] sticky-note persistence if retained by current product contract.
@@ -238,45 +244,49 @@ This is the canonical implementation backlog after 0.0.2. A checked item means a
 
 ### D-Bus
 
-- [ ] one bounded event-loop reactor.
-- [ ] owner/reconnect handling.
-- [ ] typed service snapshots.
+- [x] one bounded event-loop reactor (`flamewm-reactor`, `flamewm-dbus-reactor`).
+- [~] owner/reconnect handling (`NameOwnerChanged` handled in about fifteen integration files; reconnect behaviour not proven).
+- [x] typed service snapshots (`flamewm-api/src/system.rs`).
 
 ### NetworkManager
 
-- [ ] real network state.
-- [ ] device/AP subscription.
-- [ ] Wi-Fi list on demand.
-- [ ] connect/disconnect actions.
-- [ ] secret-agent-compatible credential path.
-- [ ] no periodic `nmcli` polling.
+- [~] real network state (`flamewm-integrations-linux/src/network_manager/`).
+- [~] device/AP subscription (module present; not proven against a live NetworkManager).
+- [~] Wi-Fi list on demand (scan and access-point replies in `network_manager/actions.rs`, `reply.rs`).
+- [~] connect/disconnect actions (`network_manager/actions.rs`).
+- [~] secret-agent-compatible credential path (secret-handling code in `network_manager/actions.rs`; not proven).
+- [x] no periodic `nmcli` polling (no `nmcli` reference in the tree).
 
 ### Audio
 
-- [ ] asynchronous PulseAudio-compatible API.
-- [ ] default sink/state subscription.
-- [ ] volume/mute controls.
-- [ ] no periodic `wpctl` polling.
+- [~] asynchronous PulseAudio-compatible API (`flamewm-integrations-linux/src/pulse.rs`; not proven on a live server).
+- [~] default sink/state subscription (`subscribe` in `pulse.rs`).
+- [~] volume/mute controls (`AudioVolumeAction` and `AudioMuteAction` in `flamewm-api/src/system.rs`).
+- [x] no periodic `wpctl` polling (no `wpctl` reference in the tree).
 
 ### MPRIS
 
-- [ ] player discovery/owner tracking.
+- [~] player discovery/owner tracking (`NameOwnerChanged` in `flamewm-integrations-linux/src/mpris.rs`).
 - [ ] active-player policy.
 - [ ] metadata/title/artist.
-- [ ] capability-aware prev/play/next.
-- [ ] no periodic `playerctl` polling.
+- [~] capability-aware prev/play/next (`CanGoNext` and `CanGoPrevious` checked in `mpris.rs`).
+- [x] no periodic `playerctl` polling (no `playerctl` reference in the tree).
+
+### Bluetooth
+
+- [~] device connect/disconnect (`flamewm-integrations-linux/src/bluetooth.rs`) and a pairing agent (`bluetooth_agent.rs`); not proven on hardware.
 
 ## Phase 8 — session/product integration
 
 - [x] FlameWM session desktop file: `/usr/share/xsessions/flamewm.desktop` (`FlameWM (X11)`) and `/usr/share/wayland-sessions/flamewm-wayland.desktop` (`FlameWM (Wayland)`).
 - [ ] startup/shutdown lifecycle.
-- [ ] external notification-daemon policy.
-- [ ] Polkit agent policy.
-- [ ] screen-lock command/integration.
-- [ ] power/logout/reboot/shutdown implementation.
+- [~] external notification-daemon policy (`flamewm-integrations-linux/src/notifications.rs`; the policy itself is not written down).
+- [~] Polkit agent policy (the agent starts before autostart, commit `3a489ba99`; policy not written down).
+- [x] screen-lock command/integration (`flamewm-lock`; `session_lock.rs` for Wayland).
+- [~] power/logout/reboot/shutdown implementation (`flamewm-platform/src/services/session.rs`; not proven end to end).
 - [ ] XDG environment setup.
 - [ ] toolkit appearance variables/defaults.
-- [ ] recovery if optional integrations are absent.
+- [~] recovery if optional integrations are absent (`flamewm-integrations-linux/src/absent_service.rs`).
 
 ## Phase 9 — performance and release
 
@@ -317,8 +327,25 @@ The session ships; the X11 session remains the supported default. Implementation
 - [ ] Successful native DRM login on real hardware, including first frame, panel, terminal and input.
 - [ ] VT switch, pause/resume and a second login after returning to the VT.
 - [ ] Native Wayland shell/desktop clients instead of X11 clients on XWayland.
-- [ ] Session lock.
-- [ ] Screenshot and portal integration; there is no compositor capture path.
-- [ ] Output layout, per-output scale, gamma/DPMS and a hardware cursor plane.
+- [~] Session lock: `ext-session-lock-v1` in `flamewm-wm-wayland/src/session_lock.rs`, client in `flamewm-lock/src/wayland.rs`; not proven on hardware.
+- [~] Screenshot and portal integration: the screenshot app and its portal exist, and wlr-screencopy serves whole outputs into shm buffers (`flamewm-wm-wayland/src/screencopy.rs`). The ScreenCast portal refuses every stream until a PipeWire producer is wired (`flamewm-pipewire` has no dependent crate yet).
+- [~] Output layout, gamma LUT, DPMS and hardware cursor plane: code exists (`output_layout.rs`, `drm/gamma.rs`, `output_power.rs`, `drm/cursor_plane.rs`); per-output scale and on-hardware proof are not shown.
 - [ ] Terminal transparency over a composited backdrop (black at the default 80% opacity).
 - [ ] Launcher settings parity and resize/taskbar middle-click coverage.
+
+## Phase 11 — KDE-like gaps
+
+Not started. Each gap is a ready unit in `docs/goals/runs/night/queue.md`; this list points at that queue and is not a second backlog.
+
+- [ ] Printing (CUPS-style queue, printer discovery, print dialog).
+- [ ] Text editor and PDF/document viewer.
+- [ ] Character map, screen colour picker, emoji picker.
+- [ ] Activities (named activities with per-activity windows and wallpapers).
+- [ ] AT-SPI accessibility bridge and screen reader.
+- [ ] Secret store (Secret Service API) for credentials.
+- [ ] Input-method (IME) path: `zwp_input_method_v2` server and an IBus/fcitx bridge. Text-input-v3 is already in the compositor (`flamewm-wm-wayland/src/handlers.rs`).
+- [ ] Sticky keys and slow keys: the settings exist, no key engine acts on them.
+- [ ] Fingerprint unlock on the lock screen.
+- [ ] Session restore (reopen windows at login).
+- [ ] Disk usage analyser; wallpaper slideshow.
+- [ ] Settings pages for date and time, language and region, users, and window rules.

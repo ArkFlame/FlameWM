@@ -388,15 +388,25 @@ impl SessionPort for WaylandDesktop {
                 ErrorCode::Unavailable,
                 "logout requires a managed FlameWM session",
             )),
-            SessionAction::Suspend
-            | SessionAction::Hibernate
-            | SessionAction::Reboot
-            | SessionAction::Shutdown => {
+            SessionAction::Reboot | SessionAction::Shutdown => {
                 let verb = match action {
-                    SessionAction::Suspend => flamewm_api::session::PowerVerb::Suspend,
-                    SessionAction::Hibernate => flamewm_api::session::PowerVerb::Hibernate,
                     SessionAction::Reboot => flamewm_api::session::PowerVerb::Reboot,
                     _ => flamewm_api::session::PowerVerb::Poweroff,
+                };
+                // Only the availability is checked here. The application windows are asked to
+                // close first, and the exit commit runs the command and reports a refusal.
+                flamewm_api::session::power_command(verb).ok_or_else(|| {
+                    FlameError::new(
+                        ErrorCode::Unavailable,
+                        "no power command is available on this system",
+                    )
+                })?;
+                self.queue(Command::PowerAction(verb))
+            }
+            SessionAction::Suspend | SessionAction::Hibernate => {
+                let verb = match action {
+                    SessionAction::Suspend => flamewm_api::session::PowerVerb::Suspend,
+                    _ => flamewm_api::session::PowerVerb::Hibernate,
                 };
                 let plan = flamewm_api::session::power_command(verb).ok_or_else(|| {
                     FlameError::new(
@@ -405,32 +415,15 @@ impl SessionPort for WaylandDesktop {
                     )
                 })?;
                 // Never block the single-threaded compositor while the action is authorized: a
-                // successful spawn reports dispatch, not completion of the power transition.
-                let mut child = std::process::Command::new(&plan.program)
-                    .args(&plan.args)
-                    .spawn()
-                    .map_err(|error| {
-                        FlameError::new(
-                            ErrorCode::IoFailure,
-                            format!("session action launch failed: {error}"),
-                        )
-                    })?;
-                // Reap the child on a detached thread so no zombie outlives the action. A refused
-                // thread only leaves that zombie behind, which does not fail the action.
-                let _ = std::thread::Builder::new()
-                    .name("flamewm-power-reaper".into())
-                    .spawn(move || match child.wait() {
-                        Ok(status) if !status.success() => {
-                            flamewm_api::diag_eprintln!(
-                                "flamewm: session action exited with {status}"
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(error) => flamewm_api::diag_eprintln!(
-                            "flamewm: session action wait failed: {error}"
-                        ),
-                    });
-                Ok(())
+                // successful spawn reports dispatch, not completion of the power transition. The
+                // shared spawn reaps the child and shows a notice when logind refuses the sleep
+                // (an inhibitor is held), so a refused suspend is not silent.
+                let mut command = std::process::Command::new(&plan.program);
+                command.args(&plan.args);
+                flamewm_applications::session_exit::spawn_power_command(
+                    &mut command,
+                    flamewm_applications::session_exit::ExitAction::Power(verb),
+                )
             }
             SessionAction::Lock => {
                 let command = lock_launch_command().ok_or_else(|| {

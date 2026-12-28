@@ -1,7 +1,9 @@
 //! Bus signal publication: system, window, workspace, and panel snapshots.
 
 use super::*;
+use flamewm_api::snapshot_gate;
 use std::cell::RefCell;
+use std::time::Instant;
 
 /// Restores a publication cache when a signal send failed, so the next turn retries that snapshot.
 fn restore_on_error<T>(cache: &RefCell<T>, before: T, sent: bool) {
@@ -76,8 +78,16 @@ impl Service {
             .as_ref()
             .map(|published| published.revision);
         if published_revision == Some(host_revision) {
+            self.system_held.set(false);
             return;
         }
+        // Same send interval as the windows list: a change inside it (WiFi access-point churn, for
+        // one) is held with its revision unpublished, and the flush timer re-runs this at the deadline.
+        if !snapshot_gate::is_due(self.system_emitted_at.get(), Instant::now()) {
+            self.system_held.set(true);
+            return;
+        }
+        self.system_held.set(false);
         let snapshot = self.host.borrow().system_snapshot();
         let Some((snapshot, before)) =
             replace_if_changed(&mut self.published_system.borrow_mut(), snapshot)
@@ -87,6 +97,7 @@ impl Service {
         // The revision is read before the snapshot moves into its signal: cloning it only to
         // keep the revision alive duplicated the whole system snapshot on every change.
         let revision = snapshot.revision;
+        self.system_emitted_at.set(Some(Instant::now()));
         let mut sent = true;
         if let Err(error) = self
             .server
@@ -115,6 +126,7 @@ impl Service {
         // to refresh the window cache and emit on its own, so one turn could do that work three
         // times. A moved window or workspace list needs the refresh; anything else only needs the
         // cheap key check (a Panels.SetEdge/SetSize/Pin moves that snapshot alone).
+        self.windows_held.set(false);
         let mut panels_moved = self.publish_displays();
         if self.published_windows_generation.get() != Some(generation) {
             match self.publish_windows() {
@@ -132,10 +144,61 @@ impl Service {
         // window, and the shell filters tasks by the active workspace itself. So it does not force the
         // panels publish (and the window refresh behind it).
         self.publish_workspaces();
+        // A held windows change keeps the panels back too: the flush timer re-runs this whole pass.
+        if self.windows_held.get() {
+            return;
+        }
         if panels_moved {
             self.publish_panels();
         } else {
             self.publish_panels_if_moved();
+        }
+    }
+
+    /// The earliest interval end among the held snapshots (windows list, system state), if any.
+    fn held_snapshot_deadline(&self) -> Option<Instant> {
+        let windows = self
+            .windows_held
+            .get()
+            .then(|| snapshot_gate::deadline(self.windows_emitted_at.get()))
+            .flatten();
+        let system = self
+            .system_held
+            .get()
+            .then(|| snapshot_gate::deadline(self.system_emitted_at.get()))
+            .flatten();
+        windows.into_iter().chain(system).min()
+    }
+
+    /// Arms one calloop timer at the end of the earliest interval when a snapshot was held back. Without
+    /// it an idle compositor would keep the held change until unrelated traffic arrived. The callback
+    /// clears the flag before re-running both publish passes, which send whatever is due.
+    pub(super) fn arm_windows_flush(&self, state: &State) {
+        use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+        if self.windows_flush_armed.get() {
+            return;
+        }
+        let Some(at) = self.held_snapshot_deadline() else {
+            return;
+        };
+        let inserted = state
+            .loop_handle
+            .insert_source(Timer::from_deadline(at), |_, (), state| {
+                if let Some(service) = state.control.clone() {
+                    service.windows_flush_armed.set(false);
+                    service.publish_changes();
+                    service.publish_system();
+                    // A second change can be held by the interval that ends with this timer, and an idle
+                    // loop has no other wake to send it, so the timer re-arms for whatever is still held.
+                    service.arm_windows_flush(state);
+                }
+                TimeoutAction::Drop
+            });
+        match inserted {
+            Ok(_) => self.windows_flush_armed.set(true),
+            Err(error) => flamewm_api::diag_eprintln!(
+                "flamewm-wayland: windows flush timer could not be armed: {error}"
+            ),
         }
     }
 
@@ -237,10 +300,21 @@ impl Service {
         }
     }
 
+    /// `true` when the interval since the last windows send has not passed. The change is then held:
+    /// `windows_held` is set so the publish pass waits, and the caller leaves the cache unadvanced.
+    fn hold_windows(&self) -> bool {
+        if snapshot_gate::is_due(self.windows_emitted_at.get(), Instant::now()) {
+            return false;
+        }
+        self.windows_held.set(true);
+        true
+    }
+
     /// Announces the windows when the bus view of them moved.
     ///
     /// `None` when nothing moved; otherwise `Some(sent)`, where `sent` is `true` when the cache
-    /// matches the mirror afterwards and `false` when a failed send restored the previous cache.
+    /// matches the mirror afterwards and `false` when a failed send restored the previous cache or the
+    /// change was held back by `snapshot_gate::SNAPSHOT_MIN_INTERVAL` (`windows_held` is then set).
     fn publish_windows(&self) -> Option<bool> {
         // Compare through the mirror first: cloning every window snapshot on each quiet turn was
         // pure allocation, and the published copy is only needed once a change is known.
@@ -249,11 +323,15 @@ impl Service {
         let locked = self.mirror.borrow().session_locked;
         // Build the bus view at most once per change. Unlocked, compare without cloning: the copy
         // only exists once a change is known. Locked, the redacted view is both the comparison
-        // value and the payload, so it is built once instead of twice.
+        // value and the payload, so it is built once instead of twice. The interval check follows the
+        // comparison; unlocked, it runs before the copy, so a held change allocates nothing.
         let windows = if locked {
             let redacted = windows_for_bus(&self.mirror.borrow().windows, true);
             if *self.published.borrow() == redacted {
                 return None;
+            }
+            if self.hold_windows() {
+                return Some(false);
             }
             redacted
         } else {
@@ -262,6 +340,9 @@ impl Service {
                 if *self.published.borrow() == mirror.windows {
                     return None;
                 }
+            }
+            if self.hold_windows() {
+                return Some(false);
             }
             self.mirror.borrow().windows.clone()
         };
@@ -273,6 +354,7 @@ impl Service {
         // The one copy: the published cache keeps its own. The previous cache comes back by
         // move, so a failed emit restores it without a second clone.
         let before = std::mem::replace(&mut *self.published.borrow_mut(), windows.clone());
+        self.windows_emitted_at.set(Some(Instant::now()));
         let sent = match self
             .server
             .emit_signal_owned(ControlSignal::WindowsSnapshotChanged { revision, windows })

@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use flamewm_api::settings::AppearanceMode;
+use flamewm_api::settings::{
+    AppearanceMode, SettingValue, SettingsSnapshot, boolean_value, text_value,
+};
 
 pub const XSETTINGS_SELECTION: &str = "_XSETTINGS_S0";
 
@@ -138,6 +140,23 @@ pub fn host_scheme_from_kdeglobals(contents: &str) -> HostScheme {
     HostScheme::Unknown
 }
 
+/// The host's colour preference: `[General] ColorScheme=` in `kdeglobals` under the XDG config dir,
+/// located from `inherited`. Read only: this never opens the file for writing. Unreadable or absent
+/// is `Unknown`.
+#[must_use]
+pub fn host_scheme(inherited: &BTreeMap<String, String>) -> HostScheme {
+    let xdg = flamewm_api::paths::XdgDirs::from_lookup(|key| {
+        inherited.get(key).map(std::ffi::OsString::from)
+    });
+    let Some(config) = xdg.config_dir() else {
+        return HostScheme::Unknown;
+    };
+    flamewm_api::safe_config::read_text(&config.join("kdeglobals"))
+        .map_or(HostScheme::Unknown, |text| {
+            host_scheme_from_kdeglobals(&text)
+        })
+}
+
 #[must_use]
 pub fn theme_name_for(appearance: AppearanceMode) -> &'static str {
     if published_appearance(appearance).prefers_dark() {
@@ -258,6 +277,50 @@ pub fn published_settings(input: &XSettingsInput) -> BTreeMap<String, XSettingsV
         XSettingsValue::Integer(i32::try_from(input.cursor_size).unwrap_or(i32::MAX)),
     );
     settings
+}
+
+/// The settings-derived part of the `XSettings` input, shared by the X11 and Wayland sessions:
+/// appearance, font family, bold, size offset and cursor size. Names that depend on the host (the
+/// cursor and icon themes, the GTK3 theme, a `system` appearance) are the caller's to resolve.
+#[must_use]
+pub fn input_from_settings(snapshot: &SettingsSnapshot) -> XSettingsInput {
+    let mut input = XSettingsInput::default();
+    if let Some(appearance) = text_value(snapshot, "appearance").and_then(AppearanceMode::parse) {
+        input.appearance = appearance;
+    }
+    if let Some(font_family) = text_value(snapshot, "fontFamily") {
+        font_family.clone_into(&mut input.font_family);
+    }
+    if let Some(font_bold) = boolean_value(snapshot, "fontBold") {
+        input.font_bold = font_bold;
+    }
+    if let Some(points) = font_size_points(snapshot) {
+        input.font_size_points = points;
+    }
+    if let Some(size) = cursor_size(snapshot) {
+        input.cursor_size = size;
+    }
+    input
+}
+
+/// `cursorSize` is one of the supported pixel sizes; anything else keeps the `XSettings` default.
+fn cursor_size(snapshot: &SettingsSnapshot) -> Option<u32> {
+    match snapshot.values.get("cursorSize") {
+        Some(SettingValue::Integer(size)) => u32::try_from(*size)
+            .ok()
+            .filter(|size| matches!(*size, 24 | 32 | 48 | 64)),
+        _ => None,
+    }
+}
+
+/// `fontSizeOffset` is relative; `XSettings` publishes an absolute point size, so the offset is
+/// applied to the default base size and clamped to 1..=72.
+fn font_size_points(snapshot: &SettingsSnapshot) -> Option<u32> {
+    let base = i64::from(XSettingsInput::default().font_size_points);
+    match snapshot.values.get("fontSizeOffset") {
+        Some(SettingValue::Integer(offset)) => u32::try_from((base + offset).clamp(1, 72)).ok(),
+        _ => None,
+    }
 }
 
 pub mod blob;

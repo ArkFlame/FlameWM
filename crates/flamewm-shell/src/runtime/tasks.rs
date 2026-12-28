@@ -161,6 +161,32 @@ impl ShellRuntime {
         })
     }
 
+    /// Hover text of task button `slot` on `output`: the text the panel projection writes as the
+    /// slot's `title`, built from the same slot mapping clicks use, so the tooltip card and the
+    /// title cannot disagree. `None` when the slot is empty.
+    #[must_use]
+    pub fn task_tooltip_for_slot_on_output(
+        &self,
+        slot: usize,
+        output: &flamewm_api::OutputId,
+    ) -> Option<String> {
+        let states = self.task_states_on(output);
+        let state = states.get(slot)?;
+        let applications = crate::projection::app_name_index(&self.snapshot);
+        let label = crate::projection::task_label_from_index(&applications, state);
+        let window_title = state.window.and_then(|window| {
+            self.snapshot
+                .windows
+                .iter()
+                .find(|candidate| candidate.reference == window)
+                .map(|candidate| candidate.title.as_str())
+        });
+        Some(crate::taskbar::hover_preview::task_tooltip(
+            window_title,
+            label,
+        ))
+    }
+
     /// Resolve a press-captured target only while the same task identity and
     /// window generation still occupy that output. A refreshed slot cannot
     /// redirect a delayed release to another application.
@@ -215,6 +241,28 @@ impl ShellRuntime {
                 }
             },
         )
+    }
+
+    /// Middle-click requests for a press-captured task target, under the `taskbarMiddleClickAction`
+    /// setting. A stale target (the task left the output) yields nothing, as with the primary click.
+    #[must_use]
+    pub fn task_middle_click_requests_for_target(
+        &self,
+        target: &TaskSlotTarget,
+    ) -> Option<Vec<ControlRequest>> {
+        self.current_task_for_target(target)?;
+        let minimized = target.window.is_some_and(|window| {
+            self.snapshot.windows.iter().any(|item| {
+                item.reference == window
+                    && item.state == flamewm_api::window::WindowState::Minimized
+            })
+        });
+        Some(crate::taskbar::tasks::middle_click::middle_click_requests(
+            crate::settings_projection::middle_click_action(),
+            &target.app_id,
+            target.window,
+            minimized,
+        ))
     }
 
     /// Requests for a file drag held over one task slot: the activation a click on that entry

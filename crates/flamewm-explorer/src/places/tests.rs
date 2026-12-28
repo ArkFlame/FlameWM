@@ -162,6 +162,30 @@ fn removable_flag_is_read_from_device_or_parent_disk() {
 }
 
 #[test]
+fn flush_target_is_the_mount_point_of_the_partition_only() {
+    let table = "36 35 8:17 / /run/media/linsaftw/USB rw,relatime shared:1 - vfat /dev/sdb1 rw\n\
+                 37 35 8:33 / /mnt/data rw,relatime - ext4 /dev/sdc2 rw\n";
+    assert_eq!(
+        mount_point_in(table, "/dev/sdb1"),
+        Some(PathBuf::from("/run/media/linsaftw/USB"))
+    );
+    assert_eq!(
+        mount_point_in(table, "sdc2"),
+        Some(PathBuf::from("/mnt/data"))
+    );
+    assert_eq!(
+        mount_point_in(table, "/dev/sdb"),
+        None,
+        "the drive itself is not a mounted filesystem"
+    );
+    assert_eq!(
+        mount_point_in(table, "/dev/sdd1"),
+        None,
+        "an unmounted partition has nothing to flush"
+    );
+}
+
+#[test]
 fn udisks_commands_are_built_as_argument_vectors() {
     assert_eq!(
         udisks_args("mount", "/dev/sdb1").unwrap(),
@@ -276,7 +300,7 @@ fn drive_is_parent_disk_for_partitions_and_self_for_disks() {
 #[test]
 fn eject_unmounts_then_powers_off_the_drive() {
     let mut calls = Vec::new();
-    let result = eject_with("/dev/sdb1", "/dev/sdb", |action, device| {
+    let result = eject_filesystem_then_drive("/dev/sdb1", "/dev/sdb", |action, device| {
         calls.push(format!("{action} {device}"));
         Ok(String::new())
     });
@@ -291,7 +315,7 @@ fn eject_unmounts_then_powers_off_the_drive() {
 #[test]
 fn eject_skips_unmount_when_already_unmounted_and_reports_busy_without_power_off() {
     let mut calls = Vec::new();
-    let ok = eject_with("/dev/sdb1", "/dev/sdb", |action, _| {
+    let ok = eject_filesystem_then_drive("/dev/sdb1", "/dev/sdb", |action, _| {
         calls.push(action.to_owned());
         if action == "unmount" {
             Err("Error unmounting /dev/sdb1: Not mounted".into())
@@ -303,7 +327,7 @@ fn eject_skips_unmount_when_already_unmounted_and_reports_busy_without_power_off
     assert_eq!(calls, ["unmount", "eject"]);
 
     let mut calls = Vec::new();
-    let busy = eject_with("/dev/sdb1", "/dev/sdb", |action, _| {
+    let busy = eject_filesystem_then_drive("/dev/sdb1", "/dev/sdb", |action, _| {
         calls.push(action.to_owned());
         Err("Error unmounting /dev/sdb1: Device or resource busy".into())
     });
@@ -652,4 +676,44 @@ fn device_paths_are_validated_before_spawning() {
     assert!(!valid_device_path("sdb1"));
     assert!(udisks_action("format", "/dev/sdb1").is_err());
     assert!(udisks_action("mount", "/dev/../x").is_err());
+}
+
+#[test]
+fn refused_unmount_or_eject_keeps_a_still_mounted_drive_remembered() {
+    // A mount settles to remembered on success and changes nothing on failure.
+    assert_eq!(remembered_after_action("mount", true, false), Some(true));
+    assert_eq!(remembered_after_action("mount", false, false), None);
+    // A successful unmount or eject forgets the drive, so the remount pass leaves it alone.
+    assert_eq!(remembered_after_action("unmount", true, false), Some(false));
+    assert_eq!(remembered_after_action("eject", true, false), Some(false));
+    // A refused unmount or eject that left the filesystem mounted keeps the drive remembered.
+    assert_eq!(remembered_after_action("unmount", false, true), Some(true));
+    assert_eq!(remembered_after_action("eject", false, true), Some(true));
+    // A refused eject after the filesystem was unmounted (only the power-off failed) forgets it.
+    assert_eq!(remembered_after_action("eject", false, false), Some(false));
+}
+
+#[test]
+fn failed_power_off_after_unmount_says_the_filesystem_is_already_unmounted() {
+    let mut calls = Vec::new();
+    let result = eject_filesystem_then_drive("/dev/sdb1", "/dev/sdb", |action, device| {
+        calls.push(format!("{action} {device}"));
+        if action == "eject" {
+            Err("Error powering off /dev/sdb: Timeout".into())
+        } else {
+            Ok(String::new())
+        }
+    });
+    let message = result.unwrap_err();
+    assert!(
+        message.starts_with("unmounted, but the drive did not power off: "),
+        "{message}"
+    );
+    assert!(message.contains("Timeout"), "{message}");
+    assert_eq!(calls, ["unmount /dev/sdb1", "eject /dev/sdb"]);
+}
+
+#[test]
+fn a_device_that_is_not_in_the_mount_table_is_not_mounted() {
+    assert!(!filesystem_mounted("/dev/flamewm-no-such-block9"));
 }

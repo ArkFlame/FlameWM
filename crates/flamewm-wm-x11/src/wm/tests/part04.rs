@@ -207,7 +207,13 @@ fn workspace_mouse_edge_timer_waits_for_cooldown_without_spinning() {
     let ms = std::time::Duration::from_millis;
     let mut state = MouseWorkspaceCooldowns::default();
     state.record(MouseWorkspaceAxis::Horizontal, now);
-    let (pending, _) = drag_edge_ready(None, 42, DragEdge::Right, now + ms(100));
+    let (pending, _) = drag_edge_ready_at(
+        None,
+        42,
+        DragEdge::Right,
+        RootPoint::new(1919, 500),
+        now + ms(100),
+    );
     assert_eq!(
         drag_edge_wait(pending, state, now + ms(320), None),
         Some(ms(30))

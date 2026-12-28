@@ -124,7 +124,7 @@ impl<E: EnginePorts> PlatformHost<E> {
                     if let Err(restore_error) =
                         self.displays.set_shell_scale(output, previous, generation)
                     {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm: shell scale rollback failed after persistence error: {}",
                             restore_error.message
                         );
@@ -197,7 +197,7 @@ fn persist_scale_keys(
         if let Err(error) = write(key, Some(percent)) {
             for (done, previous) in written.iter().rev() {
                 if let Err(restore) = write(done, *previous) {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm: scale rollback for {done} failed: {}",
                         restore.message
                     );

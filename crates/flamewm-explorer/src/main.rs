@@ -277,6 +277,10 @@ enum WorkerJob {
         from: PathBuf,
         to: PathBuf,
     },
+    /// Several renames from the batch dialog: all of them, or none (see `bulk_rename::rename_all_or_none`).
+    BulkRename {
+        renames: Vec<flamewm_explorer::bulk_rename::Rename>,
+    },
     Undo,
     Redo,
     /// Work on a remote folder. Blocking ssh calls run here, never on the UI thread.
@@ -514,6 +518,14 @@ fn commit_chooser_action(
         },
     }
 }
+/// What a validated transfer request was for, so its verdict resumes the right flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferIntent {
+    Paste { move_it: bool },
+    Drop { force_copy: bool },
+    Duplicate,
+}
+
 enum WorkerResult {
     Scanned {
         generation: u64,
@@ -537,6 +549,8 @@ enum WorkerResult {
     },
     /// One throttled job snapshot from the worker that owns the transfer.
     Progress(Box<progress::Snapshot>),
+    /// The desktop job notice's Cancel action was invoked; the UI runs the Cancel button's path.
+    JobNoticeCancel,
     /// Recursive size of a folder shown in Properties; `path` identifies the dialog it belongs to
     /// and `generation` identifies the walk that produced it, so a completion queued by a
     /// previous dialog for the same path cannot fill a reopened one.
@@ -586,6 +600,14 @@ enum WorkerResult {
     },
     Completed(Result<String, String>),
     RenameCompleted(Result<String, String>),
+    /// A new folder's path, so its inline rename starts once a listing shows it.
+    FolderCreated(Result<PathBuf, String>),
+    /// Outcome of a batch rename. `keep_open` is false when a step could not be put back, so the
+    /// dialog closes rather than offering a retry against a changed folder.
+    BulkRenameCompleted {
+        result: Result<String, String>,
+        keep_open: bool,
+    },
     /// Rebuilt sidebar places from the background loader; `generation` drops a stale result.
     Places {
         generation: u64,
@@ -627,6 +649,12 @@ enum WorkerResult {
         directory: PathBuf,
         move_it: bool,
         count: usize,
+    },
+    /// Pre-flight verdict for a paste, drop or duplicate. The destination is canonicalized and probed on the aux pool.
+    TransferValidated {
+        intent: TransferIntent,
+        directory: PathBuf,
+        verdict: Verdict,
     },
     /// Default-app lookup for a double-clicked file; `Ok(false)` means no default, so the chooser opens.
     OpenResolved {
@@ -811,6 +839,9 @@ enum Pending {
         sources: Vec<PathBuf>,
         directory: PathBuf,
     },
+    /// An executable or AppImage the user chose to run from its prompt (never run by a double-click).
+    /// The identity is the file the prompt showed; the run goes ahead only while the path still names it.
+    Run(PathBuf, flamewm_explorer::run_file::RunIdentity),
 }
 /// One modal at a time. Buttons map to fixed slots: primary, secondary, tertiary, cancel.
 enum Dialog {
@@ -858,8 +889,18 @@ enum EditMode {
     Path,
     Search,
     Rename,
+    /// Several items selected: the typed name pattern renames all of them (`#` runs are counters).
+    BulkRename,
     PlaceName,
     Mode,
+    /// Ctrl+S: the typed wildcard pattern selects the visible matching rows.
+    Select,
+}
+/// A row to select once a listing of `folder` shows it. `rename` also starts that row's inline rename.
+struct PendingSelection {
+    folder: PathBuf,
+    path: PathBuf,
+    rename: bool,
 }
 struct ExplorerApp {
     model: Explorer,
@@ -891,6 +932,12 @@ struct ExplorerApp {
     edit: Option<EditMode>,
     field: flamewm_explorer::TextField,
     rename_target: Option<PathBuf>,
+    /// Items of the open batch-rename field, in display order; read only while `edit` is `BulkRename`.
+    bulk_rename: Option<Vec<PathBuf>>,
+    /// Row to select, and whether to start its rename, once the listing that shows the result arrives.
+    pending_selection: Option<PendingSelection>,
+    /// Paths handed to the trash or delete worker; its completion picks the row to keep selected.
+    removal_paths: Vec<PathBuf>,
     /// Folder or file of the last local create/rename, so a refusal can open its popup.
     op_path: Option<(PathBuf, flamewm_explorer::access::Operation)>,
     theme: ExplorerTheme,
@@ -910,6 +957,8 @@ struct ExplorerApp {
     /// The session-bus connect is deferred to the first determinate transfer (it blocks on D-Bus), once.
     job_view_tried: bool,
     job_path: Option<String>,
+    /// Desktop notice with progress and a Cancel action for the running file operation.
+    job_notice: flamewm_explorer::job_notice::Slot,
     context_on_entry: bool,
     rubber: Option<((f32, f32), (f32, f32))>,
     activity: Option<String>,
@@ -951,12 +1000,16 @@ struct ExplorerApp {
     /// Scrollbar thumb drag: pointer y and the origin at press time.
     scroll_drag: Option<(f32, usize)>,
     column_sort: ColumnSort,
+    /// The view preferences this window last loaded or wrote; a save writes only what differs from it.
+    saved_prefs: prefs::Prefs,
     typed: String,
     typed_at: Option<Instant>,
     dialog: Option<Dialog>,
     /// Focused button slot of the open dialog; while the Open With chooser is
     /// open it holds that dialog's footer focus (rows, Open, Always open).
     dialog_focus: usize,
+    /// The dialog button a press began on while a dialog was open; only its release runs the button.
+    dialog_press: Option<String>,
     /// One paste waiting for a busy operation or an open dialog to finish; the latest paste wins.
     deferred_transfer: Option<(Vec<PathBuf>, PathBuf, bool)>,
     ark: bool,
@@ -1314,18 +1367,16 @@ fn run() -> Result<(), String> {
         // The first frame shows the quick sidebar; the full one (mount table, GVFS shares) follows as WorkerResult::Places.
         app.reload_places_async();
     }
-    // The listing starts before the template decodes, so rows stream in while the window is built.
-    app.borrow_mut().scan();
-    drop(span);
-    let span = flamewm_profiler::start("explorer.startup.template");
-    let mut doc = decode_document(UI)?.with_file_drop_target();
-    drop(span);
-    let span = flamewm_profiler::start("explorer.startup.prefs");
+    // Saved view preferences apply before the first listing: the request carries the hidden flag and the
+    // sort order, so applying them after it would leave the first listing unfiltered or in the default order.
+    let prefs_span = flamewm_profiler::start("explorer.startup.prefs");
     let saved = prefs::load(&prefs::config_dir());
     {
         let mut app = app.borrow_mut();
         app.model.hidden = saved.show_hidden;
         app.show_type = saved.show_type;
+        app.column_sort = saved.sort;
+        app.saved_prefs = saved;
         app.widths = Widths {
             modified: saved.col_modified as f32,
             size: saved.col_size as f32,
@@ -1333,6 +1384,12 @@ fn run() -> Result<(), String> {
         }
         .clamped();
     }
+    drop(prefs_span);
+    // The listing starts before the template decodes, so rows stream in while the window is built.
+    app.borrow_mut().scan();
+    drop(span);
+    let span = flamewm_profiler::start("explorer.startup.template");
+    let mut doc = decode_document(UI)?.with_file_drop_target();
     drop(span);
     let span = flamewm_profiler::start("explorer.startup.properties");
     if let Some(target) = properties_target {
@@ -1737,8 +1794,16 @@ mod open_status_tests;
 mod input_focus_tests;
 
 #[cfg(test)]
+#[path = "tests/run_prompt_tests.rs"]
+mod run_prompt_tests;
+
+#[cfg(test)]
 #[path = "tests/preview_key_tests.rs"]
 mod preview_key_tests;
+
+#[cfg(test)]
+#[path = "tests/shortcut_parity_tests.rs"]
+mod shortcut_parity_tests;
 
 #[cfg(test)]
 #[path = "tests/search_visible_app_tests.rs"]

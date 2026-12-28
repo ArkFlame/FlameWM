@@ -689,6 +689,20 @@ pub fn saved_appearance() -> (Option<String>, u32) {
     (theme, size)
 }
 
+/// The directories the login screen searches for cursor themes. `xcursor` replaces its default list
+/// (which starts with the user's `~/.icons` and `XDG_DATA_HOME/icons`) with `XCURSOR_PATH`, so setting
+/// it keeps the login screen off the user's themes.
+const GREETER_CURSOR_PATH: &str = "/usr/share/icons:/usr/share/pixmaps";
+
+/// Greeter mode: points the cursor lookup at the system directories only. Must run before any thread or
+/// child starts, as [`export_session_theme`] does.
+pub fn restrict_to_system_themes() {
+    flamewm_session_core::apply_current_process_env(&BTreeMap::from([(
+        "XCURSOR_PATH".to_owned(),
+        GREETER_CURSOR_PATH.to_owned(),
+    )]));
+}
+
 /// Resolves the session cursor theme exactly as the X11 session does and exports it, so `XWayland`,
 /// the X11 clients and this compositor share it. Must run before any thread or child starts.
 pub fn export_session_theme(saved_theme: Option<&str>, saved_size: u32) {
@@ -919,6 +933,16 @@ mod tests {
             &pixels[..4],
             &[0x00, 0x00, 0x00, 0xff],
             "hotspot pixel is the outline"
+        );
+    }
+
+    #[test]
+    fn greeter_cursor_path_names_only_system_directories() {
+        assert!(
+            GREETER_CURSOR_PATH
+                .split(':')
+                .all(|dir| dir.starts_with("/usr/")),
+            "greeter cursor search reads a non-system directory: {GREETER_CURSOR_PATH}"
         );
     }
 

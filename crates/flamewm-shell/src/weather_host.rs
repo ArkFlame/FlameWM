@@ -43,6 +43,14 @@ fn weather_retry_delay(consecutive_failures: u8, cap: Duration) -> Duration {
     WEATHER_RETRY_BASE.saturating_mul(1_u32 << shift).min(cap)
 }
 
+/// Whether a network-bound refresh may run now. Only a network reported as unavailable holds it back:
+/// `Unknown` counts as reachable so startup is not held, and a fetch that fails there backs off.
+/// Shared by the forecast and the automatic-location lookup so both follow one rule.
+#[must_use]
+pub fn network_may_fetch(availability: flamewm_api::system::ServiceAvailability) -> bool {
+    availability != flamewm_api::system::ServiceAvailability::Unavailable
+}
+
 /// Same forecast content, ignoring the fetch timestamp. An unchanged payload keeps the
 /// previous state so nothing is re-projected or re-published.
 fn same_forecast(

@@ -297,14 +297,78 @@ pub(crate) fn live_cover(
     covering.filter(|&id| live(id))
 }
 
-/// Whether every output has a walk cover, so an entry the walk drops beneath a cover (a Dock or a
-/// below-window) is off screen everywhere. One uncovered output keeps it on screen. Output indexing
-/// matches `State::cover_flipped`: one slot for the primary when `output_handles` is empty.
+/// The cover on `output` that also holds that output's Top layers and docks back. A fullscreen window
+/// that is not active (see `cover_active_on`) still hides everything beneath it through `walk_cover_on`,
+/// but its panels paint above it, so only this active cover yields them.
+pub(crate) fn walk_active_cover_on(state: &State, output: &Output) -> Option<WindowId> {
+    walk_cover_on(state, output).filter(|&id| cover_active_on(state, output, id))
+}
+
+/// Whether `cover` on `output` is the active fullscreen window. Mirrors KWin's
+/// `Window::isActiveFullScreen` (`.vendor/kwin-master/src/window.cpp:2366`): the cover holds the
+/// keyboard, or it is a main window of the focused window, or the focused window is on another output.
+/// Keyboard focus is the seat's, so a layer surface, popup or on-screen keyboard that takes it leaves
+/// the game inactive and its panels return above it.
+pub(crate) fn cover_active_on(state: &State, output: &Output, cover: WindowId) -> bool {
+    let holds_keyboard = state
+        .window_wl_surface(cover)
+        .is_some_and(|surface| state.keyboard_on(&surface));
+    let focus = state.focused;
+    let focus_is_child = focus.is_some_and(|id| is_transient_child_of(state, id, cover));
+    let focus_on_other_output = focus
+        .and_then(|id| state.model.get(id))
+        .is_some_and(|window| {
+            state.output_rect_for_rect(window.rect) != state.output_rect_of_handle(output)
+        });
+    cover_is_active(holds_keyboard, focus_is_child, focus_on_other_output)
+}
+
+/// KWin's active-fullscreen rule as a pure decision, so it is testable without a `State`.
+fn cover_is_active(
+    holds_keyboard: bool,
+    focus_is_child: bool,
+    focus_on_other_output: bool,
+) -> bool {
+    holds_keyboard || focus_is_child || focus_on_other_output
+}
+
+/// Whether `child` is a transient of `parent`. A Wayland toplevel answers with the parent it recorded
+/// through `xdg_toplevel.set_parent`; an X11 window answers with its `WM_TRANSIENT_FOR`.
+fn is_transient_child_of(state: &State, child: WindowId, parent: WindowId) -> bool {
+    if let Some(recorded) = state
+        .window_wl_surface(child)
+        .and_then(|surface| crate::handlers::transient_parent_of(&surface))
+    {
+        return recorded == parent;
+    }
+    match (state.x11_window(child), state.x11_window(parent)) {
+        (Some(x11_child), Some(x11_parent)) => {
+            x11_child.is_transient_for() == Some(x11_parent.window_id())
+        }
+        _ => false,
+    }
+}
+
+/// Whether every output has a walk cover, so an entry the walk drops beneath any cover (a below-window)
+/// is off screen everywhere. One uncovered output keeps it on screen.
 pub(crate) fn covered_on_every_output(state: &State) -> bool {
+    every_output_covered_by(state, walk_cover_on)
+}
+
+/// `covered_on_every_output` for Docks, which the walk drops only under the active cover.
+pub(crate) fn docks_covered_on_every_output(state: &State) -> bool {
+    every_output_covered_by(state, walk_active_cover_on)
+}
+
+/// Output indexing matches `State::cover_flipped`: one slot for the primary when `output_handles` is empty.
+fn every_output_covered_by(
+    state: &State,
+    cover_of: impl Fn(&State, &Output) -> Option<WindowId>,
+) -> bool {
     let outputs = state.output_handles.len().max(1);
     (0..outputs).all(|index| {
         let output = state.output_handles.get(index).unwrap_or(&state.output);
-        walk_cover_on(state, output).is_some()
+        cover_of(state, output).is_some()
     })
 }
 
@@ -370,6 +434,22 @@ pub(crate) fn backdrop_hidden_by_cover_on(state: &State, output: &Output) -> boo
     opaque_cover_on(covering, top.map(|id| (id, above)))
 }
 
+/// A placed fullscreen override-redirect window (an XWayland game) that does not hold the keyboard.
+/// It is still drawn, beneath the managed windows and the Docks (step 3c), and `pointer_target` gives
+/// it no input, so a game left behind by Alt+Tab cannot cover the taskbar or take desktop clicks.
+pub(crate) fn unmanaged_unfocused_fullscreen(
+    state: &State,
+    entry: &crate::xwayland::Unmanaged,
+) -> bool {
+    entry.kind == Kind::Other
+        && !entry.below
+        && entry.placed.is_some()
+        && !entry
+            .surface
+            .wl_surface()
+            .is_some_and(|surface| state.keyboard_on(&surface))
+}
+
 fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem) -> bool) {
     macro_rules! emit {
         ($item:expr) => {
@@ -378,14 +458,15 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
             }
         };
     }
-    // A fullscreen window covering THIS output hides its panels (Top layers) and docks, as in KWin:
-    // they do not paint or take pointer input over a game. Only that output is affected.
+    // A fullscreen window covering THIS output hides everything beneath it (desktop, lower windows).
+    // Its panels (Top layers and docks) yield only while it is the active fullscreen (KWin
+    // `isActiveFullScreen`): an unfocused game keeps them painted above it. Only that output is affected.
     // Same occlusion update `covering_fullscreen` runs. The cover is the one `walk_cover_on` accepts, so a
     // fullscreen window the walk skips (no surface yet, or no model entry) does not push the Top layers
     // and docks beneath every managed window on this output.
     xwayland_occlusion::update(state);
     let covering = walk_cover_on(state, output);
-    let fullscreen_top = covering.is_some();
+    let fullscreen_top = covering.is_some_and(|id| cover_active_on(state, output, id));
     // 1. Overlay layer surfaces always lead; Top layer surfaces follow unless fullscreen covers them.
     {
         let map = layer_map_for_output(output);
@@ -405,8 +486,14 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
             }
         }
     }
+    // The Present Windows overview replaces every window on its output with a thumbnail (`render::overview_paint`),
+    // so pointer hits and the scanout gate must not see the hidden windows beneath it. Layers above stay.
+    if state.overview_covers(output) {
+        return;
+    }
     // 2. Override-redirect windows drawn above managed ones (docks, menus, tooltips). Docks yield to
-    // a fullscreen top window, so only their non-dock siblings (menus, tooltips) stay above it.
+    // a fullscreen top window, so only their non-dock siblings (menus, tooltips) stay above it. A
+    // fullscreen game that lost the keyboard is not here: it is drawn in step 3c.
     for item in state
         .unmanaged
         .iter()
@@ -414,6 +501,7 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
         .rev()
         .filter(|(_, entry)| !entry.below)
         .filter(|(_, entry)| !fullscreen_top || entry.kind != Kind::Dock)
+        .filter(|(_, entry)| !unmanaged_unfocused_fullscreen(state, entry))
         .map(|(index, _)| SceneItem::Unmanaged(index))
     {
         emit!(item);
@@ -452,6 +540,19 @@ fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem
             // fullscreen cover, so it is neither built, painted nor hit-tested (FULLSCREEN-HIDDEN).
             return;
         }
+    }
+    // 3c. A fullscreen override-redirect window that lost the keyboard (a game left behind by Alt+Tab)
+    // is drawn beneath the managed windows and the Docks. `pointer_target` skips it for input, so it
+    // never takes a click from the taskbar or the desktop.
+    for item in state
+        .unmanaged
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, entry)| unmanaged_unfocused_fullscreen(state, entry))
+        .map(|(index, _)| SceneItem::Unmanaged(index))
+    {
+        emit!(item);
     }
     // 3b. Under a fullscreen top window, the Top layers and docks that were held back.
     if fullscreen_top {
@@ -932,5 +1033,15 @@ mod cover_tests {
             fullscreen_cover_in_stack([other_output, fullscreen], output),
             Some(1)
         );
+    }
+
+    #[test]
+    fn a_cover_is_active_when_it_holds_focus_its_child_holds_it_or_focus_is_on_another_output() {
+        use super::cover_is_active;
+        // KWin `isActiveFullScreen`: nothing holds focus means the cover is not active, so panels show.
+        assert!(!cover_is_active(false, false, false));
+        assert!(cover_is_active(true, false, false));
+        assert!(cover_is_active(false, true, false));
+        assert!(cover_is_active(false, false, true));
     }
 }

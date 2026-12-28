@@ -1,4 +1,7 @@
 use super::*;
+use crate::TransferIntent;
+use flamewm_explorer::ops::Verdict;
+use std::path::PathBuf;
 use std::sync::mpsc;
 
 fn app_at(path: &str) -> (ExplorerApp, mpsc::Receiver<WorkerJob>) {
@@ -104,4 +107,37 @@ fn a_paste_while_busy_is_deferred_and_the_latest_one_wins() {
     // Still held while busy: replay waits for the operation to finish.
     app.resume_deferred_transfer();
     assert!(app.deferred_transfer.is_some());
+}
+
+#[test]
+fn finish_validated_while_busy_drops_the_stale_verdict() {
+    let (mut app, _scan_rx) = app_at("/tmp");
+    app.busy = true;
+    app.finish_validated(
+        TransferIntent::Duplicate,
+        PathBuf::from("/tmp/flamewm-nav-dst"),
+        Verdict::Run(vec![PathBuf::from("/tmp/flamewm-nav-src")]),
+    );
+    assert_eq!(app.model.status, "Transfer cancelled: another operation started first");
+    assert!(app.dialog.is_none());
+    assert!(app.deferred_transfer.is_none());
+}
+
+#[test]
+fn finish_validated_no_op_and_refusal_set_only_their_status() {
+    let (mut app, _scan_rx) = app_at("/tmp");
+    app.finish_validated(
+        TransferIntent::Drop { force_copy: true },
+        PathBuf::from("/tmp/flamewm-nav-dst"),
+        Verdict::NoOp,
+    );
+    assert_eq!(app.model.status, "Drop cancelled (nothing to copy)");
+    app.finish_validated(
+        TransferIntent::Paste { move_it: true },
+        PathBuf::from("/tmp/flamewm-nav-dst"),
+        Verdict::Refuse("Destination is read-only"),
+    );
+    assert_eq!(app.model.status, "Destination is read-only");
+    assert!(app.dialog.is_none());
+    assert!(!app.busy);
 }

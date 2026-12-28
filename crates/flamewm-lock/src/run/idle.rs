@@ -98,7 +98,9 @@ impl LockLoop {
             // Report the first refusal only, not one line per attempt.
             static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
             if WARNED.set(()).is_ok() {
-                eprintln!("flamewm-lock: display power on refused, retrying every 250 ms");
+                flamewm_api::diag_eprintln!(
+                    "flamewm-lock: display power on refused, retrying every 250 ms"
+                );
             }
             self.set_display_retry_deadline(display_retry_deadline(self.display_retry_last));
         }

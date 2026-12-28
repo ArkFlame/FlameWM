@@ -1,0 +1,23 @@
+[package]
+name = "flamewm-xembed-tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The X11 tray owner adds x11rb with the Composite and Damage extensions. The StatusNotifierItem
+# export runs on the session bus through the shared D-Bus and reactor facades.
+[dependencies]
+dbus.workspace = true
+flamewm-api = { path = "../flamewm-api" }
+flamewm-dbus-reactor = { path = "../flamewm-dbus-reactor" }
+flamewm-reactor = { path = "../flamewm-reactor" }
+x11rb = { workspace = true, features = ["composite", "damage", "shape", "xtest"] }
+
+[[bin]]
+name = "flamewm-xembed-tray"
+path = "src/bin/flamewm-xembed-tray.rs"
+
+[lints]
+workspace = true

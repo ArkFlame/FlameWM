@@ -118,6 +118,10 @@ pub struct NetworkSnapshot {
     pub vpn_profiles: Vec<VpnProfileSnapshot>,
     /// Saved wireless profiles, sorted by id then settings object path. Additive: defaults to empty.
     pub wifi_profiles: Vec<WifiProfileSnapshot>,
+    /// `Some` while `NetworkManager` reports a captive portal (connectivity PORTAL). The string is
+    /// the `http`/`https` URL to open, validated by the producer; empty when none is safe to offer.
+    /// Additive: defaults to `None`.
+    pub captive_portal: Option<String>,
 }
 
 /// One saved wireless connection. `path` is its stable `NetworkManager` settings identity.
@@ -157,6 +161,7 @@ impl Default for NetworkSnapshot {
             pending_secret: None,
             vpn_profiles: Vec::new(),
             wifi_profiles: Vec::new(),
+            captive_portal: None,
         }
     }
 }
@@ -443,6 +448,16 @@ impl AudioSnapshot {
     pub fn streams(&self) -> &[AudioStreamSnapshot] {
         &self.streams
     }
+
+    /// The endpoint of `kind` that the server reports as default. Index-free: the producer sets
+    /// `is_default` on the endpoint whose name matches the server default, so the flag and kind
+    /// are the only key available.
+    #[must_use]
+    pub fn default_endpoint(&self, kind: AudioEndpointKind) -> Option<&AudioEndpointSnapshot> {
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.is_default && endpoint.kind == kind)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,6 +558,13 @@ pub enum SystemAction {
     },
     ConnectWifi {
         access_point_path: String,
+        generation: u64,
+    },
+    /// Joins a Wi-Fi network that does not broadcast its SSID. `secret` is a WPA-PSK passphrase or
+    /// 64-digit hex key; `None` joins an open network. The integration validates both.
+    JoinHiddenWifi {
+        ssid: String,
+        secret: Option<String>,
         generation: u64,
     },
     SubmitNetworkSecret {
@@ -671,6 +693,16 @@ impl core::fmt::Debug for SystemAction {
                 .debug_struct("ConnectWifi")
                 .field("access_point_path", access_point_path)
                 .field("generation", generation)
+                .finish(),
+            Self::JoinHiddenWifi {
+                ssid,
+                secret,
+                generation,
+            } => f
+                .debug_struct("JoinHiddenWifi")
+                .field("ssid", ssid)
+                .field("generation", generation)
+                .field("secret", &secret.as_ref().map(|_| "<redacted>"))
                 .finish(),
             Self::SubmitNetworkSecret {
                 request_id,

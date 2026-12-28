@@ -12,6 +12,10 @@ pub const BRIGHTNESS_FLOOR_PERCENT: u8 = 5;
 /// Percent moved by one brightness key press.
 pub const BRIGHTNESS_STEP_PERCENT: u8 = 5;
 
+/// Share of an output's level kept while the idle dim is on. 30% is KDE powerdevil's
+/// `DimDisplay` ratio (`daemon/actions/bundled/dimdisplay.cpp`).
+pub const IDLE_DIM_PERCENT: u8 = 30;
+
 /// Clamps a requested level into the adjustable range.
 #[must_use]
 pub const fn clamp_percent(percent: u8) -> u8 {
@@ -33,6 +37,30 @@ pub const fn step_percent(current: u8, up: bool) -> u8 {
     } else {
         clamp_percent(current.saturating_sub(BRIGHTNESS_STEP_PERCENT))
     }
+}
+
+/// The level an output is dimmed to: `IDLE_DIM_PERCENT` of `percent`, within the adjustable range.
+#[must_use]
+pub const fn dimmed_percent(percent: u8) -> u8 {
+    let scaled = u32::from(clamp_percent(percent)) * IDLE_DIM_PERCENT as u32 / 100;
+    clamp_percent(scaled as u8)
+}
+
+/// Software gain for an output whose hardware carries `hardware` percent. While the idle dim is on,
+/// the gain is the dimmed level. The stored level is never changed by this.
+#[must_use]
+pub const fn software_gain(hardware: u8, idle_dimmed: bool) -> u8 {
+    if idle_dimmed {
+        dimmed_percent(hardware)
+    } else {
+        hardware
+    }
+}
+
+/// Idle time before the outputs dim for `idleDimMinutes`. Zero means the dim is off.
+#[must_use]
+pub fn idle_dim_after(minutes: u16) -> Option<std::time::Duration> {
+    (minutes > 0).then(|| std::time::Duration::from_secs(u64::from(minutes) * 60))
 }
 
 /// Multiplies every entry of the three per-channel curves by `percent / 100`, in place. It runs after
@@ -106,6 +134,31 @@ mod tests {
         scale_curves(&mut curves, 0);
         let floor = u16::try_from(65535_u32 * 5 / 100).expect("fits");
         assert_eq!(curves[0], vec![floor]);
+    }
+
+    #[test]
+    fn idle_dim_keeps_thirty_percent_of_the_level_and_never_goes_below_the_floor() {
+        assert_eq!(dimmed_percent(100), 30);
+        assert_eq!(dimmed_percent(50), 15);
+        assert_eq!(dimmed_percent(60), 18);
+        assert_eq!(dimmed_percent(5), BRIGHTNESS_FLOOR_PERCENT);
+        assert_eq!(dimmed_percent(0), BRIGHTNESS_FLOOR_PERCENT);
+    }
+
+    #[test]
+    fn software_gain_is_the_level_until_the_dim_is_on() {
+        assert_eq!(software_gain(60, false), 60);
+        assert_eq!(software_gain(60, true), 18);
+        assert_eq!(software_gain(100, true), 30);
+    }
+
+    #[test]
+    fn idle_dim_is_off_for_zero_minutes() {
+        assert_eq!(idle_dim_after(0), None);
+        assert_eq!(
+            idle_dim_after(5),
+            Some(std::time::Duration::from_secs(300))
+        );
     }
 
     #[test]

@@ -82,6 +82,28 @@ struct Hover {
     y: f64,
 }
 
+/// Which device a left-button press came from. Each device has its own open-press slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressDevice {
+    Pointer,
+    Touch,
+}
+
+impl PressDevice {
+    /// Index of this device's slot in `Client::open_presses`.
+    fn slot(self) -> usize {
+        self as usize
+    }
+}
+
+/// A press the owner was sent a click for and has not yet been sent the release of: the output
+/// whose window it landed on, and whether its click is still queued (the owner has not seen it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenPress {
+    output: OutputId,
+    queued: bool,
+}
+
 /// One axis's scroll within the pointer frame being collected.
 #[derive(Clone, Copy, Default)]
 struct AxisScroll {
@@ -137,6 +159,10 @@ pub(crate) struct Client {
     pending_clicks: Vec<PointerPoint>,
     /// Left-button releases and touch-ups since the last turn, handed to `on_release` by the loop.
     pending_releases: u32,
+    /// The press each device holds open (indexed by [`PressDevice::slot`]): sent a click, not yet a
+    /// release. Ended by its own release, or when its window or device goes, since the compositor
+    /// sends no release then. The pointer and the touch can each hold one at the same time.
+    open_presses: [Option<OpenPress>; 2],
     /// Wheel scrolls completed by a pointer frame, handed to `on_scroll` by the loop, with the point
     /// they happened at.
     pending_scrolls: Vec<(PointerPoint, ScrollDelta)>,
@@ -203,6 +229,8 @@ impl Client {
             on_scroll,
             on_timer,
             is_clickable,
+            // Taken by `conn::run`, which owns the loop the wake source is registered on.
+            wake: _,
         } = options;
         let bound = Globals {
             compositor: globals
@@ -242,6 +270,7 @@ impl Client {
             repeat: (25, 600),
             pending_clicks: Vec::new(),
             pending_releases: 0,
+            open_presses: [None; 2],
             pending_scrolls: Vec::new(),
             scroll: PointerScroll::default(),
             touch: None,
@@ -327,9 +356,27 @@ impl Client {
             self.hover = None;
             self.hand_cursor = false;
         }
+        // Ends the presses on this output first: a queued click is dropped by the retain below, so
+        // only a press the owner has seen is owed its release.
+        end_output_presses(&mut self.open_presses, &mut self.pending_releases, name);
+        // A touch point on the removed window gets no Up, since its surface is gone: forget it.
+        if !self.touch_is_live() {
+            self.touch_point = None;
+        }
         self.pending_clicks.retain(|click| click.output != name);
         self.pending_scrolls
             .retain(|(point, _)| point.output != name);
+    }
+
+    /// Queues a click for the owner and records it as the press `device` now holds.
+    fn queue_click(&mut self, point: PointerPoint, device: PressDevice) {
+        self.pending_clicks.push(point);
+        record_press(
+            &mut self.open_presses,
+            &mut self.pending_releases,
+            device,
+            point.output,
+        );
     }
 
     /// Hands the key presses and clicks queued since the last turn to the owner, in order, then marks
@@ -337,6 +384,8 @@ impl Client {
     pub(crate) fn deliver_input(&mut self) {
         let keys = std::mem::take(&mut self.pending_keys);
         let clicks = std::mem::take(&mut self.pending_clicks);
+        // Every queued click reaches the owner below, so no open press is still unseen after this.
+        mark_presses_seen(&mut self.open_presses);
         let releases = std::mem::take(&mut self.pending_releases);
         let scrolls = std::mem::take(&mut self.pending_scrolls);
         let mut delivered = false;
@@ -402,9 +451,14 @@ impl Client {
         let Tick { next, changed } = on_timer(now);
         self.timer_next = next;
         if changed {
-            for window in &mut self.windows {
-                window.dirty = true;
-            }
+            self.mark_all_dirty();
+        }
+    }
+
+    /// Marks every window dirty, so the next [`Client::repaint`] paints each one again.
+    pub(crate) fn mark_all_dirty(&mut self) {
+        for window in &mut self.windows {
+            window.dirty = true;
         }
     }
 
@@ -458,8 +512,13 @@ impl Client {
     }
 
     /// Releases the touch device the seat withdrew. The compositor cancels points still down when the
-    /// device goes, so no release is queued; the held point is forgotten here.
+    /// device goes and sends no Up for them, so the held press is ended here; the point is forgotten.
     fn release_touch(&mut self) {
+        end_device_press(
+            &mut self.open_presses,
+            &mut self.pending_releases,
+            PressDevice::Touch,
+        );
         self.touch_point = None;
         if let Some(touch) = self.touch.take()
             && touch.version() >= 3
@@ -481,6 +540,11 @@ impl Client {
 
     /// Drops the pointer and its cursor device when the seat withdraws the pointer capability.
     fn release_pointer(&mut self) {
+        end_device_press(
+            &mut self.open_presses,
+            &mut self.pending_releases,
+            PressDevice::Pointer,
+        );
         if let Some(shape) = self.pointer_shape.take() {
             shape.destroy();
         }
@@ -732,6 +796,83 @@ fn axis_to_delta(axis: AxisScroll) -> f32 {
 fn scaled(logical: u32, scale_120: u32) -> u32 {
     ((u64::from(logical) * u64::from(scale_120) + u64::from(SCALE_ONE / 2)) / u64::from(SCALE_ONE))
         as u32
+}
+
+/// Records that `device` now holds a press on `output`. A press still open in that slot lost its
+/// release (a lost Up, say), so the owner is owed that release before the new press.
+fn record_press(
+    open: &mut [Option<OpenPress>; 2],
+    pending_releases: &mut u32,
+    device: PressDevice,
+    output: OutputId,
+) {
+    let superseded = open[device.slot()].replace(OpenPress {
+        output,
+        queued: true,
+    });
+    if superseded.is_some() {
+        *pending_releases += 1;
+    }
+}
+
+/// Ends `device`'s open press on its release. The owner is owed this release even when no click
+/// was queued for the press, as before; the other device's press is left open.
+fn end_press(
+    open: &mut [Option<OpenPress>; 2],
+    pending_releases: &mut u32,
+    device: PressDevice,
+) {
+    open[device.slot()] = None;
+    *pending_releases += 1;
+}
+
+/// Ends `device`'s open press when the seat withdraws the device. The compositor sends no release
+/// for it, so the owner would hold it for good (a repeating key, for one). The owner gets the
+/// release after any click still queued, since deliver_input sends clicks before releases.
+fn end_device_press(
+    open: &mut [Option<OpenPress>; 2],
+    pending_releases: &mut u32,
+    device: PressDevice,
+) {
+    if open[device.slot()].take().is_some() {
+        *pending_releases += 1;
+    }
+}
+
+/// Ends the open presses on a removed `output`. Their clicks are dropped with the output's queue,
+/// so a press whose click the owner never saw is owed no release; one the owner saw is.
+fn end_output_presses(
+    open: &mut [Option<OpenPress>; 2],
+    pending_releases: &mut u32,
+    output: OutputId,
+) {
+    for slot in open.iter_mut() {
+        let Some(press) = *slot else {
+            continue;
+        };
+        if press.output != output {
+            continue;
+        }
+        *slot = None;
+        if !press.queued {
+            *pending_releases += 1;
+        }
+    }
+}
+
+/// Clears the queued mark on every open press once its click has been handed to the owner.
+fn mark_presses_seen(open: &mut [Option<OpenPress>; 2]) {
+    for press in open.iter_mut().flatten() {
+        press.queued = false;
+    }
+}
+
+/// Turns held-key repeat off when the compositor's rate is zero or negative. A held key that never
+/// falls due would leave the loop waiting with a zero timeout, spinning until the key is lifted.
+fn drop_held_when_repeat_off(held: &mut Option<(u32, Key, Instant)>, rate: i32) {
+    if rate <= 0 {
+        *held = None;
+    }
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for Client {
@@ -986,7 +1127,10 @@ impl Dispatch<WlKeyboard, ()> for Client {
         }
         let mut pressed = None;
         match &event {
-            wl_keyboard::Event::RepeatInfo { rate, delay } => state.repeat = (*rate, *delay),
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.repeat = (*rate, *delay);
+                drop_held_when_repeat_off(&mut state.held, *rate);
+            }
             wl_keyboard::Event::Leave { .. } => state.held = None,
             wl_keyboard::Event::Key {
                 key,
@@ -1075,11 +1219,15 @@ impl Dispatch<WlPointer, ()> for Client {
                     && state.on_click.is_some()
                     && let Some(point) = state.hover_point()
                 {
-                    state.pending_clicks.push(point);
+                    state.queue_click(point, PressDevice::Pointer);
                 }
                 if button == BTN_LEFT && matches!(button_state, WEnum::Value(ButtonState::Released))
                 {
-                    state.pending_releases += 1;
+                    end_press(
+                        &mut state.open_presses,
+                        &mut state.pending_releases,
+                        PressDevice::Pointer,
+                    );
                 }
             }
             wl_pointer::Event::Axis {
@@ -1147,7 +1295,7 @@ impl Dispatch<WlTouch, ()> for Client {
                 if state.on_click.is_some()
                     && let Some(point) = state.hover_point()
                 {
-                    state.pending_clicks.push(point);
+                    state.queue_click(point, PressDevice::Touch);
                 }
             }
             wl_touch::Event::Motion { id, x, y, .. } if state.holds_touch(id) => {
@@ -1158,11 +1306,19 @@ impl Dispatch<WlTouch, ()> for Client {
             }
             wl_touch::Event::Up { id, .. } if state.holds_touch(id) => {
                 state.touch_point = None;
-                state.pending_releases += 1;
+                end_press(
+                    &mut state.open_presses,
+                    &mut state.pending_releases,
+                    PressDevice::Touch,
+                );
             }
             wl_touch::Event::Cancel => {
                 if state.touch_point.take().is_some() {
-                    state.pending_releases += 1;
+                    end_press(
+                        &mut state.open_presses,
+                        &mut state.pending_releases,
+                        PressDevice::Touch,
+                    );
                 }
             }
             _ => {}
@@ -1221,5 +1377,106 @@ mod tests {
             ..AxisScroll::default()
         };
         assert_eq!(axis_to_delta(discrete), 144.0);
+    }
+
+    fn queued(output: OutputId) -> Option<OpenPress> {
+        Some(OpenPress {
+            output,
+            queued: true,
+        })
+    }
+
+    fn seen(output: OutputId) -> Option<OpenPress> {
+        Some(OpenPress {
+            output,
+            queued: false,
+        })
+    }
+
+    #[test]
+    fn a_pointer_and_a_touch_press_are_held_at_once() {
+        let mut open = [None; 2];
+        let mut releases = 0;
+        record_press(&mut open, &mut releases, PressDevice::Pointer, 7);
+        record_press(&mut open, &mut releases, PressDevice::Touch, 7);
+        assert_eq!(open, [queued(7), queued(7)]);
+        assert_eq!(releases, 0);
+        end_press(&mut open, &mut releases, PressDevice::Pointer);
+        assert_eq!(open, [None, queued(7)], "the touch press stays open");
+        assert_eq!(releases, 1);
+        end_device_press(&mut open, &mut releases, PressDevice::Touch);
+        assert_eq!(open, [None, None]);
+        assert_eq!(releases, 2, "the withdrawn touch's press is released too");
+    }
+
+    #[test]
+    fn a_withdrawn_pointer_does_not_end_the_touch_press() {
+        let mut open = [None; 2];
+        let mut releases = 0;
+        record_press(&mut open, &mut releases, PressDevice::Pointer, 7);
+        record_press(&mut open, &mut releases, PressDevice::Touch, 3);
+        end_device_press(&mut open, &mut releases, PressDevice::Pointer);
+        assert_eq!(open, [None, queued(3)]);
+        assert_eq!(releases, 1, "only the pointer's press is released");
+    }
+
+    #[test]
+    fn a_superseded_press_is_owed_its_release() {
+        let mut open = [None; 2];
+        let mut releases = 0;
+        record_press(&mut open, &mut releases, PressDevice::Touch, 7);
+        record_press(&mut open, &mut releases, PressDevice::Touch, 7);
+        assert_eq!(open, [None, queued(7)]);
+        assert_eq!(releases, 1, "the lost release of the first press is owed");
+    }
+
+    #[test]
+    fn a_release_with_no_open_press_is_still_owed() {
+        let mut open = [None; 2];
+        let mut releases = 0;
+        end_press(&mut open, &mut releases, PressDevice::Pointer);
+        assert_eq!((open, releases), ([None, None], 1));
+    }
+
+    #[test]
+    fn a_withdrawn_device_with_no_press_owes_nothing() {
+        let mut open = [None; 2];
+        let mut releases = 0;
+        end_device_press(&mut open, &mut releases, PressDevice::Touch);
+        assert_eq!((open, releases), ([None, None], 0));
+    }
+
+    #[test]
+    fn a_removed_output_releases_only_the_presses_the_owner_saw() {
+        let mut open = [seen(7), queued(7)];
+        let mut releases = 0;
+        end_output_presses(&mut open, &mut releases, 7);
+        assert_eq!(open, [None, None]);
+        assert_eq!(releases, 1, "the queued click is dropped, so its press owes nothing");
+    }
+
+    #[test]
+    fn a_removed_output_leaves_presses_on_other_outputs() {
+        let mut open = [queued(3), None];
+        let mut releases = 0;
+        end_output_presses(&mut open, &mut releases, 7);
+        assert_eq!(open, [queued(3), None]);
+        assert_eq!(releases, 0);
+    }
+
+    #[test]
+    fn delivery_marks_every_open_press_seen() {
+        let mut open = [queued(7), queued(3)];
+        mark_presses_seen(&mut open);
+        assert_eq!(open, [seen(7), seen(3)]);
+    }
+
+    #[test]
+    fn a_zero_repeat_rate_drops_the_held_key() {
+        let mut held = Some((30_u32, Key::Backspace, Instant::now()));
+        drop_held_when_repeat_off(&mut held, 25);
+        assert!(held.is_some(), "a positive rate keeps the repeat");
+        drop_held_when_repeat_off(&mut held, 0);
+        assert!(held.is_none(), "rate zero turns repeat off, so nothing stays due");
     }
 }

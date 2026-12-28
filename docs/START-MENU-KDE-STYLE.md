@@ -39,9 +39,16 @@ Application Menu (kicker).
   with the hovered row. It lists the category's apps (icon + bold label) in alphabetical order.
   Clicking an app launches it and closes the menu. Left/Escape returns to the rail; Escape on
   the closed rail closes the menu.
-- Power / Session shows the session actions the capabilities allow: Lock, Log Out, Sleep
-  (suspend), Restart, Shut Down. Switch User and Hibernate have no `SessionAction` or
-  capability today, so they are not offered.
+- Power / Session shows the session actions the session advertises: Lock, Log Out, Sleep
+  (suspend), Hibernate, Restart, Shut Down. Each row is shown only when its `SessionCapabilities`
+  flag is set (`lock`, `logout`, `suspend`, `hibernate`, `reboot`, `shutdown`). Switch User has no
+  `SessionAction` or capability today, so it is not offered.
+- Log Out, Restart and Shut Down ask first while `start.confirmSessionActions` is on (the
+  default). The Power rows give way to a confirm strip that reuses the lock screen's wording: the
+  prompt "Are you sure?", the action's button (Log Out, Restart or Shut Down) and Cancel. Enter or
+  the button confirms; Cancel or Escape drops the question and the Power rows return. Lock, Sleep
+  and Hibernate act at once. Changing the category, or closing Start, also drops the question.
+  Turning the setting off performs these three actions at once, as before.
 - The search field sits at the bottom of the rail. The All Programs / Back to categories row
   appears above it only when enabled.
 - All Programs and search results stay in the flyout; the rail is never replaced.
@@ -85,6 +92,7 @@ clamps each result to the work area, and both columns scroll inside when capped.
 | `start.showAllProgramsButton` | `false` | All programs button |
 | `start.startInAllPrograms` | `false` | Open in All programs |
 | `start.showSearchBox` | `false` | Search box |
+| `start.confirmSessionActions` | `true` | Confirm Log Out, Restart and Shut Down |
 
 The typed schema lives in `flamewm-platform` (`ProductSettings` + `STABLE_SETTINGS`), the key
 names in `flamewm_api::settings`, the labels in `ui/settings.html`, and the shell reads them in

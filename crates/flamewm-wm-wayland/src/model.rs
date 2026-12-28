@@ -214,6 +214,10 @@ pub struct Managed {
     pub client_side: bool,
     /// Un-margined tile frame of a snapped window; edge-tile resize moves this, then re-applies margin.
     pub snap_frame: flamewm_api::Rect,
+    /// An exact tile a snapped window was placed on by tile-workspace or edge-tile resize, as
+    /// `(work area, un-margined tile)`. Reflow reuses it instead of the canonical snap target, so
+    /// the arrangement survives a margin, titlebar or work-area change. `snap_to` clears it.
+    pub snap_tile: Option<(flamewm_api::Rect, flamewm_api::Rect)>,
     /// The client's declared `(min_w, min_h)` size limit, `(0, 0)` when it declares none. Every
     /// snapped rebuild reads it, so no reflow can configure a tile below it. Kept current by
     /// [`WindowModel::set_client_min`] and by each snap or edge resize.
@@ -255,6 +259,9 @@ pub struct Managed {
     /// and cleared only when the window is removed on unmap. Alt+Return reads it to admit a windowed
     /// window into fullscreen.
     pub fullscreen_requested: bool,
+    /// The window asked for attention: an activation request it made was refused, and it did not
+    /// hold focus. Published as the snapshot's `attention`; cleared when the window takes focus.
+    pub urgent: bool,
 }
 
 impl Managed {
@@ -680,6 +687,7 @@ impl WindowModel {
             titlebars: self.titlebars,
             client_side: false,
             snap_frame: flamewm_api::Rect::new(rect.x, rect.y, rect.w, rect.h),
+            snap_tile: None,
             client_min: (0, 0),
             restore: rect,
             maximize_restore_mode: Mode::Normal,
@@ -695,6 +703,7 @@ impl WindowModel {
             cover_restore_mode: Mode::Normal,
             cover_restore_rect: rect,
             fullscreen_requested: false,
+            urgent: false,
         });
         self.bump_revision();
     }
@@ -703,6 +712,17 @@ impl WindowModel {
     pub(crate) fn note_fullscreen_requested(&mut self, id: WindowId) {
         if let Some(window) = self.get_mut(id) {
             window.fullscreen_requested = true;
+        }
+    }
+
+    /// Sets or clears the window's attention request. A change bumps the model revision.
+    pub(crate) fn set_urgent(&mut self, id: WindowId, urgent: bool) {
+        let Some(window) = self.get_mut(id) else {
+            return;
+        };
+        if window.urgent != urgent {
+            window.urgent = urgent;
+            self.bump_revision();
         }
     }
 
@@ -798,10 +818,25 @@ impl WindowModel {
             .map(|w| w.id)
     }
 
-    /// Alt+Tab order: every managed window, most recently stacked first. Minimised and
-    /// other-workspace windows stay listed, as in `KWin`'s `TabBox`, so their last frame can be shown.
-    pub fn switcher_order(&self) -> Vec<WindowId> {
-        self.windows.iter().rev().map(|w| w.id).collect()
+    /// Alt+Tab order (most recently stacked first), limited to the current workspace unless
+    /// `all_workspaces` (`switcherAllWorkspaces`). Minimised windows stay listed, and so do windows
+    /// on other workspaces when the setting is on, so their last frame can be shown, as in `KWin`'s
+    /// `TabBox`. The model has no sticky state yet, so no window is sticky here; the shared
+    /// predicate still takes the term, ready for when it does.
+    pub fn switcher_order_in_scope(&self, all_workspaces: bool) -> Vec<WindowId> {
+        self.windows
+            .iter()
+            .rev()
+            .filter(|w| {
+                flamewm_api::switcher::in_switcher_scope(
+                    all_workspaces,
+                    self.current,
+                    w.workspace,
+                    false,
+                )
+            })
+            .map(|w| w.id)
+            .collect()
     }
 
     /// True when `id` is minimised or on another workspace, so nothing of it is on screen.
@@ -1306,7 +1341,36 @@ impl WindowModel {
         window.detached_borderless = false;
         window.mode = Mode::Snapped(target);
         window.client_min = client_min;
+        window.snap_tile = None;
         relayout_snapped(window, target, work, margin);
+        self.bump_revision();
+    }
+
+    /// Places a snapped window on an exact `tile` (un-margined, in `work`) under the `target` mode,
+    /// as tile-workspace does. The tile is kept only when the client's declared minimum fits it;
+    /// otherwise the window keeps the canonical placement [`Self::snap_to`] gave it.
+    pub fn snap_to_tile(
+        &mut self,
+        id: WindowId,
+        target: SnapTarget,
+        tile: flamewm_api::Rect,
+        work: Rect,
+        restore: Rect,
+        client_min: (i32, i32),
+    ) {
+        self.snap_to(id, target, work, restore, client_min);
+        let margin = self.window_margin;
+        let area = api_rect(work);
+        let Some(window) = self.get_mut(id) else {
+            return;
+        };
+        let client = client_from_frame(apply_window_margin(tile, area, margin), window.band_drawn());
+        if client.w < client_min.0 || client.h < client_min.1 {
+            return;
+        }
+        window.snap_tile = Some((area, tile));
+        window.snap_frame = tile;
+        window.rect = client;
         self.bump_revision();
     }
 
@@ -1388,6 +1452,7 @@ impl WindowModel {
             let min = client_min(wid);
             if let Some(window) = self.get_mut(wid) {
                 window.snap_frame = tile;
+                window.snap_tile = Some((work, tile));
                 window.client_min = min;
                 window.rect =
                     client_from_frame(apply_window_margin(tile, work, margin), window.band_drawn());
@@ -1871,6 +1936,39 @@ mod rect_overflow_tests {
 }
 
 #[cfg(test)]
+mod rect_cover_tests {
+    use super::Rect;
+
+    #[test]
+    fn two_snapped_halves_do_not_cover_each_other() {
+        let left = Rect::new(2, 33, 765, 774);
+        let right = Rect::new(769, 33, 765, 774);
+        assert!(!left.covers(right));
+        assert!(!right.covers(left));
+    }
+
+    #[test]
+    fn maximized_frame_covers_both_snapped_client_rects() {
+        let maximized = Rect::new(2, 2, 1532, 805);
+        assert!(maximized.covers(Rect::new(2, 33, 765, 774)));
+        assert!(maximized.covers(Rect::new(769, 33, 765, 774)));
+    }
+
+    #[test]
+    fn a_rect_one_pixel_past_any_edge_is_not_covered() {
+        let maximized = Rect::new(2, 2, 1532, 805);
+        // Right edge: x + w = 1535 > 1534.
+        assert!(!maximized.covers(Rect::new(2, 2, 1533, 805)));
+        // Bottom edge: y + h = 808 > 807.
+        assert!(!maximized.covers(Rect::new(2, 2, 1532, 806)));
+        // Left edge: x = 1 < 2.
+        assert!(!maximized.covers(Rect::new(1, 2, 1532, 805)));
+        // Top edge: y = 1 < 2.
+        assert!(!maximized.covers(Rect::new(2, 1, 1532, 805)));
+    }
+}
+
+#[cfg(test)]
 mod fullscreen_restore_tests {
     use super::*;
 
@@ -1921,6 +2019,28 @@ mod fullscreen_restore_tests {
 #[cfg(test)]
 mod revision_tests {
     use super::*;
+
+    #[test]
+    fn attention_request_is_per_window_and_only_a_change_bumps_the_revision() {
+        let mut model = WindowModel::new(2);
+        model.add(1, Rect::new(0, 100, 600, 400), 0);
+        model.add(2, Rect::new(0, 100, 600, 400), 0);
+        assert!(!model.managed()[0].urgent, "a new window asks for nothing");
+        let before = model.revision();
+        model.set_urgent(1, true);
+        assert!(model.get(1).is_some_and(|window| window.urgent));
+        assert!(!model.get(2).is_some_and(|window| window.urgent));
+        assert_ne!(model.revision(), before, "raising a request bumps");
+        let raised = model.revision();
+        model.set_urgent(1, true);
+        assert_eq!(model.revision(), raised, "a repeated request is a no-op");
+        model.set_urgent(1, false);
+        assert!(!model.get(1).is_some_and(|window| window.urgent));
+        let cleared = model.revision();
+        assert_ne!(cleared, raised, "clearing a request bumps");
+        model.set_urgent(99, true);
+        assert_eq!(model.revision(), cleared, "an unknown window changes nothing");
+    }
 
     #[test]
     fn canonical_mutators_bump_revision_and_no_ops_do_not() {

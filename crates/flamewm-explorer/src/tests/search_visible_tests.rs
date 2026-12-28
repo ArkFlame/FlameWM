@@ -186,3 +186,83 @@ fn leaving_a_tab_drops_the_search_results_it_ran() {
     assert!(model.switch_tab(1));
     assert!(model.tab().search_rows().is_none());
 }
+
+/// A listed folder `/tmp/root` with one row per name.
+fn listing_tab(names: &[&str]) -> Tab {
+    let mut tab = Tab::new(PathBuf::from("/tmp/root"));
+    tab.set_entries(
+        names
+            .iter()
+            .map(|name| {
+                Entry::new(
+                    PathBuf::from(format!("/tmp/root/{name}")),
+                    (*name).to_string(),
+                    false,
+                    false,
+                    0,
+                    None,
+                )
+            })
+            .collect(),
+    );
+    tab
+}
+
+#[test]
+fn wildcard_pattern_matches_names_case_insensitively() {
+    let matches = |pattern: &str, name: &str| {
+        crate::view::wildcard_matches(&crate::view::fold_wildcard(pattern), name)
+    };
+    assert!(matches("*.png", "photo.PNG"));
+    assert!(matches("*.png", ".png"));
+    assert!(!matches("*.png", "png.txt"));
+    assert!(matches("a?c", "abc"));
+    assert!(!matches("a?c", "ac"));
+    assert!(!matches("a?c", "abbc"));
+    assert!(matches("*", "anything"));
+    assert!(matches("a*", "a"));
+    assert!(matches("h*o*x", "hello-box"));
+    assert!(!matches("*x*y", "xa"));
+    assert!(!matches("*.png", "photo.png.bak"));
+    assert!(matches("ÄB*", "äbc"));
+    // A literal `*` in a name is matched by `*` like any other run, and `?` never matches nothing.
+    assert!(matches("*", "*"));
+    assert!(!matches("?", ""));
+}
+
+#[test]
+fn pattern_select_adds_matching_rows_and_keeps_the_rest() {
+    let mut tab = listing_tab(&["a.png", "b.txt", "c.PNG", "d.png"]);
+    assert_eq!(tab.select_matching_filtered("*.png"), 3);
+    let expected: HashSet<PathBuf> = ["a.png", "c.PNG", "d.png"]
+        .iter()
+        .map(|name| PathBuf::from(format!("/tmp/root/{name}")))
+        .collect();
+    assert_eq!(tab.selected_paths, expected);
+    // Focus lands on the first match when nothing was focused.
+    assert_eq!(tab.selected, Some(PathBuf::from("/tmp/root/a.png")));
+
+    // A second pattern adds to the selection rather than replacing it.
+    assert_eq!(tab.select_matching_filtered("b*"), 1);
+    assert_eq!(tab.selected_paths.len(), 4);
+
+    // A pattern with no match changes nothing.
+    assert_eq!(tab.select_matching_filtered("*.zip"), 0);
+    assert_eq!(tab.selected_paths.len(), 4);
+}
+
+#[test]
+fn pattern_select_touches_only_the_rows_the_search_shows() {
+    let mut tab = listing_tab(&["a.png", "b.png"]);
+    tab.set_search_rows(Some(vec![hit_entry("x.png"), hit_entry("y.txt")]));
+    // The listing's `a.png` and `b.png` are hidden by the search, so they stay unselected.
+    assert_eq!(tab.select_matching_filtered("*.png"), 1);
+    assert_eq!(
+        tab.selected_paths,
+        [hit_path_named("x.png")].into_iter().collect::<HashSet<_>>()
+    );
+}
+
+fn hit_path_named(name: &str) -> PathBuf {
+    PathBuf::from(format!("/tmp/root/sub/{name}"))
+}

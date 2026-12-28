@@ -4,6 +4,10 @@ use flamewm_shell::quick_controls::SupervisorError;
 
 use super::*;
 
+/// Delay before a refused CLOSE2 is resent: short enough that the popup closes unnoticed, and long
+/// enough that a helper still draining a full pipe is not spun against.
+const QUICK_CLOSE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
 impl ShellLoop {
     /// C04: send quick-control CLOSE; close signals are owned in main
     /// (workspace change, menus, media open, outside release, geometry
@@ -35,21 +39,48 @@ impl ShellLoop {
             // The lease and helper surface are gone only now. Keeping the
             // flags on error leaves the close path armed for a later retry.
             Ok(()) => {
+                self.quick_close_retry_at = None;
                 self.quick_audio_open = false;
                 self.quick_kind_open = None;
             }
-            Err(error) => {
+            Err(error) => match error {
                 // NotRunning = no helper, nothing left to close: harmless, so the flags clear.
-                // Any other failure keeps them for a retry and is logged as a diagnostic.
-                if matches!(error, SupervisorError::NotRunning) {
+                SupervisorError::NotRunning => {
+                    self.quick_close_retry_at = None;
                     self.quick_audio_open = false;
                     self.quick_kind_open = None;
-                } else {
+                }
+                // A full helper pipe refused the CLOSE2 and the lease is still held. Nothing else
+                // sends that close, so the retry timer resends it until it lands.
+                SupervisorError::WouldBlock => {
+                    self.quick_close_retry_at =
+                        Some(std::time::Instant::now() + QUICK_CLOSE_RETRY);
+                }
+                other => {
                     flamewm_api::diag_eprintln!(
-                        "flamewm-shell: quick-control close failed (nonfatal): {error}"
+                        "flamewm-shell: quick-control close failed (nonfatal): {other}"
                     );
                 }
-            }
+            },
+        }
+    }
+
+    /// Resends a refused CLOSE2 once its retry deadline has passed. Runs only while the lease is
+    /// still held, so a close that already landed is never repeated.
+    pub(super) fn tick_quick_close_retry(&mut self, now: std::time::Instant) {
+        let Some(at) = self.quick_close_retry_at else {
+            return;
+        };
+        if at > now {
+            return;
+        }
+        self.quick_close_retry_at = None;
+        let lease_held = self
+            .popup_session
+            .active()
+            .is_some_and(|lease| is_quick_popup_kind(&lease.kind));
+        if lease_held {
+            self.close_quick_control_nonfatal();
         }
     }
 
@@ -147,6 +178,8 @@ impl ShellLoop {
         // vertically inside it, so they never cover the panel strip.
         let work_area = placement.work_area;
         let panel_edge = placement.panel.edge;
+        // The helper lays the popup out at this output's scale, as the shell lays out its own surfaces.
+        let scale_percent = placement.output.shell_scale_percent;
         // Retained panel rect: the helper clips slide transit frames against the dock.
         let dock = self
             .surfaces
@@ -169,6 +202,7 @@ impl ShellLoop {
                 panel_edge,
                 dock,
                 scope: None,
+                scale_percent: Some(scale_percent),
             },
             flamewm_shell::quick_controls::protocol::OpenScope {
                 output,

@@ -44,6 +44,11 @@ impl SecretGuard {
     pub(super) fn take(&mut self) -> String {
         std::mem::take(&mut self.0)
     }
+
+    /// Borrows the password for a single use (the guard keeps it, and still wipes it on drop).
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl Drop for SecretGuard {
@@ -193,6 +198,30 @@ impl NetworkManagerProvider {
                     "unexpected NetworkManager Wi-Fi intent",
                 )),
             },
+            SystemAction::JoinHiddenWifi {
+                ssid,
+                secret,
+                generation,
+            } => {
+                if !self.status.snapshot.wifi_hardware_enabled {
+                    return Err(FlameError::unavailable(
+                        "Wi-Fi is blocked by a hardware switch",
+                    ));
+                }
+                if !self.status.snapshot.wifi_enabled {
+                    return Err(FlameError::unavailable("Wi-Fi is disabled"));
+                }
+                let NetworkIntent::JoinHidden { ssid, secret } = self
+                    .controller
+                    .request_join_hidden(&ssid, secret, generation)?
+                else {
+                    return Err(FlameError::unsupported(
+                        "unexpected NetworkManager hidden-network intent",
+                    ));
+                };
+                let device = self.hidden_join_device()?;
+                self.queue_add_and_activate_hidden(ssid, secret, device)
+            }
             SystemAction::SubmitNetworkSecret {
                 request_id,
                 generation,
@@ -511,7 +540,7 @@ impl NetworkManagerProvider {
         profile: String,
         device: String,
         access_point: String,
-        secret: String,
+        secret: SecretGuard,
     ) -> FlameResult<()> {
         let message = profile_call(&profile, GET_SETTINGS)?;
         self.queue(
@@ -611,6 +640,32 @@ impl NetworkManagerProvider {
         .map_err(|_| FlameError::invalid("NetworkManager secure settings are invalid"))?;
         let message = add_and_activate_message(settings, device, access_point)?;
         self.queue(message, PendingRequest::AddAndActivateSecure { attempt })
+    }
+
+    /// Joins a hidden network through `AddAndActivateConnection` with the root path as the access
+    /// point: NetworkManager probes for the SSID, so no scanned access point is needed.
+    pub(super) fn queue_add_and_activate_hidden(
+        &mut self,
+        ssid: Vec<u8>,
+        secret: Option<String>,
+        device: String,
+    ) -> FlameResult<()> {
+        let settings = hidden_wifi_settings(&ssid, secret)?;
+        let message = add_and_activate_message(settings, device, NO_ACCESS_POINT.to_owned())?;
+        self.queue(message, PendingRequest::Action)
+    }
+
+    /// The Wi-Fi device that joins a hidden network: the scan interface when it is usable, else the
+    /// first usable device in path order.
+    pub(super) fn hidden_join_device(&self) -> FlameResult<String> {
+        let scan_interface = self.status.snapshot.interface.as_str();
+        let preferred = self.wifi_devices.iter().find(|(_, wifi)| {
+            wifi_can_join(wifi) && !scan_interface.is_empty() && wifi.interface == scan_interface
+        });
+        preferred
+            .or_else(|| self.wifi_devices.iter().find(|(_, wifi)| wifi_can_join(wifi)))
+            .map(|(path, _)| path.clone())
+            .ok_or_else(|| FlameError::unavailable("no Wi-Fi device can join a network"))
     }
 
     /// Raw SSID bytes of a scanned access point. Never used for display; the connection label
@@ -791,7 +846,13 @@ impl NetworkManagerProvider {
             device.clone(),
             false,
             |this, attempt| {
-                this.queue_saved_settings(attempt, profile, device, access_point, secret)
+                this.queue_saved_settings(
+                    attempt,
+                    profile,
+                    device,
+                    access_point,
+                    SecretGuard::new(secret),
+                )
             },
         )
     }
@@ -1166,6 +1227,54 @@ fn connection_entries(ssid: String) -> Vec<(String, MessageItem)> {
             MessageItem::Str("802-11-wireless".to_owned()),
         ),
     ]
+}
+
+/// Access-point object path that means "no specific access point" in `AddAndActivateConnection`.
+const NO_ACCESS_POINT: &str = "/";
+
+/// A Wi-Fi device past `DISCONNECTED` can activate a connection.
+fn wifi_can_join(wifi: &WifiDevice) -> bool {
+    wifi.state >= DEVICE_STATE_DISCONNECTED
+}
+
+/// Settings for a network that does not broadcast its SSID. `hidden = true` tells NetworkManager to
+/// probe for it. A secret adds the WPA-PSK security section, as the secured join does.
+pub(super) fn hidden_wifi_settings(ssid: &[u8], secret: Option<String>) -> FlameResult<MessageItem> {
+    let wireless = string_dict(
+        "hidden wireless",
+        vec![
+            ("ssid".to_owned(), MessageItem::from(ssid)),
+            ("hidden".to_owned(), MessageItem::Bool(true)),
+        ],
+    )?;
+    let connection = string_dict(
+        "hidden connection",
+        connection_entries(String::from_utf8_lossy(ssid).into_owned()),
+    )?;
+    let mut sections = vec![
+        (MessageItem::Str("connection".to_owned()), connection),
+        (MessageItem::Str("802-11-wireless".to_owned()), wireless),
+    ];
+    if let Some(secret) = secret {
+        // psk-flags NONE (0) stores the passphrase in the profile, as the secured join does.
+        let security = string_dict(
+            "hidden wireless security",
+            vec![
+                (
+                    "key-mgmt".to_owned(),
+                    MessageItem::Str("wpa-psk".to_owned()),
+                ),
+                ("psk".to_owned(), MessageItem::Str(secret)),
+                ("psk-flags".to_owned(), MessageItem::UInt32(0)),
+            ],
+        )?;
+        sections.push((
+            MessageItem::Str("802-11-wireless-security".to_owned()),
+            security,
+        ));
+    }
+    MessageItem::new_dict(sections)
+        .map_err(|_| FlameError::invalid("NetworkManager hidden settings are invalid"))
 }
 
 fn add_and_activate_message(

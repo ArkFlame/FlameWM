@@ -275,8 +275,9 @@ pub(crate) struct X11App {
     /// turn (that turn holds the action callback). Folded with `HoverChange::then`.
     pub(crate) pending_hover: flamewm_render_core::hover::HoverChange,
     pub(crate) pointer_grabbed: bool,
-    /// Input focus displaced when this popup took it (window, revert_to).
-    pub(crate) saved_input_focus: Option<(Window, c_int)>,
+    /// Set while this surface holds input focus as a keyboard handoff (a card). A primary press on
+    /// the surface takes that focus back, so a click elsewhere cannot leave typed input behind.
+    pub(crate) keyboard_focus_held: bool,
     pub(crate) super_chord_used: bool,
     pub(crate) last_title_press: Option<(u32, u64)>,
     pub(crate) single_event: bool,
@@ -595,6 +596,24 @@ impl X11App {
                 XSetWMProtocols(display, window, &mut protocol, 1);
             }
         }
+        // `_NET_WM_PID` marks the window as this process's. The window manager's session exit keeps
+        // FlameWM's own components out of the close requests only when it can read this property.
+        let net_wm_pid = intern_atom(display, "_NET_WM_PID");
+        if net_wm_pid != 0 {
+            // Format 32 is one `long` per value on Xlib, so the pid is written as a 64-bit value.
+            let pid = u64::from(std::process::id());
+            unsafe {
+                replace_property(
+                    display,
+                    window,
+                    net_wm_pid,
+                    XA_CARDINAL,
+                    32,
+                    &pid as *const u64 as *const u8,
+                    1,
+                );
+            }
+        }
         let hover_only = config.file_drag_hover_only;
         let xdnd = config.file_drag.clone().map(|slot| {
             // SAFETY: display and window are this app's live resources.
@@ -804,7 +823,7 @@ impl X11App {
             pointer_pos: None,
             pending_hover: Default::default(),
             pointer_grabbed: false,
-            saved_input_focus: None,
+            keyboard_focus_held: false,
             super_chord_used: false,
             last_title_press: None,
             single_event: false,
@@ -935,7 +954,6 @@ impl Drop for X11App {
         unsafe {
             if self.pointer_grabbed {
                 XUngrabPointer(self.display, CURRENT_TIME);
-                crate::surface_controller::popup_restore_focus(self.display, self);
                 self.pointer_grabbed = false;
             }
             for image in self.images.values().copied() {

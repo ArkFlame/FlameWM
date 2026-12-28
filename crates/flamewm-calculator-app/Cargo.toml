@@ -1,0 +1,22 @@
+[package]
+name = "flamewm-calculator-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FlameWM calculator window: a keypad and expression line over flamewm-calculator, in one glass window"
+publish = false
+
+[dependencies]
+flamewm-api = { path = "../flamewm-api" }
+flamewm-calculator = { path = "../flamewm-calculator" }
+flamewm-control-dbus = { path = "../flamewm-control-dbus" }
+flamewm-ui-core = { path = "../flamewm-ui-core" }
+flamewm-ui-x11 = { path = "../flamewm-ui-x11" }
+
+[build-dependencies]
+flamewm-render-compiler = { path = "../flamewm-render-compiler" }
+
+[lints]
+workspace = true

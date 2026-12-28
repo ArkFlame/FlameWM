@@ -354,7 +354,7 @@ impl Organizer {
         let pending = match spawn_baseline(self.dir.clone(), self.generation, &self.outstanding) {
             Ok(pending) => pending,
             Err(error) => {
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "desktop: downloads organizer inactive: baseline {}: {error}",
                     self.dir.display()
                 );
@@ -365,7 +365,7 @@ impl Organizer {
             Ok(watch) => self.watch = Some(watch),
             Err(error) => {
                 pending.cancel.store(true, Ordering::Relaxed);
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "desktop: downloads organizer inactive: watch {}: {error}",
                     self.dir.display()
                 );
@@ -386,7 +386,7 @@ impl Organizer {
         if let Some(watch) = self.watch.take()
             && let Err(error) = self.watches.remove(watch)
         {
-            eprintln!("desktop: downloads organizer unwatch failed: {error}");
+            flamewm_api::diag_eprintln!("desktop: downloads organizer unwatch failed: {error}");
         }
         if let Some(pending) = self.baseline.take() {
             pending.cancel.store(true, Ordering::Relaxed);
@@ -403,7 +403,7 @@ impl Organizer {
     /// Disables after an unrecoverable baseline failure. Without a baseline no file may be moved,
     /// so the organizer fails closed rather than guessing what was there at enable time.
     fn fail_closed(&mut self, reason: &str) {
-        eprintln!("desktop: downloads organizer stopped: {reason}");
+        flamewm_api::diag_eprintln!("desktop: downloads organizer stopped: {reason}");
         self.set_enabled(false);
     }
 
@@ -432,7 +432,7 @@ impl Organizer {
                 match outcome {
                     Ok(baseline) => {
                         if baseline.incomplete {
-                            eprintln!(
+                            flamewm_api::diag_eprintln!(
                                 "desktop: downloads baseline partial after {} entries; later events are still organised",
                                 baseline.names.len()
                             );
@@ -453,7 +453,9 @@ impl Organizer {
                     }
                     // Unreadable directory: reported, and organised from an empty baseline as before.
                     Err(error) => {
-                        eprintln!("desktop: downloads baseline unreadable: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "desktop: downloads baseline unreadable: {error}"
+                        );
                         self.ignored = BTreeSet::new();
                         self.prune_cursor = None;
                         true
@@ -702,7 +704,7 @@ impl Organizer {
     /// A move that failed or could not start leaves its file where it is. The name is ignored until
     /// the organizer is enabled again, so it is never retried in a loop.
     fn leave_in_place(&mut self, name: String, error: &io::Error) {
-        eprintln!("desktop: downloads organizer left {name} in place: {error}");
+        flamewm_api::diag_eprintln!("desktop: downloads organizer left {name} in place: {error}");
         // Only a file that is still there is a failed move. One that vanished between the
         // stat and the rename must not be ignored, or a file recreated under the same
         // name would have its notes dropped at ingest and never be organised.
@@ -715,7 +717,7 @@ impl Organizer {
     fn announce_first_move(&mut self) {
         if self.notice.claim() {
             if let Err(error) = persist_notice(&self.notice_path, self.notice) {
-                eprintln!("desktop: downloads notice state not saved: {error}");
+                flamewm_api::diag_eprintln!("desktop: downloads notice state not saved: {error}");
             }
             self.notice_pending = true;
         }

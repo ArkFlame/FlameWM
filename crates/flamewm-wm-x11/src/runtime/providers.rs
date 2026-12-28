@@ -4,6 +4,8 @@ pub(super) struct ProviderRegistration {
     source: LinuxIntegrationSource,
     fd: i32,
     events: FdEvents,
+    /// Connection identity behind `fd`; a closed connection's fd number can be reused by the next one.
+    generation: u64,
     token: RegistrationToken,
 }
 
@@ -87,6 +89,7 @@ pub(super) fn register_provider(
         source,
         fd: watch.fd,
         events: watch.events,
+        generation: watch.generation,
         token,
     })
 }
@@ -132,7 +135,11 @@ pub(super) fn refresh_provider(
         Some(runtime) => runtime.watch(source),
         None => return Ok(()),
     };
-    if watch.fd == current.fd && watch.events == current.events {
+    // The generation is compared too: a reconnect can reuse the closed fd's number with the same events.
+    if watch.fd == current.fd
+        && watch.events == current.events
+        && watch.generation == current.generation
+    {
         return Ok(());
     }
     if let Err(error) = reactor.borrow_mut().remove(token) {

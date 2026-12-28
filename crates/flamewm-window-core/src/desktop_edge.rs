@@ -105,15 +105,14 @@ impl MouseWorkspaceCooldowns {
     }
 }
 
-/// A dwell in progress: `client` has held the pointer at `side` since `since`. `origin` is the
-/// pointer position where the dwell began, when the caller reports positions (see
-/// [`drag_edge_ready_at`]); `None` when it does not.
+/// A dwell in progress: `client` has held the pointer at `side` since `since`, starting from the
+/// pointer position `origin`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EdgeDragPending<C> {
     pub client: C,
     pub side: DragEdge,
     pub since: Instant,
-    pub origin: Option<(i32, i32)>,
+    pub origin: (i32, i32),
 }
 
 /// The outer edge of `area` that holds `(x, y)`, if any. At a corner the nearer edge wins; a
@@ -329,19 +328,8 @@ pub fn far_edge_arrival(
 }
 
 /// Dwell step: `previous` carries the pending edge for `client`. Returns the new state and whether
-/// the dwell has completed. Changing client or edge restarts it. Positions are not reported here,
-/// so the [`DRAG_EDGE_RESET_PX`] distance rule does not apply; use [`drag_edge_ready_at`] for that.
-pub fn drag_edge_ready<C: Copy + PartialEq>(
-    previous: Option<EdgeDragPending<C>>,
-    client: C,
-    side: DragEdge,
-    now: Instant,
-) -> (Option<EdgeDragPending<C>>, bool) {
-    dwell_step(previous, client, side, None, now)
-}
-
-/// [`drag_edge_ready`] with the pointer position. A pointer that ends up farther than
-/// [`DRAG_EDGE_RESET_PX`] from where the dwell began restarts it, as `KWin` does.
+/// the dwell has completed. Changing client or edge restarts it, and so does a pointer that ends up
+/// farther than [`DRAG_EDGE_RESET_PX`] from where the dwell began, as `KWin` does.
 pub fn drag_edge_ready_at<C: Copy + PartialEq>(
     previous: Option<EdgeDragPending<C>>,
     client: C,
@@ -349,22 +337,10 @@ pub fn drag_edge_ready_at<C: Copy + PartialEq>(
     pointer: (i32, i32),
     now: Instant,
 ) -> (Option<EdgeDragPending<C>>, bool) {
-    dwell_step(previous, client, side, Some(pointer), now)
-}
-
-fn dwell_step<C: Copy + PartialEq>(
-    previous: Option<EdgeDragPending<C>>,
-    client: C,
-    side: DragEdge,
-    pointer: Option<(i32, i32)>,
-    now: Instant,
-) -> (Option<EdgeDragPending<C>>, bool) {
     if let Some(pending) = previous
         && pending.client == client
         && pending.side == side
-        && pointer
-            .zip(pending.origin)
-            .is_none_or(|(at, origin)| within_reset(at, origin))
+        && within_reset(pointer, pending.origin)
     {
         return (
             Some(pending),
@@ -516,8 +492,10 @@ mod tests {
     #[test]
     fn dwell_completes_after_75_ms_and_resets_on_a_different_edge() {
         let t0 = Instant::now();
-        let step =
-            |prev, side, ms| drag_edge_ready(prev, 7u32, side, t0 + Duration::from_millis(ms));
+        // The pointer stays still, so only the side and the timing decide the dwell.
+        let step = |prev, side, ms| {
+            drag_edge_ready_at(prev, 7u32, side, (1919, 500), t0 + Duration::from_millis(ms))
+        };
         let (pending, ready) = step(None, DragEdge::Right, 0);
         assert!(!ready);
         let (pending, ready) = step(pending, DragEdge::Right, 74);
@@ -556,7 +534,7 @@ mod tests {
             t0 + Duration::from_millis(150),
         );
         assert!(!ready);
-        assert_eq!(pending.and_then(|p| p.origin), Some((1919, 531)));
+        assert_eq!(pending.map(|p| p.origin), Some((1919, 531)));
         let (_, ready) = drag_edge_ready_at(
             pending,
             7u32,
@@ -565,23 +543,6 @@ mod tests {
             t0 + Duration::from_millis(225),
         );
         assert!(ready);
-    }
-
-    #[test]
-    fn dwell_without_positions_is_not_reset_by_distance() {
-        let t0 = Instant::now();
-        let (pending, _) = drag_edge_ready(None, 7u32, DragEdge::Left, t0);
-        assert_eq!(pending.and_then(|p| p.origin), None);
-        let (_, ready) = drag_edge_ready(
-            pending,
-            7u32,
-            DragEdge::Left,
-            t0 + Duration::from_millis(75),
-        );
-        assert!(
-            ready,
-            "no position is reported, so nothing resets the dwell"
-        );
     }
 
     #[test]

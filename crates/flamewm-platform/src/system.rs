@@ -22,12 +22,14 @@ pub const MAX_BRIGHTNESS_PERCENT: u8 = 100;
 /// the WM media keys all read this one key; it is the only owner of the name.
 pub const AUDIO_RAISE_MAXIMUM_KEY: &str = "audioRaiseMaximum";
 
-/// Media keys that adjust the default output endpoint.
+/// Media keys that adjust the default audio endpoints: the three volume keys act on the default
+/// output sink, `MicMute` on the default input source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaAudioKey {
     VolumeUp,
     VolumeDown,
     VolumeMute,
+    MicMute,
 }
 
 /// Returns `current` moved one media-key step up or down, clamped to `0..=cap`.
@@ -48,15 +50,26 @@ pub fn stepped_volume(current: u8, up: bool, cap: u8) -> u8 {
 
 /// Latest absolute audio target sent for one endpoint while its snapshot is still in flight.
 /// The helper coalesces value requests to the newest absolute value per target, so a held key
-/// must step from this record instead of re-reading the stale published level.
+/// must step from this record instead of re-reading the stale published level. Helper snapshots
+/// that report other changes do not end the record: only a confirmation, a generation change or
+/// the window does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingAudioTarget {
     id: u32,
     kind: AudioEndpointKind,
     target_volume: Option<u8>,
     target_muted: Option<bool>,
-    revision: u64,
     set_at: Instant,
+}
+
+/// The volume or mute value an audio write sets, with its target. `None` for other actions.
+#[must_use]
+fn audio_write_parts(action: &SystemAction) -> Option<(AudioTarget, Option<u8>, Option<bool>)> {
+    match action {
+        SystemAction::SetVolume(action) => Some((action.target, Some(action.percent), None)),
+        SystemAction::SetMute(action) => Some((action.target, None, Some(action.muted))),
+        _ => None,
+    }
 }
 
 impl PendingAudioTarget {
@@ -313,6 +326,14 @@ impl SystemService {
         if update.availability == ServiceAvailability::Available {
             self.pulse_backoff.reset();
         }
+        // A new backend generation (helper restart, reconnect) or a lost backend means a write sent
+        // to the old one can never be confirmed, so its pending target is dropped.
+        if unavailable
+            || update.generation != self.snapshot.audio.generation
+            || update.server_generation != self.snapshot.audio.server_generation
+        {
+            self.pending_audio = None;
+        }
         let mut update = if unavailable {
             // Keep generations monotonic for later writes and let apply dedupe repeated reports.
             AudioSnapshot {
@@ -341,6 +362,7 @@ impl SystemService {
             server_generation,
             ..AudioSnapshot::default()
         };
+        self.pending_audio = None;
         self.apply(|s| &mut s.audio, update);
         self.pulse_backoff.next_delay_ms()
     }
@@ -353,6 +375,16 @@ impl SystemService {
         &mut self,
         action: SystemAction,
         expected_revision: u64,
+    ) -> FlameResult<()> {
+        self.perform_action_at(action, expected_revision, Instant::now())
+    }
+
+    /// `perform_action` with an injected clock, so the pending-target window is deterministic.
+    fn perform_action_at(
+        &mut self,
+        action: SystemAction,
+        expected_revision: u64,
+        now: Instant,
     ) -> FlameResult<()> {
         // Audio volume/mute writes are fenced by PulseAudio generation (checked
         // below), so repeated clicks before the next snapshot signal must not be
@@ -488,6 +520,7 @@ impl SystemService {
                 ));
             }
             SystemAction::ConnectWifi { generation, .. }
+            | SystemAction::JoinHiddenWifi { generation, .. }
             | SystemAction::SubmitNetworkSecret { generation, .. }
             | SystemAction::CancelNetworkSecret { generation, .. }
             | SystemAction::ForgetWifiProfile { generation, .. }
@@ -501,9 +534,16 @@ impl SystemService {
         // A volume or mute request that asks for what the endpoint already holds changes nothing:
         // writing it would only make PulseAudio emit a refresh that wakes the shell and the volume
         // OSD for a level that did not move. Periodic same-value writes stop here.
-        if self.audio_write_is_noop(&action, Instant::now()) {
+        if self.audio_write_is_noop(&action, now) {
             return Ok(());
         }
+        // The endpoint value this write sends becomes the target the next key steps from. It is
+        // recorded for every caller (keys, slider, IPC), so a slider write is not overridden by a
+        // stale key target.
+        let sent = audio_write_parts(&action).and_then(|(target, volume, muted)| match target {
+            AudioTarget::Endpoint { id, kind } => Some((id, kind, volume, muted)),
+            AudioTarget::Stream { .. } => None,
+        });
         // Resolve the handler before copying the snapshot: the copy deep-clones every
         // String and Vec in the state, so it must not run when no provider can consume it.
         let Some(handler) = self.action_handler.as_mut() else {
@@ -512,27 +552,24 @@ impl SystemService {
                 "system action provider is unavailable",
             ));
         };
-        handler(action, self.snapshot.clone())
+        let result = handler(action, self.snapshot.clone());
+        if result.is_ok()
+            && let Some((id, kind, volume, muted)) = sent
+        {
+            self.record_pending_audio(id, kind, volume, muted, now);
+        }
+        result
     }
 
-    /// True when `action` is a volume or mute write whose value equals the published level of its
-    /// target. A fresh pending media-key target means a write is still in flight, so the published
-    /// level is stale and nothing is treated as a no-op then. An unknown target is never a no-op:
-    /// the provider reports it.
+    /// True when `action` is a volume or mute write whose value equals the level its target already
+    /// holds: the latest pending target while that is fresh (the provider's queue ends there), else
+    /// the published level. An unknown target is never a no-op: the provider reports it.
     fn audio_write_is_noop(&self, action: &SystemAction, now: Instant) -> bool {
-        if self
-            .pending_audio
-            .is_some_and(|pending| pending.is_fresh(now))
-        {
+        let Some((target, volume, muted)) = audio_write_parts(action) else {
             return false;
-        }
-        let (target, volume, muted) = match action {
-            SystemAction::SetVolume(action) => (action.target, Some(action.percent), None),
-            SystemAction::SetMute(action) => (action.target, None, Some(action.muted)),
-            _ => return false,
         };
         let audio = &self.snapshot.audio;
-        let (held_volume, held_muted) = match target {
+        let (published_volume, published_muted) = match target {
             AudioTarget::Endpoint { id, kind } => {
                 match audio
                     .endpoints
@@ -550,14 +587,24 @@ impl SystemService {
                 }
             }
         };
+        // Streams keep no pending record, so only an endpoint write can step from a pending target.
+        let pending = match target {
+            AudioTarget::Endpoint { id, kind } => {
+                self.pending_audio.filter(|pending| pending.matches(id, kind))
+            }
+            AudioTarget::Stream { .. } => None,
+        };
+        let (held_volume, held_muted) =
+            audio_key_base(published_volume, published_muted, pending, now);
         volume.is_none_or(|percent| percent == held_volume)
             && muted.is_none_or(|requested| requested == held_muted)
     }
 
-    /// Applies a media key to the default output sink through `perform_action`,
-    /// the same typed path the UI uses. The write is fenced by the current audio
-    /// generation. With no default sink the key cannot be applied: that is an error, so the
-    /// caller logs it instead of the key failing silently.
+    /// Applies a media key to the default endpoint it targets (the output sink for the volume
+    /// keys, the input source for `MicMute`) through `perform_action`, the same typed path the UI
+    /// uses. The write is fenced by the current audio generation. With no default endpoint of that
+    /// kind the key cannot be applied: that is an error, so the caller logs it instead of the key
+    /// failing silently.
     /// `cap` is the live volume cap (`volume_cap_percent` of the shared setting).
     pub fn media_audio_key(&mut self, key: MediaAudioKey, cap: u8) -> FlameResult<()> {
         self.media_audio_key_at(key, cap, Instant::now())
@@ -566,19 +613,27 @@ impl SystemService {
     /// `media_audio_key` with an injected clock, so the pending-target window is deterministic.
     fn media_audio_key_at(&mut self, key: MediaAudioKey, cap: u8, now: Instant) -> FlameResult<()> {
         let revision = self.snapshot.revision;
-        let audio_revision = self.snapshot.audio.revision;
         let generation = self.snapshot.audio.generation;
         let server_generation = self.snapshot.audio.server_generation;
+        let wanted = match key {
+            MediaAudioKey::MicMute => AudioEndpointKind::Source,
+            MediaAudioKey::VolumeUp | MediaAudioKey::VolumeDown | MediaAudioKey::VolumeMute => {
+                AudioEndpointKind::Sink
+            }
+        };
         let Some(endpoint) = self
             .snapshot
             .audio
             .endpoints
             .iter()
-            .find(|endpoint| endpoint.is_default && endpoint.kind == AudioEndpointKind::Sink)
+            .find(|endpoint| endpoint.is_default && endpoint.kind == wanted)
         else {
             return Err(FlameError::new(
                 ErrorCode::Unavailable,
-                "no default audio output sink",
+                match wanted {
+                    AudioEndpointKind::Sink => "no default audio output sink",
+                    AudioEndpointKind::Source => "no default audio input source",
+                },
             ));
         };
         // Copied out so the snapshot borrow ends before `perform_action` borrows `self` mutably.
@@ -592,48 +647,31 @@ impl SystemService {
             .pending_audio
             .filter(|pending| pending.matches(endpoint_id, endpoint_kind));
         let (volume, muted) = audio_key_base(endpoint_volume, endpoint_muted, pending, now);
-        let (target_volume, target_muted, action) = match key {
+        let action = match key {
             MediaAudioKey::VolumeUp | MediaAudioKey::VolumeDown => {
                 let percent = stepped_volume(volume, key == MediaAudioKey::VolumeUp, cap);
-                (
-                    Some(percent),
-                    None,
-                    SystemAction::SetVolume(AudioVolumeAction {
-                        target,
-                        percent,
-                        generation,
-                        server_generation,
-                    }),
-                )
+                SystemAction::SetVolume(AudioVolumeAction {
+                    target,
+                    percent,
+                    generation,
+                    server_generation,
+                })
             }
-            MediaAudioKey::VolumeMute => {
-                let muted = !muted;
-                (
-                    None,
-                    Some(muted),
-                    SystemAction::SetMute(AudioMuteAction {
-                        target,
-                        muted,
-                        generation,
-                        server_generation,
-                    }),
-                )
+            MediaAudioKey::VolumeMute | MediaAudioKey::MicMute => {
+                SystemAction::SetMute(AudioMuteAction {
+                    target,
+                    muted: !muted,
+                    generation,
+                    server_generation,
+                })
             }
         };
-        self.perform_action(action, revision)?;
-        self.record_pending_audio(
-            endpoint_id,
-            endpoint_kind,
-            target_volume,
-            target_muted,
-            audio_revision,
-            now,
-        );
-        Ok(())
+        // `perform_action_at` records the endpoint value it sends as the pending target.
+        self.perform_action_at(action, revision, now)
     }
 
-    /// Keeps the absolute target of the last key within the pending window so the next press
-    /// steps from it instead of the stale snapshot. The other field is carried over when the
+    /// Keeps the absolute target of the last endpoint write within the pending window so the next
+    /// press steps from it instead of the stale snapshot. The other field is carried over when the
     /// target and window still match, so an interleaved mute and volume stay consistent.
     fn record_pending_audio(
         &mut self,
@@ -641,7 +679,6 @@ impl SystemService {
         kind: AudioEndpointKind,
         target_volume: Option<u8>,
         target_muted: Option<bool>,
-        revision: u64,
         now: Instant,
     ) {
         let carried = self
@@ -652,24 +689,26 @@ impl SystemService {
             kind,
             target_volume: target_volume.or(carried.and_then(|pending| pending.target_volume)),
             target_muted: target_muted.or(carried.and_then(|pending| pending.target_muted)),
-            revision,
             set_at: now,
         });
     }
 
-    /// Drops a pending target once the helper's snapshot confirms it, supersedes it with a new
-    /// revision, or it aged out, so a write that never landed cannot pin the UI.
+    /// Drops a pending target once the helper's snapshot confirms it or it aged out, so a write
+    /// that never landed cannot pin the UI. A snapshot that reports some other change does not end
+    /// it: while the write is in flight that snapshot still shows the old level, and a key pressed
+    /// then must step from the target, not from that level.
     fn reconcile_pending_audio(&mut self) {
         let Some(pending) = self.pending_audio else {
             return;
         };
-        let audio = &self.snapshot.audio;
-        let confirmed = audio
+        let confirmed = self
+            .snapshot
+            .audio
             .endpoints
             .iter()
             .find(|endpoint| pending.matches(endpoint.id, endpoint.kind))
             .is_some_and(|endpoint| pending.observed(endpoint));
-        if confirmed || audio.revision != pending.revision || !pending.is_fresh(Instant::now()) {
+        if confirmed || !pending.is_fresh(Instant::now()) {
             self.pending_audio = None;
         }
     }
@@ -697,7 +736,11 @@ impl SystemService {
             percent,
             generation: brightness.generation,
         });
-        self.perform_action(action, revision)
+        self.perform_action(action, revision)?;
+        // The stepped level is the base of the next key and the level the OSD shows now. The device
+        // report replaces it once the write completes.
+        self.apply(|s| &mut s.brightness, BrightnessSnapshot { percent, ..brightness });
+        Ok(())
     }
 
     /// Stores `update` into the field picked by `slot`; bumps the revision and returns true only on change.
@@ -754,750 +797,12 @@ fn bypasses_revision_fence(action: &SystemAction) -> bool {
             | SystemAction::Disconnect
             | SystemAction::ConnectKnown { .. }
             | SystemAction::ConnectWifi { .. }
+            | SystemAction::JoinHiddenWifi { .. }
     )
 }
 
 #[cfg(test)]
-mod media_key_tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use flamewm_api::system::{AudioEndpointSnapshot, AudioStreamSnapshot, ServiceAvailability};
-
-    use super::*;
-
-    fn sink(id: u32, is_default: bool, volume: u8, muted: bool) -> AudioEndpointSnapshot {
-        AudioEndpointSnapshot {
-            id,
-            kind: AudioEndpointKind::Sink,
-            name: format!("sink{id}"),
-            description: String::new(),
-            volume_percent: volume,
-            muted,
-            is_default,
-        }
-    }
-
-    fn service_with(
-        endpoints: Vec<AudioEndpointSnapshot>,
-    ) -> (SystemService, Rc<RefCell<Vec<SystemAction>>>) {
-        service_with_raise(endpoints, false)
-    }
-
-    fn service_with_raise(
-        endpoints: Vec<AudioEndpointSnapshot>,
-        raise: bool,
-    ) -> (SystemService, Rc<RefCell<Vec<SystemAction>>>) {
-        let mut service = SystemService::default();
-        service.set_raise_maximum_volume(raise);
-        let update = AudioSnapshot {
-            availability: ServiceAvailability::Available,
-            generation: 4,
-            server_generation: 9,
-            endpoints,
-            ..AudioSnapshot::default()
-        };
-        assert!(service.update_audio(update));
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let sink = Rc::clone(&seen);
-        service.set_action_handler(Box::new(move |action, _snapshot| {
-            sink.borrow_mut().push(action);
-            Ok(())
-        }));
-        (service, seen)
-    }
-
-    #[test]
-    fn same_value_volume_and_mute_requests_are_not_dispatched() {
-        let (mut service, seen) = service_with(vec![sink(2, true, 40, false)]);
-        let target = AudioTarget::Endpoint {
-            id: 2,
-            kind: AudioEndpointKind::Sink,
-        };
-        let volume = |percent| {
-            SystemAction::SetVolume(AudioVolumeAction {
-                target,
-                percent,
-                generation: 4,
-                server_generation: 9,
-            })
-        };
-        service.perform_action(volume(40), 0).expect("noop is ok");
-        assert!(
-            seen.borrow().is_empty(),
-            "same volume must not reach the provider"
-        );
-        service
-            .perform_action(volume(41), 0)
-            .expect("change dispatches");
-        assert_eq!(seen.borrow().len(), 1);
-        let mute = |muted| {
-            SystemAction::SetMute(AudioMuteAction {
-                target,
-                muted,
-                generation: 4,
-                server_generation: 9,
-            })
-        };
-        service.perform_action(mute(false), 0).expect("noop is ok");
-        assert_eq!(
-            seen.borrow().len(),
-            1,
-            "same mute must not reach the provider"
-        );
-        service
-            .perform_action(mute(true), 0)
-            .expect("change dispatches");
-        assert_eq!(seen.borrow().len(), 2);
-    }
-
-    #[test]
-    fn step_moves_five_percent_and_clamps_to_0_through_150() {
-        assert_eq!(stepped_volume(40, true, 150), 45);
-        assert_eq!(stepped_volume(40, false, 150), 35);
-        assert_eq!(stepped_volume(148, true, 150), 150);
-        assert_eq!(stepped_volume(150, true, 150), 150);
-        assert_eq!(stepped_volume(3, false, 150), 0);
-        assert_eq!(stepped_volume(0, false, 150), 0);
-    }
-
-    #[test]
-    fn up_above_the_cap_is_a_no_op_and_down_steps_from_the_current_level() {
-        assert_eq!(stepped_volume(120, true, 100), 120);
-        assert_eq!(stepped_volume(101, true, 100), 101);
-        assert_eq!(stepped_volume(100, true, 100), 100);
-        assert_eq!(stepped_volume(120, false, 100), 100);
-        assert_eq!(stepped_volume(60, false, 100), 55);
-    }
-
-    #[test]
-    fn stepping_up_never_lowers_and_stepping_down_never_raises_for_any_level_and_cap() {
-        for cap in 0..=MAX_VOLUME_PERCENT {
-            for current in 0..=u8::MAX {
-                let up = stepped_volume(current, true, cap);
-                assert!(up >= current, "up lowered {current} with cap {cap} to {up}");
-                assert!(
-                    up <= cap.max(current),
-                    "up overshot {current}/{cap} to {up}"
-                );
-                let down = stepped_volume(current, false, cap);
-                assert!(
-                    down <= current,
-                    "down raised {current} with cap {cap} to {down}"
-                );
-                assert!(down <= cap, "down left {down} above cap {cap}");
-            }
-        }
-    }
-
-    #[test]
-    fn step_clamps_to_the_live_cap_when_raise_maximum_is_off() {
-        let cap = volume_cap_percent(false);
-        assert_eq!(stepped_volume(98, true, cap), 100);
-        assert_eq!(stepped_volume(100, true, cap), 100);
-        // Up never lowers a level already above the cap.
-        assert_eq!(stepped_volume(120, true, cap), 120);
-        assert_eq!(stepped_volume(120, false, cap), 100);
-        assert_eq!(stepped_volume(60, false, cap), 55);
-    }
-
-    #[test]
-    fn volume_cap_follows_the_shared_raise_maximum_value() {
-        assert_eq!(AUDIO_RAISE_MAXIMUM_KEY, "audioRaiseMaximum");
-        assert_eq!(volume_cap_percent(false), 100);
-        assert_eq!(volume_cap_percent(true), 150);
-    }
-
-    #[test]
-    fn volume_up_is_capped_at_100_without_raise_maximum() {
-        let (mut service, seen) = service_with(vec![sink(2, true, 98, false)]);
-        service
-            .media_audio_key(MediaAudioKey::VolumeUp, volume_cap_percent(false))
-            .expect("dispatch");
-        assert!(matches!(
-            seen.borrow().as_slice(),
-            [SystemAction::SetVolume(AudioVolumeAction {
-                percent: 100,
-                ..
-            })]
-        ));
-    }
-
-    #[test]
-    fn set_volume_above_the_cap_is_clamped_by_perform_action() {
-        let (mut service, seen) = service_with(vec![sink(2, true, 50, false)]);
-        let revision = service.snapshot().revision;
-        let write = |service: &SystemService, percent: u8| {
-            SystemAction::SetVolume(AudioVolumeAction {
-                target: AudioTarget::Endpoint {
-                    id: 2,
-                    kind: AudioEndpointKind::Sink,
-                },
-                percent,
-                generation: service.snapshot().audio.generation,
-                server_generation: service.snapshot().audio.server_generation,
-            })
-        };
-        // Setting off (the default): 130 lands at the 100 cap.
-        let action = write(&service, 130);
-        service
-            .perform_action(action, revision)
-            .expect("clamped write");
-        assert!(matches!(
-            seen.borrow().last(),
-            Some(SystemAction::SetVolume(AudioVolumeAction {
-                percent: 100,
-                ..
-            }))
-        ));
-        // Setting on: the same 130 is allowed, and 151 is still rejected outright.
-        service.set_raise_maximum_volume(true);
-        assert_eq!(service.volume_cap(), 150);
-        let action = write(&service, 130);
-        service
-            .perform_action(action, revision)
-            .expect("write up to 150");
-        assert!(matches!(
-            seen.borrow().last(),
-            Some(SystemAction::SetVolume(AudioVolumeAction {
-                percent: 130,
-                ..
-            }))
-        ));
-        let action = write(&service, 151);
-        assert!(service.perform_action(action, revision).is_err());
-    }
-
-    #[test]
-    fn volume_up_reaches_150_with_raise_maximum() {
-        let (mut service, seen) = service_with_raise(vec![sink(2, true, 148, false)], true);
-        service
-            .media_audio_key(MediaAudioKey::VolumeUp, volume_cap_percent(true))
-            .expect("dispatch");
-        assert!(matches!(
-            seen.borrow().as_slice(),
-            [SystemAction::SetVolume(AudioVolumeAction {
-                percent: 150,
-                ..
-            })]
-        ));
-    }
-
-    #[test]
-    fn lowering_the_cap_clamps_over_cap_levels_once_and_the_snapshot_never_exceeds_it() {
-        let (mut service, seen) = service_with_raise(vec![sink(2, true, 130, false)], true);
-        service.set_raise_maximum_volume(false);
-        let write = SystemAction::SetVolume(AudioVolumeAction {
-            target: AudioTarget::Endpoint {
-                id: 2,
-                kind: AudioEndpointKind::Sink,
-            },
-            percent: 100,
-            generation: 4,
-            server_generation: 9,
-        });
-        assert_eq!(seen.borrow().as_slice(), std::slice::from_ref(&write));
-        assert_eq!(service.snapshot().audio.endpoints[0].volume_percent, 100);
-        // Idempotent: a repeated commit with the same cap writes nothing more.
-        service.set_raise_maximum_volume(false);
-        assert_eq!(seen.borrow().len(), 1);
-    }
-
-    #[test]
-    fn provider_level_above_the_cap_is_clamped_for_the_ui_and_written_back_once() {
-        let (mut service, seen) = service_with(vec![sink(2, true, 40, false)]);
-        let report = AudioSnapshot {
-            availability: ServiceAvailability::Available,
-            generation: 4,
-            server_generation: 9,
-            streams: vec![AudioStreamSnapshot {
-                id: 7,
-                volume_percent: 140,
-                ..AudioStreamSnapshot::default()
-            }],
-            ..AudioSnapshot::default()
-        };
-        assert!(service.update_audio(report));
-        assert_eq!(service.snapshot().audio.streams[0].volume_percent, 100);
-        assert!(matches!(
-            seen.borrow().as_slice(),
-            [SystemAction::SetVolume(AudioVolumeAction {
-                target: AudioTarget::Stream { id: 7 },
-                percent: 100,
-                ..
-            })]
-        ));
-    }
-
-    #[test]
-    fn volume_up_dispatches_set_volume_with_generation_fence_on_default_sink() {
-        let (mut service, seen) =
-            service_with(vec![sink(1, false, 10, false), sink(2, true, 40, false)]);
-        service
-            .media_audio_key(MediaAudioKey::VolumeUp, MAX_VOLUME_PERCENT)
-            .expect("dispatch");
-        assert_eq!(
-            seen.borrow().as_slice(),
-            [SystemAction::SetVolume(AudioVolumeAction {
-                target: AudioTarget::Endpoint {
-                    id: 2,
-                    kind: AudioEndpointKind::Sink
-                },
-                percent: 45,
-                generation: 4,
-                server_generation: 9,
-            })]
-        );
-    }
-
-    #[test]
-    fn volume_down_at_zero_is_a_no_op_not_an_underflow() {
-        // Already at 0: stepping down asks for 0 again, which changes nothing and is not written.
-        let (mut service, seen) = service_with(vec![sink(2, true, 0, false)]);
-        service
-            .media_audio_key(MediaAudioKey::VolumeDown, MAX_VOLUME_PERCENT)
-            .expect("no-op is ok");
-        assert_eq!(seen.borrow().len(), 0);
-    }
-
-    #[test]
-    fn mute_key_toggles_the_current_default_sink_state() {
-        let (mut service, seen) = service_with(vec![sink(2, true, 40, true)]);
-        service
-            .media_audio_key(MediaAudioKey::VolumeMute, MAX_VOLUME_PERCENT)
-            .expect("dispatch");
-        assert!(matches!(
-            seen.borrow().as_slice(),
-            [SystemAction::SetMute(AudioMuteAction {
-                muted: false,
-                generation: 4,
-                server_generation: 9,
-                ..
-            })]
-        ));
-    }
-
-    #[test]
-    fn backend_rejection_reaches_the_caller_as_an_error() {
-        let (mut service, _seen) = service_with(vec![sink(2, true, 40, false)]);
-        service.set_action_handler(Box::new(|_, _| {
-            Err(FlameError::new(
-                ErrorCode::IoFailure,
-                "helper rejected write",
-            ))
-        }));
-        let up = service.media_audio_key(MediaAudioKey::VolumeUp, MAX_VOLUME_PERCENT);
-        let mute = service.media_audio_key(MediaAudioKey::VolumeMute, MAX_VOLUME_PERCENT);
-        assert_eq!(up.expect_err("up").code, ErrorCode::IoFailure);
-        assert_eq!(mute.expect_err("mute").code, ErrorCode::IoFailure);
-    }
-
-    #[test]
-    fn no_default_sink_is_an_error_without_handler_call() {
-        let (mut service, seen) = service_with(vec![sink(1, false, 40, false)]);
-        let up = service.media_audio_key(MediaAudioKey::VolumeUp, MAX_VOLUME_PERCENT);
-        let mute = service.media_audio_key(MediaAudioKey::VolumeMute, MAX_VOLUME_PERCENT);
-        assert_eq!(
-            up.expect_err("no default sink").code,
-            ErrorCode::Unavailable
-        );
-        assert!(mute.is_err());
-        assert_eq!(seen.borrow().len(), 0);
-    }
-}
+mod media_key_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stale_audio_callback_from_old_server_generation_is_ignored() {
-        let mut service = SystemService::default();
-        let _ = service.pulse_disconnected();
-        let accepted = service.update_audio(AudioSnapshot {
-            availability: ServiceAvailability::Available,
-            generation: 0,
-            server_generation: 0,
-            volume_percent: 90,
-            ..AudioSnapshot::default()
-        });
-        assert!(!accepted);
-    }
-
-    #[test]
-    fn backend_absent_report_clears_stale_muted_state_from_a_new_helper() {
-        let mut service = SystemService::default();
-        assert!(service.update_audio(AudioSnapshot {
-            availability: ServiceAvailability::Available,
-            generation: 4,
-            server_generation: 4,
-            muted: true,
-            volume_percent: 60,
-            ..AudioSnapshot::default()
-        }));
-        // A restarted helper reports Unavailable with generations starting over at one.
-        assert!(service.update_audio(AudioSnapshot {
-            availability: ServiceAvailability::Unavailable,
-            generation: 1,
-            server_generation: 1,
-            ..AudioSnapshot::default()
-        }));
-        assert_eq!(
-            service.snapshot().audio.availability,
-            ServiceAvailability::Unavailable
-        );
-        assert!(!service.snapshot().audio.muted);
-        assert_eq!(service.snapshot().audio.generation, 4);
-        assert!(!service.update_audio(AudioSnapshot {
-            availability: ServiceAvailability::Unavailable,
-            generation: 2,
-            server_generation: 2,
-            ..AudioSnapshot::default()
-        }));
-    }
-
-    #[test]
-    fn failed_pulse_retries_do_not_republish_the_audio_snapshot() {
-        let mut service = SystemService::default();
-        let unavailable = |generation, server_generation| AudioSnapshot {
-            availability: ServiceAvailability::Unavailable,
-            generation,
-            server_generation,
-            ..AudioSnapshot::default()
-        };
-        assert!(service.update_audio(unavailable(1, 1)));
-        let revision = service.snapshot.revision;
-        assert!(!service.update_audio(unavailable(2, 2)));
-        assert_eq!(service.snapshot.revision, revision);
-        assert!(service.update_audio(AudioSnapshot {
-            availability: ServiceAvailability::Available,
-            generation: 3,
-            server_generation: 3,
-            volume_percent: 40,
-            ..AudioSnapshot::default()
-        }));
-    }
-
-    #[test]
-    fn volume_and_mute_bypass_revision_fence_but_other_actions_do_not() {
-        let volume = SystemAction::SetVolume(flamewm_api::system::AudioVolumeAction {
-            target: flamewm_api::system::AudioTarget::Stream { id: 1 },
-            percent: 40,
-            generation: 0,
-            server_generation: 0,
-        });
-        let mute = SystemAction::SetMute(flamewm_api::system::AudioMuteAction {
-            target: flamewm_api::system::AudioTarget::Stream { id: 1 },
-            muted: true,
-            generation: 0,
-            server_generation: 0,
-        });
-        assert!(bypasses_revision_fence(&volume));
-        assert!(bypasses_revision_fence(&mute));
-        assert!(!bypasses_revision_fence(&SystemAction::SetWifiEnabled(
-            true
-        )));
-    }
-
-    // REGRESSION: a Scan issued from a popup whose revision is stale must reach the
-    // provider instead of failing with "stale system snapshot revision".
-    // MUTATION: removing Scan from bypasses_revision_fence fails this test.
-    #[test]
-    fn scan_and_connect_bypass_revision_fence_and_reach_handler() {
-        let mut service = SystemService::default();
-        let calls = std::rc::Rc::new(std::cell::RefCell::new(0_u32));
-        let seen = std::rc::Rc::clone(&calls);
-        service.set_action_handler(Box::new(move |action, _| {
-            assert!(matches!(action, SystemAction::Scan));
-            *seen.borrow_mut() += 1;
-            Ok(())
-        }));
-        let stale = service.snapshot().revision.wrapping_add(7);
-        service
-            .perform_action(SystemAction::Scan, stale)
-            .expect("scan is not revision-fenced");
-        assert_eq!(*calls.borrow(), 1);
-    }
-
-    // FAILURE PATH: a revision-fenced action (SetWifiEnabled) still rejects a stale revision
-    // and never reaches the provider, so the fence itself is not removed.
-    #[test]
-    fn wifi_toggle_stays_revision_fenced() {
-        let mut service = SystemService::default();
-        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
-        let flag = std::rc::Rc::clone(&reached);
-        service.set_action_handler(Box::new(move |_, _| {
-            flag.set(true);
-            Ok(())
-        }));
-        let stale = service.snapshot().revision.wrapping_add(7);
-        let error = service
-            .perform_action(SystemAction::SetWifiEnabled(true), stale)
-            .expect_err("stale wifi toggle must fail");
-        assert_eq!(error.code, ErrorCode::StaleRevision);
-        assert!(!reached.get());
-    }
-
-    #[test]
-    fn power_update_bumps_revision_only_on_change() {
-        let mut service = SystemService::default();
-        let update = PowerSnapshot {
-            available: ServiceAvailability::Available,
-            present: true,
-            percent: 87,
-            ..PowerSnapshot::default()
-        };
-        assert!(service.update_power(update));
-        assert_eq!(service.snapshot().revision, 1);
-        assert!(!service.update_power(update));
-        assert_eq!(service.snapshot().revision, 1);
-    }
-
-    #[test]
-    fn power_profile_action_requires_an_offered_profile_and_bypasses_revision_fence() {
-        use flamewm_api::system::{PowerProfile, PowerProfilesSnapshot};
-        let mut service = SystemService::default();
-        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let sink = std::rc::Rc::clone(&seen);
-        service.set_action_handler(Box::new(move |action, _| {
-            sink.borrow_mut().push(action);
-            Ok(())
-        }));
-        let stale = service.snapshot().revision.wrapping_add(7);
-        // Service absent: no profile is offered, so the action is refused before the handler.
-        assert!(
-            service
-                .perform_action(SystemAction::SetPowerProfile(PowerProfile::Balanced), stale)
-                .is_err()
-        );
-        assert_eq!(seen.borrow().len(), 0);
-
-        let _ = service.update_power_profiles(PowerProfilesSnapshot {
-            available: true,
-            active: Some(PowerProfile::Balanced),
-            profiles: vec![PowerProfile::PowerSaver, PowerProfile::Balanced],
-        });
-        let stale = service.snapshot().revision.wrapping_add(7);
-        assert!(
-            service
-                .perform_action(
-                    SystemAction::SetPowerProfile(PowerProfile::Performance),
-                    stale
-                )
-                .is_err()
-        );
-        service
-            .perform_action(
-                SystemAction::SetPowerProfile(PowerProfile::PowerSaver),
-                stale,
-            )
-            .expect("offered profile is not revision-fenced");
-        assert_eq!(
-            seen.borrow().as_slice(),
-            [SystemAction::SetPowerProfile(PowerProfile::PowerSaver)]
-        );
-    }
-
-    #[test]
-    fn bluetooth_device_action_bypasses_revision_fence_and_reaches_handler() {
-        use flamewm_api::system::{BluetoothDeviceAction, BluetoothDeviceOp};
-        let mut service = SystemService::default();
-        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let sink = std::rc::Rc::clone(&seen);
-        service.set_action_handler(Box::new(move |action, _| {
-            sink.borrow_mut().push(action);
-            Ok(())
-        }));
-        let action = SystemAction::BluetoothDevice(
-            BluetoothDeviceAction::new(BluetoothDeviceOp::Pair, "AA:BB:CC:DD:EE:FF")
-                .expect("valid address"),
-        );
-        let stale = service.snapshot().revision.wrapping_add(7);
-        service
-            .perform_action(action.clone(), stale)
-            .expect("bluetooth write is not revision-fenced");
-        assert_eq!(seen.borrow().as_slice(), [action]);
-    }
-
-    #[test]
-    fn vpn_connection_is_revision_fenced_and_reaches_handler_when_current() {
-        let mut service = SystemService::default();
-        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let sink = std::rc::Rc::clone(&seen);
-        service.set_action_handler(Box::new(move |action, _| {
-            sink.borrow_mut().push(action);
-            Ok(())
-        }));
-        let action = SystemAction::VpnConnection(flamewm_api::system::VpnConnectionAction {
-            op: flamewm_api::system::VpnConnectionOp::Activate,
-            uuid: flamewm_api::system::VpnConnectionUuid::new(
-                "3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
-            )
-            .expect("valid uuid"),
-        });
-        let stale = service.snapshot().revision.wrapping_add(7);
-        assert!(service.perform_action(action.clone(), stale).is_err());
-        assert_eq!(seen.borrow().len(), 0);
-        let current = service.snapshot().revision;
-        service
-            .perform_action(action.clone(), current)
-            .expect("current revision reaches handler");
-        assert_eq!(seen.borrow().as_slice(), [action]);
-    }
-
-    #[test]
-    fn battery_menu_actions_bypass_revision_fence_but_still_reach_handler() {
-        let mut service = SystemService::default();
-        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let sink = std::rc::Rc::clone(&seen);
-        service.set_action_handler(Box::new(move |action, _| {
-            sink.borrow_mut().push(action);
-            Ok(())
-        }));
-        let _ = service.update_power(PowerSnapshot {
-            percent: 50,
-            ..PowerSnapshot::default()
-        });
-        let stale = service.snapshot().revision.wrapping_add(7);
-        service
-            .perform_action(SystemAction::BatteryMenuOpened, stale)
-            .expect("menu open is not revision-fenced");
-        assert_eq!(seen.borrow().as_slice(), [SystemAction::BatteryMenuOpened]);
-    }
-
-    #[test]
-    fn reconnect_backoff_is_bounded() {
-        let mut backoff = ReconnectBackoff::default();
-        let mut last = 0;
-        for _ in 0..32 {
-            last = backoff.next_delay_ms();
-        }
-        assert_eq!(last, 30_000);
-    }
-
-    #[test]
-    fn revision_changes_only_for_logical_snapshot_changes() {
-        let mut service = SystemService::default();
-        let update = NetworkSnapshot {
-            generation: 1,
-            ..NetworkSnapshot::default()
-        };
-        assert!(service.update_network(update.clone()));
-        assert_eq!(service.snapshot().revision, 1);
-        assert!(!service.update_network(update));
-        assert_eq!(service.snapshot().revision, 1);
-    }
-
-    #[test]
-    fn action_rejects_stale_revision_before_missing_provider() {
-        let mut service = SystemService::default();
-        let error = service
-            .perform_action(SystemAction::SetWifiEnabled(true), 1)
-            .expect_err("stale action must fail");
-        assert_eq!(error.code, ErrorCode::StaleRevision);
-    }
-
-    #[test]
-    fn brightness_step_moves_five_percent_and_clamps_to_0_through_100() {
-        assert_eq!(stepped_brightness(0, false), 0);
-        assert_eq!(stepped_brightness(3, false), 0);
-        assert_eq!(stepped_brightness(40, true), 45);
-        assert_eq!(stepped_brightness(40, false), 35);
-        assert_eq!(stepped_brightness(98, true), 100);
-        assert_eq!(stepped_brightness(100, true), 100);
-        assert_eq!(stepped_brightness(250, true), 100);
-        assert_eq!(stepped_brightness(250, false), 95);
-    }
-
-    fn service_with_brightness(
-        percent: u8,
-        availability: ServiceAvailability,
-        generation: u64,
-    ) -> (
-        SystemService,
-        std::rc::Rc<std::cell::RefCell<Vec<SystemAction>>>,
-    ) {
-        let mut service = SystemService::default();
-        assert!(service.update_brightness(BrightnessSnapshot {
-            availability,
-            generation,
-            percent,
-        }));
-        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let sink = std::rc::Rc::clone(&seen);
-        service.set_action_handler(Box::new(move |action, _| {
-            sink.borrow_mut().push(action);
-            Ok(())
-        }));
-        (service, seen)
-    }
-
-    #[test]
-    fn brightness_key_dispatches_the_stepped_percent_with_the_current_generation() {
-        let (mut service, seen) = service_with_brightness(40, ServiceAvailability::Available, 6);
-        service
-            .media_brightness_key(MediaBrightnessKey::Up)
-            .expect("dispatch");
-        assert_eq!(
-            seen.borrow().as_slice(),
-            [SystemAction::SetBrightness(BrightnessAction {
-                percent: 45,
-                generation: 6,
-            })]
-        );
-    }
-
-    #[test]
-    fn brightness_key_without_a_device_is_unavailable_and_dispatches_nothing() {
-        let (mut service, seen) = service_with_brightness(40, ServiceAvailability::Unavailable, 0);
-        let error = service
-            .media_brightness_key(MediaBrightnessKey::Down)
-            .expect_err("no backlight");
-        assert_eq!(error.code, ErrorCode::Unavailable);
-        assert_eq!(seen.borrow().len(), 0);
-    }
-
-    #[test]
-    fn brightness_generation_fence_rejects_a_stale_action() {
-        let (mut service, _seen) = service_with_brightness(40, ServiceAvailability::Available, 6);
-        let stale = SystemAction::SetBrightness(BrightnessAction {
-            percent: 45,
-            generation: 5,
-        });
-        let error = service
-            .perform_action(stale, service.snapshot().revision)
-            .expect_err("stale generation must fail");
-        assert_eq!(error.code, ErrorCode::StaleRevision);
-    }
-
-    #[test]
-    fn brightness_action_rejects_percent_above_100() {
-        let (mut service, _seen) = service_with_brightness(40, ServiceAvailability::Available, 6);
-        let error = service
-            .perform_action(
-                SystemAction::SetBrightness(BrightnessAction {
-                    percent: 101,
-                    generation: 6,
-                }),
-                service.snapshot().revision,
-            )
-            .expect_err("out-of-range percent must fail");
-        assert_eq!(error.code, ErrorCode::InvalidArgument);
-    }
-
-    #[test]
-    fn brightness_update_is_ignored_from_an_older_generation() {
-        let mut service = SystemService::default();
-        assert!(service.update_brightness(BrightnessSnapshot {
-            availability: ServiceAvailability::Available,
-            generation: 3,
-            percent: 70,
-        }));
-        assert!(!service.update_brightness(BrightnessSnapshot {
-            availability: ServiceAvailability::Available,
-            generation: 2,
-            percent: 10,
-        }));
-        assert_eq!(service.snapshot().brightness.percent, 70);
-    }
-}
+mod tests;

@@ -101,6 +101,7 @@ pub fn retryable_system_action(
         // An absolute level of a compositor-owned output: nothing to go stale against.
         SystemAction::SetOutputBrightness(_) => true,
         SystemAction::ConnectWifi { generation, .. }
+        | SystemAction::JoinHiddenWifi { generation, .. }
         | SystemAction::SubmitNetworkSecret { generation, .. }
         | SystemAction::CancelNetworkSecret { generation, .. }
         | SystemAction::ForgetWifiProfile { generation, .. }

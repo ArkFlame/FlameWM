@@ -3,6 +3,12 @@ use super::*;
 use flamewm_api::child_wait;
 use flamewm_session_core::diagnostics::{BlastRadius, FailureCode, FailureRecord};
 use flamewm_session_core::{LOCK_REFUSED_DETAIL, LOCK_REFUSED_SUMMARY, lock_exit_refused};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, Window,
+    WindowClass,
+};
+use x11rb::rust_connection::RustConnection;
 
 pub(super) const LOCK_SCREEN_BINARY: &str = "flamewm-lock";
 
@@ -115,8 +121,10 @@ fn lock_failure_record(
 /// `flamewm-lock` so faults from both lock paths land in the same file. Diagnostics only: it never
 /// changes a supervision decision.
 fn append_lock_failure(record: FailureRecord) {
-    use flamewm_session_core::diagnostics::{append_record, session_log_path};
-    let fallback = PathBuf::from("/tmp/flamewm-session.log");
+    use flamewm_session_core::diagnostics::{
+        append_record, current_user_fallback_log_path, session_log_path,
+    };
+    let fallback = current_user_fallback_log_path();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let log = session_log_path(
         std::env::var_os("XDG_STATE_HOME").as_deref(),
@@ -124,7 +132,7 @@ fn append_lock_failure(record: FailureRecord) {
         &fallback,
     );
     if let Err(error) = append_record(&log, &record) {
-        eprintln!("flamewm: lock failure record write failed: {error}");
+        flamewm_api::diag_eprintln!("flamewm: lock failure record write failed: {error}");
     }
 }
 
@@ -144,7 +152,7 @@ fn notify_lock_refused() {
         LOCK_HELPER_TIMEOUT,
     );
     if let Err(error) = result {
-        eprintln!("flamewm: lock refusal notice unavailable: {error}");
+        flamewm_api::diag_eprintln!("flamewm: lock refusal notice unavailable: {error}");
     }
 }
 
@@ -155,6 +163,7 @@ pub(super) fn supervise_lock(
     mut child: Child,
     lock_state: std::sync::Arc<dyn LockStateWriter>,
     active: std::sync::Arc<AtomicBool>,
+    mut cover: Option<LockCover>,
 ) {
     let mut pid = child.id();
     let mut restarts: VecDeque<Instant> = VecDeque::new();
@@ -168,7 +177,7 @@ pub(super) fn supervise_lock(
                 // The exit status is lost, so an unlock cannot be told from a crash here. Treat the
                 // exit as a crash: wait until the process is gone, then respawn. Only a reported
                 // successful exit ends supervision.
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm: lock screen wait failed: {error}; respawning once the lock process is gone"
                 );
                 append_lock_failure(lock_failure_record(
@@ -193,6 +202,12 @@ pub(super) fn supervise_lock(
                 delay: LOCK_RESPAWN_DELAY,
             },
         };
+        // The locker is gone, or its status is lost, until the next one maps. Keys typed in that gap
+        // must reach the cover and no desktop window, and the cover must match the current roots.
+        if let Some(cover) = cover.as_ref() {
+            cover.fit_to_roots();
+            cover.take_focus();
+        }
         match decision {
             LockSupervision::Stop => break,
             LockSupervision::Refused => {
@@ -201,8 +216,10 @@ pub(super) fn supervise_lock(
                     "flamewm-lock refused before locking: its PAM service is missing or incomplete; the session stays unlocked",
                     false,
                 ));
-                // Clear the flag before the notice, so the desktop is not held blank while it is sent.
+                // Clear the flag and drop the cover before the notice: the desktop is not held
+                // blank while the notice is sent.
                 end_supervision(&*lock_state, &active);
+                drop(cover.take());
                 notify_lock_refused();
                 return;
             }
@@ -214,7 +231,7 @@ pub(super) fn supervise_lock(
                         format!("lock screen exited ({exit}) in a crash loop"),
                         true,
                     ));
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm: lock screen exited ({exit}) in a crash loop; respawning after {delay:?}"
                     );
                 }
@@ -241,6 +258,7 @@ pub(super) fn supervise_lock(
     // Only this supervisor clears the root flag: after a reported successful exit, or after a refusal
     // on the first launch (returned above). Crashes and lost exit statuses respawn instead.
     end_supervision(&*lock_state, &active);
+    drop(cover.take());
 }
 
 /// Attempts made to clear the root flag before the failure is recorded.
@@ -282,7 +300,7 @@ fn clear_lock_state(
         let Err(error) = lock_state.write(false) else {
             return true;
         };
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm: session lock state clear failed (attempt {}): {error}",
             attempt + 1
         );
@@ -358,7 +376,7 @@ pub(super) fn respawn_until_started<T>(
                     ),
                     true,
                 ));
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm: lock screen respawn failed: {error}; retrying in {delay:?}; blast_radius=works:session|degraded:lock-screen (the desktop may be unlocked until the lock client starts)"
                 );
                 if !asked_loginctl {
@@ -401,7 +419,9 @@ impl LockStateWriter for ReconnectingLockState {
                     return Ok(());
                 }
                 Err(error) => {
-                    eprintln!("flamewm: session lock state write failed; reconnecting: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm: session lock state write failed; reconnecting: {error}"
+                    );
                 }
             }
         }
@@ -498,6 +518,122 @@ fn request_loginctl_lock() -> std::io::Result<ExitStatus> {
     )
 }
 
+/// Opaque black cover on every X root for as long as the session is locked. It is mapped before the
+/// first locker, so each locker window stacks above it, and it stays mapped through respawns. It
+/// shows only where no locker window is: a locker that died, or the gap before a respawned one maps.
+///
+/// The cover has its own connection. The X server destroys a connection's windows when it closes,
+/// so the cover never outlives the lock even if the supervisor thread unwinds.
+pub(super) struct LockCover {
+    conn: RustConnection,
+    windows: Vec<Window>,
+}
+
+impl LockCover {
+    /// Maps one cover window per root, sized by the server to that root.
+    pub(super) fn open() -> FlameResult<Self> {
+        let (conn, _) = x11rb::connect(None).map_err(FlameError::io)?;
+        let mut windows = Vec::new();
+        for screen in &conn.setup().roots {
+            let window = conn.generate_id().map_err(FlameError::io)?;
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                screen.root,
+                0,
+                0,
+                screen.width_in_pixels,
+                screen.height_in_pixels,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new()
+                    .override_redirect(1)
+                    .background_pixel(screen.black_pixel)
+                    .border_pixel(0)
+                    // Selecting key events keeps keys that reach the cover from propagating to the
+                    // root and the desktop; the cover discards them.
+                    .event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+            )
+            .map_err(FlameError::io)?
+            .check()
+            .map_err(FlameError::io)?;
+            windows.push(window);
+            conn.map_window(window)
+                .map_err(FlameError::io)?
+                .check()
+                .map_err(FlameError::io)?;
+        }
+        let cover = Self { conn, windows };
+        cover.take_focus();
+        Ok(cover)
+    }
+
+    /// Sizes each cover window to the current geometry of its root. The root sizes in the connection
+    /// setup are fixed at connect time, so a display change needs a fresh query. A window whose query
+    /// fails keeps its old size and still blocks the desktop. Relies on `windows` following the order of
+    /// `setup().roots`, which `open` guarantees.
+    fn fit_to_roots(&self) {
+        for (&window, screen) in self.windows.iter().zip(self.conn.setup().roots.iter()) {
+            let Ok(cookie) = self.conn.get_geometry(screen.root) else {
+                continue;
+            };
+            let Ok(geometry) = cookie.reply() else {
+                continue;
+            };
+            if geometry.width == 0 || geometry.height == 0 {
+                continue;
+            }
+            let size = ConfigureWindowAux::new()
+                .width(u32::from(geometry.width))
+                .height(u32::from(geometry.height));
+            let _ = self.conn.configure_window(window, &size);
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Gives keyboard focus to the first cover window, so keys typed while no locker holds the keyboard
+    /// reach the cover and no desktop window. A failed request is ignored: the cover still blocks the
+    /// desktop without focus.
+    fn take_focus(&self) {
+        let Some(&window) = self.windows.first() else {
+            return;
+        };
+        let _ = self
+            .conn
+            .set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+        let _ = self.conn.flush();
+    }
+}
+
+impl Drop for LockCover {
+    fn drop(&mut self) {
+        for &window in &self.windows {
+            // A failed request is still removed when the connection closes just after this.
+            let _ = self.conn.destroy_window(window);
+        }
+        let _ = self.conn.flush();
+    }
+}
+
+/// Opens the cover for a new lock. A failure is recorded and the lock starts without a cover, as it
+/// did before the cover existed.
+fn open_lock_cover() -> Option<LockCover> {
+    match LockCover::open() {
+        Ok(cover) => Some(cover),
+        Err(error) => {
+            append_lock_failure(lock_failure_record(
+                "x11-lock-cover",
+                format!(
+                    "lock cover unavailable: {error}; the desktop may show while the lock client starts"
+                ),
+                true,
+            ));
+            None
+        }
+    }
+}
+
 /// Starts the lock screen. The lock binary is spawned detached; a supervisor
 /// thread respawns it if it crashes so the screen cannot silently unlock.
 /// The channel and `loginctl` steps run on the caller's thread with a bound of
@@ -513,6 +649,7 @@ pub fn start_lock_screen() -> FlameResult<()> {
                 spawn_supervisor_thread,
                 channel,
                 active_lock_flag(),
+                open_lock_cover,
             )
         }
         LockProgram::Loginctl => run_loginctl_lock(request_loginctl_lock, None),
@@ -544,6 +681,7 @@ fn spawn_supervisor_thread(
     slot: SupervisorSlot,
     lock_state: std::sync::Arc<dyn LockStateWriter>,
     active: std::sync::Arc<AtomicBool>,
+    cover: Option<LockCover>,
 ) -> std::io::Result<()> {
     thread::Builder::new()
         .name(name.to_owned())
@@ -553,7 +691,7 @@ fn spawn_supervisor_thread(
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .expect("lock child handed to supervisor");
-            supervise_lock(program, child, lock_state, active);
+            supervise_lock(program, child, lock_state, active, cover);
         })
         .map(|_| ())
 }
@@ -569,9 +707,11 @@ fn start_lock_screen_with(
         SupervisorSlot,
         std::sync::Arc<dyn LockStateWriter>,
         std::sync::Arc<AtomicBool>,
+        Option<LockCover>,
     ) -> std::io::Result<()>,
     lock_state: std::sync::Arc<dyn LockStateWriter>,
     active: std::sync::Arc<AtomicBool>,
+    open_cover: impl FnOnce() -> Option<LockCover>,
 ) -> FlameResult<()> {
     acquire_lock_session(&active)?;
     // Mark the session locked before the child exists: no reader can then see a
@@ -580,6 +720,8 @@ fn start_lock_screen_with(
         release_lock_session(&active);
         return Err(error);
     }
+    // The cover maps before the locker, so the locker's windows stack above it.
+    let cover = open_cover();
     let child = match spawn_lock_process(&program, &[]) {
         Ok(child) => child,
         Err(error) => {
@@ -595,6 +737,7 @@ fn start_lock_screen_with(
         SupervisorSlot::clone(&slot),
         std::sync::Arc::clone(&lock_state),
         active.clone(),
+        cover,
     );
     if let Err(error) = started {
         if let Some(mut child) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
@@ -1246,7 +1389,7 @@ mod lock_start_tests {
         let active = isolated_flag();
         let result = start_lock_screen_with(
             program,
-            |_, _, slot, _, _| {
+            |_, _, slot, _, _, _| {
                 *observed_seam.lock().unwrap_or_else(PoisonError::into_inner) = slot
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1256,6 +1399,7 @@ mod lock_start_tests {
             },
             lock_state,
             std::sync::Arc::clone(&active),
+            || None,
         );
         assert!(result.is_err());
         // The clear runs on a detached thread, so wait for it before checking the flag.
@@ -1324,17 +1468,18 @@ mod lock_start_tests {
         let supervisor_active = std::sync::Arc::clone(&active);
         start_lock_screen_with(
             program,
-            move |program, _, slot, _, _| {
+            move |program, _, slot, _, _, _| {
                 let child = slot
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take()
                     .expect("lock child handed to supervisor");
-                supervise_lock(program, child, supervisor_state, supervisor_active);
+                supervise_lock(program, child, supervisor_state, supervisor_active, None);
                 Ok(())
             },
             lock_state,
             std::sync::Arc::clone(&active),
+            || None,
         )
         .expect("lock start");
         assert_eq!(
@@ -1352,9 +1497,10 @@ mod lock_start_tests {
         active.store(true, Ordering::Release);
         let result = start_lock_screen_with(
             dir.join(LOCK_SCREEN_BINARY),
-            |_, _, _, _, _| Ok(()),
+            |_, _, _, _, _, _| Ok(()),
             lock_state,
             active,
+            || None,
         );
         assert!(result.is_err());
         assert!(

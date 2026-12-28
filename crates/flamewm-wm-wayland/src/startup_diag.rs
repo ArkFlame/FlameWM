@@ -193,7 +193,22 @@ pub(crate) fn stage_text(stage: Stage, status: StageStatus, detail: &str) -> Str
 
 /// The same session log the panic hook uses, so backend failures and crashes interleave in order.
 pub(crate) fn backend_failure_log_path() -> PathBuf {
+    session_log_location()
+}
+
+/// The session log for this process, chosen from the greeter flag. `main` opens it before `run`.
+pub(crate) fn session_log_location() -> PathBuf {
+    session_log_location_for(crate::greeter::is_active())
+}
+
+/// Greeter mode skips the environment's `XDG_STATE_HOME` and `HOME`: the login screen runs under the
+/// greeter account, so its log goes to the fallback path rather than a state directory that was not
+/// its own. Other modes resolve the state directory as before.
+pub(crate) fn session_log_location_for(greeter: bool) -> PathBuf {
     let fallback = fallback_log_path(getuid().as_raw());
+    if greeter {
+        return fallback;
+    }
     let home = env::var_os("HOME").map(PathBuf::from);
     session_log_path(
         env::var_os("XDG_STATE_HOME").as_deref(),
@@ -525,6 +540,17 @@ pub(crate) fn presented_report(backend: ReadyBackend) -> (StageStatus, &'static 
         ReadyBackend::Drm => (StageStatus::Ok, "backend=drm visible=yes"),
         ReadyBackend::Winit => (StageStatus::Ok, "backend=winit host_frame visible=host"),
         ReadyBackend::Headless => (StageStatus::Skip, "backend=headless visible=no"),
+    }
+}
+
+#[cfg(test)]
+mod greeter_log_tests {
+    use super::*;
+
+    #[test]
+    fn greeter_mode_logs_to_the_fallback_path_only() {
+        let fallback = fallback_log_path(getuid().as_raw());
+        assert_eq!(session_log_location_for(true), fallback);
     }
 }
 

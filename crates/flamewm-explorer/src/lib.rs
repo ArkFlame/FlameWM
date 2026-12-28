@@ -15,6 +15,7 @@ use std::time::SystemTime;
 pub mod access;
 pub mod appicon;
 pub mod archive;
+pub mod bulk_rename;
 pub mod clipboard;
 pub mod dndext;
 pub mod dropzone;
@@ -27,6 +28,7 @@ pub mod probe;
 pub mod remote;
 pub mod properties;
 pub mod refresh;
+pub mod removal_selection;
 pub mod scan_gate;
 pub mod scroll;
 pub mod search;
@@ -40,7 +42,9 @@ pub use preview::Preview;
 
 #[rustfmt::skip]
 pub mod jobs;
+pub mod job_notice;
 pub mod progress;
+pub mod run_file;
 /// Marquee row-span arithmetic. The file lives under `src/app/` (the marquee owner) but belongs to
 /// the library, where the band selection state is defined.
 #[path = "app/marquee.rs"]
@@ -170,6 +174,7 @@ pub(crate) fn list_with_cap(dir: &Path, show_hidden: bool, cap: usize, mut emit:
     let mut batch = Vec::with_capacity(FIRST_BATCH);
     let mut total = 0usize;
     let mut truncated = false;
+    let mut staging_seen = false;
     for (index, item) in fs::read_dir(dir)?.enumerate() {
         if index % 64 == 0 && cancelled() { return Ok(ListOutcome { completed: false, truncated }); }
         // One unreadable entry must not hide its siblings: a failed readdir step is skipped.
@@ -178,6 +183,7 @@ pub(crate) fn list_with_cap(dir: &Path, show_hidden: bool, cap: usize, mut emit:
         // re-read and re-allocate the same name. The owned `String` is only built for kept rows.
         let os_name = item.file_name();
         let name = os_name.to_string_lossy();
+        if name.starts_with(jobs::HIDDEN_PREFIX) { staging_seen = true; }
         if !show_hidden && name.starts_with('.') { continue; }
         // Only a row past the cap marks the listing partial: a folder of exactly `cap` rows is complete.
         if total >= cap { truncated = true; break; }
@@ -197,6 +203,14 @@ pub(crate) fn list_with_cap(dir: &Path, show_hidden: bool, cap: usize, mut emit:
             && !emit(std::mem::replace(&mut batch, Vec::with_capacity(LATER_BATCH))) { return Ok(ListOutcome { completed: false, truncated }); }
     }
     let completed = batch.is_empty() || emit(batch);
+    // Leftovers of dead processes (a set-aside original, an unfinished copy) are put back or removed here, so a
+    // crashed move does not leave its original hidden until some transfer happens in this folder. The rename is an
+    // inotify event, so a live refresh shows a restored original. Live owners are never touched.
+    if staging_seen {
+        for warning in jobs::sweep_dead_parts(dir) {
+            eprintln!("flamewm-explorer: {warning}");
+        }
+    }
     Ok(ListOutcome { completed, truncated })
 }
 
@@ -676,6 +690,24 @@ impl Tab {
             .or_else(||self.selected_paths.iter().min().cloned());
         self.selected=focus.clone();
         self.anchor=focus;
+    }
+    /// Adds every visible row whose name matches `pattern` (`*` and `?`, case-insensitive) to the selection.
+    /// Hidden rows keep their state. Focus stays put unless nothing was focused, then it moves to the first
+    /// match. Returns how many rows matched.
+    pub fn select_matching_filtered(&mut self, pattern: &str) -> usize {
+        let folded = view::fold_wildcard(pattern);
+        let matched:Vec<PathBuf>=self.visible()
+            .filter(|entry| view::wildcard_matches(&folded, &entry.name))
+            .map(|entry| entry.path.clone())
+            .collect();
+        if matched.is_empty() { return 0; }
+        if self.selected.is_none() {
+            self.selected=matched.first().cloned();
+            self.anchor=self.selected.clone();
+        }
+        let count=matched.len();
+        self.selected_paths.extend(matched);
+        count
     }
     pub fn ordered_selection(&self) -> Vec<PathBuf> {
         // Never depend on HashSet iteration order for transfer job ordering.
@@ -1645,6 +1677,24 @@ impl TextField {
             self.text.replace_range(from..to, "");
         }
     }
+    /// Ctrl+Backspace: removes the selection, or else the word before the caret (same boundary as Ctrl+Left).
+    pub fn backspace_word(&mut self) {
+        self.caret = self.caret.min(self.len());
+        if self.remove_selection() || self.caret == 0 {
+            return;
+        }
+        let from = self.word_left(self.caret);
+        self.remove_chars(from, self.caret);
+    }
+    /// Ctrl+Delete: removes the selection, or else the word after the caret (same boundary as Ctrl+Right).
+    pub fn delete_word(&mut self) {
+        self.caret = self.caret.min(self.len());
+        if self.remove_selection() {
+            return;
+        }
+        let to = self.word_right(self.caret);
+        self.remove_chars(self.caret, to);
+    }
     /// Moves the caret (clamped to the text) and drops any selection.
     pub fn move_caret(&mut self, to: usize) {
         self.selection = None;
@@ -1709,16 +1759,28 @@ impl TextField {
     fn byte_at(&self, char_index: usize) -> usize {
         self.text.char_indices().nth(char_index).map_or(self.text.len(), |(i, _)| i)
     }
-    /// Removes the selected range. Returns true when a selection existed.
+    /// Removes the selected range. Returns true when a non-empty selection existed; a zero-width
+    /// selection (a bare caret) is dropped without counting as an edit, so it never swallows a key.
     fn remove_selection(&mut self) -> bool {
         let Some((a, b)) = self.selection.take() else {
             return false;
         };
+        if a == b {
+            return false;
+        }
         let (lo, hi) = (a.min(b).min(self.len()), a.max(b).min(self.len()));
         let (from, to) = (self.byte_at(lo), self.byte_at(hi));
         self.text.replace_range(from..to, "");
         self.caret = lo;
         true
+    }
+    /// Removes the char range `from..to` (char indexes) and leaves the caret at `from`.
+    fn remove_chars(&mut self, from: usize, to: usize) {
+        if from < to {
+            let (start, end) = (self.byte_at(from), self.byte_at(to));
+            self.text.replace_range(start..end, "");
+        }
+        self.caret = from;
     }
 }
 

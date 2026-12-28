@@ -1,3 +1,10 @@
+## Unreleased
+
+- Added: the outputs dim to 30% of their brightness after `idleDimMinutes` (default 5, 0 is off) without input, on Wayland and X11. Input restores them. The dimmed level is never saved, and a brightness change ends the dim.
+- Changed: the X11 and Wayland session entrypoints share one chain helper (`scripts/flamewm-session-chain.sh`, installed beside `flamewm-session-concurrency.sh`). Owned-process cleanup uses one TERM grace for both backends: `FLAMEWM_SESSION_CLEANUP_GRACE_S`, default 2 s (Wayland previously defaulted to 1 s, X11 was fixed at 2 s; values are clamped to 0-10 s). A missing chain helper is reported once and login still starts without owned-process cleanup or the crash-loop guard.
+
+- Fixed: on the Wayland session, a browser, player or XWayland app that holds a session-bus screen-saver inhibition (`org.freedesktop.ScreenSaver`, `org.freedesktop.PowerManagement`) no longer gets locked or blanked mid-video. The inhibit service moved to the shared `flamewm-inhibit` crate, used by both sessions.
+
 ## 0.2.85
 
 - Fixed: pressing Meta opens Start on the monitor under the pointer.

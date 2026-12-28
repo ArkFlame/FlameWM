@@ -521,25 +521,32 @@ pub fn start_scan(data_dirs: Vec<PathBuf>) -> Result<Receiver<ThemeRegistry>, St
 }
 
 /// Opens the portal source chooser: one theme archive, or one folder when `folder` is set.
+/// `parent_window` is the portal window identifier (see `file_chooser::portal_parent_window`).
 /// `Ok(None)` means the user cancelled.
-pub fn choose_theme_source(folder: bool) -> Result<Option<PathBuf>, String> {
+pub fn choose_theme_source(parent_window: &str, folder: bool) -> Result<Option<PathBuf>, String> {
     PortalFileChooser::connect()
-        .and_then(|chooser| chooser.choose_theme_source("", folder))
+        .and_then(|chooser| chooser.choose_theme_source(parent_window, folder))
         .map_err(|error| error.to_string())
 }
 
 pub type InstallOutcome = Result<Option<InstalledTheme>, String>;
 
 /// Starts one install job: chooser, then import into `icons_dir`. `Ok(None)` means cancelled.
-pub fn start_install(icons_dir: PathBuf, folder: bool) -> Result<Receiver<InstallOutcome>, String> {
+/// `parent_window` is captured on the UI thread before the job starts.
+pub fn start_install(
+    icons_dir: PathBuf,
+    folder: bool,
+    parent_window: String,
+) -> Result<Receiver<InstallOutcome>, String> {
     let (sender, receiver) = mpsc::channel();
     thread::Builder::new()
         .name("flamewm-settings-theme-install".to_owned())
         .spawn(move || {
-            let outcome = choose_theme_source(folder).and_then(|source| match source {
-                None => Ok(None),
-                Some(source) => install_with(install_theme, &source, &icons_dir).map(Some),
-            });
+            let outcome =
+                choose_theme_source(&parent_window, folder).and_then(|source| match source {
+                    None => Ok(None),
+                    Some(source) => install_with(install_theme, &source, &icons_dir).map(Some),
+                });
             publish_background_completion(&sender, outcome);
         })
         .map_err(|error| format!("could not start theme install: {error}"))?;

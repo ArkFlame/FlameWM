@@ -2,6 +2,7 @@
 
 pub mod backdrop;
 mod event_source;
+mod fallback_repaint;
 mod input;
 mod keyboard_focus;
 mod startup_protocol;
@@ -23,6 +24,7 @@ pub use event_source::{
 };
 pub use flamewm_render_x11::SharedDisplay;
 pub use flamewm_render_x11::install_default_layout_measure;
+pub use flamewm_render_x11::current_normal_window_xid;
 pub use flamewm_render_x11::set_live_backdrop_paused;
 pub use flamewm_render_x11::{
     DockEdge, GeometryTrace, RawPress, RawPressWatch, WindowGeometry, WindowGeometrySlot,
@@ -481,33 +483,40 @@ where
     let press_route = Rc::clone(&route);
     let reactor_route = Rc::clone(&route);
     let batch_route = Rc::clone(&route);
-    flamewm_render_x11::run_on_shared_display_with_reactor_geometry_batched(
-        display,
-        runtime,
-        x11,
-        reactor,
-        geometry,
-        press_watch,
-        move |event, document| {
-            let flamewm_render_core::ControllerEvent::Action(action) = event;
-            route.borrow_mut().action(action, document)
-        },
-        move |press, document| {
-            press_route.borrow_mut().flush(document)?;
-            on_press(
-                press,
-                &mut UiDocumentView::from_runtime(document, press_drag.clone()),
-            )
-        },
-        move |document| {
-            reactor_route.borrow_mut().flush(document)?;
-            on_reactor(&mut UiDocumentView::from_runtime(
-                document,
-                reactor_drag.clone(),
-            ))
-        },
-        move |document| batch_route.borrow_mut().flush(document),
-    )
+    fallback_repaint::while_registered(reactor, |reactor, repaint| {
+        flamewm_render_x11::run_on_shared_display_with_reactor_geometry_batched(
+            display,
+            runtime,
+            x11,
+            reactor,
+            geometry,
+            press_watch,
+            move |event, document| {
+                let flamewm_render_core::ControllerEvent::Action(action) = event;
+                route.borrow_mut().action(action, document)
+            },
+            move |press, document| {
+                press_route.borrow_mut().flush(document)?;
+                on_press(
+                    press,
+                    &mut UiDocumentView::from_runtime(document, press_drag.clone()),
+                )
+            },
+            move |document| {
+                // A fallback face arrived after the last paint: repaint the whole window this turn.
+                if repaint.take() {
+                    document.mark_full();
+                }
+                reactor_route.borrow_mut().flush(document)?;
+                on_reactor(&mut UiDocumentView::from_runtime(
+                    document,
+                    reactor_drag.clone(),
+                ))
+            },
+            move |document| batch_route.borrow_mut().flush(document),
+        )
+    })
+    .and_then(std::convert::identity)
 }
 
 #[cfg(test)]

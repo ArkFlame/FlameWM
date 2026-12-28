@@ -90,6 +90,7 @@ pub(super) fn mirror_matches(
     prev: &Mirror,
     state: &State,
     x11: &HashMap<WindowId, usize>,
+    catalog: &flamewm_applications::ApplicationCatalog,
     scope: MirrorScope,
 ) -> bool {
     let full = scope == MirrorScope::Full;
@@ -121,9 +122,11 @@ pub(super) fn mirror_matches(
                     && snap.state == window_state_of(window.minimized, window.mode)
                     && snap.focused == (focused == Some(window.id))
                     && snap.workspace.index == window.workspace as i32
+                    && snap.attention == window.urgent
                     && toplevel_metadata_matches(
                         state,
                         x11,
+                        catalog,
                         window.id,
                         &snap.title,
                         snap.app_id.as_str(),
@@ -134,10 +137,22 @@ pub(super) fn mirror_matches(
             })
 }
 
-/// Non-allocating twin of `toplevel_metadata`: true when the live title and app id equal the given ones.
+/// Whether the canonical app id of the live raw id `raw` equals the stored canonical `app_id`. It
+/// borrows on the common path, so the per-turn mirror check usually allocates nothing.
+fn live_app_id_matches(
+    catalog: &flamewm_applications::ApplicationCatalog,
+    raw: &str,
+    app_id: &str,
+) -> bool {
+    catalog.window_app_id("", raw) == app_id
+}
+
+/// Non-allocating twin of `toplevel_metadata`: true when the live title and canonical app id equal
+/// the given ones.
 fn toplevel_metadata_matches(
     state: &State,
     x11: &HashMap<WindowId, usize>,
+    catalog: &flamewm_applications::ApplicationCatalog,
     id: WindowId,
     title: &str,
     app_id: &str,
@@ -145,22 +160,28 @@ fn toplevel_metadata_matches(
     if let Some(top) = state.toplevel(id) {
         return compositor::with_states(top.wl_surface(), |states| {
             states.data_map.get::<XdgToplevelSurfaceData>().map_or(
-                title.is_empty() && app_id.is_empty(),
+                title.is_empty() && live_app_id_matches(catalog, "", app_id),
                 |data| {
                     let data = data
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     data.title.as_deref().unwrap_or("") == title
-                        && data.app_id.as_deref().unwrap_or("") == app_id
+                        && live_app_id_matches(
+                            catalog,
+                            data.app_id.as_deref().unwrap_or(""),
+                            app_id,
+                        )
                 },
             )
         });
     }
-    x11.get(&id)
-        .map_or(title.is_empty() && app_id.is_empty(), |index| {
+    x11.get(&id).map_or(
+        title.is_empty() && live_app_id_matches(catalog, "", app_id),
+        |index| {
             let window = &state.x11[*index].1;
-            window.title() == title && window.class() == app_id
-        })
+            window.title() == title && live_app_id_matches(catalog, &window.class(), app_id)
+        },
+    )
 }
 
 /// True when the focused window is a visible fullscreen client, i.e. something is presenting.
@@ -214,25 +235,35 @@ pub(super) fn invalidate_mirror_generation(generation: &Cell<u64>, pending: &Cel
     pending.set(true);
 }
 
-/// The title and app id of window `id`. The matching `previous` snapshot gives its strings up by
-/// move when the live metadata still equals them, so an unchanged name costs no allocation; only a
-/// changed or new name is read from the compositor.
+/// The title and canonical app id of window `id`. The matching `previous` snapshot gives its strings
+/// up by move when the live metadata still equals them, so an unchanged name costs no allocation;
+/// only a changed or new name is read from the compositor. The app id is canonicalised like X11's:
+/// a window of a pinned application then carries the pinned launcher's id.
 fn window_names(
     state: &State,
     x11: &HashMap<WindowId, usize>,
+    catalog: &flamewm_applications::ApplicationCatalog,
     id: WindowId,
     previous: Option<&mut WindowSnapshot>,
 ) -> (String, DesktopAppId) {
     if let Some(previous) = previous.filter(|old| {
         old.reference.id == id
-            && toplevel_metadata_matches(state, x11, id, &old.title, old.app_id.as_str())
+            && toplevel_metadata_matches(
+                state,
+                x11,
+                catalog,
+                id,
+                &old.title,
+                old.app_id.as_str(),
+            )
     }) {
         return (
             std::mem::take(&mut previous.title),
             std::mem::take(&mut previous.app_id),
         );
     }
-    let (title, app_id) = toplevel_metadata(state, x11, id);
+    let (title, raw_app_id) = toplevel_metadata(state, x11, id);
+    let app_id = catalog.window_app_id("", &raw_app_id).into_owned();
     (title, DesktopAppId::new(app_id))
 }
 
@@ -244,6 +275,7 @@ fn window_names(
 /// unchanged titles and app ids move into the new snapshots instead of being read again.
 pub(super) fn build_mirror(
     state: &State,
+    catalog: &flamewm_applications::ApplicationCatalog,
     workspace_revision: u64,
     mut recycled: Vec<WindowSnapshot>,
 ) -> Mirror {
@@ -258,7 +290,8 @@ pub(super) fn build_mirror(
         .enumerate()
         .map(|(index, window)| {
             // Managed order is stable between rebuilds, so the same index usually holds this window.
-            let (title, app_id) = window_names(state, &x11, window.id, recycled.get_mut(index));
+            let (title, app_id) =
+                window_names(state, &x11, catalog, window.id, recycled.get_mut(index));
             let window_state = window_state_of(window.minimized, window.mode);
             WindowSnapshot {
                 reference: WindowRef {
@@ -282,7 +315,7 @@ pub(super) fn build_mirror(
                 state_generation: 1,
                 unresponsive: false,
                 skip_taskbar: false,
-                attention: false,
+                attention: window.urgent,
             }
         })
         .collect();
@@ -338,12 +371,12 @@ impl Service {
             // A rejected queued plan can leave a projected revision in the
             // mirror even when its count matches the live model again.
             let revision_current = previous.workspace_revision == self.workspace_revision.get();
-            let full =
-                revision_current && mirror_matches(&previous, state, &x11, MirrorScope::Full);
+            let full = revision_current
+                && mirror_matches(&previous, state, &x11, &self.catalog, MirrorScope::Full);
             let presenting = !full && fullscreen_presenting(state);
             let structural = revision_current
                 && presenting
-                && mirror_matches(&previous, state, &x11, MirrorScope::Structural);
+                && mirror_matches(&previous, state, &x11, &self.catalog, MirrorScope::Structural);
             mirror_plan(full, presenting, structural)
         };
         if plan != MirrorPlan::Rebuild {
@@ -354,7 +387,12 @@ impl Service {
         let recycled = std::mem::take(&mut self.mirror.borrow_mut().windows);
         // Compare the two workspace fields the revision tracks without cloning every window
         // snapshot, and patch the revision into the one built mirror instead of building twice.
-        let mut next = build_mirror(state, self.workspace_revision.get(), recycled);
+        let mut next = build_mirror(
+            state,
+            &self.catalog,
+            self.workspace_revision.get(),
+            recycled,
+        );
         {
             let previous = self.mirror.borrow();
             next.display_revision = if previous.outputs == next.outputs
@@ -440,7 +478,6 @@ impl Service {
             self.settings_sync_key.set(Some(generation));
             changed = true;
         }
-        state.zoom_origin = None;
         // The workspace topology is a product decision persisted beside the settings file, and X11
         // already honours it. Adopting it here is what makes the pager's cells match the session
         // instead of a compiled-in default.
@@ -549,7 +586,9 @@ impl Service {
         state.show_content_while_dragging = show_content_while_dragging(&snapshot);
         state.focus_follows_mouse = focus_follows_mouse(&snapshot);
         state.snap_preview_enabled = snap_preview_enabled(&snapshot);
+        state.switcher_all_workspaces = switcher_all_workspaces(&snapshot);
         state.apply_aids(crate::input::aids::Aids::from_snapshot(&snapshot));
+        crate::state::transition::apply_settings(&snapshot);
         let cursor_theme = flamewm_api::settings::setting_text(&snapshot, "cursorTheme", "");
         let cursor_path = std::env::var("XCURSOR_PATH").unwrap_or_default();
         if state.cursors.sync_theme(&cursor_theme, &cursor_path) {
@@ -557,21 +596,34 @@ impl Service {
             crate::cursor::refresh_fallback_theme(state.cursors.theme_name());
         }
         state.configure_cursor_size(flamewm_api::settings::cursor_size_px(&snapshot));
-        // XWayland clients follow the same theme and size through XSETTINGS (no-op before XWayland runs).
-        // The published size is the nominal setting, not a transient shake-to-locate enlargement.
-        crate::xwayland_xsettings::publish(
-            state.xwm.as_mut(),
+        // XWayland clients follow the same XSETTINGS table as the X11 session: theme, fonts, dark
+        // preference and DPI. The cursor is the nominal setting, not a transient shake-to-locate size.
+        let xsettings = crate::xwayland_xsettings::input_from_snapshot(
+            &snapshot,
             state.cursors.theme_name(),
             flamewm_api::settings::cursor_size_px(&snapshot).clamp(8, 256),
         );
+        state.xsettings.set_input(xsettings);
+        state.sync_xwayland_client_scale();
         // The titlebar font re-resolves only when `fontFamily` actually changes, so this stays cheap per sync.
         if crate::font::set_family(font_family(&snapshot).as_deref()) {
             crate::font::warm();
             state.request_redraw();
         }
+        // The Fonts page size, bold and shadow are baked into the cached titlebar pixels, so a change drops them.
+        if crate::font::set_title_style(title_style(&snapshot)) {
+            state.decorations.borrow_mut().invalidate_bars();
+            state.request_redraw();
+        }
         state.colour_filter = colour_filter(&snapshot);
         state.zoom_level = zoom_level(&snapshot);
-        state.zoom_follow = zoom_follow_mode(&snapshot);
+        // Push follow holds the last origin across frames, and this runs on every bus turn. Only a
+        // change of follow mode re-centres the magnifier; an unchanged mode keeps the held origin.
+        let zoom_follow = zoom_follow_mode(&snapshot);
+        if state.zoom_follow != zoom_follow {
+            state.zoom_origin = None;
+        }
+        state.zoom_follow = zoom_follow;
         // Fullscreen fit is re-read on every sync; a change repaints the fitted windows at once.
         let fullscreen_scaling = flamewm_api::settings::fullscreen_scaling(&snapshot);
         if state.fullscreen_scaling != fullscreen_scaling {
@@ -592,9 +644,20 @@ impl Service {
         let lock_after = flamewm_wm_wayland::output_power::idle_lock_after(
             flamewm_api::settings::lock_timeout_minutes(&snapshot),
         );
-        if state.idle_off_after != idle_after || state.idle_lock_after != lock_after {
+        let idle_dim = flamewm_api::output_brightness::idle_dim_after(
+            flamewm_api::settings::idle_dim_minutes(&snapshot),
+        );
+        if state.idle_off_after != idle_after
+            || state.idle_lock_after != lock_after
+            || state.idle_dim_after != idle_dim
+        {
             state.idle_off_after = idle_after;
             state.idle_lock_after = lock_after;
+            state.idle_dim_after = idle_dim;
+            // Turning the dim off ends a dim already on: no input may come to restore it.
+            if idle_dim.is_none() {
+                state.set_idle_dim(false);
+            }
             // A running timer keeps its old deadline. Drop it so the new period is measured from the last input.
             if let Some(token) = state.idle_timer.take() {
                 state.loop_handle.remove(token);
@@ -611,13 +674,23 @@ impl Service {
             flamewm_api::settings::DEFAULT_KEYBOARD_LAYOUT,
         ))
         .to_owned();
+        // A refused keymap keeps the live layout and is not recorded: the next settings change retries.
         if state.keyboard_layout != layout {
-            if let Err(error) = crate::input::apply_keyboard_layout(state, &layout) {
-                flamewm_api::diag_eprintln!(
+            match crate::input::apply_keyboard_layout(state, &layout) {
+                Ok(()) => state.keyboard_layout = layout,
+                Err(error) => flamewm_api::diag_eprintln!(
                     "flamewm-wayland: keyboardLayout={layout} not applied: {error}"
-                );
+                ),
             }
-            state.keyboard_layout = layout;
+        }
+        // Key repeat follows `keyboardRepeatDelayMs` / `keyboardRepeatRate` the same way: a changed
+        // pair is pushed to the seat once, in smithay's (rate, delay) order.
+        let repeat = keyboard_repeat_from_snapshot(&snapshot);
+        if let Some((rate, delay)) = repeat_change(state.keyboard_repeat, repeat) {
+            if let Some(keyboard) = state.seat.get_keyboard() {
+                keyboard.change_repeat_info(rate, delay);
+            }
+            state.keyboard_repeat = repeat;
         }
         let dock = flamewm_window_core::dock_reserve::dock_reserve_from_snapshot(&snapshot);
         if state.dock_reserve != dock {
@@ -684,7 +757,57 @@ impl Service {
         if outline_changed {
             state.request_redraw();
         }
+        // `windowShadows` is off by default. A change alters the cast of every floating window, so it
+        // repaints the whole scene rather than a scoped region.
+        let shadows = flamewm_api::settings::setting_bool(&snapshot, "windowShadows", false);
+        if state
+            .decorations
+            .borrow_mut()
+            .set_window_shadows(shadows)
+        {
+            state.request_full_redraw();
+        }
     }
+}
+
+/// `(delay_ms, rate)` from `keyboardRepeatDelayMs` and `keyboardRepeatRate`. The bounds are the
+/// shared `flamewm_api::settings` ones the platform validator also uses, so a value from a newer
+/// file stays in range.
+pub(crate) fn keyboard_repeat_from_snapshot(
+    snapshot: &flamewm_api::settings::SettingsSnapshot,
+) -> (u16, u16) {
+    use flamewm_api::settings::{
+        KEYBOARD_REPEAT_DELAY_MS_MAX, KEYBOARD_REPEAT_DELAY_MS_MIN, KEYBOARD_REPEAT_RATE_MAX,
+        KEYBOARD_REPEAT_RATE_MIN,
+    };
+    let (default_delay, default_rate) = crate::state::DEFAULT_KEYBOARD_REPEAT;
+    let delay = flamewm_api::settings::setting_integer(
+        snapshot,
+        "keyboardRepeatDelayMs",
+        i64::from(default_delay),
+    )
+    .clamp(i64::from(KEYBOARD_REPEAT_DELAY_MS_MIN), i64::from(KEYBOARD_REPEAT_DELAY_MS_MAX));
+    let rate = flamewm_api::settings::setting_integer(
+        snapshot,
+        "keyboardRepeatRate",
+        i64::from(default_rate),
+    )
+    .clamp(i64::from(KEYBOARD_REPEAT_RATE_MIN), i64::from(KEYBOARD_REPEAT_RATE_MAX));
+    (
+        u16::try_from(delay).unwrap_or(default_delay),
+        u16::try_from(rate).unwrap_or(default_rate),
+    )
+}
+
+/// smithay's `KeyboardHandle::change_repeat_info` takes `(rate, delay)`, the reverse of
+/// `add_keyboard`'s `(delay, rate)`. Swapping them silently gives a 25 ms delay, so the order lives here.
+pub(crate) fn repeat_info_args(delay_ms: u16, rate: u16) -> (i32, i32) {
+    (i32::from(rate), i32::from(delay_ms))
+}
+
+/// The `change_repeat_info` arguments when `wanted` differs from the `cached` pair, else `None`.
+pub(crate) fn repeat_change(cached: (u16, u16), wanted: (u16, u16)) -> Option<(i32, i32)> {
+    (cached != wanted).then(|| repeat_info_args(wanted.0, wanted.1))
 }
 
 #[cfg(test)]
@@ -734,5 +857,32 @@ mod tests {
     fn not_presenting_rebuilds_on_any_change() {
         assert_eq!(mirror_plan(false, false, true), MirrorPlan::Rebuild);
         assert_eq!(mirror_plan(false, false, false), MirrorPlan::Rebuild);
+    }
+
+    #[test]
+    fn repeat_info_args_puts_rate_first_for_smithay() {
+        assert_eq!(repeat_info_args(600, 25), (25, 600));
+    }
+
+    #[test]
+    fn unchanged_repeat_pair_is_not_reapplied() {
+        assert_eq!(repeat_change((600, 25), (600, 25)), None);
+        assert_eq!(repeat_change((600, 25), (700, 25)), Some((25, 700)));
+        assert_eq!(repeat_change((600, 25), (600, 30)), Some((30, 600)));
+    }
+
+    #[test]
+    fn repeat_snapshot_defaults_and_clamps() {
+        let mut snapshot = flamewm_api::settings::SettingsSnapshot::new(1);
+        assert_eq!(keyboard_repeat_from_snapshot(&snapshot), (600, 25));
+        snapshot.values.insert(
+            "keyboardRepeatDelayMs".to_owned(),
+            flamewm_api::settings::SettingValue::Integer(9000),
+        );
+        snapshot.values.insert(
+            "keyboardRepeatRate".to_owned(),
+            flamewm_api::settings::SettingValue::Integer(0),
+        );
+        assert_eq!(keyboard_repeat_from_snapshot(&snapshot), (5000, 1));
     }
 }

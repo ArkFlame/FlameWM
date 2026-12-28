@@ -293,6 +293,35 @@ pub(crate) struct RawKeys {
     pub(crate) memo: LookupMemo,
 }
 
+impl RawKeys {
+    /// Drops the sticky latch and its decision for the current press. Called on both lock edges:
+    /// a latch armed before the lock must not reach the first shortcut after unlock, and keys typed
+    /// on the lock screen must not spend a latch armed there either.
+    pub(crate) fn clear_sticky(&mut self) {
+        self.sticky.clear();
+        self.sticky_seen = None;
+        self.sticky_extra = 0;
+    }
+}
+
+/// Media-key actions that still act while the session is locked, as Plasma allows. Volume, mic
+/// mute and brightness only change output levels: none opens a window, a file, a terminal or a session.
+const LOCKED_MEDIA_ACTIONS: [&str; 6] = [
+    flamewm_platform::shortcuts::ACTION_VOLUME_UP,
+    flamewm_platform::shortcuts::ACTION_VOLUME_DOWN,
+    flamewm_platform::shortcuts::ACTION_VOLUME_MUTE,
+    flamewm_platform::shortcuts::ACTION_MIC_MUTE,
+    flamewm_platform::shortcuts::ACTION_BRIGHTNESS_UP,
+    flamewm_platform::shortcuts::ACTION_BRIGHTNESS_DOWN,
+];
+
+/// Whether shortcut chords may act. While the session is locked only [`LOCKED_MEDIA_ACTIONS`] may.
+/// The lock client's keyboard grab hides the passive grabs only while it holds that grab, so the WM
+/// refuses the rest itself.
+pub(crate) fn chords_admitted(action: &str, read_locked: impl FnOnce() -> bool) -> bool {
+    LOCKED_MEDIA_ACTIONS.contains(&action) || !read_locked()
+}
+
 /// X modifier bit and its sticky-keys bit, for the four modifiers sticky keys latches.
 const STICKY_BITS: [(u16, u8); 4] = [
     (MOD_SHIFT, sticky_keys::SHIFT),
@@ -551,9 +580,9 @@ impl<C: Connection> Wm<'_, C> {
             let outcome = self
                 .super_tap
                 .raw_press(start_binding, key.keycode, key.time);
-            if outcome == SuperTapOutcome::Toggle {
-                self.changes.start_menu_toggle = true;
-            }
+            // Same lock gate as the passive feed: a press that completes a tap toggles Start only
+            // while the session is unlocked.
+            self.apply_super_tap(outcome);
         } else {
             raw.memo.clear();
             self.super_tap.release_super(key.keycode, key.time);
@@ -923,6 +952,35 @@ mod sticky_tests {
         assert_eq!(sticky, sticky_keys::ALT | sticky_keys::SUPER);
         assert_eq!(x_mods_from_sticky(sticky), MOD_ALT | MOD_SUPER);
         assert_eq!(x_mods_from_sticky(0), 0);
+    }
+
+    #[test]
+    fn lock_edge_clears_an_armed_latch_before_the_next_key() {
+        let mut raw = new_raw();
+        assert_eq!(press(&mut raw, true, 1, SHIFT_KEY), 0);
+        raw.clear_sticky();
+        assert_eq!(
+            press(&mut raw, true, 2, KEY_A),
+            0,
+            "a latch armed before the lock edge must not reach the next key"
+        );
+    }
+
+    #[test]
+    fn chords_are_refused_only_while_locked() {
+        use flamewm_platform::shortcuts::{ACTION_VOLUME_UP, ACTION_WINDOW_CLOSE};
+        assert!(!chords_admitted(ACTION_WINDOW_CLOSE, || true));
+        assert!(chords_admitted(ACTION_WINDOW_CLOSE, || false));
+    }
+
+    #[test]
+    fn media_keys_stay_admitted_while_locked() {
+        use flamewm_platform::shortcuts::{
+            ACTION_BRIGHTNESS_DOWN, ACTION_MIC_MUTE, ACTION_VOLUME_UP,
+        };
+        assert!(chords_admitted(ACTION_VOLUME_UP, || true));
+        assert!(chords_admitted(ACTION_BRIGHTNESS_DOWN, || true));
+        assert!(chords_admitted(ACTION_MIC_MUTE, || true));
     }
 
     #[test]

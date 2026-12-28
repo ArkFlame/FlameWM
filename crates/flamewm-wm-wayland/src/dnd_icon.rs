@@ -8,7 +8,7 @@ use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
 use smithay::backend::renderer::glow::GlowRenderer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, Logical, Point};
+use smithay::utils::{IsAlive, Logical, Physical, Point};
 
 use crate::render::Elem;
 
@@ -60,8 +60,7 @@ pub fn elements(
     if !icon_drawable(icon.surface.alive(), session_locked) {
         return Vec::new();
     }
-    let logical = icon_origin(pointer, icon.offset);
-    let at = crate::render::physical_point(logical.x, logical.y, scale);
+    let at = icon_origin(pointer, icon.offset, scale);
     render_elements_from_surface_tree(renderer, &icon.surface, at, scale, 1.0, Kind::Unspecified)
         .into_iter()
         .map(Elem::Surface)
@@ -88,12 +87,17 @@ pub fn accumulate_offset(
     }
 }
 
-/// Logical top-left of the icon: the pointer rounded to whole pixels, plus the icon offset.
+/// Physical top-left of the icon: the pointer plus the icon offset, scaled once. Rounding the pointer to
+/// whole logical pixels first moved the icon by up to half a logical pixel at fractional scales, the
+/// same defect `cursor::cursor_origin` fixed for the cursor.
 pub fn icon_origin(
     pointer: Point<f64, Logical>,
     offset: Point<i32, Logical>,
-) -> Point<i32, Logical> {
-    pointer.to_i32_round() + offset
+    scale: f64,
+) -> Point<i32, Physical> {
+    let x = ((pointer.x + f64::from(offset.x)) * scale).round() as i32;
+    let y = ((pointer.y + f64::from(offset.y)) * scale).round() as i32;
+    (x, y).into()
 }
 
 /// An icon is drawn only while its surface is alive and the session is not locked.
@@ -114,12 +118,22 @@ mod tests {
     fn origin_rounds_pointer_and_adds_offset() {
         let pointer: Point<f64, Logical> = Point::from((10.6, 20.4));
         assert_eq!(
-            icon_origin(pointer, Point::from((0, 0))),
+            icon_origin(pointer, Point::from((0, 0)), 1.0),
             Point::from((11, 20))
         );
         assert_eq!(
-            icon_origin(pointer, Point::from((-4, 3))),
+            icon_origin(pointer, Point::from((-4, 3)), 1.0),
             Point::from((7, 23))
+        );
+    }
+
+    #[test]
+    fn origin_is_scaled_once_at_fractional_scale() {
+        // Rounding the pointer first gave 11 * 1.5 = 16.5 -> 17; scaling once gives 10.6 * 1.5 = 15.9 -> 16.
+        let pointer: Point<f64, Logical> = Point::from((10.6, 0.0));
+        assert_eq!(
+            icon_origin(pointer, Point::from((0, 0)), 1.5),
+            Point::from((16, 0))
         );
     }
 
@@ -131,7 +145,7 @@ mod tests {
         offset = accumulate_offset(offset, Some(Point::from((1, 4))));
         assert_eq!(offset, Point::from((4, 2)));
         let pointer: Point<f64, Logical> = Point::from((10.6, 20.4));
-        assert_eq!(icon_origin(pointer, offset), Point::from((15, 22)));
+        assert_eq!(icon_origin(pointer, offset, 1.0), Point::from((15, 22)));
     }
 
     #[test]

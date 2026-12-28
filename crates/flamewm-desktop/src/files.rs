@@ -221,7 +221,7 @@ impl TrashJobs {
                 Ok(_) => break,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) => {
-                    eprintln!("desktop: trash wake drain failed: {error}");
+                    flamewm_api::diag_eprintln!("desktop: trash wake drain failed: {error}");
                     break;
                 }
             }

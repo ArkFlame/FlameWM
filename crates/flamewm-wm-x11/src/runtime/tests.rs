@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use flamewm_api::applications::ApplicationLaunchOptions;
 use flamewm_api::display::{DisplaySnapshot, OutputSnapshot};
@@ -8,11 +9,12 @@ use flamewm_api::ports::{
 };
 use flamewm_api::session::{SessionAction, SessionCapabilities};
 use flamewm_api::shortcuts::KeyBinding;
+use flamewm_api::snapshot_gate;
 use flamewm_api::window::WindowSnapshot;
 use flamewm_api::workspace::{WorkspacePlan, WorkspaceSnapshot};
 use flamewm_api::{DesktopAppId, FlameResult, ModeId, OutputId, Rect, TransactionId, WindowRef};
 
-use super::collect_wm_signals;
+use super::{SnapshotPacing, collect_wm_signals};
 use crate::wm::WmChangeSet;
 
 struct FakeEngine {
@@ -228,9 +230,8 @@ fn change(windows: bool, workspaces: bool, panels: bool) -> WmChangeSet {
         start_menu_toggle: false,
         launcher_toggle: false,
         dock_auto_hide_toggle: false,
-        media_audio_key: None,
-        media_brightness_key: None,
         session_lock_edge: None,
+        ..WmChangeSet::default()
     }
 }
 
@@ -257,7 +258,13 @@ fn members(signals: &[flamewm_control_wire::ControlSignal]) -> Vec<&'static str>
 #[test]
 fn empty_changeset_emits_no_signals() {
     let mut host = FakeEngine::new().host();
-    let signals = collect_wm_signals(&mut host, change(false, false, false)).expect("collect");
+    let signals = collect_wm_signals(
+        &mut host,
+        &SnapshotPacing::default(),
+        change(false, false, false),
+        Instant::now(),
+    )
+    .expect("collect");
     assert_eq!(signals.len(), 0);
 }
 
@@ -266,9 +273,14 @@ fn empty_changeset_emits_no_signals() {
 #[test]
 fn manage_window_emits_windows_panels_and_occupancy_once() {
     let mut host = FakeEngine::new().host();
-    let _ = collect_wm_signals(&mut host, change(true, false, false)).expect("seed");
+    let pacing = SnapshotPacing::default();
+    let t0 = Instant::now();
+    let _ = collect_wm_signals(&mut host, &pacing, change(true, false, false), t0).expect("seed");
     host.engine_mut().windows.push(fake_window(2, 2));
-    let signals = collect_wm_signals(&mut host, change(true, false, false)).expect("collect");
+    // One full interval later, so the window list is not held by the send spacing.
+    let later = t0 + snapshot_gate::SNAPSHOT_MIN_INTERVAL;
+    let signals =
+        collect_wm_signals(&mut host, &pacing, change(true, false, false), later).expect("collect");
     assert_eq!(
         members(&signals),
         vec![
@@ -283,15 +295,49 @@ fn manage_window_emits_windows_panels_and_occupancy_once() {
 #[test]
 fn unchanged_windows_emit_no_window_signals() {
     let mut host = FakeEngine::new().host();
-    let _ = collect_wm_signals(&mut host, change(true, false, false)).expect("seed");
-    let signals = collect_wm_signals(&mut host, change(true, false, false)).expect("collect");
+    let pacing = SnapshotPacing::default();
+    let t0 = Instant::now();
+    let _ = collect_wm_signals(&mut host, &pacing, change(true, false, false), t0).expect("seed");
+    let later = t0 + snapshot_gate::SNAPSHOT_MIN_INTERVAL;
+    let signals =
+        collect_wm_signals(&mut host, &pacing, change(true, false, false), later).expect("collect");
     assert_eq!(signals.len(), 0);
+}
+
+// A window change inside the send interval is held (no window signal this turn), and a quiet turn
+// once the interval has passed sends the cached list. The window list is never lost.
+#[test]
+fn window_change_inside_the_interval_is_held_until_a_turn_after_it_ends() {
+    let mut host = FakeEngine::new().host();
+    let pacing = SnapshotPacing::default();
+    let t0 = Instant::now();
+    host.engine_mut().windows.push(fake_window(1, 1));
+    let first = collect_wm_signals(&mut host, &pacing, change(true, false, false), t0)
+        .expect("first send");
+    assert!(members(&first).contains(&"WindowsSnapshotChanged"));
+    host.engine_mut().windows.push(fake_window(2, 2));
+    let inside = t0 + std::time::Duration::from_millis(10);
+    let held = collect_wm_signals(&mut host, &pacing, change(true, false, false), inside)
+        .expect("held");
+    assert!(!members(&held).contains(&"WindowsSnapshotChanged"));
+    assert!(pacing.wake_in(inside).is_some(), "the loop must wake at the interval end");
+    let quiet_turn = t0 + snapshot_gate::SNAPSHOT_MIN_INTERVAL;
+    let sent = collect_wm_signals(&mut host, &pacing, change(false, false, false), quiet_turn)
+        .expect("flush");
+    assert_eq!(members(&sent), vec!["WindowsSnapshotChanged", "WindowsChanged"]);
+    assert_eq!(pacing.wake_in(quiet_turn), None);
 }
 
 #[test]
 fn workspace_switch_emits_workspaces_plus_panels() {
     let mut host = FakeEngine::new().host();
-    let signals = collect_wm_signals(&mut host, change(false, true, false)).expect("collect");
+    let signals = collect_wm_signals(
+        &mut host,
+        &SnapshotPacing::default(),
+        change(false, true, false),
+        Instant::now(),
+    )
+    .expect("collect");
     assert_eq!(
         members(&signals),
         vec![
@@ -322,6 +368,12 @@ fn work_area_only_emits_nothing() {
         work_area: true,
         ..change(false, false, false)
     };
-    let signals = collect_wm_signals(&mut host, only_area).expect("collect");
+    let signals = collect_wm_signals(
+        &mut host,
+        &SnapshotPacing::default(),
+        only_area,
+        Instant::now(),
+    )
+    .expect("collect");
     assert_eq!(signals.len(), 0);
 }

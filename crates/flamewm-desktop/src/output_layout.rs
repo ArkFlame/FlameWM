@@ -49,7 +49,9 @@ pub(super) fn resolve_output_layout(
             }
         })
         .unwrap_or_else(|error| {
-            eprintln!("desktop: degraded monitor geometry: {error}; using full root geometry");
+            flamewm_api::diag_eprintln!(
+                "desktop: degraded monitor geometry: {error}; using full root geometry"
+            );
             Vec::new()
         });
     let scales = outputs
@@ -73,7 +75,9 @@ pub(super) fn resolve_output_layout(
     let panels = match panel_geometries() {
         Ok(panels) => panels,
         Err(error) => {
-            eprintln!("desktop: degraded work areas: {error}; using monitor bounds");
+            flamewm_api::diag_eprintln!(
+                "desktop: degraded work areas: {error}; using monitor bounds"
+            );
             Vec::new()
         }
     };

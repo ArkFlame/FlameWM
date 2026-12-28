@@ -57,10 +57,10 @@ class ExplorerContract(unittest.TestCase):
         base = ROOT / "crates/flamewm-explorer/src"
         main = "\n".join(p.read_text() for p in sorted(base.rglob("*.rs")) if "tests" not in p.relative_to(base).parts)
         model = (base / "lib.rs").read_text()
-        self.assertIn("WorkerJob::Scan{generation,path,hidden,sort}", main)
+        self.assertRegex(main, r"WorkerJob::Scan\s*\{\s*generation,\s*path,\s*hidden,\s*sort,")
         self.assertIn("generation!=self.generation", model)
         self.assertIn("UnixStream::pair()", main)
-        self.assertIn("run_with_controller_events_role_and_two_readable_fds", main)
+        self.assertIn("run_on_display_role_and_readable_fd(", main)
         self.assertIn("fn project(&self", main)
         self.assertIn("flamewm_ui_core::context_menu::MenuMetrics::canonical()", main)
         self.assertIn("Trash::move_to_trash", main)
@@ -75,20 +75,26 @@ class ExplorerContract(unittest.TestCase):
         self.assertIn("flamewm-explorer", package)
         self.assertIn("flamewm-explorer.desktop", manifest)
         self.assertIn("MimeType=inode/directory;", entry)
-        self.assertIn('defaults.insert("inode/directory"', session)
+        self.assertRegex(session, r'defaults\.insert\(\s*"inode/directory"')
         self.assertIn('desktop_id_installed(data_dirs, "flamewm-explorer.desktop")', session)
         self.assertIn('data-action="settings.default-file-manager.cycle"', (ROOT / "ui/settings.html").read_text())
         self.assertIn('SettingsAction::FileManagerCycle', (ROOT / "crates/flamewm-settings/src/actions.rs").read_text())
 
     def test_safe_operations_and_local_xdg_directory_handler(self):
         source = (ROOT / "crates/flamewm-explorer/src/lib.rs").read_text()
-        jobs = (ROOT / "crates/flamewm-explorer/src/jobs.rs").read_text()
+        # jobs.rs is the module root; its submodules (jobs/*.rs) hold the moved code.
+        jobs = "".join(path.read_text() for path in sorted(
+            [ROOT / "crates/flamewm-explorer/src/jobs.rs", *(ROOT / "crates/flamewm-explorer/src/jobs").rglob("*.rs")]))
         manifest = (ROOT / "crates/flamewm-explorer/Cargo.toml").read_text()
         entry = (ROOT / "packaging/flamewm-explorer.desktop").read_text()
-        # The canonical no-clobber rename owner is the jobs module; lib.rs only delegates to it.
+        # The canonical no-clobber rename owner is flamewm-desktop-core's paste module; the jobs module
+        # delegates to it (copy.rs rename_into) and keeps the replacing rename itself; lib.rs delegates to jobs.
+        paste = (ROOT / "crates/flamewm-desktop-core/src/paste.rs").read_text()
         self.assertIn("use rustix::fs::{renameat_with, RenameFlags, CWD};", jobs)
-        self.assertIn("RenameFlags::NOREPLACE", jobs)
-        self.assertIn("renameat_with(CWD, from, CWD, to, flags)", jobs)
+        self.assertIn("rename_no_replace(from, to)", jobs)
+        self.assertIn("RenameFlags::NOREPLACE", paste)
+        self.assertIn("renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)", paste)
+        self.assertIn("renameat_with(CWD, from, CWD, to, RenameFlags::empty())", jobs)
         self.assertIn("jobs::move_publish(from, to, false", source)
         # Destination preservation keeps its Rust behaviour test coverage.
         tests = (ROOT / "crates/flamewm-explorer/src/tests/mod.rs").read_text()
@@ -98,8 +104,8 @@ class ExplorerContract(unittest.TestCase):
         self.assertIn("fn remove_entry(path: &Path)", jobs)
         self.assertIn("fs::remove_dir_all(path)", jobs)
         self.assertIn("fs::remove_file(path)", jobs)
-        self.assertIn("remove_entry(to)", jobs)
-        self.assertIn("remove_entry(from)", jobs)
+        self.assertIn("discard_staging(&staging)", jobs)
+        self.assertIn("remove_entry(&parked)", jobs)
         self.assertIn('rustix = { workspace = true, features = ["event", "net", "pipe"] }', manifest)
         self.assertIn('Exec=flamewm-explorer %f', entry)
 

@@ -55,6 +55,7 @@ mod slow_op;
 mod start_session;
 mod start_view;
 pub(crate) use start_view::SessionRow;
+mod taskbar_tip;
 mod timers;
 mod tray;
 mod usage;
@@ -88,6 +89,8 @@ pub(crate) struct ShellLoop {
     pub(crate) start_in_all_programs: bool,
     /// `start.showSearchBox`: keep the search field visible before typing.
     pub(crate) start_show_search_box: bool,
+    /// `start.confirmSessionActions`: Log Out, Restart and Shut Down wait for the confirm strip.
+    pub(crate) start_confirm_session_actions: bool,
     pub(crate) start_selection: flamewm_shell_core::selection::ListSelection,
     /// Highlighted Start row last painted, so a hover repaints only the two changed rows.
     pub(crate) start_highlight: Option<usize>,
@@ -194,6 +197,7 @@ pub(crate) struct ShellLoop {
     pub(crate) settings_cache: Option<SettingsSnapshot>,
     pub(crate) dock_surface: Option<flamewm_ui_x11::SurfaceHandle>,
     pub(crate) dock_stage: dock::DockStage,
+    pub(crate) taskbar_tip: taskbar_tip::TaskbarTipStage,
     pub(crate) dock_entries: Vec<flamewm_shell_core::dock::DockEntry>,
     /// Stored pins cut by the slot capacity; written back after the visible pins on every edit.
     pub(crate) dock_hidden_pins: Vec<String>,
@@ -251,6 +255,9 @@ pub(crate) struct ShellLoop {
     pub(crate) quick_audio_open: bool,
     /// Kind of the quick-control popup currently open, if any.
     pub(crate) quick_kind_open: Option<flamewm_shell::quick_controls::QuickControlKind>,
+    /// Retry deadline for a quick-control CLOSE2 the helper pipe refused. The lease stays held
+    /// until the close lands, and nothing else sends it, so this timer is the only retry.
+    pub(crate) quick_close_retry_at: Option<std::time::Instant>,
     /// Unmute gate for wheel ticks on a muted default sink (the slider's one-per-second rule).
     pub(crate) wheel_unmute_sent: Option<(String, Instant)>,
     /// Sole owner of taskbar popup transition state: the dismiss latch and repeat-press decisions.
@@ -277,6 +284,8 @@ pub(crate) struct ShellLoop {
     /// Deadline for the next attempt at a refused feed. Set by a `WouldBlock` refusal, cleared when
     /// the feed sends; `publish_wake` reads it rather than recomputing it.
     pub(crate) weather_feed_retry_at: Option<std::time::Instant>,
+    /// Consecutive refusals of the feed; sets the retry spacing and clears on a sent feed.
+    pub(crate) weather_feed_refusals: u8,
     /// Bounded retry for a tray projection that keeps failing (see `weather::WeatherTrayRetry`).
     pub(crate) weather_tray_retry: weather::WeatherTrayRetry,
     /// AI usage scheduler: fetches enabled providers on a timer and feeds the card.
@@ -342,6 +351,7 @@ impl ShellLoop {
             start_show_all_programs_button: false,
             start_in_all_programs: false,
             start_show_search_box: false,
+            start_confirm_session_actions: true,
             start_selection: flamewm_shell_core::selection::ListSelection::default(),
             start_highlight: None,
             start_highlight_in_rail: false,
@@ -368,6 +378,7 @@ impl ShellLoop {
             active_start_launch: None,
             quick_audio_open: false,
             quick_kind_open: None,
+            quick_close_retry_at: None,
             popup_machine: Default::default(),
             context_menu: None,
             overflow_row: None,
@@ -394,6 +405,7 @@ impl ShellLoop {
             settings_cache: None,
             dock_surface: None,
             dock_stage: dock::DockStage::default(),
+            taskbar_tip: taskbar_tip::TaskbarTipStage::default(),
             dock_entries: Vec::new(),
             dock_hidden_pins: Vec::new(),
             dock_hover: None,
@@ -435,6 +447,7 @@ impl ShellLoop {
             weather: flamewm_shell::weather_host::WeatherHost::new(),
             weather_feed_pending: true,
             weather_feed_retry_at: None,
+            weather_feed_refusals: 0,
             weather_tray_retry: weather::WeatherTrayRetry::default(),
             usage: flamewm_shell::usage_host::UsageHost::default(),
             usage_cancellation: None,

@@ -58,7 +58,12 @@ impl<C: Connection> Wm<'_, C> {
                 if let Some(state) = self.clients.get_mut(&id) {
                     state.set_outer(next);
                 }
+                // A re-homed frame changes its size, so the input children (edge grips and
+                // titlebar controls, sized from the outer rect) and the chrome painted at the
+                // old width must follow it, as the move-to-monitor path does.
                 self.apply_frame_geometry(id)?;
+                self.layout_input_children(id)?;
+                self.paint_chrome(id)?;
                 self.publish_window_state(id)?;
             }
         }

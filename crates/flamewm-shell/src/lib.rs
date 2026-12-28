@@ -24,6 +24,7 @@ pub mod polkit_answer;
 pub mod polkit_dialog;
 pub mod popup_controller;
 pub mod popup_role;
+pub mod power_alerts;
 pub mod projection;
 pub mod quick_controls;
 pub mod recents;
@@ -47,6 +48,8 @@ pub mod taskbar {
     #[path = "drag_hover.rs"]
     #[cfg_attr(not(test), allow(dead_code))]
     pub mod drag_hover;
+    #[path = "hover_preview.rs"]
+    pub mod hover_preview;
     #[path = "intent.rs"]
     pub mod intent;
     #[path = "popup_machine.rs"]
@@ -57,6 +60,8 @@ pub mod taskbar {
     pub mod status;
     #[path = "tasks/mod.rs"]
     pub mod tasks;
+    #[path = "tooltip.rs"]
+    pub mod tooltip;
     #[path = "workspaces/mod.rs"]
     pub mod workspaces;
 }

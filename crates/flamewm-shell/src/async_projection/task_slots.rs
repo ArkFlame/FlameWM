@@ -10,6 +10,7 @@ use flamewm_shell_core::TaskVisualState;
 use super::panel::PanelGeometryKey;
 use super::*;
 use crate::projection::{app_name_index, task_label_from_index, TrayState, TASK_LINE_IDLE};
+use crate::taskbar::hover_preview::task_tooltip;
 
 /// Icon lookup name for one task slot. Wayland app IDs and `XWayland` classes
 /// may differ from desktop IDs in case or the `.desktop` suffix.
@@ -310,6 +311,7 @@ fn same_window(left: &WindowSnapshot, right: &WindowSnapshot) -> bool {
         && left.focused == right.focused
         && left.unresponsive == right.unresponsive
         && left.attention == right.attention
+        && left.title == right.title
 }
 
 fn window_index(windows: &[WindowSnapshot], changed: bool) -> HashMap<WindowRef, &WindowSnapshot> {
@@ -468,8 +470,17 @@ impl TaskContent {
                 workspace,
             ) {
                 let other_screen = on_other_output(state.window, &snapshot.windows, panel_output);
+                let label = task_label_from_index(&app_names, &state);
+                let window_title = state.window.and_then(|window| {
+                    snapshot
+                        .windows
+                        .iter()
+                        .find(|candidate| candidate.reference == window)
+                        .map(|candidate| candidate.title.as_str())
+                });
                 let row = TaskRow {
-                    label: task_label_from_index(&app_names, &state).to_owned(),
+                    tooltip: task_tooltip(window_title, label),
+                    label: label.to_owned(),
                     icon: task_icon_name(resolved, &state, &snapshot.applications),
                     running: state.running,
                     focused: state.focused,
@@ -584,6 +595,8 @@ struct TaskLayout {
 struct TaskRow {
     id: TaskEntryId,
     label: String,
+    /// Hover text: the window title, or the application name when there is none.
+    tooltip: String,
     icon: String,
     running: bool,
     focused: bool,
@@ -708,6 +721,10 @@ pub fn project_task_slots_async(
         let label = current.map_or("", |row| row.label.as_str());
         if old.is_none() || previous.map_or("", |row| row.label.as_str()) != label {
             document.text_ref(&format!("{slot_id}-label"), label)?;
+        }
+        let tooltip = current.map_or("", |row| row.tooltip.as_str());
+        if old.is_none() || previous.map_or("", |row| row.tooltip.as_str()) != tooltip {
+            document.attribute(slot_id, "title", tooltip)?;
         }
         let icon = current.map(|row| row.icon.as_str());
         let binding_changed = previous.map(|row| row.icon.as_str()) != icon

@@ -27,7 +27,8 @@ use flamewm_platform::shortcuts::{
     ACTION_BRIGHTNESS_DOWN, ACTION_BRIGHTNESS_UP, ACTION_OPEN_ASSISTANT_CTRL_ALT,
     ACTION_OPEN_ASSISTANT_SUPER, ACTION_OPEN_FILES_CTRL_ALT, ACTION_OPEN_FILES_SUPER,
     ACTION_OPEN_FINDER, ACTION_OPEN_FINDER_CTRL_ALT, ACTION_OPEN_TERMINAL_CTRL_ALT,
-    ACTION_OPEN_TERMINAL_SUPER, ACTION_VOLUME_DOWN, ACTION_VOLUME_MUTE, ACTION_VOLUME_UP,
+    ACTION_MIC_MUTE, ACTION_OPEN_TERMINAL_SUPER, ACTION_VOLUME_DOWN, ACTION_VOLUME_MUTE,
+    ACTION_VOLUME_UP,
 };
 use flamewm_platform::system::MediaAudioKey;
 
@@ -56,6 +57,7 @@ fn media_key(action: &str) -> Option<MediaKey> {
         ACTION_VOLUME_UP => Some(MediaKey::Audio(MediaAudioKey::VolumeUp)),
         ACTION_VOLUME_DOWN => Some(MediaKey::Audio(MediaAudioKey::VolumeDown)),
         ACTION_VOLUME_MUTE => Some(MediaKey::Audio(MediaAudioKey::VolumeMute)),
+        ACTION_MIC_MUTE => Some(MediaKey::Audio(MediaAudioKey::MicMute)),
         _ => None,
     }
 }
@@ -119,6 +121,7 @@ pub(crate) mod pointer;
 mod settings;
 mod shortcuts;
 mod snap;
+mod swipe_actions;
 pub(crate) mod swipe;
 pub(crate) mod tablet;
 #[cfg(test)]
@@ -127,8 +130,8 @@ pub(crate) mod touch;
 mod virtual_input;
 pub use self::buttons::TitleClick;
 pub use self::keyboard::{
-    apply_keyboard_layout, default_xkb_config, resolved_layout, saved_keyboard_layout,
-    saved_xkb_config,
+    apply_keyboard_layout, install_seat_keyboard, resolved_layout, saved_keyboard_layout,
+    startup_keyboard_layout,
 };
 use self::move_feedback::*;
 pub use self::settings::{saved_drag_feedback, saved_focus_follows_mouse, saved_model_settings};

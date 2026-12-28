@@ -89,6 +89,7 @@ const KEYSYM_NAMES: &[(&str, u32)] = &[
     ("XF86AudioLowerVolume", 0x1008_ff11),
     ("XF86AudioMute", 0x1008_ff12),
     ("XF86AudioRaiseVolume", 0x1008_ff13),
+    ("XF86AudioMicMute", 0x1008_ffb2),
     ("XF86HomePage", 0x1008_ff18),
     ("XF86WWW", 0x1008_ff2e),
     ("XF86Search", 0x1008_ff1b),
@@ -358,7 +359,7 @@ pub fn resolve(
     lookup: &dyn KeycodeLookup,
 ) -> FlameResult<Vec<Entry>> {
     if is_bare_typing_chord(chord) {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm: shortcut {action} is a bare typing key; it is not grabbed so typing stays intact"
         );
         return Ok(Vec::new());
@@ -367,7 +368,9 @@ pub fn resolve(
     // An optional XF86 media key that this keyboard map lacks (VM, minimal keymap) is skipped on
     // its own: failing here would abort the whole grab set and leave the session with no shortcuts.
     if keycodes.is_empty() && is_optional_keysym(chord.keysym) {
-        eprintln!("flamewm: shortcut {action} is not mapped on this keyboard; skipped");
+        flamewm_api::diag_eprintln!(
+            "flamewm: shortcut {action} is not mapped on this keyboard; skipped"
+        );
         return Ok(Vec::new());
     }
     if keycodes.is_empty() {
@@ -501,9 +504,10 @@ impl ShortcutGrabs {
                         granted.push(entry);
                     }
                     Err(error) if entry.optional || error.code == ErrorCode::Conflict => {
-                        eprintln!(
+                        flamewm_api::diag_eprintln!(
                             "flamewm: shortcut for {} was not grabbed: {}",
-                            entry.action, error.message
+                            entry.action,
+                            error.message
                         );
                         // Drop this chord's variants, not other chords for the same action.
                         granted.truncate(start);
@@ -633,7 +637,7 @@ fn build_staged(
             .find_map(|entry| owners.get(&(entry.grab.keycode, entry.grab.modifiers)))
             .filter(|(_, keysym)| *keysym != chord.keysym)
         {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm: shortcut for {action} shares a key with {other} on this keyboard layout; {action} is not grabbed"
             );
             continue;
@@ -1379,7 +1383,7 @@ mod tests {
         let mut backend = FakeBackend::default();
         grabs.commit(&mut backend).expect("grabs commit");
         for entry in grabs.active() {
-            eprintln!("{entry:?}");
+            flamewm_api::diag_eprintln!("{entry:?}");
         }
 
         for entry in grabs
@@ -1564,6 +1568,7 @@ mod tests {
         assert_eq!(keysym_for_name("XF86AudioLowerVolume"), Some(0x1008_ff11));
         assert_eq!(keysym_for_name("XF86AudioMute"), Some(0x1008_ff12));
         assert_eq!(keysym_for_name("XF86AudioRaiseVolume"), Some(0x1008_ff13));
+        assert_eq!(keysym_for_name("XF86AudioMicMute"), Some(0x1008_ffb2));
         assert_eq!(keysym_for_name("xf86audiomute"), Some(0x1008_ff12));
     }
 

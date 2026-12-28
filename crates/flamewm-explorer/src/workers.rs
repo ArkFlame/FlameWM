@@ -769,10 +769,50 @@ pub(crate) fn worker(rx: Receiver<WorkerJob>, result: Sender<WorkerResult>, mut 
                 send_wake(
                     &mut wake,
                     &result,
-                    WorkerResult::Completed(
-                        done.map(|path| format!("Created {}", path.display()))
-                            .map_err(|e| e.to_string()),
-                    ),
+                    WorkerResult::FolderCreated(done.map_err(|e| e.to_string())),
+                )
+            }
+            WorkerJob::BulkRename { renames } => {
+                let moved = |(from, to): &flamewm_explorer::bulk_rename::Rename| Undo::Moved {
+                    from: from.clone(),
+                    to: to.clone(),
+                    id: jobs::FileId::of(to),
+                };
+                let (result_message, keep_open) =
+                    match flamewm_explorer::bulk_rename::rename_all_or_none(&renames) {
+                        Ok(()) => {
+                            jobs::record(renames.iter().map(moved));
+                            (Ok(format!("Renamed {} items", renames.len())), true)
+                        }
+                        Err(failure) => {
+                            // Only renames that could not be put back stay in effect; they are journaled
+                            // so Undo can reverse them.
+                            jobs::record(failure.stuck.iter().map(moved));
+                            let item = failure
+                                .source
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            let message = if failure.stuck.is_empty() {
+                                format!("Nothing was renamed: {item}: {}", failure.error)
+                            } else {
+                                format!(
+                                    "Rename stopped at {item}: {}. {} renamed item(s) could not be put back; Undo reverses them",
+                                    failure.error,
+                                    failure.stuck.len()
+                                )
+                            };
+                            (Err(message), failure.stuck.is_empty())
+                        }
+                    };
+                send_wake(
+                    &mut wake,
+                    &result,
+                    WorkerResult::BulkRenameCompleted {
+                        result: result_message,
+                        keep_open,
+                    },
                 )
             }
             WorkerJob::Rename { from, to } => {

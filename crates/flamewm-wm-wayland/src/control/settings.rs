@@ -4,10 +4,14 @@ use super::*;
 
 /// Settings read at startup through the quarantining platform loader.
 ///
-/// `None` when no settings file exists (an unset profile, as before). A corrupt file is moved aside
-/// and defaults are returned; the loader prints its single notice. Read once per process, so every
-/// startup reader shares one result and the notice cannot repeat.
+/// `None` when no settings file exists (an unset profile, as before) and in greeter mode, which reads
+/// no user settings. A corrupt file is moved aside and defaults are returned; the loader prints its
+/// single notice. Read once per process, so every startup reader shares one result and the notice
+/// cannot repeat.
 pub(crate) fn startup_settings() -> Option<flamewm_platform::settings::ProductSettings> {
+    if crate::greeter::is_active() {
+        return None;
+    }
     static STARTUP: std::sync::OnceLock<Option<flamewm_platform::settings::ProductSettings>> =
         std::sync::OnceLock::new();
     STARTUP
@@ -58,6 +62,16 @@ pub(super) fn snap_preview_enabled(snapshot: &flamewm_api::settings::SettingsSna
     }
 }
 
+/// `switcherAllWorkspaces`: Alt+Tab lists the windows of every workspace. Off by default, so only
+/// an explicit `true` widens the list, as on X11 `live_settings`.
+pub(super) fn switcher_all_workspaces(snapshot: &flamewm_api::settings::SettingsSnapshot) -> bool {
+    use flamewm_api::settings::SettingValue;
+    matches!(
+        snapshot.values.get("switcherAllWorkspaces"),
+        Some(SettingValue::Boolean(true))
+    )
+}
+
 /// `zoomLevel`: the magnifier factor, clamped to 1.0..=8.0; a missing or non-numeric value is 1.0.
 pub(super) fn zoom_level(snapshot: &flamewm_api::settings::SettingsSnapshot) -> f64 {
     use flamewm_api::settings::{SettingValue, ZOOM_LEVEL_MIN, parse_zoom_level};
@@ -98,6 +112,91 @@ pub(super) fn font_family(snapshot: &flamewm_api::settings::SettingsSnapshot) ->
     match snapshot.values.get("fontFamily") {
         Some(SettingValue::Text(value)) => Some(value.trim().to_owned()).filter(|v| !v.is_empty()),
         _ => None,
+    }
+}
+
+/// The Fonts page title settings. A missing or ill-typed value keeps the product default. The numbers are
+/// clamped the way the platform loader clamps them, so a hand-edited file cannot size the title out of range.
+pub(super) fn title_style(
+    snapshot: &flamewm_api::settings::SettingsSnapshot,
+) -> crate::font::TitleStyle {
+    use flamewm_api::settings::{setting_bool, setting_integer};
+    let defaults = crate::font::TitleStyle::DEFAULT;
+    crate::font::TitleStyle {
+        size_offset: setting_integer(snapshot, "fontSizeOffset", i64::from(defaults.size_offset))
+            .clamp(-2, 4) as i8,
+        bold: setting_bool(snapshot, "fontBold", defaults.bold),
+        shadow: setting_bool(snapshot, "textShadow", defaults.shadow),
+        scale_percent: setting_integer(
+            snapshot,
+            "textScalePercent",
+            i64::from(defaults.scale_percent),
+        )
+        .clamp(100, 200) as u16,
+    }
+}
+
+#[cfg(test)]
+mod title_style_tests {
+    use crate::font::TitleStyle;
+    use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+
+    fn read(values: Vec<(&str, SettingValue)>) -> TitleStyle {
+        let values = values
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect();
+        super::title_style(&SettingsSnapshot {
+            revision: 1,
+            values,
+        })
+    }
+
+    #[test]
+    fn absent_values_keep_the_product_defaults() {
+        assert_eq!(read(Vec::new()), TitleStyle::DEFAULT);
+    }
+
+    #[test]
+    fn stored_values_are_read_as_typed() {
+        assert_eq!(
+            read(vec![
+                ("fontSizeOffset", SettingValue::Integer(2)),
+                ("fontBold", SettingValue::Boolean(true)),
+                ("textShadow", SettingValue::Boolean(false)),
+                ("textScalePercent", SettingValue::Integer(125)),
+            ]),
+            TitleStyle {
+                size_offset: 2,
+                bold: true,
+                shadow: false,
+                scale_percent: 125,
+            }
+        );
+    }
+
+    #[test]
+    fn numbers_are_clamped_like_the_platform_loader() {
+        let high = read(vec![
+            ("fontSizeOffset", SettingValue::Integer(9)),
+            ("textScalePercent", SettingValue::Integer(400)),
+        ]);
+        assert_eq!((high.size_offset, high.scale_percent), (4, 200));
+        let low = read(vec![
+            ("fontSizeOffset", SettingValue::Integer(-9)),
+            ("textScalePercent", SettingValue::Integer(50)),
+        ]);
+        assert_eq!((low.size_offset, low.scale_percent), (-2, 100));
+    }
+
+    #[test]
+    fn ill_typed_values_keep_the_defaults() {
+        let style = read(vec![
+            ("fontBold", SettingValue::Text("yes".into())),
+            ("textShadow", SettingValue::Integer(1)),
+            ("fontSizeOffset", SettingValue::Boolean(true)),
+        ]);
+        assert_eq!(style, TitleStyle::DEFAULT);
     }
 }
 
@@ -230,6 +329,39 @@ mod snap_preview_tests {
 }
 
 #[cfg(test)]
+mod switcher_all_workspaces_tests {
+    use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+    use std::collections::BTreeMap;
+
+    fn snapshot(value: Option<SettingValue>) -> SettingsSnapshot {
+        let mut values = BTreeMap::new();
+        if let Some(value) = value {
+            values.insert("switcherAllWorkspaces".to_owned(), value);
+        }
+        SettingsSnapshot {
+            revision: 1,
+            values,
+        }
+    }
+
+    // OBSERVABLE: the switcher is limited to the current workspace unless the setting is an explicit
+    // true; a missing or ill-typed value keeps the default (off).
+    #[test]
+    fn switcher_lists_all_workspaces_only_on_an_explicit_true() {
+        assert!(!super::switcher_all_workspaces(&snapshot(None)));
+        assert!(!super::switcher_all_workspaces(&snapshot(Some(
+            SettingValue::Boolean(false)
+        ))));
+        assert!(!super::switcher_all_workspaces(&snapshot(Some(
+            SettingValue::Text("true".to_owned())
+        ))));
+        assert!(super::switcher_all_workspaces(&snapshot(Some(
+            SettingValue::Boolean(true)
+        ))));
+    }
+}
+
+#[cfg(test)]
 mod content_drag_tests {
     use flamewm_api::settings::{SettingValue, SettingsSnapshot};
     use std::collections::BTreeMap;
@@ -332,6 +464,10 @@ pub(super) fn volume_cap(snapshot: &flamewm_api::settings::SettingsSnapshot) -> 
 /// A file that fails validation yields no scales at all (see `shell_scales_from`), so a corrupt or
 /// hand-edited value cannot present a scale the rest of the product would reject.
 pub(super) fn saved_shell_scales() -> BTreeMap<String, u16> {
+    // Greeter mode applies no user output scales, so every output keeps the default.
+    if crate::greeter::is_active() {
+        return BTreeMap::new();
+    }
     shell_scales_at(&settings_path())
 }
 

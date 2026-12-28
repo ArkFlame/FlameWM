@@ -271,6 +271,17 @@ impl State {
         if !clamp_enabled() {
             return true;
         }
+        // A managed window that is minimised or on another workspace shows no lock or confine. A
+        // constraint it still holds after a workspace switch must not keep routing presses to it.
+        if let Some(id) = window {
+            let shown = self
+                .model
+                .get(id)
+                .is_some_and(|w| !w.minimized && w.workspace == self.model.current_workspace());
+            if !shown {
+                return false;
+            }
+        }
         // The lookup answers both "is this a managed window" and "does it hold focus".
         let focused = window.map(|window| Some(window) == self.focused);
         constraint_allowed_for(focused, self.keyboard_on(surface))
@@ -278,7 +289,7 @@ impl State {
 
     /// Whether the seat's keyboard focus is exactly `surface`. A layer or popup holding the
     /// keyboard makes this false for the window underneath, which releases its capture.
-    fn keyboard_on(&self, surface: &WlSurface) -> bool {
+    pub(crate) fn keyboard_on(&self, surface: &WlSurface) -> bool {
         self.seat
             .get_keyboard()
             .is_some_and(|keyboard| keyboard.current_focus().as_ref() == Some(surface))
@@ -721,10 +732,7 @@ impl State {
             return;
         };
         // The seat is no longer ours: drop the pending relative batch instead of sending it through
-        // `release_constraint`'s flush. Its age timer is cancelled with it, as `flush_relative_motion` does.
-        if let Some(token) = self.relative_motion.take_timer() {
-            self.loop_handle.remove(token);
-        }
+        // `release_constraint`'s flush. Its age timer fires as a no-op, as after a flush.
         let _ = self.relative_motion.take();
         if let Some(surface) = pointer.current_focus() {
             self.release_constraint(&surface, &pointer);

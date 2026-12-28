@@ -17,6 +17,8 @@ pub struct HelperSurfaces {
     pub(crate) password_dismissed: Option<(u64, u64)>,
     pub(crate) password_focus: usize,
     pub(crate) network_work_area: Option<flamewm_api::Rect>,
+    /// Output scale percent of the open Network popup; the Wi-Fi dialog lays out at it too.
+    pub(crate) network_scale_percent: Option<u16>,
     pub open: Option<QuickControlKind>,
 }
 
@@ -36,6 +38,7 @@ impl HelperSurfaces {
             password_dismissed: None,
             password_focus: 0,
             network_work_area: None,
+            network_scale_percent: None,
             open: None,
         }
     }
@@ -97,6 +100,7 @@ impl HelperSurfaces {
     pub fn close(&mut self, runtime: &mut SurfaceRuntime) {
         self.hide_password_dialog(runtime);
         self.network_work_area = None;
+        self.network_scale_percent = None;
         let Some(surface) = self.close_handle() else {
             return;
         };

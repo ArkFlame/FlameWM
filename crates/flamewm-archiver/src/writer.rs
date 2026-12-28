@@ -1,11 +1,13 @@
 //! Format-agnostic writer used by create, add and remove.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::fd::BorrowedFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::fs::{AtFlags, CWD, RenameFlags, linkat, renameat, renameat_with, statat, unlinkat};
 use rustix::io::Errno;
 
 use bzip2::Compression as BzLevel;
@@ -237,38 +239,45 @@ pub(crate) fn refuse_existing(out: &Path) -> io::Result<()> {
     }
 }
 
-/// Moves `src` to `target` without replacing an existing `target`. Uses `renameat2(RENAME_NOREPLACE)`,
-/// atomic where the kernel and filesystem support it. Otherwise files fall back to `hard_link`
-/// (fails atomically with `AlreadyExists`) then unlink; directories, and filesystems without hard
-/// links, re-check right before `rename`, leaving a window one syscall wide.
-pub(crate) fn rename_no_replace(src: &Path, target: &Path, is_dir: bool) -> io::Result<()> {
+/// Moves the entry `src` under `src_dir` to `dst` under `dst_dir` without replacing an existing
+/// `dst`. Uses `renameat2(RENAME_NOREPLACE)`, atomic where the kernel and filesystem support it.
+/// Otherwise files fall back to `linkat` (fails atomically with `AlreadyExists`) then unlink;
+/// directories, and filesystems without hard links, re-check right before `renameat`, leaving a
+/// window one syscall wide. Both names resolve against their directory handles, never a full path.
+pub(crate) fn rename_no_replace_at(
+    src_dir: BorrowedFd<'_>,
+    src: &OsStr,
+    dst_dir: BorrowedFd<'_>,
+    dst: &OsStr,
+    is_dir: bool,
+) -> io::Result<()> {
     let exists = || {
         io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("{} already exists", target.display()),
+            format!("{} already exists", dst.to_string_lossy()),
         )
     };
-    match renameat_with(CWD, src, CWD, target, RenameFlags::NOREPLACE) {
+    match renameat_with(src_dir, src, dst_dir, dst, RenameFlags::NOREPLACE) {
         Ok(()) => return Ok(()),
         // EEXIST is a real refusal; INVAL, NOSYS and OPNOTSUPP mean this kernel or filesystem
         // lacks the flag, so fall through to the portable path.
         Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {}
-        Err(err) => return Err(io::Error::from_raw_os_error(err.raw_os_error())),
+        Err(err) => return Err(io::Error::from(err)),
     }
     if !is_dir {
-        match fs::hard_link(src, target) {
+        match linkat(src_dir, src, dst_dir, dst, AtFlags::empty()) {
             Ok(()) => {
-                let _ = fs::remove_file(src);
+                let _ = unlinkat(src_dir, src, AtFlags::empty());
                 return Ok(());
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(exists()),
+            Err(Errno::EXIST) => return Err(exists()),
             Err(_) => {}
         }
     }
-    if fs::symlink_metadata(target).is_ok() {
+    if statat(dst_dir, dst, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         return Err(exists());
     }
-    fs::rename(src, target)
+    renameat(src_dir, src, dst_dir, dst).map_err(io::Error::from)
 }
 
 /// Syncs the closed `.partial` file, then publishes it at `out`: a plain rename when `replace` (edit
@@ -290,7 +299,7 @@ pub(crate) fn sync_and_rename(
     if replace {
         fs::rename(partial, out)?;
     } else {
-        rename_no_replace(partial, out, false)?;
+        rename_no_replace_at(CWD, partial.as_os_str(), CWD, out.as_os_str(), false)?;
     }
     if let Some(parent) = out.parent() {
         let parent = if parent.as_os_str().is_empty() {

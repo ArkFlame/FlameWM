@@ -69,10 +69,14 @@ fn shadows_above_bottom(children: &[Window], shadows: &[Window], bottom: Window)
 
 /// Whether one managed client should cast a shadow: floating normal/utility windows only.
 /// Maximized, fullscreen and snapped/tiled-edge frames are square and covered edge to edge,
-/// and docks, desktop windows and popups never cast one.
+/// and docks, desktop windows and popups never cast one. The rule is shared with Wayland.
 #[must_use]
 fn casts_shadow(kind: WindowKind, mode: PlacementMode, visible: bool) -> bool {
-    visible && matches!(kind, WindowKind::Normal | WindowKind::Utility) && mode.rounded_frame()
+    flamewm_render_core::window_shadow::casts_shadow(
+        visible,
+        mode.rounded_frame(),
+        matches!(kind, WindowKind::Normal | WindowKind::Utility),
+    )
 }
 
 #[cfg(test)]
@@ -182,10 +186,18 @@ mod shadow_shape_tests {
     }
 }
 
+/// The silhouette a shadow is shaded and shaped for: the frame's corner radius and the reach.
+/// Both follow the titlebar scale, so a change of either needs a fresh shape and pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShadowShape {
+    radius: u32,
+    spread: u32,
+}
+
 /// One shadow window of a frame and what it currently shows.
 pub(super) struct FrameShadow {
     win: Window,
-    radius: u32,
+    shape: ShadowShape,
     state: ShadowState,
     /// Pixmap behind `win`'s background. Kept (not freed after use) so the caller can free it when
     /// the shadow is replaced or destroyed.
@@ -209,7 +221,6 @@ enum ShadowUpdate {
 struct WantedShadow {
     frame: Window,
     outer: Rect,
-    focused: bool,
 }
 
 /// Cross-frame shadow bookkeeping. Only `generation` reaches the pure planner; the rest
@@ -510,18 +521,11 @@ mod content_refresh_tests {
         };
         let prev = ShadowState {
             shaded: placed,
-            focused: true,
             generation: 7,
             placed,
         };
-        assert_eq!(
-            plan_shadow(Some(prev), moved, true, true, 7),
-            ShadowAction::Move
-        );
-        assert_eq!(
-            plan_shadow(Some(prev), placed, true, true, 7),
-            ShadowAction::Noop
-        );
+        assert_eq!(plan_shadow(Some(prev), moved, true, 7), ShadowAction::Move);
+        assert_eq!(plan_shadow(Some(prev), placed, true, 7), ShadowAction::Noop);
     }
 }
 
@@ -565,7 +569,6 @@ impl<C: Connection> Wm<'_, C> {
                     .map(|c| WantedShadow {
                         frame: c.frame,
                         outer: c.outer,
-                        focused: self.active == Some(c.client),
                     }),
             );
         }
@@ -592,11 +595,7 @@ impl<C: Connection> Wm<'_, C> {
         // One root tree query per turn: the lowest frame anchors every shadow, and any shadow a
         // frame restack lifted above it is put back beneath it before anything else is drawn.
         let bottom = self.restack_frame_shadows()?;
-        let current_radius = u32::from(crate::frame::geometry_shape::scaled_corner_radius(
-            true,
-            self.decoration_tokens.style,
-            self.titlebar_height(),
-        ));
+        let shape = self.shadow_shape();
         for want in &wanted {
             let prev = self.frame_shadows.get(&want.frame).map(|held| held.state);
             // A frame first seen while frames are still moving waits for the settle: shading it
@@ -607,11 +606,11 @@ impl<C: Connection> Wm<'_, C> {
             let shape_changed = self
                 .frame_shadows
                 .get(&want.frame)
-                .is_some_and(|held| held.radius != current_radius);
+                .is_some_and(|held| held.shape != shape);
             let decision = if shape_changed && !motion {
                 ShadowAction::Reshade
             } else {
-                shadow::plan_shadow(prev, want.outer, want.focused, motion, generation)
+                shadow::plan_shadow(prev, want.outer, motion, generation)
             };
             match decision {
                 ShadowAction::Noop => {}
@@ -639,10 +638,10 @@ impl<C: Connection> Wm<'_, C> {
                     self.refresh_frame_shadow(
                         want.frame,
                         want.outer,
-                        want.focused,
                         win,
                         generation,
                         sibling,
+                        shape,
                     )?;
                     self.shadow_scene.stats.reshades += 1;
                     self.shadow_scene.stats.reshade_nanos +=
@@ -772,13 +771,32 @@ impl<C: Connection> Wm<'_, C> {
         hash_of((self.current_workspace, &*items))
     }
 
+    /// The shape a shadow is cut and shaded for at the current titlebar scale. The reach is the
+    /// shared policy's ratio against the logical titlebar, the same ratio that scales the radius.
+    fn shadow_shape(&self) -> ShadowShape {
+        let titlebar = self.titlebar_height();
+        let logical = flamewm_skin::recipes::window_chrome::WINDOW_CHROME
+            .metrics
+            .titlebar as u32;
+        ShadowShape {
+            radius: u32::from(crate::frame::geometry_shape::scaled_corner_radius(
+                true,
+                self.decoration_tokens.style,
+                titlebar,
+            )),
+            spread: flamewm_render_core::window_shadow::spread_px(u32::from(titlebar), logical),
+        }
+    }
+
     /// Slide the shadow with its frame. One `configure_window`, no readback.
     fn move_frame_shadow(&mut self, frame: Window, outer: Rect) -> Result<(), ReplyOrIdError> {
         let Some(held) = self.frame_shadows.get(&frame) else {
             return Ok(());
         };
-        self.conn
-            .configure_window(held.win, &shadow_geometry(shadow::shadow_rect(outer)))?;
+        self.conn.configure_window(
+            held.win,
+            &shadow_geometry(shadow::shadow_rect(outer, held.shape.spread)),
+        )?;
         if let Some(held) = self.frame_shadows.get_mut(&frame) {
             held.state.placed = outer;
         }
@@ -822,39 +840,31 @@ impl<C: Connection> Wm<'_, C> {
         &mut self,
         frame: Window,
         outer: Rect,
-        focused: bool,
         win: Window,
         generation: u64,
         sibling: Window,
+        shape: ShadowShape,
     ) -> Result<(), ReplyOrIdError> {
         let _guard = flamewm_profiler::start("wm.shadow.refresh");
         // The caller resolved the bottom managed frame once for this batch. Placing all shadows
         // beneath it prevents a stale shadow snapshot from covering another client's titlebar.
         let previous = self.frame_shadows.get(&frame).map(|held| held.pixmap);
-        // X Shape is window-local: position, focus and backdrop changes cannot alter its
-        // silhouette. Only a new shadow window or a changed frame size needs a new mask.
+        // X Shape is window-local: position and backdrop changes cannot alter its silhouette.
+        // Only a new shadow window, a changed frame size or a changed radius or reach needs a
+        // new mask.
         let previous_shape = self
             .frame_shadows
             .get(&frame)
             .map(|held| (held.win, held.state.shaded.width, held.state.shaded.height));
-        let radius = u32::from(crate::frame::geometry_shape::scaled_corner_radius(
-            true,
-            self.decoration_tokens.style,
-            self.titlebar_height(),
-        ));
         let update_shape = needs_shadow_shape_update(previous_shape, win, outer)
             || self
                 .frame_shadows
                 .get(&frame)
-                .is_some_and(|held| held.radius != radius);
+                .is_some_and(|held| held.shape != shape);
         let held = self.frame_shadows.get(&frame).filter(|held| {
-            held.win == win
-                && !update_shape
-                && held.state.shaded == outer
-                && held.state.focused == focused
+            held.win == win && !update_shape && held.state.shaded == outer
         });
-        let shown =
-            self.refresh_shadow(outer, focused, win, sibling, update_shape, radius, held)?;
+        let shown = self.refresh_shadow(outer, win, sibling, update_shape, shape, held)?;
         match shown {
             ShadowUpdate::Painted { raw, pixmap } => {
                 self.shadow_scene.stats.repainted += 1;
@@ -868,10 +878,9 @@ impl<C: Connection> Wm<'_, C> {
                     frame,
                     FrameShadow {
                         win,
-                        radius,
+                        shape,
                         state: ShadowState {
                             shaded: outer,
-                            focused,
                             generation,
                             placed: outer,
                         },
@@ -903,19 +912,18 @@ impl<C: Connection> Wm<'_, C> {
     /// Shades one shadow from a read of the desktop backbuffer. The read never touches the root,
     /// so no window (and no other shadow) is unmapped or read back: a shadow is only ever
     /// repainted in place, and only when the desktop pixels under its ring actually changed.
-    #[allow(clippy::too_many_arguments)]
     fn refresh_shadow(
         &self,
         outer: Rect,
-        focused: bool,
         win: Window,
         sibling: Window,
         update_shape: bool,
-        radius: u32,
+        shape: ShadowShape,
         held: Option<&FrameShadow>,
     ) -> Result<ShadowUpdate, ReplyOrIdError> {
         let root = self.screen().root;
-        let rect = shadow::shadow_rect(outer);
+        let radius = shape.radius;
+        let rect = shadow::shadow_rect(outer, shape.spread);
         let Some(mut pixels) = self.desktop_snapshot(rect, outer, radius)? else {
             return Ok(ShadowUpdate::Unshaded);
         };
@@ -929,7 +937,7 @@ impl<C: Connection> Wm<'_, C> {
                 .configure_window(win, &shadow_aux(rect, sibling))?;
             return Ok(ShadowUpdate::Unchanged);
         }
-        shadow::shade_visible_shadow_rounded(outer, focused, radius, &mut pixels);
+        shadow::shade_visible_shadow_rounded(outer, radius, shape.spread, &mut pixels);
         if pixels.len() + 32 > self.conn.maximum_request_bytes() {
             return Ok(ShadowUpdate::Unshaded);
         }
@@ -976,7 +984,7 @@ impl<C: Connection> Wm<'_, C> {
         // window area inside the frame is cut away too, so only the cast shows.
         if update_shape {
             let mask: Vec<x11rb::protocol::xproto::Rectangle> =
-                shadow::rounded_shadow_mask_rectangles(rect, outer, radius)
+                shadow::rounded_shadow_mask_rectangles(rect, outer, radius, shape.spread)
                     .into_iter()
                     .map(|(x, y, width, height)| x11rb::protocol::xproto::Rectangle {
                         x: x as i16,

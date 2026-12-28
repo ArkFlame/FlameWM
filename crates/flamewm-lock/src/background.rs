@@ -397,7 +397,7 @@ mod tests {
         let start = Instant::now();
         let buf = reference_navy(1920, 1080);
         let elapsed = start.elapsed();
-        println!(
+        flamewm_api::diag_println!(
             "reference_navy 1920x1080: {elapsed:?} ({} bytes)",
             buf.len()
         );

@@ -156,6 +156,25 @@ pub enum TaskbarStyle {
 
 wire_enum!(TaskbarStyle { Classic => "classic", Floating => "floating" });
 
+/// What a middle-click on a task button does (`taskbarMiddleClickAction`). The default is
+/// `NewInstance`, as in KDE Plasma's task manager. `None` does nothing; `Close` closes the task's
+/// window; `ToggleMinimized` minimises a shown window and restores a minimised one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MiddleClickAction {
+    None,
+    Close,
+    #[default]
+    NewInstance,
+    ToggleMinimized,
+}
+
+wire_enum!(MiddleClickAction {
+    None => "none",
+    Close => "close",
+    NewInstance => "newInstance",
+    ToggleMinimized => "toggleMinimized",
+});
+
 /// Taskbar surface fill (`taskbar.fill`). Independent of the layout `taskbarStyle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarFill {
@@ -204,6 +223,8 @@ pub const DOCK_PINNED_MAX: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotCornerAction {
     None,
+    /// Present Windows overview. Wayland only: the X11 window manager accepts `overview` and does
+    /// nothing with it, so an X11 session behaves as `none` for this value.
     Overview,
     ShowDesktop,
     Lock,

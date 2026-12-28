@@ -44,12 +44,17 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
         // Peek the next key; serve from the shared result cache when a prior
         // worker already completed it (still forwards so waiter observes it).
         enum Next {
-            Cached(IconResult),
+            /// A result that is already complete: a cache hit or a displaced job's answer.
+            Ready(IconResult),
             Resolve(Arc<IconKey>),
         }
-        let next: Option<Next> = {
+        let next: Option<Next> = 'next: {
             let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            while !queue.stopped && queue.high.is_empty() && queue.low.is_empty() {
+            while !queue.stopped
+                && queue.high.is_empty()
+                && queue.low.is_empty()
+                && queue.displaced.is_empty()
+            {
                 queue = shared
                     .ready
                     .wait(queue)
@@ -57,6 +62,24 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
             }
             if queue.stopped {
                 return;
+            }
+            // Displaced Low jobs answer first, so their requesters are not held
+            // behind the backlog that displaced them.
+            if let Some(displaced) = queue.displaced.pop_front() {
+                let theme_epoch = shared.theme_epoch.load(Ordering::Acquire);
+                // A raster cached since the displacement is delivered; otherwise the
+                // requester gets `QueueDisplaced`, which `finish` never caches.
+                let result = result_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.get(&displaced))
+                    .unwrap_or(Err(IconError::QueueDisplaced));
+                break 'next Some(Next::Ready(IconResult {
+                    key: displaced,
+                    result,
+                    completed_at: std::time::Instant::now(),
+                    theme_epoch,
+                }));
             }
             let Some(front_key) = queue
                 .high
@@ -70,7 +93,11 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
             // Loaded before the lookup so a swap that lands after this load
             // tags the hit as older than the epoch the purge runs under.
             let theme_epoch = shared.theme_epoch.load(Ordering::Acquire);
-            if let Some(hit) = result_cache.lock().ok().and_then(|mut c| c.get(&front_key)) {
+            let cached = result_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&front_key);
+            if let Some(hit) = cached {
                 let queued = if queue.high.front().is_some_and(|q| q.key == front_key) {
                     queue.high.pop_front()
                 } else {
@@ -84,7 +111,7 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
                 };
                 // Queue wait: envelope submitted_at -> dequeue, not Condvar idle.
                 flamewm_profiler::record_elapsed("icon.queue.wait", queued.submitted_at.elapsed());
-                Some(Next::Cached(IconResult {
+                Some(Next::Ready(IconResult {
                     key: queued.key,
                     result: hit,
                     completed_at: std::time::Instant::now(),
@@ -100,7 +127,7 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
             }
         };
         match next {
-            Some(Next::Cached(done)) => {
+            Some(Next::Ready(done)) => {
                 completed.fetch_add(1, Ordering::Relaxed);
                 if result_tx.send(done).is_err() {
                     return;
@@ -155,9 +182,8 @@ pub(super) fn worker_loop<R: IconResolve, F: Fn() -> R>(
             None => return,
         }
         // Wake FD: one byte per completed result.
-        if let Some(wake) = &wake_tx
-            && let Ok(mut stream) = wake.lock()
-        {
+        if let Some(wake) = &wake_tx {
+            let mut stream = wake.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = stream.write_all(&[1]);
         }
     }
@@ -183,6 +209,40 @@ enum ThemeJob {
     },
     /// Watch `index` from now on. Produces no result and is not gated by `in_flight`.
     Adopt(Arc<IconLookupIndex>),
+    /// Test only: panics the rebuild thread, to exercise its replacement.
+    #[cfg(test)]
+    Crash,
+}
+
+/// Hook run on the rebuild thread after each published result. Shared by every thread the owner starts,
+/// so a replacement thread keeps calling it.
+type HookSlot = Mutex<Option<Box<dyn Fn() + Send>>>;
+
+/// Job channel, wake pipe and thread of the current rebuild thread. A thread that exited is replaced in place.
+#[derive(Default)]
+struct RebuildLink {
+    /// Sender of the job channel; `None` while no thread is running.
+    tx: Option<mpsc::Sender<ThemeJob>>,
+    /// Writer end of the job wake pipe; one byte per queued job wakes the thread's poll.
+    job_wake: Option<UnixStream>,
+    handle: Option<JoinHandle<()>>,
+    /// Earliest instant a failed start is tried again, so a host that cannot spawn does not retry per request.
+    retry_at: Option<Instant>,
+}
+
+/// Delay before a rebuild thread that failed to start is tried again.
+const RESTART_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Sends `job` on the current thread's channel. `false` when no thread is listening.
+fn send_job(link: &RebuildLink, job: ThemeJob) -> bool {
+    link.tx.as_ref().is_some_and(|tx| tx.send(job).is_ok())
+}
+
+/// Wakes the rebuild thread's poll. Best effort: a full pipe already holds a pending wake.
+fn nudge(link: &RebuildLink) {
+    if let Some(wake) = &link.job_wake {
+        let _ = (&*wake).write(&[1]);
+    }
 }
 
 /// Off-thread theme watch and rebuild owner.
@@ -193,12 +253,14 @@ enum ThemeJob {
 /// only submit jobs and poll for the result, so no UI or caller thread blocks on it. At most one
 /// check is in flight; a finished result is held until polled. The thread exits and is joined
 /// when the rebuilder is dropped.
+///
+/// A rebuild thread that dies (a panic inside a build) is replaced by the next request or adopt, so one
+/// failed build does not stop theme changes for the rest of the session.
 pub struct ThemeRebuilder {
-    tx: Option<mpsc::Sender<ThemeJob>>,
-    /// Writer end of the job wake pipe; one byte per queued job wakes the thread's poll.
-    job_wake: Option<UnixStream>,
+    link: Mutex<RebuildLink>,
     state: Arc<RebuildState>,
-    handle: Option<JoinHandle<()>>,
+    wake: Option<Arc<Mutex<UnixStream>>>,
+    hook: Arc<HookSlot>,
 }
 
 impl ThemeRebuilder {
@@ -222,40 +284,76 @@ impl ThemeRebuilder {
         wake: Option<Arc<Mutex<UnixStream>>>,
         hook: Option<Box<dyn Fn() + Send>>,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<ThemeJob>();
-        let state = Arc::new(RebuildState {
-            in_flight: AtomicBool::new(false),
-            ready: Mutex::new(None),
-        });
-        let thread_state = Arc::clone(&state);
+        let rebuilder = Self {
+            link: Mutex::new(RebuildLink::default()),
+            state: Arc::new(RebuildState {
+                in_flight: AtomicBool::new(false),
+                ready: Mutex::new(None),
+            }),
+            wake,
+            hook: Arc::new(Mutex::new(hook)),
+        };
+        // Starts the thread now; a failed start is retried by the next request.
+        rebuilder.ensure_running(&mut rebuilder.lock_link());
+        rebuilder
+    }
+
+    fn lock_link(&self) -> std::sync::MutexGuard<'_, RebuildLink> {
+        self.link.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes sure a rebuild thread is listening. A thread that has exited (a panic, or a failed start)
+    /// is joined, its channel and wake pipe are dropped, and a fresh thread starts; a job in flight on
+    /// the dead thread is abandoned, so `in_flight` is cleared. Returns `false` when no thread runs.
+    fn ensure_running(&self, link: &mut RebuildLink) -> bool {
+        if link
+            .handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            return true;
+        }
+        if let Some(handle) = link.handle.take() {
+            // A panicked thread yields `Err`; its panic message was already printed.
+            let _ = handle.join();
+        }
+        link.tx = None;
+        link.job_wake = None;
+        self.state.in_flight.store(false, Ordering::Release);
+        if link.retry_at.is_some_and(|retry| Instant::now() < retry) {
+            return false;
+        }
         let (job_reader, job_wake) = match job_pipe() {
-            Ok((reader, writer)) => (Some(reader), Some(writer)),
+            Ok(pipe) => pipe,
             Err(err) => {
                 eprintln!("icon service: rebuild wake pipe unavailable: {err}");
-                (None, None)
+                link.retry_at = Some(Instant::now() + RESTART_RETRY);
+                return false;
             }
         };
-        let handle = job_reader.and_then(|job_reader| {
-            spawn_background(
-                thread::Builder::new().name("icon-theme-rebuild".to_owned()),
-                move || {
-                    background::lower_current_thread();
-                    rebuild_loop(
-                        &rx,
-                        job_reader,
-                        &thread_state,
-                        wake.as_ref(),
-                        hook.as_deref(),
-                    );
-                },
-            )
-        });
-        // No thread means no sender: `submit` then reports that no job was queued.
-        Self {
-            tx: handle.as_ref().map(|_| tx),
-            job_wake,
-            state,
-            handle,
+        let (tx, rx) = mpsc::channel::<ThemeJob>();
+        let state = Arc::clone(&self.state);
+        let wake = self.wake.clone();
+        let hook = Arc::clone(&self.hook);
+        let handle = spawn_background(
+            thread::Builder::new().name("icon-theme-rebuild".to_owned()),
+            move || {
+                background::lower_current_thread();
+                rebuild_loop(&rx, job_reader, &state, wake.as_ref(), &hook);
+            },
+        );
+        match handle {
+            Some(handle) => {
+                link.tx = Some(tx);
+                link.job_wake = Some(job_wake);
+                link.handle = Some(handle);
+                link.retry_at = None;
+                true
+            }
+            None => {
+                link.retry_at = Some(Instant::now() + RESTART_RETRY);
+                false
+            }
         }
     }
 
@@ -269,13 +367,11 @@ impl ThemeRebuilder {
     /// Makes `index` the watched snapshot, so later directory changes rebuild it. Non-blocking;
     /// call it whenever the shared index changes. Returns `false` if the thread is gone.
     pub fn adopt(&self, index: Arc<IconLookupIndex>) -> bool {
-        let Some(tx) = &self.tx else {
-            return false;
-        };
-        if tx.send(ThemeJob::Adopt(index)).is_err() {
+        let mut link = self.lock_link();
+        if !self.ensure_running(&mut link) || !send_job(&link, ThemeJob::Adopt(index)) {
             return false;
         }
-        self.nudge();
+        nudge(&link);
         true
     }
 
@@ -289,33 +385,36 @@ impl ThemeRebuilder {
     }
 
     fn submit(&self, job: ThemeJob) -> bool {
-        let Some(tx) = &self.tx else {
+        let mut link = self.lock_link();
+        if !self.ensure_running(&mut link) {
             return false;
-        };
+        }
         if self.state.in_flight.swap(true, Ordering::AcqRel) {
             return false;
         }
-        let has_ready = self.state.ready.lock().map_or(true, |slot| slot.is_some());
-        if has_ready || tx.send(job).is_err() {
+        let has_ready = self
+            .state
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if has_ready || !send_job(&link, job) {
             self.state.in_flight.store(false, Ordering::Release);
             return false;
         }
-        self.nudge();
+        nudge(&link);
         true
-    }
-
-    /// Wakes the rebuild thread's poll. Best effort: a full pipe already holds a pending wake.
-    fn nudge(&self) {
-        if let Some(wake) = &self.job_wake {
-            let _ = (&*wake).write(&[1]);
-        }
     }
 
     /// Takes the finished replacement index, if any. Never blocks on the
     /// rebuild thread (a short mutex guards only the slot swap).
     #[must_use]
     pub fn take(&self) -> Option<Arc<IconLookupIndex>> {
-        self.state.ready.lock().ok()?.take()
+        self.state
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// `true` when no check is queued or running on the rebuild thread.
@@ -335,9 +434,10 @@ impl Drop for ThemeRebuilder {
     fn drop(&mut self) {
         // Dropping the sender and the wake writer ends the thread: `try_recv` reports
         // disconnect, and the poll reports hang-up.
-        self.tx.take();
-        self.job_wake.take();
-        if let Some(handle) = self.handle.take() {
+        let link = self.link.get_mut().unwrap_or_else(PoisonError::into_inner);
+        link.tx.take();
+        link.job_wake.take();
+        if let Some(handle) = link.handle.take() {
             let _ = handle.join();
         }
     }
@@ -364,7 +464,7 @@ fn rebuild_loop(
     mut job_reader: UnixStream,
     state: &RebuildState,
     wake: Option<&Arc<Mutex<UnixStream>>>,
-    hook: Option<&(dyn Fn() + Send)>,
+    hook: &HookSlot,
 ) {
     let mut watcher = IndexWatcher::default();
     loop {
@@ -383,6 +483,8 @@ fn rebuild_loop(
                     (None, false)
                 }
                 ThemeJob::Watch(current) => (watcher.check(&current, now), true),
+                #[cfg(test)]
+                ThemeJob::Crash => panic!("icon theme rebuild thread: test crash"),
                 ThemeJob::Theme {
                     current,
                     theme_names,
@@ -415,18 +517,61 @@ fn publish(
     state: &RebuildState,
     next: Arc<IconLookupIndex>,
     wake: Option<&Arc<Mutex<UnixStream>>>,
-    hook: Option<&(dyn Fn() + Send)>,
+    hook: &HookSlot,
 ) {
-    if let Ok(mut slot) = state.ready.lock() {
-        *slot = Some(next);
+    // Poisoned locks are recovered: the slot, hook and stream stay usable, and dropping the result
+    // would leave `in_flight` set so no later check could ever start.
+    *state.ready.lock().unwrap_or_else(PoisonError::into_inner) = Some(next);
+    let slot = hook.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(run) = slot.as_ref() {
+        run();
     }
-    if let Some(hook) = hook {
-        hook();
-    }
-    if let Some(wake) = wake
-        && let Ok(mut stream) = wake.lock()
-    {
+    drop(slot);
+    if let Some(wake) = wake {
+        let mut stream = wake.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = stream.write_all(&[1]);
+    }
+}
+
+#[cfg(test)]
+mod rebuild_restart_tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_rebuild_thread_is_replaced_on_the_next_request() {
+        let rebuilder = ThemeRebuilder::with_notify(None, None);
+        let index = Arc::new(IconLookupIndex::build(&[], &[], 0));
+        {
+            let link = rebuilder.lock_link();
+            assert!(send_job(&link, ThemeJob::Crash));
+        }
+        // Bounded wait for the crash to take the thread down.
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while !rebuilder
+            .lock_link()
+            .handle
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            assert!(Instant::now() < deadline, "rebuild thread did not exit");
+            thread::yield_now();
+        }
+        assert!(
+            rebuilder.request_theme(Arc::clone(&index), Vec::new()),
+            "a request after the thread died starts a replacement"
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let rebuilt = loop {
+            if let Some(next) = rebuilder.take() {
+                break next;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replacement thread did not publish"
+            );
+            thread::yield_now();
+        };
+        assert_eq!(rebuilt.generation, index.generation.saturating_add(1));
     }
 }
 

@@ -22,7 +22,7 @@ BIN="$BASE/bin"; STUBS="$BASE/stubs"; mkdir -p "$BIN" "$STUBS"
 KEEPER=""
 trap '[[ -n "$KEEPER" ]] && kill "$KEEPER" 2>/dev/null; rm -rf "$BASE"' EXIT
 
-cp "$ROOT/scripts/flamewm-wayland-session" "$ROOT/scripts/flamewm-session-recovery" "$ROOT/scripts/flamewm-session-wrapper" "$ROOT/scripts/flamewm-session-concurrency.sh" "$BIN/"
+cp "$ROOT/scripts/flamewm-wayland-session" "$ROOT/scripts/flamewm-session-recovery" "$ROOT/scripts/flamewm-session-wrapper" "$ROOT/scripts/flamewm-session-concurrency.sh" "$ROOT/scripts/flamewm-session-chain.sh" "$BIN/"
 chmod 700 "$BIN"/*
 
 checks=0; passed=0; failed=0
@@ -181,6 +181,10 @@ leak=""; [[ -r "$CASE/leak.pid" ]] && leak=$(<"$CASE/leak.pid")
 wait_for 5 bash -c '! kill -s 0 "$1" 2>/dev/null' _ "$leak"; check "R06 TERM-ignoring orphan was killed by cleanup" $?
 has "cause=cleanup_end"; check "R06 cleanup_end recorded" $?
 grep -aq 'killed=[1-9]' "$REC" 2>/dev/null; check "R06 cleanup_end reports a KILL for the survivor" $?
+has "cause=cleanup_survivor"; check "R06 cleanup_survivor recorded before the KILL" $?
+grep -aq 'cause=cleanup_survivor.*ignores_term=1' "$REC" 2>/dev/null
+check "R06 cleanup_survivor names the TERM-ignoring orphan (ignores_term=1)" $?
+! has "chain helper missing"; check "R06 shared chain helper was loaded (no fail-open fallback)" $?
 alive "$leak" && kill -KILL "$leak" 2>/dev/null
 
 # ---- R07 an unrelated concurrent process survives ------------------------------------------------

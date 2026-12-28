@@ -65,6 +65,19 @@ pub fn start_show_search_box(snapshot: Option<&SettingsSnapshot>) -> bool {
     })
 }
 
+/// `start.confirmSessionActions`: Log Out, Restart and Shut Down from Start wait for a confirm
+/// strip. A missing snapshot or key keeps the on default.
+#[must_use]
+pub fn start_confirm_session_actions(snapshot: Option<&SettingsSnapshot>) -> bool {
+    snapshot.is_none_or(|snapshot| {
+        bool_setting(
+            snapshot,
+            flamewm_api::settings::START_CONFIRM_SESSION_ACTIONS_KEY,
+            flamewm_api::settings::START_CONFIRM_SESSION_ACTIONS_DEFAULT,
+        )
+    })
+}
+
 /// Configured Start icon path (`customStartIcon`). `None` keeps the default `FlameWM` glyph.
 #[must_use]
 pub fn custom_start_icon(snapshot: &SettingsSnapshot) -> Option<String> {

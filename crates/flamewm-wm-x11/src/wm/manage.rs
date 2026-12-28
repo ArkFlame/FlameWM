@@ -1,3 +1,4 @@
+use super::events::{clamp_external_desktop, external_desktop_target, typed_cardinal_first};
 use super::window_ops::{FrameMapReason, set_frame_mapped};
 use super::*;
 use crate::client::FrameMap;
@@ -28,11 +29,19 @@ mod adoption_tests {
     use crate::wm::workspace::NET_WM_DESKTOP_ALL;
 
     #[test]
-    fn desktop_value_names_a_workspace_only_when_this_session_has_it() {
+    fn desktop_value_names_a_workspace_and_clamps_to_this_session_count() {
         assert_eq!(desktop_index(0, 4), Some(0));
         assert_eq!(desktop_index(3, 4), Some(3));
-        assert_eq!(desktop_index(4, 4), None);
+        // Past the count (a restart with fewer desktops) clamps to the last one, not to desktop 0.
+        assert_eq!(desktop_index(4, 4), Some(3));
+        assert_eq!(desktop_index(9, 4), Some(3));
+        assert_eq!(desktop_index(9, 1), Some(0));
         assert_eq!(desktop_index(NET_WM_DESKTOP_ALL, 4), None);
+        // Beyond the product maximum is not a desktop at all.
+        assert_eq!(
+            desktop_index(flamewm_api::workspace::MAX_WORKSPACES as u32, 4),
+            None
+        );
     }
 
     #[test]
@@ -95,15 +104,16 @@ pub(super) struct InheritedSession {
     stacking: Vec<Window>,
 }
 
-/// Workspace index a client's `_NET_WM_DESKTOP` names. `None` for every desktop (sticky, whose
-/// state comes from `_NET_WM_STATE`) and for an index this session does not have.
+/// Workspace index a `_NET_WM_DESKTOP` or `_NET_CURRENT_DESKTOP` value names in this session.
+/// `None` for every desktop (sticky, whose state comes from `_NET_WM_STATE`) and for a value beyond
+/// the product maximum. An index past this session's count clamps to its last desktop, as an
+/// external desktop write does, so a restart with fewer desktops keeps windows on a real desktop.
 fn desktop_index(value: u32, workspace_count: usize) -> Option<usize> {
     if value == super::workspace::NET_WM_DESKTOP_ALL {
         return None;
     }
-    usize::try_from(value)
-        .ok()
-        .filter(|&desktop| desktop < workspace_count)
+    external_desktop_target(Some(value))
+        .map(|target| clamp_external_desktop(target, workspace_count))
 }
 
 /// Adoption sort key. Docks and desktops adopt first, in root order, because the work area that
@@ -148,8 +158,7 @@ impl<C: Connection> Wm<'_, C> {
         // stays on the desktop they were on. Publish it again: publish_desktop_state wrote desktop 0.
         if let Some(desktop) = inherited
             .current_desktop
-            .and_then(|value| usize::try_from(value).ok())
-            .filter(|&desktop| desktop < self.workspace_count)
+            .and_then(|value| desktop_index(value, self.workspace_count))
         {
             self.current_workspace = desktop;
             self.publish_current_workspace()?;
@@ -355,6 +364,9 @@ impl<C: Connection> Wm<'_, C> {
                 Err(error) => return Err(error),
             }
         }
+        // Adopted clients now sit on the desktops they were on; the shell's desktop model reads that.
+        // Adoption no longer goes through `move_to_workspace`, which used to set this mark.
+        self.mark_workspaces();
         // Focus last, so the client that had it keeps it when it is still on this desktop and not
         // minimized. Any other case leaves focus to the normal fallback.
         if let Some(active) = inherited.active
@@ -368,25 +380,14 @@ impl<C: Connection> Wm<'_, C> {
         Ok(())
     }
 
-    /// Puts an adopted client back where the previous instance left it: on its desktop from
-    /// `_NET_WM_DESKTOP`, maximized from `_NET_WM_STATE`, and minimized when its `WM_STATE` is
-    /// iconic. Fullscreen and sticky already applied in `manage`.
+    /// Puts an adopted client back where the previous instance left it: maximized from
+    /// `_NET_WM_STATE`, and minimized when its `WM_STATE` is iconic. Desktop, sticky and fullscreen
+    /// already applied in `manage`, from the `_NET_WM_DESKTOP` read before it was overwritten.
     fn restore_adopted_state(
         &mut self,
         window: Window,
         iconic: bool,
     ) -> Result<(), ReplyOrIdError> {
-        let desktop = self
-            .read_first_cardinal(window, self.atoms.net_wm_desktop)
-            .and_then(|value| desktop_index(value, self.workspace_count));
-        if let Some(desktop) = desktop
-            && self
-                .clients
-                .get(&window)
-                .is_some_and(|state| state.workspace != desktop)
-        {
-            self.move_to_workspace(window, desktop)?;
-        }
         let states = self.cached_net_wm_state(window)?;
         let wants_maximized = states.contains(&self.atoms.net_wm_state_maximized_vert)
             && states.contains(&self.atoms.net_wm_state_maximized_horz);
@@ -823,6 +824,18 @@ impl<C: Connection> Wm<'_, C> {
             0,
             256,
         );
+        // Adoption only: the desktop the previous instance published. It is requested here, before
+        // `set_client_workspace` overwrites `_NET_WM_DESKTOP` with this session's desktop.
+        let desktop_cookie = adopt.then(|| {
+            self.conn.get_property(
+                false,
+                window,
+                self.atoms.net_wm_desktop,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+        });
         let user_time = user_time_cookie
             .ok()
             .and_then(|cookie| cookie.reply().ok())
@@ -833,6 +846,12 @@ impl<C: Connection> Wm<'_, C> {
             .filter(|reply| reply.format == 8)
             .and_then(|reply| String::from_utf8(reply.value).ok())
             .and_then(|id| focus_guard::startup_id_time(&id));
+        let saved_desktop = desktop_cookie
+            .and_then(Result::ok)
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| typed_cardinal_first(&reply));
+        // Left on every desktop by the previous instance: sticky, even if `_NET_WM_STATE` lost it.
+        let sticky = sticky || saved_desktop == Some(super::workspace::NET_WM_DESKTOP_ALL);
         // A transient normal or utility window centres over its parent instead of the pointer/cascade policy.
         let centre_over = transient_for
             .filter(|_| !adopt && transient_placement::centres_over_parent(kind))
@@ -848,8 +867,14 @@ impl<C: Connection> Wm<'_, C> {
             .borrow()
             .rule_for(&wm_class)
             .filter(|_| transient_for.is_none());
-        let workspace = transient_for
-            .and_then(|owner| self.clients.get(&owner).map(|state| state.workspace))
+        // An adopted client keeps the desktop its previous instance published. The owner, rule and
+        // current-desktop placement only apply to a client with no saved desktop.
+        let workspace = saved_desktop
+            .and_then(|value| desktop_index(value, self.workspace_count))
+            .or_else(|| {
+                transient_for
+                    .and_then(|owner| self.clients.get(&owner).map(|state| state.workspace))
+            })
             .or_else(|| {
                 rule.as_ref()
                     .and_then(|rule| rule.workspace)
@@ -1182,6 +1207,7 @@ impl<C: Connection> Wm<'_, C> {
             transient_for,
             minimized: false,
             sticky,
+            urgency_attention: false,
             // ReparentWindow emits UnmapNotify only for a window that was mapped; an unmapped
             // MapRequest adoption must not leave a stale count to swallow the first real unmap.
             ignore_unmap: u8::from(was_mapped),
@@ -1200,6 +1226,7 @@ impl<C: Connection> Wm<'_, C> {
             frame_configured: None,
             unredirected: false,
             opaque_verdict: None,
+            home: None,
         };
         self.frame_to_client.insert(frame, window);
         for xid in resources.children() {

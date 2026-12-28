@@ -38,6 +38,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::server::zwlr_virtual_pointer_v1:
     self, ZwlrVirtualPointerV1,
 };
 
+use crate::model::Rect;
+use crate::output_layout::{clamp_point_to_layout, layout_bounds, pointer_layout};
 use crate::state::State;
 
 /// Advertised version of `zwlr_virtual_pointer_manager_v1` (version 2 adds `with_output`).
@@ -96,35 +98,37 @@ fn allowed(state: &State, client: &Client) -> bool {
     may_bind(true, sandboxed(client), state.session_locked)
 }
 
-/// Maps a relative motion onto the output, clamped to `0..=size-1` on each axis.
+/// Moves the pointer by `(dx, dy)` and clamps it onto `layout` the way physical motion does. An empty
+/// layout (no output) leaves the pointer where it is.
 #[must_use]
-pub fn relative_target(current: (f64, f64), dx: f64, dy: f64, size: (u32, u32)) -> (f64, f64) {
-    let max_x = f64::from(size.0.saturating_sub(1));
-    let max_y = f64::from(size.1.saturating_sub(1));
-    (
-        (current.0 + dx).clamp(0.0, max_x),
-        (current.1 + dy).clamp(0.0, max_y),
-    )
+pub fn relative_target(current: (f64, f64), dx: f64, dy: f64, layout: &[Rect]) -> (f64, f64) {
+    if layout.is_empty() {
+        return current;
+    }
+    clamp_point_to_layout(current.0 + dx, current.1 + dy, layout)
 }
 
-/// Maps an absolute position in `0..=extent` onto the output. `None` for an invalid extent or position.
+/// Maps an absolute position in `0..=extent` onto the whole layout bounds, then clamps it onto the
+/// outputs. `None` for an invalid extent or position, or an empty layout.
 #[must_use]
 pub fn absolute_target(
     x: u32,
     y: u32,
     x_extent: u32,
     y_extent: u32,
-    size: (u32, u32),
+    layout: &[Rect],
 ) -> Option<(f64, f64)> {
     if !policy::absolute_is_valid(x, y, x_extent, y_extent) {
         return None;
     }
-    let max_x = f64::from(size.0.saturating_sub(1));
-    let max_y = f64::from(size.1.saturating_sub(1));
-    Some((
-        f64::from(x) / f64::from(x_extent) * max_x,
-        f64::from(y) / f64::from(y_extent) * max_y,
-    ))
+    let bounds = layout_bounds(layout)?;
+    let max_x = f64::from(bounds.w.saturating_sub(1));
+    let max_y = f64::from(bounds.h.saturating_sub(1));
+    let target = (
+        f64::from(bounds.x) + f64::from(x) / f64::from(x_extent) * max_x,
+        f64::from(bounds.y) + f64::from(y) / f64::from(y_extent) * max_y,
+    );
+    Some(clamp_point_to_layout(target.0, target.1, layout))
 }
 
 /// evdev code to xkb keycode. `None` when the code cannot fit an xkb keycode.
@@ -143,25 +147,24 @@ pub fn key_state_from_wire(state: u32) -> Option<KeyState> {
     }
 }
 
-/// The primary output's logical size, the space pointer coordinates live in. The screencopy size is
-/// physical pixels, which on a scaled output would let a virtual pointer run past the output's edge.
-fn pointer_size(state: &State) -> (u32, u32) {
-    (
-        state.output_size.w.max(0) as u32,
-        state.output_size.h.max(0) as u32,
-    )
-}
-
+/// Motion is clamped to the placed row when several outputs are driven, else to the primary output:
+/// the same bounds the physical pointer path in `pointer.rs` uses.
 fn apply_relative(state: &mut State, dx: f64, dy: f64, time: u32) {
-    let size = pointer_size(state);
-    let current = (state.pointer.x, state.pointer.y);
-    let (x, y) = relative_target(current, dx, dy, size);
+    let (x, y) = {
+        let primary = [state.output_rect()];
+        let layout = pointer_layout(&state.pointer_layout, &primary);
+        relative_target((state.pointer.x, state.pointer.y), dx, dy, layout)
+    };
     let _ = state.on_motion(Point::<f64, Logical>::from((x, y)), time);
 }
 
 fn apply_absolute(state: &mut State, x: u32, y: u32, x_extent: u32, y_extent: u32, time: u32) {
-    let size = pointer_size(state);
-    if let Some((x, y)) = absolute_target(x, y, x_extent, y_extent, size) {
+    let target = {
+        let primary = [state.output_rect()];
+        let layout = pointer_layout(&state.pointer_layout, &primary);
+        absolute_target(x, y, x_extent, y_extent, layout)
+    };
+    if let Some((x, y)) = target {
         let _ = state.on_motion(Point::<f64, Logical>::from((x, y)), time);
     }
 }
@@ -287,7 +290,7 @@ impl Dispatch<ZwpVirtualKeyboardManagerV1, ()> for State {
     ) {
         if let zwp_virtual_keyboard_manager_v1::Request::CreateVirtualKeyboard { id, .. } = request
         {
-            // The grant is decided once, here, and the keyboard keeps it for its whole life.
+            // Granted at creation, and kept for the keyboard's whole life.
             let granted = may_create_keyboard(
                 env_enabled(),
                 is_osk(client, handle),
@@ -335,36 +338,51 @@ impl Dispatch<ZwpVirtualKeyboardV1, bool> for State {
 mod tests {
     use super::*;
 
+    const ONE: [Rect; 1] = [Rect {
+        x: 0,
+        y: 0,
+        w: 100,
+        h: 50,
+    }];
+
     #[test]
     fn relative_motion_clamps_to_the_output() {
+        assert_eq!(relative_target((10.0, 10.0), 5.0, -3.0, &ONE), (15.0, 7.0));
         assert_eq!(
-            relative_target((10.0, 10.0), 5.0, -3.0, (100, 50)),
-            (15.0, 7.0)
-        );
-        assert_eq!(
-            relative_target((99.0, 49.0), 500.0, 500.0, (100, 50)),
+            relative_target((99.0, 49.0), 500.0, 500.0, &ONE),
             (99.0, 49.0)
         );
-        assert_eq!(
-            relative_target((0.0, 0.0), -9.0, -9.0, (100, 50)),
-            (0.0, 0.0)
-        );
-        assert_eq!(relative_target((0.0, 0.0), 1.0, 1.0, (0, 0)), (0.0, 0.0));
+        assert_eq!(relative_target((0.0, 0.0), -9.0, -9.0, &ONE), (0.0, 0.0));
+        assert_eq!(relative_target((5.0, 5.0), 1.0, 1.0, &[]), (5.0, 5.0));
+    }
+
+    #[test]
+    fn relative_motion_crosses_onto_the_neighbouring_output() {
+        // Two outputs side by side: a motion past the primary's right edge lands on the second one,
+        // as a physical motion does, instead of being pinned to the primary.
+        let row = [Rect::new(0, 0, 100, 50), Rect::new(100, 0, 100, 50)];
+        assert_eq!(relative_target((95.0, 10.0), 60.0, 0.0, &row), (155.0, 10.0));
+        assert_eq!(relative_target((95.0, 10.0), 900.0, 0.0, &row), (199.0, 10.0));
     }
 
     #[test]
     fn absolute_motion_scales_extents_and_rejects_bad_input() {
-        assert_eq!(absolute_target(0, 0, 100, 100, (101, 51)), Some((0.0, 0.0)));
+        assert_eq!(absolute_target(0, 0, 100, 100, &ONE), Some((0.0, 0.0)));
         assert_eq!(
-            absolute_target(100, 100, 100, 100, (101, 51)),
-            Some((100.0, 50.0))
+            absolute_target(100, 100, 100, 100, &ONE),
+            Some((99.0, 49.0))
         );
-        assert_eq!(
-            absolute_target(50, 50, 100, 100, (101, 51)),
-            Some((50.0, 25.0))
-        );
-        assert_eq!(absolute_target(101, 0, 100, 100, (101, 51)), None);
-        assert_eq!(absolute_target(0, 0, 0, 100, (101, 51)), None);
+        assert_eq!(absolute_target(50, 50, 100, 100, &ONE), Some((49.5, 24.5)));
+        assert_eq!(absolute_target(101, 0, 100, 100, &ONE), None);
+        assert_eq!(absolute_target(0, 0, 0, 100, &ONE), None);
+        assert_eq!(absolute_target(0, 0, 100, 100, &[]), None);
+    }
+
+    #[test]
+    fn absolute_motion_spans_the_whole_layout() {
+        let row = [Rect::new(0, 0, 100, 50), Rect::new(100, 0, 100, 50)];
+        assert_eq!(absolute_target(100, 0, 100, 100, &row), Some((199.0, 0.0)));
+        assert_eq!(absolute_target(50, 0, 100, 100, &row), Some((99.5, 0.0)));
     }
 
     #[test]

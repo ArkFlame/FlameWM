@@ -446,7 +446,9 @@ impl ParallelIconService {
         }) {
             static LOGGED: AtomicBool = AtomicBool::new(false);
             if !LOGGED.swap(true, Ordering::Relaxed) {
-                eprintln!("desktop: icon request dropped ({error:?}); further drops not logged");
+                flamewm_api::diag_eprintln!(
+                    "desktop: icon request dropped ({error:?}); further drops not logged"
+                );
             }
         }
     }

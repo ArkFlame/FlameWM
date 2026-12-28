@@ -240,6 +240,8 @@ pub struct SurfaceController {
     root_geometry_changed: Option<(u32, u32)>,
     /// XInput2 raw-press selection that dismisses popups on outside presses.
     press_selection: RawPressSelection,
+    /// Input-focus handoffs of popups and cards, innermost last. Restores focus across surfaces.
+    focus_handoffs: FocusHandoffs,
     /// Set while the quick-popup press observer holds its root selection.
     press_observer_armed: bool,
     /// Root presses observed while armed, drained by the owner.
@@ -486,6 +488,16 @@ impl SurfaceController {
         !self.surfaces.is_empty()
     }
 
+    /// Marks every surface fully damaged, so the next `redraw_dirty` repaints all of them. Used when
+    /// an answer outside any one surface (a glyph's fallback face) changes what every surface draws.
+    pub fn mark_all_surfaces_full(&mut self) -> Result<(), String> {
+        let ids: Vec<SurfaceId> = self.surfaces.keys().copied().collect();
+        for id in ids {
+            self.mark_surface_dirty(id, SurfaceDamage::Full)?;
+        }
+        Ok(())
+    }
+
     fn instance_ref(&self, id: SurfaceId) -> Result<&SurfaceInstance, String> {
         self.surfaces
             .get(&id)
@@ -704,7 +716,7 @@ impl SurfaceController {
                             grab_popup_presses(display, root, &mut self.press_selection, *id)
                         };
                         instance.app.pointer_grabbed = true;
-                        unsafe { popup_take_focus(display, &mut instance.app) };
+                        unsafe { self.focus_handoffs.take(display, *id, instance.app.window) };
                     }
                 } else {
                     self.slides.finish(key);
@@ -807,6 +819,7 @@ impl SurfaceController {
                         display,
                         root,
                         &mut self.press_selection,
+                        &mut self.focus_handoffs,
                         *id,
                         &mut instance.app,
                     );

@@ -683,13 +683,15 @@ impl MarqueeLink {
         if self.draws_band() {
             if !self.gained_logged {
                 self.gained_logged = true;
-                eprintln!(
+                flamewm_api::diag_eprintln!(
                     "flamewm: marquee band drawn by the compositor (desktop.marquee-overlay)"
                 );
             }
         } else if !self.fallback_logged {
             self.fallback_logged = true;
-            eprintln!("flamewm: marquee band on document node (compositor capability unconfirmed)");
+            flamewm_api::diag_eprintln!(
+                "flamewm: marquee band on document node (compositor capability unconfirmed)"
+            );
         }
     }
 
@@ -769,7 +771,7 @@ impl MarqueeLink {
             && let Some(press_us) = self.press_us.take()
         {
             let sent_us = wall_us();
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm: marquee-trace desktop press_us={press_us} begin_sent_us={sent_us} \
                  press_to_begin_us={} transmit_us={} outcome={outcome:?}",
                 sent_us.saturating_sub(press_us),
@@ -882,7 +884,7 @@ impl MarqueeLink {
         self.send_failures = self.send_failures.saturating_add(1);
         if !self.send_failure_logged {
             self.send_failure_logged = true;
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm: marquee band refused or unreachable; the rest of the drag uses the desktop node"
             );
         }
@@ -1315,7 +1317,7 @@ mod rubber_tests {
         }
         assert_eq!(toggles, expected_toggles);
         assert!(toggles > 0);
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "BENCH rubber_motion_toggles={toggles} rubber_motion_expected_toggles={expected_toggles} rubber_noop_toggles={no_op_toggles}"
         );
     }
@@ -1758,7 +1760,7 @@ mod rubber_tests {
             "clearing writes one border clear per tile"
         );
         assert_eq!(document.fills, 0, "clearing never touches the fill");
-        eprintln!("BENCH marquee_empty_filled_writes={}", document.writes);
+        flamewm_api::diag_eprintln!("BENCH marquee_empty_filled_writes={}", document.writes);
     }
 
     #[test]
@@ -2033,7 +2035,7 @@ mod rubber_tests {
             "a moving rect with an unchanged hit set must not write"
         );
         assert!(changed_steps > 0, "the sweep must cross real hits");
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "BENCH marquee_reversal_stable_steps={stable_steps} changed_steps={changed_steps}"
         );
     }
@@ -2056,7 +2058,9 @@ mod rubber_tests {
             "identical motion must not touch the document"
         );
         assert_eq!(selection.rubber(), Some(rect));
-        eprintln!("BENCH marquee_repeated_motion_writes_after_settle=0 total={settled}");
+        flamewm_api::diag_eprintln!(
+            "BENCH marquee_repeated_motion_writes_after_settle=0 total={settled}"
+        );
     }
 
     #[test]
@@ -2085,7 +2089,7 @@ mod rubber_tests {
             "no-op must not change membership"
         );
         assert_eq!(second[3], settled_writes as u64, "no-op writes nothing");
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "BENCH marquee_counter_probe noop={} scan={} toggle={} write={}",
             second[1], second[0], second[2], second[3]
         );
@@ -2118,7 +2122,7 @@ mod rubber_tests {
             3,
             "three crossed tiles, one outline write each (selection is outline-only)"
         );
-        eprintln!("BENCH marquee_overlap_writes={}", document.writes - before);
+        flamewm_api::diag_eprintln!("BENCH marquee_overlap_writes={}", document.writes - before);
     }
 
     #[test]
@@ -2145,7 +2149,7 @@ mod rubber_tests {
             &selected,
             "final click keeps its selection"
         );
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "BENCH marquee_release_extra_writes={}",
             document.writes - after_motion
         );
@@ -2228,7 +2232,7 @@ mod rubber_tests {
             selection.selected(),
             &reference_hits(&items, Rect::new(1, 0, 50, 50))
         );
-        eprintln!("BENCH rubber_one_px_step_touched={} of 128", touched.len());
+        flamewm_api::diag_eprintln!("BENCH rubber_one_px_step_touched={} of 128", touched.len());
     }
 
     #[test]

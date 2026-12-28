@@ -47,7 +47,9 @@ impl ShellSurfaces {
         runtime.mark_full(surface).map_err(ui_error)?;
         runtime.show(surface).map_err(ui_error)?;
         // No pointer grab, so the WM never focuses this override-redirect card. Typed input needs
-        // X focus, handed over the way a grabbed popup gets it.
+        // X focus, handed over the way a grabbed popup gets it. A press on the card takes the focus
+        // back (render-x11 re-sets it while the handoff is held), so a click elsewhere cannot leave
+        // typed input on another window once the user returns to the card.
         runtime.take_keyboard_focus(surface).map_err(ui_error)?;
         Ok(output)
     }

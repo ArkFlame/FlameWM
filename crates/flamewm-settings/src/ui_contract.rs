@@ -505,6 +505,51 @@ fn every_group_member_control_lives_inside_its_body_and_singles_stay_outside() {
 }
 
 #[test]
+fn zoom_and_key_repeat_rows_sit_on_the_accessibility_page() {
+    // The page is a <section>, which element_span (a <div> matcher) cannot bound.
+    let page = {
+        let at = MARKUP
+            .find("id=\"page-accessibility\"")
+            .expect("markup has the accessibility page");
+        let start = MARKUP[..at]
+            .rfind("<section")
+            .expect("page opens with a section");
+        start..start + MARKUP[start..].find("</section>").expect("page closes")
+    };
+    for key in [
+        "zoomLevel",
+        "zoomFollowMode",
+        "keyboardRepeatDelayMs",
+        "keyboardRepeatRate",
+    ] {
+        let rows = setting_rows(MARKUP, key);
+        assert!(!rows.is_empty(), "{key} has no data-setting row");
+        for row in rows {
+            assert!(
+                page.start < row && row < page.end,
+                "{key} at byte {row} is outside the accessibility page"
+            );
+        }
+    }
+}
+
+#[test]
+fn window_animation_notes_sit_inside_their_window_rows() {
+    for (card, note) in [
+        ("animation-window-settings", "animation-window-wayland-note"),
+        ("animation-minmax-settings", "animation-minmax-wayland-note"),
+    ] {
+        let card = element_span(MARKUP, &format!("id=\"{card}\""));
+        let note = element_span(MARKUP, &format!("id=\"{note}\""));
+        assert!(
+            card.start < note.start && note.end <= card.end,
+            "window animation note at byte {} is outside its card",
+            note.start
+        );
+    }
+}
+
+#[test]
 fn progressive_bodies_follow_their_switch_on_every_fixture() {
     for (group, switch, body) in SWITCH_BODIES {
         for on in [false, true] {

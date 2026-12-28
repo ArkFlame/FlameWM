@@ -1089,6 +1089,19 @@ impl X11App {
                         }
                         continue;
                     }
+                    if self.keyboard_focus_held {
+                        // A press on a card takes back the typed-input focus that a click on
+                        // another window moved away. Re-setting focus does not change the handoff.
+                        // SAFETY: the X11App owns the live display and its mapped window.
+                        unsafe {
+                            crate::surface_controller::raw_press::XSetInputFocus(
+                                self.display,
+                                self.window,
+                                crate::surface_controller::raw_press::REVERT_TO_POINTER_ROOT,
+                                button.time,
+                            );
+                        }
+                    }
                     let hit = self.hit_test(document, button.x as f32, button.y as f32);
                     if button.button == 1 {
                         let scale = document.ui_scale();

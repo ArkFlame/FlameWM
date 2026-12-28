@@ -63,6 +63,17 @@ pub(crate) fn reserve_owned(
     spawn_inner(display, selection, payloads, true)
 }
 
+/// Takes `selection` even when another client owns it, and returns the owner window id. For a history
+/// entry the user picked: unlike `reserve_owned`, it does not stand aside for the current owner.
+pub(crate) fn take_owned(
+    display: Option<String>,
+    selection: &'static str,
+    payloads: Payloads,
+) -> Result<u32, String> {
+    spawn_inner(display, selection, payloads, false)?
+        .ok_or_else(|| "clipboard owner did not report its window".to_owned())
+}
+
 fn spawn_inner(
     display: Option<String>,
     selection: &'static str,

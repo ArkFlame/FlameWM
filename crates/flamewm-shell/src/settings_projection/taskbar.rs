@@ -1,6 +1,7 @@
 //! Taskbar clock and task-item projection.
 
 use super::*;
+use flamewm_platform::settings::MiddleClickAction;
 
 /// Accent carries `accentOpacity` as alpha for every accent consumer.
 /// Clock presentation keys; unknown or missing values fall back to the product defaults.
@@ -29,10 +30,41 @@ static NOTIFICATIONS_PRESENT: std::sync::atomic::AtomicBool =
 /// Off (the default) keeps each panel listing only the windows on its own output.
 static TASKS_ALL_SCREENS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Latest `taskbarMiddleClickAction` value, stored by [`taskbar_items`] on every resolve.
+/// Starts at the product default (a new instance, as in Plasma).
+static MIDDLE_CLICK_ACTION: std::sync::Mutex<MiddleClickAction> =
+    std::sync::Mutex::new(MiddleClickAction::NewInstance);
+
 /// Whether the taskbar lists windows from every output.
 #[must_use]
 pub fn tasks_all_screens() -> bool {
     TASKS_ALL_SCREENS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a middle-click on a task button does, as last resolved from the settings.
+#[must_use]
+pub fn middle_click_action() -> MiddleClickAction {
+    MIDDLE_CLICK_ACTION
+        .lock()
+        .map_or(MiddleClickAction::NewInstance, |action| *action)
+}
+
+/// The `taskbarMiddleClickAction` setting. An unknown value means the default, as the platform
+/// settings reject it before it can be stored.
+#[must_use]
+pub fn middle_click_setting(snapshot: &SettingsSnapshot) -> MiddleClickAction {
+    MiddleClickAction::parse(&text_setting(
+        snapshot,
+        "taskbarMiddleClickAction",
+        "newInstance",
+    ))
+    .unwrap_or_default()
+}
+
+fn store_middle_click_action(action: MiddleClickAction) {
+    if let Ok(mut stored) = MIDDLE_CLICK_ACTION.lock() {
+        *stored = action;
+    }
 }
 
 /// Output filter of the task list on a panel showing `panel_output`. `None` lists the windows
@@ -91,6 +123,7 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
     let usage = USAGE_WIDGET_VISIBLE.load(std::sync::atomic::Ordering::Relaxed);
     let Some(snapshot) = snapshot else {
         TASKS_ALL_SCREENS.store(false, std::sync::atomic::Ordering::Relaxed);
+        store_middle_click_action(MiddleClickAction::default());
         return TaskbarItems {
             usage: false,
             notifications_present: NOTIFICATIONS_PRESENT.load(std::sync::atomic::Ordering::Relaxed),
@@ -101,6 +134,7 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
         bool_setting(snapshot, "taskbarTasksAllScreens", false),
         std::sync::atomic::Ordering::Relaxed,
     );
+    store_middle_click_action(middle_click_setting(snapshot));
     let visible =
         |indicator: &str| crate::taskbar::status::indicator_visible(&snapshot.values, indicator);
     TaskbarItems {
@@ -145,5 +179,51 @@ pub fn taskbar_items(snapshot: Option<&SettingsSnapshot>) -> TaskbarItems {
         activities: bool_setting(snapshot, "taskbarActivities", defaults.activities),
         separate: bool_setting(snapshot, "taskbarSeparate", defaults.separate),
         blur_percent: blur_px_to_percent(dock_material(snapshot).blur_px),
+    }
+}
+
+#[cfg(test)]
+mod middle_click_setting_tests {
+    use super::*;
+    use flamewm_api::settings::{SettingValue, SettingsSnapshot};
+
+    fn with_value(value: &str) -> SettingsSnapshot {
+        let mut snapshot = SettingsSnapshot::new(1);
+        snapshot.values.insert(
+            "taskbarMiddleClickAction".to_owned(),
+            SettingValue::Text(value.to_owned()),
+        );
+        snapshot
+    }
+
+    // OBSERVABLE: a missing key, or a value the platform would not store, resolves to the
+    // product default (a new instance).
+    #[test]
+    fn missing_or_unknown_value_resolves_to_new_instance() {
+        assert_eq!(
+            middle_click_setting(&SettingsSnapshot::new(1)),
+            MiddleClickAction::NewInstance
+        );
+        assert_eq!(
+            middle_click_setting(&with_value("bogus")),
+            MiddleClickAction::NewInstance
+        );
+    }
+
+    // OBSERVABLE: each wire value maps to its action.
+    #[test]
+    fn wire_values_map_to_their_actions() {
+        assert_eq!(
+            middle_click_setting(&with_value("none")),
+            MiddleClickAction::None
+        );
+        assert_eq!(
+            middle_click_setting(&with_value("close")),
+            MiddleClickAction::Close
+        );
+        assert_eq!(
+            middle_click_setting(&with_value("toggleMinimized")),
+            MiddleClickAction::ToggleMinimized
+        );
     }
 }

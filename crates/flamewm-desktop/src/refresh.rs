@@ -62,17 +62,21 @@ fn startup_read<T>(
     let client = match client {
         Ok(client) => client,
         Err(error) => {
-            eprintln!("desktop: startup {what} subscription degraded: {error}; using defaults");
+            flamewm_api::diag_eprintln!(
+                "desktop: startup {what} subscription degraded: {error}; using defaults"
+            );
             return fallback();
         }
     };
     match client.call_with_timeout(request, STARTUP_QUERY_TIMEOUT) {
         Ok(response) => decode(response).unwrap_or_else(|other| {
-            eprintln!("desktop: startup {what} returned {other:?}; using defaults");
+            flamewm_api::diag_eprintln!(
+                "desktop: startup {what} returned {other:?}; using defaults"
+            );
             fallback()
         }),
         Err(error) => {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "desktop: startup {what} failed: {}; using defaults",
                 error.message
             );
@@ -291,7 +295,7 @@ pub(crate) fn refresh_settings_projection(
             wallpaper_loader::PollOutcome::Idle => break,
             wallpaper_loader::PollOutcome::Failed { generation } => {
                 if let Some(diagnostic) = &state.wallpaper_loader.state().diagnostic {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "desktop: wallpaper generation {generation} failed for {}: {}",
                         diagnostic.path.display(),
                         diagnostic.message
@@ -441,7 +445,7 @@ fn sync_cursor_theme_at(state: &mut DesktopState, now: std::time::Instant) {
     }
     let message = errors.join("; ");
     if cursor_failure_is_new(state.cursor_theme_failure.as_ref(), &theme, &message) {
-        eprintln!("desktop: cursor theme reload failed: {message}");
+        flamewm_api::diag_eprintln!("desktop: cursor theme reload failed: {message}");
     }
     state.cursor_theme_failure = Some(CursorThemeFailure {
         theme,
@@ -547,7 +551,9 @@ pub(crate) fn refresh_workspace_projection(
     // and a changed frame arms the settings projection through the loader's wake.
     let monitors = monitor_rects(&state.output_geometries);
     if let Err(error) = request_wallpaper(&mut state.wallpaper_loader, &state.settings, &monitors) {
-        eprintln!("desktop: wallpaper check on workspace change failed: {error:?}");
+        flamewm_api::diag_eprintln!(
+            "desktop: wallpaper check on workspace change failed: {error:?}"
+        );
     }
     state.workspace_visual_dirty = false;
     state.workspace_present_pending = true;

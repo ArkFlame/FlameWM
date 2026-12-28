@@ -139,7 +139,10 @@ fn persisted_settings_round_trip_through_load() {
         .unknown_keys
         .insert("extension.key".to_owned(), "value".to_owned());
 
-    assert_eq!(persist_settings(&path, &snapshot), PersistOutcome::Durable);
+    assert_eq!(
+        persist_settings(&path, &snapshot, None, &std::collections::BTreeSet::new()),
+        PersistOutcome::Durable
+    );
 
     let outcome = load_settings(&path, EPOCH);
     assert!(outcome.notice.is_none(), "{:?}", outcome.notice);

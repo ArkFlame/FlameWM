@@ -14,7 +14,8 @@ pub mod fullscreen;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::OnceLock;
+use std::os::unix::net::{Shutdown, UnixStream};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use flamewm_applications::launch_feedback::{Fragments, StartupMessage};
@@ -22,8 +23,9 @@ use flamewm_profiler::CounterPoint;
 use flamewm_space::{PxRect, Scale};
 use smithay::delegate_xwayland_shell;
 use smithay::reexports::calloop::generic::Generic;
-use smithay::reexports::calloop::{Interest, LoopHandle, Mode as CalloopMode, PostAction};
-use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::{Interest, LoopHandle, Mode as CalloopMode, PostAction, channel};
+use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::reexports::x11rb::connection::Connection;
 use smithay::reexports::x11rb::protocol::Event as X11Event;
 use smithay::reexports::x11rb::protocol::xproto::{
@@ -43,7 +45,7 @@ use smithay::wayland::selection::primary_selection::{
     set_primary_selection,
 };
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
-use smithay::xwayland::xwm::{Reorder, ResizeEdge, WmWindowProperty, XwmId};
+use smithay::xwayland::xwm::{PreparedX11Wm, Reorder, ResizeEdge, WmWindowProperty, XwmId};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 
 use crate::model::{Rect, ResizeEdge as Edge, ResizeGrid, WindowId};
@@ -129,6 +131,17 @@ pub enum Kind {
     Other,
 }
 
+/// The `RESOURCE_MANAGER` lines [`Props::publish_device_scale`] last merged.
+#[derive(Clone, Default, PartialEq)]
+struct ResourceLines {
+    /// The `Xft.dpi` value FlameWM last wrote, if any; a return to 1.0 clears only that write.
+    dpi: Option<u32>,
+    /// The `Xft.*` lines last asked for, from the XSETTINGS input.
+    xft: Vec<(&'static str, String)>,
+    /// The `Xft.*` keys FlameWM wrote itself. A line of any other key is the user's and is kept.
+    owned: Vec<&'static str>,
+}
+
 /// Second X connection used for the properties smithay does not expose.
 pub struct Props {
     conn: RustConnection,
@@ -156,9 +169,9 @@ pub struct Props {
     compositor_backdrop: Atom,
     /// `_FLAMEWM_DEVICE_SCALE` on the root: the `XWayland` client scale in thousandths (issue #501).
     device_scale: Atom,
-    /// Whether [`Props::publish_device_scale`] last wrote `Xft.dpi` to `RESOURCE_MANAGER`, so a return to
-    /// 1.0 clears only that write.
-    dpi_written: std::cell::Cell<bool>,
+    /// The `RESOURCE_MANAGER` lines [`Props::publish_device_scale`] last merged. An unchanged scale and
+    /// settings table write nothing.
+    resources: std::cell::RefCell<ResourceLines>,
     /// Last X11 target given keyboard focus. Re-issuing `SetInputFocus` for the same window only
     /// flushes the connection again, so identical focus requests are dropped.
     last_focus: std::cell::Cell<Option<X11Window>>,
@@ -261,6 +274,12 @@ fn intern_atoms<const N: usize>(
 }
 
 impl Props {
+    /// A duplicate of this connection's socket. Shutting it down ends the connection for every fd that
+    /// shares it, which releases the claims this connection holds.
+    pub fn socket(&self) -> std::io::Result<UnixStream> {
+        Ok(UnixStream::from(self.conn.stream().as_fd().try_clone_to_owned()?))
+    }
+
     pub fn connect(display: u32) -> Result<Self, Box<dyn Error>> {
         let (conn, _) = RustConnection::connect(Some(&format!(":{display}")))?;
         // Queue every atom request before reading any reply: one round trip for all names
@@ -355,7 +374,7 @@ impl Props {
             cm_selection,
             compositor_backdrop,
             device_scale,
-            dpi_written: std::cell::Cell::new(false),
+            resources: std::cell::RefCell::new(ResourceLines::default()),
             last_focus: std::cell::Cell::new(None),
             _compositor_owner: None,
             event_driven: std::cell::Cell::new(false),
@@ -669,10 +688,21 @@ impl Props {
         let _ = self.conn.flush();
     }
 
+    /// Root window size in X pixels as the connection setup reports it (no round trip). It is the size
+    /// XWayland had when this connection opened, which is what a startup log line needs.
+    fn root_px(&self) -> (u16, u16) {
+        let screen = &self.conn.setup().roots[0];
+        (screen.width_in_pixels, screen.height_in_pixels)
+    }
+
     /// Publishes the `XWayland` client scale as `_FLAMEWM_DEVICE_SCALE` (thousandths) on the root, so
     /// `FlameWM` X11 clients lay out in logical units and rasterise at `ui * device` (issue #501).
     /// Absent means 1.0. Fire and forget: a blocking `check()` could wait on `XWayland`.
-    fn publish_device_scale(&self, scale: Scale) -> Result<(), Box<dyn Error>> {
+    fn publish_device_scale(
+        &self,
+        scale: Scale,
+        xft: &[(&'static str, String)],
+    ) -> Result<(), Box<dyn Error>> {
         let root = self.conn.setup().roots[0].root;
         let factor = scale.get();
         let thousandths = (factor * 1000.0).round() as u32;
@@ -684,22 +714,33 @@ impl Props {
             AtomEnum::CARDINAL,
             &[thousandths],
         )?;
-        // Xlib and Xft clients read `Xft.dpi` from RESOURCE_MANAGER when they connect, so third-party
-        // apps get 96 x scale and their text matches the device-pixel window size. The settings
-        // daemon publishes the same value as XSETTINGS `Xft/DPI` for GTK (`flamewm-wm`). FlameWM's own
-        // text is opened by pixel size, so it does not apply the DPI a second time (issue #501). At 1.0
-        // a property FlameWM wrote is cleared; a user's own `xrdb` setting is left alone otherwise.
+        // Xlib and Xft clients read `Xft.dpi` and the `Xft.*` hinting keys from RESOURCE_MANAGER when they
+        // connect, so third-party apps get 96 x scale and the same hinting GTK gets from XSETTINGS. FlameWM's
+        // own text is opened by pixel size, so it does not apply the DPI a second time (issue #501). At 1.0
+        // a DPI FlameWM wrote is cleared; a user's own `xrdb` lines are left alone.
         let dpi = ((factor - 1.0).abs() > f64::EPSILON).then(|| (96.0 * factor).round() as u32);
-        if dpi.is_some() || self.dpi_written.get() {
-            self.publish_xft_dpi(root, dpi)?;
+        let previous = self.resources.borrow().clone();
+        if previous.dpi != dpi || previous.xft.as_slice() != xft {
+            let owned = self.publish_resource_lines(root, dpi, xft, &previous)?;
+            *self.resources.borrow_mut() = ResourceLines {
+                dpi,
+                xft: xft.to_vec(),
+                owned,
+            };
         }
         self.conn.flush()?;
         Ok(())
     }
 
-    /// Sets (`Some`) or removes (`None`) the `Xft.dpi` line of `RESOURCE_MANAGER` by merging into the
-    /// property: every other line, such as the user's `xrdb` entries, is written back unchanged.
-    fn publish_xft_dpi(&self, root: X11Window, dpi: Option<u32>) -> Result<(), Box<dyn Error>> {
+    /// Merges the DPI and the `Xft.*` lines into `RESOURCE_MANAGER` and returns the `Xft.*` keys it wrote.
+    /// Every other line, such as the user's `xrdb` entries, is written back unchanged.
+    fn publish_resource_lines(
+        &self,
+        root: X11Window,
+        dpi: Option<u32>,
+        xft: &[(&'static str, String)],
+        previous: &ResourceLines,
+    ) -> Result<Vec<&'static str>, Box<dyn Error>> {
         let current = self
             .property_reply(
                 root,
@@ -710,11 +751,14 @@ impl Props {
             .ok_or("cannot read RESOURCE_MANAGER")?;
         // Writing back a truncated read would drop the lines past the limit.
         if current.bytes_after != 0 {
-            return Err(
-                "RESOURCE_MANAGER exceeds the merge read limit; Xft.dpi not written".into(),
-            );
+            return Err("RESOURCE_MANAGER exceeds the merge read limit; not written".into());
         }
-        let merged = merge_xft_dpi(&current.value, dpi);
+        let existing = if dpi.is_some() || previous.dpi.is_some() {
+            merge_xft_dpi(&current.value, dpi)
+        } else {
+            current.value.to_vec()
+        };
+        let (merged, written) = merge_xft_lines(&existing, xft, &previous.owned);
         if merged.is_empty() {
             self.conn
                 .delete_property(root, u32::from(AtomEnum::RESOURCE_MANAGER))?;
@@ -727,8 +771,7 @@ impl Props {
                 &merged,
             )?;
         }
-        self.dpi_written.set(dpi.is_some());
-        Ok(())
+        Ok(written)
     }
 
     fn publish_backdrop(&self) -> Result<(), Box<dyn Error>> {
@@ -930,6 +973,19 @@ impl Props {
             })
             .collect()
     }
+
+    /// Corner radius of each override-redirect window, in one pipelined batch. A menu may publish its
+    /// radius after it maps, so this is read on every property change, not only at map time.
+    fn corner_radii(&self, windows: impl IntoIterator<Item = X11Window>) -> Vec<u32> {
+        let requests: Vec<_> = windows
+            .into_iter()
+            .map(|xid| (xid, self.corner_radius, AtomEnum::CARDINAL))
+            .collect();
+        self.read32_many(&requests)
+            .iter()
+            .map(|values| values.first().copied().unwrap_or(0))
+            .collect()
+    }
 }
 
 /// Per-map facts `manage_x11` reads for a managed window, gathered in a single round trip.
@@ -986,6 +1042,16 @@ fn strut_from_values(partial: &[u32], strut: &[u32]) -> Option<[i32; 4]> {
         edge(values[2]),
         edge(values[3]),
     ])
+}
+
+/// One line per material change (not per frame): the window's `Mode` next to the words the client published.
+/// No material writer reads `Mode`, so a maximized window's logged words are the client's own spec.
+fn log_material_change(id: WindowId, mode: crate::model::Mode, material: (u8, u8), reason: &str) {
+    flamewm_api::diag_eprintln!(
+        "flamewm-wayland: window-material id={id} mode={mode:?} opacity={} blur={} source=x11 reason={reason}",
+        material.0,
+        material.1
+    );
 }
 
 fn parse_window_material(values: &[u32]) -> (u8, u8) {
@@ -1081,36 +1147,47 @@ fn request_extent(asked: Option<u32>, current: i32) -> i32 {
         .unwrap_or(current)
 }
 
-/// The X pixel geometry of a managed X11 window: its model rect at `x_scale`. A fullscreen client
-/// keeps the size it asked for (`asked`, else its current size); the model rect only places it.
+/// The geometry of a managed X11 window, in logical units. Smithay's `X11Surface::geometry()` and
+/// `configure()` are logical (X pixels divided by the client scale; `configure` multiplies back on
+/// the way out), so the model rect is the value to send and XWayland gets `logical * scale`. A
+/// fullscreen client keeps the size it asked for (`asked`, already logical from its ConfigureRequest,
+/// else its current size); the model rect only places it. `window_stretch` fills the output.
 fn managed_x11_geometry(
     window: &X11Surface,
     managed: &crate::model::Managed,
     asked: (Option<u32>, Option<u32>),
-    x_scale: Scale,
 ) -> Rectangle<i32, Logical> {
-    let model_rect = Rectangle::<i32, Logical>::new(
-        Point::from((managed.rect.x, managed.rect.y)),
-        Size::from((managed.rect.w, managed.rect.h)),
+    let current = window.geometry();
+    managed_x11_target(
+        managed.rect,
+        managed.mode == crate::model::Mode::Fullscreen,
+        asked,
+        (current.size.w, current.size.h),
+    )
+}
+
+/// The pure choice behind [`managed_x11_geometry`]: the model rect, with the size a fullscreen
+/// client asked for (or kept) when it is fullscreen.
+fn managed_x11_target(
+    rect: Rect,
+    fullscreen: bool,
+    asked: (Option<u32>, Option<u32>),
+    current: (i32, i32),
+) -> Rectangle<i32, Logical> {
+    let target = Rectangle::<i32, Logical>::new(
+        Point::from((rect.x, rect.y)),
+        Size::from((rect.w, rect.h)),
     );
-    let target = logical_to_x11(model_rect, x_scale);
-    // A fullscreen client keeps the mode it asked for (a game at 800x600, already in X
-    // pixels): the output rect still places it, and `window_stretch` fills the output.
-    let size = if managed.mode == crate::model::Mode::Fullscreen {
-        let current = window.geometry();
-        let fullscreen = (
-            request_extent(asked.0, current.size.w),
-            request_extent(asked.1, current.size.h),
+    if fullscreen {
+        let size = (
+            request_extent(asked.0, current.0),
+            request_extent(asked.1, current.1),
         );
-        if fullscreen.0 > 0 && fullscreen.1 > 0 {
-            fullscreen
-        } else {
-            (target.size.w, target.size.h)
+        if size.0 > 0 && size.1 > 0 {
+            return Rectangle::<i32, Logical>::new(target.loc, Size::from(size));
         }
-    } else {
-        (target.size.w, target.size.h)
-    };
-    Rectangle::<i32, Logical>::new(target.loc, Size::from(size))
+    }
+    target
 }
 
 /// Whether a configure request repeats the rect the WM last sent for this XID. `geometry()` is the
@@ -1176,8 +1253,9 @@ pub struct Unmanaged {
     /// `(client probe, output rect)` of the last fullscreen evaluation that read X properties. A
     /// placed window whose probe and output are unchanged skips the property round trip.
     pub placement_key: Option<(Rect, Rect)>,
-    /// `XWayland` client scale the X geometry is in (`State::xwayland_scale`). X native pixels are
-    /// `logical * x_scale` for origin and size, so the logical rect converts through `flamewm_space`.
+    /// `XWayland` client scale in effect at the last sync (`State::xwayland_scale`). Only the dock
+    /// band uses it: that rect comes from a raw X property in native pixels. The window geometry is
+    /// already logical.
     pub x_scale: Scale,
 }
 
@@ -1196,29 +1274,10 @@ fn x11_to_logical(rect: Rectangle<i32, Logical>, scale: Scale) -> Rectangle<i32,
     )
 }
 
-/// Native X pixels of a logical rect at `scale`: the inverse of [`x11_to_logical`]. Managed
-/// configures send their rect through this, since `XWayland` places X windows at
-/// `logical * scale`. The result is an X-space rect, carried in smithay's `Logical` type.
-pub(crate) fn logical_to_x11(
-    rect: Rectangle<i32, Logical>,
-    scale: Scale,
-) -> Rectangle<i32, Logical> {
-    let native = scale.rect_to_x11(PxRect::new(
-        rect.loc.x,
-        rect.loc.y,
-        rect.size.w,
-        rect.size.h,
-    ));
-    Rectangle::new(
-        (native.x.value, native.y.value).into(),
-        (native.w.value, native.h.value).into(),
-    )
-}
-
-/// An X window's client rect in logical root coordinates. Fullscreen and placement decisions compare
-/// it with logical output rects, so the native X geometry converts before any comparison.
-fn x11_logical_probe(window: &X11Surface, x_scale: Scale) -> Rect {
-    let geometry = x11_to_logical(window.geometry(), x_scale);
+/// An X window's client rect in logical root coordinates. `geometry()` is already logical (Smithay
+/// divides XWayland's native pixels by the client scale), so this only changes the type.
+fn x11_logical_probe(window: &X11Surface) -> Rect {
+    let geometry = window.geometry();
     Rect::new(
         geometry.loc.x,
         geometry.loc.y,
@@ -1233,6 +1292,44 @@ mod x11_scale_tests {
 
     fn at(factor: f64) -> Scale {
         Scale::new(factor).expect("test factor is valid")
+    }
+
+    /// Native X pixels of a logical rect at `scale`, the inverse of `x11_to_logical`. The WM no
+    /// longer converts managed geometry this way (Smithay does), so only these tests need it.
+    fn logical_to_x11(rect: Rectangle<i32, Logical>, scale: Scale) -> Rectangle<i32, Logical> {
+        let native = scale.rect_to_x11(PxRect::new(
+            rect.loc.x,
+            rect.loc.y,
+            rect.size.w,
+            rect.size.h,
+        ));
+        Rectangle::new(
+            (native.x.value, native.y.value).into(),
+            (native.w.value, native.h.value).into(),
+        )
+    }
+
+    #[test]
+    fn managed_target_is_the_model_rect_in_logical_units() {
+        // A tiled window at 125%: the target is the model rect itself, never multiplied by the scale.
+        let rect = Rect::new(100, 48, 1536, 864);
+        let target = managed_x11_target(rect, false, (Some(4000), Some(3000)), (1536, 864));
+        assert_eq!(target, Rectangle::new((100, 48).into(), (1536, 864).into()));
+        assert_eq!(
+            logical_to_x11(target, at(1.25)),
+            Rectangle::new((125, 60).into(), (1920, 1080).into()),
+        );
+    }
+
+    #[test]
+    fn fullscreen_keeps_the_logical_size_it_asked_for() {
+        // A 1920x1080 game at 125% asks for logical 1536x864, which Smithay already divided.
+        let rect = Rect::new(0, 0, 1536, 864);
+        let kept = managed_x11_target(rect, true, (Some(1536), Some(864)), (1200, 700));
+        assert_eq!(kept, Rectangle::new((0, 0).into(), (1536, 864).into()));
+        // No request and no usable size: the model rect stands.
+        let model = managed_x11_target(rect, true, (None, None), (0, 0));
+        assert_eq!(model, Rectangle::new((0, 0).into(), (1536, 864).into()));
     }
 
     #[test]
@@ -1289,25 +1386,24 @@ fn placement_reread_needed(
 
 impl Unmanaged {
     /// Where this entry is drawn and hit-tested, logical root coordinates: the placed output rect
-    /// for a fullscreen override-redirect window, else the X geometry converted from native pixels.
-    /// The X origin was read raw before, so a Dock at native y=1025 drew at logical y=1025 and fell
-    /// off a 125% output (the taskbar was missing).
+    /// for a fullscreen override-redirect window, else the window's geometry. Smithay already
+    /// converted XWayland's native pixels to logical, so no client-scale division happens here.
     #[must_use]
     pub fn placed_geometry(&self) -> Rectangle<i32, Logical> {
         match self.placed {
             Some(rect) => Rectangle::new((rect.x, rect.y).into(), (rect.w, rect.h).into()),
-            None => x11_to_logical(self.surface.geometry(), self.x_scale),
+            None => self.surface.geometry(),
         }
     }
 
     /// Per-axis stretch from the client's own size to the placed rect; `None` when not placed or
-    /// when the client already fills it. Both sides are logical: the X size is native pixels, so it
-    /// converts first (a 1920x1080 game at 125% fills a 1536x864 output with no stretch).
-    /// Applied once: render and pointer inverse share it.
+    /// when the client already fills it. Both sides are logical (a 1920x1080 game at 125% reads as
+    /// 1536x864 and fills a 1536x864 output with no stretch). Applied once: render and pointer
+    /// inverse share it.
     #[must_use]
     pub fn placed_stretch(&self) -> Option<(f64, f64)> {
         let rect = self.placed?;
-        let geometry = x11_to_logical(self.surface.geometry(), self.x_scale);
+        let geometry = self.surface.geometry();
         crate::fullscreen_stretch::stretch((geometry.size.w, geometry.size.h), (rect.w, rect.h))
     }
 
@@ -1317,7 +1413,7 @@ impl Unmanaged {
     pub fn visible_rect(&self) -> Rectangle<i32, Logical> {
         let geometry = self.placed_geometry();
         match self.dock_band {
-            // The band is in window (native X) pixels like the geometry, so it converts the same way.
+            // The band is read from the client's X property in native pixels, so it converts here.
             Some([x, y, w, h]) if self.kind == Kind::Dock => {
                 let band = x11_to_logical(
                     Rectangle::new(
@@ -1402,6 +1498,123 @@ pub(crate) fn xwayland_failure_decision(attempts: u32, reported: bool) -> Xwayla
     }
 }
 
+/// How long the X11 WM setup may take before X11 is reported unavailable. A slow start has been measured at
+/// 27 s on a thrashing machine (see `CONTENT_DEADLINE_MS` in `main.rs`), so the bound clears that with margin.
+const X11_SETUP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// What the off-loop X11 setup hands back to the compositor loop.
+struct X11SetupOutput {
+    wm: PreparedX11Wm,
+    /// `None` when the property connection failed; the session then runs without Dock properties.
+    props: Option<Props>,
+    /// Diagnostic lines, printed on the loop in the order the inline setup printed them.
+    diagnostics: Vec<String>,
+}
+
+// The helper thread sends this back to the loop, so it must be `Send`. A compile error here means a field broke the bound.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<X11SetupOutput>();
+};
+
+/// Every socket the off-loop setup has open. The loop keeps duplicates, so a give-up can shut them down even
+/// while the helper thread is blocked in a reply wait: that ends the connections, and the X server then drops
+/// the `WM_S0` and `_NET_WM_CM_S0` claims those connections hold.
+#[derive(Default)]
+struct SetupSockets {
+    streams: Vec<UnixStream>,
+    /// Set by the loop when it gives up. A helper that opens a socket after this bails out instead of claiming.
+    abandoned: bool,
+}
+
+fn lock_sockets(sockets: &Mutex<SetupSockets>) -> MutexGuard<'_, SetupSockets> {
+    sockets.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keeps `stream` for a later cut. Fails once the loop gave up, so the helper stops before it claims anything.
+fn hold_socket(sockets: &Mutex<SetupSockets>, stream: UnixStream) -> Result<(), String> {
+    let mut held = lock_sockets(sockets);
+    if held.abandoned {
+        return Err("X11 setup was abandoned by the compositor loop".to_owned());
+    }
+    held.streams.push(stream);
+    Ok(())
+}
+
+/// Drops the loop's duplicates after the setup settled. The connections then close with their owners.
+fn release_sockets(sockets: &Mutex<SetupSockets>) {
+    lock_sockets(sockets).streams.clear();
+}
+
+/// The loop gives up: shuts every held socket down, which unblocks the helper and releases its claims.
+fn give_up_sockets(sockets: &Mutex<SetupSockets>) {
+    let mut held = lock_sockets(sockets);
+    held.abandoned = true;
+    for stream in &held.streams {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    held.streams.clear();
+}
+
+/// Debug delay before the X11 setup, read from `FLAMEWM_XWAYLAND_SETUP_DELAY_MS`. It exercises the loop-side
+/// deadline without a slow machine. Release builds ignore it.
+fn x11_setup_debug_delay() -> Option<Duration> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("FLAMEWM_XWAYLAND_SETUP_DELAY_MS")
+        .ok()?
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_millis)
+}
+
+/// The blocking X11 setup, run on a helper thread: the WM handshake, then the property connection.
+///
+/// The property socket is registered in `sockets` before its first claim, so a give-up on the loop reaches it.
+fn run_x11_setup(
+    x11_socket: UnixStream,
+    display: u32,
+    sockets: &Mutex<SetupSockets>,
+) -> Result<X11SetupOutput, String> {
+    if let Some(delay) = x11_setup_debug_delay() {
+        std::thread::sleep(delay);
+    }
+    let wm = X11Wm::prepare(x11_socket).map_err(|error| error.to_string())?;
+    let mut diagnostics = Vec::new();
+    let props = match Props::connect(display) {
+        Ok(mut props) => {
+            let property_socket = props
+                .socket()
+                .map_err(|error| format!("X11 property socket could not be duplicated: {error}"))?;
+            hold_socket(sockets, property_socket)?;
+            match props.claim_compositor() {
+                Ok(claim) => {
+                    diagnostics.push(format!("flamewm-wayland: {}", compositor_claim_message(claim)));
+                }
+                Err(error) => diagnostics.push(format!(
+                    "flamewm-wayland: XWayland compositor selection unavailable: {error}"
+                )),
+            }
+            if let Err(error) = props.publish_backdrop() {
+                diagnostics.push(format!("flamewm-wayland: cannot publish compositor backdrop: {error}"));
+            }
+            Some(props)
+        }
+        Err(error) => {
+            diagnostics.push(format!(
+                "flamewm-wayland: X11 property connection failed: {error}; docks unavailable"
+            ));
+            None
+        }
+    };
+    Ok(X11SetupOutput {
+        wm,
+        props,
+        diagnostics,
+    })
+}
+
 /// Spawns `XWayland` and returns the source to insert into the loop. `Ready` starts the WM.
 pub fn spawn_xwayland(
     dh: &smithay::reexports::wayland_server::DisplayHandle,
@@ -1416,7 +1629,6 @@ pub fn spawn_xwayland(
         std::process::Stdio::inherit(),
         |_| (),
     )?;
-    let wm_handle = handle.clone();
     let wm_client = client.clone();
     handle.insert_source(xwayland, move |event, (), state| {
         let _span = crate::profile::xwayland();
@@ -1434,10 +1646,7 @@ pub fn spawn_xwayland(
                 for pid in flamewm_integrations_linux::realtime::child_pids_named("Xwayland") {
                     flamewm_integrations_linux::realtime::boost_process_threads(pid);
                 }
-                match X11Wm::start_wm(wm_handle.clone(), x11_socket, wm_client.clone()) {
-                    Ok(wm) => state.xwayland_ready(wm, display_number),
-                    Err(error) => state.xwayland_unavailable(error),
-                }
+                state.start_x11_setup(x11_socket, display_number, wm_client.clone());
             }
             XWaylandEvent::Error => state.xwayland_unavailable("XWayland exited before ready"),
         }
@@ -1474,6 +1683,120 @@ thread_local! {
 }
 
 impl State {
+    /// Runs the X11 WM setup on a helper thread so the compositor loop keeps dispatching Wayland. XWayland
+    /// answers the setup's X replies only while that dispatch runs, so a blocking setup on the loop stalls it.
+    ///
+    /// The loop side has a deadline. The first of {result, deadline} settles the start; a late result is dropped.
+    /// On the deadline the loop shuts down every socket the helper holds, so a hung helper unblocks and the
+    /// `WM_S0` and `_NET_WM_CM_S0` claims go with its connections. Only the helper's own stack can keep a
+    /// blocked call alive, and that call then fails on the dead socket.
+    fn start_x11_setup(&mut self, x11_socket: UnixStream, display: u32, client: Client) {
+        let started = Instant::now();
+        let settled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (sender, receiver) = channel::channel::<Result<X11SetupOutput, String>>();
+        // The loop's duplicate of the WM socket: the cut for a give-up while `prepare` is blocked.
+        let wm_cut = match x11_socket.try_clone() {
+            Ok(cut) => cut,
+            Err(error) => {
+                self.xwayland_unavailable(format!("X11 setup socket could not be duplicated: {error}"));
+                return;
+            }
+        };
+        let sockets = Arc::new(Mutex::new(SetupSockets {
+            streams: vec![wm_cut],
+            abandoned: false,
+        }));
+
+        let helper_sockets = Arc::clone(&sockets);
+        let spawned = std::thread::Builder::new()
+            .name("flamewm-xwayland-setup".to_owned())
+            .spawn(move || {
+                // A send error means the loop already settled the start; the setup is then dropped here.
+                let _ = sender.send(run_x11_setup(x11_socket, display, &helper_sockets));
+            });
+        if let Err(error) = spawned {
+            release_sockets(&sockets);
+            self.xwayland_unavailable(format!("X11 setup thread could not start: {error}"));
+            return;
+        }
+
+        let result_settled = std::rc::Rc::clone(&settled);
+        let result_sockets = Arc::clone(&sockets);
+        let registered = self.loop_handle.insert_source(receiver, move |event, (), state| match event {
+            channel::Event::Msg(result) => {
+                // A settled setup has nothing left to cut, so the duplicates go whether or not the result is used.
+                release_sockets(&result_sockets);
+                if !result_settled.replace(true) {
+                    state.finish_x11_setup(result, display, client.clone(), started);
+                }
+            }
+            channel::Event::Closed => {
+                release_sockets(&result_sockets);
+                if !result_settled.replace(true) {
+                    state.xwayland_unavailable("X11 setup thread exited without a result");
+                }
+            }
+        });
+        if registered.is_err() {
+            settled.set(true);
+            give_up_sockets(&sockets);
+            self.xwayland_unavailable("X11 setup result channel could not be registered");
+            return;
+        }
+
+        let deadline_settled = std::rc::Rc::clone(&settled);
+        let deadline_sockets = Arc::clone(&sockets);
+        let deadline = self
+            .loop_handle
+            .insert_source(Timer::from_duration(X11_SETUP_DEADLINE), move |_, (), state| {
+                if !deadline_settled.replace(true) {
+                    give_up_sockets(&deadline_sockets);
+                    state.xwayland_unavailable(format!(
+                        "X11 setup did not finish within {} s",
+                        X11_SETUP_DEADLINE.as_secs()
+                    ));
+                }
+                TimeoutAction::Drop
+            });
+        if deadline.is_err() {
+            settled.set(true);
+            give_up_sockets(&sockets);
+            self.xwayland_unavailable("X11 setup deadline could not be registered");
+        }
+    }
+
+    /// Attaches the off-loop setup result and finishes the start on the loop thread.
+    fn finish_x11_setup(
+        &mut self,
+        result: Result<X11SetupOutput, String>,
+        display: u32,
+        client: Client,
+        started: Instant,
+    ) {
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => {
+                self.xwayland_unavailable(error);
+                return;
+            }
+        };
+        for line in &output.diagnostics {
+            flamewm_api::diag_eprintln!("{line}");
+        }
+        match X11Wm::attach(output.wm, self.loop_handle.clone(), client) {
+            Ok(wm) => {
+                // Same clock as the startup stage lines (`t=`), so the checker can take spawn-to-ready deltas.
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: X11 WM setup took {} ms off-loop; XWayland ready at t={}ms",
+                    started.elapsed().as_millis(),
+                    crate::startup_diag::elapsed_ms()
+                );
+                self.xwayland_ready(wm, display, output.props);
+            }
+            Err(error) => self.xwayland_unavailable(error),
+        }
+    }
+
     /// X11 is optional: one failure record, an explicit autostart skip, and a session that keeps
     /// serving Wayland clients. Autostart lives in `xwayland_ready`, which can never run after this,
     /// and the content deadline watches `desktop_pending` (`xwm` absent + autostart present), so
@@ -1517,12 +1840,7 @@ impl State {
     /// it re-sends the old size, so a client that sizes itself (qmmp's grip calls `resize()`) bounces
     /// on every motion. Position stays with the model. Returns `false` when the request does not
     /// apply, and then the caller answers with the model geometry, as before.
-    fn grant_x11_size_request(
-        &mut self,
-        id: WindowId,
-        asked: (Option<u32>, Option<u32>),
-        scale: Scale,
-    ) -> bool {
+    fn grant_x11_size_request(&mut self, id: WindowId, asked: (Option<u32>, Option<u32>)) -> bool {
         let Some(managed) = self.model.get(id).cloned() else {
             return false;
         };
@@ -1533,17 +1851,12 @@ impl State {
         if managed.mode != crate::model::Mode::Normal || grabbed || asked == (None, None) {
             return false;
         }
-        let model_rect = Rectangle::<i32, Logical>::new(
-            Point::from((managed.rect.x, managed.rect.y)),
-            Size::from((managed.rect.w, managed.rect.h)),
-        );
-        let native = logical_to_x11(model_rect, scale).size;
-        let to_logical = |px: i32| (f64::from(px) / scale.get()).round() as i32;
+        // `asked` comes from a ConfigureRequest, which Smithay already divided by the client scale.
         let asked_rect = Rect::new(
             managed.rect.x,
             managed.rect.y,
-            to_logical(request_extent(asked.0, native.w)),
-            to_logical(request_extent(asked.1, native.h)),
+            request_extent(asked.0, managed.rect.w),
+            request_extent(asked.1, managed.rect.h),
         );
         // Bottom-right anchors the origin: the grant moves the far edges only.
         let granted = self.limit_resize(
@@ -1885,50 +2198,70 @@ impl State {
                 // A managed window's model rect is logical, so its X pixel rect moves with the scale.
                 // Re-send it now: a client that never asks again would keep its old-scale size.
                 // KWin does the same on a scale change (x11window.cpp:3062).
-                self.reconfigure_managed_x11(scale);
+                self.reconfigure_managed_x11();
+                // Startup evidence for blurry XWayland output: the client scale applied and the root XWayland
+                // reported. At a 1.25 scale on two outputs the device-pixel root is the sum of the physical
+                // widths; a root equal to the sum of logical widths means XWayland sizes from logical geometry.
+                let root = self.props.as_ref().map(Props::root_px);
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: xwayland client scale={:.3} root_px={}",
+                    scale.get(),
+                    root.map_or_else(|| "unknown".to_owned(), |(w, h)| format!("{w}x{h}"))
+                );
             }
         }
+        // The XSETTINGS table and the matching `Xft.*` lines follow the settings and the device scale.
+        let xft = crate::xwayland_xsettings::xft_lines(self.xsettings.input());
         if let Some(props) = self.props.as_ref()
-            && let Err(error) = props.publish_device_scale(scale)
+            && let Err(error) = props.publish_device_scale(scale, &xft)
         {
             flamewm_api::diag_eprintln!("flamewm-wayland: cannot publish device scale: {error}");
         }
+        crate::xwayland_xsettings::publish(self.xwm.as_mut(), &mut self.xsettings, scale.get());
     }
 
-    /// Re-sends the geometry of every managed X11 window at `x_scale`, as `configure_request` would.
-    fn reconfigure_managed_x11(&self, x_scale: Scale) {
+    /// Re-sends the geometry of every managed X11 window after the client scale changed. The cached
+    /// rect is logical and the scale does not change it, so this sends unconditionally: the X pixel
+    /// size of every window changes with the scale.
+    fn reconfigure_managed_x11(&self) {
         for (id, window) in &self.x11 {
             let Some(managed) = self.model.get(*id) else {
                 continue;
             };
-            let geometry = managed_x11_geometry(window, managed, (None, None), x_scale);
-            self.configure_x11(window, geometry);
+            let geometry = managed_x11_geometry(window, managed, (None, None));
+            self.send_x11_configure(window, geometry);
         }
     }
 
     /// Sends `geometry` to a managed X11 window unless it repeats the rect `FlameWM` last sent.
     fn configure_x11(&self, window: &X11Surface, geometry: Rectangle<i32, Logical>) {
         // A client repeating a request for the geometry it already has would only reissue
-        // `ConfigureWindow`. FlameWM caches the rect it sent; `geometry()` is the zero-origin
-        // buffer bbox minus frame extents and cannot detect a moved window.
-        let xid = window.window_id();
+        // `ConfigureWindow`. FlameWM caches the rect it sent, because `geometry()` does not
+        // report a moved window's position reliably enough to compare against.
         let applied = self
             .props
             .as_ref()
-            .and_then(|props| props.applied_configure(xid));
+            .and_then(|props| props.applied_configure(window.window_id()));
         if configure_is_noop(applied, geometry) {
             return;
         }
+        self.send_x11_configure(window, geometry);
+    }
+
+    /// Sends a logical `geometry` to an X11 window and records it. Smithay scales it to X pixels by
+    /// the client scale, so this never multiplies by the scale itself.
+    fn send_x11_configure(&self, window: &X11Surface, geometry: Rectangle<i32, Logical>) {
         if window.configure(geometry).is_ok() {
             CONFIGURE_WINDOW.hit();
             if let Some(props) = self.props.as_ref() {
-                props.note_configure(xid, geometry);
+                props.note_configure(window.window_id(), geometry);
             }
         }
     }
 
     /// `XWayland` is serving: keep the WM and the properties connection, then start the session clients.
-    pub fn xwayland_ready(&mut self, wm: X11Wm, display: u32) {
+    /// Both came from the off-loop setup, which already claimed the compositor selection and published the backdrop.
+    pub fn xwayland_ready(&mut self, wm: X11Wm, display: u32, props: Option<Props>) {
         // Apply the saved output scale before any client spawns below (issue #501): the settings poll
         // runs after this callback, so clients would otherwise start at 1.0 and stay blurry.
         if let Some(saved) = crate::control::saved_primary_scale_percent(
@@ -1938,33 +2271,7 @@ impl State {
         {
             self.apply_output_percent(saved);
         }
-        self.props = match Props::connect(display) {
-            Ok(mut props) => {
-                match props.claim_compositor() {
-                    Ok(claim) => {
-                        flamewm_api::diag_eprintln!(
-                            "flamewm-wayland: {}",
-                            compositor_claim_message(claim)
-                        );
-                    }
-                    Err(error) => flamewm_api::diag_eprintln!(
-                        "flamewm-wayland: XWayland compositor selection unavailable: {error}"
-                    ),
-                }
-                if let Err(error) = props.publish_backdrop() {
-                    flamewm_api::diag_eprintln!(
-                        "flamewm-wayland: cannot publish compositor backdrop: {error}"
-                    );
-                }
-                Some(props)
-            }
-            Err(error) => {
-                flamewm_api::diag_eprintln!(
-                    "flamewm-wayland: X11 property connection failed: {error}; docks unavailable"
-                );
-                None
-            }
-        };
+        self.props = props;
         self.sync_xwayland_client_scale();
         if let Some(props) = self.props.as_ref() {
             match props.strut_event_source() {
@@ -2029,11 +2336,12 @@ impl State {
         // The previous connection is closed; its retired manager is no longer reachable from a live client.
         self.retired_xwm = None;
         self.xwm = Some(wm);
-        crate::xwayland_xsettings::publish(
-            self.xwm.as_mut(),
-            self.cursors.theme_name(),
-            self.cursors.size(),
-        );
+        // A new server has no XSETTINGS yet: publish the table with the cursor the compositor draws with.
+        self.xsettings
+            .set_cursor(self.cursors.theme_name(), self.cursors.size());
+        self.xsettings.forget_sent();
+        let scale = self.xwayland_scale().get();
+        crate::xwayland_xsettings::publish(self.xwm.as_mut(), &mut self.xsettings, scale);
         self.display_number = Some(display);
         flamewm_api::diag_eprintln!("flamewm-wayland: XWayland ready on DISPLAY=:{display}");
         // A restarted XWayland server must not leave the old component owner
@@ -2100,7 +2408,7 @@ impl State {
         evidence: (bool, bool),
     ) -> (Option<Rect>, fullscreen::Edge) {
         let xid = window.window_id();
-        let probe = x11_logical_probe(window, self.xwayland_scale());
+        let probe = x11_logical_probe(window);
         let (explicit, menu_like) = evidence;
         let transient = window.is_transient_for().is_some();
         let (previous, last_size) = self
@@ -2213,7 +2521,7 @@ impl State {
         else {
             return;
         };
-        let probe = x11_logical_probe(window, self.xwayland_scale());
+        let probe = x11_logical_probe(window);
         let placed = self.unmanaged[index].placed;
         let output = self.output_rect_for_rect(probe);
         if !state_event {
@@ -2249,11 +2557,10 @@ impl State {
         let workspace = self.model.current_workspace();
         // Same policy as a Wayland toplevel: cascade inside the work area of the pointer's output.
         let area = self.work_area_on(&self.output_name_under_pointer());
-        // The model rect is logical: an X client's native size converts before it becomes one.
-        let native = window.geometry();
-        let (w, h) = if native.size.w > 0 && native.size.h > 0 {
-            let logical = x11_to_logical(native, self.xwayland_scale());
-            (logical.size.w, logical.size.h)
+        // The model rect is logical, and so is the window geometry Smithay reports.
+        let geometry = window.geometry();
+        let (w, h) = if geometry.size.w > 0 && geometry.size.h > 0 {
+            (geometry.size.w, geometry.size.h)
         } else {
             let fallback = self.model.cascade_rect(workspace, area);
             (fallback.w, fallback.h)
@@ -2305,6 +2612,7 @@ impl State {
             && managed.material != properties.material
         {
             managed.material = properties.material;
+            log_material_change(id, managed.mode, managed.material, "manage");
             self.bump_stamp_generation();
         }
         if let Some(Err(error)) = watch_result {
@@ -2493,34 +2801,56 @@ impl State {
 
     fn refresh_dock_strut_ids(&mut self, docks: impl IntoIterator<Item = X11Window>) {
         // Property events also name managed windows (material, strut atoms); only a tracked Dock
-        // has reservations to read, so the other ids are dropped before any X request. Each id is
-        // resolved to its list index once; the update pass writes through that index instead of
-        // scanning the whole unmanaged list again per dock.
-        let tracked: Vec<(usize, X11Window)> = docks
+        // (strut, band, radius) or a watched override-redirect surface (its radius, which a menu may
+        // publish after it maps) has anything to read, so the other ids are dropped before any X
+        // request. Each id is resolved to its list index once; the update pass writes through that
+        // index instead of scanning the whole unmanaged list again per window.
+        let tracked: Vec<(usize, X11Window, Kind)> = docks
             .into_iter()
             .filter_map(|xid| {
                 self.unmanaged
                     .iter()
-                    .position(|entry| entry.kind == Kind::Dock && entry.surface.window_id() == xid)
-                    .map(|index| (index, xid))
+                    .position(|entry| {
+                        matches!(entry.kind, Kind::Dock | Kind::Other)
+                            && entry.surface.window_id() == xid
+                    })
+                    .map(|index| (index, xid, self.unmanaged[index].kind))
             })
             .collect();
-        // Property notifications from managed windows and non-Dock surfaces need no request at all.
+        // Property notifications from managed windows and desktop surfaces need no request at all.
         if tracked.is_empty() {
             return;
         }
         let Some(props) = self.props.as_ref() else {
             return;
         };
-        // One pipelined batch for every dock: four requests each, one round trip in total.
-        let updates = props.dock_properties(tracked.iter().map(|(_, xid)| *xid));
+        let (dock_ids, menu_ids): (Vec<_>, Vec<_>) = tracked
+            .into_iter()
+            .partition(|(_, _, kind)| *kind == Kind::Dock);
+        // One pipelined batch per kind: four requests per dock, one request per menu, one round trip each.
+        let dock_updates = if dock_ids.is_empty() {
+            Vec::new()
+        } else {
+            props.dock_properties(dock_ids.iter().map(|(_, xid, _)| *xid))
+        };
+        let menu_radii = if menu_ids.is_empty() {
+            Vec::new()
+        } else {
+            props.corner_radii(menu_ids.iter().map(|(_, xid, _)| *xid))
+        };
         let mut changed = false;
         let mut repaint = false;
-        for ((index, _), (strut, corner_radius, dock_band)) in tracked.into_iter().zip(updates) {
+        for ((index, _, _), (strut, corner_radius, dock_band)) in
+            dock_ids.into_iter().zip(dock_updates)
+        {
             let entry = &mut self.unmanaged[index];
             changed |= replace_strut(&mut entry.strut, strut);
             repaint |= std::mem::replace(&mut entry.corner_radius, corner_radius) != corner_radius;
             repaint |= std::mem::replace(&mut entry.dock_band, dock_band) != dock_band;
+        }
+        for ((index, _, _), corner_radius) in menu_ids.into_iter().zip(menu_radii) {
+            let entry = &mut self.unmanaged[index];
+            repaint |= std::mem::replace(&mut entry.corner_radius, corner_radius) != corner_radius;
         }
         if changed {
             self.reflow_if_work_area_changed();
@@ -2556,7 +2886,11 @@ impl State {
         for ((id, _), values) in updates.into_iter().zip(props.read32_many(&requests)) {
             let material = parse_window_material(&values);
             if let Some(managed) = self.model.get_mut(id) {
-                changed |= std::mem::replace(&mut managed.material, material) != material;
+                let previous = std::mem::replace(&mut managed.material, material);
+                if previous != material {
+                    changed = true;
+                    log_material_change(id, managed.mode, material, "property");
+                }
             }
         }
         if changed {
@@ -2821,9 +3155,47 @@ fn is_xft_dpi_line(line: &[u8]) -> bool {
         .is_some_and(|key| key.trim_ascii() == b"Xft.dpi")
 }
 
+/// Merges the `Xft.*` lines in `wanted` into `existing` and returns the bytes and the keys written.
+/// A key in `owned` (FlameWM wrote it last time) is replaced. A key with no line is written. A line
+/// the user wrote for a key FlameWM does not own is kept as it is, and that key is not written.
+fn merge_xft_lines(
+    existing: &[u8],
+    wanted: &[(&'static str, String)],
+    owned: &[&'static str],
+) -> (Vec<u8>, Vec<&'static str>) {
+    let mut merged = Vec::with_capacity(existing.len() + 64);
+    let mut kept_user: Vec<&'static str> = Vec::new();
+    for line in existing.split_inclusive(|&byte| byte == b'\n') {
+        let key = line
+            .split(|&byte| byte == b':')
+            .next()
+            .map(|key| key.trim_ascii());
+        match wanted.iter().find(|(name, _)| key == Some(name.as_bytes())) {
+            Some((name, _)) if owned.contains(name) => {}
+            Some((name, _)) => {
+                kept_user.push(*name);
+                merged.extend_from_slice(line);
+            }
+            None => merged.extend_from_slice(line),
+        }
+    }
+    if !merged.is_empty() && !merged.ends_with(b"\n") {
+        merged.push(b'\n');
+    }
+    let mut written = Vec::new();
+    for (name, value) in wanted {
+        if kept_user.contains(name) {
+            continue;
+        }
+        merged.extend_from_slice(format!("{name}:\t{value}\n").as_bytes());
+        written.push(*name);
+    }
+    (merged, written)
+}
+
 #[cfg(test)]
 mod resource_manager_tests {
-    use super::merge_xft_dpi;
+    use super::{merge_xft_dpi, merge_xft_lines};
 
     #[test]
     fn setting_dpi_keeps_other_lines_and_replaces_only_xft_dpi() {
@@ -2850,6 +3222,46 @@ mod resource_manager_tests {
     #[test]
     fn absent_property_gets_only_the_dpi_line() {
         assert_eq!(merge_xft_dpi(b"", Some(192)), b"Xft.dpi:\t192\n".to_vec());
+    }
+
+    #[test]
+    fn fresh_property_gets_every_wanted_xft_line() {
+        let wanted = [
+            ("Xft.antialias", "1".to_owned()),
+            ("Xft.rgba", "rgb".to_owned()),
+        ];
+        assert_eq!(
+            merge_xft_lines(b"", &wanted, &[]),
+            (
+                b"Xft.antialias:\t1\nXft.rgba:\trgb\n".to_vec(),
+                vec!["Xft.antialias", "Xft.rgba"]
+            )
+        );
+    }
+
+    #[test]
+    fn users_own_xft_line_is_kept_and_its_key_is_not_written() {
+        let wanted = [("Xft.antialias", "1".to_owned())];
+        assert_eq!(
+            merge_xft_lines(b"Xft.antialias: 0\nXterm*faceSize: 12", &wanted, &[]),
+            (b"Xft.antialias: 0\nXterm*faceSize: 12\n".to_vec(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn flamewm_owned_xft_line_is_replaced_in_place() {
+        let wanted = [("Xft.antialias", "0".to_owned())];
+        assert_eq!(
+            merge_xft_lines(
+                b"Xcursor.size:\t24\nXft.antialias:\t1\n",
+                &wanted,
+                &["Xft.antialias"]
+            ),
+            (
+                b"Xcursor.size:\t24\nXft.antialias:\t0\n".to_vec(),
+                vec!["Xft.antialias"]
+            )
+        );
     }
 }
 
@@ -3036,6 +3448,15 @@ impl XwmHandler for State {
     fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         match property {
             WmWindowProperty::MotifHints => self.sync_x11_decoration(&window),
+            // smithay has already re-read `_NET_WM_NAME`/`WM_NAME` into the surface before this call. Titles were
+            // read only at manage time before, so a `cd` or a tab switch never reached the titlebar or taskbar.
+            WmWindowProperty::Title => {
+                if let Some(id) = self.x11_id(&window) {
+                    let title = title_from_values(&[window.title().into_bytes()])
+                        .unwrap_or_default();
+                    self.store_window_title(id, title);
+                }
+            }
             // A changed WM_NORMAL_HINTS can move the minimum. The model must hear it, or a snapped tile
             // could shrink below what the client can draw. Unmanaged windows have no model entry.
             WmWindowProperty::NormalHints => {
@@ -3065,17 +3486,16 @@ impl XwmHandler for State {
         h: Option<u32>,
         _reorder: Option<Reorder>,
     ) {
-        // Managed windows keep the model geometry, sent as X pixels (`logical * x_scale`).
-        // Unmanaged windows get what they asked for, already native.
-        let x_scale = self.xwayland_scale();
+        // Managed windows keep the model geometry. Unmanaged windows get what they asked for. Both
+        // are logical: Smithay divided the request by the client scale before it got here.
         if let Some(id) = self.x11_id(&window)
-            && self.grant_x11_size_request(id, (w, h), x_scale)
+            && self.grant_x11_size_request(id, (w, h))
         {
             return;
         }
         let geometry = if let Some(managed) = self.x11_id(&window).and_then(|id| self.model.get(id))
         {
-            managed_x11_geometry(&window, managed, (w, h), x_scale)
+            managed_x11_geometry(&window, managed, (w, h))
         } else {
             let current = window.geometry();
             Rectangle::<i32, Logical>::new(
@@ -3250,6 +3670,8 @@ impl XwmHandler for State {
                 .insert_idle(move |state| state.withdraw_while_locked(selection));
             return;
         }
+        // Read the owner's targets and keep them, so the text outlives the X11 client that copied it.
+        self.read_x11_selection(selection, &mime_types);
         match selection {
             SelectionTarget::Clipboard => {
                 set_data_device_selection(&self.display, &self.seat, mime_types, ());
@@ -3261,6 +3683,32 @@ impl XwmHandler for State {
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        // Only a compositor-owned Wayland selection is an X11 mirror. A client-owned one is a newer Wayland
+        // copy, and an empty one has nothing to clear. This NONE can also be the echo of our own release
+        // (`new_selection(None)` on a Wayland clear) that arrives after a newer copy was claimed. Acting on it
+        // would clear that copy and cancel its read, so it is ignored.
+        let mirrored = match selection {
+            SelectionTarget::Clipboard => {
+                current_data_device_selection_userdata(&self.seat).is_some()
+            }
+            SelectionTarget::Primary => current_primary_selection_userdata(&self.seat).is_some(),
+        };
+        if !mirrored {
+            return;
+        }
+        // The X11 owner exited after its text was kept: the compositor keeps serving it. The X side claims
+        // the selection again, so X clients still find it (Smithay sends no owner for a dead client).
+        if self.compat.clipboard.slot(selection).holds_targets() {
+            let offers = self.compat.clipboard.slot(selection).offers();
+            if let Some(xwm) = self.xwm.as_mut()
+                && let Err(error) = xwm.new_selection(selection, Some(offers))
+            {
+                flamewm_api::diag_eprintln!(
+                    "flamewm-wayland: keeping the X11 {selection:?} text failed: {error}"
+                );
+            }
+            return;
+        }
         self.compat.clipboard.slot_mut(selection).clear();
         match selection {
             SelectionTarget::Clipboard => clear_data_device_selection(&self.display, &self.seat),

@@ -6,7 +6,7 @@
 //! selection from DRM connector setup, `origin_after` from output creation, and
 //! `clamp_point_to_layout`/`output_at` from input and hit testing.
 
-use crate::model::Rect;
+use crate::model::{Mode, Rect, WindowId};
 use std::collections::{BTreeMap, HashMap};
 
 mod arrangement;
@@ -189,6 +189,22 @@ impl<K: Eq + std::hash::Hash> SurfaceOutputs<K> {
         self.map.retain(|_, output| live.contains(output));
     }
 
+    /// Moves every entry tagged `from` onto `to` and returns the moved keys, so a renamed output keeps
+    /// the surfaces that sat on it. The caller moves each returned surface's output enter and leave.
+    pub(crate) fn retag(&mut self, from: &str, to: &str) -> Vec<K>
+    where
+        K: Clone,
+    {
+        let mut moved = Vec::new();
+        for (key, output) in &mut self.map {
+            if output.as_str() == from {
+                *output = to.to_owned();
+                moved.push(key.clone());
+            }
+        }
+        moved
+    }
+
     /// Drops entries whose key no longer denotes a live surface. Role-destroy callbacks cover the
     /// normal unmap path, but a client that disconnects before its surface is mapped has no callback
     /// to remove the entry; without this sweep the map keeps that id forever.
@@ -280,6 +296,41 @@ pub(crate) fn output_for_rect(outputs: &[Rect], rect: Rect) -> Option<usize> {
         .filter(|(_, area)| *area > 0)
         .max_by(|(ai, a), (bi, b)| a.cmp(b).then(bi.cmp(ai)))
         .map(|(index, _)| index)
+}
+
+/// Whether a floating window is still reachable on the layout: it overlaps an output, and keeps at
+/// least a quarter of each axis inside the layout's bounding box. That is the drag rule
+/// (`keep_visible`), so a window the user can still grab by its titlebar is left alone, while a
+/// sliver left by an unplug or a mode change is rescued. Rounding matches `keep_visible`'s
+/// `ceil(len / 4)`, written as `4 * visible >= len`.
+pub(crate) fn is_reachable(outputs: &[Rect], rect: Rect) -> bool {
+    if output_for_rect(outputs, rect).is_none() {
+        return false;
+    }
+    let (Some(left), Some(top), Some(right), Some(bottom)) = (
+        outputs.iter().map(|o| i64::from(o.x)).min(),
+        outputs.iter().map(|o| i64::from(o.y)).min(),
+        outputs.iter().map(|o| i64::from(o.x) + i64::from(o.w)).max(),
+        outputs.iter().map(|o| i64::from(o.y) + i64::from(o.h)).max(),
+    ) else {
+        return false;
+    };
+    let visible = |start: i64, len: i64, lo: i64, hi: i64| (start + len).min(hi) - start.max(lo);
+    let (w, h) = (i64::from(rect.w), i64::from(rect.h));
+    let visible_w = visible(i64::from(rect.x), w, left, right);
+    let visible_h = visible(i64::from(rect.y), h, top, bottom);
+    4 * visible_w >= w && 4 * visible_h >= h
+}
+
+/// Layer namespace of the on-screen keyboard (`flamewm-osk`). It is the client-side name in
+/// `crates/flamewm-osk/src/app.rs`; the two must stay equal.
+pub(crate) const OSK_LAYER_NAMESPACE: &str = "flamewm-osk";
+
+/// Whether a layer surface that requests no output lands on the focused window's output rather than
+/// the pointer's. Only the on-screen keyboard does: it types into the focused window, so it appears
+/// there. Every other layer keeps the pointer rule.
+pub(crate) fn follows_focus(namespace: &str) -> bool {
+    namespace == OSK_LAYER_NAMESPACE
 }
 
 /// Output a new layer surface maps on: the one it requested when that output is live, else the output
@@ -575,6 +626,81 @@ mod strut_owner_tests {
     }
 }
 
+/// A window's placement before an unplug moved it: `home` is its rect on `output` (whose rect was
+/// `removed`), `away` is the rect the move gave it, and `mode` is the mode it was in at the move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Displacement {
+    pub home: Rect,
+    pub away: Rect,
+    pub output: String,
+    pub removed: Rect,
+    pub mode: Mode,
+}
+
+/// Windows that an unplug moved off an output, filed per window under the output they sat on. When
+/// that output is back in the layout they return to `home`, whatever the rest of the layout is, so
+/// a monitor replugged into another port or next to other monitors still gets its windows back. A
+/// window whose rect is no longer the `away` rect was moved by the user since, so it stays put.
+#[derive(Debug, Default)]
+pub(crate) struct DisplacedWindows {
+    by_window: BTreeMap<WindowId, Displacement>,
+}
+
+impl DisplacedWindows {
+    /// Files `id` as displaced from `home` on `output` (whose rect was `removed`) to `away`. A window
+    /// displaced again from the place the last move left it keeps its first home and output: that
+    /// is the place it returns to. Any other record replaces the entry, since the user placed it.
+    pub(crate) fn record(
+        &mut self,
+        output: &str,
+        mode: Mode,
+        id: WindowId,
+        home: Rect,
+        removed: Rect,
+        away: Rect,
+    ) {
+        let chained = self
+            .by_window
+            .get(&id)
+            .is_some_and(|entry| entry.away == home);
+        if chained {
+            if let Some(entry) = self.by_window.get_mut(&id) {
+                entry.away = away;
+                entry.mode = mode;
+            }
+        } else {
+            self.by_window.insert(
+                id,
+                Displacement {
+                    home,
+                    away,
+                    output: output.to_owned(),
+                    removed,
+                    mode,
+                },
+            );
+        }
+    }
+
+    /// Removes and returns every window filed under an output that `live` names.
+    pub(crate) fn take_returning(&mut self, live: &[String]) -> Vec<(WindowId, Displacement)> {
+        let due: Vec<WindowId> = self
+            .by_window
+            .iter()
+            .filter(|(_, entry)| live.contains(&entry.output))
+            .map(|(id, _)| *id)
+            .collect();
+        due.into_iter()
+            .filter_map(|id| self.by_window.remove(&id).map(|entry| (id, entry)))
+            .collect()
+    }
+
+    /// Drops the entries of windows that `keep` no longer accepts, so a closed window leaves no record.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(WindowId) -> bool) {
+        self.by_window.retain(|id, _| keep(*id));
+    }
+}
+
 /// Where a window homed on a removed output lands on `work`: the same offset from the removed
 /// output's origin, clamped so it stays inside `work`. A window larger than `work` keeps its size.
 pub(crate) fn migrate_rect(rect: Rect, removed: Rect, work: Rect) -> Rect {
@@ -589,6 +715,108 @@ pub(crate) fn migrate_rect(rect: Rect, removed: Rect, work: Rect) -> Rect {
             .clamp(0, work.h.saturating_sub(rect.h).max(0)),
     );
     Rect::new(x, y, rect.w, rect.h)
+}
+
+#[cfg(test)]
+mod displacement_tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_displaced_window_returns_when_its_output_is_back_in_any_layout() {
+        let mut memory = DisplacedWindows::default();
+        let home = Rect::new(1536, 100, 800, 600);
+        let away = Rect::new(0, 100, 800, 600);
+        let removed = Rect::new(1536, 0, 1920, 1080);
+        memory.record("HDMI-1", Mode::Normal, 7, home, removed, away);
+        // A layout without HDMI-1 leaves the window filed.
+        assert!(memory.take_returning(&names(&["eDP-1"])).is_empty());
+        // The output back in a larger layout, in any connector order, returns it.
+        assert_eq!(
+            memory.take_returning(&names(&["DP-1", "HDMI-1", "eDP-1"])),
+            vec![(
+                7,
+                Displacement {
+                    home,
+                    away,
+                    output: "HDMI-1".to_owned(),
+                    removed,
+                    mode: Mode::Normal,
+                }
+            )]
+        );
+        assert!(
+            memory.take_returning(&names(&["HDMI-1"])).is_empty(),
+            "an entry is taken once"
+        );
+    }
+
+    #[test]
+    fn a_window_displaced_twice_keeps_its_first_home_and_output() {
+        let mut memory = DisplacedWindows::default();
+        let home = Rect::new(1536, 100, 800, 600);
+        let middle = Rect::new(0, 100, 800, 600);
+        let last = Rect::new(200, 0, 800, 600);
+        let removed = Rect::new(1536, 0, 1920, 1080);
+        let laptop = Rect::new(0, 0, 1536, 864);
+        memory.record("HDMI-1", Mode::Normal, 9, home, removed, middle);
+        // The second unplug takes the window off the laptop, where the first move left it.
+        memory.record("eDP-1", Mode::Normal, 9, middle, laptop, last);
+        assert_eq!(
+            memory.take_returning(&names(&["HDMI-1"])),
+            vec![(
+                9,
+                Displacement {
+                    home,
+                    away: last,
+                    output: "HDMI-1".to_owned(),
+                    removed,
+                    mode: Mode::Normal,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn a_window_placed_elsewhere_since_is_refiled_under_its_new_output() {
+        let mut memory = DisplacedWindows::default();
+        let home = Rect::new(1536, 100, 800, 600);
+        let away = Rect::new(0, 100, 800, 600);
+        let removed = Rect::new(1536, 0, 1920, 1080);
+        memory.record("HDMI-1", Mode::Normal, 4, home, removed, away);
+        // Not where the first move left it, so this is a new placement, not a second displacement.
+        let placed = Rect::new(300, 300, 800, 600);
+        memory.record(
+            "DP-1",
+            Mode::Normal,
+            4,
+            placed,
+            Rect::new(0, 0, 1280, 800),
+            Rect::new(10, 10, 800, 600),
+        );
+        assert!(memory.take_returning(&names(&["HDMI-1"])).is_empty());
+        assert_eq!(memory.take_returning(&names(&["DP-1"])).len(), 1);
+    }
+
+    #[test]
+    fn retain_drops_the_entries_of_closed_windows() {
+        let mut memory = DisplacedWindows::default();
+        let rect = Rect::new(1536, 100, 800, 600);
+        let away = Rect::new(0, 100, 800, 600);
+        let removed = Rect::new(1536, 0, 1920, 1080);
+        memory.record("HDMI-1", Mode::Normal, 1, rect, removed, away);
+        memory.record("HDMI-1", Mode::Normal, 2, rect, removed, away);
+        memory.retain(|id| id != 1);
+        let left: Vec<WindowId> = memory
+            .take_returning(&names(&["HDMI-1"]))
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(left, vec![2]);
+    }
 }
 
 #[cfg(test)]
@@ -669,6 +897,46 @@ mod migration_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_keeping_a_quarter_of_each_axis_on_the_layout_is_reachable() {
+        let row = [Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1920, 1080)];
+        // Fully inside, and straddling the seam with a quarter-or-more on each axis.
+        assert!(is_reachable(&row, Rect::new(100, 100, 400, 300)));
+        assert!(is_reachable(&row, Rect::new(1700, 100, 400, 300)));
+        // Exactly a quarter visible on the x axis: 100 of 400 px.
+        assert!(is_reachable(&row, Rect::new(-300, 100, 400, 300)));
+        assert!(is_reachable(&row, Rect::new(3740, 100, 400, 300)));
+    }
+
+    #[test]
+    fn a_sliver_or_an_unplugged_window_is_not_reachable() {
+        let row = [Rect::new(0, 0, 1920, 1080), Rect::new(1920, 0, 1920, 1080)];
+        // One pixel past the quarter: 99 px of 400 visible on x.
+        assert!(!is_reachable(&row, Rect::new(-301, 100, 400, 300)));
+        // A thin strip along the bottom edge: 20 of 300 px visible on y.
+        assert!(!is_reachable(&row, Rect::new(100, 1060, 400, 300)));
+        // Off every output.
+        assert!(!is_reachable(&row, Rect::new(4000, 100, 400, 300)));
+        // Empty layout: nothing is reachable.
+        assert!(!is_reachable(&[], Rect::new(0, 0, 10, 10)));
+    }
+
+    #[test]
+    fn a_window_in_the_notch_of_an_l_shaped_layout_is_not_reachable() {
+        // Tall output on the left, short one on the right: the bottom-right corner is empty.
+        let layout = [Rect::new(0, 0, 1000, 1000), Rect::new(1000, 0, 1000, 300)];
+        assert!(!is_reachable(&layout, Rect::new(1500, 500, 300, 200)));
+        assert!(is_reachable(&layout, Rect::new(1500, 100, 300, 200)));
+    }
+
+    #[test]
+    fn only_the_on_screen_keyboard_follows_focus() {
+        assert!(follows_focus("flamewm-osk"));
+        assert!(!follows_focus(""));
+        assert!(!follows_focus("flamewm-osk-extra"));
+        assert!(!follows_focus("flamewm-dock"));
+    }
 
     // Test-only row builder: production places outputs with `origin_after`'s running sum, so this
     // exists solely to turn logical sizes into concrete `Rect`s for layout assertions.
@@ -1070,5 +1338,28 @@ mod tests {
         assert_eq!(dismissed, ["stale-tag", "layer-menu"]);
         let none = popups_to_dismiss(vec![("p", "DP-1".to_owned(), "DP-1".to_owned())], "DP-2");
         assert_eq!(none.len(), 0);
+    }
+
+    #[test]
+    fn retag_moves_only_the_entries_on_the_old_name() {
+        let mut outputs: SurfaceOutputs<u32> = SurfaceOutputs::default();
+        outputs.assign(1, "eDP-1".to_owned());
+        outputs.assign(2, "eDP-1".to_owned());
+        outputs.assign(3, "DP-2".to_owned());
+        let mut moved = outputs.retag("eDP-1", "headless");
+        moved.sort_unstable();
+        assert_eq!(moved, [1, 2]);
+        assert_eq!(outputs.output_of(&1), Some("headless"));
+        assert_eq!(outputs.output_of(&2), Some("headless"));
+        assert_eq!(outputs.output_of(&3), Some("DP-2"));
+    }
+
+    #[test]
+    fn retag_without_entries_on_the_old_name_moves_nothing() {
+        let mut outputs: SurfaceOutputs<u32> = SurfaceOutputs::default();
+        outputs.assign(7, "DP-1".to_owned());
+        assert!(outputs.retag("eDP-1", "DP-3").is_empty());
+        assert_eq!(outputs.output_of(&7), Some("DP-1"));
+        assert!(SurfaceOutputs::<u32>::default().retag("a", "b").is_empty());
     }
 }

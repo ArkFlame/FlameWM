@@ -862,6 +862,47 @@ fn volume_tray_glyph_follows_volume_thresholds() {
     }
 }
 
+#[test]
+fn mic_badge_follows_the_default_input_mute_within_the_volume_tray() {
+    use flamewm_api::system::{AudioEndpointKind, AudioEndpointSnapshot};
+    let mut system = flamewm_api::system::SystemSnapshot::default();
+    system.audio.availability = ServiceAvailability::Available;
+    system.audio.endpoints = vec![AudioEndpointSnapshot {
+        id: 7,
+        kind: AudioEndpointKind::Source,
+        name: "alsa_input.mic".to_owned(),
+        description: String::new(),
+        volume_percent: 60,
+        muted: true,
+        is_default: true,
+    }];
+    let items = TaskbarItems::default();
+    assert!(tray_state(&system, items, None, 0).mic_muted);
+    let no_volume = TaskbarItems {
+        volume: false,
+        ..items
+    };
+    assert!(!tray_state(&system, no_volume, None, 0).mic_muted);
+    system.audio.endpoints[0].muted = false;
+    assert!(!tray_state(&system, items, None, 0).mic_muted);
+}
+
+#[test]
+fn mic_badge_node_is_declared_in_every_status_template() {
+    // `apply_status_tray` writes this node in all three templates; a missing node fails the write.
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    for name in ["panel.html", "panel-vertical.html", "dock.html"] {
+        let html = std::fs::read_to_string(format!("{root}/ui/shell/{name}"))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(
+            html.contains(
+                "id=\"tray-volume-mic-badge\" src=\"assets/breeze/audio-input-microphone-muted.svg\""
+            ),
+            "{name} lacks the mic badge node"
+        );
+    }
+}
+
 // REGRESSION: the tray volume glyph follows the core volume bucket on the
 // compiled panel through every projection path: sync `project`, full async
 // refresh, and a system-only SystemChanged scope. Exactly one of the four

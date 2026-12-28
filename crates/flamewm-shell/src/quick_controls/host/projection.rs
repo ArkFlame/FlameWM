@@ -185,6 +185,7 @@ pub(crate) fn project_snapshot(
                             snapshot.audio_scroll_offset,
                             icons,
                             PACKAGED_ROOT.get().map(std::path::PathBuf::as_path),
+                            &crate::settings_projection::icon_theme_name(Some(&snapshot.settings)),
                         )
                     })
                     .and_then(|()| {

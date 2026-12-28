@@ -42,12 +42,13 @@ use flamewm_api::{
     DesktopAppId, ErrorCode, FlameError, FlameResult, ModeId, OutputId, Rect, Size, TransactionId,
     WindowRef, WorkspaceRef,
 };
-use flamewm_control_dbus::{ControlServer, ControlSignal};
+use flamewm_control_dbus::{ControlServer, ControlSignal, PendingSession, RECONNECT_NAME_TIMEOUT};
 use flamewm_control_wire::SwitcherEntry;
 use flamewm_integrations_linux::NetworkManagerSlot;
 use flamewm_integrations_linux::audio_helper::AudioHelper;
 use flamewm_integrations_linux::backlight::BacklightProvider;
 use flamewm_integrations_linux::bluetooth::BluetoothDeviceControl;
+use flamewm_integrations_linux::{PowerProvider, merge_power};
 use flamewm_platform::host::PlatformHost;
 use flamewm_platform::system::{MediaAudioKey, MediaBrightnessKey};
 use smithay::reexports::calloop::RegistrationToken;
@@ -62,6 +63,7 @@ use crate::state::State;
 
 mod apply;
 mod arrangement;
+pub(crate) mod exit;
 mod displays;
 mod media;
 mod mirror;
@@ -201,6 +203,9 @@ pub enum Command {
     /// Ends the compositor from inside its event loop. The session wrapper supervises it, so its
     /// exit is what returns the VT to the greeter.
     Logout,
+    /// Restarts or powers off the machine after the application windows are asked to close (see
+    /// `exit`). Its exit status is reported by the exit commit, not dropped.
+    PowerAction(flamewm_api::session::PowerVerb),
 }
 
 /// The desktop engine behind `PlatformHost`. It holds only shared handles, never `State`.
@@ -218,6 +223,8 @@ pub struct Service {
     server: ControlServer,
     host: RefCell<PlatformHost<WaylandDesktop>>,
     mirror: Rc<RefCell<Mirror>>,
+    /// Canonicalises window app ids to desktop-entry ids, the same rule the X11 backend uses.
+    catalog: std::sync::Arc<flamewm_applications::ApplicationCatalog>,
     commands: Rc<RefCell<Vec<Command>>>,
     published: RefCell<Vec<WindowSnapshot>>,
     /// Last workspace snapshot whose change was announced, so a busy loop cannot spam signals.
@@ -230,6 +237,10 @@ pub struct Service {
     audio_updates: Arc<Mutex<Vec<flamewm_api::system::AudioSnapshot>>>,
     /// Keeps the audio helper's wake eventfd open for the lifetime of the service.
     _audio_ping: Option<Ping>,
+    /// Wakes the loop when a control bus reconnect attempt, opened on a worker, has finished.
+    bus_ping: Ping,
+    /// The reconnect attempt in flight on a worker thread, while the control bus is down.
+    bus_pending: RefCell<Option<PendingSession>>,
     /// Panel backlight owner shared with the system action handler.
     backlight: Rc<RefCell<BacklightProvider>>,
     /// Output brightness writes queued by the system action handler; `turn` applies them to `State`.
@@ -240,8 +251,17 @@ pub struct Service {
     bluetooth: Rc<RefCell<BluetoothDeviceControl>>,
     /// Bluetooth revision last published to the system state; `None` until the first drain publishes.
     bluetooth_published_revision: std::cell::Cell<Option<u64>>,
-    /// Sysfs battery source for the taskbar indicator. Wayland had no power source before, so the
-    /// battery never appeared in a Wayland session; this polls on the reactor timer in `install`.
+    /// The loop source on the Bluetooth bus watch, with the `(fd, events, generation)` it was made for.
+    /// `after_dispatch` swaps it when the bus drops or reconnects; a reused fd number is told apart by
+    /// the generation.
+    bluetooth_source: std::cell::Cell<Option<(service::BusWatchKey, RegistrationToken)>>,
+    /// `UPower` system-bus provider, the same owner the X11 runtime drives. It supplies the battery when
+    /// sysfs has none, and the lid state (`lid_closed`). An absent bus leaves sysfs as the only battery.
+    power: RefCell<PowerProvider>,
+    /// The loop source on the `UPower` bus watch, keyed like `bluetooth_source`.
+    power_source: std::cell::Cell<Option<(service::BusWatchKey, RegistrationToken)>>,
+    /// Sysfs battery source for the taskbar indicator. It is merged with `UPower` by `merge_power`, the
+    /// same merge the X11 session publishes. It polls on the reactor timer in `install`.
     power_sysfs: RefCell<flamewm_integrations_linux::SysfsPower>,
     /// Applied workspace topology revision. The mirror can temporarily reserve newer revisions
     /// for queued plans during a bus turn.
@@ -266,7 +286,7 @@ pub struct Service {
     /// `NetworkManager` `(revision, connected)` last published to the system state. A provider that
     /// connects or drops can reuse a revision, so the connection bit is part of the key.
     network_published_key: std::cell::Cell<Option<(u64, bool)>>,
-    /// Sysfs power revision last published to the system state.
+    /// Merged battery revision (sysfs plus `UPower`) last published to the system state.
     power_published_revision: std::cell::Cell<Option<u64>>,
     /// When the settings file was last stat'ed for the output scale. A pointer-moving compositor
     /// dispatches many times per second; without this bound each turn issued a `stat`.
@@ -286,6 +306,18 @@ pub struct Service {
     /// `mirror_generation` the windows cache last matched. `None` until the first comparison, and
     /// left behind when a failed send restores the old cache, so the next turn compares and retries.
     published_windows_generation: std::cell::Cell<Option<u64>>,
+    /// When the windows snapshot was last sent. Snapshots are spaced by `snapshot_gate::SNAPSHOT_MIN_INTERVAL`
+    /// (see `publish_windows`), so a burst of title or geometry changes costs one full snapshot per interval.
+    windows_emitted_at: std::cell::Cell<Option<Instant>>,
+    /// Set when a windows change was held back by the interval. The panels publish waits for the
+    /// windows snapshot, so the task strip never names a window the bus has not announced yet.
+    windows_held: std::cell::Cell<bool>,
+    /// When the system snapshot was last sent; spaced by the same shared interval as the windows list.
+    system_emitted_at: std::cell::Cell<Option<Instant>>,
+    /// Set when a system change was held back by the interval. The flush timer re-runs `publish_system`.
+    system_held: std::cell::Cell<bool>,
+    /// True while the calloop timer that re-runs `publish_changes` at the interval end is armed.
+    windows_flush_armed: std::cell::Cell<bool>,
     /// `mirror_generation` the workspace cache last matched; same retry rule as the windows cache.
     published_workspaces_generation: std::cell::Cell<Option<u64>>,
     /// `(PlatformHost::panels_revision, session_locked)` the panels cache last matched. The snapshot
@@ -313,9 +345,17 @@ pub struct Service {
     clipboard_sent: std::cell::Cell<Option<(u64, bool)>>,
     /// Write-readiness source, present only while libdbus has outbound bytes it could not flush.
     write_watch: std::cell::Cell<Option<RegistrationToken>>,
-    /// Armed calloop timer for the `NetworkManager` request expiry, with the instant it fires at. A
-    /// lost reply sends no event, so this timer is the only wake that sweeps it; see `arm_network_wake`.
-    network_wake: std::cell::Cell<Option<(Instant, RegistrationToken)>>,
+    /// The bus-fd source and the pump generation it was armed for. libdbus closes the fd when the bus
+    /// drops the connection and the number can be reused, so the source is removed then, never polled.
+    bus_source: std::cell::Cell<Option<(RegistrationToken, u64)>>,
+    /// The pending reconnect timer while the bus is down.
+    bus_retry: std::cell::Cell<Option<RegistrationToken>>,
+    /// Delay before the next reconnect attempt, in milliseconds; doubles up to a cap.
+    bus_backoff_ms: std::cell::Cell<u64>,
+    /// Armed calloop timer for the earliest request expiry (`NetworkManager`, Bluetooth object list), with
+    /// the instant it fires at. A lost reply sends no event, so this timer is the only wake that sweeps it;
+    /// see `arm_expiry_wake`.
+    expiry_wake: std::cell::Cell<Option<(Instant, RegistrationToken)>>,
 }
 
 /// The saved scale of the primary output, read from disk now. `XWayland` clients spawned at `Ready`
@@ -324,6 +364,10 @@ pub(crate) fn saved_primary_scale_percent(
     drm_layout_initialized: bool,
     primary_name: &str,
 ) -> Option<u16> {
+    // Greeter mode reads no user settings: the caller keeps its product default.
+    if crate::greeter::is_active() {
+        return None;
+    }
     let scales = settings::valid_shell_scales_at(&settings_path())?;
     let key = if drm_layout_initialized {
         crate::output_layout::connector_output_key(primary_name)
@@ -351,7 +395,6 @@ pub fn install(
     if let Some(source) = status_wake {
         state.loop_handle.insert_source(source, |(), (), _| {})?;
     }
-    let bus = flamewm_reactor::BorrowedRawFd(service.server.watch().fd);
     // The NetworkManager fd is fixed for the provider's lifetime (owner changes arrive as bus
     // messages on it), so one level-triggered source is enough.
     let network = flamewm_reactor::BorrowedRawFd(service.network.borrow().watch().fd);
@@ -359,15 +402,7 @@ pub fn install(
     // Committed settings apply at startup, not only on the first bus wake: otherwise a
     // `colourFilter` (or any chrome setting) stays at its default until something on the bus fires.
     service.sync_chrome_settings(state);
-    state.loop_handle.insert_source(
-        Generic::new(bus, Interest::READ, Mode::Level),
-        |_, _, state| {
-            if let Some(service) = state.control.clone() {
-                service.turn(state);
-            }
-            Ok(PostAction::Continue)
-        },
-    )?;
+    service.arm_bus_source(state)?;
     state.loop_handle.insert_source(
         Generic::new(network, Interest::READ, Mode::Level),
         |_, _, state| {
@@ -377,16 +412,10 @@ pub fn install(
             Ok(PostAction::Continue)
         },
     )?;
-    let bluetooth = flamewm_reactor::BorrowedRawFd(service.bluetooth.borrow().watch().fd);
-    state.loop_handle.insert_source(
-        Generic::new(bluetooth, Interest::READ, Mode::Level),
-        |_, _, state| {
-            if let Some(service) = state.control.clone() {
-                service.drain_bluetooth();
-            }
-            Ok(PostAction::Continue)
-        },
-    )?;
+    // Bluetooth and UPower: their bus watches are re-registered by `after_dispatch` whenever a
+    // connection changes.
+    service.refresh_bluetooth_source(state);
+    service.refresh_power_source(state);
     // Battery, event-driven first: a kernel `power_supply` uevent (battery or AC state change) is
     // the signal to read sysfs. While that source is live the sysfs timer is not armed at all,
     // as in the X11 runtime. Without netlink, or after the socket fails, the timer is the only
@@ -444,9 +473,10 @@ pub fn install(
     // Starts the first reconcile, which publishes the initial network state.
     service.drain_network();
     service.drain_bluetooth();
+    service.drain_power_bus();
     service.drain_power();
     // The initial reconcile may have queued requests; arm their expiry before the loop first blocks.
-    service.arm_network_wake(state);
+    service.arm_expiry_wake(state);
     Ok(())
 }
 

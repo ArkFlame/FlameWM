@@ -104,7 +104,7 @@ impl LauncherJobs {
                 Ok(_) => break,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) => {
-                    eprintln!("desktop: launcher wake drain failed: {error}");
+                    flamewm_api::diag_eprintln!("desktop: launcher wake drain failed: {error}");
                     break;
                 }
             }

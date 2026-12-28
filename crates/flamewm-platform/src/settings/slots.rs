@@ -192,6 +192,7 @@ macro_rules! text_enum_slot {
 text_enum_slot!(
     LockClockFormat,
     TaskbarStyle,
+    MiddleClickAction,
     TaskbarFill,
     TaskbarGradientEdge,
     DockPosition,

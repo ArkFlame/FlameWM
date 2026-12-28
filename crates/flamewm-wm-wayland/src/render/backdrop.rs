@@ -1280,10 +1280,25 @@ const FENCE_POLL_INTERVAL: Duration = Duration::from_millis(8);
 /// Hang safety only: a readback whose fence has not signalled by then is abandoned, never waited on.
 const READBACK_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// A failed capture keeps the previous backing on screen. Nothing is armed: the next redraw captures
-/// again at once, and a failure costs one log line.
-fn defer_failed_desktop_capture(error: impl std::fmt::Display) {
+/// Failed captures in a row that still arm a redraw. Past it nothing is armed until the next damage.
+const CAPTURE_RETRY_LIMIT: u8 = 3;
+
+thread_local! {
+    /// Consecutive failed captures since the last one installed. Reset by `install_capture` only, so a
+    /// retry is armed at most `CAPTURE_RETRY_LIMIT` times per run of failures, whatever the other outputs do.
+    static CAPTURE_FAILURES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// A failed capture keeps the previous backing on screen and costs one log line. The first
+/// `CAPTURE_RETRY_LIMIT` failures in a row also arm one redraw, so an idle desktop captures again instead
+/// of waiting for unrelated damage. The bound stops a persistent failure from redrawing every frame.
+fn defer_failed_desktop_capture(state: &State, error: impl std::fmt::Display) {
     flamewm_api::diag_eprintln!("flamewm-wayland: desktop backdrop capture failed: {error}");
+    let failures = CAPTURE_FAILURES.get().saturating_add(1);
+    CAPTURE_FAILURES.set(failures);
+    if failures <= CAPTURE_RETRY_LIMIT {
+        state.request_redraw();
+    }
 }
 
 /// Whether the desktop capture of `output` may be taken and shown at all right now.
@@ -1319,6 +1334,7 @@ fn cancel_pending_capture(name: &str) {
 /// Replaces the desktop capture of the meta's output with a finished one and records the settings it
 /// was made with.
 fn install_capture(state: &State, meta: CaptureMeta, pixels: Vec<u8>) {
+    CAPTURE_FAILURES.set(0);
     let mut decorations = state.decorations.borrow_mut();
     decorations.set_desktop(&meta.name, meta.dims, meta.origin, meta.commits, pixels);
     if let Some(desktop) = decorations.desktops.get_mut(&meta.name) {
@@ -1384,7 +1400,7 @@ fn finish_pending_capture(state: &mut State) {
         }
     }
     if lost {
-        defer_failed_desktop_capture("blur worker disconnected");
+        defer_failed_desktop_capture(state, "blur worker disconnected");
     }
     if settled {
         state.request_redraw();
@@ -1452,7 +1468,7 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State, name: &str) {
         Some(ReadbackState::Expired) => {
             // GlesMapping releases its PBO through Smithay's renderer cleanup queue on drop.
             cancel_pending_capture(name);
-            defer_failed_desktop_capture("readback fence expired");
+            defer_failed_desktop_capture(state, "readback fence expired");
             return;
         }
         Some(ReadbackState::Pending) => {
@@ -1490,7 +1506,7 @@ fn advance_readback(renderer: &mut GlowRenderer, state: &State, name: &str) {
             PENDING_CAPTURE
                 .with_borrow_mut(|slots| slots.push(PendingCapture::Blur { result, meta }));
         }
-        Err(error) => defer_failed_desktop_capture(error),
+        Err(error) => defer_failed_desktop_capture(state, error),
     }
 }
 
@@ -1501,7 +1517,7 @@ fn land_capture(state: &State, mut meta: CaptureMeta, blurred: &[u8]) {
     let plans = std::mem::take(&mut meta.tiles);
     match compose_tiles(stored_size(meta.dims), plans, blurred) {
         Ok(pixels) => install_capture(state, meta, pixels),
-        Err(error) => defer_failed_desktop_capture(error),
+        Err(error) => defer_failed_desktop_capture(state, error),
     }
 }
 
@@ -2053,6 +2069,17 @@ pub(super) fn desktop_blur_margin_px(scale: f64) -> i32 {
     DESKTOP_SCALE as i32 * (max_radius + 3)
 }
 
+/// One stderr line when a popup's blurred tile is skipped, enabled by `FLAMEWM_DEBUG_BACKDROP=1` (the switch
+/// the shell's `backdrop_trace` reads). A skipped tile is the visible symptom of an untiled menu.
+pub(super) fn popup_tile_miss(name: &str, reason: &str) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED
+        .get_or_init(|| std::env::var_os("FLAMEWM_DEBUG_BACKDROP").is_some_and(|v| v == "1"))
+    {
+        flamewm_api::diag_eprintln!("flamewm-wayland: popup backdrop skipped on {name}: {reason}");
+    }
+}
+
 /// Whether an unmanaged entry samples the desktop capture. Only an above, strutless, mapped
 /// surface (a menu or tooltip tile) does: a Dock blends its own `dock_backdrop` capture, a below
 /// surface is part of the captured scene rather than a reader, and an unmapped one draws nothing.
@@ -2079,8 +2106,9 @@ pub(super) fn titlebar_reads_desktop(alpha: u8, flat: bool) -> bool {
 
 /// Rects where the desktop capture is sampled, physical, widened by the blur kernel reach.
 ///
-/// Only two things read this capture: a decorated window's titlebar (cropped at the bar rect) and
-/// an override-redirect menu/tooltip tile (`surface_backdrop`, cropped at its visible rect). A Dock
+/// Only three things read this capture: a decorated window's titlebar (cropped at the bar rect), an
+/// override-redirect menu/tooltip tile (`surface_backdrop`, cropped at its visible rect) and a translucent
+/// native xdg_popup (cropped at its window geometry). A Dock
 /// is captured into the scene but reads its own `dock_backdrop` capture instead, so listing it here
 /// made its own hover damage invalidate the desktop capture on every commit. A managed window's
 /// client area is likewise not sampled by its titlebar, which sits above it, so only the bar rect
@@ -2135,6 +2163,14 @@ fn desktop_consumer_regions(state: &State, target: &CaptureTarget, regions: &mut
                         this,
                         regions,
                     );
+                }
+            }
+            // A native xdg_popup reads the capture only while translucent, the same test its tile uses in
+            // `render/mod.rs`. Unlisted, a lone popup left the list empty: the capture was dropped and the
+            // popup never blurred, and damage under it was ignored, so its tile could show stale pixels.
+            SceneItem::Popup { surface, origin } => {
+                if !glass_flat() && surface_buffer_has_alpha(&surface) != Some(false) {
+                    push_sampled(native_popup_rect(&surface, origin), this, regions);
                 }
             }
             _ => {}
@@ -2289,7 +2325,7 @@ fn refresh_capture(
         return Ok(());
     }
     if let Err(error) = start_capture(renderer, state, target, dims, blur_percent, &mut clock) {
-        defer_failed_desktop_capture(error);
+        defer_failed_desktop_capture(state, error);
     }
     clock.report(dims.1);
     Ok(())
@@ -2417,7 +2453,7 @@ fn start_capture(
             }
         }
         Err(error) => {
-            defer_failed_desktop_capture(error);
+            defer_failed_desktop_capture(state, error);
         }
     }
     clock.split("store");

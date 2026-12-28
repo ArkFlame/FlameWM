@@ -155,8 +155,8 @@ use flamewm_platform::shortcuts::{
     ACTION_FOCUS_PREV_MONITOR, ACTION_MOVE_WINDOW_NEXT_MONITOR, ACTION_MOVE_WINDOW_PREV_MONITOR,
     ACTION_OPEN_ASSISTANT_CTRL_ALT, ACTION_OPEN_ASSISTANT_SUPER, ACTION_OPEN_FILES_CTRL_ALT,
     ACTION_OPEN_FILES_SUPER, ACTION_OPEN_FINDER, ACTION_OPEN_FINDER_CTRL_ALT,
-    ACTION_OPEN_TERMINAL_CTRL_ALT, ACTION_OPEN_TERMINAL_SUPER, ACTION_VOLUME_DOWN,
-    ACTION_VOLUME_MUTE, ACTION_VOLUME_UP,
+    ACTION_MIC_MUTE, ACTION_OPEN_TERMINAL_CTRL_ALT, ACTION_OPEN_TERMINAL_SUPER,
+    ACTION_VOLUME_DOWN, ACTION_VOLUME_MUTE, ACTION_VOLUME_UP,
 };
 use flamewm_platform::system::{MediaAudioKey, MediaBrightnessKey};
 use flamewm_window_core::keyboard_tile::Direction;
@@ -260,6 +260,44 @@ const WM_STATE_WITHDRAWN: u32 = 0;
 const WM_STATE_NORMAL: u32 = 1;
 const WM_STATE_ICONIC: u32 = 3;
 
+/// Media-key presses one reactor turn can hold. A held key repeats far slower than a turn drains, so
+/// the cap is not reached in practice; a press past it is dropped.
+const MEDIA_KEY_BATCH: usize = 32;
+
+/// Order-preserving, fixed-capacity batch of one media-key kind for a reactor turn. Each press is
+/// kept, so a turn with two presses applies both; a single slot kept only the last one.
+#[derive(Debug, Clone, Copy)]
+pub struct MediaKeyBatch<K> {
+    keys: [Option<K>; MEDIA_KEY_BATCH],
+}
+
+impl<K> Default for MediaKeyBatch<K> {
+    fn default() -> Self {
+        Self {
+            keys: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl<K: Copy> MediaKeyBatch<K> {
+    /// Keeps `key` after the presses already held in this turn.
+    pub fn push(&mut self, key: K) {
+        if let Some(slot) = self.keys.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(key);
+        }
+    }
+
+    /// The presses of this turn, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = K> + '_ {
+        self.keys.iter().flatten().copied()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keys.iter().all(Option::is_none)
+    }
+}
+
 /// Accumulated invalidation for one reactor turn. Semantic owners mark the
 /// affected facets; the reactor flush drains them once per turn.
 #[derive(Debug, Clone, Copy, Default)]
@@ -274,10 +312,11 @@ pub struct WmChangeSet {
     pub launcher_toggle: bool,
     /// One-shot request from the Alt+Super+D shortcut; the flush flips `dock.autoHide`.
     pub dock_auto_hide_toggle: bool,
-    /// One-shot media-key request; the flush dispatches it through the platform host.
-    pub media_audio_key: Option<MediaAudioKey>,
-    /// One-shot brightness-key request; the flush dispatches it through the platform host.
-    pub media_brightness_key: Option<MediaBrightnessKey>,
+    /// Media-key presses of this turn, in arrival order; the flush dispatches each one through the
+    /// platform host, so two presses in one turn step twice.
+    pub media_audio_keys: MediaKeyBatch<MediaAudioKey>,
+    /// Brightness-key presses of this turn, in arrival order; the flush applies each one.
+    pub media_brightness_keys: MediaKeyBatch<MediaBrightnessKey>,
     /// Lock-state edge seen on the root property (`Some(true)` locked); the flush emits it once.
     pub session_lock_edge: Option<bool>,
 }
@@ -298,8 +337,8 @@ impl WmChangeSet {
             || self.start_menu_toggle
             || self.launcher_toggle
             || self.dock_auto_hide_toggle
-            || self.media_audio_key.is_some()
-            || self.media_brightness_key.is_some()
+            || !self.media_audio_keys.is_empty()
+            || !self.media_brightness_keys.is_empty()
             || self.session_lock_edge.is_some()
     }
 }
@@ -453,12 +492,19 @@ pub(crate) struct Wm<'a, C: Connection> {
     catalog: std::sync::Arc<flamewm_applications::ApplicationCatalog>,
     icon_service: Rc<RefCell<flamewm_integrations_linux::icon_service::IconService>>,
     deferred_icon_jobs: HashMap<Window, (u64, flamewm_integrations_linux::icon_service::IconJob)>,
+    /// One `(client, token)` ticket per catalog request, keyed by the icon job it waits on. A completion
+    /// takes the key's tickets. A job the WM refuses or discards (stopped service, queue refusal, a
+    /// replaced or stale deferred job) releases its ticket through `forget_icon_requester`. A ticket that
+    /// coalesced onto a pending job the service later displaces is not seen here and stays until the
+    /// client is torn down or its icon changes.
     icon_requests: HashMap<flamewm_integrations_linux::icons::IconKey, Vec<(Window, u64)>>,
     next_client_lifetime: u64,
     /// Last session-lock flag observed on the root property; `None` until the first `PropertyNotify`.
     session_locked: Option<bool>,
     xres: crate::xres_identity::XresIdentity,
     clients: HashMap<Window, ManagedClient>,
+    /// A logout or power-off waiting for application windows to close; see `exit_flow`.
+    pending_exit: Option<exit_flow::PendingExit>,
     managed_order: Vec<Window>,
     frame_to_client: HashMap<Window, Window>,
     /// Last `_NET_FRAME_EXTENTS` value published per client; skips identical re-publishes.
@@ -558,6 +604,9 @@ pub(crate) struct Wm<'a, C: Connection> {
     controller_geometry: ControllerGeometryCache,
     /// Set by `RandR` notifications; the runtime refreshes the display snapshot on the next turn.
     display_topology_dirty: TopologyDirty,
+    /// Output and active window left by the last `focus_monitor` step. An empty output takes no
+    /// focus, so the active window still names the previous output; this keeps repeats moving on.
+    monitor_focus_cursor: Option<(flamewm_api::OutputId, Option<Window>)>,
     /// Desktop CRTC modes and the hold/restore state for fullscreen mode changes.
     desktop_mode: desktop_mode::DesktopModeTracker,
     /// `XInput2` raw key feed for escape chords while a client holds the keyboard.
@@ -653,6 +702,7 @@ pub(crate) struct Wm<'a, C: Connection> {
 #[macro_use]
 mod configure_summary;
 mod client_state;
+mod close_policy;
 mod configure_handlers;
 mod construct;
 mod controllers;
@@ -663,6 +713,7 @@ mod effects;
 mod event_errors;
 mod event_loop;
 mod events;
+mod exit_flow;
 mod focus_guard;
 mod hot_corner;
 mod icons;
@@ -797,8 +848,20 @@ fn rehome_outer(
                 window_margin,
             ))
         }
-        PlacementMode::Snapped(_) => {
-            outer.clamp_inside(work_area_for_rect_in(outputs, global, outer))
+        PlacementMode::Snapped(target) => {
+            // Re-snap in the work area now holding the frame (or the nearest survivor), so the
+            // half or quarter is the one a fresh snap would commit, not the lost output's size.
+            let work_area = to_core_rect(work_area_for_rect_in(outputs, global, outer));
+            let snapped = core_snap_geometry(
+                target.core(),
+                work_area,
+                flamewm_api::Size::new(work_area.width, work_area.height),
+            );
+            from_core_rect(flamewm_window_core::apply_window_margin(
+                snapped,
+                work_area,
+                window_margin,
+            ))
         }
         PlacementMode::Floating => {
             let rects: Vec<RootRect> = outputs

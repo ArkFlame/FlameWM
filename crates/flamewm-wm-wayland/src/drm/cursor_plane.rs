@@ -14,7 +14,8 @@
 //! The caller (`drm/mod.rs`, see `docs/fusion/hunks/cursor-plane-hooks.md`) maps `PlaneMove`,
 //! `PlaneReload` and `PlaneHide` to plane programming, and `SoftwareDamage` to a cursor-only paint.
 
-#![allow(dead_code)] // `Rect::union` is used by tests only so far.
+// Module allow kept only for `DamageRects` (the `CursorPlan::SoftwareDamage` payload has no production reader yet).
+#![allow(dead_code)]
 
 use smithay::backend::renderer::utils::CommitCounter;
 
@@ -34,6 +35,7 @@ pub struct Rect {
 
 impl Rect {
     /// Smallest rectangle holding both. An empty side is ignored.
+    #[cfg(test)]
     pub fn union(self, other: Rect) -> Rect {
         if self.w <= 0 || self.h <= 0 {
             return other;

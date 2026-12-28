@@ -2,7 +2,7 @@ use super::*;
 
 /// Notes on stderr that a setting was ignored. Used only by the clamped parse.
 fn ignore_unsupported(key: &str) {
-    eprintln!("flamewm: setting {key} has an unsupported value; ignoring it");
+    flamewm_api::diag_eprintln!("flamewm: setting {key} has an unsupported value; ignoring it");
 }
 
 /// Clamped parse: a value this build cannot read is ignored, so the field keeps its default and

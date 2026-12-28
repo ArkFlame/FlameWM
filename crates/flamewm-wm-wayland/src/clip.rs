@@ -50,6 +50,8 @@ uniform sampler2D tex;
 #endif
 
 uniform float alpha;
+// Transition fade of an animated window; 1.0 for every other element.
+uniform float fade;
 varying vec2 v_coords;
 
 #if defined(DEBUG_FLAGS)
@@ -110,7 +112,7 @@ void main() {
     if (geo_px.x >= band.x && geo_px.y >= band.y && geo_px.x <= band.z && geo_px.y <= band.w)
         coverage = corner_coverage(geo_px - band.xy, band.zw - band.xy, corner_radius);
 
-    color *= alpha * coverage;
+    color *= alpha * coverage * fade;
 
 #if defined(DEBUG_FLAGS)
     if (tint == 1.0)
@@ -124,8 +126,9 @@ void main() {
 /// Every uniform the program reads, declared to Smithay when the shader is compiled.
 ///
 /// The names, order and types are asserted against [`SHADER`] by the tests: a uniform Smithay does
-/// not know is a render error, and a mistyped GLSL type is silently ignored by `glUniform*`.
-const UNIFORMS: [(&str, UniformType); 7] = [
+/// not know is a render error, and a mistyped GLSL type is silently ignored by `glUniform*`. Every
+/// user must set `fade`: an unset uniform reads as 0 and would draw the element transparent.
+const UNIFORMS: [(&str, UniformType); 8] = [
     ("buf_size", UniformType::_2f),
     ("src_origin", UniformType::_2f),
     ("src_size", UniformType::_2f),
@@ -133,7 +136,26 @@ const UNIFORMS: [(&str, UniformType); 7] = [
     ("corner_radius", UniformType::_4f),
     ("y_flip", UniformType::_1f),
     ("band", UniformType::_4f),
+    ("fade", UniformType::_1f),
 ];
+
+/// A clip band `(x, y, w, h)` that holds every element-local pixel, so the silhouette is not clipped at
+/// all. Used for a buffer whose orientation is not the identity: its coordinates do not map back onto
+/// the element, so the band check must not zero them.
+pub const UNBOUNDED_BAND: [i32; 4] = [-(1 << 20), -(1 << 20), 1 << 21, 1 << 21];
+
+/// The buffer size and Y inversion the `v_coords` mapping reads, or `None` when the element draws no
+/// texture (a single-pixel buffer is drawn as a solid colour and never runs the program).
+#[must_use]
+pub fn texture_mapping(
+    element: &WaylandSurfaceRenderElement<GlowRenderer>,
+) -> Option<((f32, f32), bool)> {
+    let WaylandSurfaceTexture::Texture(texture) = element.texture() else {
+        return None;
+    };
+    let size = texture.size();
+    Some(((size.w as f32, size.h as f32), texture.is_y_inverted()))
+}
 
 /// Compiles the clip program. The caller caches it: compiling per frame would be a shader build
 /// for every window.
@@ -217,6 +239,18 @@ impl Geometry {
     /// whole element.
     #[must_use]
     pub fn uniforms_banded(&self, radii: [u8; 4], band: Option<[i32; 4]>) -> Vec<Uniform<'static>> {
+        self.uniforms_faded(radii, band, 1.0)
+    }
+
+    /// [`Self::uniforms_banded`] with the transition `fade` the animated window is drawn at. Element
+    /// uniforms are in [`UNIFORMS`] order, `fade` last.
+    #[must_use]
+    pub fn uniforms_faded(
+        &self,
+        radii: [u8; 4],
+        band: Option<[i32; 4]>,
+        fade: f32,
+    ) -> Vec<Uniform<'static>> {
         let (w, h) = self.geo_size;
         let band = match band {
             Some([x, y, bw, bh]) => [x as f32, y as f32, (x + bw) as f32, (y + bh) as f32],
@@ -230,6 +264,7 @@ impl Geometry {
             Uniform::new("corner_radius", radii.map(f32::from)),
             Uniform::new("y_flip", if self.y_inverted { 1.0 } else { 0.0 }),
             Uniform::new("band", band),
+            Uniform::new("fade", fade),
         ]
     }
 }
@@ -294,16 +329,8 @@ impl RoundedSurfaceElement {
         if src.size.w <= 0.0 || src.size.h <= 0.0 {
             return None;
         }
-        let WaylandSurfaceTexture::Texture(texture) = self.inner.texture() else {
-            return None;
-        };
-        let size = texture.size();
-        Some(Geometry::new(
-            (size.w as f32, size.h as f32),
-            src,
-            dst,
-            texture.is_y_inverted(),
-        ))
+        let (buf_size, y_inverted) = texture_mapping(&self.inner)?;
+        Some(Geometry::new(buf_size, src, dst, y_inverted))
     }
 }
 
@@ -479,6 +506,19 @@ mod tests {
                 "the shader must declare `uniform {glsl} {name};`"
             );
         }
+    }
+
+    /// The transition fade rides on this program, so `fade` is declared last and is always sent: the
+    /// faded variant lists it after the element uniforms, and the plain variant sends it as 1.0.
+    #[test]
+    fn fade_is_the_last_declared_uniform_and_always_sent() {
+        let geo = geometry((10.0, 20.0), (0.0, 0.0, 10.0, 20.0), (0, 0, 10, 20));
+        let faded = geo.uniforms_faded([0; 4], Some(UNBOUNDED_BAND), 0.5);
+        assert_eq!(UNIFORMS.last().map(|(name, _)| *name), Some("fade"));
+        assert_eq!(faded.len(), UNIFORMS.len());
+        let last = faded.last().expect("the uniform list is never empty");
+        assert_eq!(last.name, "fade");
+        assert_eq!(geo.uniforms([0; 4]).len(), UNIFORMS.len());
     }
 
     /// Smithay only substitutes this exact marker; anything else compiles every variant without

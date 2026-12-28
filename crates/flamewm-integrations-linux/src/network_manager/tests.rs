@@ -1102,3 +1102,65 @@ fn active_profile_reply_must_match_current_connection_and_probe() {
     device.active_profile_probe = Some(13);
     assert!(!device.accepts_active_profile_reply("/active/7", 12));
 }
+
+#[test]
+fn saved_profile_password_guard_lends_text_then_empties_on_take() {
+    // The guard holds the password for the saved-profile update; `as_str` only borrows it, so
+    // the same guard still owns the text. `take` moves the text out and leaves the guard empty;
+    // dropping a non-empty guard is what wipes the text.
+    let mut guard = SecretGuard::new("saved-pass".to_owned());
+    assert_eq!(guard.as_str(), "saved-pass");
+    assert_eq!(guard.take(), "saved-pass");
+    assert_eq!(guard.as_str(), "");
+}
+
+#[test]
+fn hidden_join_settings_announce_the_ssid_with_the_hidden_flag() {
+    let open = super::actions::hidden_wifi_settings(b"Office", None).expect("open settings");
+    let sections = dict_entries(&open);
+    assert!(
+        sections
+            .iter()
+            .all(|(name, _)| name != "802-11-wireless-security"),
+        "an open hidden join carries no security section"
+    );
+    let (_, wireless) = sections
+        .iter()
+        .find(|(name, _)| name == "802-11-wireless")
+        .expect("wireless section");
+    let wireless = dict_entries(wireless);
+    assert!(wireless.contains(&("ssid".to_owned(), MessageItem::from(b"Office".as_slice()))));
+    assert!(wireless.contains(&("hidden".to_owned(), MessageItem::Bool(true))));
+}
+
+#[test]
+fn hidden_join_with_passphrase_adds_a_wpa_psk_section() {
+    let settings = super::actions::hidden_wifi_settings(b"Office", Some("correct horse".to_owned()))
+        .expect("secured settings");
+    let security = security_entries(&settings);
+    assert!(security.contains(&(
+        "key-mgmt".to_owned(),
+        MessageItem::Str("wpa-psk".to_owned())
+    )));
+    assert!(security.contains(&(
+        "psk".to_owned(),
+        MessageItem::Str("correct horse".to_owned())
+    )));
+}
+
+#[test]
+fn root_connectivity_portal_and_check_uri_are_parsed() {
+    let item = dict_item(vec![
+        ("Connectivity", MessageItem::UInt32(2)),
+        (
+            "ConnectivityCheckUri",
+            MessageItem::Str("http://nmcheck.example/check".to_owned()),
+        ),
+    ]);
+    let properties = super::reply::parse_property_dict(Some(&item)).expect("root properties");
+    assert_eq!(properties.connectivity, Some(2));
+    assert_eq!(
+        properties.connectivity_check_uri.as_deref(),
+        Some("http://nmcheck.example/check")
+    );
+}

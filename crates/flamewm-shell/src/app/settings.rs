@@ -101,6 +101,14 @@ impl ShellLoop {
         })
     }
 
+    /// Automatic Do Not Disturb: a fullscreen focused window or an application `Inhibit` silences
+    /// normal popups (critical ones still show). Defaults on.
+    pub(crate) fn notification_auto_dnd_enabled(&self) -> bool {
+        self.settings_cache.as_ref().is_none_or(|snapshot| {
+            flamewm_api::settings::setting_bool(snapshot, "notificationAutoDnd", true)
+        })
+    }
+
     /// Whether `app_id` is exempt from game mode by the `gameModeExclusions` list.
     pub(crate) fn game_mode_excludes(&self, app_id: &str) -> bool {
         self.settings_cache
@@ -188,6 +196,8 @@ impl ShellLoop {
             crate::settings_projection::start_in_all_programs(Some(snapshot));
         self.start_show_search_box =
             crate::settings_projection::start_show_search_box(Some(snapshot));
+        self.start_confirm_session_actions =
+            crate::settings_projection::start_confirm_session_actions(Some(snapshot));
         // A hidden taskbar item closes its open quick-control popup.
         let items = crate::entry::settings_projection::taskbar_items(Some(snapshot));
         if self
@@ -265,8 +275,9 @@ impl ShellLoop {
         } else if !self.auto_location_enabled {
             return;
         }
-        let online = self.shell.snapshot().system.network.availability
-            == flamewm_api::system::ServiceAvailability::Available;
+        let online = flamewm_shell::weather_host::network_may_fetch(
+            self.shell.snapshot().system.network.availability,
+        );
         // Only clone the wake writer when a lookup actually starts; an enabled-but-not-due
         // tick used to pay for a waker it never handed to a worker.
         let wake = &self.result_wake;

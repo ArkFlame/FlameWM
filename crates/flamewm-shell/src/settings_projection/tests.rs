@@ -869,6 +869,19 @@ fn surface_backdrop_percents_match_the_root_fill_and_blur() {
 }
 
 #[test]
+fn start_confirm_session_actions_defaults_on_and_reads_its_key() {
+    use flamewm_api::settings::START_CONFIRM_SESSION_ACTIONS_KEY;
+    assert!(start_confirm_session_actions(None));
+    let mut snapshot = SettingsSnapshot::new(3);
+    assert!(start_confirm_session_actions(Some(&snapshot)));
+    snapshot.values.insert(
+        START_CONFIRM_SESSION_ACTIONS_KEY.to_owned(),
+        SettingValue::Boolean(false),
+    );
+    assert!(!start_confirm_session_actions(Some(&snapshot)));
+}
+
+#[test]
 fn start_layout_settings_read_their_keys_with_off_defaults() {
     use flamewm_api::settings::{
         START_SHOW_ALL_PROGRAMS_BUTTON_KEY, START_SHOW_SEARCH_BOX_KEY,

@@ -28,6 +28,9 @@ pub(crate) use flamewm_api::safe_config::{
 pub struct LoadOutcome {
     pub settings: ProductSettings,
     pub notice: Option<String>,
+    /// The file exists but could not be read (I/O error). `settings` are then defaults, not the
+    /// user's file, so the caller must not save until the file reads again.
+    pub unreadable: bool,
 }
 
 /// Build the one user-visible notification. Pure: no printing, no IO.
@@ -58,7 +61,7 @@ pub(crate) fn io_failure_notice_text(path: &Path, reason: &str) -> String {
 
 /// Emit exactly one error-line notice and return it for callers/tests that need the text.
 fn report(notice: &str) -> String {
-    eprintln!("{notice}");
+    flamewm_api::diag_eprintln!("{notice}");
     notice.to_owned()
 }
 
@@ -83,6 +86,7 @@ pub fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
             LoadOutcome {
                 settings: defaults,
                 notice: Some(report(&notice)),
+                unreadable: false,
             }
         }
         // Clamped parse: one out-of-range scalar must not quarantine the user's other keys.
@@ -90,7 +94,7 @@ pub fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
         Ok(text) => match ConfigStore::default().parse_snapshot_clamped(&text) {
             Ok((parsed, clamped)) => {
                 if clamped {
-                    eprintln!(
+                    flamewm_api::diag_eprintln!(
                         "flamewm: out-of-range settings values clamped to supported ranges; \
                          unknown keys preserved"
                     );
@@ -102,6 +106,7 @@ pub fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
                 LoadOutcome {
                     settings,
                     notice: None,
+                    unreadable: false,
                 }
             }
             Err(error) => {
@@ -114,20 +119,23 @@ pub fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
                 LoadOutcome {
                     settings: defaults,
                     notice: Some(report(&notice)),
+                    unreadable: false,
                 }
             }
         },
         Err(ReadFailure::NotFound) => LoadOutcome {
             settings: defaults,
             notice: None,
+            unreadable: false,
         },
-        // Not evidence of bad bytes: no quarantine. `persist_settings` refuses to write over the file
-        // while it cannot be read, so the defaults never replace the user's settings.
+        // Not evidence of bad bytes: no quarantine. The settings service refuses to save over the
+        // file until it reads again, so the defaults never replace the user's settings.
         Err(ReadFailure::Io) => {
             let notice = io_failure_notice_text(path, failure_reason(ReadFailure::Io));
             LoadOutcome {
                 settings: defaults,
                 notice: Some(report(&notice)),
+                unreadable: true,
             }
         }
         Err(failure) => {
@@ -136,6 +144,7 @@ pub fn load_settings(path: &Path, epoch_secs: u64) -> LoadOutcome {
             LoadOutcome {
                 settings: defaults,
                 notice: Some(report(&notice)),
+                unreadable: false,
             }
         }
     }

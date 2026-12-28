@@ -666,7 +666,6 @@ mod target_tests {
     }
 
     #[test]
-    #[allow(dead_code)] // kept for the next stage; no live caller yet
     fn default_policy_never_plans_a_mode_switch() {
         const {
             assert!(!MODE_LEASE_OPT_IN);

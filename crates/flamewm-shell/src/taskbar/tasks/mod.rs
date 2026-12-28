@@ -1,6 +1,8 @@
 pub mod app_volume;
 pub mod drag;
+pub mod group;
 pub mod icon_geometry;
+pub mod middle_click;
 
 use super::intent::TaskbarIntent;
 use flamewm_api::panels::PanelsSnapshot;

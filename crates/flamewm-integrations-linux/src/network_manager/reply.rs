@@ -484,7 +484,7 @@ pub(super) fn parse_owner_changed(items: Vec<MessageItem>) -> Result<Incoming, F
 
 /// Property names [`parse_property_dict`] caches. An invalidation of one of them makes the cached
 /// value stale, so the caller must re-read the object instead of trusting the changed dict.
-const TRACKED_PROPERTIES: [&str; 10] = [
+const TRACKED_PROPERTIES: [&str; 11] = [
     "NetworkingEnabled",
     "WirelessEnabled",
     "WirelessHardwareEnabled",
@@ -495,7 +495,11 @@ const TRACKED_PROPERTIES: [&str; 10] = [
     "LastScan",
     "Interface",
     "ActiveConnections",
+    "Connectivity",
 ];
+
+/// `NMConnectivityState` PORTAL: the host is behind a captive portal.
+const CONNECTIVITY_PORTAL: u32 = 2;
 
 pub(super) fn parse_properties_changed(
     items: Vec<MessageItem>,
@@ -561,6 +565,10 @@ pub(super) fn parse_property_dict(
             }
             "LastScan" => properties.last_scan = Some(item_i64(&value, &key)?),
             "Interface" => properties.interface = Some(item_string(&value, &key)?),
+            "Connectivity" => properties.connectivity = Some(item_u32(&value, &key)?),
+            "ConnectivityCheckUri" => {
+                properties.connectivity_check_uri = Some(item_string(&value, &key)?);
+            }
             "ActiveConnections" => {
                 properties.active_connections = Some(object_paths(
                     std::slice::from_ref(&value),
@@ -1175,7 +1183,7 @@ impl NetworkManagerProvider {
                     .ok_or_else(|| {
                         FlameError::invalid("NetworkManager profile settings reply is invalid")
                     })
-                    .and_then(|item| saved_profile_update_settings(item.clone(), &secret));
+                    .and_then(|item| saved_profile_update_settings(item.clone(), secret.as_str()));
                 let settings = self.clear_attempt_on_error(settings)?;
                 let queued = self.queue_update_saved_profile(
                     attempt,
@@ -1498,6 +1506,22 @@ impl NetworkManagerProvider {
         if let Some(value) = properties.wireless_hardware_enabled {
             self.status.snapshot.wifi_hardware_enabled = value;
         }
+        if let Some(value) = properties.connectivity {
+            self.connectivity = value;
+        }
+        if let Some(uri) = properties.connectivity_check_uri {
+            self.connectivity_check_uri = uri;
+        }
+        // Only a reported portal sets the marker. The URL is validated at this boundary, so an
+        // unsafe value leaves the marker present with no URL to open.
+        self.status.snapshot.captive_portal = if self.connectivity == CONNECTIVITY_PORTAL {
+            let url = flamewm_integrations_core::network::captive_portal_open_url(
+                &self.connectivity_check_uri,
+            );
+            Some(url.unwrap_or_default())
+        } else {
+            None
+        };
         if let Some(value) = properties.primary_connection {
             self.status.active_path = if value == "/" { String::new() } else { value };
             self.refresh_active_access_point();

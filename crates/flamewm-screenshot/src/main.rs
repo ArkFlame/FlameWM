@@ -7,6 +7,7 @@ mod last_region;
 mod notify;
 mod outputs;
 mod portal;
+mod portal_inhibit;
 mod portal_settings;
 mod record;
 mod region;
@@ -18,17 +19,22 @@ mod wayland;
 use capture::{Capture as _, Image, Rect};
 use flamewm_session_core::diagnostics::{fallback_log_path, install_panic_hook, session_log_path};
 use rustix::process::getuid;
+use signal_hook::SigId;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 use x11rb::connection::Connection;
 
@@ -110,7 +116,7 @@ Usage: flamewm-screenshot [--region|--full|--screen|--active|--window] [OPTIONS]
                    requires optional ffmpeg; output supports MP4, WebM or GIF\n\
   --fps N          Recording frame rate, 1..60 (default 30)\n\
   --audio-source SOURCE  Optional PulseAudio monitor source (off by default)\n\
-  --portal         Serve org.freedesktop.impl.portal.Screenshot on the session bus\n\
+  --portal         Serve org.freedesktop.impl.portal.Screenshot and Inhibit on the session bus\n\
   -h, --help       Show this help\n\
 Notes: Full, screen and region captures use compositor screencopy when available,\n\
 so native Wayland windows are visible. --window/--active select X11\n\
@@ -295,17 +301,13 @@ fn ensure_dir(dir: &Path, created: &mut HashSet<PathBuf>) -> Result<(), String> 
 }
 
 fn ensure_dir_cached(dir: &Path) -> Result<(), String> {
-    let cache = created_dirs();
-    if cache
+    // A poisoned lock still holds a valid set of created directories.
+    let mut created = created_dirs()
         .lock()
-        .map_err(|_| "directory cache is poisoned".to_string())?
-        .contains(dir)
-    {
+        .unwrap_or_else(PoisonError::into_inner);
+    if created.contains(dir) {
         return Ok(());
     }
-    let mut created = cache
-        .lock()
-        .map_err(|_| "directory cache is poisoned".to_string())?;
     ensure_dir(dir, &mut created)
 }
 
@@ -539,26 +541,207 @@ impl Drop for EncoderChild {
     }
 }
 
+/// Signals that stop a recording as its Stop action does: the terminal interrupt, termination and
+/// hang-up.
+fn stop_signals() -> [std::ffi::c_int; 3] {
+    [SIGINT, SIGTERM, SIGHUP]
+}
+
+/// Routes the stop signals to a recording until dropped. Each signal sets `stop`, which ends the
+/// recording, and `signalled`, which tells the outcome that a signal did it. Dropping restores the
+/// default behaviour, so the save after the recording and the process exit are unchanged. A signal
+/// that cannot be routed keeps its default behaviour and is reported.
+struct StopSignals(Vec<SigId>);
+
+impl StopSignals {
+    fn register(stop: &Arc<AtomicBool>, signalled: &Arc<AtomicBool>) -> Self {
+        let mut ids = Vec::new();
+        for sig in stop_signals() {
+            for flag in [stop, signalled] {
+                match signal_hook::flag::register(sig, Arc::clone(flag)) {
+                    Ok(id) => ids.push(id),
+                    Err(error) => {
+                        eprintln!("FlameWM: signal {sig} is not handled while recording: {error}");
+                    }
+                }
+            }
+        }
+        Self(ids)
+    }
+}
+
+impl Drop for StopSignals {
+    fn drop(&mut self) {
+        for id in self.0.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+/// Drains ffmpeg's stderr: copies it to ours as it arrives and keeps the tail. The thread ends at
+/// EOF, which comes once ffmpeg has exited.
+fn drain_stderr(
+    mut source: std::process::ChildStderr,
+) -> std::io::Result<thread::JoinHandle<record::StderrTail>> {
+    thread::Builder::new()
+        .name("flamewm-ffmpeg-stderr".to_owned())
+        .spawn(move || {
+            let mut tail = record::StderrTail::default();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match source.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        // The copy is best effort: a closed terminal must not stop the tail.
+                        let _ = std::io::stderr().write_all(&chunk[..n]);
+                        tail.push(&chunk[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            tail
+        })
+}
+
+/// Free space at or below this stops a recording early, so ffmpeg still has room for its trailer.
+const MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
+/// How often the output's filesystem is checked while a recording runs.
+const FREE_SPACE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bytes available to unprivileged writers, or `None` when the filesystem reports no block size.
+/// Saturates rather than overflowing on an implausible report.
+fn free_bytes(blocks_available: u64, block_size: u64) -> Option<u64> {
+    (block_size != 0).then(|| blocks_available.saturating_mul(block_size))
+}
+
+/// Whether `free` is below `min`: exactly `min` is still enough.
+fn space_low(free: u64, min: u64) -> bool {
+    free < min
+}
+
+/// Free bytes on the filesystem holding `dir`, or `None` when it cannot be read.
+fn free_space(dir: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(dir).ok()?;
+    free_bytes(stat.f_bavail, stat.f_frsize)
+}
+
+/// Checks free space each interval until `done` disconnects or `stop` is set. A low reading sets
+/// `low_space` before `stop`, so the outcome can tell an early stop from a user stop.
+fn watch_free_space(
+    dir: &Path,
+    stop: &AtomicBool,
+    low_space: &AtomicBool,
+    done: &mpsc::Receiver<()>,
+) {
+    let mut unreadable_reported = false;
+    loop {
+        match done.recv_timeout(FREE_SPACE_INTERVAL) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // The sender is dropped once the writer has finished.
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match free_space(dir) {
+            Some(free) if space_low(free, MIN_FREE_BYTES) => {
+                low_space.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                return;
+            }
+            Some(_) => {}
+            None if !unreadable_reported => {
+                unreadable_reported = true;
+                eprintln!(
+                    "FlameWM: free space of {} cannot be read; not watched",
+                    dir.display()
+                );
+            }
+            None => {}
+        }
+    }
+}
+
+/// One recording's free-space watch on its own thread. `finish` wakes it and waits, so it never
+/// outlives the recording.
+struct DiskWatch {
+    done: mpsc::Sender<()>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl DiskWatch {
+    /// `None` when the thread cannot start: the recording then continues unwatched.
+    fn start(dir: PathBuf, stop: &Arc<AtomicBool>, low_space: &Arc<AtomicBool>) -> Option<Self> {
+        let (done, done_rx) = mpsc::channel();
+        let stop = Arc::clone(stop);
+        let low_space = Arc::clone(low_space);
+        let spawned = thread::Builder::new()
+            .name("flamewm-disk-watch".to_owned())
+            .spawn(move || watch_free_space(&dir, &stop, &low_space, &done_rx));
+        match spawned {
+            Ok(handle) => Some(Self {
+                done,
+                thread: handle,
+            }),
+            Err(error) => {
+                eprintln!("FlameWM: free space is not watched: {error}");
+                None
+            }
+        }
+    }
+
+    fn finish(self) {
+        // Dropping the sender disconnects the channel, which wakes the watch at once.
+        drop(self.done);
+        let _ = self.thread.join();
+    }
+}
+
+/// Appends ffmpeg's last error line, when it printed one, to a failure message.
+fn with_detail(message: String, detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) => format!("{message}: {detail}"),
+        None => message,
+    }
+}
+
 /// Combines the writer result with the encoder's exit. An encoder that dies early closes its
 /// stdin, so the writer fails first (`Broken pipe`); the exit code it chose is the real cause and
-/// is appended. A signal status is ours: `finish_encoder` killed an encoder that was still running.
+/// is appended, with ffmpeg's last error line when it printed one. A signal status is ours:
+/// `finish_encoder` killed an encoder that was still running. After a stop signal ffmpeg may close
+/// its input before the last frame lands, so a writer failure is kept as a stop, and the reason is
+/// reported. That stop keeps the file but returns `None`: the writer's counts died with its error,
+/// so the caller must not report them as zero.
 fn encoder_outcome(
     recorded: Result<record::Stats, String>,
     status: Result<std::process::ExitStatus, String>,
-) -> Result<record::Stats, String> {
+    stopped: bool,
+    detail: Option<&str>,
+) -> Result<Option<record::Stats>, String> {
     match recorded {
         Ok(stats) => {
             let status = status?;
             if status.success() {
-                Ok(stats)
+                Ok(Some(stats))
             } else {
-                Err(format!("recording failed: ffmpeg exited {status}"))
+                Err(with_detail(
+                    format!("recording failed: ffmpeg exited {status}"),
+                    detail,
+                ))
             }
         }
         Err(error) => match status {
-            Ok(status) if !status.success() && status.signal().is_none() => {
-                Err(format!("{error}; ffmpeg exited {status}"))
+            Ok(status) if stopped => {
+                eprintln!(
+                    "FlameWM: recording stopped by a signal; ffmpeg ended with {status}: {error}"
+                );
+                Ok(None)
             }
+            Ok(status) if !status.success() && status.signal().is_none() => Err(with_detail(
+                format!("{error}; ffmpeg exited {status}"),
+                detail,
+            )),
             _ => Err(error),
         },
     }
@@ -571,7 +754,7 @@ fn record_video(
     path: &Path,
     audio_source: Option<&str>,
     make_source: impl FnOnce() -> Result<record::Source, String> + Send,
-) -> Result<record::Stats, String> {
+) -> Result<Option<record::Stats>, String> {
     // The claimed file is always one this process created, so every failure path below may
     // remove it without risking a foreign file. ffmpeg overwrites that empty file with -y.
     claim_output(path)?;
@@ -586,13 +769,21 @@ fn record_video(
     };
     // ffmpeg reads a relative path that starts with '-' as an option; an absolute path never is.
     let output = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = output.parent().unwrap_or(output.as_path()).to_path_buf();
+    // Refused before ffmpeg starts; the claimed file is removed by `partial`.
+    if free_space(&dir).is_some_and(|free| space_low(free, MIN_FREE_BYTES)) {
+        return Err("not enough free space to record".to_owned());
+    }
     let mut encoder = match std::process::Command::new("ffmpeg")
         .args(args)
         .arg("-y")
         .arg(&output)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::piped())
+        // Its own process group: a terminal interrupt reaches only this process, which stops and
+        // finishes the file, rather than ffmpeg ending early under the recording.
+        .process_group(0)
         .spawn()
     {
         Ok(child) => EncoderChild { child, armed: true },
@@ -601,8 +792,19 @@ fn record_video(
             return Err(record::ffmpeg_spawn_error(&e));
         }
     };
-    // The modal selection is already closed. Stderr is inherited so no unread pipe can
-    // deadlock ffmpeg or build an unbounded log buffer here.
+    // Drained from the start, since an unread pipe would block ffmpeg. The tail names the cause
+    // if the recording fails.
+    let stderr_drain = match encoder.child.stderr.take() {
+        Some(source) => drain_stderr(source).map_err(|e| format!("ffmpeg stderr: {e}"))?,
+        None => return Err("ffmpeg stderr unavailable".to_owned()),
+    };
+    // A stop signal ends the recording through `stop`, as the indicator's Stop does; `signalled`
+    // records that one did. The registrations last until ffmpeg has exited.
+    let stop = Arc::new(AtomicBool::new(false));
+    let signalled = Arc::new(AtomicBool::new(false));
+    let signals = StopSignals::register(&stop, &signalled);
+    let low_space = Arc::new(AtomicBool::new(false));
+    // The modal selection is already closed.
     let recorded = (|| -> Result<record::Stats, String> {
         let stdin = encoder
             .child
@@ -610,11 +812,11 @@ fn record_video(
             .take()
             .ok_or("ffmpeg stdin unavailable")?;
         let mut stdin = record::EncoderInput::new(stdin).map_err(|e| e.to_string())?;
-        let stop = Arc::new(AtomicBool::new(false));
         let indicator = notify::recording_indicator(Arc::clone(&stop));
         if indicator.is_none() {
             eprintln!("FlameWM: stop indicator unavailable; recording ends after {duration} s");
         }
+        let watch = DiskWatch::start(dir.clone(), &stop, &low_space);
         let result = record::run(
             make_source,
             &mut stdin,
@@ -622,6 +824,9 @@ fn record_video(
             Duration::from_secs(duration),
             &stop,
         );
+        if let Some(watch) = watch {
+            watch.finish();
+        }
         drop(stdin); // EOF lets ffmpeg finish the container.
         drop(indicator);
         result
@@ -636,8 +841,19 @@ fn record_video(
         let _ = encoder.child.kill();
         let _ = encoder.child.wait();
     }
-    let outcome = encoder_outcome(recorded, status);
+    // ffmpeg has exited (reaped above or by finish_encoder), so its stderr is at EOF and the drain
+    // has ended.
+    let detail = stderr_drain.join().unwrap_or_default().last_error_line();
+    drop(signals);
+    let stopped = signalled.load(Ordering::Relaxed);
+    let outcome = encoder_outcome(recorded, status, stopped, detail.as_deref());
     partial.keep = outcome.is_ok();
+    if partial.keep && low_space.load(Ordering::Relaxed) {
+        eprintln!(
+            "FlameWM: recording saved; stopped with {} MiB free",
+            MIN_FREE_BYTES / (1024 * 1024)
+        );
+    }
     outcome
 }
 
@@ -647,6 +863,15 @@ fn annotate_native(image: Image) -> Result<Option<Image>, String> {
     let (conn, screen) =
         x11rb::connect(None).map_err(|e| format!("annotation requires XWayland: {e}"))?;
     ui::annotate(&conn, screen, image)
+}
+
+/// Shows a failure as a desktop notification, since a keybinding run has no terminal to read the
+/// error from, and passes the result on so the exit status is unchanged.
+fn report<T>(what: &str, result: Result<T, String>) -> Result<T, String> {
+    if let Err(error) = &result {
+        notify::failed(what, error);
+    }
+    result
 }
 
 /// Encodes, saves, copies and announces one finished capture. Shared by the X11 and Wayland paths.
@@ -708,6 +933,17 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let o = parse(args)?;
+    let what = if o.record.is_some() {
+        "Recording failed"
+    } else {
+        "Screenshot failed"
+    };
+    report(what, capture_or_record(o))
+}
+
+/// Runs one capture or recording once the arguments are parsed. `run` turns its failure into a
+/// notification, so the X11 and Wayland paths and the recording path all report the same way.
+fn capture_or_record(o: Options) -> Result<(), String> {
     // Full-output, region and window-mode captures use screencopy when available: the X11 root
     // never holds native Wayland windows. Recording probes once and crops screencopy frames when
     // the selection fits; X11 is used only when screencopy is unavailable (see --help).
@@ -855,17 +1091,20 @@ fn run(args: &[String]) -> Result<(), String> {
             o.audio_source.as_deref(),
             make_source,
         )?;
-        eprintln!(
-            "FlameWM: {} frames written, {} captured, {} dropped{}",
-            stats.written,
-            stats.captured,
-            stats.dropped,
-            if stats.truncated {
-                "; final frame truncated"
-            } else {
-                ""
-            }
-        );
+        // `None` after a stop-signal writer failure: its error already explained the stop.
+        if let Some(stats) = stats {
+            eprintln!(
+                "FlameWM: {} frames written, {} captured, {} dropped{}",
+                stats.written,
+                stats.captured,
+                stats.dropped,
+                if stats.truncated {
+                    "; final frame truncated"
+                } else {
+                    ""
+                }
+            );
+        }
         println!("{}", path.display());
         return Ok(());
     }
@@ -1277,22 +1516,84 @@ mod tests {
         let killed = std::process::ExitStatus::from_raw(9);
         let clean = std::process::ExitStatus::from_raw(0);
         assert_eq!(
-            encoder_outcome(writer_error(), Ok(exited_one)),
+            encoder_outcome(writer_error(), Ok(exited_one), false, None),
             Err("encoder write failed: Broken pipe; ffmpeg exited exit status: 1".to_owned())
         );
-        assert_eq!(encoder_outcome(writer_error(), Ok(killed)), writer_error());
         assert_eq!(
-            encoder_outcome(writer_error(), Err("wait failed".to_owned())),
+            encoder_outcome(writer_error(), Ok(killed), false, None),
             writer_error()
         );
         assert_eq!(
-            encoder_outcome(Ok(record::Stats::default()), Ok(exited_one)),
+            encoder_outcome(writer_error(), Err("wait failed".to_owned()), false, None),
+            writer_error()
+        );
+        assert_eq!(
+            encoder_outcome(Ok(record::Stats::default()), Ok(exited_one), false, None),
             Err("recording failed: ffmpeg exited exit status: 1".to_owned())
         );
         assert_eq!(
-            encoder_outcome(Ok(record::Stats::default()), Ok(clean)),
-            Ok(record::Stats::default())
+            encoder_outcome(Ok(record::Stats::default()), Ok(clean), false, None),
+            Ok(Some(record::Stats::default()))
         );
+    }
+
+    #[test]
+    fn encoder_failure_quotes_ffmpeg_own_error_line() {
+        let exited_one = std::process::ExitStatus::from_raw(1 << 8);
+        let detail = Some("[out] No space left on device");
+        assert_eq!(
+            encoder_outcome(
+                Err("encoder write failed: Broken pipe".to_owned()),
+                Ok(exited_one),
+                false,
+                detail
+            ),
+            Err(
+                "encoder write failed: Broken pipe; ffmpeg exited exit status: 1: \
+                 [out] No space left on device"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            encoder_outcome(Ok(record::Stats::default()), Ok(exited_one), false, detail),
+            Err(
+                "recording failed: ffmpeg exited exit status: 1: [out] No space left on device"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn stop_signal_keeps_the_file_when_ffmpeg_closed_its_input() {
+        fn writer_error() -> Result<record::Stats, String> {
+            Err("encoder write failed: Broken pipe".to_owned())
+        }
+        let exited_one = std::process::ExitStatus::from_raw(1 << 8);
+        let clean = std::process::ExitStatus::from_raw(0);
+        // A stop keeps the file, and its counts are unknown: `None`, never a zero count.
+        assert_eq!(encoder_outcome(writer_error(), Ok(clean), true, None), Ok(None));
+        assert_eq!(
+            encoder_outcome(writer_error(), Ok(exited_one), true, None),
+            Ok(None)
+        );
+        assert_eq!(
+            encoder_outcome(writer_error(), Err("wait failed".to_owned()), true, None),
+            writer_error()
+        );
+    }
+
+    #[test]
+    fn stop_signals_are_interrupt_termination_and_hangup() {
+        assert_eq!(stop_signals(), [SIGINT, SIGTERM, SIGHUP]);
+    }
+
+    #[test]
+    fn free_space_threshold_is_exact_and_unknown_block_size_is_not_zero() {
+        assert!(!space_low(MIN_FREE_BYTES, MIN_FREE_BYTES));
+        assert!(space_low(MIN_FREE_BYTES - 1, MIN_FREE_BYTES));
+        assert_eq!(free_bytes(10, 0), None);
+        assert_eq!(free_bytes(10, 4096), Some(40960));
+        assert_eq!(free_bytes(u64::MAX, 4096), Some(u64::MAX));
     }
 
     #[test]

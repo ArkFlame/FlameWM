@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 /// The applications, by the executable name each one is installed as.
-const APPLICATIONS: [&str; 9] = [
+const APPLICATIONS: [&str; 10] = [
     "flamewm",
     "flamewm-desktop",
     "flamewm-shell",
@@ -20,6 +20,7 @@ const APPLICATIONS: [&str; 9] = [
     "flamewm-finder",
     "flamewm-settings",
     "flamewm-task-manager",
+    "flamewm-calculator",
     "flamefetch",
 ];
 
@@ -72,6 +73,9 @@ fn main() -> ExitCode {
         }
         "flamewm-task-manager" => {
             return exit_on_error("flamewm-task-manager", flamewm_task_manager::run());
+        }
+        "flamewm-calculator" => {
+            return exit_on_error("flamewm-calculator", flamewm_calculator_app::run());
         }
         _ => {
             eprintln!(

@@ -706,6 +706,7 @@ dependencies = [
 name = "flamewm-apps"
 version = "0.2.85"
 dependencies = [
+ "flamewm-calculator-app",
  "flamewm-desktop",
  "flamewm-explorer",
  "flamewm-finder",
@@ -777,6 +778,22 @@ dependencies = [
  "flamewm-equalizer",
  "flamewm-integrations-linux",
  "inotify",
+]
+
+[[package]]
+name = "flamewm-calculator"
+version = "0.2.85"
+
+[[package]]
+name = "flamewm-calculator-app"
+version = "0.2.85"
+dependencies = [
+ "flamewm-api",
+ "flamewm-calculator",
+ "flamewm-control-dbus",
+ "flamewm-render-compiler",
+ "flamewm-ui-core",
+ "flamewm-ui-x11",
 ]
 
 [[package]]
@@ -888,6 +905,7 @@ dependencies = [
 name = "flamewm-dm-ipc"
 version = "0.0.0"
 dependencies = [
+ "rustix 1.1.6",
  "serde",
  "serde_json",
 ]
@@ -989,6 +1007,14 @@ dependencies = [
  "flamewm-render-compiler",
  "flamewm-ui-core",
  "flamewm-ui-x11",
+]
+
+[[package]]
+name = "flamewm-inhibit"
+version = "0.2.85"
+dependencies = [
+ "dbus",
+ "flamewm-dbus-reactor",
 ]
 
 [[package]]
@@ -1146,6 +1172,7 @@ dependencies = [
  "flamewm-session-core",
  "png",
  "rustix 1.1.6",
+ "signal-hook",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
@@ -1390,6 +1417,7 @@ name = "flamewm-wm"
 version = "0.2.85"
 dependencies = [
  "flamewm-api",
+ "flamewm-applications",
  "flamewm-control-core",
  "flamewm-control-dbus",
  "flamewm-dbus-reactor",
@@ -1417,6 +1445,7 @@ dependencies = [
  "flamewm-control-wire",
  "flamewm-frame-source",
  "flamewm-image-core",
+ "flamewm-inhibit",
  "flamewm-integrations-linux",
  "flamewm-platform",
  "flamewm-profiler",
@@ -1427,6 +1456,7 @@ dependencies = [
  "flamewm-space",
  "flamewm-ui-core",
  "flamewm-window-core",
+ "flamewm-xsettings",
  "fontdue",
  "libseat",
  "log",
@@ -1448,13 +1478,16 @@ version = "0.2.85"
 dependencies = [
  "calloop 0.14.4",
  "chrono",
+ "dbus",
  "flamewm-api",
  "flamewm-applications",
  "flamewm-clipboard",
  "flamewm-control-dbus",
  "flamewm-control-wire",
+ "flamewm-dbus-reactor",
  "flamewm-debug",
  "flamewm-image-core",
+ "flamewm-inhibit",
  "flamewm-integrations-linux",
  "flamewm-platform",
  "flamewm-profiler",
@@ -1466,6 +1499,7 @@ dependencies = [
  "flamewm-window-core",
  "flamewm-x11-desktop",
  "inotify",
+ "rustix 1.1.6",
  "x11rb 0.14.0",
 ]
 
@@ -1483,6 +1517,17 @@ dependencies = [
  "flamewm-api",
  "flamewm-session-core",
  "rustix 1.1.6",
+ "x11rb 0.14.0",
+]
+
+[[package]]
+name = "flamewm-xembed-tray"
+version = "0.2.85"
+dependencies = [
+ "dbus",
+ "flamewm-api",
+ "flamewm-dbus-reactor",
+ "flamewm-reactor",
  "x11rb 0.14.0",
 ]
 

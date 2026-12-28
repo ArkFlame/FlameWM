@@ -164,6 +164,41 @@ impl ShellLoop {
         }
     }
 
+    /// Applies a refetched bootstrap (see `control_actions::request_shell_refresh`). Only domains
+    /// whose content changed are dirtied, so a refetch that finds nothing new costs no repaint.
+    /// Start-menu state is left alone: rebuilding it would reset an open menu's query and view.
+    pub(crate) fn apply_shell_refresh(&mut self, snapshot: ShellSnapshot) {
+        self.shell.apply_bootstrap(snapshot);
+    }
+
+    /// Requests a bootstrap refetch; coalesces onto one in flight. Also called when the control
+    /// service gains `BUS_NAME` (startup's signal source), since it needs the state it missed while
+    /// the name was unowned.
+    pub(crate) fn request_shell_refresh(&self) {
+        flamewm_shell::control_actions::request_shell_refresh(self.dispatcher.as_ref());
+    }
+
+    /// Logs a pager click that produces no control request. An empty cache is a state gap, so it
+    /// also triggers a refetch; an empty cell is the user's choice and only gets the log line.
+    pub(crate) fn note_ignored_workspace_click(&self, action: &str) {
+        if self.shell.snapshot().workspaces.is_some() {
+            crate::log_limit::emit(
+                "workspace click ignored",
+                format_args!(
+                    "flamewm-shell: workspace click {action} ignored: no workspace in that cell"
+                ),
+            );
+        } else {
+            crate::log_limit::emit(
+                "workspace click ignored",
+                format_args!(
+                    "flamewm-shell: workspace click {action} ignored: cache empty, refetching"
+                ),
+            );
+            self.request_shell_refresh();
+        }
+    }
+
     pub(crate) fn note_signal(&mut self, signal: &flamewm_control_wire::ControlSignal) {
         if let flamewm_control_wire::ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
             self.apply_settings_snapshot(snapshot);
@@ -195,7 +230,7 @@ impl ShellLoop {
         if matches!(request, ControlRequest::ApplySettings(_)) {
             self.settings_duplicate_reprojected.set(false);
         }
-        flamewm_shell::control_actions::enqueue_action(self.dispatcher.as_ref(), request);
+        flamewm_shell::control_actions::enqueue_user_action(self.dispatcher.as_ref(), request);
     }
 
     pub(crate) fn network_secret_request(&self, submit: bool) -> Option<ControlRequest> {

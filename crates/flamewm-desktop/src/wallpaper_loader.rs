@@ -423,7 +423,7 @@ impl WallpaperLoader {
                 Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) => {
-                    eprintln!("desktop: wallpaper wake drain failed: {error}");
+                    flamewm_api::diag_eprintln!("desktop: wallpaper wake drain failed: {error}");
                     break;
                 }
             }
@@ -515,7 +515,7 @@ fn wallpaper_worker(
         if let Err(error) = wake_write.write(&[1])
             && error.kind() != ErrorKind::WouldBlock
         {
-            eprintln!("desktop: wallpaper wake failed: {error}");
+            flamewm_api::diag_eprintln!("desktop: wallpaper wake failed: {error}");
         }
     }
 }

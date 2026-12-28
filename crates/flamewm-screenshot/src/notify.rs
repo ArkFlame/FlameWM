@@ -9,8 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use flamewm_dbus_reactor::{
-    BusKind, BusPump, Message, MessageDisposition, MessageItem, MessageItemArray, MessageItemDict,
-    MessageType, Signature,
+    BusKind, BusPump, Message, MessageDisposition, MessageItem, MessageType, NotifyRequest,
 };
 
 const NOTIFY_NAME: &str = "org.freedesktop.Notifications";
@@ -55,37 +54,19 @@ fn notify_call(
     expire_ms: i32,
     urgency: Option<u8>,
 ) -> Result<Message, String> {
-    let items: Vec<MessageItem> = actions
-        .iter()
-        .map(|action| MessageItem::Str((*action).to_owned()))
-        .collect();
-    let actions =
-        MessageItemArray::new(items, Signature::new("as").expect("valid action signature"))
-            .map_err(|error| format!("invalid action array: {error:?}"))?;
-    let mut hint_items = Vec::new();
-    if let Some(level) = urgency {
-        hint_items.push((
-            MessageItem::Str("urgency".to_owned()),
-            MessageItem::Variant(Box::new(MessageItem::Byte(level))),
-        ));
+    NotifyRequest {
+        app_name: "FlameWM",
+        replaces_id: 0,
+        summary,
+        body,
+        actions,
+        hints: urgency
+            .map(|level| ("urgency", MessageItem::Byte(level)))
+            .into_iter()
+            .collect(),
+        expire_ms,
     }
-    let hints = MessageItemDict::new(
-        hint_items,
-        Signature::new("s").expect("valid hint key signature"),
-        Signature::new("v").expect("valid hint value signature"),
-    )
-    .map_err(|error| format!("invalid hint dict: {error:?}"))?;
-    Ok(
-        Message::new_method_call(NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "Notify")?
-            .append1("FlameWM")
-            .append1(0_u32)
-            .append1("")
-            .append1(summary)
-            .append1(body)
-            .append1(actions)
-            .append1(hints)
-            .append1(expire_ms),
-    )
+    .into_message()
 }
 
 fn close_call(id: u32) -> Result<Message, String> {
@@ -156,12 +137,29 @@ fn is_stop_action(message: &Message, id: u32) -> bool {
             .is_ok_and(|(invoked, action)| invoked == id && action == "stop")
 }
 
+/// Escapes the three characters a notification daemon reads as markup in a body. `&` goes first so
+/// the entities added for `<` and `>` are not escaped a second time.
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The success body, or `None` when there is nothing to announce. The path is user-chosen text in a
+/// markup body, so it is escaped.
+fn captured_body(saved: Option<&Path>, copied: bool) -> Option<String> {
+    let saved = saved.map(|path| escape_markup(&path.to_string_lossy()));
+    match (saved.as_deref(), copied) {
+        (Some(path), true) => Some(format!("Saved to {path} and copied to clipboard")),
+        (Some(path), false) => Some(format!("Saved to {path}")),
+        (None, true) => Some("Copied to clipboard".to_owned()),
+        (None, false) => None,
+    }
+}
+
 pub fn captured(saved: Option<&Path>, copied: bool) {
-    let body = match (saved, copied) {
-        (Some(path), true) => format!("Saved to {} and copied to clipboard", path.display()),
-        (Some(path), false) => format!("Saved to {}", path.display()),
-        (None, true) => "Copied to clipboard".to_owned(),
-        (None, false) => return,
+    let Some(body) = captured_body(saved, copied) else {
+        return;
     };
     let pump = match BusPump::connect(BusKind::Session) {
         Ok(pump) => pump,
@@ -182,6 +180,28 @@ pub fn captured(saved: Option<&Path>, copied: bool) {
     flush_before_drop(&pump, "screenshot notification");
 }
 
+/// Tells the user that a screenshot or recording failed, since a keybinding run has no terminal to
+/// show the stderr line. Only the failure path calls this; a success uses [`captured`].
+pub fn failed(what: &str, error: &str) {
+    let pump = match BusPump::connect(BusKind::Session) {
+        Ok(pump) => pump,
+        Err(bus_error) => {
+            eprintln!("FlameWM: notification unavailable: {bus_error}");
+            return;
+        }
+    };
+    // Notification bodies are markup in most daemons, so the error text is escaped and kept short.
+    let body = escape_markup(&error.chars().take(240).collect::<String>());
+    let Ok(call) = notify_call(what, &body, &[], 6000, Some(1)) else {
+        return;
+    };
+    if let Err(bus_error) = pump.send(call) {
+        eprintln!("FlameWM: notification unavailable: {bus_error}");
+        return;
+    }
+    flush_before_drop(&pump, "failure notification");
+}
+
 /// Visible "Stop recording" control: a persistent notification whose Stop action sets `stop`.
 /// A single session-bus client sends `Notify`/`CloseNotification` and receives `ActionInvoked`.
 pub struct StopIndicator {
@@ -192,6 +212,8 @@ pub struct StopIndicator {
     reader: Option<JoinHandle<()>>,
 }
 
+/// Shows the persistent "Stop recording" notification and returns its control once the reader holds
+/// the notification id. `None` when no indicator could be shown.
 ///
 /// The caller waits a bounded time for the reader to report the notification id. The reader does
 /// the bus work (`Connect`, then `AddMatch` and `Notify`, each reply bounded by `REPLY_TIMEOUT`),
@@ -263,7 +285,12 @@ pub fn recording_indicator(stop: Arc<AtomicBool>) -> Option<StopIndicator> {
 /// sets `shutdown`, so the loop condition is always rechecked after the wake.
 fn listen_for_stop(pump: BusPump, id: u32, stop: Arc<AtomicBool>, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Acquire) {
-        if pump.wait_ready(WAIT_FOREVER).is_err() {
+        if let Err(error) = pump.wait_ready(WAIT_FOREVER) {
+            // The bus failed under a live recording: the stop control ends here and the recording
+            // runs to its duration. A failure after `Drop` set `shutdown` is the expected teardown.
+            if !shutdown.load(Ordering::Acquire) {
+                eprintln!("FlameWM: recording stop control lost: {error}");
+            }
             break;
         }
         let mut invoked = false;
@@ -475,6 +502,32 @@ mod tests {
             Some("type='signal',interface='org.freedesktop.Notifications'")
         );
         assert!(!args.next());
+    }
+
+    #[test]
+    fn success_body_escapes_the_path_and_keeps_its_wording() {
+        let path = Path::new("/home/a&b/<shot>.png");
+        assert_eq!(
+            captured_body(Some(path), true).as_deref(),
+            Some("Saved to /home/a&amp;b/&lt;shot&gt;.png and copied to clipboard")
+        );
+        assert_eq!(
+            captured_body(Some(path), false).as_deref(),
+            Some("Saved to /home/a&amp;b/&lt;shot&gt;.png")
+        );
+        assert_eq!(
+            captured_body(None, true).as_deref(),
+            Some("Copied to clipboard")
+        );
+        assert_eq!(captured_body(None, false), None);
+    }
+
+    #[test]
+    fn markup_escape_runs_ampersand_first() {
+        assert_eq!(
+            escape_markup("a & <b> &amp;"),
+            "a &amp; &lt;b&gt; &amp;amp;"
+        );
     }
 
     #[test]

@@ -1,18 +1,18 @@
 //! Fullscreen mode-lease request queue. `State` queues; the DRM dispatch (drm/lease.rs) drains.
 //! Ungated so non-`drm` builds compile the State hooks (they only queue, nothing consumes them).
 
-#![cfg_attr(not(feature = "drm"), allow(dead_code))]
-
 use crate::model::WindowId;
 use crate::state::State;
 
 /// Opt-in switch for real temporary modes. Off: every request keeps the desktop mode and sends no
 /// commit, so the default path never modesets. No user setting feeds it yet; flip only after a read
 /// frame of a mode change is recorded.
+#[cfg(feature = "drm")]
 pub(crate) const MODE_LEASE_OPT_IN: bool = false;
 
 /// The window (and its generation) that asked for a temporary mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "drm"), allow(dead_code))] // `generation` is read only by the DRM lease
 pub(crate) struct Owner {
     pub window: u64,
     /// Bumped each time the window is re-created or re-fullscreened; a stale generation never
@@ -24,24 +24,29 @@ pub(crate) struct Owner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EndReason {
     FocusLost,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "drm"))]
     AltTabConfirmed,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "drm"))]
     Minimized,
     Exit,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "drm"))]
     Crash,
+    /// VT switch: only the DRM session raises it.
+    #[cfg(feature = "drm")]
     Vt,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "drm"))]
     Hotplug,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "drm"))]
     Suspend,
     /// The window left fullscreen while it kept the lease.
     Unfullscreen,
 }
 
-/// A request queued by `State` for the DRM dispatch to apply.
+/// A request queued by `State` for the DRM dispatch to apply. Non-`drm` builds construct these
+/// through the `cfg!(feature = "drm")` guards in `request_mode_lease` and `release_mode_lease`, but
+/// never read the fields, so the lint is allowed for the non-`drm` build only.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "drm"), allow(dead_code))]
 pub(crate) enum LeaseRequest {
     /// Fullscreen began on `output`; `want` is the window's own size before fullscreen.
     Begin {
@@ -64,6 +69,7 @@ pub(crate) struct LeaseQueue {
 
 /// Index of the mode whose size equals `want` exactly, preferring the highest refresh. `modes` holds
 /// `(width, height, vrefresh)`. `None` when no mode has that size, so no mode switch is planned.
+#[cfg(feature = "drm")]
 pub(crate) fn target_mode_index(modes: &[(u16, u16, u32)], want: (u16, u16)) -> Option<usize> {
     modes
         .iter()

@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use flamewm_integrations_linux::PortalFileChooser;
+use flamewm_integrations_linux::portal_file_chooser::x11_parent_window;
+use flamewm_ui_x11::current_normal_window_xid;
 
 type WakeWriter = Arc<Mutex<UnixStream>>;
 struct RegisteredWake {
@@ -71,13 +73,15 @@ pub struct WallpaperChooserWorker {
 }
 
 impl WallpaperChooserWorker {
-    pub fn start() -> Result<Self, String> {
+    /// `parent_window` is the portal window identifier, captured on the UI thread by
+    /// [`portal_parent_window`] before the worker starts.
+    pub fn start(parent_window: String) -> Result<Self, String> {
         let (sender, result) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("flamewm-settings-wallpaper-portal".to_owned())
             .spawn(move || {
                 let outcome = PortalFileChooser::connect()
-                    .and_then(|chooser| chooser.choose_wallpaper(""))
+                    .and_then(|chooser| chooser.choose_wallpaper(&parent_window))
                     .map_err(|error| error.to_string());
                 publish_background_completion(&sender, outcome);
             })
@@ -102,6 +106,14 @@ impl WallpaperChooserWorker {
             )),
         }
     }
+}
+
+/// The portal `parent_window` for a dialog opened from Settings: `x11:<XID>` of the newest open
+/// Settings window on the calling thread (the UI loop thread). Empty when no X11 window is open
+/// there, which leaves the dialog unattached but still usable.
+#[must_use]
+pub(crate) fn portal_parent_window() -> String {
+    current_normal_window_xid().map(x11_parent_window).unwrap_or_default()
 }
 
 /// Wakes the Settings runtime after any background operation publishes a result.

@@ -143,7 +143,7 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
             single_reply(reply)?,
             "lease",
         )?)),
-        (IFACE_CLIPBOARD, "Select" | "Clear") => {
+        (IFACE_CLIPBOARD, "Select" | "Remove" | "Clear") => {
             expect_reply_arity(reply, 0)?;
             Ok(ControlResponse::Unit)
         }
@@ -180,6 +180,7 @@ pub fn decode_reply(call: &WireCall, reply: &WireReply) -> Result<ControlRespons
             | "SetAirplaneMode"
             | "ConnectKnown"
             | "ConnectWifi"
+            | "JoinHiddenWifi"
             | "SubmitNetworkSecret"
             | "CancelNetworkSecret"
             | "Disconnect"

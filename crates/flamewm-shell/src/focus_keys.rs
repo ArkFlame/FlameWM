@@ -68,6 +68,19 @@ mod tests {
         assert_eq!(tab_focus_after(&key("Shift", "Down"), None, 3), None);
     }
 
+    // OBSERVABLE: a lone stop consumes Tab and Shift+Tab and keeps focus on itself (`Some(0)`, not
+    // `None`), so the key does not fall through to the surface beneath; a stale focus stays in range.
+    // MUTATION: returning `None` for one stop lets Tab leak out of the popup; a zero-stop modulo panics.
+    #[test]
+    fn a_lone_stop_consumes_tab_and_stays_on_itself() {
+        assert_eq!(tab_focus_after(&key("", "Tab"), None, 1), Some(0));
+        assert_eq!(tab_focus_after(&key("", "Tab"), Some(0), 1), Some(0));
+        assert_eq!(tab_focus_after(&key("Shift", "Tab"), Some(0), 1), Some(0));
+        assert_eq!(tab_focus_after(&key("", "ISO_Left_Tab"), None, 1), Some(0));
+        assert_eq!(tab_focus_after(&key("", "Tab"), Some(7), 1), Some(0));
+        assert_eq!(tab_focus_after(&key("", "Tab"), Some(0), 0), None);
+    }
+
     // OBSERVABLE: Up and Down step one row and clamp at both ends; Tab is not a list key.
     #[test]
     fn up_and_down_walk_a_list_and_clamp_without_wrapping() {

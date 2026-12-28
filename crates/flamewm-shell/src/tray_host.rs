@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use flamewm_api::Point;
 use flamewm_dbus_reactor::BusWatch;
 use flamewm_tray::{
-    parse_layout, plan_overflow, top_level_rows, IconCacheKey, IconPixmap, ItemAction, ItemKey,
-    ItemProps, LayoutReply, Status, TrayMenuRow, TrayWatcher,
+    menu_rows, parse_layout, plan_overflow, IconCacheKey, IconPixmap, ItemAction, ItemKey,
+    ItemProps, LayoutReply, Status, TrayMenuRow, TrayRowKind, TrayWatcher,
 };
 use flamewm_ui_x11::{
     ActionPhase, PointerButton, RuntimeImage, SurfaceEvent, SurfaceHandle, SurfaceRuntime,
@@ -33,7 +33,8 @@ pub const SLOT_COUNT: usize = 6;
 pub const SLOT_ACTION_PREFIX: &str = "tray.sni.";
 /// Action of the overflow chevron.
 pub const OVERFLOW_ACTION: &str = "tray.sni.overflow";
-/// Rows the flat dbusmenu popup can show; the task-menu markup carries this many `tray.menu.<n>`.
+/// Rows one dbusmenu popup level can show; the task-menu markup carries this many `tray.menu.<n>`.
+/// A level with more rows shows only its first `TRAY_MENU_ROWS`; scrolling is not implemented.
 pub const TRAY_MENU_ROWS: usize = 10;
 /// Action prefix of the dbusmenu popup rows.
 pub const TRAY_MENU_ACTION_PREFIX: &str = "tray.menu.";
@@ -110,8 +111,19 @@ pub fn best_pixmap(keys: &[IconCacheKey], edge: u32) -> Option<&IconCacheKey> {
         })
 }
 
+/// Row index named by a popup action (`tray.menu.<n>`); `None` for other actions and rows past the
+/// projected popup.
+fn menu_row_index(action: &str) -> Option<usize> {
+    action
+        .strip_prefix(TRAY_MENU_ACTION_PREFIX)?
+        .parse::<usize>()
+        .ok()
+        .filter(|index| *index < TRAY_MENU_ROWS)
+}
+
 /// Dbusmenu popup row `action` (`tray.menu.<n>`) of an open tray menu, as the `Event` target.
-/// `None` for other menus, other actions, out-of-range rows, and disabled rows.
+/// `None` for other menus, other actions, out-of-range rows, disabled rows, dividers, submenu
+/// parents and the `Back` row: those are handled by [`drill_tray_menu`].
 #[must_use]
 pub fn menu_row_target(
     kind: &crate::ContextMenuKind,
@@ -121,20 +133,66 @@ pub fn menu_row_target(
         key,
         menu_path,
         rows,
+        ..
     } = kind
     else {
         return None;
     };
-    let index = action
-        .strip_prefix(TRAY_MENU_ACTION_PREFIX)?
-        .parse::<usize>()
-        .ok()
-        .filter(|index| *index < TRAY_MENU_ROWS)?;
-    let row = rows.get(index).filter(|row| row.enabled)?;
-    Some((key.clone(), menu_path.clone(), row.id))
+    let row = rows
+        .get(menu_row_index(action)?)
+        .filter(|row| row.enabled)?;
+    matches!(row.kind, TrayRowKind::Action | TrayRowKind::Toggle(_))
+        .then(|| (key.clone(), menu_path.clone(), row.id))
 }
 
-/// A dbusmenu layout that is ready to show as the flat popup.
+/// The popup after a submenu row or the `Back` row of an open tray menu is pressed. `None` when the
+/// action is not such a row, the row is disabled, or there is no level to return to.
+#[must_use]
+pub fn drill_tray_menu(
+    kind: &crate::ContextMenuKind,
+    action: &str,
+) -> Option<crate::ContextMenuKind> {
+    let crate::ContextMenuKind::TrayItem {
+        key,
+        menu_path,
+        rows,
+        trail,
+    } = kind
+    else {
+        return None;
+    };
+    let (rows, trail) = match rows.get(menu_row_index(action)?)? {
+        TrayMenuRow {
+            kind: TrayRowKind::Submenu(children),
+            enabled: true,
+            ..
+        } => {
+            let level = std::iter::once(TrayMenuRow::back())
+                .chain(children.iter().cloned())
+                .collect::<Vec<TrayMenuRow>>();
+            let mut trail = trail.clone();
+            trail.push(rows.clone());
+            (level, trail)
+        }
+        TrayMenuRow {
+            kind: TrayRowKind::Back,
+            ..
+        } => {
+            let mut trail = trail.clone();
+            let previous = trail.pop()?;
+            (previous, trail)
+        }
+        _ => return None,
+    };
+    Some(crate::ContextMenuKind::TrayItem {
+        key: key.clone(),
+        menu_path: menu_path.clone(),
+        rows,
+        trail,
+    })
+}
+
+/// A dbusmenu layout that is ready to show as the popup's top level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuOpen {
     pub key: ItemKey,
@@ -203,12 +261,20 @@ fn visible_entries(entries: Vec<(ItemKey, ItemProps)>) -> Vec<(ItemKey, ItemProp
         .collect()
 }
 
+/// The hover text of a tray slot: the item's ToolTip title, else its own title.
+fn tooltip_text(props: &ItemProps) -> &str {
+    if props.tooltip_title.is_empty() {
+        &props.title
+    } else {
+        &props.tooltip_title
+    }
+}
+
 /// True when two item snapshots differ in a field `TrayHost::project_into` paints. The
-/// projection reads only item order/count, the shown icon (`ItemProps::shown_icon`, which depends
-/// on `status`) and the per-panel scale; `title`, `tooltip_title`, `menu_path` and `item_is_menu`
-/// feed the popup and hit-testing but write no tray node. Keeping those out of the dirty decision
-/// stops hover tooltip churn from re-projecting every panel. Extend this if `project_into` starts
-/// reading another field.
+/// projection reads item order/count, the shown icon (`ItemProps::shown_icon`, which depends on
+/// `status`), the hover text (`tooltip_text`, written as the slot's `title`) and the per-panel
+/// scale. `menu_path` and `item_is_menu` feed the popup and hit-testing only, so a change to them
+/// does not re-project every panel. Extend this if `project_into` starts reading another field.
 fn projection_visible_changed(old: &[(ItemKey, ItemProps)], new: &[(ItemKey, ItemProps)]) -> bool {
     old.len() != new.len()
         || old
@@ -221,6 +287,7 @@ fn projection_visible_changed(old: &[(ItemKey, ItemProps)], new: &[(ItemKey, Ite
                     || old_props.icon_pixmaps != new_props.icon_pixmaps
                     || old_props.attention_icon_name != new_props.attention_icon_name
                     || old_props.attention_icon_pixmaps != new_props.attention_icon_pixmaps
+                    || tooltip_text(old_props) != tooltip_text(new_props)
             })
 }
 
@@ -291,9 +358,10 @@ fn slot_image(slot: &mut SlotImage, pixmap: &IconPixmap, key: &IconCacheKey) -> 
 /// is the only lost capability: the shell, panel, dock and window management keep running.
 fn record_tray_unavailable(cause: impl std::fmt::Display) {
     use flamewm_session_core::diagnostics::{
-        append_record, session_log_path, BlastRadius, FailureCode, FailureRecord,
+        append_record, current_user_fallback_log_path, session_log_path, BlastRadius, FailureCode,
+        FailureRecord,
     };
-    let fallback = std::path::PathBuf::from("/tmp/flamewm-session.log");
+    let fallback = current_user_fallback_log_path();
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let log = session_log_path(
         std::env::var_os("XDG_STATE_HOME").as_deref(),
@@ -354,18 +422,30 @@ pub struct TrayHost {
 }
 
 impl TrayHost {
-    /// Claims the `StatusNotifier` watcher name. `None` when another watcher already owns it;
-    /// the shell then runs without a tray.
+    /// Claims the `StatusNotifier` watcher name, or joins the watcher another process holds. `None`
+    /// only when the session dial or the claim fails; the shell then runs without a tray.
     #[must_use]
     pub fn connect() -> Option<Self> {
         // Covers the StatusNotifier name claims and AddMatch round trips (blocking, bus-bound).
         let scope = flamewm_profiler::ProfilePoint::new("shell.tray.connect");
         let _s = scope.start();
-        match TrayWatcher::connect() {
-            Ok(watcher) => {
+        Self::from_opened(flamewm_dbus_reactor::BusPump::connect(
+            flamewm_dbus_reactor::BusKind::Session,
+        ))
+    }
+
+    /// Builds the tray over the session connection a worker dialed. The watcher's name claims still
+    /// run here, so call it from the reactor's dial callback, never before the first frame. `None`
+    /// when the dial or the name claims fail; the shell then runs without a tray.
+    #[must_use]
+    pub fn from_opened(
+        opened: flamewm_api::FlameResult<flamewm_dbus_reactor::BusPump>,
+    ) -> Option<Self> {
+        match opened.and_then(Self::from_pump) {
+            Ok(host) => {
                 // The connected decision emits no notice; the host stays live.
                 debug_assert!(tray_degrade_cause(&TrayStartup::Connected).is_none());
-                Some(Self::from_watcher(watcher))
+                Some(host)
             }
             Err(error) => {
                 let startup = TrayStartup::WatcherUnavailable(error.message);
@@ -384,6 +464,12 @@ impl TrayHost {
     /// dials on a worker thread and hands the connection here, so the reactor only claims the names.
     pub fn from_pump(pump: flamewm_dbus_reactor::BusPump) -> flamewm_api::FlameResult<Self> {
         TrayWatcher::from_pump(pump).map(Self::from_watcher)
+    }
+
+    /// Gives up the watcher and host names this host's connection holds. A replacement host calls
+    /// it before its own claim, so the old connection cannot keep the name it is about to drop.
+    pub fn release_names(&self) -> Result<(), String> {
+        self.watcher.release_names().map_err(|error| error.message)
     }
 
     fn from_watcher(watcher: TrayWatcher) -> Self {
@@ -414,9 +500,9 @@ impl TrayHost {
             self.revision = Some(revision);
             let entries = visible_entries(self.watcher.entries());
             // The watcher revision moves on any registry change, but the panel only paints the
-            // projection inputs. A tooltip/title/menu-path-only change (the common hover
-            // traffic while crossing the tray) still updates the snapshot for hit-testing and
-            // menu routing, yet must not force a full re-projection of every panel.
+            // projection inputs. A menu-path-only change still updates the snapshot for
+            // hit-testing and menu routing, yet must not force a full re-projection of every
+            // panel. A hover-text change does re-project, since it is painted as the slot title.
             if entries != self.entries {
                 if projection_visible_changed(&self.entries, &entries) {
                     self.dirty = true;
@@ -544,7 +630,7 @@ impl TrayHost {
         };
         let request = self.menu_request.take()?;
         let rows = match reply {
-            LayoutReply::Menu(node) => top_level_rows(&parse_layout(&node)),
+            LayoutReply::Menu(node) => menu_rows(&parse_layout(&node)),
             LayoutReply::Failed => Vec::new(),
         };
         if rows.is_empty() {
@@ -588,6 +674,29 @@ impl TrayHost {
         let action = event.action.action.as_str();
         if !action.starts_with(SLOT_ACTION_PREFIX) {
             return false;
+        }
+        // A wheel tick over an item is a `Scroll` step, not a press. The native layer delivers each
+        // tick once, as a `Motion` event carrying the wheel button (render-x11 `node_wheel_targets`).
+        // Every phase of a wheel button is consumed here, so a wheel never sets the pressed slot or
+        // activates the item.
+        let wheel = match PointerButton::from_raw_x(event.action.button) {
+            PointerButton::WheelUp => Some(-1),
+            PointerButton::WheelDown => Some(1),
+            _ => None,
+        };
+        if let Some(delta) = wheel {
+            if event.action.phase == ActionPhase::Motion && event.action.inside {
+                let slot = action
+                    .strip_prefix(SLOT_ACTION_PREFIX)
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|slot| *slot < SLOT_COUNT);
+                if let Some((key, _)) = slot.and_then(|slot| self.item_for_slot(slot)) {
+                    if let Err(error) = self.watcher.scroll(key, delta) {
+                        flamewm_api::diag_eprintln!("flamewm-shell: tray scroll failed: {error}");
+                    }
+                }
+            }
+            return true;
         }
         if event.action.phase == ActionPhase::Press {
             let pressed = if event.action.inside {
@@ -825,6 +934,7 @@ impl TrayHost {
                     project_tray_button(document, &slot_id, false)?;
                     paint.slots[slot] = Some(SlotPaint::Hidden);
                 }
+                paint.tips[slot] = None;
                 continue;
             };
             if !matches!(
@@ -833,6 +943,13 @@ impl TrayHost {
             ) {
                 document.visible(&slot_id, true)?;
                 project_tray_button(document, &slot_id, true)?;
+            }
+            // The hover text is the item's ToolTip title (or its title). Written only when it
+            // changes, so a re-projection with the same text touches no node.
+            let tip = tooltip_text(props);
+            if paint.tips[slot].as_deref() != Some(tip) {
+                document.attribute(&slot_id, "title", tip)?;
+                paint.tips[slot] = Some(tip.to_owned());
             }
             let (icon_name, icon_pixmaps) = props.shown_icon();
             if let Some(key) = best_pixmap(icon_pixmaps, edge) {
@@ -929,6 +1046,8 @@ enum SlotPaint {
 struct PanelTrayPaint {
     scale: Option<u32>,
     slots: [Option<SlotPaint>; SLOT_COUNT],
+    /// The hover text last written to each slot's `title`.
+    tips: [Option<String>; SLOT_COUNT],
     chevron: Option<bool>,
 }
 
@@ -1035,13 +1154,16 @@ mod tests {
                     id: 4,
                     label: "Open".into(),
                     enabled: true,
+                    kind: TrayRowKind::Action,
                 },
                 TrayMenuRow {
                     id: 5,
                     label: "Quit".into(),
                     enabled: false,
+                    kind: TrayRowKind::Action,
                 },
             ],
+            trail: Vec::new(),
         };
         assert_eq!(
             menu_row_target(&kind, "tray.menu.0"),
@@ -1056,7 +1178,68 @@ mod tests {
     }
 
     #[test]
-    fn attention_status_flip_reprojects_but_hover_fields_do_not() {
+    fn submenu_rows_drill_down_and_back_up_without_an_event() {
+        let key = ItemKey::new(":1.9", "/StatusNotifierItem").expect("key");
+        let child = |id: i32, label: &str| TrayMenuRow {
+            id,
+            label: label.into(),
+            enabled: true,
+            kind: TrayRowKind::Action,
+        };
+        let root = crate::ContextMenuKind::TrayItem {
+            key: key.clone(),
+            menu_path: "/MenuBar".to_owned(),
+            rows: vec![
+                TrayMenuRow {
+                    id: 10,
+                    label: "Steam".into(),
+                    enabled: true,
+                    kind: TrayRowKind::Submenu(vec![child(11, "Library")]),
+                },
+                TrayMenuRow {
+                    id: 12,
+                    label: "Off".into(),
+                    enabled: false,
+                    kind: TrayRowKind::Submenu(vec![child(13, "Hidden")]),
+                },
+            ],
+            trail: Vec::new(),
+        };
+        // A submenu parent is never an event target; a disabled one does not open.
+        assert_eq!(menu_row_target(&root, "tray.menu.0"), None);
+        assert_eq!(drill_tray_menu(&root, "tray.menu.1"), None, "disabled");
+
+        let inside = drill_tray_menu(&root, "tray.menu.0").expect("submenu opens");
+        let crate::ContextMenuKind::TrayItem { rows, trail, .. } = &inside else {
+            panic!("drilled popup stays a tray menu");
+        };
+        assert_eq!(rows[0].kind, TrayRowKind::Back);
+        assert_eq!(rows[1].label, "Library");
+        assert_eq!(trail.len(), 1);
+        assert_eq!(
+            menu_row_target(&inside, "tray.menu.1"),
+            Some((key.clone(), "/MenuBar".to_owned(), 11))
+        );
+        assert_eq!(
+            menu_row_target(&inside, "tray.menu.0"),
+            None,
+            "Back is no event"
+        );
+
+        let back = drill_tray_menu(&inside, "tray.menu.0").expect("back returns");
+        assert_eq!(back, root, "Back restores the level above exactly");
+        // A Back row with nothing above it cannot pop.
+        let stray = crate::ContextMenuKind::TrayItem {
+            key,
+            menu_path: "/MenuBar".to_owned(),
+            rows: vec![TrayMenuRow::back()],
+            trail: Vec::new(),
+        };
+        assert_eq!(drill_tray_menu(&stray, "tray.menu.0"), None);
+    }
+
+    #[test]
+    fn attention_status_and_hover_text_reproject_but_menu_path_does_not() {
         let key = ItemKey::new(":1.9", "/StatusNotifierItem").expect("key");
         let idle = ItemProps {
             icon_name: "chat".into(),
@@ -1074,14 +1257,40 @@ mod tests {
             &[(key.clone(), idle.clone())],
             &[(key.clone(), idle.clone())]
         ));
-        // The hover-only fields (title, tooltip, menu) stay out of the projection decision.
+        // The hover text is painted (the slot's `title`), so a retitle re-projects. A ToolTip title
+        // takes precedence over the item title, so retitling the item under a ToolTip does not.
         let retitled = ItemProps {
             title: "Other".into(),
             ..idle.clone()
         };
+        assert!(projection_visible_changed(
+            &[(key.clone(), idle.clone())],
+            &[(key.clone(), retitled.clone())]
+        ));
+        let tipped = ItemProps {
+            tooltip_title: "Tip".into(),
+            ..idle.clone()
+        };
+        assert!(projection_visible_changed(
+            &[(key.clone(), idle.clone())],
+            &[(key.clone(), tipped.clone())]
+        ));
+        let tipped_retitled = ItemProps {
+            title: "Other".into(),
+            ..tipped.clone()
+        };
+        assert!(!projection_visible_changed(
+            &[(key.clone(), tipped)],
+            &[(key.clone(), tipped_retitled)]
+        ));
+        // The menu path feeds the popup and hit-testing only.
+        let remenu = ItemProps {
+            menu_path: Some("/Other".into()),
+            ..idle.clone()
+        };
         assert!(!projection_visible_changed(
             &[(key.clone(), idle)],
-            &[(key, retitled)]
+            &[(key, remenu)]
         ));
     }
 

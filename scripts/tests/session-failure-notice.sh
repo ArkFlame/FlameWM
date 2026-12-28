@@ -118,7 +118,7 @@ while read -r src dst _; do
     case "$dst" in usr/libexec/flamewm/*) cp "$ROOT/$src" "$INSTALL/${dst##*/}" ;; esac
 done < <(grep -v '^#' "$ROOT/packaging/install-manifest.txt" | grep -v '^[[:space:]]*$')
 sed -i "2i printf installed >\"$H/installed-recovery.marker\"" "$INSTALL/flamewm-session-recovery"
-[[ -x "$INSTALL/flamewm-session-concurrency.sh" && -x "$INSTALL/flamewm-session-systemd.sh" ]]
+[[ -x "$INSTALL/flamewm-session-concurrency.sh" && -x "$INSTALL/flamewm-session-chain.sh" && -x "$INSTALL/flamewm-session-systemd.sh" ]]
 check "installed: concurrency and systemd helpers are staged" $?
 env -i PATH="$FAKEBIN:/usr/bin:/bin" HOME="$H" XDG_CACHE_HOME="$H/.cache" \
     FLAMEWM_RECOVERY_TTY=/dev/null FLAMEWM_RECOVERY_TIMEOUT_S=0 \

@@ -1,0 +1,60 @@
+<!doctype html><html><head><meta charset="utf-8"><title>FlameWM Calculator</title><link rel="stylesheet" href="../base/base.css"><link rel="stylesheet" href="calculator.css"></head><body id="calculator">
+  <div class="display">
+    <span id="expression" class="expression">0</span>
+    <span id="preview" class="preview"></span>
+    <span id="error" class="error"></span>
+  </div>
+  <div class="keypad">
+    <div class="row">
+      <span id="key-clear" class="key function" data-action="calc.clear">C</span>
+      <span id="key-open" class="key function" data-action="calc.open">(</span>
+      <span id="key-close" class="key function" data-action="calc.close">)</span>
+      <span id="key-back" class="key function" data-action="calc.back">Back</span>
+    </div>
+    <div class="row">
+      <span id="key-7" class="key" data-action="calc.7">7</span>
+      <span id="key-8" class="key" data-action="calc.8">8</span>
+      <span id="key-9" class="key" data-action="calc.9">9</span>
+      <span id="key-div" class="key function" data-action="calc.div">÷</span>
+    </div>
+    <div class="row">
+      <span id="key-4" class="key" data-action="calc.4">4</span>
+      <span id="key-5" class="key" data-action="calc.5">5</span>
+      <span id="key-6" class="key" data-action="calc.6">6</span>
+      <span id="key-mul" class="key function" data-action="calc.mul">×</span>
+    </div>
+    <div class="row">
+      <span id="key-1" class="key" data-action="calc.1">1</span>
+      <span id="key-2" class="key" data-action="calc.2">2</span>
+      <span id="key-3" class="key" data-action="calc.3">3</span>
+      <span id="key-sub" class="key function" data-action="calc.sub">-</span>
+    </div>
+    <div class="row">
+      <span id="key-0" class="key" data-action="calc.0">0</span>
+      <span id="key-dot" class="key" data-action="calc.dot">.</span>
+      <span id="key-power" class="key function" data-action="calc.power">^</span>
+      <span id="key-add" class="key function" data-action="calc.add">+</span>
+    </div>
+    <div class="row">
+      <span id="key-percent" class="key function" data-action="calc.percent">%</span>
+      <span id="key-pi" class="key function" data-action="calc.pi">pi</span>
+      <span id="key-e" class="key function" data-action="calc.e">e</span>
+      <span id="key-sqrt" class="key function" data-action="calc.sqrt">sqrt</span>
+    </div>
+    <div class="row">
+      <span id="key-sin" class="key function" data-action="calc.sin">sin</span>
+      <span id="key-cos" class="key function" data-action="calc.cos">cos</span>
+      <span id="key-tan" class="key function" data-action="calc.tan">tan</span>
+      <span id="key-ln" class="key function" data-action="calc.ln">ln</span>
+    </div>
+    <div class="row">
+      <span id="key-log" class="key function" data-action="calc.log">log</span>
+      <span id="key-exp" class="key function" data-action="calc.exp">exp</span>
+      <span id="key-abs" class="key function" data-action="calc.abs">abs</span>
+      <span id="key-round" class="key function" data-action="calc.round">round</span>
+    </div>
+    <div class="row">
+      <span id="key-equals" class="key primary" data-action="calc.equals">=</span>
+    </div>
+  </div>
+</body></html>

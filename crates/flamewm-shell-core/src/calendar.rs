@@ -113,6 +113,40 @@ fn monday_index(year: i32, month: u8, day: u8) -> u8 {
     ((h + 5).rem_euclid(7)) as u8
 }
 
+/// ISO 8601 week number (1..=53) of a Gregorian date. Weeks start on Monday, and week 1 is the
+/// week holding the year's first Thursday, so late-December days can belong to week 1 of the
+/// next year and early-January days to week 52 or 53 of the previous one.
+#[must_use]
+pub fn iso_week_number(year: i32, month: u8, day: u8) -> u8 {
+    let mut ordinal = i64::from(day);
+    for earlier in 1..month {
+        ordinal += i64::from(days_in_month(year, earlier));
+    }
+    // Monday=1..Sunday=7, the ISO weekday numbering.
+    let weekday = i64::from(monday_index(year, month, day)) + 1;
+    let week = (ordinal - weekday + 10) / 7;
+    let year = i64::from(year);
+    if week < 1 {
+        iso_weeks_in_year(year - 1) as u8
+    } else if week > iso_weeks_in_year(year) {
+        1
+    } else {
+        week as u8
+    }
+}
+
+/// Number of ISO weeks (52 or 53) in `year`. A year has 53 weeks when either it or the
+/// previous year starts a Thursday in that position (`p(y) == 4`, or `p(y - 1) == 3`).
+#[must_use]
+fn iso_weeks_in_year(year: i64) -> i64 {
+    let p = |y: i64| (y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400)).rem_euclid(7);
+    if p(year) == 4 || p(year - 1) == 3 {
+        53
+    } else {
+        52
+    }
+}
+
 /// Calendar month arithmetic: `delta` months from `year`/`month`, wrapping years.
 #[must_use]
 pub fn shift_month(year: i32, month: u8, delta: i32) -> (i32, u8) {
@@ -161,6 +195,23 @@ mod tests {
         assert_eq!(shift_month(2026, 10, -12), (2025, 10));
         assert_eq!(shift_month(2026, 10, 0), (2026, 10));
     }
+    #[test]
+    fn iso_week_numbers_match_known_dates() {
+        assert_eq!(iso_week_number(2026, 1, 1), 1);
+        assert_eq!(iso_week_number(2026, 9, 5), 36);
+        assert_eq!(iso_week_number(2028, 2, 29), 9);
+        // Late December Monday that belongs to next year's week 1.
+        assert_eq!(iso_week_number(2024, 12, 30), 1);
+        // 2026 has 53 ISO weeks, so 2027-01-03 (Sunday) closes week 53 of 2026.
+        assert_eq!(iso_week_number(2027, 1, 3), 53);
+        assert_eq!(iso_week_number(2027, 1, 4), 1);
+        // 2020 and 2026 both have 53 ISO weeks.
+        assert_eq!(iso_week_number(2020, 12, 31), 53);
+        assert_eq!(iso_week_number(2026, 12, 31), 53);
+        // The Monday after 2020's 53-week year opens week 1 of 2021.
+        assert_eq!(iso_week_number(2021, 1, 4), 1);
+    }
+
     #[test]
     fn october_2026_is_monday_first_with_leading_days() {
         let calendar = CalendarGrid::build_for_date(2026, 10, 2026, 10, 13).expect("valid month");

@@ -6,6 +6,9 @@ use super::*;
 pub(super) enum QuickOpenResolution {
     Presented,
     Failed,
+    /// The helper closed its own popup (Escape or outside release). The lease ends here; no
+    /// dismiss latch is set, because no click was swallowed by the shell.
+    ClosedByHelper,
     Stale,
 }
 
@@ -13,11 +16,12 @@ pub(super) fn apply_quick_open_result(
     session: &mut flamewm_shell_core::popup_session::PopupSession,
     result: OpenResult,
 ) -> QuickOpenResolution {
-    let (sequence, presented) = match result {
-        OpenResult::Presented(sequence) => (sequence, true),
+    let (sequence, resolution) = match result {
+        OpenResult::Presented(sequence) => (sequence, QuickOpenResolution::Presented),
         OpenResult::Refused(sequence)
         | OpenResult::RolledBack(sequence)
-        | OpenResult::HostExited(sequence) => (sequence, false),
+        | OpenResult::HostExited(sequence) => (sequence, QuickOpenResolution::Failed),
+        OpenResult::Closed(sequence) => (sequence, QuickOpenResolution::ClosedByHelper),
     };
     let Some(lease) = session.active().filter(|lease| lease.sequence == sequence) else {
         return QuickOpenResolution::Stale;
@@ -25,13 +29,12 @@ pub(super) fn apply_quick_open_result(
     if !is_quick_popup_kind(&lease.kind) {
         return QuickOpenResolution::Stale;
     }
-    if presented {
-        QuickOpenResolution::Presented
-    } else {
-        let close = session.close(sequence);
-        session.commit(&close);
-        QuickOpenResolution::Failed
+    if resolution == QuickOpenResolution::Presented {
+        return resolution;
     }
+    let close = session.close(sequence);
+    session.commit(&close);
+    resolution
 }
 
 pub(super) fn quick_popup_kind(

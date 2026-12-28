@@ -1,6 +1,8 @@
 //! Pointer buttons: titlebar clicks, double-click detection, and window grabs.
 
-use super::pointer::{consume_swallowed_button_release, forget_stale_swallowed_button};
+use super::pointer::{
+    consume_swallowed_button_release, forget_stale_swallowed_button, record_swallowed_button_press,
+};
 use super::*;
 
 /// A title-bar release that stayed inside the double-click slop, awaiting a possible second click.
@@ -155,6 +157,20 @@ impl State {
             .unwrap_or_default();
         let location = self.pointer;
         let pointer_pos = (location.x, location.y);
+        // An open Present Windows overview owns the pointer: a press picks the thumbnail under it, or closes
+        // the overview. The press is recorded as swallowed, so its release (`on_button`) never reaches a client.
+        if pressed && self.overview_visible() {
+            record_swallowed_button_press(button);
+            let point =
+                flamewm_api::Point::new(location.x.floor() as i32, location.y.floor() as i32);
+            self.overview_click(point);
+            return;
+        }
+        // A new press first ends a held press whose client lost the keyboard, so the press below is
+        // routed by the walk instead of into that client's implicit grab.
+        if pressed {
+            self.release_implicit_grab_for_press();
+        }
         // A locked pointer keeps its focus: the press goes to the locked game even though the
         // cursor (frozen where the lock began) may sit over another window or the dock.
         // While locked the hit test is skipped entirely: `scene_hit` keeps the press from clearing

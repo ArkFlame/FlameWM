@@ -159,6 +159,8 @@ fn run_session(
 ) -> Result<(), AnyError> {
     // One malloc arena and the mmap threshold, pinned before the WM starts its workers.
     flamewm_render_x11::return_large_frees_to_system();
+    // This process adopts windows, so its own launches may be judged by the adopted-window count.
+    flamewm_applications::launch_watch::observe_windows();
     flamewm_profiler::init_process("flamewm-wm");
     flamewm_debug::init_process("wm");
     let (settings_path, settings_source) = settings_path();
@@ -203,7 +205,7 @@ fn run_session(
     let mut mpris_registration = register(LinuxIntegrationSource::Mpris);
     let mut power_registration = register(LinuxIntegrationSource::Power);
     let mut power_profiles_registration = register(LinuxIntegrationSource::PowerProfiles);
-    let _bluetooth_registration = register(LinuxIntegrationSource::Bluetooth);
+    let mut bluetooth_registration = register(LinuxIntegrationSource::Bluetooth);
     // Kernel uevents, event-driven: a `power_supply` uevent (battery or AC change) reads sysfs
     // immediately, and an `rfkill` uevent (a radio switch changed) re-reads the Bluetooth block.
     // With this source live the 60 s battery fallback poll is disarmed, so an idle session has no
@@ -477,6 +479,14 @@ fn run_session(
         Rc::clone(&integrations),
         Rc::clone(&brightness_read_due_for_hook),
     );
+    // Lock-before-suspend: no bus connection unless the Settings switch or the env flag enables it. The
+    // switch is then live: `publish_settings_snapshot` starts or stops the watcher on each change.
+    crate::sleep_lock::install(
+        &reactor.borrow().handle(),
+        persisted_settings().is_some_and(|settings| settings.effective().lock_on_sleep),
+    );
+    // Session-bus inhibitions (video, calls) that hold the idle lock and display-off back.
+    let _inhibit_service = crate::inhibit_service::start(&reactor.borrow().handle());
     let published_revisions_for_hook = Rc::new(Cell::new(PublishedIntegrationRevisions::default()));
     let host_for_hook = Rc::clone(&host);
     let control_for_hook = Rc::clone(&control);
@@ -484,19 +494,49 @@ fn run_session(
     let settings_observer_for_hook = Rc::clone(&settings_observer);
     let idle_lock_for_hook = Rc::new(RefCell::new(idle::IdleLock::new()));
     let resource_emitter_for_hook = Rc::clone(&resource_emitter);
+    // A RandR change seen during a desktop hold is owed until the hold ends; it is not dropped.
+    let topology_resync_owed_for_hook = Rc::new(Cell::new(false));
+    // Failed refreshes retried so far, and the owned wake that makes the loop return when a retry is due.
+    // An owned slot, not the shared one: the CPU sampler and other owners keep their own deadlines.
+    let topology_resync_attempts_for_hook = Rc::new(Cell::new(0_u8));
+    let topology_resync_wake_for_hook = reactor.borrow_mut().owned_wake_deadline();
+    // Send pacing for the window list and system state: a change inside the shared interval is held.
+    let pacing_for_hook = Rc::new(SnapshotPacing::default());
 
     let result = run_with_hook(
         config,
         &catalog,
         &reactor,
         Rc::clone(&icon_service),
-        move |wm, conn, screen, changes| {
+        move |wm, conn, screen, mut changes| {
             wm.apply_decoration_tokens(crate::chrome::live_chrome_tokens())?;
             wm.apply_transition_settings(crate::animation::live_settings())?;
             let root = conn.setup().roots[screen].root;
+            // Brightness keys over an external output step that output (DDC or gamma gain) here, before
+            // the gamma upload below, so the new level lands this turn. The panel keeps the backlight
+            // path in `flush_wm_changes`.
+            if !changes.media_brightness_keys.is_empty() {
+                if let Some(connector) = wm
+                    .pointer_output_connector()
+                    .filter(|connector| !flamewm_api::output_brightness::is_panel_connector(connector))
+                {
+                    for key in changes.media_brightness_keys.iter() {
+                        let up = key == flamewm_platform::system::MediaBrightnessKey::Up;
+                        crate::output_brightness::step(&connector, up);
+                    }
+                    changes.media_brightness_keys = Default::default();
+                }
+            }
             idle_lock_for_hook
                 .borrow_mut()
                 .turn(&reactor_for_hook, conn.as_ref(), root);
+            // Idle dim: re-arms only when its live timeout or the inhibition changed. Runs before the
+            // gamma upload below, so a dim or restore lands this turn.
+            if let Err(error) = crate::idle_dim::turn(conn.as_ref()) {
+                eprintln!("flamewm: idle dim update failed: {error}");
+            }
+            // MIT-SCREEN-SAVER suspend follows the inhibitions: free unless the held state changed.
+            crate::inhibit::apply_suspend(conn.as_ref());
             // Display-off timeouts and pointer acceleration: free unless their live value changed.
             if let Err(error) = crate::display_off::apply(conn.as_ref()) {
                 eprintln!("flamewm: idle display-off update failed: {error}");
@@ -567,6 +607,7 @@ fn run_session(
                         | SystemAction::SetAirplaneMode(_)
                         | SystemAction::ConnectKnown { .. }
                         | SystemAction::ConnectWifi { .. }
+                        | SystemAction::JoinHiddenWifi { .. }
                         | SystemAction::SubmitNetworkSecret { .. }
                         | SystemAction::CancelNetworkSecret { .. }
                         | SystemAction::Disconnect
@@ -631,7 +672,17 @@ fn run_session(
                     }
                 }
                 if audio_changed {
-                    emit_system_signals(host, &control_for_hook);
+                    pacing_for_hook.note_system_changed();
+                    // The volume OSD for this change lands on the monitor under the pointer, so the
+                    // connector is published with the change, in the same turn the shell reads it.
+                    // An unchanged connector makes `update_output_brightness` a no-op.
+                    let update = flamewm_api::system::OutputBrightnessSnapshot {
+                        pointer_connector: wm.pointer_output_connector(),
+                        levels: Vec::new(),
+                    };
+                    if host.system_mut().update_output_brightness(update) {
+                        pacing_for_hook.note_system_changed();
+                    }
                 }
             }
             if let Some(error) = provider_error_for_hook.borrow_mut().take() {
@@ -655,7 +706,7 @@ fn run_session(
                 if published.network != Some(network_revision) {
                     let network = integrations.network_snapshot();
                     if host.system_mut().update_network(network) {
-                        emit_system_signals(host, &control_for_hook);
+                        pacing_for_hook.note_system_changed();
                     }
                     published.network = Some(network_revision);
                 }
@@ -663,7 +714,7 @@ fn run_session(
                 if published.power != Some(power_revision) {
                     let power = integrations.power_snapshot();
                     if host.system_mut().update_power(power) {
-                        emit_system_signals(host, &control_for_hook);
+                        pacing_for_hook.note_system_changed();
                     }
                     published.power = Some(power_revision);
                 }
@@ -671,7 +722,7 @@ fn run_session(
                 if published.power_profiles != Some(power_profiles_revision) {
                     let power_profiles = integrations.power_profiles_snapshot();
                     if host.system_mut().update_power_profiles(power_profiles) {
-                        emit_system_signals(host, &control_for_hook);
+                        pacing_for_hook.note_system_changed();
                     }
                     published.power_profiles = Some(power_profiles_revision);
                 }
@@ -679,13 +730,13 @@ fn run_session(
                 if published.bluetooth != Some(bluetooth_revision) {
                     let bluetooth = integrations.bluetooth_snapshot();
                     if host.system_mut().update_bluetooth(bluetooth) {
-                        emit_system_signals(host, &control_for_hook);
+                        pacing_for_hook.note_system_changed();
                     }
                     published.bluetooth = Some(bluetooth_revision);
                 }
                 // The panel backlight is a sysfs read (open/read/close), so it runs only when the
-                // ~1 s freshness deadline has passed. A brightness key already publishes its own
-                // observed level in the key handler below, so the key path is not delayed by this.
+                // ~1 s freshness deadline has passed. A brightness key publishes its stepped level in
+                // the key handler below, so the key path is not delayed by this.
                 let brightness_now = Instant::now();
                 match brightness_read_due_for_hook.get() {
                     // Not due yet: wake at the deadline so an external change is still picked up
@@ -693,12 +744,15 @@ fn run_session(
                     Some(due) if brightness_now < due => {
                         brightness_due_in = Some(due - brightness_now);
                     }
+                    // A queued write is in flight and the device still reports the level before it:
+                    // reading now would revert the stepped level. The reply drain clears the due time.
+                    _ if integrations.brightness_write_pending() => {}
                     _ => {
                         brightness_read_due_for_hook
                             .set(Some(brightness_now + std::time::Duration::from_secs(1)));
                         let brightness = integrations.brightness_snapshot();
                         if host.system_mut().update_brightness(brightness) {
-                            emit_system_signals(host, &control_for_hook);
+                            pacing_for_hook.note_system_changed();
                         }
                     }
                 }
@@ -707,7 +761,7 @@ fn run_session(
                     if published.media != Some(media_revision) {
                         let media = integrations.media_snapshot();
                         if host.system_mut().update_media(media) {
-                            emit_system_signals(host, &control_for_hook);
+                            pacing_for_hook.note_system_changed();
                         }
                         published.media = Some(media_revision);
                     }
@@ -735,6 +789,14 @@ fn run_session(
             refresh_provider(
                 &reactor_for_hook,
                 &mut power_profiles_registration,
+                &integrations_for_hook,
+                &provider_error_for_hook,
+            )?;
+            // A bus dropped or reconnected by this turn's reconcile moves the watch to the dormant fd or
+            // the new connection; the registration follows it here, so no stale fd stays registered.
+            refresh_provider(
+                &reactor_for_hook,
+                &mut bluetooth_registration,
                 &integrations_for_hook,
                 &provider_error_for_hook,
             )?;
@@ -767,7 +829,7 @@ fn run_session(
                     ),
                 )
             {
-                emit_system_signals(host, &control_for_hook);
+                pacing_for_hook.note_system_changed();
             }
             let now_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
             control_now_ms_for_hook.set(now_ms);
@@ -783,22 +845,48 @@ fn run_session(
             let panels_revision_before = host.panels_revision();
             // RandR hotplug/mode notifications mark the topology dirty.
             // While a fullscreen client holds a temporary mode, the desktop stays at its recorded
-            // geometry: skip the snapshot refresh but still consume the topology flag.
+            // geometry: the refresh waits, and the change stays owed until the hold ends.
             // Outputs the user changed through settings are adopted, never restored, even mid-game.
             wm.note_user_mode_outputs(host.engine_mut().take_user_mode_outputs());
             let desktop_held = wm.observe_desktop_mode();
-            if wm.take_display_topology_dirty() && !desktop_held {
+            if wm.take_display_topology_dirty() {
+                topology_resync_owed_for_hook.set(true);
+            }
+            if topology_resync_owed_for_hook.get() && !desktop_held {
+                topology_resync_owed_for_hook.set(false);
+                topology_resync_wake_for_hook.set(None);
                 // A new crtc set must receive the filter again: the cached crtc ids are gone.
                 crate::blue_light::invalidate();
                 crate::zoom_transform::invalidate();
                 crate::output_scale::invalidate();
                 match host.display_snapshot() {
                     Ok(displays) => {
+                        topology_resync_attempts_for_hook.set(0);
                         if let Err(error) = host.resync_panels_for_displays(&displays) {
                             eprintln!("flamewm: panel resync after display change failed: {error}");
                         }
                     }
-                    Err(error) => eprintln!("flamewm: display topology refresh failed: {error}"),
+                    Err(error) => {
+                        eprintln!("flamewm: display topology refresh failed: {error}");
+                        // The change stays owed for a bounded number of retries, each one timed by the
+                        // owned wake, so the loop does not spin on a server that keeps failing.
+                        let attempts = topology_resync_attempts_for_hook.get();
+                        match topology_resync::after_failure(attempts) {
+                            Some(next) => {
+                                topology_resync_attempts_for_hook.set(next);
+                                topology_resync_owed_for_hook.set(true);
+                                topology_resync_wake_for_hook
+                                    .set(Some(Instant::now() + topology_resync::RETRY_DELAY));
+                            }
+                            None => {
+                                topology_resync_attempts_for_hook.set(0);
+                                eprintln!(
+                                    "flamewm: display topology refresh dropped after {} retries; the next RandR event retries",
+                                    topology_resync::RETRY_LIMIT
+                                );
+                            }
+                        }
+                    }
                 }
             }
             // The transaction is retired before any native call, so a failed or disconnected-output
@@ -838,7 +926,9 @@ fn run_session(
             if let Some(signal) = wm.take_switcher_signal() {
                 emit_control(&control_for_hook, &signal);
             }
-            flush_wm_changes(host, &control_for_hook, &integrations_for_hook, changes)?;
+            flush_wm_changes(host, &control_for_hook, &pacing_for_hook, changes)?;
+            // Once per turn: every system change above and in the flush becomes one send, paced by the interval.
+            flush_system_signals(host, &control_for_hook, &pacing_for_hook);
             // Output work areas come from panels state plus the live Dock reserve (`set_output_work_areas`
             // applies it). Recompute them when either moved since the last hand-off to the window manager
             // (first turn always runs). A Dock setting change does not move the panels revision.
@@ -903,6 +993,10 @@ fn run_session(
             }
             // Queued switcher captures run next turn; a throttled replacement wakes at its due time.
             if let Some(delay) = wm.switcher_thumbs_wait() {
+                wait = Some(wait.map_or(delay, |current| current.min(delay)));
+            }
+            // A window list or system snapshot held by the send interval wakes the loop at its end.
+            if let Some(delay) = pacing_for_hook.wake_in(Instant::now()) {
                 wait = Some(wait.map_or(delay, |current| current.min(delay)));
             }
             drop(host_guard);
@@ -976,13 +1070,17 @@ fn stop_integrations(integrations: &RefCell<Option<LinuxIntegrationRuntime>>) {
     }
 }
 
-fn emit_system_signals<E>(host: &PlatformHost<E>, control: &ControlSlot)
+/// Sends the system snapshot when a change is pending and the send interval allows it. The revision
+/// check drops a send whose revision was already sent. A held change stays dirty for the wake.
+fn flush_system_signals<E>(host: &PlatformHost<E>, control: &ControlSlot, pacing: &SnapshotPacing)
 where
     E: flamewm_api::ports::EnginePorts,
 {
+    let revision = host.system_revision();
+    if !pacing.take_due_system(Instant::now(), revision) {
+        return;
+    }
     let snapshot = host.system_snapshot();
-    // Only `revision` is read after the move, so the snapshot goes to the payload cache without a clone.
-    let revision = snapshot.revision;
     emit_control_owned(control, ControlSignal::SystemSnapshotChanged { snapshot });
     emit_control(control, &ControlSignal::SystemChanged { revision });
 }
@@ -992,7 +1090,7 @@ where
 fn flush_wm_changes<E>(
     host: &mut PlatformHost<E>,
     control: &ControlSlot,
-    integrations: &RefCell<Option<LinuxIntegrationRuntime>>,
+    pacing: &SnapshotPacing,
     mut changes: WmChangeSet,
 ) -> Result<(), AnyError>
 where
@@ -1003,10 +1101,10 @@ where
     let start_menu_toggle = std::mem::take(&mut changes.start_menu_toggle);
     let launcher_toggle = std::mem::take(&mut changes.launcher_toggle);
     let dock_auto_hide_toggle = std::mem::take(&mut changes.dock_auto_hide_toggle);
-    let media_audio_key = changes.media_audio_key.take();
-    let media_brightness_key = changes.media_brightness_key.take();
+    let media_audio_keys = std::mem::take(&mut changes.media_audio_keys);
+    let media_brightness_keys = std::mem::take(&mut changes.media_brightness_keys);
     let session_lock_edge = changes.session_lock_edge.take();
-    for signal in collect_wm_signals(host, changes).map_err(any_from_flame)? {
+    for signal in collect_wm_signals(host, pacing, changes, Instant::now()).map_err(any_from_flame)? {
         emit_control(control, &signal);
     }
     if let Some(locked) = session_lock_edge {
@@ -1028,24 +1126,24 @@ where
     if dock_auto_hide_toggle && let Err(error) = host.toggle_dock_auto_hide() {
         eprintln!("flamewm: dock auto-hide toggle was not applied: {error:?}");
     }
-    if let Some(key) = media_audio_key {
+    // Every press of the turn is applied in order, so a held key that repeated twice steps twice.
+    for key in media_audio_keys.iter() {
         // A rejected write (stale generation, no sink, Pulse down) must not stop the WM.
         if let Err(error) = host.media_audio_key(key, crate::live_settings::volume_cap_percent()) {
             eprintln!("flamewm: media key {key:?} was not applied: {error:?}");
         }
     }
-    if let Some(key) = media_brightness_key {
+    // Each press steps from the level the platform already holds. The logind write is only queued,
+    // so the device still reports the old level here: it must not be read back, or the OSD would
+    // flash the old value and the next press would step from it. The final level is published by
+    // the reply drain plus the next turn's backlight read.
+    for key in media_brightness_keys.iter() {
+        let revision_before = host.system_revision();
         match host.media_brightness_key(key) {
-            // Publish the observed backlight in the same turn so the brightness OSD shows now.
+            // A press at the end of the range changes nothing, so it emits nothing.
             Ok(()) => {
-                let brightness = integrations
-                    .borrow_mut()
-                    .as_mut()
-                    .map(flamewm_integrations_linux::LinuxIntegrationRuntime::brightness_snapshot);
-                if let Some(brightness) = brightness
-                    && host.system_mut().update_brightness(brightness)
-                {
-                    emit_system_signals(host, control);
+                if host.system_revision() != revision_before {
+                    pacing.note_system_changed();
                 }
             }
             Err(error) => eprintln!("flamewm: brightness key {key:?} was not applied: {error:?}"),
@@ -1054,9 +1152,34 @@ where
     Ok(())
 }
 
+/// Pushes the cached window list when a pending change may go out at `now`. The list is the one the
+/// last refresh cached, so a send held by the interval reads the same windows when it finally goes.
+fn push_due_windows<E>(
+    host: &PlatformHost<E>,
+    pacing: &SnapshotPacing,
+    now: Instant,
+    signals: &mut Vec<ControlSignal>,
+) where
+    E: flamewm_api::ports::EnginePorts,
+{
+    if !pacing.take_due_windows(now) {
+        return;
+    }
+    let windows = host.cached_windows().to_vec();
+    let revision = windows
+        .iter()
+        .map(|window| window.state_generation)
+        .max()
+        .unwrap_or(0);
+    signals.push(ControlSignal::WindowsSnapshotChanged { revision, windows });
+    signals.push(ControlSignal::WindowsChanged { revision });
+}
+
 fn collect_wm_signals<E>(
     host: &mut PlatformHost<E>,
+    pacing: &SnapshotPacing,
     changes: WmChangeSet,
+    now: Instant,
 ) -> flamewm_api::FlameResult<Vec<ControlSignal>>
 where
     E: flamewm_api::ports::EnginePorts,
@@ -1071,18 +1194,14 @@ where
     if changes.windows {
         let panels_before = host.panels_snapshot();
         let occupancy_before = host.workspace_snapshot()?.occupancy;
-        if host.refresh_windows()? {
-            // `refresh_windows` already ran the port snapshot and cached it, and nothing in this
-            // turn mutates X state before the signal is built, so the cached windows are exactly
-            // this turn's snapshot: reuse them instead of sweeping every window property again.
-            let windows = host.cached_windows().to_vec();
-            let revision = windows
-                .iter()
-                .map(|window| window.state_generation)
-                .max()
-                .unwrap_or(0);
-            signals.push(ControlSignal::WindowsSnapshotChanged { revision, windows });
-            signals.push(ControlSignal::WindowsChanged { revision });
+        // `refresh_windows` caches the port snapshot, and nothing in this turn mutates X state before
+        // the signal is built, so the cached windows are exactly this turn's snapshot: no second sweep.
+        let refreshed = host.refresh_windows()?;
+        if refreshed {
+            pacing.note_windows_changed();
+        }
+        push_due_windows(host, pacing, now, &mut signals);
+        if refreshed {
             // Occupancy is window state, so the pager only hears about it when a count moves.
             let workspaces = host.workspace_snapshot()?;
             if workspaces.occupancy != occupancy_before {
@@ -1109,6 +1228,10 @@ where
             // publishes the panels snapshot, so it is read at most twice per turn.
             refreshed_panels = Some(panels);
         }
+    }
+    // A window list held by the interval is sent by a turn that carries no window change of its own.
+    if !changes.windows {
+        push_due_windows(host, pacing, now, &mut signals);
     }
     if changes.workspaces {
         let snapshot = match refreshed_workspaces {
@@ -1148,9 +1271,12 @@ mod brightness_wake;
 mod control;
 mod providers;
 mod settings;
+mod snapshot_pacing;
+mod topology_resync;
 
 use control::*;
 use providers::*;
+use snapshot_pacing::SnapshotPacing;
 pub(crate) use settings::settings_path;
 use settings::*;
 pub use settings::{persisted_appearance, persisted_cursor_theme};

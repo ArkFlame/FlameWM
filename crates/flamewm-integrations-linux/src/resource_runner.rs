@@ -14,13 +14,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::RangeInclusive;
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use flamewm_api::paths::XdgDirs;
-use flamewm_api::resource_mailbox::{FactSource, Receiver};
+use flamewm_api::ports::FdEvents;
+use flamewm_api::resource_mailbox::{FactSource, Receiver, Wakeup};
 use flamewm_api::resource_policy::{PriorityClass, UnitId, WindowResourceSnapshot};
 use flamewm_api::resource_sampler::{
     Context, Counter, Decision, Input, LeaseToken, PsiState, QuotaChange, Release, Stamp,
@@ -29,10 +31,13 @@ use flamewm_api::resource_status::{
     Availability, CapabilitiesSummary, ResourceStatus, RestoreHealth, StatusSlot,
 };
 use flamewm_api::resource_worker::{Action, Coordinator, Prefs};
+use flamewm_dbus_reactor::BusWatch;
 use flamewm_platform::resource_journal::{Journal, SessionMarker};
 use flamewm_platform::resource_lease::{
     AppliedLease, MAX_LEASE_MEMBERS, MemberIdentity, Property, Value, encode_lease,
 };
+use flamewm_reactor::BorrowedRawFd;
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd};
 
 use crate::process_identity::{is_app_scope, read_identity};
 use crate::resource_backend::{
@@ -51,8 +56,12 @@ use crate::resource_systemd_backend::SystemdResourceBackend;
 /// Demotion debounce handed to each per-session policy. No value is specified by the
 /// design documents yet; this is a placeholder to be confirmed before enabling control.
 const DEMOTION_MS: u64 = 5_000;
-/// Longest blocking wait, so that a stop request is observed promptly.
-const WAIT_CAP: Duration = Duration::from_millis(250);
+/// Longest idle wait. Every source that can wake the runner is in the wait set (the mailbox, the stop
+/// request, the bus descriptors) or has its deadline there, so this only bounds how long a missed
+/// edge can go unnoticed.
+const IDLE_CAP: Duration = Duration::from_secs(1);
+/// Longest wait when the mailbox has no readiness descriptor and bus descriptors cannot be polled.
+const FALLBACK_CAP: Duration = Duration::from_millis(250);
 /// Longest time the handle waits for the thread to finish on drop. Restores may still be settling
 /// after this, which detaches the thread; their leases stay journaled for the next session's sweep.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_millis(500);
@@ -84,6 +93,8 @@ const MEMBERS_MAX_BYTES: u64 = 4_096;
 /// Owns the runner thread. Dropping the handle requests a stop and joins within a deadline.
 pub struct RunnerHandle {
     stop: Arc<AtomicBool>,
+    /// Shares the runner's stop descriptor; written so a runner blocked in `poll` wakes at once.
+    stop_wake: OwnedFd,
     finished: Option<mpsc::Receiver<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -92,6 +103,8 @@ impl RunnerHandle {
     /// Requests shutdown without waiting for the thread to finish.
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        // A full counter means a wake is already pending, so a refused write needs no handling.
+        let _ = rustix::io::write(&self.stop_wake, &1u64.to_ne_bytes());
     }
 }
 
@@ -127,6 +140,8 @@ pub fn spawn(
     status: StatusSlot,
 ) -> io::Result<RunnerHandle> {
     let stop = Arc::new(AtomicBool::new(false));
+    let stop_wake = eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)?;
+    let handle_wake = stop_wake.try_clone()?;
     let degraded = Arc::new(AtomicBool::new(false));
     let (finished_tx, finished_rx) = mpsc::channel();
     let thread_stop = Arc::clone(&stop);
@@ -175,10 +190,11 @@ pub fn spawn(
                 pending: Vec::new(),
                 carried: VecDeque::new(),
             };
-            runner.run(receiver, thread_stop, finished_tx);
+            runner.run(receiver, thread_stop, stop_wake, finished_tx);
         })?;
     Ok(RunnerHandle {
         stop,
+        stop_wake: handle_wake,
         finished: Some(finished_rx),
         thread: Some(thread),
     })
@@ -427,13 +443,14 @@ impl Runner {
         mut self,
         receiver: Receiver<WindowResourceSnapshot, ()>,
         stop: Arc<AtomicBool>,
+        stop_wake: OwnedFd,
         _finished: mpsc::Sender<()>,
     ) {
         // Readiness is granted only by minted authority, which exists only after a clean sweep.
         self.facts.set_recovery_ready(self.authority.is_some());
         while !stop.load(Ordering::Acquire) {
             let now_us = self.now_us();
-            let wake = receiver.wait(self.wait_timeout(now_us));
+            let wake = self.wait_for_wake(&receiver, &stop_wake, now_us);
             let completions = self.backend.poll(now_us / 1000);
             self.conflict_feed
                 .turn(self.facts.conflicts_mut(), Instant::now());
@@ -1507,7 +1524,7 @@ impl Runner {
             return Vec::new();
         }
         // Consume the due deadline before any early return: a past deadline left in place makes
-        // `wait_timeout` zero on every turn, spinning this thread at full CPU while no plan or
+        // the wait budget zero on every turn, spinning this thread at full CPU while no plan or
         // coordinator exists to produce a new one.
         self.next_wake_us = None;
         let (Some(stamp), Some(coordinator)) = (self.stamp.clone(), self.coordinator.as_mut())
@@ -1521,11 +1538,81 @@ impl Runner {
         u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
-    fn wait_timeout(&self, now_us: u64) -> Duration {
-        self.next_wake_us.map_or(WAIT_CAP, |at| {
-            Duration::from_micros(at.saturating_sub(now_us)).min(WAIT_CAP)
-        })
+    /// Blocks until the mailbox, a bus, the backend or the stop request needs the thread, or until the
+    /// earliest deadline. Without a mailbox descriptor only its condition variable can wake the thread,
+    /// so the wait stays short and the bus descriptors are left out.
+    fn wait_for_wake(
+        &self,
+        receiver: &Receiver<WindowResourceSnapshot, ()>,
+        stop_wake: &OwnedFd,
+        now_us: u64,
+    ) -> Wakeup<WindowResourceSnapshot, ()> {
+        let now = Instant::now();
+        let budget = wait_budget([
+            self.next_wake_us
+                .map(|at| Duration::from_micros(at.saturating_sub(now_us))),
+            self.conflict_feed
+                .next_deadline(now)
+                .map(|at| at.saturating_duration_since(now)),
+            self.backend
+                .next_deadline_ms()
+                .map(|at| Duration::from_millis(at.saturating_sub(now_us / 1000))),
+        ]);
+        let Some(mailbox) = receiver.readiness_fd() else {
+            return receiver.wait(budget.min(FALLBACK_CAP));
+        };
+        let Ok(limit) = Timespec::try_from(budget) else {
+            return receiver.wait(FALLBACK_CAP);
+        };
+        let buses: Vec<BusWatch> = self
+            .conflict_feed
+            .watches()
+            .into_iter()
+            .chain(self.backend.wait_source())
+            .collect();
+        let raw: Vec<BorrowedRawFd> = buses
+            .iter()
+            .map(|watch| BorrowedRawFd(watch.fd))
+            .collect();
+        let mut fds = Vec::with_capacity(raw.len() + 2);
+        fds.push(PollFd::new(&mailbox, PollFlags::IN));
+        fds.push(PollFd::new(stop_wake, PollFlags::IN));
+        for (watch, fd) in buses.iter().zip(&raw) {
+            let mut flags = PollFlags::IN;
+            if watch.events.contains(FdEvents::WRITABLE) {
+                flags |= PollFlags::OUT;
+            }
+            fds.push(PollFd::new(fd, flags));
+        }
+        // A bus descriptor in hangup or error stays ready until it is read or dropped. The drain after
+        // this wait does that, but if it stays in that state the wait is bounded so the thread cannot
+        // spin. A failed poll likewise waits on the condition variable for a bounded time.
+        let idle = match rustix::event::poll(&mut fds, Some(&limit)) {
+            Ok(_) => {
+                let bus_hung_up = fds.iter().skip(2).any(|fd| {
+                    fd.revents()
+                        .intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+                });
+                if bus_hung_up {
+                    FALLBACK_CAP
+                } else {
+                    Duration::ZERO
+                }
+            }
+            Err(error) if error == rustix::io::Errno::INTR => Duration::ZERO,
+            Err(_) => FALLBACK_CAP,
+        };
+        receiver.wait(idle)
     }
+}
+
+/// The shortest of the deadlines, each as time from now, capped by [`IDLE_CAP`].
+#[must_use]
+fn wait_budget(deadlines: [Option<Duration>; 3]) -> Duration {
+    deadlines
+        .into_iter()
+        .flatten()
+        .fold(IDLE_CAP, |budget, deadline| budget.min(deadline))
 }
 
 /// Returns the registered scope for a policy unit only when its control group still matches.
@@ -1713,5 +1800,31 @@ fn submit(
             true
         }
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn wait_budget_takes_the_earliest_deadline_under_the_idle_cap() {
+        assert_eq!(wait_budget([None, None, None]), IDLE_CAP);
+        assert_eq!(
+            wait_budget([
+                Some(Duration::from_millis(40)),
+                None,
+                Some(Duration::from_millis(7)),
+            ]),
+            Duration::from_millis(7)
+        );
+        assert_eq!(
+            wait_budget([Some(Duration::from_secs(90)), None, None]),
+            IDLE_CAP
+        );
+        assert_eq!(
+            wait_budget([None, Some(Duration::ZERO), None]),
+            Duration::ZERO
+        );
     }
 }

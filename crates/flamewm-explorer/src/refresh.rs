@@ -36,6 +36,10 @@ pub const MAX_WAIT: Duration = Duration::from_secs(1);
 /// holding the thread (and the stop check, and the quiet-window clock) inside one drain.
 const MAX_READS_PER_WAKE: usize = 16;
 
+/// Delay before a watch that could not be re-armed is tried again. A folder that is gone stays
+/// unwatched until it returns or the watch is dropped.
+const REARM_RETRY: Duration = Duration::from_secs(2);
+
 const MASK: WatchMask = WatchMask::CREATE
     .union(WatchMask::DELETE)
     .union(WatchMask::MODIFY)
@@ -52,6 +56,26 @@ fn open_watch(dir: &Path) -> io::Result<Inotify> {
     let inotify = Inotify::init()?;
     inotify.watches().add(dir, MASK)?;
     Ok(inotify)
+}
+
+/// Replaces the instance with a fresh watch on `dir`. Dropping the old instance removes its watch,
+/// so a folder that moved away stops reporting. Returns whether `dir` is watched again.
+fn rearm(inotify: &mut Inotify, dir: &Path) -> bool {
+    match open_watch(dir) {
+        Ok(fresh) => {
+            *inotify = fresh;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether a burst says the watch itself ended: `IN_IGNORED` after a delete or unmount, or
+/// `IN_DELETE_SELF` and `IN_MOVE_SELF`. The instance reports nothing about the path after that.
+fn watch_invalidated(events: &[WatchEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event.kind, WatchEventKind::Invalidated))
 }
 
 /// Pure coalescing rule: fire once there is a pending change and the quiet period has elapsed
@@ -479,9 +503,16 @@ impl DirWatch {
                 // Typed events for the whole burst, held until the quiet/max-wait deadline so a
                 // rename split across buffers or wakeups still reaches the reducer as one pair.
                 let mut pending_events: Vec<WatchEvent> = Vec::new();
+                // Set while the watch is invalid and not yet re-armed; retried every `REARM_RETRY`.
+                let mut rearm_due = false;
                 loop {
                     let now = Instant::now();
-                    let timeout = poll_timeout_ms(pending, burst_start, now).map(|ms| Timespec {
+                    let mut timeout_ms = poll_timeout_ms(pending, burst_start, now);
+                    if rearm_due {
+                        let retry_ms = REARM_RETRY.as_millis() as i64;
+                        timeout_ms = Some(timeout_ms.map_or(retry_ms, |ms| ms.min(retry_ms)));
+                    }
+                    let timeout = timeout_ms.map(|ms| Timespec {
                         tv_sec: (ms / 1000) as _,
                         tv_nsec: ((ms % 1000) * 1_000_000) as _,
                     });
@@ -514,6 +545,11 @@ impl DirWatch {
                     let inotify_ready = fds[0].revents().intersects(PollFlags::IN);
                     if stop_ready {
                         break;
+                    }
+                    if rearm_due && rearm(&mut inotify, &watched) {
+                        // Events of the gap were never read, so the folder gets one full listing.
+                        rearm_due = false;
+                        notify(None);
                     }
                     if inotify_ready {
                         // Drain the whole kernel queue per wakeup instead of one 4 KiB buffer:
@@ -570,11 +606,21 @@ impl DirWatch {
                         pending = None;
                         burst_start = None;
                         let events = std::mem::take(&mut pending_events);
-                        // `notify` requests one complete listing either way; the names only pick
-                        // which rows re-stat. A rescanned burst reports unknown names, so the
-                        // rotating window takes over. The names are capped in `changed_names`.
-                        let names = changed_names(&events);
-                        plan_refresh(&events).apply(|| notify(None), |_| notify(names.clone()));
+                        if watch_invalidated(&events) {
+                            rearm_due = true;
+                        }
+                        // Re-arm before the listing is requested, so a change made after this point
+                        // reaches the new watch. A re-arm that closes a gap lists the folder in full.
+                        if rearm_due && rearm(&mut inotify, &watched) {
+                            rearm_due = false;
+                            notify(None);
+                        } else {
+                            // `notify` requests one complete listing either way; the names only pick
+                            // which rows re-stat. A rescanned burst reports unknown names, so the
+                            // rotating window takes over. The names are capped in `changed_names`.
+                            let names = changed_names(&events);
+                            plan_refresh(&events).apply(|| notify(None), |_| notify(names.clone()));
+                        }
                     }
                 }
             })?;
@@ -667,6 +713,48 @@ mod tests {
             .expect("refresh callback should fire after a file is created");
         drop(watch);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_is_rearmed_after_the_folder_is_moved_away_and_recreated() {
+        let root =
+            std::env::temp_dir().join(format!("flamewm-refresh-rearm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("Watched");
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let watch = DirWatch::spawn(&dir, move |names| {
+            let _ = tx.send(names);
+        })
+        .unwrap();
+        // The folder leaves the path (IN_MOVE_SELF) and a new folder takes its place.
+        fs::rename(&dir, root.join("Moved")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        // Probes written to the new folder must come back as named changes. Without the re-arm the
+        // old instance keeps reading the moved folder, so no probe is ever reported by name.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut named = false;
+        let mut probe = 0;
+        while !named && Instant::now() < deadline {
+            probe += 1;
+            fs::write(dir.join(format!("probe-{probe}.txt")), b"x").unwrap();
+            while let Ok(names) = rx.recv_timeout(Duration::from_millis(300)) {
+                if names.is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|name| name.to_string_lossy().starts_with("probe-"))
+                }) {
+                    named = true;
+                    break;
+                }
+            }
+        }
+        drop(watch);
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            named,
+            "a re-armed watch must report named changes in the recreated folder"
+        );
     }
 
     #[test]

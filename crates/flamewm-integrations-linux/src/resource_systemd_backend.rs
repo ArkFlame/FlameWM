@@ -10,6 +10,7 @@ use dbus::arg::{PropMap, RefArg, Variant};
 use dbus::{Message, MessageType, Path};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 use flamewm_dbus_reactor::{BusKind, BusPump, BusWatch, DormantWatch, MessageDisposition};
+use flamewm_integrations_core::dispatcher::MAX_DISPATCH_PER_TURN;
 
 use crate::mpris::retry_delay;
 use crate::resource_backend::{
@@ -46,6 +47,9 @@ pub struct SystemdResourceBackend {
     in_flight: Vec<InFlight>,
     completed: Vec<Completion>,
     early_jobs: Vec<JobRemoved>,
+    /// Set when the last bus drain stopped at its dispatch bound with messages possibly still queued,
+    /// so `poll` must run again without waiting for descriptor readiness.
+    backlog: bool,
     systemd_version: CachedSystemdVersion,
 }
 
@@ -135,6 +139,7 @@ impl SystemdResourceBackend {
             in_flight: Vec::new(),
             completed: Vec::new(),
             early_jobs: Vec::new(),
+            backlog: false,
             systemd_version: CachedSystemdVersion::Unprobed,
         };
         backend.try_connect(0);
@@ -275,6 +280,7 @@ impl SystemdResourceBackend {
     }
 
     fn drain_bus(&mut self) {
+        self.backlog = false;
         let Some(pump) = self.pump.as_ref() else {
             return;
         };
@@ -306,6 +312,7 @@ impl SystemdResourceBackend {
             MessageDisposition::Handled
         });
         let lost = outcome.is_err() || !pump.is_connected();
+        self.backlog = matches!(outcome, Ok(visited) if visited >= MAX_DISPATCH_PER_TURN);
         for event in events {
             match event {
                 Event::Job(job) => self.on_job(job),
@@ -516,6 +523,27 @@ impl ResourceBackend for SystemdResourceBackend {
     fn poll(&mut self, now_ms: u64) -> Vec<Completion> {
         self.turn(now_ms);
         std::mem::take(&mut self.completed)
+    }
+
+    fn wait_source(&self) -> Option<BusWatch> {
+        Some(self.watch())
+    }
+
+    fn next_deadline_ms(&self) -> Option<u64> {
+        if self.backlog {
+            return Some(self.now_ms);
+        }
+        // A reconnect is armed only while no bus is held; a held bus must not report a stale retry.
+        let retry = if self.pump.is_none() {
+            self.retry_at_ms
+        } else {
+            None
+        };
+        self.in_flight.iter().fold(retry, |earliest, entry| {
+            // An operation without a deadline gets one on the next turn, so that turn is due now.
+            let at = entry.deadline_ms.unwrap_or(self.now_ms);
+            Some(earliest.map_or(at, |current| current.min(at)))
+        })
     }
 }
 

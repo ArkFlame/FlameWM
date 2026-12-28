@@ -149,6 +149,7 @@ fn canonical_key_name(symbol: u64) -> Cow<'static, str> {
         0x1008_ff11 => Cow::Borrowed("XF86AudioLowerVolume"),
         0x1008_ff12 => Cow::Borrowed("XF86AudioMute"),
         0x1008_ff13 => Cow::Borrowed("XF86AudioRaiseVolume"),
+        0x1008_ffb2 => Cow::Borrowed("XF86AudioMicMute"),
         0xffbe..=0xffc9 => Cow::Owned(format!("F{}", symbol - 0xffbd)),
         // Legacy Cyrillic and Greek keysyms keep their hex name: shortcut capture resolves names
         // through `keysym_for_name`, which cannot map a non-ASCII character back to its keysym.

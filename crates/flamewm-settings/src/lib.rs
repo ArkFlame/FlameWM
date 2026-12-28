@@ -37,6 +37,14 @@ pub(crate) const APP_SOURCE: &str = concat!(
     include_str!("actions.rs"),
     include_str!("nav.rs"),
     include_str!("app_impl_1.rs"),
+    include_str!("app_impl_1/canvas.rs"),
+    include_str!("app_impl_1/defaults_text.rs"),
+    include_str!("app_impl_1/drag.rs"),
+    include_str!("app_impl_1/execute.rs"),
+    include_str!("app_impl_1/key.rs"),
+    include_str!("app_impl_1/pages.rs"),
+    include_str!("app_impl_1/poll.rs"),
+    include_str!("app_impl_1/refresh.rs"),
     include_str!("app_impl_2.rs"),
     include_str!("app_impl_3.rs"),
 );
@@ -250,6 +258,8 @@ mod card_fill_tests;
 mod cursor_reload_tests;
 #[cfg(test)]
 mod display_pager_fixture_tests;
+#[cfg(test)]
+mod font_scan_gate_tests;
 #[cfg(test)]
 mod nav_focus_reveal_tests;
 #[cfg(test)]

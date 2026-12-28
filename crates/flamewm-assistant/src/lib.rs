@@ -27,7 +27,6 @@ use osd_host::OsdProcess;
 
 use std::cell::RefCell;
 use std::env;
-use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -63,21 +62,18 @@ fn lock_store(store: &Mutex<ChatStore>) -> MutexGuard<'_, ChatStore> {
 }
 
 /// Appends one message and makes it durable. A refused append can leave the store needing a reopen
-/// (the core contract), so a refusal reopens it from `dir`. If the reopen fails too, the append
+/// (the core contract), so a refusal reopens it in place. If the reopen fails too, the append
 /// error is still the one returned.
 fn append_message(
     store: &Mutex<ChatStore>,
-    dir: &Path,
     role: Role,
     text: &str,
     state: MsgState,
 ) -> Result<u64, AssistantError> {
     let mut store = lock_store(store);
     let appended = store.append(role, text, None, None, state);
-    if appended.is_err()
-        && let Ok(fresh) = ChatStore::open(dir)
-    {
-        *store = fresh;
+    if appended.is_err() {
+        let _ = store.reopen();
     }
     appended
 }
@@ -105,12 +101,11 @@ fn spawn_session_saver(
     (tx, handle)
 }
 
-/// The saves still in flight when the window closes. They are waited for by [`Finish::run`],
-/// after the window is gone and before the instance claim is released, so a new instance never
-/// opens the store while these still write to it.
+/// The saves still in flight when the window closes. They are waited for by [`Finish::run`], after
+/// the window is gone and before the instance claim is released, so a new instance never opens the
+/// store while these still write to it.
 struct Finish {
     store: Arc<Mutex<ChatStore>>,
-    state_dir: PathBuf,
     writer: Option<thread::JoinHandle<Option<Unsaved>>>,
     saver: Option<thread::JoinHandle<()>>,
     /// Taken so that dropping it ends the saver once its queue is written.
@@ -133,7 +128,7 @@ impl Finish {
             let _ = saver.join();
         }
         if let Some(unsaved) = self.unsaved.take() {
-            save_refused_reply(&self.store, &self.state_dir, unsaved);
+            save_refused_reply(&self.store, unsaved);
         }
     }
 }
@@ -141,8 +136,8 @@ impl Finish {
 /// One more attempt to save a refused reply before the process exits. The window is gone by
 /// then, so the fsync holds up nothing on screen. A second refusal goes to stderr, because the
 /// notice is no longer shown.
-fn save_refused_reply(store: &Mutex<ChatStore>, dir: &Path, unsaved: Unsaved) {
-    if let Err(error) = append_message(store, dir, unsaved.role, &unsaved.text, unsaved.state) {
+fn save_refused_reply(store: &Mutex<ChatStore>, unsaved: Unsaved) {
+    if let Err(error) = append_message(store, unsaved.role, &unsaved.text, unsaved.state) {
         eprintln!("flamewm-assistant: could not save the reply: {error}");
     }
 }
@@ -371,7 +366,6 @@ impl Assistant {
         self.cancel = CancelToken::new();
         self.notice.clear();
         let store = Arc::clone(&self.store);
-        let dir = self.state_dir.clone();
         // The writer owns a refused reply from here on. Its retry result comes back as `Retried`,
         // and a reply refused again is returned by the thread, so close can still save it.
         let unsaved = self.unsaved.take();
@@ -380,15 +374,14 @@ impl Assistant {
             // A refused reply is saved first, so the transcript keeps its order. If it is refused
             // again, the user's message is not written and the send ends.
             if let Some(unsaved) = unsaved {
-                let appended =
-                    append_message(&store, &dir, unsaved.role, &unsaved.text, unsaved.state);
+                let appended = append_message(&store, unsaved.role, &unsaved.text, unsaved.state);
                 let saved = appended.is_ok();
                 bus.send(Msg::Retried(unsaved.clone(), appended));
                 if !saved {
                     return Some(unsaved);
                 }
             }
-            let appended = append_message(&store, &dir, Role::User, &text, MsgState::Complete);
+            let appended = append_message(&store, Role::User, &text, MsgState::Complete);
             bus.send(Msg::Stored(text, appended));
             None
         }));
@@ -697,7 +690,6 @@ impl Assistant {
         self.stop_transcription();
         Finish {
             store: Arc::clone(&self.store),
-            state_dir: self.state_dir.clone(),
             writer: self.writer.take(),
             saver: self.saver.take(),
             session_saver: self.session_saver.take(),
@@ -908,7 +900,7 @@ impl Assistant {
 
     /// Persists a message and adds it to the viewport. Returns false when the store refused it.
     fn save(&mut self, role: Role, text: &str, state: MsgState) -> bool {
-        let appended = append_message(&self.store, &self.state_dir, role, text, state);
+        let appended = append_message(&self.store, role, text, state);
         self.record(role, text, state, appended)
     }
 
@@ -1139,7 +1131,7 @@ fn default_geometry(area: Rect) -> Rect {
 }
 
 /// Waits for the saves a closed window left in flight. Called by the entry points before the
-/// instance claim is released.
+/// instance claim is released, so a new instance never opens the store while these still write.
 fn finish_saves(finish: Option<Finish>) {
     if let Some(finish) = finish {
         finish.run();

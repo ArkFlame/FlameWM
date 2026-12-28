@@ -200,6 +200,77 @@ impl<C: Connection> Wm<'_, C> {
             }
         }
     }
+
+    /// `TileWorkspace`: arranges the eligible windows of the focused window's workspace and output
+    /// with the workspace layout. Each window becomes a snapped placement whose snap target is the
+    /// nearest canonical one, with its exact tile stored in `snap_resize`, as edge-tile resize does.
+    /// Windows float until this runs. Fewer than two eligible windows is a no-op.
+    pub(super) fn tile_workspace(&mut self) -> Result<(), ReplyError> {
+        let Some(focus) = self.active else {
+            return Ok(());
+        };
+        let Some(workspace) = self.clients.get(&focus).map(|state| state.workspace) else {
+            return Ok(());
+        };
+        let Some(work) = self.controller_for(focus).map(|state| state.work_area) else {
+            return Ok(());
+        };
+        let mut candidates: Vec<Window> = self
+            .clients
+            .iter()
+            .filter(|(_, state)| {
+                state.workspace == workspace
+                    && !state.minimized
+                    && !state.sticky
+                    && state.kind == WindowKind::Normal
+                    && state.transient_for.is_none()
+                    && matches!(
+                        state.placement.mode,
+                        PlacementMode::Floating | PlacementMode::Snapped(_)
+                    )
+            })
+            .map(|(&client, _)| client)
+            .collect();
+        candidates.sort_unstable();
+        let mut members = Vec::with_capacity(candidates.len());
+        for client in candidates {
+            if self.controller_for(client).map(|state| state.work_area) == Some(work) {
+                members.push(client);
+            }
+        }
+        // The focused window is the master: move it to the front and keep the rest in order.
+        if let Some(index) = members.iter().position(|&client| client == focus) {
+            members[..=index].rotate_right(1);
+        }
+        if members.len() < 2 {
+            return Ok(());
+        }
+        let work_rect = flamewm_api::Rect::new(work.x, work.y, work.w, work.h);
+        let tiles = flamewm_window_core::tiling::workspace_tiles(work_rect, members.len());
+        for (client, tile) in members.into_iter().zip(tiles) {
+            let target = flamewm_window_core::tiling::nearest_snap_target(tile, work_rect);
+            let Some(snap) = snap_for(target) else {
+                continue;
+            };
+            if self.clients.get(&client).map(|state| state.placement.mode)
+                != Some(PlacementMode::Snapped(snap))
+            {
+                self.reduce_and_execute(
+                    client,
+                    FrameEvent::Snap {
+                        target: snap,
+                        work_area: work,
+                    },
+                )?;
+            }
+            self.apply_snap_tile(
+                client,
+                snap,
+                RootRect::new(tile.x, tile.y, tile.width, tile.height),
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -282,5 +353,16 @@ mod tests {
         )
         .and_then(snap_for);
         assert_eq!(tile, Some(FrameSnap::Left));
+    }
+
+    #[test]
+    fn every_workspace_tile_has_a_snap_target_to_store_it_under() {
+        let work = flamewm_api::Rect::new(0, 0, 1280, 800);
+        for n in 2..=6 {
+            for tile in flamewm_window_core::tiling::workspace_tiles(work, n) {
+                let target = flamewm_window_core::tiling::nearest_snap_target(tile, work);
+                assert!(snap_for(target).is_some(), "n={n} tile={tile:?}");
+            }
+        }
     }
 }

@@ -103,7 +103,9 @@ pub struct WireCall {
 
 impl core::fmt::Debug for WireCall {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let args: Vec<_> = if self.interface == IFACE_SYSTEM && self.member == "SubmitNetworkSecret"
+        // Both secret-bearing calls carry the secret at index 2.
+        let args: Vec<_> = if self.interface == IFACE_SYSTEM
+            && (self.member == "SubmitNetworkSecret" || self.member == "JoinHiddenWifi")
         {
             self.args
                 .iter()

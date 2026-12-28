@@ -8,6 +8,7 @@ pub mod chrome;
 pub mod display;
 pub mod host;
 pub mod identity;
+pub mod keyboard_layouts;
 pub mod panel;
 pub mod product;
 pub mod resource_journal;

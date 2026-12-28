@@ -84,6 +84,7 @@ mod commit_gate;
 mod control;
 mod cursor;
 mod cursor_warp;
+mod dbus_inhibit;
 mod debug_outputs;
 mod dmabuf;
 mod dnd_icon;
@@ -109,6 +110,7 @@ mod compat;
 mod fullscreen_focus_restore;
 mod fullscreen_or_child;
 mod fullscreen_stretch;
+mod gamma_control;
 mod health;
 #[path = "protocols/idle_notify.rs"]
 mod idle_notify;
@@ -121,6 +123,7 @@ mod marquee;
 mod model;
 mod output_brightness;
 mod output_layout;
+mod overview;
 mod pointer_stats;
 mod popup_grab;
 mod presentation;
@@ -143,6 +146,7 @@ mod state;
 mod transient;
 mod virtual_output;
 mod watchdog;
+mod xdg_foreign;
 mod xwayland;
 mod xwayland_xsettings;
 
@@ -165,10 +169,7 @@ use std::time::{Duration, Instant};
 
 use flamewm_api::graphics::{DisplayProtocol, choose_provider};
 use flamewm_render_core::RenderAcceleration;
-use flamewm_session_core::diagnostics::{
-    fallback_log_path, guard, install_panic_hook, session_log_path,
-};
-use rustix::process::getuid;
+use flamewm_session_core::diagnostics::{guard, install_panic_hook};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
@@ -200,19 +201,17 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Before the first settings, layout or user-path read: every such reader checks this flag.
+    if greeter.is_some() {
+        greeter::mark_active();
+    }
     if greeter.is_some()
         && let Err(error) = greeter::check_socket()
     {
         flamewm_api::diag_eprintln!("flamewm-wayland: {error}");
         std::process::exit(1);
     }
-    let fallback = fallback_log_path(getuid().as_raw());
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let log_path = session_log_path(
-        env::var_os("XDG_STATE_HOME").as_deref(),
-        home.as_deref(),
-        &fallback,
-    );
+    let log_path = startup_diag::session_log_location();
     fatal_signal::install(&log_path);
     // Regression hook: proves the abort-forensics path end to end (scripts/tests). Inert unless set.
     if env::var_os("FLAMEWM_DEBUG_ABORT_AT_START").is_some() {
@@ -391,6 +390,8 @@ fn parse_script_spec(value: &str) -> Option<[f64; 7]> {
 
 /// Runs the compositor and returns its exit code.
 fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
+    // This process adopts windows (`OPENED_WINDOWS.note()` in the handlers), so its launches may be judged by them.
+    flamewm_applications::launch_watch::observe_windows();
     // Before any thread or child exists: XWayland, the session clients and the compositor's own
     // pointer read the theme from this process's environment.
     let graphics_request = flamewm_api::graphics::provider_request(
@@ -413,13 +414,15 @@ fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
         "FLAMEWM_RENDER_PROVIDER {} (real GL driver reported as FLAMEWM_GL_RENDERER)",
         graphics.name()
     );
-    // Greeter mode reads no user configuration: these two steps read the saved appearance.
+    // Greeter mode reads no user configuration: the saved appearance is read only in a user session.
     if greeter.is_none() {
         let _ = guard_startup("render-acceleration", report_render_acceleration);
         let _ = guard_startup("cursor-theme", || {
             let (theme, size) = cursor::saved_appearance();
             cursor::export_session_theme(theme.as_deref(), size);
         });
+    } else {
+        cursor::restrict_to_system_themes();
     }
     let explicit = std::env::var("FLAMEWM_WAYLAND_BACKEND").ok();
     // Trim once: the selection and the warning below used to classify the same value twice.
@@ -486,11 +489,13 @@ fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
             )
         })?;
     let xwayland_dh = dh.clone();
+    let startup_layout = input::startup_keyboard_layout(greeter.is_some());
     let mut state = State::new(
         dh,
         event_loop.get_signal(),
         socket_name.clone(),
         handle.clone(),
+        &startup_layout,
     )
     .map_err(|error| {
         fatal_stage(
@@ -504,6 +509,7 @@ fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
     let _ = guard_startup("session-protocols", || {
         state.init_session_lock();
         state.init_screencopy();
+        state.init_gamma_control();
         state.init_virtual_input();
     });
     // Adaptive resource feed: no emitter, and no snapshot work, while the preference is off. It is
@@ -529,6 +535,18 @@ fn run(greeter: Option<greeter::Options>) -> Result<i32, Box<dyn Error>> {
     if let Some(Err(error)) = control_result {
         flamewm_api::diag_eprintln!(
             "FLAMEWM-WAYLAND-DEGRADED stage=control cause={error} blast_radius=shell control API unavailable; windows, keys and the socket keep working"
+        );
+    }
+    // Session-bus inhibitions (video, calls) hold the idle lock and display-off back, as on X11. Not
+    // served on the greeter, which has no user session.
+    let inhibit_result = if greeter.is_some() {
+        None
+    } else {
+        guard_startup("inhibit", || dbus_inhibit::install(&mut state))
+    };
+    if let Some(Err(error)) = inhibit_result {
+        flamewm_api::diag_eprintln!(
+            "FLAMEWM-WAYLAND-DEGRADED stage=inhibit cause={error} blast_radius=session-bus inhibitions unavailable; the idle lock and display-off ignore video and call players"
         );
     }
 

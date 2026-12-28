@@ -73,6 +73,14 @@ pub(crate) fn workspace_wrap() -> bool {
     WORKSPACE_WRAP.load(Ordering::Relaxed)
 }
 
+/// `switcherAllWorkspaces`: Alt+Tab lists the windows of every workspace. Off by default.
+static SWITCHER_ALL_WORKSPACES: AtomicBool = AtomicBool::new(false);
+
+/// Live `switcherAllWorkspaces`: true lists windows of every workspace in the switcher.
+pub(crate) fn switcher_all_workspaces() -> bool {
+    SWITCHER_ALL_WORKSPACES.load(Ordering::Relaxed)
+}
+
 /// `shakeToLocate`: a pointer shake enlarges the cursor. Off by default, so no motion feed.
 static SHAKE_TO_LOCATE: AtomicBool = AtomicBool::new(false);
 /// `cursorSize` nominal pixels, the size restored after a shake enlarges the cursor.
@@ -103,6 +111,12 @@ fn window_behaviour_from_snapshot(snapshot: &SettingsSnapshot) -> (bool, bool) {
         setting_bool(snapshot, "snapPreviewEnabled", DEFAULT_SNAP_PREVIEW_ENABLED),
         setting_bool(snapshot, "focusFollowsMouse", DEFAULT_FOCUS_FOLLOWS_MOUSE),
     )
+}
+
+/// Pure mapping from a settings snapshot to `switcherAllWorkspaces`: only an explicit `true` widens
+/// the switcher to every workspace.
+fn switcher_all_workspaces_from_snapshot(snapshot: &SettingsSnapshot) -> bool {
+    setting_bool(snapshot, "switcherAllWorkspaces", false)
 }
 
 /// Pure mapping from a settings snapshot to `showContentWhileDragging`.
@@ -235,6 +249,10 @@ pub(crate) fn sync(snapshot: &SettingsSnapshot) {
         setting_bool(snapshot, "workspaceWrap", DEFAULT_WORKSPACE_WRAP),
         Ordering::Relaxed,
     );
+    SWITCHER_ALL_WORKSPACES.store(
+        switcher_all_workspaces_from_snapshot(snapshot),
+        Ordering::Relaxed,
+    );
     SHAKE_TO_LOCATE.store(
         setting_bool(snapshot, "shakeToLocate", false),
         Ordering::Relaxed,
@@ -292,6 +310,33 @@ pub(crate) fn dock_reserve() -> Option<(ReserveEdge, i32)> {
 
 pub(crate) fn taskbar_activities() -> bool {
     TASKBAR_ACTIVITIES.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod switcher_all_workspaces_tests {
+    use super::*;
+
+    // OBSERVABLE: the X11 switcher stays on the current workspace unless the setting is an explicit
+    // true; a missing or ill-typed value keeps the default (off).
+    #[test]
+    fn switcher_all_workspaces_is_off_unless_explicitly_true() {
+        let mut snapshot = SettingsSnapshot::new(1);
+        assert!(!switcher_all_workspaces_from_snapshot(&snapshot));
+        snapshot.values.insert(
+            "switcherAllWorkspaces".into(),
+            SettingValue::Text("true".into()),
+        );
+        assert!(!switcher_all_workspaces_from_snapshot(&snapshot));
+        snapshot.values.insert(
+            "switcherAllWorkspaces".into(),
+            SettingValue::Boolean(false),
+        );
+        assert!(!switcher_all_workspaces_from_snapshot(&snapshot));
+        snapshot
+            .values
+            .insert("switcherAllWorkspaces".into(), SettingValue::Boolean(true));
+        assert!(switcher_all_workspaces_from_snapshot(&snapshot));
+    }
 }
 
 #[cfg(test)]

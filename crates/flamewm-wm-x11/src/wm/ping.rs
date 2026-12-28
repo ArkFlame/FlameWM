@@ -20,8 +20,11 @@ pub(crate) type UnresponsiveClients = Rc<RefCell<HashSet<Window>>>;
 pub(super) struct PingState {
     /// Clients awaiting a pong, with the instant the ping deadline expires.
     pending: HashMap<Window, Instant>,
-    /// Clients that missed their pong; the next close request force-kills them.
+    /// Clients that missed their pong. A second close inside the force-quit window kills them
+    /// (see `close_policy`).
     unresponsive: UnresponsiveClients,
+    /// When the first close on an unresponsive client armed the force-quit window.
+    force_armed: HashMap<Window, Instant>,
 }
 
 impl PingState {
@@ -33,15 +36,26 @@ impl PingState {
         Rc::clone(&self.unresponsive)
     }
 
-    /// Records a pong: the client is alive, so it is neither pending nor unresponsive.
+    /// Records a pong: the client is alive, so it is neither pending, unresponsive nor armed.
     pub(super) fn pong(&mut self, client: Window) {
         self.pending.remove(&client);
+        self.force_armed.remove(&client);
         self.unresponsive.borrow_mut().remove(&client);
     }
 
     pub(super) fn forget(&mut self, client: Window) {
         self.pending.remove(&client);
+        self.force_armed.remove(&client);
         self.unresponsive.borrow_mut().remove(&client);
+    }
+
+    /// When a force-quit was last armed for `client`, if it was.
+    pub(super) fn force_armed_at(&self, client: Window) -> Option<Instant> {
+        self.force_armed.get(&client).copied()
+    }
+
+    pub(super) fn arm_force(&mut self, client: Window, now: Instant) {
+        self.force_armed.insert(client, now);
     }
 
     /// Arms the deadline for `client`. A ping already pending keeps its earlier deadline.
@@ -163,5 +177,31 @@ mod ping_tests {
         state.forget(7);
         assert!(!state.is_unresponsive(7));
         assert_eq!(state.expire(t0 + PING_TIMEOUT * 3), None);
+    }
+
+    #[test]
+    fn armed_force_quit_is_cleared_by_a_pong_or_by_forget() {
+        let mut state = PingState::default();
+        let t0 = Instant::now();
+        assert_eq!(state.force_armed_at(7), None);
+        state.arm_force(7, t0);
+        assert_eq!(state.force_armed_at(7), Some(t0));
+        state.pong(7);
+        assert_eq!(state.force_armed_at(7), None);
+        state.arm_force(7, t0);
+        state.forget(7);
+        assert_eq!(state.force_armed_at(7), None);
+    }
+
+    #[test]
+    fn expiry_does_not_clear_an_armed_force_quit() {
+        // Expiry marks the client unresponsive; the arm is what the second close reads.
+        let mut state = PingState::default();
+        let t0 = Instant::now();
+        state.arm(7, t0);
+        state.arm_force(7, t0);
+        state.expire(t0 + PING_TIMEOUT);
+        assert!(state.is_unresponsive(7));
+        assert_eq!(state.force_armed_at(7), Some(t0));
     }
 }

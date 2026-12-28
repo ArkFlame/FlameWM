@@ -97,12 +97,16 @@ impl ShellLoop {
         &mut self,
         runtime: &mut SurfaceRuntime,
     ) -> Result<(), UiBackendError> {
-        self.surfaces
+        // The surface forgets it is open before `hide` runs, so a failed hide still leaves no
+        // open launcher. Session and lease teardown must run either way: returning early here
+        // would keep the Launcher lease active with no surface to close it.
+        let hidden = self
+            .surfaces
             .close_launcher(runtime)
-            .map_err(UiBackendError::Renderer)?;
+            .map_err(UiBackendError::Renderer);
         self.end_launcher_session();
         self.release_popup_lease(PopupKind::Launcher);
-        Ok(())
+        hidden
     }
 
     /// Single owner of Launcher session teardown. A press or queued activation

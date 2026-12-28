@@ -6,17 +6,70 @@ use flamewm_shell_core::popup::work_area_for_panel;
 use flamewm_shell::runtime::panel_ui_scale;
 
 use super::{
-    ShellSnapshot, NOTIFICATION_CENTER_HEIGHT, NOTIFICATION_CENTER_WIDTH,
-    NOTIFICATION_COMPACT_HEIGHT, NOTIFICATION_HEIGHT, NOTIFICATION_WIDTH,
+    ShellSnapshot, NOTIFICATION_CENTER_HEIGHT, NOTIFICATION_CENTER_WIDTH, NOTIFICATION_HEIGHT,
+    NOTIFICATION_WIDTH,
 };
+
+/// Most toasts shown at once. Older or lower-ranked ones stay in the notification centre and are
+/// counted as "+N" on the stack.
+pub(super) const TOAST_STACK_LIMIT: usize = 4;
+/// Logical gap between two stacked toasts. The edge gap is the one `place_with_visibility` uses.
+const TOAST_STACK_GAP: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct NotificationPlacement {
+    /// The first toast of the stack: the single-toast rect for a full-height card.
     pub toast: Rect,
-    /// The toast at `NOTIFICATION_COMPACT_HEIGHT`, anchored the same way, for notifications without actions.
-    pub toast_compact: Rect,
     pub center: Rect,
     pub scale_percent: u16,
+    /// The work area the toasts stack in.
+    pub area: Rect,
+    /// True for a top panel: the stack grows down from the edge. Otherwise it grows up.
+    pub grows_down: bool,
+}
+
+impl NotificationPlacement {
+    /// Rects of the toast stack, nearest the panel edge first, one per height in `heights` (logical
+    /// px, in stack order). The first rect is the single-toast position. A later toast that would
+    /// leave the work area is not placed, so the caller counts it as overflow. At most
+    /// `TOAST_STACK_LIMIT` rects come back.
+    pub(super) fn toast_stack(&self, heights: &[u32]) -> Vec<Rect> {
+        let area = self.area;
+        let scale = panel_ui_scale(self.scale_percent);
+        let scaled = |value: u32| (value as f32 * scale).round() as i32;
+        let gap = scaled(16);
+        let spacing = scaled(TOAST_STACK_GAP);
+        let width = scaled(NOTIFICATION_WIDTH).min(area.width).max(1);
+        let gap_x = gap.min((area.width - width) / 2);
+        let max_x = area.right().saturating_sub(width).max(area.x);
+        let x = area
+            .x
+            .saturating_add(area.width.saturating_sub(width).saturating_sub(gap_x))
+            .min(max_x);
+        let mut rects = Vec::with_capacity(heights.len().min(TOAST_STACK_LIMIT));
+        // Distance from the panel edge to the near side of the next toast.
+        let mut offset = 0_i32;
+        for (index, &height) in heights.iter().take(TOAST_STACK_LIMIT).enumerate() {
+            let height = scaled(height).min(area.height).max(1);
+            let gap_y = gap.min((area.height - height) / 2);
+            let y = if self.grows_down {
+                area.y.saturating_add(gap_y).saturating_add(offset)
+            } else {
+                area.bottom()
+                    .saturating_sub(height)
+                    .saturating_sub(gap_y)
+                    .saturating_sub(offset)
+            };
+            if index > 0 && (y < area.y || y.saturating_add(height) > area.bottom()) {
+                break;
+            }
+            rects.push(Rect::new(x, y, width, height));
+            offset = offset
+                .saturating_add(height)
+                .saturating_add(spacing);
+        }
+        rects
+    }
 }
 
 /// Placement on the primary output: the toasts' home, since no taskbar opened them.
@@ -169,9 +222,10 @@ fn place_with_visibility(
     }
     Some(NotificationPlacement {
         toast: rect(NOTIFICATION_WIDTH, NOTIFICATION_HEIGHT),
-        toast_compact: rect(NOTIFICATION_WIDTH, NOTIFICATION_COMPACT_HEIGHT),
         center,
         scale_percent,
+        area,
+        grows_down: edge == PanelEdge::Top,
     })
 }
 
@@ -293,6 +347,67 @@ mod tests {
         )
         .unwrap();
         assert_eq!(invalid.center.x, 3444);
+    }
+
+    #[test]
+    fn stacked_toasts_grow_up_from_a_bottom_panel() {
+        let output = Rect::new(0, 0, 1920, 1080);
+        let panel = Rect::new(0, 1024, 1920, 56);
+        let placement = place(output, Some((panel, PanelEdge::Bottom)), 100).unwrap();
+        let rects = placement.toast_stack(&[148, 148, 112]);
+        assert_eq!(rects[0], placement.toast);
+        assert_eq!(rects[0], Rect::new(1544, 860, 360, 148));
+        // Each toast sits 8 px above the one nearer the panel: 148 + 8 = 156 per full card.
+        assert_eq!(rects[1], Rect::new(1544, 704, 360, 148));
+        assert_eq!(rects[2], Rect::new(1544, 584, 360, 112));
+    }
+
+    #[test]
+    fn stacked_toasts_grow_down_from_a_top_panel_up_to_the_limit() {
+        let output = Rect::new(0, 0, 1920, 1080);
+        let top = Rect::new(0, 0, 1920, 56);
+        let placement = place(output, Some((top, PanelEdge::Top)), 100).unwrap();
+        let rects = placement.toast_stack(&[148, 148, 148, 148, 148]);
+        assert_eq!(rects.len(), TOAST_STACK_LIMIT);
+        assert_eq!(rects[0].y, 72);
+        assert_eq!(rects[1].y, 72 + 156);
+        assert_eq!(rects[2].y, 72 + 2 * 156);
+        assert_eq!(rects[3].y, 72 + 3 * 156);
+    }
+
+    #[test]
+    fn a_stack_that_does_not_fit_places_only_the_toasts_that_do() {
+        let output = Rect::new(0, 0, 1920, 300);
+        let panel = Rect::new(0, 244, 1920, 56);
+        let placement = place(output, Some((panel, PanelEdge::Bottom)), 100).unwrap();
+        // The work area is 244 px tall: a second full card (148 + 8 + 148 + 16) cannot fit.
+        assert_eq!(placement.toast_stack(&[148, 148]), vec![placement.toast]);
+        assert!(placement.toast_stack(&[]).is_empty());
+    }
+
+    #[test]
+    fn stack_spacing_scales_with_the_panel() {
+        let output = Rect::new(0, 0, 1920, 1080);
+        let panel = Rect::new(0, 1024, 1920, 56);
+        let placement = place(output, Some((panel, PanelEdge::Bottom)), 150).unwrap();
+        let rects = placement.toast_stack(&[148, 148]);
+        // 8 px at 150% is 12 px.
+        assert_eq!(rects[1].bottom(), rects[0].y - 12);
+        assert_eq!(rects[0].bottom(), placement.area.bottom() - 24);
+    }
+
+    #[test]
+    fn small_output_at_1360x768_shows_only_the_stack_that_fits() {
+        let output = Rect::new(0, 0, 1360, 768);
+        let panel = Rect::new(0, 684, 1360, 84);
+        let placement = place(output, Some((panel, PanelEdge::Bottom)), 150).unwrap();
+        let rects = placement.toast_stack(&[148, 148, 148, 148]);
+        // At 150%: a card is 222 px, the stack gap 12 px, the edge gap 24 px, and the work area is
+        // 684 px tall. Two cards end at y = 204. A third would start at y = -30, so it is not placed.
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0], placement.toast);
+        assert_eq!(rects[1], Rect::new(796, 204, 540, 222));
+        assert!(rects.iter().all(|rect| rect.y >= 0 && rect.bottom() <= 684));
     }
 
     #[test]

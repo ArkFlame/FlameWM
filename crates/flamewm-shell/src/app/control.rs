@@ -140,6 +140,8 @@ impl ShellLoop {
     /// popups are left alone.
     pub(crate) fn end_start_session(&mut self) {
         end_start_session_fields(&mut self.start_open, &mut self.start_query);
+        // A question left on the confirm strip never survives into the next Start session.
+        self.start_model.set_session_confirm(None);
         // Clear at the session boundary (beside the fresh-open clear in
         // `open_start_surface`) so a reopen repaints the category fill.
         self.painted_start_category = None;
@@ -709,10 +711,10 @@ impl ShellLoop {
                     }
                 }
                 ShellControl::SessionAction(action) => {
-                    self.submit(ControlRequest::SessionAction(action));
-                    self.close_transients(runtime)?;
-                    self.end_start_session();
+                    self.request_start_session_action(runtime, action)?;
                 }
+                ShellControl::StartSessionConfirm => self.confirm_start_session(runtime)?,
+                ShellControl::StartSessionCancel => self.cancel_start_session_confirm(runtime)?,
                 ShellControl::Launch(_)
                 | ShellControl::ActivateWindow(_)
                 | ShellControl::MinimizeWindow(_)
@@ -851,6 +853,20 @@ impl ShellLoop {
         }
         if action == "network.scan" {
             return self.shell.network_system_action_for_path("", true, false);
+        }
+        if action == "network.portal.open" {
+            // Only the validated sign-in URL reaches the opener; nothing is queued to the backend.
+            if let Some(url) =
+                flamewm_shell::projection::captive_portal_url(&snapshot.system.network)
+            {
+                if let Err(error) = flamewm_applications::open_target(std::ffi::OsStr::new(url)) {
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-shell: could not open the sign-in page: {}",
+                        error.message
+                    );
+                }
+            }
+            return None;
         }
         if action == "network.disconnect" {
             self.network_secret.clear();

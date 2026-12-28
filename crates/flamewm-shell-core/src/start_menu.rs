@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flamewm_api::applications::DesktopApplication;
+use flamewm_api::session::SessionAction;
 use flamewm_api::{OutputId, PanelEdge, Rect};
 use flamewm_ui_core::style::ShellMetrics;
 use flamewm_ui_core::{PopoverDirection, anchor_popover};
@@ -629,6 +630,8 @@ pub struct StartModel {
     /// Revision of the application catalog the current application set was synced from; `None`
     /// until a sync records one. Lets the open path skip a rebuild when no snapshot was published.
     catalog_revision: Option<u64>,
+    /// Session action waiting on the confirm strip in the Power flyout; `None` when no question is open.
+    session_confirm: Option<SessionAction>,
 }
 
 impl PartialEq for StartModel {
@@ -642,6 +645,7 @@ impl PartialEq for StartModel {
             && self.view == other.view
             && self.show_all_by_default == other.show_all_by_default
             && self.catalog_revision == other.catalog_revision
+            && self.session_confirm == other.session_confirm
     }
 }
 
@@ -662,6 +666,7 @@ impl Clone for StartModel {
             view: self.view,
             show_all_by_default: self.show_all_by_default,
             catalog_revision: self.catalog_revision,
+            session_confirm: self.session_confirm,
         }
     }
 }
@@ -680,9 +685,25 @@ impl StartModel {
             view: StartView::Categories,
             show_all_by_default: false,
             catalog_revision: None,
+            session_confirm: None,
         };
         model.rebuild();
         model
+    }
+
+    /// Session action waiting on the Power flyout's confirm strip, if any.
+    #[must_use]
+    pub const fn session_confirm(&self) -> Option<SessionAction> {
+        self.session_confirm
+    }
+
+    /// Opens (`Some`) or closes (`None`) the confirm strip. A change bumps the generation so the
+    /// flyout projection is rewritten for it; an unchanged value is a no-op.
+    pub fn set_session_confirm(&mut self, pending: Option<SessionAction>) {
+        if self.session_confirm != pending {
+            self.session_confirm = pending;
+            self.generation = fresh_generation();
+        }
     }
 
     pub fn replace_applications(&mut self, applications: Vec<DesktopApplication>) {
@@ -1187,6 +1208,31 @@ mod tests {
             "recording a revision keeps caches valid"
         );
         assert_eq!(model.clone().catalog_revision(), Some(7));
+    }
+
+    #[test]
+    fn session_confirm_slot_bumps_generation_only_on_a_change() {
+        use flamewm_api::session::SessionAction;
+
+        let mut model = StartModel::new(vec![application("Editor")]);
+        assert_eq!(model.session_confirm(), None);
+        let idle = model.generation();
+        model.set_session_confirm(None);
+        assert_eq!(model.generation(), idle, "clearing an empty slot is no change");
+
+        model.set_session_confirm(Some(SessionAction::Reboot));
+        assert_eq!(model.session_confirm(), Some(SessionAction::Reboot));
+        let asked = model.generation();
+        assert_ne!(asked, idle, "asking a question reprojects the strip");
+        model.set_session_confirm(Some(SessionAction::Reboot));
+        assert_eq!(model.generation(), asked, "the same question is no change");
+
+        let copy = model.clone();
+        assert_eq!(copy.session_confirm(), Some(SessionAction::Reboot));
+        assert_eq!(copy, model);
+        model.set_session_confirm(None);
+        assert_ne!(copy, model, "the slot takes part in equality");
+        assert_ne!(model.generation(), asked);
     }
 
     #[test]

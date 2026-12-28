@@ -6,9 +6,10 @@
 //! through the same lowering and blending as every other primitive.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use fontdue::{Font, FontSettings};
 
@@ -195,10 +196,59 @@ const FALLBACK_FACE_CAP: usize = 32;
 /// count cap alone. Counted in file bytes because the parsed size is not known before parsing.
 const FALLBACK_FACE_BYTE_CAP: usize = 128 * 1024 * 1024;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// Longest language tag a text style accepts: the bound [`TextStyle::new`] has always enforced.
+const LANGUAGE_TAG_CAP: usize = 63;
+
+/// A validated language tag held inline, so a cache key stays `Copy` and no process-wide table
+/// has to name it (or grow with every tag ever used).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LanguageTag {
+    len: u8,
+    /// The tag's bytes, zero-filled past `len`, so equal tags compare equal.
+    bytes: [u8; LANGUAGE_TAG_CAP],
+}
+
+impl std::hash::Hash for LanguageTag {
+    /// Hashes only the stored prefix. Equal tags share it, and the zero tail is skipped, so a glyph
+    /// lookup hashes the tag's own bytes rather than all 63 (`Eq` still compares the whole array).
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self.as_bytes(), state);
+    }
+}
+
+impl LanguageTag {
+    /// `None` for an empty tag, one longer than [`LANGUAGE_TAG_CAP`], or one whose `-` separated
+    /// parts are not all ASCII alphanumeric.
+    fn new(tag: &str) -> Option<Self> {
+        let parts_valid = tag.split('-').all(|part| {
+            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        });
+        if tag.len() > LANGUAGE_TAG_CAP || !parts_valid {
+            return None;
+        }
+        let mut bytes = [0; LANGUAGE_TAG_CAP];
+        bytes[..tag.len()].copy_from_slice(tag.as_bytes());
+        Some(Self {
+            len: tag.len() as u8,
+            bytes,
+        })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    fn as_str(&self) -> &str {
+        // Only ASCII alphanumerics and `-` are ever stored, so the prefix is UTF-8.
+        std::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+}
+
+/// Cache key for one text style: the pixel size and the language, if one was given.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct RunKey {
     px: u32,
-    language: Option<Arc<str>>,
+    language: Option<LanguageTag>,
 }
 
 type GlyphKey = (char, RunKey);
@@ -218,18 +268,14 @@ impl TextStyle {
         if size <= 0.0 || scale <= 0.0 || px <= 0.0 || !px.is_finite() {
             return None;
         }
-        if let Some(tag) = language
-            && (tag.len() > 63
-                || !tag.split('-').all(|part| {
-                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                }))
-        {
-            return None;
-        }
+        let language = match language {
+            Some(tag) => Some(LanguageTag::new(tag)?),
+            None => None,
+        };
         Some(Self {
             key: RunKey {
                 px: px.to_bits(),
-                language: language.map(Arc::from),
+                language,
             },
             px,
         })
@@ -354,6 +400,9 @@ struct FontCache {
     shaped: ShapedCache,
     /// Monotonic use counter shared by both tables; wrapping only costs eviction order.
     uses: u64,
+    /// The [`FALLBACK_GENERATION`] this cache last drew with. A newer one means the glyphs drawn while a
+    /// fallback answer was pending are stale, so [`FontCache::sync_fallback_generation`] drops them.
+    fallback_generation: u64,
 }
 
 /// The glyph eviction policy, kept independent of [`FontCache`] so the LRU and byte-cap rules can
@@ -469,12 +518,30 @@ impl FontCache {
             shaped: ShapedCache::default(),
             uses: 0,
             glyph_bytes: 0,
+            fallback_generation: FALLBACK_GENERATION.load(Ordering::Acquire),
         }
+    }
+
+    /// Drops what was drawn while a fallback answer was pending, once the worker has stored a newer one.
+    /// Glyphs, advances, shaped runs and the fallback table go; the parsed faces stay, so no file is re-read.
+    fn sync_fallback_generation(&mut self) {
+        let current = FALLBACK_GENERATION.load(Ordering::Acquire);
+        if current == self.fallback_generation {
+            return;
+        }
+        self.fallback_generation = current;
+        self.fallbacks.clear();
+        self.glyphs.clear();
+        self.glyph_bytes = 0;
+        self.advances.clear();
+        self.shaped.clear();
     }
 
     /// The face that draws `c`: `None` is the chosen font, `Some(i)` is `faces[i]`. A character the chosen font
     /// maps to glyph 0 (.notdef, drawn as an empty box) is looked up once among the installed fonts. A visible
     /// character no installed font draws stays on the chosen font, so it paints the .notdef placeholder.
+    /// While the lookup worker has not answered, this returns `None` and caches nothing: the next paint asks
+    /// again, and [`FontCache::sync_fallback_generation`] drops the .notdef glyph drawn meanwhile.
     fn face_index(&mut self, key: &GlyphKey) -> Option<usize> {
         let (c, style) = key;
         if self.font.lookup_glyph_index(*c) != 0 {
@@ -485,23 +552,25 @@ impl FontCache {
             entry.used = now;
             return entry.face;
         }
-        let face = self.load_fallback(*c, style.language.as_deref());
+        let language = style.language.as_ref().map(LanguageTag::as_str);
+        let files = fallback_answer((*c, language.map(str::to_owned)))?;
+        let face = self.load_fallback(*c, files);
         if self.fallbacks.len() >= CACHE_LIMIT {
             // Drop only the coldest eighth: hot fallback characters keep their faces and misses.
             let _ = evict_cold_batch(&mut self.fallbacks, |entry| entry.used);
         }
         self.fallbacks
-            .insert(key.clone(), FallbackEntry { face, used: now });
+            .insert(*key, FallbackEntry { face, used: now });
         face
     }
 
-    /// Opens the installed faces fontconfig names for `c`, in its order, and reports the first that maps `c` and
+    /// Opens the installed faces `files` names for `c`, in their order, and reports the first that maps `c` and
     /// draws ink. A colour-only face (bitmap emoji) maps `c` with no outline, so a later face may draw it instead.
     /// When no candidate draws ink, a blank or zero-width `c` keeps the first mapped face, so its advance is
     /// unchanged. A visible `c` returns `None`: the chosen font draws its own .notdef box, not an empty gap.
-    fn load_fallback(&mut self, c: char, language: Option<&str>) -> Option<usize> {
+    fn load_fallback(&mut self, c: char, files: Vec<std::path::PathBuf>) -> Option<usize> {
         let mut first_mapped = None;
-        for file in fallback_font_files(c, language) {
+        for file in files {
             let Some(index) = self.open_face(&file) else {
                 continue;
             };
@@ -583,8 +652,28 @@ fn evict_for_advance(advances: &mut FastMap<GlyphKey, AdvanceEntry>) {
 /// is the state after `unload`, so the next call searches again instead of caching "no font".
 enum FontSlot {
     Unsearched,
-    NoFont,
+    /// Searched with no usable font. Searched again once `retry_at` has passed, so a font installed
+    /// later is picked up without an `unload`.
+    NoFont { retry_at: std::time::Instant },
     Loaded(Box<FontCache>),
+}
+
+/// How long a font-less search result stands before the next text call searches again.
+const NO_FONT_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether the slot must search for a font at `now`: never searched, or a font-less result whose retry is due.
+fn font_search_due(slot: &FontSlot, now: std::time::Instant) -> bool {
+    match slot {
+        FontSlot::Unsearched => true,
+        FontSlot::NoFont { retry_at } => now >= *retry_at,
+        FontSlot::Loaded(_) => false,
+    }
+}
+
+/// Locks one of this module's statics. A poisoned lock still holds valid state, so a panic in an
+/// earlier holder must not stop text rendering or family selection for the rest of the process.
+fn lock_recovered<T>(slot: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 static FONT: Mutex<FontSlot> = Mutex::new(FontSlot::Unsearched);
@@ -599,9 +688,7 @@ static PREFERRED_FAMILY: Mutex<Option<String>> = Mutex::new(None);
 pub fn set_preferred_family(family: &str) {
     let family = family.trim();
     let wanted = (!family.is_empty()).then(|| family.to_owned());
-    let Ok(mut preferred) = PREFERRED_FAMILY.lock() else {
-        return;
-    };
+    let mut preferred = lock_recovered(&PREFERRED_FAMILY);
     if *preferred == wanted {
         return;
     }
@@ -695,25 +782,111 @@ pub fn preferred_font_file(family: &str) -> Option<std::path::PathBuf> {
     parse_fc_match(&answer, family)
 }
 
+/// Query for one fallback lookup: the character and the language tag it is asked under.
+type FallbackQuery = (char, Option<String>);
+
+/// Answers and queue of the fallback lookup. Paint never runs `fc-match`: it asks [`fallback_answer`] once per
+/// query, draws the chosen face's own glyph until the worker answers, and re-rasters after the generation moves.
+struct FallbackLookup {
+    /// Answers already stored, bounded by [`FALLBACK_FONT_FILE_CACHE_CAP`] (the coldest eighth is evicted).
+    answers: LookupCache<FallbackQuery, Vec<std::path::PathBuf>>,
+    /// Queries sent to the worker and not yet answered; a query is sent once however often paint asks.
+    pending: HashSet<FallbackQuery>,
+    requests: std::sync::mpsc::Sender<FallbackQuery>,
+}
+
+static FALLBACK_LOOKUP: OnceLock<Mutex<FallbackLookup>> = OnceLock::new();
+
+/// Bumped by the worker after it stores an answer that can change what paint draws. A [`FontCache`] whose
+/// generation is older drops the glyphs it drew while that answer was pending.
+static FALLBACK_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Every installed fallback wake, keyed by its subscription id. Every open window registers one, so
+/// the worker calls all of them after an answer that changes paint.
+static FALLBACK_WAKES: Mutex<Vec<(u64, Box<dyn Fn() + Send>)>> = Mutex::new(Vec::new());
+
+/// Next subscription id for [`add_fallback_wake`].
+static FALLBACK_WAKE_NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps one fallback wake registered. Dropping it removes the wake, so a window that closes (or
+/// returns early on an error) never leaves a stale hook behind.
+#[must_use = "dropping the guard removes the wake at once"]
+pub struct FallbackWakeGuard(u64);
+
+impl Drop for FallbackWakeGuard {
+    fn drop(&mut self) {
+        lock_recovered(&FALLBACK_WAKES).retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// Registers a hook the fallback worker calls after an answer that changes paint. A UI loop passes a
+/// wake for its own event source (a ping or a pipe write); without one, a changed glyph appears on the
+/// next repaint. Wakes run on the worker thread and must not block or call back into this module.
+pub fn add_fallback_wake(wake: impl Fn() + Send + 'static) -> FallbackWakeGuard {
+    let id = FALLBACK_WAKE_NEXT.fetch_add(1, Ordering::Relaxed);
+    lock_recovered(&FALLBACK_WAKES).push((id, Box::new(wake)));
+    FallbackWakeGuard(id)
+}
+
+/// The lookup state, creating the worker on first use. A failed spawn drops the receiver with the closure,
+/// so every later query fails to send and is answered empty: no installed face, the chosen face draws.
+fn fallback_lookup() -> &'static Mutex<FallbackLookup> {
+    FALLBACK_LOOKUP.get_or_init(|| {
+        let (requests, receiver) = std::sync::mpsc::channel::<FallbackQuery>();
+        let _ = std::thread::Builder::new()
+            .name("glyph-fallback".to_owned())
+            .spawn(move || fallback_worker(&receiver));
+        Mutex::new(FallbackLookup {
+            answers: LookupCache::new(FALLBACK_FONT_FILE_CACHE_CAP),
+            pending: HashSet::new(),
+            requests,
+        })
+    })
+}
+
+/// Answers queued queries one `fc-match` run at a time, off the paint thread. An answer with no faces
+/// changes nothing on paint, so it does not bump the generation or wake the UI.
+fn fallback_worker(requests: &std::sync::mpsc::Receiver<FallbackQuery>) {
+    while let Ok(query) = requests.recv() {
+        let files = fallback_font_files(query.0, query.1.as_deref());
+        let changes_paint = !files.is_empty();
+        {
+            let mut lookup = lock_recovered(fallback_lookup());
+            lookup.pending.remove(&query);
+            lookup.answers.insert(query, files);
+        }
+        if changes_paint {
+            FALLBACK_GENERATION.fetch_add(1, Ordering::Release);
+            for (_, wake) in lock_recovered(&FALLBACK_WAKES).iter() {
+                wake();
+            }
+        }
+    }
+}
+
+/// The installed faces for `query` once the worker has answered. While the lookup is pending this returns
+/// `None` and the query is queued (once); the caller draws the chosen face meanwhile.
+fn fallback_answer(query: FallbackQuery) -> Option<Vec<std::path::PathBuf>> {
+    let mut lookup = lock_recovered(fallback_lookup());
+    if let Some(files) = lookup.answers.get(&query) {
+        return Some(files);
+    }
+    if lookup.pending.contains(&query) {
+        return None;
+    }
+    if lookup.requests.send(query.clone()).is_ok() {
+        lookup.pending.insert(query);
+        return None;
+    }
+    lookup.answers.insert(query, Vec::new());
+    Some(Vec::new())
+}
+
 /// Installed monospace faces whose charset lists `c`, in fontconfig's preference order, at most
 /// [`FALLBACK_CANDIDATE_CAP`]. The charset filter runs before any file is read: `fc-match -s` also lists faces
 /// without `c`, and loading those would cost a whole font file each. The caller still checks the glyph itself.
+/// Runs `fc-match`, so it is called only from the worker.
 fn fallback_font_files(c: char, language: Option<&str>) -> Vec<std::path::PathBuf> {
-    type FallbackQuery = (char, Option<String>);
-    thread_local! {
-        static FALLBACK_FONT_FILE_CACHE: RefCell<LookupCache<FallbackQuery, Vec<std::path::PathBuf>>> =
-            RefCell::new(LookupCache::new(FALLBACK_FONT_FILE_CACHE_CAP));
-    }
-    let key = (c, language.map(str::to_owned));
-    if let Some(cached) = FALLBACK_FONT_FILE_CACHE.with(|cache| cache.borrow_mut().get(&key)) {
-        return cached;
-    }
-    let files = fallback_font_files_uncached(c, language);
-    FALLBACK_FONT_FILE_CACHE.with(|cache| cache.borrow_mut().insert(key, files.clone()));
-    files
-}
-
-fn fallback_font_files_uncached(c: char, language: Option<&str>) -> Vec<std::path::PathBuf> {
     use std::fmt::Write as _;
     let mut pattern = format!("monospace:charset={:x}", c as u32);
     if let Some(language) = language {
@@ -855,9 +1028,7 @@ pub fn family_fallback_notice(family: &str) -> String {
 static REPORTED_FALLBACK: Mutex<Option<String>> = Mutex::new(None);
 
 fn log_family_fallback_once(family: &str) {
-    let Ok(mut reported) = REPORTED_FALLBACK.lock() else {
-        return;
-    };
+    let mut reported = lock_recovered(&REPORTED_FALLBACK);
     if reported.as_deref() == Some(family) {
         return;
     }
@@ -902,36 +1073,50 @@ fn bundled_font_failure_notice(cause: &str) -> String {
     )
 }
 
-/// Collects every candidate font file under `dir`, at most `depth` levels deep, in readdir
-/// order. One walk serves all candidates instead of re-reading the same directory tree once
-/// per candidate (five system-wide walks on a cold start).
-fn collect(dir: &std::path::Path, depth: u8, found: &mut Vec<(usize, std::path::PathBuf)>) {
+/// Visits every candidate font file under `dir`, at most `depth` levels deep, in readdir order:
+/// the files of a directory before its subdirectories. `visit` receives the candidate's priority
+/// and path and returns `false` to end the walk. The result is `false` when `visit` ended it.
+/// One walk serves all candidates, so the directory tree is read once per search.
+fn visit_candidates(
+    dir: &std::path::Path,
+    depth: u8,
+    visit: &mut dyn FnMut(usize, &std::path::Path) -> bool,
+) -> bool {
     if depth == 0 {
-        return;
+        return true;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return true;
     };
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // The entry's own type answers without a stat. Symlinks resolve as `Path::is_dir` does.
+        let is_dir = match entry.file_type() {
+            Ok(file_type) if !file_type.is_symlink() => file_type.is_dir(),
+            _ => path.is_dir(),
+        };
+        if is_dir {
             subdirs.push(path);
         } else if let Some(priority) = path
             .file_name()
             .and_then(|name| CANDIDATES.iter().position(|wanted| name == *wanted))
+            && !visit(priority, &path)
         {
-            found.push((priority, path));
+            return false;
         }
     }
-    for dir in subdirs {
-        collect(&dir, depth - 1, found);
+    for subdir in &subdirs {
+        if !visit_candidates(subdir, depth - 1, visit) {
+            return false;
+        }
     }
+    true
 }
 
 fn find_font() -> Option<Font> {
     static NO_FONT_LOG: std::sync::Once = std::sync::Once::new();
-    let preferred = PREFERRED_FAMILY.lock().ok().and_then(|guard| guard.clone());
+    let preferred = lock_recovered(&PREFERRED_FAMILY).clone();
     if let Some(family) = preferred.as_deref() {
         let loaded = preferred_font_file(family).and_then(|file| load_font_file(&file));
         if let Some((font, _)) = loaded {
@@ -940,7 +1125,26 @@ fn find_font() -> Option<Font> {
         log_family_fallback_once(family);
     }
     let user = user_font_dir();
-    let mut found = Vec::new();
+    // The best parsed candidate: lowest priority index, then first in walk order. A candidate can
+    // only win by beating the held priority, so it is parsed only then, and the walk ends as soon
+    // as the top-priority candidate parses. The selection matches a full walk followed by a
+    // priority-ordered parse, without reading the rest of the tree.
+    let mut best: Option<(usize, Font)> = None;
+    let mut consider = |priority: usize, path: &std::path::Path| -> bool {
+        if best.as_ref().is_some_and(|(held, _)| priority >= *held) {
+            return true;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return true;
+        };
+        match Font::from_bytes(bytes, FontSettings::default()) {
+            Ok(font) => {
+                best = Some((priority, font));
+                priority != 0
+            }
+            Err(_) => true,
+        }
+    };
     // Chain the roots into the walk directly: no temporary Vec of existing roots.
     for root in FONT_DIRS
         .iter()
@@ -948,22 +1152,12 @@ fn find_font() -> Option<Font> {
         .chain(user)
         .filter(|root| root.exists())
     {
-        collect(&root, 4, &mut found);
-    }
-
-    // Candidate order still wins over root order, exactly as the per-candidate walk did.
-    for priority in 0..CANDIDATES.len() {
-        for (found_priority, path) in &found {
-            if *found_priority != priority {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return Some(font);
-            }
+        if !visit_candidates(&root, 4, &mut consider) {
+            break;
         }
+    }
+    if let Some((_, font)) = best {
+        return Some(font);
     }
 
     // Last resort: a permissively licensed font shipped with the binary. The bytes are referenced
@@ -1013,7 +1207,7 @@ impl Run<'_> {
                 coverage: Vec::new(),
             });
         }
-        let key = (c, self.style.key.clone());
+        let key = (c, self.style.key);
         let tick = self.cache.tick();
         if let Some(entry) = self.cache.glyphs.get_mut(&key) {
             entry.used = tick;
@@ -1074,7 +1268,7 @@ impl Run<'_> {
         if c == bidi::ZERO_WIDTH_NO_BREAK_SPACE {
             return 0.0;
         }
-        let key = (c, self.style.key.clone());
+        let key = (c, self.style.key);
         let tick = self.cache.tick();
         if let Some(entry) = self.cache.glyphs.get_mut(&key) {
             entry.used = tick;
@@ -1117,7 +1311,7 @@ impl Run<'_> {
         self.cache.shaped.insert(
             hash,
             ShapedEntry {
-                key: self.style.key.clone(),
+                key: self.style.key,
                 text: text.into(),
                 run: Arc::clone(&run),
             },
@@ -1140,7 +1334,7 @@ impl Run<'_> {
         self.cache.shaped.insert(
             hash,
             ShapedEntry {
-                key: self.style.key.clone(),
+                key: self.style.key,
                 text: text.into(),
                 run: Arc::clone(&run),
             },
@@ -1229,16 +1423,19 @@ impl Run<'_> {
 
 /// Runs `f` with the font at the given style, or returns `None` when no font is usable.
 fn with_run<R>(style: &TextStyle, f: impl FnOnce(&mut Run<'_>) -> R) -> Option<R> {
-    let mut guard = FONT.lock().ok()?;
-    if matches!(*guard, FontSlot::Unsearched) {
+    let mut guard = lock_recovered(&FONT);
+    if font_search_due(&guard, std::time::Instant::now()) {
         *guard = match find_font() {
             Some(font) => FontSlot::Loaded(Box::new(FontCache::new(font))),
-            None => FontSlot::NoFont,
+            None => FontSlot::NoFont {
+                retry_at: std::time::Instant::now() + NO_FONT_RETRY,
+            },
         };
     }
     let FontSlot::Loaded(cache) = &mut *guard else {
         return None;
     };
+    cache.sync_fallback_generation();
     Some(f(&mut Run { cache, style }))
 }
 
@@ -1248,9 +1445,7 @@ fn with_run<R>(style: &TextStyle, f: impl FnOnce(&mut Run<'_>) -> R) -> Option<R
 /// and an idle desktop never asks for them again. Call this from an idle handler; the next paint
 /// re-rasterizes only the glyphs it actually draws. Returns `true` when a font was loaded.
 pub fn trim_caches() -> bool {
-    let Ok(mut guard) = FONT.lock() else {
-        return false;
-    };
+    let mut guard = lock_recovered(&FONT);
     let FontSlot::Loaded(cache) = &mut *guard else {
         return false;
     };
@@ -1269,9 +1464,7 @@ pub fn trim_caches() -> bool {
 /// The next text call finds and parses the font again (a file read plus a parse, paid once).
 /// Use under memory pressure, not on every idle tick. Returns `true` when a font was loaded.
 pub fn unload() -> bool {
-    let Ok(mut guard) = FONT.lock() else {
-        return false;
-    };
+    let mut guard = lock_recovered(&FONT);
     let had_font = matches!(*guard, FontSlot::Loaded(_));
     // Back to `Unsearched` so the next call searches again instead of caching "no font".
     *guard = FontSlot::Unsearched;
@@ -1283,7 +1476,7 @@ pub fn unload() -> bool {
 /// Reported by perf harnesses so the cache bound is observable without absolute numbers.
 #[must_use]
 pub fn cache_stats() -> Option<(usize, usize)> {
-    let guard = FONT.lock().ok()?;
+    let guard = lock_recovered(&FONT);
     let FontSlot::Loaded(cache) = &*guard else {
         return None;
     };
@@ -1769,7 +1962,7 @@ mod tests {
         let keys: Vec<_> = cache
             .fallbacks
             .iter()
-            .map(|(key, entry)| (key.clone(), entry.face))
+            .map(|(key, entry)| (*key, entry.face))
             .collect();
         for (key, expected) in keys {
             assert_eq!(cache.face_index(&key), expected);
@@ -1794,6 +1987,49 @@ mod tests {
             find_font().is_some(),
             "find_font must yield a font even when system candidates fail"
         );
+    }
+
+    #[test]
+    fn candidate_walk_lists_files_before_subdirectories_and_stops_on_request() {
+        let root = std::env::temp_dir().join(format!("flamewm-glyph-walk-{}", std::process::id()));
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).expect("scratch font tree");
+        std::fs::write(root.join("DejaVuSans.ttf"), b"").expect("candidate file");
+        std::fs::write(nested.join("IBMPlexSans-Regular.ttf"), b"").expect("candidate file");
+        let mut seen = Vec::new();
+        let completed = visit_candidates(
+            &root,
+            4,
+            &mut |priority: usize, path: &std::path::Path| {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                seen.push((priority, name));
+                true
+            },
+        );
+        let mut stopped = Vec::new();
+        let stopped_completed = visit_candidates(
+            &root,
+            4,
+            &mut |priority: usize, _path: &std::path::Path| {
+                stopped.push(priority);
+                false
+            },
+        );
+        std::fs::remove_dir_all(&root).expect("remove scratch font tree");
+        assert!(completed);
+        assert_eq!(
+            seen,
+            vec![
+                (2, "DejaVuSans.ttf".to_owned()),
+                (0, "IBMPlexSans-Regular.ttf".to_owned()),
+            ]
+        );
+        assert!(!stopped_completed);
+        assert_eq!(stopped, vec![2]);
     }
 
     #[test]
@@ -2097,6 +2333,22 @@ mod tests {
     }
 
     #[test]
+    fn a_font_less_search_is_repeated_once_its_retry_is_due() {
+        use super::{FontSlot, NO_FONT_RETRY, font_search_due};
+        let now = std::time::Instant::now();
+        assert!(font_search_due(&FontSlot::Unsearched, now));
+        let waiting = FontSlot::NoFont {
+            retry_at: now + NO_FONT_RETRY,
+        };
+        assert!(
+            !font_search_due(&waiting, now),
+            "a font-less result is kept until its retry time"
+        );
+        let due = FontSlot::NoFont { retry_at: now };
+        assert!(font_search_due(&due, now), "a due retry searches again");
+    }
+
+    #[test]
     fn unload_reloads_the_font_lazily() {
         if !any_font() {
             return;
@@ -2320,7 +2572,7 @@ mod tests {
 
     fn shaped_entry(key: &RunKey, text: &str) -> ShapedEntry {
         ShapedEntry {
-            key: (*key).clone(),
+            key: *key,
             text: text.into(),
             run: fake_run(Vec::new()),
         }
@@ -2505,6 +2757,19 @@ mod preferred_family_tests {
         );
     }
 
+    /// Waits, bounded, until the fallback worker has answered `character` with no language tag. Paint never
+    /// blocks on the worker, so tests that expect a resolved face wait here instead.
+    fn await_fallback_answer(character: char) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while super::fallback_answer((character, None)).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fallback worker did not answer {character:?}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     /// Repro for the terminal's missing glyphs: the bundled monospace face maps no braille, so a spinner frame
     /// drew glyph 0 (an empty box). A character the chosen face lacks must come from an installed face that maps it.
     #[test]
@@ -2515,7 +2780,7 @@ mod preferred_family_tests {
             Font::from_bytes(&bundled[..], FontSettings::default()).expect("bundled font");
         let mut cache = super::FontCache::new(primary);
         let style = super::TextStyle::new(16.0, 1.0, None).expect("style");
-        let key = |character| (character, style.key.clone());
+        let key = |character| (character, style.key);
         assert_eq!(
             cache.font.lookup_glyph_index('\u{2801}'),
             0,
@@ -2527,7 +2792,9 @@ mod preferred_family_tests {
             "mapped text stays on the chosen face"
         );
         // No installed face maps a plane-16 private codepoint, so it keeps the chosen face and draws as before.
+        await_fallback_answer('\u{10fffd}');
         assert_eq!(cache.face_index(&key('\u{10fffd}')), None);
+        await_fallback_answer('\u{2801}');
         let found = cache.face_index(&key('\u{2801}'));
         assert_eq!(
             found,

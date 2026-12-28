@@ -3,7 +3,9 @@
 use super::*;
 use flamewm_platform::shortcuts::ACTION_WINDOW_TRUE_FULLSCREEN;
 use smithay::backend::input::{GestureBeginEvent, GestureEndEvent, GestureSwipeUpdateEvent};
+use smithay::input::Seat;
 use smithay::input::keyboard::ModifiersState;
+use std::path::Path;
 use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::keyboard_shortcuts_inhibit::{
     KeyboardShortcutsInhibitor, KeyboardShortcutsInhibitorSeat,
@@ -79,9 +81,85 @@ pub fn keyboard_layout_at(path: &std::path::Path) -> String {
         )
 }
 
-/// The keymap the seat installs at startup, read from the saved settings file.
-pub fn saved_xkb_config() -> XkbConfig<'static> {
-    xkb_config(&saved_keyboard_layout())
+/// The login screen's export, written by the root helper. Greeter mode reads its `keyboardLayout`
+/// from here: the greeter reads no user settings, so the seat must not take the layout from them.
+const GREETER_EXPORT_FILE: &str = "/var/lib/flamedm/export/lock.toml";
+/// The same cap the greeter puts on its export.
+const GREETER_EXPORT_MAX_BYTES: u64 = 1 << 20;
+
+/// The layout the seat starts with: the login screen's export in greeter mode, the saved setting
+/// otherwise.
+pub fn startup_keyboard_layout(greeter: bool) -> String {
+    if greeter {
+        greeter_keyboard_layout_at(Path::new(GREETER_EXPORT_FILE))
+    } else {
+        saved_keyboard_layout()
+    }
+}
+
+/// `keyboardLayout` from the login screen's export, resolved against [`KEYBOARD_LAYOUTS`]. A missing,
+/// untrusted or oversized export, or a value outside the list, gives the default layout.
+pub(super) fn greeter_keyboard_layout_at(path: &Path) -> String {
+    let text = read_trusted_export(path);
+    let layout = text
+        .as_deref()
+        .and_then(export_keyboard_layout)
+        .unwrap_or(DEFAULT_KEYBOARD_LAYOUT);
+    resolved_layout(layout).to_owned()
+}
+
+/// The last `keyboardLayout=` line of an export, with surrounding whitespace and quotes removed.
+pub(super) fn export_keyboard_layout(text: &str) -> Option<&str> {
+    text.lines().rev().find_map(|line| {
+        let (key, raw) = line.split_once('=')?;
+        (key.trim() == "keyboardLayout").then(|| raw.trim().trim_matches('"'))
+    })
+}
+
+/// Reads an export file only when it and its directory are root-owned and not writable by group or
+/// others, and never through a symlink. The greeter applies the same rule to its own export.
+fn read_trusted_export(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let trusted = |meta: &std::fs::Metadata| meta.uid() == 0 && meta.mode() & 0o022 == 0;
+    let dir = std::fs::symlink_metadata(path.parent()?).ok()?;
+    if !dir.is_dir() || !trusted(&dir) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || !trusted(&meta) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(GREETER_EXPORT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let len = u64::try_from(bytes.len()).ok()?;
+    (len <= GREETER_EXPORT_MAX_BYTES).then(|| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Installs the seat's keymap for `layout` and returns the layout the seat now uses. xkbcommon can
+/// refuse a keymap (missing xkeyboard-config data, a layout it cannot compile). The default is then
+/// installed instead and returned, so the caller records the layout that is actually live.
+pub fn install_seat_keyboard(
+    seat: &mut Seat<State>,
+    layout: &str,
+    repeat_delay: i32,
+    repeat_rate: i32,
+) -> Result<&'static str, Box<dyn std::error::Error>> {
+    let requested = resolved_layout(layout);
+    match seat.add_keyboard(xkb_config(requested), repeat_delay, repeat_rate) {
+        Ok(_) => Ok(requested),
+        Err(error) => {
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: keymap for layout {requested} failed ({error}); using the default layout"
+            );
+            seat.add_keyboard(default_xkb_config(), repeat_delay, repeat_rate)?;
+            Ok(DEFAULT_KEYBOARD_LAYOUT)
+        }
+    }
 }
 
 /// The keymap for [`DEFAULT_KEYBOARD_LAYOUT`]. Startup falls back to it when xkbcommon refuses the
@@ -388,10 +466,10 @@ impl State {
         is_media
     }
 
-    /// Sink for a recognised touchpad swipe. The direction-to-action map belongs to the shortcut
-    /// owner (see `docs/fusion/hunks/input-swipe-wire.md`); until it lands, a swipe only logs.
+    /// Sink for a recognised touchpad swipe. The action for each finger count and direction lives
+    /// in `swipe_actions`.
     fn on_swipe(&mut self, direction: crate::input::swipe::SwipeDirection) {
-        tracing::debug!(?direction, "swipe recognised; no WM action bound");
+        self.dispatch_swipe(direction);
     }
 
     pub fn process_input<I: InputBackend>(&mut self, event: InputEvent<I>) {
@@ -511,6 +589,7 @@ impl State {
             InputEvent::TouchCancel { event } => self.on_touch_cancel::<I>(&event),
             InputEvent::GestureSwipeBegin { event } => {
                 self.swipe.begin(event.fingers());
+                super::swipe_actions::begin_gesture(event.fingers());
                 self.on_swipe_begin::<I>(&event);
             }
             InputEvent::GestureSwipeUpdate { event } => {
@@ -648,6 +727,12 @@ impl State {
                     // A fresh press (not a repeat of a held key) means the earlier release was lost:
                     // drop the stale swallow so this press and its release run normally.
                     clear_stale_swallow(&mut state.swallowed_keys, keycode.raw(), held_before);
+                    // An open Present Windows overview owns its arrow, Return and Escape presses, ahead of
+                    // any inhibitor or grab. The press and its release are consumed, so no client sees them.
+                    if state.overview_keysym(modified_code) {
+                        record_swallowed(&mut state.swallowed_keys, keycode.raw());
+                        return FilterResult::Intercept(None);
+                    }
                     // A focused client with an active shortcuts-inhibitor owns every chord but Escape.
                     let escape_key =
                         raw_code == Some(KEYSYM_ESCAPE) || modified_code == KEYSYM_ESCAPE;

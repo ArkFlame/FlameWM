@@ -129,7 +129,8 @@ pub(super) const MAX_ACTION_KEY_BYTES: usize = 64;
 /// Longest action label kept, in bytes, cut on a character boundary.
 pub(super) const MAX_ACTION_LABEL_BYTES: usize = 256;
 
-fn cap_text(text: &str, max: usize) -> &str {
+/// Longest prefix of `text` that is at most `max` bytes, cut on a character boundary.
+pub(super) fn cap_text(text: &str, max: usize) -> &str {
     if text.len() > max {
         let mut end = max;
         while !text.is_char_boundary(end) {

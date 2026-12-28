@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use flamewm_integrations_linux::notification_history::NotificationHistory;
+use flamewm_integrations_linux::notification_history::{NotificationHistory, MAX_MUTED_APPS};
 use flamewm_integrations_linux::notifications::{NotificationAction, NotificationUrgency};
 
 /// Width of a row's progress track in px: the row content width at the 380 px centre.
@@ -63,21 +63,9 @@ pub fn is_escape_key(action: &str, text: Option<&str>) -> bool {
 }
 /// Fixed template slots. Extra groups and items are counted, not shown.
 pub const MAX_GROUP_SLOTS: usize = 5;
-/// Rows of the muted-applications list the template provides (ids `nc-muted-1` to `-4`).
-pub const MAX_MUTED_SLOTS: usize = 4;
-/// `(row, name)` element ids of each muted-applications row, in slot order.
-const MUTED_ROWS: [(&str, &str); MAX_MUTED_SLOTS] = [
-    ("nc-muted-1", "nc-muted-1-name"),
-    ("nc-muted-2", "nc-muted-2-name"),
-    ("nc-muted-3", "nc-muted-3-name"),
-    ("nc-muted-4", "nc-muted-4-name"),
-];
-const MUTED_FOCUS: [&str; MAX_MUTED_SLOTS] = [
-    "nc-muted-1-focus",
-    "nc-muted-2-focus",
-    "nc-muted-3-focus",
-    "nc-muted-4-focus",
-];
+/// Rows of the muted-applications list the template provides (ids `nc-muted-1` to `-64`). The
+/// history keeps at most this many mutes, so every muted source has a row.
+pub const MAX_MUTED_SLOTS: usize = MAX_MUTED_APPS;
 pub const MAX_ITEM_SLOTS: usize = 3;
 /// Action buttons per item row. Clients may send more; the extra actions are not offered here.
 pub const MAX_ITEM_ACTION_SLOTS: usize = 2;
@@ -392,6 +380,13 @@ struct GroupIds {
     more: String,
 }
 
+/// Ids of one muted-applications row: the row, its name and its focus ring.
+struct MutedIds {
+    row: String,
+    name: String,
+    focus: String,
+}
+
 /// Ids of one item row and its children.
 struct ItemIds {
     root: String,
@@ -413,6 +408,7 @@ struct CenterIds {
     empty: &'static str,
     groups: [GroupIds; MAX_GROUP_SLOTS],
     items: [[ItemIds; MAX_ITEM_SLOTS]; MAX_GROUP_SLOTS],
+    muted: Vec<MutedIds>,
 }
 
 fn center_ids() -> &'static CenterIds {
@@ -446,6 +442,16 @@ fn center_ids() -> &'static CenterIds {
                 }
             })
         }),
+        muted: (1..=MAX_MUTED_SLOTS)
+            .map(|slot| {
+                let row = format!("nc-muted-{slot}");
+                MutedIds {
+                    name: format!("{row}-name"),
+                    focus: format!("{row}-focus"),
+                    row,
+                }
+            })
+            .collect(),
     })
 }
 
@@ -498,15 +504,15 @@ fn project(
     out.push(visible(ids.empty, view.groups.is_empty()));
     out.push(visible("nc-muted", !view.muted_apps.is_empty()));
     let first_muted = item_count(view);
-    for (slot, (row, name)) in MUTED_ROWS.iter().enumerate() {
+    for (slot, muted) in ids.muted.iter().enumerate() {
         let app = view.muted_apps.get(slot);
-        out.push(visible(row, app.is_some()));
+        out.push(visible(muted.row.as_str(), app.is_some()));
         out.push(visible(
-            MUTED_FOCUS[slot],
+            muted.focus.as_str(),
             app.is_some() && focus == Some(first_muted + slot),
         ));
         if let Some(app) = app {
-            out.push(text(name, clip(&app.app_name)));
+            out.push(text(muted.name.as_str(), clip(&app.app_name)));
         }
     }
     // Tab-order index of the first row of the current group.
@@ -660,9 +666,9 @@ pub fn focus_nodes(view: &CenterView, focus: Option<usize>) -> Vec<Node> {
         }
         base += shown;
     }
-    for (slot, id) in MUTED_FOCUS.iter().enumerate() {
+    for (slot, muted) in ids.muted.iter().enumerate() {
         out.push(visible(
-            id,
+            muted.focus.as_str(),
             slot < view.muted_apps.len() && focus == Some(base + slot),
         ));
     }
@@ -1435,6 +1441,38 @@ mod keyboard_tests {
         let template = include_str!("../../../ui/shell/notification-center.html");
         assert!(template
             .contains(r#"id="nc-item-1-2-progress" class="nc-progress" role="progressbar""#));
+    }
+
+    // The muted list has a row for every mute the history keeps, inside one scroll region, and
+    // the last row takes focus and its name when the history holds that many mutes.
+    #[test]
+    fn muted_list_has_a_row_for_every_history_mute_in_a_scroll_region() {
+        let template = include_str!("../../../ui/shell/notification-center.html");
+        assert!(template.contains(
+            r#"id="nc-muted-list" class="nc-muted-list" data-scroll="nc-muted-list""#
+        ));
+        let ids = center_ids();
+        assert_eq!(ids.muted.len(), MAX_MUTED_SLOTS);
+        for muted in &ids.muted {
+            assert!(template.contains(&format!(r#"id="{}" class="nc-muted-row""#, muted.row)));
+            assert!(template.contains(&format!(r#"id="{}" class="nc-focus-ring""#, muted.focus)));
+        }
+        let view = CenterView {
+            dnd: false,
+            groups: Vec::new(),
+            muted_apps: (0..MAX_MUTED_SLOTS)
+                .map(|slot| MutedApp {
+                    app_key: format!("app-{slot}"),
+                    app_name: format!("App {slot}"),
+                })
+                .collect(),
+        };
+        let last = MAX_MUTED_SLOTS - 1;
+        let nodes = nodes_with_focus(&view, Some(last));
+        assert!(nodes.contains(&visible("nc-muted-64", true)));
+        assert!(nodes.contains(&text("nc-muted-64-name", "App 63")));
+        assert!(nodes.contains(&visible("nc-muted-64-focus", true)));
+        assert!(nodes.contains(&visible("nc-muted-63-focus", false)));
     }
 }
 

@@ -13,18 +13,33 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithay::reexports::calloop::channel::{self, Event};
 use smithay::reexports::calloop::{LoopHandle, LoopSignal};
 
 use crate::state::State;
 
-/// The greeter client program (resolved through `PATH`). It takes no arguments of its own; `--config`
-/// is forwarded only when given.
+/// The greeter client program. It takes no arguments: FlameGreet exits with a usage error on any, so
+/// the compositor's `--config` is accepted here and never forwarded.
 const CLIENT_PROGRAM: &str = "/usr/bin/FlameGreet";
 
 /// Exit status when the client cannot be waited on or dies without a status.
 const CLIENT_LOST: i32 = 1;
+
+/// Set once by `main` when `--greeter` is parsed, before any settings, layout or user-path read.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as the greeter host. Call it before anything reads user configuration.
+pub(crate) fn mark_active() {
+    ACTIVE.store(true, Ordering::Relaxed);
+}
+
+/// True in greeter mode. Every user-config reader checks this and takes the product defaults, or the
+/// login screen's trusted export, instead of the signed-in user's files and environment.
+pub(crate) fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Options {
@@ -77,6 +92,14 @@ pub(crate) fn check_socket() -> Result<(), String> {
     })
 }
 
+/// The client command line: the program with no arguments and this compositor's display.
+fn client_command(wayland_display: &str) -> Command {
+    let mut command = Command::new(CLIENT_PROGRAM);
+    // The client must reach this compositor, whatever greetd put in the environment.
+    command.env("WAYLAND_DISPLAY", wayland_display);
+    command
+}
+
 /// Starts the greeter client and stops the event loop when it exits. The wait happens on a helper
 /// thread that reports through a calloop channel, so the loop never polls and idles without timers.
 /// The exit status is stored in `exit` for `run` to return.
@@ -87,13 +110,12 @@ pub(crate) fn start_client(
     signal: LoopSignal,
     exit: Rc<Cell<Option<i32>>>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut command = Command::new(CLIENT_PROGRAM);
-    // The client must reach this compositor, whatever greetd put in the environment.
-    command.env("WAYLAND_DISPLAY", wayland_display);
-    if let Some(config) = &options.config {
-        command.arg("--config").arg(config);
+    if options.config.is_some() {
+        flamewm_api::diag_eprintln!(
+            "flamewm-wayland: --config is not used in greeter mode; FlameGreet reads its fixed config"
+        );
     }
-    let mut child = command.spawn()?;
+    let mut child = client_command(wayland_display).spawn()?;
     let (sender, receiver) = channel::channel::<i32>();
     std::thread::Builder::new()
         .name("flamewm-greeter-wait".into())
@@ -145,6 +167,13 @@ mod tests {
                 config: Some(PathBuf::from("/etc/x.toml")),
             }))
         );
+    }
+
+    #[test]
+    fn client_is_started_with_no_arguments() {
+        let command = super::client_command("wayland-1");
+        assert_eq!(command.get_program().to_str(), Some(super::CLIENT_PROGRAM));
+        assert_eq!(command.get_args().count(), 0);
     }
 
     #[test]

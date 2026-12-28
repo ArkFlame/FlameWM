@@ -1,6 +1,6 @@
 //! Runs the managed confirmation window and returns its choice to the Settings owner.
 
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
@@ -32,31 +32,12 @@ pub(crate) struct DisplayPrompt {
 impl DisplayPrompt {
     pub(crate) fn start(transaction: TransactionId, deadline: u64) -> Result<Self, String> {
         let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .arg("--display-confirmation")
             .arg(deadline.to_string())
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("cannot open display confirmation: {error}"))?;
-        let cancel = child
-            .stdin
-            .take()
-            .ok_or("display confirmation has no cancellation pipe")?;
-        let (sender, result) = mpsc::channel();
-        thread::Builder::new()
-            .name("display-confirmation-wait".into())
-            .spawn(move || {
-                let outcome = child
-                    .wait()
-                    .map_err(|error| error.to_string())
-                    .and_then(|status| match status.code() {
-                        Some(0) => Ok(true),
-                        Some(1) => Ok(false),
-                        _ => Err(format!("display confirmation window exited with {status}")),
-                    });
-                publish_background_completion(&sender, outcome);
-            })
-            .map_err(|error| format!("cannot wait for display confirmation: {error}"))?;
+            .stdin(Stdio::piped());
+        let (cancel, result) = spawn_confirmation(command)?;
         Ok(Self {
             transaction,
             _cancel: cancel,
@@ -71,6 +52,49 @@ impl DisplayPrompt {
             Err(TryRecvError::Disconnected) => Some(Err("display confirmation stopped".into())),
         }
     }
+}
+
+/// Spawns the confirmation window and a thread that reports its outcome. The thread starts before
+/// the window and receives the child over a channel, so a thread that cannot start leaves no
+/// unreaped child behind. Returns the cancellation pipe and the outcome receiver.
+fn spawn_confirmation(
+    mut command: Command,
+) -> Result<(ChildStdin, Receiver<Result<bool, String>>), String> {
+    let (child_sender, child_receiver) = mpsc::channel::<Child>();
+    let (sender, result) = mpsc::channel();
+    thread::Builder::new()
+        .name("display-confirmation-wait".into())
+        .spawn(move || {
+            // Without a child (the spawn below failed) the sender is dropped: nothing to wait for.
+            let Ok(mut child) = child_receiver.recv() else {
+                return;
+            };
+            let outcome = child
+                .wait()
+                .map_err(|error| error.to_string())
+                .and_then(|status| match status.code() {
+                    Some(0) => Ok(true),
+                    Some(1) => Ok(false),
+                    _ => Err(format!("display confirmation window exited with {status}")),
+                });
+            publish_background_completion(&sender, outcome);
+        })
+        .map_err(|error| format!("cannot wait for display confirmation: {error}"))?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot open display confirmation: {error}"))?;
+    let Some(cancel) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("display confirmation has no cancellation pipe".into());
+    };
+    if let Err(mpsc::SendError(mut child)) = child_sender.send(child) {
+        // The waiter ended before it received the child: stop the child, do not leave it unreaped.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("display confirmation waiter stopped".into());
+    }
+    Ok((cancel, result))
 }
 
 impl<T: flamewm_settings_core::ControlTransport> crate::SettingsApplication<T> {
@@ -145,5 +169,33 @@ impl<T: flamewm_settings_core::ControlTransport> crate::SettingsApplication<T> {
             },
             follow,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    use super::spawn_confirmation;
+
+    fn scripted(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).stdin(Stdio::piped());
+        command
+    }
+
+    #[test]
+    fn exit_codes_map_to_keep_and_revert() {
+        let (_cancel, keep) = spawn_confirmation(scripted("exit 0")).expect("spawn keep");
+        assert_eq!(keep.recv_timeout(Duration::from_secs(10)), Ok(Ok(true)));
+        let (_cancel, revert) = spawn_confirmation(scripted("exit 1")).expect("spawn revert");
+        assert_eq!(revert.recv_timeout(Duration::from_secs(10)), Ok(Ok(false)));
+    }
+
+    #[test]
+    fn a_window_that_cannot_start_is_an_error() {
+        let missing = Command::new("/nonexistent/flamewm-no-such-window");
+        assert!(spawn_confirmation(missing).is_err());
     }
 }

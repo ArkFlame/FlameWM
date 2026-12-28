@@ -376,7 +376,9 @@ fn drag_edge_wraps_both_directions_and_warps_opposite_at_same_y() {
 fn drag_edge_requires_same_active_move_dwell_and_resets_on_direction_change() {
     let now = std::time::Instant::now();
     let ms = std::time::Duration::from_millis;
-    let (pending, ready) = drag_edge_ready(None, 42, DragEdge::Right, now);
+    // The pointer stays still here, so only the side and timing decide the dwell.
+    let at = RootPoint::new(1919, 500);
+    let (pending, ready) = drag_edge_ready_at(None, 42, DragEdge::Right, at, now);
     assert!(!ready);
     assert_eq!(
         drag_edge_wait(pending, MouseWorkspaceCooldowns::default(), now, None),
@@ -400,22 +402,22 @@ fn drag_edge_requires_same_active_move_dwell_and_resets_on_direction_change() {
         ),
         Some(ms(20))
     );
-    let (pending, ready) = drag_edge_ready(pending, 42, DragEdge::Right, now + ms(74));
+    let (pending, ready) = drag_edge_ready_at(pending, 42, DragEdge::Right, at, now + ms(74));
     assert!(!ready);
-    let (_, ready) = drag_edge_ready(pending, 42, DragEdge::Right, now + ms(75));
+    let (_, ready) = drag_edge_ready_at(pending, 42, DragEdge::Right, at, now + ms(75));
     assert!(
         ready,
         "no additional motion event is needed when the timer expires"
     );
-    let (pending, ready) = drag_edge_ready(pending, 42, DragEdge::Left, now + ms(76));
+    let (pending, ready) = drag_edge_ready_at(pending, 42, DragEdge::Left, at, now + ms(76));
     assert!(!ready);
-    let (_, ready) = drag_edge_ready(pending, 42, DragEdge::Left, now + ms(151));
+    let (_, ready) = drag_edge_ready_at(pending, 42, DragEdge::Left, at, now + ms(151));
     assert!(ready);
-    let (vertical, ready) = drag_edge_ready(pending, 42, DragEdge::Bottom, now + ms(152));
+    let (vertical, ready) = drag_edge_ready_at(pending, 42, DragEdge::Bottom, at, now + ms(152));
     assert!(!ready, "changing axis must restart edge dwell");
-    let (_, ready) = drag_edge_ready(vertical, 42, DragEdge::Bottom, now + ms(227));
+    let (_, ready) = drag_edge_ready_at(vertical, 42, DragEdge::Bottom, at, now + ms(227));
     assert!(ready);
-    let (pending, ready) = drag_edge_ready(None, 99, DragEdge::Right, now);
+    let (pending, ready) = drag_edge_ready_at(None, 99, DragEdge::Right, at, now);
     assert!(!ready);
     assert_eq!(
         drag_edge_wait(pending, MouseWorkspaceCooldowns::default(), now, None),

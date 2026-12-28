@@ -557,6 +557,9 @@ def _j11_fn_body(code, fn_name):
     return rest[:nxt.start()] if nxt else rest
 
 
+_J11_MOD_FILE_DECL = re.compile(r"\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;")
+
+
 def _j11_strip_cfgs(text):
     """Drop `#[cfg(test)]` items (test fns and test modules) from code context."""
     return _j11_strip_cfgs_cached(text)
@@ -573,6 +576,10 @@ def _j11_strip_cfgs_cached(text):
             while i < len(lines) and not lines[i].strip():
                 out.append(lines[i])
                 i += 1
+            if i < len(lines) and _J11_MOD_FILE_DECL.match(lines[i]):
+                # `#[cfg(test)] mod name;` only names a file: drop that line alone.
+                i += 1
+                continue
             while i < len(lines) and "{" not in lines[i]:
                 i += 1
             if i >= len(lines):

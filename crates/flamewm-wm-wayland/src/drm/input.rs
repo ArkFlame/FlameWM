@@ -302,6 +302,9 @@ where
                 // so no modifier stays latched and no pending swallow outlives its key; a key still
                 // held on a remaining board only loses its repeat.
                 state.release_all_pressed_keys();
+                // A sticky latch the unplugged board armed or locked is dropped the same way: a locked
+                // Super would otherwise keep steering every later shortcut, as after a VT switch.
+                state.sticky.clear();
             }
             state.process_input::<B>(InputEvent::DeviceRemoved { device });
         }

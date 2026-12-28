@@ -7,6 +7,8 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use flamewm_api::clipboard::ClipboardHistoryEntry;
+
 use crate::codec::{self, Payloads, Secret};
 use crate::{FileOp, MAX_ITEM_BYTES};
 
@@ -75,9 +77,47 @@ pub(crate) fn wipe(item: Item) {
     }
 }
 
+/// The single-line preview the history lists for `item`: its text's first line, its first file and
+/// how many follow, or its PNG size.
+fn preview_of(item: &Item) -> String {
+    match item {
+        Item::Text(text) => flamewm_api::clipboard::preview(text),
+        Item::Files { paths, .. } => match paths.split_first() {
+            None => String::new(),
+            Some((first, rest)) => {
+                let name = flamewm_api::clipboard::preview(&first.to_string_lossy());
+                if rest.is_empty() {
+                    name
+                } else {
+                    format!("{name} (+{})", rest.len())
+                }
+            }
+        },
+        Item::Png(bytes) => flamewm_api::clipboard::image_preview(bytes.as_slice()),
+    }
+}
+
+/// One kept item with what the history lists about it. `id` is stable while the item is kept, so a
+/// select request names the entry the shell listed.
+struct Entry {
+    id: u64,
+    preview: String,
+    item: Item,
+}
+
+/// Wipes an entry as it leaves the history: its preview copy of the text, then the item.
+fn wipe_entry(entry: Entry) {
+    codec::wipe_bytes(&mut entry.preview.into_bytes());
+    wipe(entry.item);
+}
+
 pub struct ClipHistory {
-    items: VecDeque<Item>,
+    items: VecDeque<Entry>,
     bytes: usize,
+    /// Id the next pushed item takes. Ids are never reused.
+    next_id: u64,
+    /// Moves on every change to the listing, so a publisher copies it again only when it moved.
+    revision: u64,
 }
 
 impl ClipHistory {
@@ -85,37 +125,102 @@ impl ClipHistory {
         Self {
             items: VecDeque::new(),
             bytes: 0,
+            next_id: 1,
+            revision: 0,
         }
     }
 
     /// Returns false when the item is empty, larger than `MAX_ITEM_BYTES`, or equal to the newest item.
     pub fn push(&mut self, item: Item) -> bool {
-        if !item.admissible() || self.items.front() == Some(&item) {
+        if !item.admissible() || self.newest() == Some(&item) {
             wipe(item);
             return false;
         }
         self.bytes += item.len();
-        self.items.push_front(item);
+        let id = self.next_id;
+        self.next_id += 1;
+        let preview = preview_of(&item);
+        self.items.push_front(Entry { id, preview, item });
+        self.revision += 1;
         while self.items.len() > MAX_ITEMS || self.bytes > MAX_BYTES {
             let Some(old) = self.items.pop_back() else {
                 break;
             };
-            self.bytes -= old.len();
-            wipe(old);
+            self.bytes -= old.item.len();
+            wipe_entry(old);
         }
         true
     }
 
     /// The newest item: the one the keeper re-serves.
     pub fn newest(&self) -> Option<&Item> {
-        self.items.front()
+        self.items.front().map(|entry| &entry.item)
+    }
+
+    /// Id of the newest item, or None when the history is empty.
+    pub fn newest_id(&self) -> Option<u64> {
+        self.items.front().map(|entry| entry.id)
+    }
+
+    /// Drops entry `id` and wipes it. False when no kept entry has that id. The other entries keep
+    /// their ids and order.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let Some(index) = self.items.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        if let Some(entry) = self.items.remove(index) {
+            self.bytes -= entry.item.len();
+            wipe_entry(entry);
+            self.revision += 1;
+        }
+        true
+    }
+
+    /// The selection targets that re-serve entry `id`, or None when no kept entry has that id.
+    pub fn payloads_of(&self, id: u64) -> Option<Payloads> {
+        self.items
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.item.payloads())
+    }
+
+    /// Moves entry `id` to the top and keeps its id. False when no kept entry has that id.
+    pub fn promote(&mut self, id: u64) -> bool {
+        let Some(index) = self.items.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        if index > 0
+            && let Some(entry) = self.items.remove(index)
+        {
+            self.items.push_front(entry);
+            self.revision += 1;
+        }
+        true
+    }
+
+    /// The history as the shell lists it: ids, previews and lengths, newest first.
+    pub fn listing(&self) -> Vec<ClipboardHistoryEntry> {
+        self.items
+            .iter()
+            .map(|entry| ClipboardHistoryEntry {
+                id: entry.id,
+                preview: entry.preview.clone(),
+                len: entry.item.len(),
+            })
+            .collect()
+    }
+
+    /// Changes whenever the listing changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn clear(&mut self) {
-        while let Some(item) = self.items.pop_back() {
-            wipe(item);
+        while let Some(entry) = self.items.pop_back() {
+            wipe_entry(entry);
         }
         self.bytes = 0;
+        self.revision += 1;
     }
 }
 
@@ -161,7 +266,7 @@ mod tests {
         }
         assert_eq!(history.items.len(), MAX_ITEMS);
         assert_eq!(history.newest(), Some(&text(&MAX_ITEMS.to_string())));
-        assert!(!history.items.contains(&text("0")));
+        assert!(history.items.iter().all(|entry| entry.item != text("0")));
     }
 
     #[test]
@@ -253,8 +358,72 @@ mod tests {
     fn clear_empties_history_and_bytes() {
         let mut history = ClipHistory::new();
         assert!(history.push(text("a")));
+        let before = history.revision();
         history.clear();
         assert!(history.newest().is_none());
         assert_eq!(history.bytes, 0);
+        assert!(history.revision() > before);
+        assert!(history.listing().is_empty());
+    }
+
+    #[test]
+    fn listing_gives_ids_previews_and_lengths_newest_first() {
+        let mut history = ClipHistory::new();
+        assert!(history.push(text("first line\nsecond")));
+        assert!(history.push(Item::Files {
+            paths: vec![PathBuf::from("/a"), PathBuf::from("/b")],
+            op: FileOp::Copy,
+        }));
+        let listing = history.listing();
+        assert_eq!(listing.len(), 2);
+        assert_eq!(listing[0].preview, "/a (+1)");
+        assert_eq!(listing[1].preview, "first line");
+        assert_eq!(listing[1].len, "first line\nsecond".len());
+        assert_ne!(listing[0].id, listing[1].id);
+    }
+
+    #[test]
+    fn promote_moves_an_entry_to_the_top_and_keeps_its_id() {
+        let mut history = ClipHistory::new();
+        assert!(history.push(text("a")));
+        assert!(history.push(text("b")));
+        let id_a = history.listing()[1].id;
+        let before = history.revision();
+        assert!(history.promote(id_a));
+        assert_eq!(history.newest(), Some(&text("a")));
+        assert_eq!(history.listing()[0].id, id_a);
+        assert_eq!(history.bytes, 2);
+        assert!(history.revision() > before);
+        assert!(!history.promote(u64::MAX));
+    }
+
+    #[test]
+    fn remove_drops_one_entry_and_keeps_the_others_in_order() {
+        let mut history = ClipHistory::new();
+        assert!(history.push(text("a")));
+        assert!(history.push(text("bb")));
+        assert!(history.push(text("ccc")));
+        let ids: Vec<u64> = history.listing().iter().map(|entry| entry.id).collect();
+        let before = history.revision();
+        assert!(history.remove(ids[1]));
+        let left: Vec<u64> = history.listing().iter().map(|entry| entry.id).collect();
+        assert_eq!(left, vec![ids[0], ids[2]]);
+        assert_eq!(history.bytes, 3 + 1);
+        assert_eq!(history.newest_id(), Some(ids[0]));
+        assert!(history.revision() > before);
+        assert!(!history.remove(ids[1]));
+        assert!(history.remove(ids[0]));
+        assert_eq!(history.newest_id(), Some(ids[2]));
+        assert_eq!(history.bytes, 1);
+    }
+
+    #[test]
+    fn payloads_of_serves_only_a_kept_entry() {
+        let mut history = ClipHistory::new();
+        assert!(history.push(text("a")));
+        assert!(history.push(text("b")));
+        let id_a = history.listing()[1].id;
+        assert!(history.payloads_of(id_a).is_some_and(|payloads| !payloads.is_empty()));
+        assert!(history.payloads_of(u64::MAX).is_none());
     }
 }

@@ -193,6 +193,14 @@ pub(crate) enum SettingsAction {
         minimum: i64,
         maximum: i64,
     },
+    /// Adds `delta` hundredths to a decimal setting stored as text (`zoomLevel`) and clamps the
+    /// result to `minimum..=maximum`, both in hundredths.
+    DecimalStep {
+        key: &'static str,
+        delta: i64,
+        minimum: i64,
+        maximum: i64,
+    },
     /// Drag-only slider; the value arrives as event text, see `handle_animation_speed_drag`.
     AnimationSpeedSlider,
     /// Drag-only selected output scale slider; only Release changes runtime scale.
@@ -332,7 +340,7 @@ pub(crate) fn integer_choice_action(
 }
 
 /// Keys that `settings.toggle.<key>` may flip, in no particular order.
-pub(crate) const TOGGLE_KEYS: [&str; 88] = [
+pub(crate) const TOGGLE_KEYS: [&str; 92] = [
     "adaptivePriorityEnabled",
     "gameModeQuotasEnabled",
     "taskbar.enabled",
@@ -358,6 +366,7 @@ pub(crate) const TOGGLE_KEYS: [&str; 88] = [
     "textShadow",
     "lockShowDate",
     "lockShowUsername",
+    "lockOnSleep",
     "taskbarShowSeconds",
     "taskbarShowDate",
     "taskbarShowWeather",
@@ -374,6 +383,8 @@ pub(crate) const TOGGLE_KEYS: [&str; 88] = [
     "taskbarShowClock",
     "taskbarShowWorkspaces",
     "workspaceOsd",
+    "switcherAllWorkspaces",
+    "taskbarTasksAllScreens",
     "workspaceWrap",
     "taskbarShowDesktopButton",
     "customWindowOutline",
@@ -392,6 +403,7 @@ pub(crate) const TOGGLE_KEYS: [&str; 88] = [
     "start.showAllProgramsButton",
     "start.startInAllPrograms",
     "start.showSearchBox",
+    "start.confirmSessionActions",
     "focusFollowsMouse",
     "pointerRawInput",
     "pointerNaturalScroll",
@@ -623,6 +635,35 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
             minimum: row.minimum,
             maximum: row.maximum,
         });
+    }
+    if let Some((slug, direction)) = action
+        .strip_prefix("settings.")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .filter(|(slug, _)| DECIMAL_STEPPERS.iter().any(|row| row.slug == *slug))
+    {
+        let row = DECIMAL_STEPPERS
+            .iter()
+            .find(|row| row.slug == slug)
+            .ok_or_else(|| format!("unknown stepper '{slug}'"))?;
+        let direction =
+            step(direction).ok_or_else(|| format!("unknown step '{direction}' for {slug}"))?;
+        return Ok(SettingsAction::DecimalStep {
+            key: row.key,
+            delta: i64::from(direction) * row.step,
+            minimum: row.minimum,
+            maximum: row.maximum,
+        });
+    }
+    if let Some(mode) = action.strip_prefix("settings.zoom-follow.") {
+        return ZOOM_FOLLOW_MODES
+            .iter()
+            .copied()
+            .find(|allowed| *allowed == mode)
+            .map(|allowed| SettingsAction::TextSelect {
+                key: "zoomFollowMode",
+                value: allowed,
+            })
+            .ok_or_else(|| format!("unknown zoom follow mode '{mode}'"));
     }
     if let Some(direction) = action
         .strip_prefix("settings.accent-opacity.")
@@ -886,6 +927,22 @@ pub(crate) fn parse_action(action: &str) -> Result<SettingsAction, String> {
         "settings.taskbar.clock.12h" => Ok(SettingsAction::TextSelect {
             key: "taskbarClockFormat",
             value: "12h",
+        }),
+        "settings.taskbar.middleClick.none" => Ok(SettingsAction::TextSelect {
+            key: "taskbarMiddleClickAction",
+            value: "none",
+        }),
+        "settings.taskbar.middleClick.close" => Ok(SettingsAction::TextSelect {
+            key: "taskbarMiddleClickAction",
+            value: "close",
+        }),
+        "settings.taskbar.middleClick.newInstance" => Ok(SettingsAction::TextSelect {
+            key: "taskbarMiddleClickAction",
+            value: "newInstance",
+        }),
+        "settings.taskbar.middleClick.toggleMinimized" => Ok(SettingsAction::TextSelect {
+            key: "taskbarMiddleClickAction",
+            value: "toggleMinimized",
         }),
         "settings.weather.units.celsius" => Ok(SettingsAction::TextSelect {
             key: "weatherUnits",

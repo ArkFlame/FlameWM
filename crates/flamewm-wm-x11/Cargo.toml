@@ -8,18 +8,24 @@ repository.workspace = true
 
 [dependencies]
 calloop.workspace = true
+dbus.workspace = true
 inotify.workspace = true
+# net: shuts a wedged startup socket down so its blocked worker thread exits (startup_safety.rs).
+rustix = { workspace = true, features = ["net"] }
 flamewm-api = { path = "../flamewm-api" }
 flamewm-clipboard = { path = "../flamewm-clipboard" }
 chrono.workspace = true
 flamewm-applications = { path = "../flamewm-applications" }
 flamewm-image-core = { path = "../flamewm-image-core" }
+# Session-bus inhibit service and held set, shared with the Wayland session.
+flamewm-inhibit = { path = "../flamewm-inhibit" }
 flamewm-integrations-linux = { path = "../flamewm-integrations-linux" }
 flamewm-window-core = { path = "../flamewm-window-core" }
 flamewm-platform = { path = "../flamewm-platform" }
 flamewm-profiler = { path = "../flamewm-profiler" }
 flamewm-control-dbus = { path = "../flamewm-control-dbus" }
 flamewm-control-wire = { path = "../flamewm-control-wire" }
+flamewm-dbus-reactor = { path = "../flamewm-dbus-reactor" }
 flamewm-debug = { path = "../flamewm-debug" }
 flamewm-reactor = { path = "../flamewm-reactor" }
 flamewm-render-core = { path = "../flamewm-render-core" }

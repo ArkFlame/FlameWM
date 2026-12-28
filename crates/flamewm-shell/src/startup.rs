@@ -354,16 +354,23 @@ pub(super) fn execute() -> Result<(), String> {
     let bootstrap_started = std::time::Instant::now();
     // `Some(timed_out)` when the bus is offline. A bootstrap that hit its call timeout is a slow
     // but live bus, so its first retry comes sooner (see `bus_retry_link_delay`).
-    let (snapshot, signal_client, bus_offline) = match load_panels_bootstrap() {
-        Ok((snapshot, signal_client)) => (snapshot, Some(signal_client), None),
-        Err(error) => {
-            // Logged once. The retry timer below attaches the bus if it appears later.
+    let (snapshot, signal_client, bus_offline, parked) = match load_panels_bootstrap() {
+        Ok((snapshot, signal_client)) => (snapshot, Some(signal_client), None, None),
+        Err(failure) => {
+            // Logged once. The retry timer below attaches the bus if it appears later, adopting any
+            // connection the bootstrap parked instead of dialing again.
             flamewm_api::diag_eprintln!(
-                "flamewm-shell: session control bus unavailable, running without it (retry backoff from {}s): {error}",
-                BUS_RETRY_INTERVAL.as_secs()
+                "flamewm-shell: session control bus unavailable, running without it (retry backoff from {}s): {}",
+                BUS_RETRY_INTERVAL.as_secs(),
+                failure.message
             );
             let timed_out = bootstrap_started.elapsed() >= BOOTSTRAP_CALL_TIMEOUT;
-            (bus_offline::offline_snapshot(root), None, Some(timed_out))
+            (
+                bus_offline::offline_snapshot(root),
+                None,
+                Some(timed_out),
+                failure.parked,
+            )
         }
     };
     // The panel's first frame needs the bootstrap, not the settings snapshot: fetch the live
@@ -447,20 +454,9 @@ pub(super) fn execute() -> Result<(), String> {
         launch_feedback::LaunchFeedback::connect(loader_root.clone())
     };
     let badge_link = BadgeLink::new(loader_root.clone(), badge_first);
-    let notifications = {
-        let scope = flamewm_profiler::ProfilePoint::new("shell.startup.notification_connect");
-        let _s = scope.start();
-        match NotificationHost::connect(&mut runtime, &snapshot, loader_root.clone()) {
-            Ok(Some(host)) => Some(Rc::new(RefCell::new(host))),
-            Ok(None) => None,
-            Err(error) => {
-                flamewm_api::diag_eprintln!(
-                    "flamewm-shell: native notifications disabled (blast radius: no notifications): {error}"
-                );
-                None
-            }
-        }
-    };
+    // The notification host is built on the first loop tick after its session-bus dial lands (see
+    // `notification_dial` below): its surfaces need the runtime, which only the loop holds.
+    let notifications: NotificationSlot = Rc::new(RefCell::new(None));
 
     // Polkit agent for this session. It registers only when POLKIT_AGENT_CAN_ANSWER is set, so a
     // registered agent always has a prompt card that takes input and answers the helper.
@@ -530,7 +526,7 @@ pub(super) fn execute() -> Result<(), String> {
         current_exe_program(),
     )?));
     // StatusNotifier host: shares this reactor's bus source, no thread or timer.
-    let bus_retry_wake = register_bus_retry_wake(&mut reactor, &state)?;
+    let bus_retry_wake = register_bus_retry_wake(&mut reactor, &state, parked)?;
     if let Some(timed_out) = bus_offline {
         arm_bus_retry(
             &reactor.handle(),
@@ -539,10 +535,31 @@ pub(super) fn execute() -> Result<(), String> {
             timed_out,
         )?;
     }
-    // Span `shell.tray.connect` lives inside `TrayHost::connect`.
-    let tray_host =
-        flamewm_shell::tray_host::TrayHost::connect().map(|host| Rc::new(RefCell::new(host)));
-    state.borrow_mut().tray.clone_from(&tray_host);
+    // The notification and tray hosts dial the session bus on workers and attach when their dial
+    // lands, so a hung bus daemon never holds the first frame. Until a dial lands its host is absent,
+    // as it is when the bus is unavailable. The tray attaches inside its dial callback; the
+    // notification host is built on the next loop tick, which has the runtime.
+    let notification_dial: Rc<RefCell<Option<BusDialResult>>> = Rc::new(RefCell::new(None));
+    {
+        let dialed = Rc::clone(&notification_dial);
+        if let Err(error) = start_bus_dial(&reactor.handle(), BusKind::Session, move |_, opened| {
+            *dialed.borrow_mut() = Some(opened);
+        }) {
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: native notifications disabled (blast radius: no notifications): {error}"
+            );
+        }
+    }
+    {
+        let tray_state = Rc::clone(&state);
+        if let Err(error) = start_bus_dial(&reactor.handle(), BusKind::Session, move |handle, opened| {
+            attach_tray_host(&tray_state, handle, opened);
+        }) {
+            flamewm_api::diag_eprintln!(
+                "flamewm-shell: StatusNotifier tray disabled (no tray items): {error}"
+            );
+        }
+    }
     // The worker's answer: drain the wake socket, then install the snapshot exactly like a live
     // SettingsSnapshotChanged signal. The stream is captured so the registered fd stays open.
     let settings_state = Rc::clone(&state);
@@ -592,12 +609,15 @@ pub(super) fn execute() -> Result<(), String> {
                 // between is still consumed here instead of losing its wake.
                 let mut slack = WAKE_DRAIN_SLACK;
                 loop {
-                    flamewm_shell::control_actions::drain_results_with_settings(
+                    flamewm_shell::control_actions::drain_results_with_shell_refresh(
                         Some(&wake_dispatcher),
                         |snapshot| {
                             mutation_state
                                 .borrow_mut()
                                 .apply_settings_snapshot(&snapshot);
+                        },
+                        |snapshot| {
+                            mutation_state.borrow_mut().apply_shell_refresh(snapshot);
                         },
                     );
                     if slack == 0 {
@@ -657,30 +677,6 @@ pub(super) fn execute() -> Result<(), String> {
             )
             .map_err(|error| format!("register Unity launcher progress source: {error}"))?;
     }
-    if let Some(host) = tray_host.as_ref() {
-        attach_host(
-            &reactor.handle(),
-            host,
-            "tray",
-            BusKind::Session,
-            |tray: &flamewm_shell::tray_host::TrayHost| tray.watch(),
-            |tray: &mut flamewm_shell::tray_host::TrayHost| tray.on_ready(),
-            Some(Box::new(reconnect_tray)),
-        )?;
-    }
-    if let Some(host) = notifications.as_ref() {
-        // Redials the bus in place. The runtime and snapshot are not needed: only the provider
-        // is replaced, the surfaces and the icon loader stay.
-        attach_host(
-            &reactor.handle(),
-            host,
-            "notification",
-            BusKind::Session,
-            |host: &NotificationHost| host.watch(),
-            |host: &mut NotificationHost| host.on_ready(),
-            Some(Box::new(reconnect_notifications)),
-        )?;
-    }
     if let Some(agent) = polkit.as_ref() {
         {
             let mut shell = state.borrow_mut();
@@ -727,7 +723,6 @@ pub(super) fn execute() -> Result<(), String> {
         );
     }
     let event_state = Rc::clone(&state);
-    let tray_events = tray_host.clone();
     let tick_state = Rc::clone(&state);
     // Signal subscription into the same Reactor: snapshot signals apply
     // their payload directly in `mark_signal` (zero fetch); legacy
@@ -779,27 +774,6 @@ pub(super) fn execute() -> Result<(), String> {
             })
             .map_err(|error| format!("register icon result source: {error}"))?;
     }
-    // Toast named icons use their own loader; its completion fd now wakes the tick that
-    // applies the raster, instead of re-arming a 15 ms timer for the visible toast.
-    if let Some(host) = notifications.as_ref() {
-        if let Some(toast_icon_fd) = host.borrow().icon_wake_fd() {
-            let toast_state = Rc::clone(host);
-            reactor
-                .register_raw_fd_with_action(toast_icon_fd, calloop::Interest::READ, move |_, _| {
-                    if toast_state.borrow().drain_icon_wake() {
-                        flamewm_reactor::FdAction::Continue
-                    } else {
-                        flamewm_reactor::FdAction::Remove
-                    }
-                })
-                .map_err(|error| format!("register toast icon result source: {error}"))?;
-        }
-    }
-    // Notification image decodes: each finished job writes one wake byte, so the reactor applies
-    // the raster at once instead of waiting for the 16-100 ms ramp. The 2 s give-up is unchanged.
-    if let Some(host) = notifications.as_ref() {
-        register_notification_image_source(&reactor.handle(), host)?;
-    }
     if flamewm_profiler::enabled() {
         reactor
             .register_timer(Duration::from_secs(profile_interval), true, move || {
@@ -820,7 +794,6 @@ pub(super) fn execute() -> Result<(), String> {
     // one-shot wake at the layout deadline. A separate slot keeps it from clobbering the
     // shell's shared wake.
     let tray_wake = reactor.owned_wake_deadline();
-    let tray_wake_host = tray_host.clone();
     // Polkit-only slot: a prompt must fail at its own deadline even when the system bus is quiet,
     // so the loop wakes there. The tick replaces it on every turn, `None` when nothing is pending.
     let polkit_wake = reactor.owned_wake_deadline();
@@ -835,9 +808,10 @@ pub(super) fn execute() -> Result<(), String> {
         &mut runtime,
         &mut reactor,
         {
-            let notification_state = notifications.clone();
+            let notification_state = Rc::clone(&notifications);
             move |event: SurfaceEvent, runtime| {
-                if tray_events
+                let tray = event_state.borrow().tray.clone();
+                if tray
                     .as_ref()
                     .is_some_and(|host| host.borrow_mut().handle_event(&event, runtime))
                 {
@@ -845,7 +819,8 @@ pub(super) fn execute() -> Result<(), String> {
                 }
                 // The bell is consumed here, before the router, so the centre takes the clicked
                 // output from the panel surface that received the press.
-                let consumed = match notification_state.as_ref() {
+                let host = notification_state.borrow().clone();
+                let consumed = match host.as_ref() {
                     Some(host) => {
                         let state = event_state.borrow();
                         let origin = state.surfaces.input_output(event.surface);
@@ -868,7 +843,41 @@ pub(super) fn execute() -> Result<(), String> {
         {
             let tick_profile = Arc::clone(&profile_due);
             let mut readiness_reported = false;
+            let tick_notifications = Rc::clone(&notifications);
+            let tick_dial = Rc::clone(&notification_dial);
+            let tick_handle = reactor.handle();
+            let tick_icon_root = loader_root.clone();
             move |runtime| {
+                // The notification bus dial has landed: build the host now, with the runtime its
+                // surfaces need, and attach it. A failure degrades to no notifications, as a failed
+                // startup connect did. The dial result is taken once, so this runs at most once.
+                let opened = tick_dial.borrow_mut().take();
+                if let Some(opened) = opened {
+                    let created = {
+                        let state = tick_state.borrow();
+                        NotificationHost::connect_opened(
+                            runtime,
+                            state.shell.snapshot(),
+                            tick_icon_root.clone(),
+                            opened,
+                        )
+                    };
+                    match created {
+                        Ok(Some(host)) => {
+                            let host = Rc::new(RefCell::new(host));
+                            match attach_notification_host(&tick_handle, &host) {
+                                Ok(()) => *tick_notifications.borrow_mut() = Some(host),
+                                Err(error) => flamewm_api::diag_eprintln!(
+                                    "flamewm-shell: native notifications disabled (blast radius: no notifications): {error}"
+                                ),
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => flamewm_api::diag_eprintln!(
+                            "flamewm-shell: native notifications disabled (blast radius: no notifications): {error}"
+                        ),
+                    }
+                }
                 if !readiness_reported {
                     readiness_reported = true;
                     if let Err(error) = flamewm_session_core::component_reload::report_ready() {
@@ -883,7 +892,9 @@ pub(super) fn execute() -> Result<(), String> {
                 if let Some(agent) = tick_polkit.as_ref() {
                     let mut agent = agent.borrow_mut();
                     if let Err(error) = agent.expire_due(std::time::Instant::now()) {
-                        flamewm_api::diag_eprintln!("flamewm-shell: polkit expiry reply failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: polkit expiry reply failed: {error}"
+                        );
                     }
                     drain_polkit_prompts(&mut agent, &tick_polkit_dialog);
                     polkit_wake.set(agent.next_deadline());
@@ -921,13 +932,14 @@ pub(super) fn execute() -> Result<(), String> {
                                     state.tick_tray(runtime);
                                     // Settle requests whose timeout passed (the wake armed for them), so
                                     // the re-arm below does not see a deadline that is already due.
-                                    if let Some(host) = tray_wake_host.as_ref() {
+                                    if let Some(host) = state.tray.clone() {
                                         host.borrow_mut().expire_timeouts();
                                     }
                                     // Re-arm from the post-tick state: a just-started request gets its wake now,
                                     // an answered or expired one clears it, so nothing pending means no wake.
                                     tray_wake.set(
-                                        tray_wake_host
+                                        state
+                                            .tray
                                             .as_ref()
                                             .and_then(|host| host.borrow().next_deadline()),
                                     );
@@ -1074,7 +1086,8 @@ pub(super) fn execute() -> Result<(), String> {
                         network_tooltip_projected = Some(network_state);
                     }
                 }
-                if let Some(host) = notifications.as_ref() {
+                let notification_host = tick_notifications.borrow().clone();
+                if let Some(host) = notification_host.as_ref() {
                     let mut host = host.borrow_mut();
                     {
                         // The notification surfaces are not part of ShellSurfaces, so the
@@ -1083,10 +1096,18 @@ pub(super) fn execute() -> Result<(), String> {
                         host.sync_placement(runtime, state.shell.snapshot());
                         host.sync_settings(runtime, state.settings_cache.as_ref());
                         host.set_game_mode(runtime, state.game_mode.active());
+                        // A locked session counts like a fullscreen focus: new normal popups go to
+                        // history only, so nothing is queued for the lock screen or an unlock burst.
+                        host.set_auto_dnd(
+                            state.notification_auto_dnd_enabled(),
+                            state.game_mode.fullscreen_focused() || state.shell.session_locked(),
+                        );
                         host.set_session_locked(runtime, state.shell.session_locked());
                     }
                     if let Err(error) = host.tick(runtime, Some(&notification_wake)) {
-                        flamewm_api::diag_eprintln!("flamewm-shell: notification UI update failed: {error}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: notification UI update failed: {error}"
+                        );
                     }
                     tick_state
                         .borrow_mut()
@@ -1132,7 +1153,9 @@ pub(super) fn execute() -> Result<(), String> {
                         // An unavailable XShape/input overlay may disable the badge,
                         // but must never terminate the shell or its taskbar. Disabled is
                         // final: the fd keeps draining, no reconnect follows.
-                        flamewm_api::diag_eprintln!("flamewm-shell: launch feedback disabled: {error:?}");
+                        flamewm_api::diag_eprintln!(
+                            "flamewm-shell: launch feedback disabled: {error:?}"
+                        );
                         badge_tick.borrow_mut().disabled = true;
                         None
                     }
@@ -1220,12 +1243,18 @@ fn drain_polkit_prompts(
 /// no second binary or install path is required.
 /// Subscribes before the bootstrap load. A signal emitted between a load and a later subscribe is
 /// never delivered, so the shell would keep a stale power/system snapshot until the next change.
-fn subscribe_then_load<S, T>(
-    subscribe: impl FnOnce() -> Result<S, String>,
-    load: impl FnOnce() -> Result<T, String>,
-) -> Result<(S, T), String> {
+/// Subscribes, then loads. A failed load does not drop the subscription: `park` receives it with the
+/// load's error, so the caller can keep the open connection for a later attach.
+fn subscribe_then_load<S, T, E>(
+    subscribe: impl FnOnce() -> Result<S, E>,
+    load: impl FnOnce() -> Result<T, E>,
+    park: impl FnOnce(S, E) -> E,
+) -> Result<(S, T), E> {
     let subscription = subscribe()?;
-    Ok((subscription, load()?))
+    match load() {
+        Ok(loaded) => Ok((subscription, loaded)),
+        Err(error) => Err(park(subscription, error)),
+    }
 }
 
 #[cfg(test)]
@@ -1245,6 +1274,7 @@ mod bootstrap_order_tests {
                 log.borrow_mut().push("load");
                 Ok::<_, String>("snapshot")
             },
+            |_, error| error,
         );
         assert_eq!(result, Ok((7, "snapshot")));
         assert_eq!(*log.borrow(), ["subscribe", "load"]);
@@ -1259,9 +1289,42 @@ mod bootstrap_order_tests {
                 *loaded.borrow_mut() = true;
                 Ok(1)
             },
+            |_, error| error,
         );
         assert_eq!(result, Err("no bus".to_owned()));
         assert!(!*loaded.borrow());
+    }
+
+    #[test]
+    fn failed_load_hands_the_subscription_to_park_instead_of_dropping_it() {
+        // `park` is the only way the subscription leaves the helper on a failed load, so a
+        // connection that is open at the bound is kept for the late attach.
+        let parked = RefCell::new(None);
+        let result: Result<(u8, u8), String> = subscribe_then_load(
+            || Ok(5_u8),
+            || Err("load timed out".to_owned()),
+            |subscription, error| {
+                *parked.borrow_mut() = Some(subscription);
+                error
+            },
+        );
+        assert_eq!(result, Err("load timed out".to_owned()));
+        assert_eq!(*parked.borrow(), Some(5));
+    }
+
+    #[test]
+    fn park_is_not_called_when_the_load_succeeds() {
+        let parked = RefCell::new(false);
+        let result: Result<(u8, u8), String> = subscribe_then_load(
+            || Ok(5_u8),
+            || Ok(6_u8),
+            |_, error| {
+                *parked.borrow_mut() = true;
+                error
+            },
+        );
+        assert_eq!(result, Ok((5, 6)));
+        assert!(!*parked.borrow());
     }
 
     #[test]
@@ -1306,21 +1369,129 @@ fn load_shell_bootstrap(
 /// snapshot takes over and the existing bus retry chain reattaches.
 const BOOTSTRAP_CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// A signal connection the startup path holds when the bus does not finish inside the first-frame
+/// bound. The bus retry chain adopts it, so a late connection attaches instead of being dropped.
+enum ParkedSignals {
+    /// Still dialing. Taken with `PendingConnect::take` once the worker has finished.
+    Dialing(flamewm_dbus_reactor::PendingConnect),
+    /// Open and subscribed to every control-interface signal; only the snapshot load was pending.
+    Attached(ControlSignalClient),
+}
+
+/// A first-frame bootstrap that did not finish inside `BOOTSTRAP_CALL_TIMEOUT`. `parked` carries the
+/// signal connection that is still usable, when there is one.
+struct BootstrapFailure {
+    message: String,
+    parked: Option<ParkedSignals>,
+}
+
+impl BootstrapFailure {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            parked: None,
+        }
+    }
+}
+
+/// Signal rules the late attach subscribes to. Exactly the members the signal source closure in
+/// `register_signal_source`, `note_signal` and `mark_signal` act on; every other arm is a no-op. A new
+/// arm there needs its pair here.
+const CONTROL_SIGNAL_RULES: &[(&str, &str)] = &[
+    (
+        flamewm_control_core::IFACE_SETTINGS,
+        "SettingsSnapshotChanged",
+    ),
+    (flamewm_control_core::IFACE_WINDOWS, "WindowsSnapshotChanged"),
+    (
+        flamewm_control_core::IFACE_WORKSPACES,
+        "WorkspacesSnapshotChanged",
+    ),
+    (flamewm_control_core::IFACE_PANELS, "PanelsSnapshotChanged"),
+    (flamewm_control_core::IFACE_DISPLAYS, "DisplaysSnapshotChanged"),
+    (flamewm_control_core::IFACE_SYSTEM, "SystemSnapshotChanged"),
+    (flamewm_control_core::IFACE_SYSTEM, "SystemChanged"),
+    (flamewm_control_core::IFACE_RESOURCE_SCHEDULER, "StatusChanged"),
+    (flamewm_control_core::IFACE_ROOT, "SessionLocked"),
+    (flamewm_control_core::IFACE_ROOT, "SessionUnlocked"),
+    (flamewm_control_core::IFACE_ROOT, "SessionResumed"),
+    (flamewm_control_core::IFACE_ROOT, "StartMenuToggleRequested"),
+    (flamewm_control_core::IFACE_ROOT, "LauncherToggleRequested"),
+    (flamewm_control_core::IFACE_ROOT, "TransientDismissRequested"),
+    (flamewm_control_core::IFACE_ROOT, "ClipboardHistoryRequested"),
+    (flamewm_control_core::IFACE_ROOT, "WindowSwitcherChanged"),
+];
+
+/// Starts one session-bus connection on a worker. The reactor thread never runs the blocking open:
+/// it waits on the result with a bound, or takes it later.
+fn start_session_dial() -> Result<flamewm_dbus_reactor::PendingConnect, String> {
+    flamewm_dbus_reactor::PendingConnect::start(BusKind::Session, || {})
+        .map_err(|error| format!("start session bus connect: {error}"))
+}
+
+/// Time left until `deadline`, zero once it has passed.
+fn budget_until(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
 /// Startup bootstrap: control signal subscription, then only the panel snapshot. Settings are
 /// fetched afterwards on a worker, so the first panel frame never waits for them.
-fn load_panels_bootstrap() -> Result<(ShellSnapshot, ControlSignalClient), String> {
+///
+/// Both connections dial at once and one deadline bounds the whole first frame: the dials, the
+/// subscription and the snapshot call. The signal connection is the one the retry chain needs, so
+/// when it is still open or dialing at the bound it is returned in the failure, never dropped. The
+/// control connection serves only the snapshot call; it is dropped with the failure.
+fn load_panels_bootstrap() -> Result<(ShellSnapshot, ControlSignalClient), BootstrapFailure> {
+    let deadline = Instant::now() + BOOTSTRAP_CALL_TIMEOUT;
+    let signal_dial = start_session_dial().map_err(BootstrapFailure::new)?;
+    let control_dial = start_session_dial().map_err(BootstrapFailure::new)?;
     subscribe_then_load(
-        || {
+        move || {
             let scope = flamewm_profiler::ProfilePoint::new("shell.startup.control_subscribe");
             let _s = scope.start();
-            ControlSignalClient::connect(BusKind::Session)
-                .map_err(|error| format!("subscribe control signals: {error}"))
+            match signal_dial.wait_for(budget_until(deadline)) {
+                Some(Ok(pump)) => {
+                    ControlSignalClient::attach_scoped_signals(
+                        pump,
+                        CONTROL_SIGNAL_RULES,
+                        budget_until(deadline),
+                    )
+                    .map_err(|error| {
+                        BootstrapFailure::new(format!("subscribe control signals: {error}"))
+                    })
+                }
+                Some(Err(error)) => Err(BootstrapFailure::new(format!(
+                    "subscribe control signals: {error}"
+                ))),
+                None => Err(BootstrapFailure {
+                    message: "subscribe control signals: connect still pending".to_owned(),
+                    parked: Some(ParkedSignals::Dialing(signal_dial)),
+                }),
+            }
         },
-        || {
-            let client = connect_control()?;
+        move || {
+            let pump = match control_dial.wait_for(budget_until(deadline)) {
+                Some(Ok(pump)) => pump,
+                Some(Err(error)) => {
+                    return Err(BootstrapFailure::new(format!(
+                        "connect control session: {error}"
+                    )));
+                }
+                None => {
+                    return Err(BootstrapFailure::new(
+                        "connect control session: still pending".to_owned(),
+                    ));
+                }
+            };
+            let client = ControlClient::from_pump(pump);
             let scope = flamewm_profiler::ProfilePoint::new("shell.startup.bootstrap_call");
             let _s = scope.start();
-            ShellSnapshot::load_within(&client, BOOTSTRAP_CALL_TIMEOUT)
+            ShellSnapshot::load_within(&client, budget_until(deadline))
+                .map_err(BootstrapFailure::new)
+        },
+        |signal_client, mut failure| {
+            failure.parked = Some(ParkedSignals::Attached(signal_client));
+            failure
         },
     )
     .map(|(signal_client, snapshot)| (snapshot, signal_client))
@@ -1427,6 +1598,9 @@ fn arm_bus_retry(
 struct BusRetryWakeWriter {
     stream: RefCell<std::os::unix::net::UnixStream>,
     next_attempt: Cell<u32>,
+    /// The signal connection the first frame parked (see `ParkedSignals`). Only the reactor thread
+    /// takes or refills it, in `take_late_signal_client`.
+    parked: RefCell<Option<ParkedSignals>>,
 }
 
 /// Registers the fallback wake source. Its callback is the only re-arm trigger left after a
@@ -1435,6 +1609,7 @@ struct BusRetryWakeWriter {
 fn register_bus_retry_wake(
     reactor: &mut flamewm_reactor::Reactor,
     state: &Rc<RefCell<ShellLoop>>,
+    parked: Option<ParkedSignals>,
 ) -> Result<Rc<BusRetryWakeWriter>, String> {
     let (mut ready, done) = std::os::unix::net::UnixStream::pair()
         .map_err(|error| format!("create bus retry wake: {error}"))?;
@@ -1448,6 +1623,7 @@ fn register_bus_retry_wake(
     let writer = Rc::new(BusRetryWakeWriter {
         stream: RefCell::new(done),
         next_attempt: Cell::new(0),
+        parked: RefCell::new(parked),
     });
     let wake_state = Rc::clone(state);
     let wake_reactor = reactor.handle();
@@ -1739,6 +1915,75 @@ fn host_link_retry<H: 'static>(
 /// Outcome of one worker dial: the opened connection, or why it failed.
 type BusDialResult = flamewm_api::FlameResult<flamewm_dbus_reactor::BusPump>;
 
+/// The notification host once the tick has built it. Empty until the notification dial lands, and
+/// stays empty when the bus is unavailable or the name request cannot be queued. Shared by the
+/// loop's event and tick closures.
+type NotificationSlot = Rc<RefCell<Option<Rc<RefCell<NotificationHost>>>>>;
+
+/// Attaches a built notification host: its bus watch and reconnect, the toast icon wake fd, and the
+/// image-decode wake. Runs on the tick that built the host, which has the reactor handle.
+fn attach_notification_host(
+    handle: &flamewm_reactor::ReactorHandle,
+    host: &Rc<RefCell<NotificationHost>>,
+) -> Result<(), String> {
+    // Redials the bus in place. The runtime and snapshot are not needed: only the provider
+    // is replaced, the surfaces and the icon loader stay.
+    attach_host(
+        handle,
+        host,
+        "notification",
+        BusKind::Session,
+        |host: &NotificationHost| host.watch(),
+        |host: &mut NotificationHost| host.on_ready(),
+        Some(Box::new(reconnect_notifications)),
+    )?;
+    // Toast named icons use their own loader; its completion fd wakes the tick that applies the
+    // raster, instead of re-arming a 15 ms timer for the visible toast.
+    if let Some(toast_icon_fd) = host.borrow().icon_wake_fd() {
+        let toast_state = Rc::clone(host);
+        handle
+            .register_raw_fd_with_action(toast_icon_fd, calloop::Interest::READ, move |_, _| {
+                if toast_state.borrow().drain_icon_wake() {
+                    flamewm_reactor::FdAction::Continue
+                } else {
+                    flamewm_reactor::FdAction::Remove
+                }
+            })
+            .map_err(|error| format!("register toast icon result source: {error}"))?;
+    }
+    // Notification image decodes: each finished job writes one wake byte, so the reactor applies
+    // the raster at once instead of waiting for the 16-100 ms ramp. The 2 s give-up is unchanged.
+    register_notification_image_source(handle, host)
+}
+
+/// Builds the tray host from its session dial and attaches it. Runs on the reactor thread when the
+/// dial lands. A failed dial or a refused watcher name leaves the tray absent, as before.
+fn attach_tray_host(
+    state: &Rc<RefCell<ShellLoop>>,
+    handle: &flamewm_reactor::ReactorHandle,
+    opened: BusDialResult,
+) {
+    let Some(host) = flamewm_shell::tray_host::TrayHost::from_opened(opened) else {
+        return;
+    };
+    let host = Rc::new(RefCell::new(host));
+    let attached = attach_host(
+        handle,
+        &host,
+        "tray",
+        BusKind::Session,
+        |tray: &flamewm_shell::tray_host::TrayHost| tray.watch(),
+        |tray: &mut flamewm_shell::tray_host::TrayHost| tray.on_ready(),
+        Some(Box::new(reconnect_tray)),
+    );
+    match attached {
+        Ok(()) => state.borrow_mut().tray = Some(host),
+        Err(error) => flamewm_api::diag_eprintln!(
+            "flamewm-shell: StatusNotifier tray disabled (no tray items): {error}"
+        ),
+    }
+}
+
 /// Starts one dial on a worker thread. The worker writes one byte to a pipe when its result is
 /// queued, and the reactor callback for that read end takes the result and runs `on_opened` on the
 /// reactor thread. The callback owns the read end and the pending connect, so the pipe's descriptor
@@ -1830,11 +2075,17 @@ fn host_link_dialed<H: 'static>(
 }
 
 /// Installs the tray watcher on a connection a worker opened. The old host drops at the swap.
+/// The old connection can still hold the watcher name here (the link may have failed without
+/// dropping it), so its names are released first. Otherwise the fresh claim finds the name taken
+/// by this process and joins the unpolled old watcher as a host, and no item would ever arrive.
 fn reconnect_tray(
     host: &Rc<RefCell<flamewm_shell::tray_host::TrayHost>>,
     _handle: &flamewm_reactor::ReactorHandle,
     pump: flamewm_dbus_reactor::BusPump,
 ) -> Result<(), String> {
+    if let Err(error) = host.borrow().release_names() {
+        flamewm_api::diag_eprintln!("flamewm-shell: tray names release before reconnect: {error}");
+    }
     let fresh = flamewm_shell::tray_host::TrayHost::from_pump(pump)
         .map_err(|error| format!("StatusNotifier watcher unavailable: {error}"))?;
     *host.borrow_mut() = fresh;
@@ -1988,6 +2239,39 @@ fn bootstrap_settings_stale(
     current.is_some_and(|cached| incoming.revision < cached.revision)
 }
 
+/// The signal connection for a late attach. It never dials on the reactor thread: a parked connection
+/// is adopted, and when none is held a dial starts on a worker. An attempt that finds the dial
+/// unfinished, or failed, reports an error, and the bus retry chain re-arms with its backoff.
+fn take_late_signal_client(
+    wake_writer: &BusRetryWakeWriter,
+) -> Result<ControlSignalClient, String> {
+    // Bound first: a `borrow_mut` in the match scrutinee would live through the arms, and the
+    // `None` arm borrows the same cell again.
+    let parked = wake_writer.parked.borrow_mut().take();
+    let dial = match parked {
+        Some(ParkedSignals::Attached(client)) => return Ok(client),
+        Some(ParkedSignals::Dialing(dial)) => dial,
+        None => {
+            let dial = start_session_dial()?;
+            *wake_writer.parked.borrow_mut() = Some(ParkedSignals::Dialing(dial));
+            return Err("control bus connect started".to_owned());
+        }
+    };
+    match dial.take() {
+        Some(Ok(pump)) => ControlSignalClient::attach_scoped_signals(
+            pump,
+            CONTROL_SIGNAL_RULES,
+            BOOTSTRAP_CALL_TIMEOUT,
+        )
+        .map_err(|error| format!("subscribe control signals: {error}")),
+        Some(Err(error)) => Err(format!("connect control signal session: {error}")),
+        None => {
+            *wake_writer.parked.borrow_mut() = Some(ParkedSignals::Dialing(dial));
+            Err("control bus connect still pending".to_owned())
+        }
+    }
+}
+
 /// Late attach for a shell that started without the bus. Only the cheap signal subscribe and
 /// worker spawn run on the reactor thread: the two blocking bootstrap calls run on a worker and
 /// are applied through the wake FD. The signal source is registered *after* the bootstrap, so
@@ -1999,47 +2283,7 @@ fn attach_control_bus_async(
     fast: bool,
     wake_writer: &Rc<BusRetryWakeWriter>,
 ) -> Result<(), String> {
-    // Exactly the members the source closure in `register_signal_source`, `note_signal` and
-    // `mark_signal` act on; every other arm is a no-op. A new arm there needs its pair here.
-    let signal_client = ControlSignalClient::connect_session_scoped_signals(&[
-        (
-            flamewm_control_core::IFACE_SETTINGS,
-            "SettingsSnapshotChanged",
-        ),
-        (
-            flamewm_control_core::IFACE_WINDOWS,
-            "WindowsSnapshotChanged",
-        ),
-        (
-            flamewm_control_core::IFACE_WORKSPACES,
-            "WorkspacesSnapshotChanged",
-        ),
-        (flamewm_control_core::IFACE_PANELS, "PanelsSnapshotChanged"),
-        (
-            flamewm_control_core::IFACE_DISPLAYS,
-            "DisplaysSnapshotChanged",
-        ),
-        (flamewm_control_core::IFACE_SYSTEM, "SystemSnapshotChanged"),
-        (
-            flamewm_control_core::IFACE_RESOURCE_SCHEDULER,
-            "StatusChanged",
-        ),
-        (flamewm_control_core::IFACE_ROOT, "SessionLocked"),
-        (flamewm_control_core::IFACE_ROOT, "SessionUnlocked"),
-        (flamewm_control_core::IFACE_ROOT, "SessionResumed"),
-        (flamewm_control_core::IFACE_ROOT, "StartMenuToggleRequested"),
-        (flamewm_control_core::IFACE_ROOT, "LauncherToggleRequested"),
-        (
-            flamewm_control_core::IFACE_ROOT,
-            "TransientDismissRequested",
-        ),
-        (
-            flamewm_control_core::IFACE_ROOT,
-            "ClipboardHistoryRequested",
-        ),
-        (flamewm_control_core::IFACE_ROOT, "WindowSwitcherChanged"),
-    ])
-    .map_err(|error| format!("subscribe control signals: {error}"))?;
+    let signal_client = take_late_signal_client(wake_writer)?;
     // Carries the Rc-free wire bootstrap: `ShellSnapshot` holds an `Rc` and is not `Send`.
     let (tx, rx) = std::sync::mpsc::sync_channel::<
         Result<
@@ -2194,7 +2438,7 @@ fn register_signal_source(
                             .set_scheduler_verdict(None);
                         return flamewm_reactor::FdAction::Remove;
                     };
-                    client.on_ready(|signal: ControlSignal| {
+                    let result = client.on_ready(|signal: ControlSignal| {
                         let mut state = signal_state.borrow_mut();
                         if let ControlSignal::ResourceStatusChanged { fullscreen_active } = &signal
                         {
@@ -2213,7 +2457,13 @@ fn register_signal_source(
                             flamewm_session_core::invalidate_session_probes();
                         }
                         state.note_signal(&signal);
-                    })
+                    });
+                    // The control service (re)appeared on the bus: state it published while nobody
+                    // owned the name is refetched once, the same path as a rejected mutation.
+                    if result.is_ok() && client.take_owner_acquired() {
+                        signal_state.borrow().request_shell_refresh();
+                    }
+                    result
                 };
                 match outcome {
                     Ok(_) => flamewm_reactor::FdAction::Continue,

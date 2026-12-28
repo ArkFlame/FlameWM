@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, TryLockError};
@@ -252,14 +253,47 @@ impl ApplicationCatalog {
         &self,
         identity: &WindowApplicationIdentity,
     ) -> Option<&DesktopEntry> {
+        self.find_by_window_tokens(
+            &identity.wm_instance,
+            &identity.wm_class,
+            &identity.executable_basename,
+        )
+    }
+
+    /// The canonical application id of a window: the matched desktop entry's id, else the first
+    /// non-blank of class and instance, ASCII-lowercased, else `unknown`. Both backends use it, so
+    /// a window and its pinned launcher share one id. Borrows on the common path (a catalog match,
+    /// or a lowercase class), so a comparison against a stored id usually allocates nothing.
+    #[must_use]
+    pub fn window_app_id<'a>(&'a self, wm_instance: &'a str, wm_class: &'a str) -> Cow<'a, str> {
+        if let Some(entry) = self.find_by_window_tokens(wm_instance, wm_class, "") {
+            return Cow::Borrowed(entry.id.as_str());
+        }
+        [wm_class, wm_instance]
+            .into_iter()
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+            .map_or(Cow::Borrowed("unknown"), |value| {
+                if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    Cow::Owned(value.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(value)
+                }
+            })
+    }
+
+    /// `find_by_window_identity` over borrowed tokens, so a per-turn comparison builds no identity.
+    #[must_use]
+    pub fn find_by_window_tokens(
+        &self,
+        wm_instance: &str,
+        wm_class: &str,
+        executable_basename: &str,
+    ) -> Option<&DesktopEntry> {
         // Class names are usually already lowercase: borrow those instead of allocating per
         // window event. Only mixed-case values get an owned lowercased copy.
-        let candidates = [
-            identity.wm_instance.as_str(),
-            identity.wm_class.as_str(),
-            identity.executable_basename.as_str(),
-        ]
-        .map(flamewm_api::app_identity::normalize_token_cow);
+        let candidates = [wm_instance, wm_class, executable_basename]
+            .map(flamewm_api::app_identity::normalize_token_cow);
         // Priorities: StartupWMClass, then exact desktop-id form, then an unambiguous
         // Snap/reverse-DNS alias, then Exec basename; all exact, case-insensitive.
         for index_map in [&self.by_wm_class, &self.by_id, &self.by_stem, &self.by_exec] {

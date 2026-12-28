@@ -126,6 +126,9 @@ opt-level = "s"
 [profile.release.package.flamewm-task-manager]
 opt-level = "s"
 
+[profile.release.package.flamewm-calculator-app]
+opt-level = "s"
+
 [profile.release.package.flamewm-audio-helper]
 opt-level = "s"
 

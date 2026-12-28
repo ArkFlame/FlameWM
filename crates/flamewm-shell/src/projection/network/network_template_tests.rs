@@ -978,3 +978,31 @@ fn static_connection_states_are_borrowed() {
         std::borrow::Cow::Owned(_)
     ));
 }
+
+#[test]
+fn captive_portal_url_opens_only_a_plain_web_address() {
+    let with = |url: &str| flamewm_api::system::NetworkSnapshot {
+        captive_portal: Some(url.to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        captive_portal_url(&with("https://login.example/portal")),
+        Some("https://login.example/portal")
+    );
+    assert_eq!(
+        captive_portal_url(&with("http://192.0.2.1/?next=wifi")),
+        Some("http://192.0.2.1/?next=wifi")
+    );
+    // A marker without a usable URL shows the row's marker but offers nothing to open.
+    assert_eq!(captive_portal_url(&with("")), None);
+    assert_eq!(captive_portal_url(&with("https://")), None);
+    assert_eq!(captive_portal_url(&with("file:///etc/passwd")), None);
+    assert_eq!(captive_portal_url(&with("https://a b.example/")), None);
+    assert_eq!(captive_portal_url(&with("https://a\nb.example/")), None);
+    let long = format!("https://a.example/{}", "p".repeat(2048));
+    assert_eq!(captive_portal_url(&with(&long)), None);
+    assert_eq!(
+        captive_portal_url(&flamewm_api::system::NetworkSnapshot::default()),
+        None
+    );
+}

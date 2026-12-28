@@ -126,3 +126,88 @@ grid, so damage stays valid for the texture. Unit tests `resized_buffer_drops_da
 `unchanged_buffer_size_keeps_damage` are in the same file. Unverified: not built or run (static edit).
 
 Drop this patch when upstream smithay resets or clamps buffer damage on a resize.
+
+## Eleventh patch: split `X11Wm::start_wm` into `prepare` and `attach` (`src/xwayland/xwm/mod.rs`)
+
+Why: `start_wm` waited for X replies on the caller's thread. Xwayland cannot send those replies until the compositor
+dispatches Wayland, so when the caller is the compositor loop, the loop waits on a reply that needs the loop. The
+flamewm `XWaylandEvent::Ready` handler ran `start_wm` inline and froze in that wait (`FLAMEWM-STALL phase=xwayland`).
+
+What: `X11Wm::prepare(connection) -> Result<PreparedX11Wm, Box<dyn Error + Send + Sync>>` runs every blocking request and
+reply in the original order: the connection, atoms, RandR primary, the cursor and root setup, `XSettings`, the XFIXES query
+and both selection owners. It holds no loop handle and no `Client`. `PreparedX11Wm` is `Send`, which a compile-time
+assertion checks. `X11Wm::attach(prepared, handle, client)` runs the remainder: the `client_scale` lookup, the commit-hook
+user data, the `X11Source` and its `insert_source`. `X11Wm::start_wm` is now `prepare` followed by `attach`, so existing
+callers are unchanged.
+
+Event ordering: events that `prepare` reads while it waits for replies stay queued inside x11rb. The `X11Source` event
+thread calls `wait_for_event`, which returns queued events before it reads the socket, so `attach` loses no `MapRequest`.
+
+Unverified: not built or run (static edit). Drop this patch when upstream smithay offers a non-blocking WM setup.
+
+## Twelfth patch: withdrawn (input-method keyboard pass-through was never shipped)
+
+Status: no code in this tree. A proposed `input_forward_bypassing_grab` and `InputMethodHandle::keyboard_grab_client`
+(copies of upstream master's shape) were written for input-method-v2 support, then removed before merge.
+
+Why removed: the manager was to be visible to every unsandboxed client, and any such client that binds it can take the
+keyboard grab and read every keystroke, including other applications' password fields. The sandbox filter does not
+separate an input method from an ordinary app. Also unverified: not built or run against fcitx5 or IBus, and the
+virtual-keyboard path looped when an input method's keys re-entered its own grab (env-switch keyboard). Re-adding needs an
+executable allowlist for input-method binaries, a stale-grab fix (smithay's `InputMethodKeyboardGrab::unset` is a no-op,
+so `keyboard_grab_client` can report a grab that was released), and a runtime test with a real input method.
+
+## Thirteenth patch: `X11Surface::supports_delete_window` (`src/xwayland/xwm/surface.rs`)
+
+Why: `X11Surface::close` destroys a window whose client does not list `WM_DELETE_WINDOW`. Session logout
+asks every application window to close and must never destroy one, so it needs to ask first. The
+accessor reads the same protocol list that `close` reads, under the same lock.
+
+Drop this patch when upstream smithay exposes that query, or a close that never destroys.
+
+## Fourteenth patch: cached X11 target atoms for selection paste (`src/xwayland/xwm/mod.rs`)
+
+Why: `X11Wm::send_selection` ran on the compositor loop for every paste of an X11-owned selection. It re-read a
+`TARGETS` property, then called `GetAtomName` for each target in turn: one round trip plus one per target (1+k). Rich
+content (file lists, PNG, KDE cut) has many targets, so each paste stalled the loop. The re-read also named the
+property `TARGETS`, but the owner's reply is stored in `_WL_SELECTION` (the copy-time read consumes it with delete),
+so the paste-time read found no atom list; this patch removes that read.
+
+What: the copy-time TARGETS handler keeps `(atom, name)` for each mime-type target in `XWmSelection::targets`. It queues
+every name lookup before it reads any reply (one round trip at copy time, not k). `send_selection` looks the mime type up
+in that list with no X11 request. `targets` is cleared on every XFixes owner change and when the compositor takes
+ownership (`new_selection`). `targets_request` holds the timestamp of the TARGETS request; a reply is kept only when
+its time matches it, or is CurrentTime, which an owner that does not echo the request time sends. Every TARGETS
+notify that answers the request consumes it, whatever the reply holds, so a missing or malformed list cannot leave
+later pastes parked; the pastes parked for that request then close at once (EOF). `targets_request` is recorded only
+after `ConvertSelection` succeeds. An owner change (or a clear) drops queued pastes (`XWmSelection::forget_owner`);
+the same owner announcing again keeps them, and the reply to its new request starts them.
+
+Paste before the reply: `send_selection` used to fail with `UnableToDetermineAtom` for a non-text mime type whose
+TARGETS reply had not arrived yet. It now parks the paste (mime type and fd) in `XWmSelection::pending_sends` and
+registers a one-shot calloop `Timer` (`PENDING_SEND_TIMEOUT`, 1 s). An accepted reply calls `flush_pending_sends`,
+which starts each parked paste through `start_transfer` (the transfer path that `send_selection` also uses), or drops
+it when the owner did not offer that mime type, so the reader sees EOF. A paste still parked after 1 s is dropped by
+its timer; a timer whose paste already started finds nothing, and a timer that finds another manager (retired or
+newer) leaves its queue alone. If the timer cannot be registered, the paste is removed and the call fails. Text types
+never park. The loop never blocks.
+
+Unverified: not built or run (static edit). Drop this patch when upstream smithay caches the owner's targets or reads
+the TARGETS reply from `_WL_SELECTION` at paste time.
+
+## Fifteenth patch: X11 geometry in one unit (`src/xwayland/xwm/mod.rs`, new window and unmap)
+
+Why: at a fractional client scale (125%, `set_client_scale`), smithay's `X11Surface::geometry()` and
+`configure()` are logical (X pixels divided by the client scale, multiplied again on the way out). Two places
+broke that:
+
+- A new window's initial geometry used `to_logical(client_scale as i32)`. The cast truncates 1.25 to 1, so the
+  window kept its X pixels as logical and started 25% too large until its first `ConfigureNotify`. Override-redirect
+  popups take that same geometry. It now uses the `ConfigureNotify` conversion (`to_f64().to_logical(scale).to_i32_round()`).
+- The unmap path reparented the window to the root at the logical origin as if it were X pixels. It now converts
+  the origin with `to_client_precise_round` at the client scale.
+
+Unverified: not built or run (static edit). FlameWM's side (`crates/flamewm-wm-wayland/src/xwayland.rs`) now sends
+and reads logical geometry; see that file's `managed_x11_geometry`.
+
+Drop this patch when upstream smithay converts the initial geometry and the unmap reparent at the client scale.

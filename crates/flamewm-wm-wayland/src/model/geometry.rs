@@ -121,7 +121,22 @@ pub(super) fn snapped_placement(
 /// Rebuilds a snapped window's tile and client rect in `work`, from its stored `client_min`. Every
 /// reflow path (work area, titlebar band, margin, client minimum) goes through here, so the seam
 /// bookkeeping (`snap_frame`) and the configured client rect come from one measurement.
+///
+/// A window with an exact `snap_tile` keeps that tile: it is rescaled from the work area it was laid
+/// out in, so a tile-workspace arrangement survives a reflow. It falls back to the canonical target
+/// when the client's minimum no longer fits the rescaled tile.
 pub(super) fn relayout_snapped(window: &mut Managed, target: SnapTarget, work: Rect, margin: i32) {
+    let area = api_rect(work);
+    if let Some((from, tile)) = window.snap_tile {
+        let tile = flamewm_window_core::tiling::rescale_tile(tile, from, area);
+        let client = client_from_frame(apply_window_margin(tile, area, margin), window.band_drawn());
+        if client.w >= window.client_min.0 && client.h >= window.client_min.1 {
+            window.snap_tile = Some((area, tile));
+            window.snap_frame = tile;
+            window.rect = client;
+            return;
+        }
+    }
     let (tile, client) = snapped_placement(
         target,
         work,

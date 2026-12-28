@@ -24,6 +24,26 @@ if [[ "$(type -t session_is_chain_child)" != function ]]; then
     printf 'flamewm-session-wrapper: concurrency helper missing or unreadable: %s\n' "$_flamewm_conc" >&2
     exit 78
 fi
+# Shared chain helpers (stage record, crash guard, bounded waits, owned-process cleanup). Fail open: a missing or
+# unreadable file is reported once and the no-op stand-ins below keep login running; only cleanup and the guard
+# are skipped. The stand-ins must cover every chain_* helper this script calls outside flamewm-session-chain.sh.
+_flamewm_chain="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-chain.sh"
+if [[ -r "$_flamewm_chain" ]]; then . "$_flamewm_chain"; fi
+if [[ "$(type -t chain_cleanup)" != function ]]; then
+    printf 'flamewm-session-wrapper: chain helper missing or unreadable: %s (owned-process cleanup and crash guard disabled)\n' "$_flamewm_chain" >&2
+    chain_now_ms() { printf '0'; }
+    chain_ms() { printf '0'; }
+    chain_record() { printf '%s\n' "FLAMEWM-SESSION-CHAIN stage=${1:-} status=${2:-} cause=${3:-} code=${4:-} ms=0" >&2; }
+    chain_guard_trip() { return 1; }
+    chain_clear_guard() { :; }
+    chain_wait() { local rc=0; while :; do wait "$1"; rc=$?; kill -s 0 "$1" 2>/dev/null || break; done; return "$rc"; }
+    chain_pause() { sleep "${1:-0}" 2>/dev/null || :; }
+    chain_lifecycle() { :; }
+    chain_descendants() { :; }
+    chain_survivor_info() { printf ''; }
+    chain_cleanup() { :; }
+    log_append() { :; }
+fi
 # Per-session systemd units (fail-open: a missing helper or user manager only skips the units).
 _flamewm_sysd="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/flamewm-session-systemd.sh"
 if [[ -r "$_flamewm_sysd" ]]; then . "$_flamewm_sysd"; fi
@@ -96,8 +116,8 @@ else
 fi
 unset FLAMEWM_CHAIN_OWNER
 # A FlameWM Wayland session exports FLAMEWM_WAYLAND_SESSION=1 to all its children. An X11 session started
-# from one of their terminals must not inherit it: that would make the services bridge run dex (Wayland
-# autostart owner) on top of flamewm-session's own XDG autostart, launching every entry twice.
+# from one of their terminals must not inherit it: that would make the services bridge run the Wayland
+# autostart runner (flamewm-session --run-autostart) on top of flamewm-session's own XDG autostart, launching every entry twice.
 unset FLAMEWM_WAYLAND_SESSION
 export FLAMEWM_SESSION_TOKEN
 
@@ -114,65 +134,7 @@ fi
 export FLAMEWM_SESSION_LOGOUT_MARKER
 unset _logout_dir
 
-chain_now_ms() {
-    local value sec frac
-    if [[ -r /proc/uptime ]] && read -r value _ < /proc/uptime 2>/dev/null; then
-        sec="${value%%.*}"; frac="${value#*.}000"
-        printf '%s' "$(( 10#${sec:-0} * 1000 + 10#${frac:0:3} ))"
-    else
-        printf '%s' "$(( $(date +%s) * 1000 ))"
-    fi
-}
 CHAIN_START_MS="$(chain_now_ms)"
-chain_ms() { printf '%s' "$(( $(chain_now_ms) - CHAIN_START_MS ))"; }
-
-# The chain log and session.log are appended by this long-running supervisor, so the size cap is enforced on
-# every write, not only at startup (where --log-prune runs). Past CHAIN_LOG_CAP_BYTES the file moves to FILE.1,
-# replacing the previous generation; the next write starts a new file. Records are rare (one per stage).
-CHAIN_LOG_CAP_BYTES=10485760
-log_append() { # file line
-    local size
-    printf '%s\n' "$2" 2>/dev/null >>"$1" || return 0
-    size="$(stat -c %s -- "$1" 2>/dev/null)" || return 0
-    if [[ "$size" =~ ^[0-9]+$ ]] && (( size > CHAIN_LOG_CAP_BYTES )); then
-        mv -f -- "$1" "$1.1" 2>/dev/null || :
-    fi
-    return 0
-}
-
-chain_record() { # stage status cause code works degraded [extra]
-    local line prefix
-    prefix="$(date '+%F %T' 2>/dev/null)"
-    line="$prefix FLAMEWM-SESSION-CHAIN stage=$1 status=$2 cause=$3 code=$4 blast_radius=works:$5|degraded:$6 ms=$(chain_ms)"
-    # ms is session-relative; stage_ms is the duration of the stage this record closes (when known).
-    [[ -n "${CHAIN_STAGE_MS:-}" ]] && line+=" stage_ms=$CHAIN_STAGE_MS"
-    [[ -n "${7:-}" ]] && line+=" detail=$7"
-    printf '%s\n' "$line" >&2
-    [[ -n "$CHAIN_LOG" ]] && log_append "$CHAIN_LOG" "$line"
-    return 0
-}
-
-# The state file is shared with flamewm-wayland-session, so a display manager that bounces between
-# the two session entries cannot multiply the number of attempts.
-chain_guard_trip() {
-    local now last
-    CHAIN_ATTEMPTS=1
-    [[ -n "$CHAIN_STATE" ]] || return 1
-    now="$(date +%s)"
-    if [[ -r "$CHAIN_STATE" ]]; then
-        read -r last CHAIN_ATTEMPTS < "$CHAIN_STATE" 2>/dev/null || { last=0; CHAIN_ATTEMPTS=1; }
-        [[ "$last" =~ ^[0-9]+$ ]] || last=0
-        [[ "$CHAIN_ATTEMPTS" =~ ^[0-9]+$ ]] || CHAIN_ATTEMPTS=1
-        if (( now - last <= CHAIN_GUARD_WINDOW_S )); then
-            CHAIN_ATTEMPTS=$(( CHAIN_ATTEMPTS + 1 ))
-        else
-            CHAIN_ATTEMPTS=1
-        fi
-    fi
-    ( umask 077; printf '%s %s\n' "$now" "$CHAIN_ATTEMPTS" > "$CHAIN_STATE" ) 2>/dev/null || :
-    (( CHAIN_ATTEMPTS > CHAIN_GUARD_MAX ))
-}
-chain_clear_guard() { [[ -n "$CHAIN_STATE" ]] && rm -f "$CHAIN_STATE" 2>/dev/null || :; }
 
 # BEGIN ran-then-exit-decision (pure; scripts/tests/session-runtime-restart.sh extracts this block)
 # A stage that ran past the guard window, reached readiness and then ended with an ordinary non-signal
@@ -202,46 +164,7 @@ chain_group_add() { # pid
     [[ -n "$CHAIN_STOP_SIG" ]] && kill -s "$CHAIN_STOP_SIG" "$1" 2>/dev/null || :
 }
 # END chain-forward
-# A bash `wait` returns at once when a trapped signal arrives, so every wait on a stage or safe-mode process
-# loops until that process is really gone. Without the loop a stop reads as a crash and starts another WM.
-chain_wait() {
-    local pid="$1" rc=0
-    while :; do
-        wait "$pid"; rc=$?
-        kill -s 0 "$pid" 2>/dev/null || break
-    done
-    return "$rc"
-}
 
-# Fork-free bounded pause: `read -t` on a pipe whose write end this shell holds, opened once on first use.
-# The read waits the full interval because nothing ever closes that write end (no EOF, no external sleep).
-_chain_pause_fd=""
-chain_pause() {
-    if [[ -z "$_chain_pause_fd" ]]; then exec {_chain_pause_fd}<> <(:); fi
-    read -r -t "$1" -u "$_chain_pause_fd" 2>/dev/null || :
-}
-
-# Run a command with a hard bound. Without `timeout`, poll the pid with `read -t` and escalate
-# TERM then KILL, so a stuck loginctl can never hold the logout forever.
-chain_run_bounded() { # seconds command...
-    local seconds="$1" pid waited=0
-    shift
-    if command -v timeout >/dev/null 2>&1; then
-        timeout --foreground -k 2 "$seconds" "$@"
-        return $?
-    fi
-    "$@" & pid=$!
-    while (( waited < seconds * 10 )) && kill -s 0 "$pid" 2>/dev/null; do
-        chain_pause 0.1
-        waited=$(( waited + 1 ))
-    done
-    if kill -s 0 "$pid" 2>/dev/null; then
-        kill -TERM "$pid" 2>/dev/null || :
-        chain_pause 0.2
-        kill -KILL "$pid" 2>/dev/null || :
-    fi
-    wait "$pid" 2>/dev/null
-}
 
 # A requested logout is recorded by the window manager in FLAMEWM_SESSION_LOGOUT_MARKER. Consume the
 # record: one logout can only excuse one stage exit, and a later crash is a crash again.
@@ -252,75 +175,8 @@ chain_logout_requested() {
     return 0
 }
 
-chain_lifecycle() { # event [detail]
-    chain_record lifecycle ok "$1" 0 "login_handoff" "none" "${2:-}"
-}
 
-# Own descendants only: this shell's process tree plus processes carrying the private session
-# token (orphans reparented to init). Another session's processes carry neither.
-chain_descendants() {
-    local -a queue=("$$")
-    local p c f e
-    if command -v pgrep >/dev/null 2>&1; then
-        while (( ${#queue[@]} > 0 )); do
-            p="${queue[0]}"; queue=("${queue[@]:1}")
-            for c in $(pgrep -P "$p" 2>/dev/null); do
-                printf '%s\n' "$c"
-                queue+=("$c")
-            done
-        done
-    fi
-    # Exact entry match (NUL-terminated): a token that is a prefix of another must never match.
-    if [[ -n "${FLAMEWM_SESSION_TOKEN:-}" ]]; then
-        for e in /proc/[0-9]*/environ; do
-            session_environ_has_token "$e" "$FLAMEWM_SESSION_TOKEN" 2>/dev/null || continue
-            f="${e#/proc/}"; printf '%s\n' "${f%%/*}"
-        done
-    fi
-}
 
-# Describe a surviving process for the log, from /proc with no external command: its command name, its scheduler
-# state, and whether it ignores SIGTERM (SigIgn bit 14 is signal 15). Tells a stuck child from a slow one.
-chain_survivor_info() { # pid
-    local pid="$1" comm="?" stat="" rest="" state="?" line ign="" term=0
-    read -r comm 2>/dev/null < "/proc/$pid/comm" || comm="?"
-    if read -r stat 2>/dev/null < "/proc/$pid/stat"; then
-        rest="${stat##*) }"; state="${rest%% *}"
-    fi
-    while IFS= read -r line; do
-        case "$line" in SigIgn:*) ign="${line#SigIgn:}"; break ;; esac
-    done 2>/dev/null < "/proc/$pid/status"
-    ign="${ign//[[:space:]]/}"
-    if [[ "$ign" =~ ^[0-9a-fA-F]+$ ]] && (( (16#$ign >> 14) & 1 )); then term=1; fi
-    printf 'comm=%s,state=%s,ignores_term=%s' "$comm" "$state" "$term"
-}
-
-chain_cleanup() { # grace-seconds
-    local grace="${1:-2}" pid t0 n=0 killed=0 i
-    local -a pids=() alive=()
-    [[ "$grace" =~ ^[0-9]+$ ]] || grace=2
-    mapfile -t pids < <(chain_descendants | sort -un)
-    local keep=()
-    for pid in "${pids[@]}"; do [[ "$pid" == "$$" ]] || keep+=("$pid"); done
-    pids=("${keep[@]}")
-    (( ${#pids[@]} > 0 )) || return 0
-    t0="$(chain_now_ms)"
-    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null && n=$(( n + 1 )); done
-    # Check liveness at least once and after every pause, so a zero grace still
-    # SIGKILLs survivors and the final list is never stale.
-    for (( i = 0; ; i++ )); do
-        alive=()
-        for pid in "${pids[@]}"; do kill -s 0 "$pid" 2>/dev/null && alive+=("$pid"); done
-        (( ${#alive[@]} == 0 || i >= grace * 10 )) && break
-        chain_pause 0.1
-    done
-    # Name each survivor before its KILL, so the log says which child ignored the TERM and why.
-    for pid in "${alive[@]}"; do
-        chain_lifecycle cleanup_survivor "pid=$pid,$(chain_survivor_info "$pid")"
-        kill -KILL "$pid" 2>/dev/null && killed=$(( killed + 1 ))
-    done
-    chain_lifecycle cleanup_end "termed=$n,killed=$killed,took_ms=$(( $(chain_now_ms) - t0 ))"
-}
 
 # Hand the logind session back to the display manager. A session process must never call
 # `loginctl terminate-session`: logind signals every process in the session, including sddm-helper,
@@ -330,7 +186,7 @@ chain_cleanup() { # grace-seconds
 # descendants are ended by chain_cleanup, which is the whole session-side teardown.
 chain_release_session() {
     local sid="${XDG_SESSION_ID:-}"
-    chain_lifecycle session_release done "session_id=${sid:-none},owner=display_manager,exit=0"
+    chain_lifecycle session_release "session_id=${sid:-none},owner=display_manager,exit=0"
     return 0
 }
 
@@ -732,7 +588,7 @@ session_preflight_missing_libs() { # [binary] -> returns 0 when clean; otherwise
 
 if (( CHAIN_WANTED )); then
     chain_supervisor "$@"; chain_rc=$?
-    chain_cleanup 2
+    chain_cleanup
     # Idempotent: the stage already stopped its own units; this catches a stage that died without doing so.
     if [[ "$(type -t flamewm_session_systemd_stop)" == function ]]; then
         flamewm_session_systemd_stop "$(flamewm_session_unit_stem "${FLAMEWM_SESSION_TOKEN:-}" 2>/dev/null)"

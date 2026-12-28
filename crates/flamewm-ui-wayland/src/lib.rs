@@ -127,7 +127,9 @@ pub type ClickFn = Box<dyn FnMut(PointerPoint) -> KeyFlow>;
 pub type HitFn = Box<dyn FnMut(PointerPoint) -> bool>;
 
 /// Receives each left-button release and each touch lift, in order. It ends a press that
-/// [`ClickFn`] answered, so the owner can stop a hold it started.
+/// [`ClickFn`] answered, so the owner can stop a hold it started. A press whose output is removed,
+/// or whose pointer or touch device is withdrawn, is ended here too, since the compositor sends no
+/// release for it then.
 pub type ReleaseFn = Box<dyn FnMut()>;
 
 /// Receives each wheel scroll over an output's window, with the pointer's position at the time. The
@@ -147,8 +149,33 @@ pub struct Tick {
 /// held key's repeat, and says when it next needs a call.
 pub type TimerFn = Box<dyn FnMut(Instant) -> Tick>;
 
+/// Wakes a window's loop from another thread, so its [`TimerFn`] runs at once instead of at the time
+/// it last asked for. Clones share one wake and may be used from any thread.
+#[derive(Clone, Debug)]
+pub struct LoopWaker(calloop::ping::Ping);
+
+impl LoopWaker {
+    /// Wakes the loop. Wakes that arrive while the loop is busy stay pending until it next waits,
+    /// and several before then count as one.
+    pub fn wake(&self) {
+        self.0.ping();
+    }
+}
+
+/// The receiving half of a loop wake. Give it to [`OutputWindowOptions::wake`].
+pub struct LoopWakeSource(calloop::ping::PingSource);
+
+/// Creates a wake pair for one window's loop.
+///
+/// # Errors
+/// Returns the OS error when the wake descriptor cannot be created.
+pub fn loop_wake() -> std::io::Result<(LoopWaker, LoopWakeSource)> {
+    let (ping, source) = calloop::ping::make_ping()?;
+    Ok((LoopWaker(ping), LoopWakeSource(source)))
+}
+
 /// Options for [`run_per_output`]: the same key and fullscreen rules as [`WindowOptions`], plus the
-/// pointer, touch, and the timer.
+/// pointer, touch, timer and wake.
 #[derive(Default)]
 pub struct OutputWindowOptions {
     /// Ask each window for fullscreen on its own output.
@@ -165,6 +192,9 @@ pub struct OutputWindowOptions {
     pub on_timer: Option<TimerFn>,
     /// Decides the cursor shape over a window. Without it the cursor stays the default arrow.
     pub is_clickable: Option<HitFn>,
+    /// Lets another thread wake the loop, which then calls `on_timer`. Its [`LoopWaker`] comes from
+    /// [`loop_wake`]. Without it the loop wakes only for input and for the time `on_timer` asked for.
+    pub wake: Option<LoopWakeSource>,
 }
 
 /// Opens one window per connected output and runs until the compositor or the key callback closes
@@ -209,4 +239,31 @@ pub fn run_window_with(
         ..OutputWindowOptions::default()
     };
     conn::run(spec, paint, options, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_wake_from_another_thread_reaches_the_loop() {
+        let (waker, source) = loop_wake().expect("wake pair");
+        let mut event_loop: calloop::EventLoop<bool> =
+            calloop::EventLoop::try_new().expect("event loop");
+        event_loop
+            .handle()
+            .insert_source(source.0, |(), _, woken: &mut bool| *woken = true)
+            .ok()
+            .expect("wake source registered");
+        std::thread::spawn(move || waker.wake())
+            .join()
+            .expect("waker thread");
+        let mut woken = false;
+        event_loop
+            .dispatch(Some(Duration::from_secs(5)), &mut woken)
+            .expect("dispatch");
+        assert!(woken, "the ping must end the wait with its callback run");
+    }
 }

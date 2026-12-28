@@ -50,10 +50,19 @@ pub fn project_calendar(
     {
         paint_active_tab(document, id, active)?;
     }
-    // One reused id/label buffer for the month and year tiles: the projection runs per
+    paint_active_tab(document, "calendar-weeks", state.show_weeks)?;
+    // One reused id/label buffer for the week, month and year tiles: the projection runs per
     // calendar action, and `format!`/`to_string` per tile allocated 24 Strings each time.
     let mut id = String::new();
     let mut label = String::new();
+    // The week-number column is the header gutter plus one cell per Days row. Its visibility
+    // follows the toggle alone: a hidden parent (Months/Years) already hides it.
+    document.visible("calendar-week-gutter", state.show_weeks)?;
+    for row in 1..=6u8 {
+        id.clear();
+        let _ = write!(id, "calendar-wk-{row}");
+        document.visible(&id, state.show_weeks)?;
+    }
     // One title for every view: "December 2026", in the shared popup header style.
     label.clear();
     let _ = write!(label, "{} {}", month_name(state.month), state.year);
@@ -91,6 +100,21 @@ pub fn project_calendar(
                     let is_today = (cell.year, cell.month, cell.day) == today;
                     paint_today(document, &marker, is_today)?;
                     document.background_clear(&cell_id)?;
+                }
+                // Row r is named by its Monday cell (index 7r): the ISO week that row opens. The
+                // labels derive from the same grid, so they are written with it and stay cached.
+                for row in 0..6usize {
+                    let monday = &grid.cells[row * 7];
+                    let week = flamewm_shell_core::iso_week_number(
+                        monday.year,
+                        monday.month,
+                        monday.day,
+                    );
+                    id.clear();
+                    let _ = write!(id, "calendar-wk-{}", row + 1);
+                    day_text.clear();
+                    let _ = write!(day_text, "{week}");
+                    document.text_ref(&id, &day_text)?;
                 }
             }
         }
@@ -216,6 +240,26 @@ mod calendar_tests {
                 "today fill is translucent, not solid"
             );
         };
+    }
+
+    #[test]
+    fn week_numbers_label_each_row_and_follow_the_toggle() {
+        let today = (2026, 9, 7);
+        let mut state = crate::calendar::CalendarState::for_today(today);
+        let hidden = project(&state, today);
+        assert_eq!(hidden.visible.get("calendar-week-gutter"), Some(&false));
+        assert_eq!(hidden.visible.get("calendar-wk-1"), Some(&false));
+        assert!(hidden.backgrounds.get("calendar-weeks").is_none());
+
+        state.apply("calendar.weeks.toggle", today);
+        let shown = project(&state, today);
+        assert_eq!(shown.visible.get("calendar-week-gutter"), Some(&true));
+        assert_eq!(shown.visible.get("calendar-wk-6"), Some(&true));
+        assert!(shown.backgrounds.get("calendar-weeks").is_some());
+        // September 2026 grid: row 1 opens Mon Aug 31 (ISO week 36), row 2 opens Mon Sep 7 (37).
+        assert_eq!(shown.texts.get("calendar-wk-1").map(String::as_str), Some("36"));
+        assert_eq!(shown.texts.get("calendar-wk-2").map(String::as_str), Some("37"));
+        assert!(shown.texts.contains_key("calendar-wk-6"));
     }
 
     #[test]

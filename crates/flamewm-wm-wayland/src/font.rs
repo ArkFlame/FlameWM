@@ -7,9 +7,11 @@
 //! and the titlebar paints its built-in glyphs; [`take_ready`] tells the loop when to repaint.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use fontdue::{Font, FontSettings};
 use smithay::reexports::calloop::ping::Ping;
@@ -42,11 +44,33 @@ struct TitleFont {
 enum FontSlot {
     Unloaded,
     Loading,
-    Missing,
+    /// Searched and absent. The next search runs once `retry_at` has passed, so a font installed while
+    /// the session runs is picked up without a family change.
+    Missing {
+        retry_at: Instant,
+    },
     Loaded(TitleFont),
 }
 
+/// How long an absent title font stands before the next titlebar paint searches again.
+const MISSING_RETRY: Duration = Duration::from_secs(10);
+
+/// Whether the slot must start a search at `now`: never searched, or absent with its retry due.
+fn search_due(slot: &FontSlot, now: Instant) -> bool {
+    match slot {
+        FontSlot::Unloaded => true,
+        FontSlot::Missing { retry_at } => now >= *retry_at,
+        FontSlot::Loading | FontSlot::Loaded(_) => false,
+    }
+}
+
 static FONT: Mutex<FontSlot> = Mutex::new(FontSlot::Unloaded);
+
+/// Locks one of this module's statics. A poisoned lock still holds consistent data here (every
+/// writer replaces whole values), so the guard is recovered rather than dropping titlebar text.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Bumped under `FONT` by every family change, so a worker still searching the old family drops its
 /// answer instead of committing it.
@@ -62,9 +86,7 @@ static WAKE: Mutex<Option<Ping>> = Mutex::new(None);
 /// Installs the ping the search worker raises after it commits. The loop side reads the answer with
 /// [`take_ready`] when its ping source fires.
 pub fn set_wake(ping: Ping) {
-    if let Ok(mut wake) = WAKE.lock() {
-        *wake = Some(ping);
-    }
+    *locked(&WAKE) = Some(ping);
 }
 
 /// The family the user chose (`fontFamily`), `None` for the built-in candidate order.
@@ -91,27 +113,80 @@ fn replace_family(current: &mut Option<String>, wanted: Option<String>) -> bool 
 /// [`warm`] or glyph lookup resolves it once; an unchanged family does nothing, so calling this on
 /// every settings sync never spawns `fc-match`. Returns true when the family changed.
 pub fn set_family(family: Option<&str>) -> bool {
-    let Ok(mut current) = PREFERRED.lock() else {
-        return false;
-    };
-    if !replace_family(&mut current, normalise_family(family)) {
+    if !replace_family(&mut locked(&PREFERRED), normalise_family(family)) {
         return false;
     }
-    drop(current);
-    if let Ok(mut slot) = FONT.lock() {
-        GENERATION.fetch_add(1, Ordering::AcqRel);
-        *slot = FontSlot::Unloaded;
-    }
+    let mut slot = locked(&FONT);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    *slot = FontSlot::Unloaded;
     true
 }
 
-/// Starts the titlebar font search now, on a worker, so the first titlebar frame does not pay for it.
-/// Safe to call repeatedly: a font that is loading, loaded or missing is left alone.
-pub fn warm() {
-    let Ok(mut guard) = FONT.lock() else {
-        return;
+/// Title text settings from the Fonts page. The titlebar reads them on every paint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TitleStyle {
+    /// `fontSizeOffset`, added to the built-in title size in logical pixels (clamped to -2..=4).
+    pub size_offset: i8,
+    /// `fontBold`. The loaded face is one file with no bold variant, so this widens each stroke by one pixel.
+    pub bold: bool,
+    /// `textShadow`: one dark copy offset by a device pixel, under the title.
+    pub shadow: bool,
+    /// `textScalePercent` (100..=200). 100 keeps the built-in size.
+    pub scale_percent: u16,
+}
+
+impl TitleStyle {
+    /// The product defaults, so a compositor that has not synced settings yet paints the same title.
+    pub const DEFAULT: Self = Self {
+        size_offset: 0,
+        bold: false,
+        shadow: true,
+        scale_percent: 100,
     };
-    if matches!(*guard, FontSlot::Unloaded) {
+
+    /// Multiplier from `textScalePercent`.
+    #[must_use]
+    pub fn text_scale(self) -> f32 {
+        f32::from(self.scale_percent) / 100.0
+    }
+}
+
+impl Default for TitleStyle {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The title style the next paint uses. Written by the settings sync and read on the frame path.
+static TITLE_STYLE: Mutex<TitleStyle> = Mutex::new(TitleStyle::DEFAULT);
+
+/// Stores `wanted` in `current`. Returns true only when the style actually changed.
+fn replace_title_style(current: &mut TitleStyle, wanted: TitleStyle) -> bool {
+    if *current == wanted {
+        return false;
+    }
+    *current = wanted;
+    true
+}
+
+/// Applies the title style. Returns true when it changed, so the caller drops the cached bars once per
+/// real change and not on every settings sync.
+pub fn set_title_style(style: TitleStyle) -> bool {
+    replace_title_style(&mut locked(&TITLE_STYLE), style)
+}
+
+/// The current title style.
+#[must_use]
+pub fn title_style() -> TitleStyle {
+    *locked(&TITLE_STYLE)
+}
+
+/// Starts the titlebar font search now, on a worker, so the first titlebar frame does not pay for it.
+/// Safe to call repeatedly: a font that is loading or loaded is left alone, and an absent one is searched
+/// again only once its retry is due.
+pub fn warm() {
+    let mut guard = locked(&FONT);
+    if search_due(&guard, Instant::now()) {
         start_load(&mut guard);
     }
 }
@@ -126,22 +201,21 @@ fn start_load(slot: &mut FontSlot) {
         .spawn(move || {
             flamewm_integrations_linux::background::lower_current_thread();
             let loaded = load();
-            let Ok(mut current) = FONT.lock() else {
-                return;
-            };
+            let mut current = locked(&FONT);
             // A family change while searching already reset the slot: its own search answers now.
             if GENERATION.load(Ordering::Acquire) == generation {
                 *current = slot_from_load(loaded);
+                drop(current);
                 READY.store(true, Ordering::Release);
-                if let Ok(wake) = WAKE.lock()
-                    && let Some(ping) = wake.as_ref()
-                {
+                if let Some(ping) = locked(&WAKE).as_ref() {
                     ping.ping();
                 }
             }
         });
     if let Err(error) = spawned {
-        *slot = FontSlot::Missing;
+        *slot = FontSlot::Missing {
+            retry_at: Instant::now() + MISSING_RETRY,
+        };
         flamewm_api::diag_eprintln!("flamewm-wayland: titlebar font search not started: {error}");
     }
 }
@@ -158,7 +232,9 @@ fn slot_from_load(loaded: Result<TitleFont, String>) -> FontSlot {
             static NO_FONT_LOG: std::sync::Once = std::sync::Once::new();
             NO_FONT_LOG
                 .call_once(|| flamewm_api::diag_eprintln!("{}", missing_font_notice(&cause)));
-            FontSlot::Missing
+            FontSlot::Missing {
+                retry_at: Instant::now() + MISSING_RETRY,
+            }
         }
     }
 }
@@ -173,13 +249,26 @@ fn parse_file(path: &Path) -> Result<Font, String> {
         })
 }
 
+/// Font directories in search order. Greeter mode gets the system directories only: the home and
+/// session data directories belong to a signed-in user, and the login screen must not read them.
 fn search_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(Path::new(&home).join(".local/share/fonts"));
+    if crate::greeter::is_active() {
+        return font_roots(None, None);
     }
-    if let Some(dirs) = std::env::var_os("XDG_DATA_DIRS") {
-        roots.extend(std::env::split_paths(&dirs).map(|dir| dir.join("fonts")));
+    font_roots(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("XDG_DATA_DIRS").as_deref(),
+    )
+}
+
+/// The search order for the given `HOME` and `XDG_DATA_DIRS` values, then the system directories.
+fn font_roots(home: Option<&OsStr>, xdg_data_dirs: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = home {
+        roots.push(Path::new(home).join(".local/share/fonts"));
+    }
+    if let Some(dirs) = xdg_data_dirs {
+        roots.extend(std::env::split_paths(dirs).map(|dir| dir.join("fonts")));
     }
     roots.push(PathBuf::from("/usr/share/fonts"));
     roots.push(PathBuf::from("/usr/local/share/fonts"));
@@ -211,7 +300,7 @@ fn missing_font_notice(cause: &str) -> String {
 }
 
 fn load() -> Result<TitleFont, String> {
-    let preferred = PREFERRED.lock().ok().and_then(|guard| guard.clone());
+    let preferred = locked(&PREFERRED).clone();
     if let Some(family) = preferred.as_deref() {
         // Same fontconfig resolution the software glyph path uses: `fc-match` with escaped family
         // names, accepted only when fontconfig really has that family (never a substitute).
@@ -263,8 +352,8 @@ pub fn with_glyphs<R>(
     px: f32,
     f: impl FnOnce(&mut dyn FnMut(char) -> std::sync::Arc<Glyph>) -> R,
 ) -> Option<R> {
-    let mut guard = FONT.lock().ok()?;
-    if matches!(*guard, FontSlot::Unloaded) {
+    let mut guard = locked(&FONT);
+    if search_due(&guard, Instant::now()) {
         start_load(&mut guard);
     }
     let FontSlot::Loaded(font) = &mut *guard else {
@@ -294,7 +383,37 @@ pub fn with_glyphs<R>(
 
 #[cfg(test)]
 mod tests {
-    use super::{missing_font_notice, normalise_family, replace_family};
+    use super::{
+        TitleStyle, font_roots, missing_font_notice, normalise_family, replace_family,
+        replace_title_style,
+    };
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn greeter_font_roots_are_the_system_directories_only() {
+        assert_eq!(
+            font_roots(None, None),
+            vec![
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/usr/local/share/fonts"),
+            ]
+        );
+    }
+
+    #[test]
+    fn user_font_roots_precede_the_system_directories() {
+        let roots = font_roots(Some(OsStr::new("/home/u")), Some(OsStr::new("/opt/share")));
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/home/u/.local/share/fonts"),
+                PathBuf::from("/opt/share/fonts"),
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/usr/local/share/fonts"),
+            ]
+        );
+    }
 
     #[test]
     fn font_notice_names_cause_and_blast_radius() {
@@ -331,5 +450,44 @@ mod tests {
         assert!(!replace_family(&mut current, Some("Noto Sans".to_owned())));
         assert!(replace_family(&mut current, None));
         assert_eq!(current, None);
+    }
+
+    #[test]
+    fn title_style_replace_reports_change_only_when_style_differs() {
+        let mut current = TitleStyle::DEFAULT;
+        assert!(!replace_title_style(&mut current, TitleStyle::DEFAULT));
+        let bold = TitleStyle {
+            bold: true,
+            ..TitleStyle::DEFAULT
+        };
+        assert!(replace_title_style(&mut current, bold));
+        assert!(!replace_title_style(&mut current, bold));
+        assert_eq!(current, bold);
+    }
+
+    #[test]
+    fn an_absent_font_is_searched_again_only_after_its_retry_is_due() {
+        use super::{FontSlot, MISSING_RETRY, search_due};
+        use std::time::Instant;
+        let now = Instant::now();
+        assert!(search_due(&FontSlot::Unloaded, now));
+        assert!(!search_due(&FontSlot::Loading, now));
+        let waiting = FontSlot::Missing {
+            retry_at: now + MISSING_RETRY,
+        };
+        assert!(!search_due(&waiting, now));
+        let due = FontSlot::Missing { retry_at: now };
+        assert!(search_due(&due, now));
+    }
+
+    #[test]
+    fn text_scale_is_the_percent_over_one_hundred() {
+        let at = |percent| TitleStyle {
+            scale_percent: percent,
+            ..TitleStyle::DEFAULT
+        };
+        assert!((at(100).text_scale() - 1.0).abs() < f32::EPSILON);
+        assert!((at(125).text_scale() - 1.25).abs() < f32::EPSILON);
+        assert!((at(200).text_scale() - 2.0).abs() < f32::EPSILON);
     }
 }

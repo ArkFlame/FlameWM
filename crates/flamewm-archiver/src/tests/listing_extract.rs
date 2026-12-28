@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 
-use super::{Scratch, make_tar, make_tar_gz, make_zip};
+use super::{Scratch, make_tar, make_tar_gz, make_zip, mark_first_entry_unix_dir};
 use crate::{
     ArchiveError, CancelToken, Kind, Progress, extract, extract_once, list, list_cancellable,
     visit_cancellable,
@@ -93,6 +93,26 @@ fn extracts_all_zip_entries_with_progress() {
     assert_eq!(last.bytes_total, 5);
     assert_eq!(last.entries_done, last.entries_total);
     assert_eq!(last.entries_total, 3);
+}
+
+#[test]
+fn zip_directory_mode_without_trailing_slash_extracts_its_children() {
+    let dir = Scratch::new("zip-mode-dir");
+    let archive = dir.path().join("a.zip");
+    let members: [(&str, Option<&[u8]>); 2] =
+        [("d", Some(&b""[..])), ("d/a.txt", Some(&b"hi"[..]))];
+    make_zip(&archive, &members);
+    mark_first_entry_unix_dir(&archive);
+    let entries = list(&archive).expect("list");
+    assert_eq!(entries[0].path, PathBuf::from("d"));
+    assert_eq!(entries[0].kind, Kind::Dir);
+    assert_eq!(entries[1].kind, Kind::File);
+    let out = dir.path().join("out");
+    let cancel = CancelToken::new();
+    let mut sink = |_: Progress| {};
+    extract(&archive, &out, &[], &cancel, &mut sink).expect("extract");
+    assert!(out.join("d").is_dir());
+    assert_eq!(fs::read(out.join("d/a.txt")).unwrap(), b"hi");
 }
 
 #[test]

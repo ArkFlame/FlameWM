@@ -1,28 +1,17 @@
-// Session output never panics. `eprintln!` and `println!` abort the process when the stream is
-// closed (the display manager went away), so every session module in this crate gets these
-// non-panicking forms. They must stay above the `mod` declarations below to apply to them.
+// Session output never panics. `std`'s print macros abort the process when the stream is closed
+// (the display manager went away), so every session module in this crate gets the non-panicking
+// `flamewm_api::diag_*` forms through these forwarders. They must stay above the `mod`
+// declarations below to apply to them.
 macro_rules! eprintln {
-    () => {{
-        let _ = ::std::io::Write::write_fmt(&mut ::std::io::stderr().lock(), format_args!("\n"));
-    }};
-    ($($arg:tt)*) => {{
-        let _ = ::std::io::Write::write_fmt(
-            &mut ::std::io::stderr().lock(),
-            format_args!("{}\n", format_args!($($arg)*)),
-        );
-    }};
+    ($($arg:tt)*) => { flamewm_api::diag_eprintln!($($arg)*) };
 }
 
 macro_rules! println {
-    () => {{
-        let _ = ::std::io::Write::write_fmt(&mut ::std::io::stdout().lock(), format_args!("\n"));
-    }};
-    ($($arg:tt)*) => {{
-        let _ = ::std::io::Write::write_fmt(
-            &mut ::std::io::stdout().lock(),
-            format_args!("{}\n", format_args!($($arg)*)),
-        );
-    }};
+    ($($arg:tt)*) => { flamewm_api::diag_println!($($arg)*) };
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => { flamewm_api::diag_print!($($arg)*) };
 }
 
 #[rustfmt::skip]
@@ -121,8 +110,26 @@ fn early_mode_dispatch(args: &[std::ffi::OsString]) -> Option<i32> {
         [arg] if arg.starts_with("--log-cap=") || arg.starts_with("--log-prune=") => {
             Some(run_log_tool(arg))
         }
+        ["--run-autostart"] => Some(run_autostart_mode()),
         _ => Some(EXIT_USAGE),
     }
+}
+
+/// `--run-autostart`: the Wayland services bridge runs the XDG autostart entries through this mode in
+/// place of `dex`, so Wayland children get the same environment, identity and Terminal handling as X11.
+/// The process reads its environment from the bridge and stays up only until the delayed entries have
+/// launched; without delays it exits at once.
+fn run_autostart_mode() -> i32 {
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        return EXIT_CONFIG;
+    };
+    let environment: BTreeMap<String, String> = env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    for launcher in autostart::run(&home, &environment) {
+        let _ = launcher.join();
+    }
+    EXIT_OK
 }
 
 /// Session log tools, run by the session launchers and never by a session itself.

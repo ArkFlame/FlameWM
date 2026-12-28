@@ -20,6 +20,7 @@ use crate::name_policy::{request_name_owned, session_name_request_policy};
 use crate::notification_history::{
     HistoryWriter, NotificationHistory, PopupDecision, SuppressReason,
 };
+use inhibit::Inhibitions;
 
 pub const NOTIFICATIONS_SERVICE: &str = "org.freedesktop.Notifications";
 pub const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
@@ -33,9 +34,14 @@ const NAME_LOST: &str = "NameLost";
 const MAX_NOTIFICATIONS: usize = 64;
 const MAX_NOTIFICATIONS_PER_SENDER: usize = 16;
 const MAX_UI_UPDATES: usize = 256;
+/// Longest summary or body kept; longer text is cut on a character boundary, never refused.
 const MAX_TEXT_BYTES: usize = 8192;
+const MAX_APP_NAME_BYTES: usize = 255;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(6);
 const LOW_URGENCY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Most never-expiring toasts one source may hold. A newer one beyond this demotes the oldest of
+/// that source to `DEFAULT_TIMEOUT`, so it still leaves the screen (and stays in the history).
+const MAX_PERSISTENT_PER_SOURCE: usize = 3;
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const HISTORY_CAPACITY: usize = 200;
 const HISTORY_FILE: &str = "flamewm/notification-history.tsv";
@@ -276,6 +282,9 @@ pub struct NotificationProvider {
     history_writer: Option<HistoryWriter>,
     history_deadline: Option<Instant>,
     image_deadline: Option<Instant>,
+    /// Set while the pointer rests on the toast: no toast expires, and resuming shifts every
+    /// deadline by the paused span. `None` when expiry runs.
+    expiry_paused_at: Option<Instant>,
     images: ImageWorker,
     /// Live notification ids (toasts and muted alike) mapped to their history entry.
     history_links: BTreeMap<u32, HistoryLink>,
@@ -283,6 +292,12 @@ pub struct NotificationProvider {
     name_request: Option<NameRequest>,
     /// When an unanswered name request is requested again.
     name_retry_at: Option<Instant>,
+    /// Applications holding Do Not Disturb through `Inhibit`.
+    inhibitions: Inhibitions,
+    /// The user's automatic Do Not Disturb setting. Off silences nothing automatically.
+    auto_dnd_enabled: bool,
+    /// Whether a focused window is fullscreen, as the shell reports it.
+    fullscreen_dnd: bool,
 }
 
 /// `$XDG_STATE_HOME/flamewm/notification-history.tsv`, falling back to `~/.local/state`.
@@ -312,6 +327,38 @@ fn earliest_deadline<'a>(notifications: impl Iterator<Item = &'a Notification>) 
         .min()
 }
 
+/// Source key for the per-source cap: the validated identity, else the name the sender gave.
+fn source_key(view: &NotificationView) -> &str {
+    view.app_key.as_deref().unwrap_or(view.app_name.as_str())
+}
+
+/// Called when `view` joins as a never-expiring toast. The oldest other never-expiring toasts of
+/// its source beyond `MAX_PERSISTENT_PER_SOURCE` get `DEFAULT_TIMEOUT` instead, so they still
+/// leave the screen on schedule and stay in the history. Ids ascend with age, so the first
+/// match in map order is the oldest.
+fn demote_excess_persistent(
+    notifications: &mut BTreeMap<u32, Notification>,
+    view: &NotificationView,
+    now: Instant,
+) {
+    let source = source_key(view);
+    let older: Vec<u32> = notifications
+        .iter()
+        .filter(|(id, notification)| {
+            **id != view.id
+                && notification.expires_at.is_none()
+                && source_key(&notification.view) == source
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    let excess = (older.len() + 1).saturating_sub(MAX_PERSISTENT_PER_SOURCE);
+    for id in older.into_iter().take(excess) {
+        if let Some(notification) = notifications.get_mut(&id) {
+            notification.expires_at = Some(now + DEFAULT_TIMEOUT);
+        }
+    }
+}
+
 impl NotificationProvider {
     /// Test seam: serves a private bus at `address` and never reads or writes the XDG history.
     #[cfg(test)]
@@ -327,11 +374,15 @@ impl NotificationProvider {
             history_links: BTreeMap::new(),
             name_request: None,
             name_retry_at: None,
+            inhibitions: Inhibitions::default(),
+            auto_dnd_enabled: true,
+            fullscreen_dnd: false,
             history_path: None,
             persisted_revision: 0,
             history_writer: None,
             history_deadline: None,
             image_deadline: None,
+            expiry_paused_at: None,
             images: ImageWorker::new(),
         })
     }
@@ -374,11 +425,15 @@ impl NotificationProvider {
             history_links: BTreeMap::new(),
             name_request: None,
             name_retry_at: None,
+            inhibitions: Inhibitions::default(),
+            auto_dnd_enabled: true,
+            fullscreen_dnd: false,
             history_path,
             persisted_revision,
             history_writer,
             history_deadline: None,
             image_deadline: None,
+            expiry_paused_at: None,
             images: ImageWorker::new(),
         }
     }
@@ -398,6 +453,29 @@ impl NotificationProvider {
     pub fn set_dnd(&mut self, enabled: bool) {
         self.history.set_dnd(enabled);
         self.schedule_history_save(Instant::now());
+    }
+
+    /// Feeds automatic Do Not Disturb: `enabled` is the user's setting, `fullscreen` whether the
+    /// focused window is fullscreen. Application inhibitions add to these. Only new normal popups
+    /// read the result, critical ones still show, and nothing is saved: it is not user state.
+    pub fn set_auto_dnd(&mut self, enabled: bool, fullscreen: bool) {
+        self.auto_dnd_enabled = enabled;
+        self.fullscreen_dnd = fullscreen;
+        self.sync_auto_dnd();
+    }
+
+    /// Whether automatic Do Not Disturb currently silences normal popups.
+    #[must_use]
+    pub fn auto_dnd_active(&self) -> bool {
+        self.history.auto_dnd()
+    }
+
+    /// Recomputes the history's automatic Do Not Disturb from the setting, the fullscreen input and
+    /// the held inhibitions. Called after every turn that may change an input.
+    fn sync_auto_dnd(&mut self) {
+        let active =
+            self.auto_dnd_enabled && (self.fullscreen_dnd || !self.inhibitions.is_empty());
+        self.history.set_auto_dnd(active);
     }
 
     /// Mutes or unmutes the source identified by `app_key` (a [`NotificationView::app_key`]).
@@ -426,10 +504,17 @@ impl NotificationProvider {
             .filter(|(_, notification)| notification.view.app_key.as_deref() == Some(app_key))
             .map(|(id, _)| *id)
             .collect();
+        // A failed close still removes its toast, so every remaining toast of the source is closed
+        // too; a `?` here would leave muted toasts on screen. The first failure is reported.
+        let mut first_error = None;
         for id in &ids {
-            self.dismiss(*id)?;
+            if let Err(error) = self.dismiss(*id)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
         }
-        Ok(ids.len())
+        first_error.map_or(Ok(ids.len()), Err)
     }
 
     pub fn remove_history_entry(&mut self, seq: u64) -> bool {
@@ -675,6 +760,7 @@ impl NotificationProvider {
         let history = &mut self.history;
         let links = &mut self.history_links;
         let images = &mut self.images;
+        let inhibitions = &mut self.inhibitions;
         let count = self.pump.on_ready(|message| {
             if settle_name_reply(message, name_request, state) {
                 return MessageDisposition::Handled;
@@ -688,11 +774,13 @@ impl NotificationProvider {
                 history,
                 links,
                 images,
+                inhibitions,
                 &mut signals,
                 &mut name_freed,
                 Instant::now(),
             )
         })?;
+        self.sync_auto_dnd();
         self.schedule_history_save(Instant::now());
         for signal in signals {
             self.pump.send(signal)?;
@@ -737,20 +825,21 @@ impl NotificationProvider {
         }
         // Most turns are D-Bus activity with no toast due; skip the scan and the
         // id Vec until the earliest deadline actually passes.
-        let expired: Vec<_> =
-            if earliest_deadline(self.notifications.values()).is_some_and(|at| at <= now) {
-                self.notifications
-                    .iter()
-                    .filter_map(|(&id, notification)| {
-                        notification
-                            .expires_at
-                            .is_some_and(|at| at <= now)
-                            .then_some(id)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        let expired: Vec<_> = if self.expiry_paused_at.is_none()
+            && earliest_deadline(self.notifications.values()).is_some_and(|at| at <= now)
+        {
+            self.notifications
+                .iter()
+                .filter_map(|(&id, notification)| {
+                    notification
+                        .expires_at
+                        .is_some_and(|at| at <= now)
+                        .then_some(id)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         for id in &expired {
             self.close_active(*id, NotificationCloseReason::Expired)?;
         }
@@ -797,7 +886,12 @@ impl NotificationProvider {
 
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {
-        earliest_deadline(self.notifications.values())
+        let toast = if self.expiry_paused_at.is_none() {
+            earliest_deadline(self.notifications.values())
+        } else {
+            None
+        };
+        toast
             .into_iter()
             .chain(self.history_deadline)
             .chain(self.image_deadline)
@@ -827,6 +921,29 @@ impl NotificationProvider {
             .values()
             .next_back()
             .map(|notification| notification.received_at_ms)
+    }
+
+    /// Number of active toasts, including the newest.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.notifications.len()
+    }
+
+    /// Pauses or resumes toast expiry (the pointer is on the toast). Resuming moves every deadline
+    /// by the paused span, so each toast keeps the time it had left. A toast that arrives while
+    /// paused is extended by the paused span too: the ingest path has no clock to pause.
+    pub fn set_expiry_paused(&mut self, paused: bool, now: Instant) {
+        match (paused, self.expiry_paused_at) {
+            (true, None) => self.expiry_paused_at = Some(now),
+            (false, Some(since)) => {
+                let span = now.saturating_duration_since(since);
+                for notification in self.notifications.values_mut() {
+                    notification.expires_at = notification.expires_at.map(|at| at + span);
+                }
+                self.expiry_paused_at = None;
+            }
+            _ => {}
+        }
     }
 
     /// The newest active toast alone (highest server-assigned id): the one view the toast surface
@@ -873,6 +990,7 @@ fn handle_message(
     history: &mut NotificationHistory,
     links: &mut BTreeMap<u32, HistoryLink>,
     images: &mut ImageWorker,
+    inhibitions: &mut Inhibitions,
     signals: &mut Vec<Message>,
     name_freed: &mut bool,
     now: Instant,
@@ -902,8 +1020,10 @@ fn handle_message(
                         *name_freed = true;
                     }
                 } else if new_owner.is_empty() {
-                    // A client left the bus, so its toasts can never be closed or replaced by it.
+                    // A client left the bus, so its toasts can never be closed or replaced by it,
+                    // and an inhibition it holds would otherwise outlive it.
                     close_client_toasts(notifications, updates, signals, name);
+                    inhibitions.release_owner(name);
                 }
             }
             return MessageDisposition::Handled;
@@ -927,13 +1047,14 @@ fn handle_message(
     }
     match message.member().map(|member| member.to_string()).as_deref() {
         Some("GetCapabilities") if message.iter_init().arg_type() == ArgType::Invalid => {
-            // Only what is implemented: body text is plain (markup stripped), and the shell
-            // renders action buttons. No `body-markup`, `icon-static` or `persistence`.
-            MessageDisposition::Reply(
-                message
-                    .method_return()
-                    .append1(vec!["actions".to_owned(), "body".to_owned()]),
-            )
+            // Only what is implemented: body text is plain (markup stripped), the shell renders
+            // action buttons, and `Inhibit` holds Do Not Disturb. No `body-markup`, `icon-static`
+            // or `persistence`.
+            MessageDisposition::Reply(message.method_return().append1(vec![
+                "actions".to_owned(),
+                "body".to_owned(),
+                "inhibitions".to_owned(),
+            ]))
         }
         Some("GetServerInformation") if message.iter_init().arg_type() == ArgType::Invalid => {
             MessageDisposition::Reply(
@@ -956,6 +1077,8 @@ fn handle_message(
             now,
         ),
         Some("CloseNotification") => close_notification(message, notifications, updates, signals),
+        Some("Inhibit") => inhibit::inhibit_call(message, inhibitions),
+        Some("UnInhibit") => inhibit::uninhibit_call(message, inhibitions),
         Some(_) => error_reply(
             message,
             "org.freedesktop.DBus.Error.UnknownMethod",
@@ -1017,13 +1140,11 @@ fn notify(
             "invalid Notify arguments",
         );
     };
-    if app_name.len() > 255 || summary.len() > MAX_TEXT_BYTES || body.len() > MAX_TEXT_BYTES {
-        return error_reply(
-            message,
-            "org.freedesktop.DBus.Error.LimitsExceeded",
-            "notification text exceeds the supported limit",
-        );
-    }
+    // Oversized text is cut to the supported size instead of refusing the whole notification, so a
+    // long body still reaches the toast and the history.
+    let app_name = parse::cap_text(app_name, MAX_APP_NAME_BYTES);
+    let summary = parse::cap_text(summary, MAX_TEXT_BYTES);
+    let body = parse::cap_text(body, MAX_TEXT_BYTES);
     let parsed = parse::parse_hints(hints);
     let urgency = parsed.urgency;
     let (actions, default_action) = parse::parse_actions(actions);
@@ -1103,6 +1224,12 @@ fn notify(
                     .count()
                     >= MAX_NOTIFICATIONS_PER_SENDER))
     {
+        // The toast is refused, but the history keeps it like every other notification, so the
+        // centre still lists it. An identical repeat of the newest entry is not stored twice.
+        let refused_at_ms = epoch_millis();
+        if !history.is_repeat_of_newest(&view, refused_at_ms) {
+            store_history(history, &view, refused_at_ms, None, parsed.transient);
+        }
         return error_reply(
             message,
             "org.freedesktop.DBus.Error.LimitsExceeded",
@@ -1161,13 +1288,17 @@ fn notify(
         let image_ticket = images
             .submit(id, sender, parsed.image, path)
             .or(kept_ticket);
+        let expires_at = expiration(timeout, urgency).map(|duration| now + duration);
+        if expires_at.is_none() {
+            demote_excess_persistent(notifications, &view, now);
+        }
         notifications.insert(
             id,
             Notification {
                 view: view.clone(),
                 sender: sender.map(str::to_owned),
                 image_ticket,
-                expires_at: expiration(timeout, urgency).map(|duration| now + duration),
+                expires_at,
                 received_at_ms,
                 resident: parsed.resident,
             },
@@ -1274,6 +1405,7 @@ fn push_update(
 }
 
 mod image;
+mod inhibit;
 mod parse;
 
 pub use image::*;

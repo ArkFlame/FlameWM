@@ -33,6 +33,9 @@ pub struct CalendarState {
     pub year: i32,
     pub month: u8,
     pub selected: Option<(i32, u8, u8)>,
+    /// Shows the ISO week-number column beside the Days grid. Off by default, as in Plasma's
+    /// calendar; the toggle lives in the popup's navigation row.
+    pub show_weeks: bool,
     /// Days grid last painted into this popup's document. It shares the popup's
     /// lifetime: the quick-control host owns one `CalendarState` per app
     /// instance, and a fresh app or test starts empty, so a new document cannot
@@ -48,6 +51,7 @@ impl PartialEq for CalendarState {
             && self.year == other.year
             && self.month == other.month
             && self.selected == other.selected
+            && self.show_weeks == other.show_weeks
     }
 }
 
@@ -62,6 +66,7 @@ impl CalendarState {
             year: today.0,
             month: today.1,
             selected: Some(today),
+            show_weeks: false,
             grid_cache: Cell::new(None),
         }
     }
@@ -72,6 +77,7 @@ impl CalendarState {
             "calendar.view.days" => self.view = CalendarView::Days,
             "calendar.view.months" => self.view = CalendarView::Months,
             "calendar.view.years" => self.view = CalendarView::Years,
+            "calendar.weeks.toggle" => self.show_weeks = !self.show_weeks,
             "calendar.prev" => self.step(-1),
             "calendar.next" => self.step(1),
             "calendar.today" => {
@@ -230,6 +236,19 @@ mod tests {
         state.apply("calendar.day.x", TODAY);
         state.apply("calendar.pick.month.13", TODAY);
         state.apply("audio.tab.devices", TODAY);
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn week_numbers_toggle_off_by_default_and_count_as_state_change() {
+        let mut state = CalendarState::for_today(TODAY);
+        assert!(!state.show_weeks);
+        let before = state.clone();
+        state.apply("calendar.weeks.toggle", TODAY);
+        assert!(state.show_weeks);
+        // A toggle must differ under equality, or the popup would not reproject.
+        assert_ne!(state, before);
+        state.apply("calendar.weeks.toggle", TODAY);
         assert_eq!(state, before);
     }
 

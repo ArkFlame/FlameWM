@@ -28,6 +28,8 @@ pub(super) fn kept_fd_resume(
         // The CRTC table may have been reset while the session was away: rewrite it on the next paint,
         // and give a previously failed output a fresh attempt.
         out.blue_light = super::gamma::BlueLightLut::default();
+        // A client's ramp is rewritten on the next paint too, for an output that is still held.
+        out.external_applied = false;
         if let Err(error) = out.compositor.reset_state() {
             reset_failures += 1;
             flamewm_api::diag_eprintln!(
@@ -107,6 +109,9 @@ pub(super) fn resume_device(
             flamewm_api::diag_eprintln!(
                 "flamewm-wayland: resume {major}:{minor} detail=fstat-failed: {error}"
             );
+            // The descriptor cannot be matched to our card, so no rebuild from it. The seat is still
+            // paused and nothing else resumes it: schedule the kept-fd resume, which needs no descriptor.
+            arm_kept_fd_retry(drm, 1);
             return;
         }
     };

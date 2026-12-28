@@ -383,6 +383,8 @@ impl Service {
         if !switcher_may_open(state.session_locked) {
             return;
         }
+        // Alt+Tab and the Present Windows overview are two lists of the same windows: one overlay at a time.
+        state.overview_close();
         let mut slot = self.switcher.borrow_mut();
         let mut thumbs = self.thumbs.borrow_mut();
         let mut opened_now = false;
@@ -394,7 +396,11 @@ impl Service {
             switcher.queue_highlight(&thumbs, Instant::now());
             true
         } else {
-            let order = switcher_list(state.model.switcher_order());
+            let order = switcher_list(
+                state
+                    .model
+                    .switcher_order_in_scope(state.switcher_all_workspaces),
+            );
             if order.is_empty() {
                 return;
             }

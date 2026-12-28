@@ -87,12 +87,12 @@ Defaults come from `crates/flamewm-platform/src/shortcuts.rs`. All bindings can 
 | Action | Default |
 | --- | --- |
 | Toggle Start menu | `Super_L` (bare tap) |
-| Open ARK AI | `Super+C` or `Ctrl+Alt+C` (only when enabled) |
+| Open ARK AI | unassigned; `Super+C` or `Ctrl+Alt+C` once the assistant is enabled |
 | Switch workspace left / right | `Ctrl+Super+Left` / `Ctrl+Super+Right` |
 | Switch workspace up / down | `Ctrl+Super+Up` / `Ctrl+Super+Down` |
 | Close window | `Super+Q` or `Ctrl+Q` (`Alt+F4` fallback) |
 | Explorer: close tab | `Ctrl+W` (the last tab closes the window) |
-| Lock session | `Super+L` |
+| Lock session | `Super+L` or `Ctrl+Alt+L` |
 | Screenshot, region (copy) | `Print` (older settings are migrated to this) |
 | Screenshot, all screens (copy) | `Shift+Print` |
 | Screenshot, active window (copy) | `Ctrl+Print` |
@@ -103,8 +103,28 @@ Defaults come from `crates/flamewm-platform/src/shortcuts.rs`. All bindings can 
 | Activate workspace 1-9 | `Super+1` ... `Super+9` |
 | Move window to workspace 1-9 | `Super+Shift+1` ... `Super+Shift+9` |
 | Volume up / down / mute | `XF86AudioRaiseVolume` / `XF86AudioLowerVolume` / `XF86AudioMute` |
+| Microphone mute | `XF86AudioMicMute` |
 | Minimize window | `Super+M` |
 | Maximize window | unassigned |
+| Clipboard history | `Super+Shift+V` |
+| Open Files / Terminal / Finder | `Super+E` / `Super+Return` / `Super+F` (or `Ctrl+Alt+E` / `Ctrl+Alt+T` / `Ctrl+Alt+F`) |
+| Tile window left / right / up / down | `Super+Left` / `Super+Right` / `Super+Up` / `Super+Down` |
+| Tile resize left / right / up / down | `Super+Ctrl+Alt+Left` / `Super+Ctrl+Alt+Right` / `Super+Ctrl+Alt+Up` / `Super+Ctrl+Alt+Down` |
+| Tile whole workspace | `Super+Shift+T` |
+| Move / resize window from the keyboard | `Alt+F7` / `Alt+F8` |
+| Focus window left / right / up / down | `Super+Alt+Left` / `Super+Alt+Right` / `Super+Alt+Up` / `Super+Alt+Down` |
+| Move window left / right / up / down | `Super+Shift+Left` / `Super+Shift+Right` / `Super+Shift+Up` / `Super+Shift+Down` |
+| Move window to previous / next monitor | `Super+Shift+Alt+Left` / `Super+Shift+Alt+Right` |
+| Focus previous / next monitor | `Super+Ctrl+Shift+Left` / `Super+Ctrl+Shift+Right` |
+| Cycle windows previous / next | `Super+K` / `Super+J` |
+
+## Behaviour notes
+
+- **Clipboard history** (`Super+Shift+V`): type to search the entry previews, Up/Down to move, Return pastes the selected entry, Delete removes it, Escape closes. "Clear all" asks for a second press.
+- **Run prompt:** Explorer never runs an executable or AppImage on a double-click. It asks first and runs only the file it showed; a file replaced after the prompt is refused. Files on a `noexec` mount open like any other file. `.desktop` launchers start as usual.
+- **Lock screen power:** Restart and Shut Down need a second click on the confirm strip.
+- **Notifications:** up to four toasts stack at once. Others stay in the notification centre and show as "+N" on the stack.
+- **Fullscreen and panels (Wayland session):** a fullscreen window hides the desktop and the windows beneath it on its own monitor only. Its panels and docks yield to it while it is focused; an unfocused fullscreen window keeps them painted above it.
 
 ## Configuration
 

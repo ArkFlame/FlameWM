@@ -175,7 +175,10 @@ impl<C: Connection> Wm<'_, C> {
                 self.handle_raw_event(&bytes)?;
             }
             // XSync idle alarms; `idle` ignores ids that are not the armed pair.
-            Event::SyncAlarmNotify(event) => crate::idle::note_alarm_notify(event.alarm),
+            Event::SyncAlarmNotify(event) => {
+                crate::idle::note_alarm_notify(event.alarm);
+                crate::idle_dim::note_alarm(event.alarm);
+            }
             _ => {}
         }
         Ok(())
@@ -258,6 +261,11 @@ impl<C: Connection> Wm<'_, C> {
         let Some(action) = matched else {
             return Ok(());
         };
+        // Locked: no chord acts, whatever the lock client's grab state. Start-up of the lock and a
+        // refused grab both leave these passive grabs live with the lock on screen.
+        if !super::raw_keys::chords_admitted(action.as_str(), || self.session_is_locked()) {
+            return Ok(());
+        }
         match action.as_str() {
             ACTION_WINDOW_CLOSE | ACTION_WINDOW_CLOSE_CTRL_Q => {
                 self.on_active(Self::request_close)?;
@@ -337,14 +345,13 @@ impl<C: Connection> Wm<'_, C> {
             ACTION_TOGGLE_START_MENU => self.changes.start_menu_toggle = true,
             ACTION_LAUNCHER => self.changes.launcher_toggle = true,
             ACTION_DOCK_AUTO_HIDE_TOGGLE => self.changes.dock_auto_hide_toggle = true,
-            ACTION_VOLUME_UP => self.changes.media_audio_key = Some(MediaAudioKey::VolumeUp),
-            ACTION_VOLUME_DOWN => self.changes.media_audio_key = Some(MediaAudioKey::VolumeDown),
-            ACTION_VOLUME_MUTE => self.changes.media_audio_key = Some(MediaAudioKey::VolumeMute),
-            ACTION_BRIGHTNESS_UP => {
-                self.changes.media_brightness_key = Some(MediaBrightnessKey::Up);
-            }
+            ACTION_VOLUME_UP => self.changes.media_audio_keys.push(MediaAudioKey::VolumeUp),
+            ACTION_VOLUME_DOWN => self.changes.media_audio_keys.push(MediaAudioKey::VolumeDown),
+            ACTION_VOLUME_MUTE => self.changes.media_audio_keys.push(MediaAudioKey::VolumeMute),
+            ACTION_MIC_MUTE => self.changes.media_audio_keys.push(MediaAudioKey::MicMute),
+            ACTION_BRIGHTNESS_UP => self.changes.media_brightness_keys.push(MediaBrightnessKey::Up),
             ACTION_BRIGHTNESS_DOWN => {
-                self.changes.media_brightness_key = Some(MediaBrightnessKey::Down);
+                self.changes.media_brightness_keys.push(MediaBrightnessKey::Down);
             }
             ACTION_WINDOW_FULLSCREEN => self.on_active(Self::toggle_fullscreen)?,
             ACTION_WINDOW_FLOAT => self.on_active(Self::toggle_float)?,
@@ -357,6 +364,7 @@ impl<C: Connection> Wm<'_, C> {
             ACTION_TILE_RIGHT => self.keyboard_tile(Direction::Right)?,
             ACTION_TILE_UP => self.keyboard_tile(Direction::Up)?,
             ACTION_TILE_DOWN => self.keyboard_tile(Direction::Down)?,
+            flamewm_api::shortcuts::ACTION_TILE_WORKSPACE => self.tile_workspace()?,
             flamewm_api::shortcuts::ACTION_TILE_RESIZE_LEFT => {
                 self.keyboard_tile_resize(Direction::Left)?;
             }
@@ -644,9 +652,9 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     pub(super) fn apply_super_tap(&mut self, outcome: SuperTapOutcome) {
-        // A tap is rare, so the root-property read (one round trip) only runs on a real toggle.
-        // The Start menu must never open over the session lock.
-        if outcome == SuperTapOutcome::Toggle && !self.session_is_locked() {
+        // The Start menu must never open over the session lock. Both key feeds reach this point,
+        // so the gate lives here and not at each call site.
+        if super::super_tap::toggle_admitted(outcome, || self.session_is_locked()) {
             self.changes.start_menu_toggle = true;
         }
     }
@@ -863,11 +871,20 @@ impl<C: Connection> Wm<'_, C> {
             }
             // ICCCM urgency asks for attention on a window the user is not using. The WM only
             // sets its demands-attention state and never rewrites the client's WM_HINTS. Focus
-            // clears that state.
-            if hints.is_some_and(|fetched| fetched.urgent)
-                && focus_guard::needs_attention(window, self.active)
-            {
-                self.update_demands_attention(window, |_| true)?;
+            // clears that state. Clearing the hint drops only the state urgency raised.
+            match hints.map(|fetched| fetched.urgent) {
+                Some(true) if focus_guard::needs_attention(window, self.active) => {
+                    self.request_urgency_attention(window)?;
+                }
+                Some(false)
+                    if self
+                        .clients
+                        .get(&window)
+                        .is_some_and(|state| state.urgency_attention) =>
+                {
+                    self.update_demands_attention(window, |_| false)?;
+                }
+                _ => {}
             }
         }
         if atom == self.atoms.wm_protocols {
@@ -895,6 +912,10 @@ impl<C: Connection> Wm<'_, C> {
                     // Cached for resource facts so snapshot emits never round-trip.
                     self.session_locked = Some(locked_now);
                     self.changes.session_lock_edge = Some(locked_now);
+                    // A latch armed on either side of the lock must not reach a shortcut on the other.
+                    if let Some(raw) = self.raw_keys.as_mut() {
+                        raw.clear_sticky();
+                    }
                     self.switcher_thumbs.on_root_lock_property(
                         window,
                         atom,
@@ -928,14 +949,20 @@ impl<C: Connection> Wm<'_, C> {
                 if desktop_change_is_external(value, self.current_workspace) {
                     // Switching the visible desktop does not change the index topology.
                     // `switch_workspace` still publishes the active snapshot. Advancing the
-                    // topology fence here would invalidate unrelated pending menu actions,
-                    // and an out-of-range target would never publish that new revision.
-                    // Count adoption reads the root current desktop too, so a target
-                    // beyond the old count is picked up when the count arrives.
-                    if let Some(target) = external_desktop_target(value)
-                        .filter(|target| *target < self.workspace_count)
-                    {
-                        self.switch_workspace(target)?;
+                    // topology fence here would invalidate unrelated pending menu actions.
+                    match external_desktop_target(value) {
+                        Some(target) if target < self.workspace_count => {
+                            self.switch_workspace(target)?;
+                        }
+                        // Beyond the cached count: count adoption reads the root current desktop
+                        // again when the count arrives, so the value is left for it.
+                        Some(target) if target < self.live_workspace_count() => {}
+                        // Absent, or no desktop exists at that index: the root must not keep a
+                        // value no desktop has, so restore the desktop the WM is showing.
+                        _ => {
+                            self.current_desktop_published.set(None);
+                            self.publish_current_workspace()?;
+                        }
                     }
                 }
             } else if atom == self.atoms.net_number_of_desktops
@@ -950,10 +977,21 @@ impl<C: Connection> Wm<'_, C> {
             // Client-side or transactional desktop rewrites (e.g. a workspace plan
             // applied off-WM) must update the WM's per-client workspace.
             let value = self.read_first_cardinal(window, atom);
+            if value == Some(super::workspace::NET_WM_DESKTOP_ALL) {
+                // EWMH: the all-desktops value makes the window sticky.
+                self.set_sticky(window, true)?;
+                return Ok(());
+            }
             // The cached count may lag a root change whose notify is still queued, so a
             // value at or past it is judged against the live root count. The count
             // adoption (shrink) moves clients beyond a smaller count.
             if let Some(requested) = external_desktop_target(value) {
+                // A specific desktop ends sticky: only the all-desktops value spans every desktop.
+                // The property already holds `requested`, so it is written only when clamped.
+                let was_sticky = self
+                    .clients
+                    .get_mut(&window)
+                    .is_some_and(|state| std::mem::replace(&mut state.sticky, false));
                 let live = if requested < self.workspace_count {
                     self.workspace_count
                 } else {
@@ -964,12 +1002,18 @@ impl<C: Connection> Wm<'_, C> {
                     self.set_client_workspace(window, target)?;
                 }
                 if let Some(state) = self.clients.get_mut(&window)
-                    && state.workspace != target
+                    && (state.workspace != target || was_sticky)
                 {
                     state.workspace = target;
                     self.mark_windows();
                     self.sync_client_visibility(window)?;
                 }
+                if was_sticky {
+                    self.publish_window_state(window)?;
+                }
+            } else if let Some(workspace) = self.clients.get(&window).map(|state| state.workspace) {
+                // Absent, or past the desktop limit: restore the value the WM tracks.
+                self.set_client_workspace(window, workspace)?;
             }
             return Ok(());
         }
@@ -1216,8 +1260,11 @@ impl<C: Connection> Wm<'_, C> {
                 let current = self.read_first_cardinal(window, self.atoms.net_current_desktop);
                 if let Some(value) = current.map(|v| v as usize)
                     && value < external
+                    && value != self.current_workspace
                 {
                     self.current_workspace = value;
+                    // The adopted desktop's windows must be mapped and the others unmapped.
+                    self.apply_workspace_visibility(value)?;
                 }
                 // set_workspace_count bumps the workspace generation once.
                 self.set_workspace_count(external)
@@ -1251,6 +1298,11 @@ impl<C: Connection> Wm<'_, C> {
         client: Window,
         next: impl FnOnce(bool) -> bool,
     ) -> Result<(), ReplyError> {
+        // Every writer owns the state it sets. `request_urgency_attention` records urgency
+        // ownership after this call, so focus, client requests and blocked activations clear it.
+        if let Some(state) = self.clients.get_mut(&client) {
+            state.urgency_attention = false;
+        }
         let atom = self.atoms.net_wm_state_demands_attention;
         let mut atoms = self.cached_net_wm_state(client)?;
         let currently = atoms.contains(&atom);
@@ -1272,6 +1324,22 @@ impl<C: Connection> Wm<'_, C> {
         )?;
         self.store_net_wm_state(client, atoms);
         self.mark_windows();
+        Ok(())
+    }
+
+    /// Raises demands-attention for an ICCCM urgency hint and records that urgency owns it, so a
+    /// later cleared hint drops it. A demand another source already holds stays with that source.
+    fn request_urgency_attention(&mut self, client: Window) -> Result<(), ReplyError> {
+        let held = self
+            .cached_net_wm_state(client)?
+            .contains(&self.atoms.net_wm_state_demands_attention);
+        if held {
+            return Ok(());
+        }
+        self.update_demands_attention(client, |_| true)?;
+        if let Some(state) = self.clients.get_mut(&client) {
+            state.urgency_attention = true;
+        }
         Ok(())
     }
 
@@ -1648,7 +1716,7 @@ fn switch_target(
 }
 
 /// Accepts the first value only for an actual CARDINAL property.
-fn typed_cardinal_first(reply: &GetPropertyReply) -> Option<u32> {
+pub(super) fn typed_cardinal_first(reply: &GetPropertyReply) -> Option<u32> {
     (reply.type_ == u32::from(AtomEnum::CARDINAL))
         .then(|| reply.value32()?.next())
         .flatten()
@@ -1656,7 +1724,7 @@ fn typed_cardinal_first(reply: &GetPropertyReply) -> Option<u32> {
 
 /// Desktop named by an external `_NET_WM_DESKTOP` / `_NET_CURRENT_DESKTOP` value, filtered
 /// only by the product maximum. Absent and sticky (`0xFFFF_FFFF`) values yield `None`.
-fn external_desktop_target(value: Option<u32>) -> Option<usize> {
+pub(super) fn external_desktop_target(value: Option<u32>) -> Option<usize> {
     value
         .map(|v| v as usize)
         .filter(|target| *target < flamewm_api::workspace::MAX_WORKSPACES)
@@ -1664,7 +1732,7 @@ fn external_desktop_target(value: Option<u32>) -> Option<usize> {
 
 /// Desktop a client's `_NET_WM_DESKTOP` write lands on. An index at or past the count
 /// matches no desktop, so it clamps to the last one.
-fn clamp_external_desktop(target: usize, count: usize) -> usize {
+pub(super) fn clamp_external_desktop(target: usize, count: usize) -> usize {
     target.min(count.saturating_sub(1))
 }
 

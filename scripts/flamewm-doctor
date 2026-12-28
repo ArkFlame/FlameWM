@@ -189,7 +189,7 @@ else
         fi
     done
     for alias in flamewm flamewm-desktop flamewm-shell flamewm-settings flamewm-explorer \
-        flamewm-finder flamewm-terminal flamewm-task-manager flamefetch; do
+        flamewm-finder flamewm-terminal flamewm-task-manager flamewm-calculator flamefetch; do
         [ -x "$BIN_DIR/$alias" ] || { fail "$BIN_DIR/$alias is missing (hard link to flamewm-apps)"; fix "$(reinstall_hint)"; }
     done
 fi

@@ -70,7 +70,9 @@ impl LockLoop {
                     for surface in &rebuilt {
                         let _ = runtime.destroy(surface.handle);
                     }
-                    eprintln!("flamewm-lock: monitor surface rebuild failed: {error}");
+                    flamewm_api::diag_eprintln!(
+                        "flamewm-lock: monitor surface rebuild failed: {error}"
+                    );
                     return false;
                 }
             }
@@ -84,7 +86,7 @@ impl LockLoop {
                 for surface in &rebuilt {
                     let _ = runtime.destroy(surface.handle);
                 }
-                eprintln!("flamewm-lock: monitor surface show failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-lock: monitor surface show failed: {error}");
                 return false;
             }
         }
@@ -108,33 +110,31 @@ impl LockLoop {
         runtime: &mut SurfaceRuntime,
         width: u32,
         height: u32,
-    ) -> bool {
+    ) -> Result<(), String> {
         if width == 0 || height == 0 {
-            return false;
+            return Err(format!("root size {width}x{height} is empty"));
         }
         let root = Rect::new(0, 0, width as i32, height as i32);
         if root == self.root {
-            return true;
+            return Ok(());
         }
         let Some(fallback) = self.fallback.as_mut() else {
-            return false;
+            return Err("no root coverage window".to_string());
         };
         let canvas = document::shared_root_background(&self.settings, root);
         let background =
             document::background_for_output(&self.settings, root, root, canvas.as_ref());
+        // Nothing is committed to `self` until all three steps succeed, so a retry repeats them.
         if let Err(error) = runtime.move_resize(fallback.handle, root.x, root.y, width, height) {
-            eprintln!("flamewm-lock: resize root coverage failed; retaining prior lock: {error:?}");
-            return false;
+            return Err(format!("resize root coverage: {error:?}"));
         }
         if let Err(error) = runtime.raise(fallback.handle) {
-            eprintln!("flamewm-lock: raise resized root coverage failed: {error:?}");
-            return false;
+            return Err(format!("raise resized root coverage: {error:?}"));
         }
         if let Err(error) = runtime.with_document(fallback.handle, |view| {
             document::apply_document(view, &self.settings, width, height, &background)
         }) {
-            eprintln!("flamewm-lock: theme resized root coverage failed: {error:?}");
-            return false;
+            return Err(format!("theme resized root coverage: {error:?}"));
         }
         fallback.rect = root;
         fallback.base_background = background;
@@ -148,11 +148,11 @@ impl LockLoop {
         // keep the desktop covered by the same authentication session.
         let rects = crate::session::lock_output_rects(root);
         if !self.rebuild_output_surfaces(runtime, rects) {
-            eprintln!(
+            flamewm_api::diag_eprintln!(
                 "flamewm-lock: root resized; prior monitor surfaces retained under root lock"
             );
         }
-        true
+        Ok(())
     }
 
     pub(super) fn destroy_surfaces(&self, runtime: &mut SurfaceRuntime) -> Result<(), String> {

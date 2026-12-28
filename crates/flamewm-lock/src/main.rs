@@ -10,7 +10,7 @@ fn main() -> ExitCode {
         return match flamewm_lock::wayland_preview::run(session::load_settings().saver) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("flamewm-lock: Wayland screensaver preview: {error}");
+                flamewm_api::diag_eprintln!("flamewm-lock: Wayland screensaver preview: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -19,7 +19,7 @@ fn main() -> ExitCode {
         return match document::self_test() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("flamewm-lock: self-test failed: {error}");
+                flamewm_api::diag_eprintln!("flamewm-lock: self-test failed: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -28,14 +28,16 @@ fn main() -> ExitCode {
     if std::env::args().any(|arg| arg == "--preview") {
         // Settings preview: no single-instance guard (the spawner owns it), no grabs, no PAM.
         let Some(username) = session::username() else {
-            eprintln!("flamewm-lock: cannot determine the session user; no preview");
+            flamewm_api::diag_eprintln!(
+                "flamewm-lock: cannot determine the session user; no preview"
+            );
             return ExitCode::FAILURE;
         };
         let settings = session::load_settings();
         return match flamewm_lock::run::run_preview(&settings, &username) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("flamewm-lock: preview: {error}");
+                flamewm_api::diag_eprintln!("flamewm-lock: preview: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -44,14 +46,16 @@ fn main() -> ExitCode {
     if std::env::args().any(|arg| arg == "--preview-screensaver") {
         // Settings screensaver preview: ribbons only, no grabs, no PAM, no DPMS.
         let Some(username) = session::username() else {
-            eprintln!("flamewm-lock: cannot determine the session user; no screensaver preview");
+            flamewm_api::diag_eprintln!(
+                "flamewm-lock: cannot determine the session user; no screensaver preview"
+            );
             return ExitCode::FAILURE;
         };
         let settings = session::load_settings();
         return match flamewm_lock::run::run_screensaver_preview(&settings, &username) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("flamewm-lock: screensaver preview: {error}");
+                flamewm_api::diag_eprintln!("flamewm-lock: screensaver preview: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -61,7 +65,7 @@ fn main() -> ExitCode {
     if let Err(error) =
         rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
     {
-        eprintln!("flamewm-lock: cannot mark the process undumpable: {error}");
+        flamewm_api::diag_eprintln!("flamewm-lock: cannot mark the process undumpable: {error}");
     }
     if let Err(error) = rustix::process::setrlimit(
         rustix::process::Resource::Core,
@@ -70,7 +74,7 @@ fn main() -> ExitCode {
             maximum: Some(0),
         },
     ) {
-        eprintln!("flamewm-lock: cannot disable core dumps: {error}");
+        flamewm_api::diag_eprintln!("flamewm-lock: cannot disable core dumps: {error}");
     }
     // A dead WM must never leave an orphan holding the single-instance flock.
     // Set the parent-death signal first, then close the race where the parent
@@ -79,17 +83,17 @@ fn main() -> ExitCode {
     if let Err(error) =
         rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
     {
-        eprintln!("flamewm-lock: cannot set parent-death signal: {error}");
+        flamewm_api::diag_eprintln!("flamewm-lock: cannot set parent-death signal: {error}");
         return ExitCode::FAILURE;
     }
     if orphaned_before_lock(rustix::process::getppid()) {
-        eprintln!("flamewm-lock: parent is gone; not locking");
+        flamewm_api::diag_eprintln!("flamewm-lock: parent is gone; not locking");
         return ExitCode::FAILURE;
     }
     // Ignore before any lock work so a stray SIGTERM/SIGINT/SIGHUP never unlocks.
     signals::ignore_unlock_signals();
     let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
-        eprintln!("flamewm-lock: XDG_RUNTIME_DIR is not set; refusing to lock");
+        flamewm_api::diag_eprintln!("flamewm-lock: XDG_RUNTIME_DIR is not set; refusing to lock");
         return ExitCode::FAILURE;
     };
     let pid_path = PathBuf::from(runtime_dir).join("flamewm-lock.pid");
@@ -98,11 +102,13 @@ fn main() -> ExitCode {
         // Never success: the X11 supervisor reads exit 0 as "unlocked" and clears the lock flag, so a
         // locker that did not take the lock must fail and be respawned instead.
         Ok(Acquire::AlreadyRunning) => {
-            eprintln!("flamewm-lock: another lock screen already holds the instance lock");
+            flamewm_api::diag_eprintln!(
+                "flamewm-lock: another lock screen already holds the instance lock"
+            );
             return ExitCode::FAILURE;
         }
         Err(error) => {
-            eprintln!("flamewm-lock: cannot take single-instance lock: {error}");
+            flamewm_api::diag_eprintln!("flamewm-lock: cannot take single-instance lock: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -112,14 +118,14 @@ fn main() -> ExitCode {
     // could be left with no way to authenticate. The dedicated exit code tells the supervisor nothing
     // was locked, so it ends instead of respawning; every other failure exits 1 and is respawned.
     if !pam::service_configured() {
-        eprintln!(
+        flamewm_api::diag_eprintln!(
             "flamewm-lock: PAM service `{}` is missing, or lacks auth/account rules or an include, in /etc/pam.d or /usr/lib/pam.d; refusing to lock",
             pam::SERVICE
         );
         return ExitCode::from(flamewm_session_core::LOCK_REFUSED_EXIT_CODE);
     }
     let Some(username) = session::username() else {
-        eprintln!("flamewm-lock: cannot determine the session user; not locking");
+        flamewm_api::diag_eprintln!("flamewm-lock: cannot determine the session user; not locking");
         return ExitCode::FAILURE;
     };
     // X11 takes the keyboard grab before loading settings: the settings D-Bus call can take
@@ -138,7 +144,9 @@ fn present_wayland_session(username: &str) -> ExitCode {
     #[cfg(not(feature = "wayland"))]
     {
         let _ = username;
-        eprintln!("flamewm-lock: a Wayland session needs the `wayland` feature; not locking");
+        flamewm_api::diag_eprintln!(
+            "flamewm-lock: a Wayland session needs the `wayland` feature; not locking"
+        );
         ExitCode::FAILURE
     }
 }
@@ -150,7 +158,7 @@ fn present_x11(username: &str) -> ExitCode {
     let session = match Session::open_grabbed() {
         Ok(session) => session,
         Err(error) => {
-            eprintln!("flamewm-lock: {error}");
+            flamewm_api::diag_eprintln!("flamewm-lock: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -162,7 +170,7 @@ fn present_x11(username: &str) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("flamewm-lock: {error}");
+            flamewm_api::diag_eprintln!("flamewm-lock: {error}");
             ExitCode::FAILURE
         }
     }
@@ -170,7 +178,9 @@ fn present_x11(username: &str) -> ExitCode {
 
 #[cfg(not(feature = "x11"))]
 fn present_x11(_username: &str) -> ExitCode {
-    eprintln!("flamewm-lock: an X11 session needs the `x11` feature; not locking");
+    flamewm_api::diag_eprintln!(
+        "flamewm-lock: an X11 session needs the `x11` feature; not locking"
+    );
     ExitCode::FAILURE
 }
 
@@ -282,7 +292,7 @@ fn present_wayland(username: &str) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("flamewm-lock: {error}");
+            flamewm_api::diag_eprintln!("flamewm-lock: {error}");
             ExitCode::FAILURE
         }
     }

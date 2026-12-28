@@ -409,3 +409,24 @@ fn removed_output_rehomes_floating_snapped_and_maximized_clients() {
         inside
     );
 }
+
+#[test]
+fn removed_output_resnaps_snapped_client_to_the_target_quarter() {
+    let global = Rect::new(0, 0, 1920, 1040);
+    let surviving = vec![output(
+        "A",
+        Rect::new(0, 0, 1920, 1080),
+        Rect::new(0, 0, 1920, 1040),
+        true,
+    )];
+    // A quarter-snapped window from a removed output keeps no stale size: it takes the surviving
+    // output's bottom-right quarter, as a fresh snap would. Clamping kept 500x400 at (1420, 300).
+    let quarter = rehome_outer(
+        PlacementMode::Snapped(crate::frame::model::SnapTarget::BottomRight),
+        Rect::new(2000, 300, 500, 400),
+        &surviving,
+        global,
+        0,
+    );
+    assert_eq!(quarter, Rect::new(960, 520, 960, 520));
+}

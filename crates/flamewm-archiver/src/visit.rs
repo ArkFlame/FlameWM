@@ -287,10 +287,14 @@ pub(crate) fn zip_entry<R: Read>(
     file: &zip::read::ZipFile<'_, R>,
     encrypted: bool,
 ) -> Result<Entry> {
-    let kind = if file.is_dir() {
+    // zip's `is_dir` looks only at a trailing `/` or `\`. An entry whose unix mode says directory
+    // but whose name has no slash is still a directory: read as a file, its children could not be
+    // written under it and the extraction would abort.
+    let file_type = file.unix_mode().map(|mode| mode & 0o170_000);
+    let kind = if file.is_dir() || file_type == Some(0o040_000) {
         Kind::Dir
     } else {
-        match file.unix_mode().map(|mode| mode & 0o170_000) {
+        match file_type {
             Some(0o120_000) => Kind::Symlink,
             // FIFO, character device, block device, socket: same as the tar path's `Other`.
             Some(0o010_000 | 0o020_000 | 0o060_000 | 0o140_000) => Kind::Other,

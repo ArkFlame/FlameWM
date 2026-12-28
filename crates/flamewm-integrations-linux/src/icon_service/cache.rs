@@ -19,6 +19,9 @@ pub(super) const RESULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) struct Queue {
     pub(super) high: VecDeque<Queued>,
     pub(super) low: VecDeque<Queued>,
+    /// Low jobs pushed out of a full queue. Each still owes its requesters one
+    /// result; workers deliver it (`QueueDisplaced`, or a raster cached since).
+    pub(super) displaced: VecDeque<Arc<IconKey>>,
     pub(super) pending: HashSet<Arc<IconKey>>,
     pub(super) capacity: usize,
     pub(super) stopped: bool,
@@ -46,7 +49,9 @@ impl Queue {
             match job.priority {
                 IconPriority::High => {
                     if let Some(replaced) = self.low.pop_front() {
-                        self.pending.remove(&replaced.key);
+                        // The key stays pending until its answer is delivered, so a
+                        // later request for it coalesces onto that answer.
+                        self.displaced.push_back(replaced.key);
                     } else {
                         return Err(IconSubmitError::HighQueueFull(job));
                     }
@@ -193,6 +198,7 @@ mod tests {
         let mut queue = Queue {
             high: VecDeque::new(),
             low: VecDeque::new(),
+            displaced: VecDeque::new(),
             pending: HashSet::new(),
             capacity: 1,
             stopped: false,
@@ -209,6 +215,15 @@ mod tests {
             priority: IconPriority::High,
         };
         assert_eq!(queue.submit(high), Ok(IconSubmit::Enqueued));
+        assert_eq!(
+            queue.displaced.iter().map(|key| (**key).clone()).collect::<Vec<_>>(),
+            vec![key("first")],
+            "the displaced Low job is owed a result"
+        );
+        assert!(
+            queue.pending.contains(&key("first")),
+            "the displaced key stays pending until its result is delivered"
+        );
         let required = IconJob {
             key: key("required"),
             priority: IconPriority::High,

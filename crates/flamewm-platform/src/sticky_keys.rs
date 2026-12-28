@@ -157,6 +157,22 @@ mod tests {
     }
 
     #[test]
+    fn clear_drops_armed_and_locked_latches_but_keeps_the_feature_on() {
+        let mut sticky = StickyKeys::new(true);
+        sticky.on_key(ctrl());
+        sticky.on_key(ctrl());
+        sticky.on_key(press(Key::Modifier(Modifier::Shift)));
+        assert_eq!(sticky.latched(), CTRL | SHIFT);
+
+        sticky.clear();
+        assert_eq!(sticky.latched(), 0, "both latches are gone");
+        assert_eq!(sticky.on_key(other()).mods, 0, "the next key is plain");
+
+        sticky.on_key(ctrl());
+        assert_eq!(sticky.latched(), CTRL, "the feature still latches after clear");
+    }
+
+    #[test]
     fn default_is_disabled_and_idle() {
         let sticky = StickyKeys::default();
         assert_eq!(sticky.latched(), 0);

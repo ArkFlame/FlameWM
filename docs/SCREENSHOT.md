@@ -14,9 +14,11 @@ locked pure-Rust PNG encoder (`png 0.18.1`).
 | Active window | EWMH `_NET_ACTIVE_WINDOW` + frame parent | visible pixels only |
 | Window under cursor | `QueryPointer` + frame parent | visible pixels only |
 | Drag-region selection | frozen X11 pixmap, XOR outline, Esc cancel, arrow keys nudge (Shift = 10 px), Enter confirm | no resizing handles |
+| Native Wayland selection | one fullscreen overlay per output; with `wp_viewporter` the overlay is drawn at device pixels, so fractional scales (125%) stay sharp | without a viewporter the overlay is logical-size and the compositor scales it |
 | Remembered region | `--last-region` stores the last confirmed rectangle with its layout | reused only on an unchanged layout; otherwise pre-filled |
 | Capture delay | bounded, on-demand | 0–30 sec |
 | Cursor in image | XFixes cursor image blending | optional `--cursor` |
+| Save or recording failure | stderr line plus a desktop notification (`Screenshot failed` / `Recording failed`, 6 s) with the error text | the notification needs a session bus and a daemon; without them only stderr |
 | PNG export | native Rust PNG encoder | no JPEG/WebP export |
 | Save directory | XDG Pictures/Screenshots; unique filename | creates files with mode 0600 |
 | Image clipboard | `CLIPBOARD` `image/png`, `TARGETS`, `INCR` | no KDE clipboard history |

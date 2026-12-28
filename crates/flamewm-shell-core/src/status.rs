@@ -6,7 +6,9 @@ pub use flamewm_ui_core::range::RangeSpec;
 pub use flamewm_ui_core::scroll::ScrollStore;
 pub use flamewm_ui_core::virtual_list::VirtualListModel;
 
-use flamewm_api::system::{NetworkKind, PlaybackState, ServiceAvailability, SystemSnapshot};
+use flamewm_api::system::{
+    AudioEndpointKind, NetworkKind, PlaybackState, ServiceAvailability, SystemSnapshot,
+};
 use flamewm_ui_core::IconRole;
 
 use crate::{AudioView, MediaView, NetworkView, StatusViews};
@@ -23,6 +25,11 @@ impl StatusViews {
         // A missing backend has no mute state: its fallback snapshot must not read as muted.
         let audio_visible = system.audio.availability != ServiceAvailability::Unavailable;
         let audio_muted = audio_visible && system.audio.muted;
+        let input_muted = audio_visible
+            && system
+                .audio
+                .default_endpoint(AudioEndpointKind::Source)
+                .is_some_and(|endpoint| endpoint.muted);
         let media_visible = system.media.availability != ServiceAvailability::Unavailable;
         let text = |visible: bool, value: &String| {
             if visible {
@@ -78,6 +85,7 @@ impl StatusViews {
                 label: text(audio_visible, &system.audio.sink_name),
                 volume_percent: system.audio.volume_percent.min(100),
                 muted: audio_muted,
+                input_muted,
             },
             media: MediaView {
                 visible: media_visible,

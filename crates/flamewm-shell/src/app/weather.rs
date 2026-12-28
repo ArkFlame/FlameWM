@@ -3,8 +3,18 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-/// Delay before a refused weather feed is attempted again.
-const FEED_RETRY_DELAY: Duration = Duration::from_millis(500);
+/// Delays before a refused weather feed is attempted again, in order. The last one repeats, so a
+/// popup host that stays stalled costs one wake every two seconds rather than two a second.
+const FEED_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+/// Delay before the attempt that follows `refusals` consecutive refusals.
+fn feed_retry_delay(refusals: u8) -> Duration {
+    FEED_RETRY_DELAYS[usize::from(refusals).min(FEED_RETRY_DELAYS.len() - 1)]
+}
 
 /// Delays after a failed tray projection, in order. Once they are spent the tray waits for the
 /// next weather change instead of re-projecting on a timer.
@@ -117,8 +127,9 @@ impl ShellLoop {
         self.weather.set_tray_visible(shown, now);
         // Offline holds periodic and retry fetches; the network-up edge fetches once. Read from
         // the borrowed snapshot, so this costs no clone.
-        let online = self.shell.snapshot().system.network.availability
-            != flamewm_api::system::ServiceAvailability::Unavailable;
+        let online = flamewm_shell::weather_host::network_may_fetch(
+            self.shell.snapshot().system.network.availability,
+        );
         self.weather.set_online(online, now);
         // Clone the wake writer only when a fetch actually starts: an idle tick with no
         // due fetch previously paid an Arc clone for a waker it never used.
@@ -220,19 +231,24 @@ impl ShellLoop {
             Ok(()) => {
                 self.weather_feed_pending = false;
                 self.weather_feed_retry_at = None;
+                self.weather_feed_refusals = 0;
             }
             Err(flamewm_shell::quick_controls::SupervisorError::WouldBlock) => {
-                // The first refusal and every refused retry re-arm the one-shot deadline.
-                // Sampled here rather than threaded from the tick: the delay is measured from
-                // the refusal that follows this push attempt, not from the tick entry.
+                // The first refusal and every refused retry re-arm the one-shot deadline, spaced
+                // by the number of refusals so far. Sampled here rather than threaded from the
+                // tick: the delay is measured from the refusal that follows this push attempt,
+                // not from the tick entry.
                 self.weather_feed_pending = true;
-                self.weather_feed_retry_at = Some(Instant::now() + FEED_RETRY_DELAY);
+                self.weather_feed_retry_at =
+                    Some(Instant::now() + feed_retry_delay(self.weather_feed_refusals));
+                self.weather_feed_refusals = self.weather_feed_refusals.saturating_add(1);
             }
             Err(error) => {
-                // A non-transient failure must not keep the 500 ms retry armed: clear the flag
+                // A non-transient failure must not keep the retry armed: clear the flag
                 // so the loop stops waking for a feed that cannot be sent.
                 self.weather_feed_pending = false;
                 self.weather_feed_retry_at = None;
+                self.weather_feed_refusals = 0;
                 crate::log_limit::emit(
                     "weather feed not sent",
                     format_args!("flamewm-shell: weather feed not sent (nonfatal): {error}"),
@@ -261,6 +277,15 @@ mod tests {
         assert_eq!(tray_retry_delay(2), Some(Duration::from_secs(8)));
         assert_eq!(tray_retry_delay(3), None);
         assert_eq!(tray_retry_delay(u8::MAX), None);
+    }
+
+    #[test]
+    fn feed_retry_backs_off_then_stays_at_the_cap() {
+        assert_eq!(feed_retry_delay(0), Duration::from_millis(500));
+        assert_eq!(feed_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(feed_retry_delay(2), Duration::from_secs(2));
+        assert_eq!(feed_retry_delay(3), Duration::from_secs(2));
+        assert_eq!(feed_retry_delay(u8::MAX), Duration::from_secs(2));
     }
 
     #[test]

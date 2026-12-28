@@ -104,6 +104,15 @@ pub(super) fn is_bare_state(state: u16) -> bool {
     state & !(MOD_LOCK | MOD_NUM_LOCK) == 0
 }
 
+/// Whether a tap outcome may toggle Start. The Start menu never opens over the session lock, so
+/// the lock is read only for a real toggle: an idle outcome costs no root property round trip.
+pub(super) fn toggle_admitted(
+    outcome: SuperTapOutcome,
+    read_locked: impl FnOnce() -> bool,
+) -> bool {
+    outcome == SuperTapOutcome::Toggle && !read_locked()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +154,18 @@ mod tests {
         assert_eq!(tap.raw_press(false, SUPER, 10), SuperTapOutcome::Idle);
         tap.release_super(SUPER, 20);
         assert_eq!(tap.commit(), SuperTapOutcome::Idle);
+    }
+
+    #[test]
+    fn start_toggle_is_refused_over_the_lock_and_idle_never_reads_it() {
+        let mut reads = 0;
+        assert!(!toggle_admitted(SuperTapOutcome::Idle, || {
+            reads += 1;
+            false
+        }));
+        assert_eq!(reads, 0, "an idle outcome must not read the lock");
+        assert!(!toggle_admitted(SuperTapOutcome::Toggle, || true));
+        assert!(toggle_admitted(SuperTapOutcome::Toggle, || false));
     }
 
     #[test]

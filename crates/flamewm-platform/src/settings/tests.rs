@@ -1393,6 +1393,22 @@ fn start_menu_layout_settings_are_off_and_round_trip() {
 }
 
 #[test]
+fn start_confirm_session_actions_defaults_on_and_round_trips_off() {
+    let defaults = ProductSettings::default();
+    assert!(defaults.start_confirm_session_actions);
+    let serialized = ConfigStore::serialize(&defaults);
+    assert!(
+        !serialized.contains("start.confirmSessionActions"),
+        "the on default must not be written"
+    );
+    let parsed = load("revision=2\nstart.confirmSessionActions=false\n")
+        .expect("valid session confirm setting");
+    assert!(!parsed.start_confirm_session_actions);
+    let text = assert_round_trip(&parsed);
+    assert!(text.contains("start.confirmSessionActions=false\n"));
+}
+
+#[test]
 fn shared_wallpaper_toggle_round_trips_and_reads_legacy_spelling() {
     let enabled = load("revision=2\nshareWallpaper=true\n").expect("canonical setting");
     assert!(enabled.share_wallpaper);
@@ -1691,6 +1707,15 @@ fn notification_indicator_defaults_to_relevant_and_preserves_explicit_always_sho
         .expect("valid notification visibility setting");
     assert!(!settings.taskbar_notifications_only_when_relevant);
     assert!(assert_round_trip(&settings).contains("taskbarNotificationsOnlyWhenRelevant=false\n"));
+}
+
+#[test]
+fn automatic_dnd_is_a_registered_setting_that_round_trips() {
+    assert!(ProductSettings::default().notification_auto_dnd);
+    let settings =
+        load("revision=2\nnotificationAutoDnd=false\n").expect("valid automatic DnD setting");
+    assert!(!settings.notification_auto_dnd);
+    assert!(assert_round_trip(&settings).contains("notificationAutoDnd=false\n"));
 }
 
 #[test]

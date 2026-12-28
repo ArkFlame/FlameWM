@@ -12,11 +12,12 @@
 //!   (via [`set_inhibited`]).
 //!
 //! The DRM idle timer also drives `lockTimeoutMinutes` auto-lock (`lock_session_now`, once per idle
-//! episode). Auto-lock ignores idle inhibitors, so a client cannot hold the session unlocked.
+//! episode). Auto-lock ignores `zwp_idle_inhibit` surfaces, so a client cannot hold the session
+//! unlocked that way. Session-bus inhibitions hold it back, as on X11 (see `dbus_inhibit`).
 //!
 //! The `State` field and the registration lines are in `docs/fusion/hunks/idle-notify.md`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use smithay::reexports::calloop::LoopHandle;
@@ -25,7 +26,7 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 
-use flamewm_wm_wayland::output_power::{IdleStep, idle_step, lock_due, next_idle_delay};
+use flamewm_wm_wayland::output_power::{IdleStep, idle_step, lock_due, release_delay};
 
 use crate::state::State;
 
@@ -112,41 +113,123 @@ fn display_off_after(state: &State) -> Option<Duration> {
 }
 
 /// Delay to the next idle action. Display-off is pending only while no inhibitor is alive and some
-/// output is still on. Auto-lock is pending until it has taken hold, and ignores inhibitors on
-/// purpose: a client holding an idle inhibitor must not keep the session unlocked.
+/// output is still on. Auto-lock is pending until it has taken hold. A Wayland idle inhibitor
+/// (`zwp_idle_inhibit`) does not hold it back, on purpose: a client holding one must not keep the
+/// session unlocked. A session-bus inhibition does hold it back, as on X11; its release re-arms the
+/// timer (see `dbus_inhibit`).
 fn pending_idle_delay(state: &State) -> Option<Duration> {
     let off_after = display_off_after(state).filter(|_| {
         !state.output_power.idle_inhibited() && state.output_power.has_idle_candidates()
     });
+    let bus_inhibited = flamewm_inhibit::is_inhibited();
     // A lock check owns its own deadline. The idle deadline is already past until the check runs,
-    // so counting it here would fire the timer again at once.
-    let check = state
-        .idle_lock_retry_at
-        .map(|at| at.saturating_duration_since(Instant::now()));
-    let lock_after = if state.idle_lock_latched || check.is_some() {
+    // so counting it here would fire the timer again at once. While a bus inhibition holds the lock
+    // back, the check is not pending either: it would fire, do nothing, and fire again.
+    let check = if bus_inhibited {
+        None
+    } else {
+        state
+            .idle_lock_retry_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    };
+    let lock_after = if bus_inhibited || state.idle_lock_latched || check.is_some() {
         None
     } else {
         state.idle_lock_after
     };
-    retry_floor(
-        [
-            next_idle_delay(state.idle_last_input.elapsed(), off_after, lock_after),
-            check,
-        ]
-        .into_iter()
-        .flatten()
-        .min(),
-    )
+    let idle_for = state.idle_last_input.elapsed();
+    let off = off_after
+        .map(|after| off_retry_delay(idle_for, after, off_attempts(state.idle_last_input)));
+    let lock = lock_after.map(|after| release_delay(idle_for, after));
+    // Idle dim is pending until it has taken hold. The same inhibitors that hold back display-off hold it back.
+    let dim = state
+        .idle_dim_after
+        .filter(|_| {
+            !state.output_brightness.idle_dimmed()
+                && !state.output_power.idle_inhibited()
+                && !bus_inhibited
+        })
+        .map(|after| release_delay(idle_for, after));
+    retry_floor([off, lock, dim, check].into_iter().flatten().min())
 }
 
-/// Delay a due idle timer is re-armed with. A display-off commit that fails puts the output
-/// back to on, and the re-arm then finds its deadline already past. Without a floor that timer
-/// fires at zero delay, so the commit is retried as fast as the loop can run (100% CPU and a
-/// `failed` event per pass). A one-second retry bounds the cost instead.
+/// Dims the outputs once input has been idle for the dim period, unless an inhibitor holds it back.
+/// The inhibitor check reads liveness, as display-off does, so a dead inhibitor cannot block the dim.
+fn dim_when_idle(state: &mut State) {
+    let Some(after) = state.idle_dim_after else {
+        return;
+    };
+    if state.output_brightness.idle_dimmed() {
+        return;
+    }
+    let inhibited = state.sync_idle_inhibition_liveness() || flamewm_inhibit::is_inhibited();
+    if !inhibited && state.idle_last_input.elapsed() >= after {
+        state.set_idle_dim(true);
+    }
+}
+
+/// Shortest wait before a due idle timer is re-armed. A display-off commit that fails puts the
+/// output back to on, and the re-arm then finds its deadline already past. Without a floor that
+/// timer fires at zero delay, so the commit is retried as fast as the loop can run (100% CPU and a
+/// `failed` event per pass). The first retry waits this long; later ones back off, see
+/// [`retry_backoff`].
 const IDLE_RETRY_FLOOR: Duration = Duration::from_secs(1);
 
-/// Raises a due (zero) delay to [`IDLE_RETRY_FLOOR`]. A pending delay and `None` pass unchanged, so a
-/// short but real deadline still fires on time.
+/// Longest wait between retries of a display-off commit that keeps failing: one wake a minute on an
+/// idle laptop, instead of one a second.
+const IDLE_RETRY_CEILING: Duration = Duration::from_secs(60);
+
+thread_local! {
+    /// Display-off attempts this idle episode, keyed by the last input that began it. Input starts
+    /// a new key, so each idle episode counts from zero without a reset hook.
+    static OFF_ATTEMPTS: Cell<Option<(Instant, u32)>> = const { Cell::new(None) };
+}
+
+/// Records one display-off attempt in the idle episode that began at `episode`.
+fn record_off_attempt(episode: Instant) {
+    OFF_ATTEMPTS.with(|cell| {
+        let attempts = match cell.get() {
+            Some((at, count)) if at == episode => count.saturating_add(1),
+            _ => 1,
+        };
+        cell.set(Some((episode, attempts)));
+    });
+}
+
+/// Display-off attempts already made in the idle episode that began at `episode`; zero if none.
+#[must_use]
+fn off_attempts(episode: Instant) -> u32 {
+    OFF_ATTEMPTS.with(|cell| match cell.get() {
+        Some((at, count)) if at == episode => count,
+        _ => 0,
+    })
+}
+
+/// Wait before the next try of a display-off that has failed `attempts` times: one
+/// [`IDLE_RETRY_FLOOR`], doubling with each failure, capped at [`IDLE_RETRY_CEILING`]. Pure.
+#[must_use]
+fn retry_backoff(attempts: u32) -> Duration {
+    let doublings = attempts.saturating_sub(1).min(6);
+    IDLE_RETRY_FLOOR
+        .saturating_mul(1_u32 << doublings)
+        .min(IDLE_RETRY_CEILING)
+}
+
+/// Delay until the display-off is next attempted. Before the deadline, the time left. Once due, the
+/// attempt waits per [`retry_backoff`] for the failures already made this episode. With none, that
+/// is one floor, so a release past the deadline still turns the outputs off promptly. Pure.
+#[must_use]
+fn off_retry_delay(idle_for: Duration, after: Duration, attempts: u32) -> Duration {
+    let left = release_delay(idle_for, after);
+    if left.is_zero() {
+        retry_backoff(attempts)
+    } else {
+        left
+    }
+}
+
+/// Raises a due (zero) lock or check delay to [`IDLE_RETRY_FLOOR`]. A pending delay and `None` pass
+/// unchanged, so a short but real deadline still fires on time.
 fn retry_floor(delay: Option<Duration>) -> Option<Duration> {
     delay.map(|delay| {
         if delay.is_zero() {
@@ -160,6 +243,10 @@ fn retry_floor(delay: Option<Duration>) -> Option<Duration> {
 /// Locks the session once per idle episode, as X11 does. The episode is done only when the session
 /// is locked; a launch that did not take hold is checked again after [`LOCK_RETRY`].
 fn lock_when_idle(state: &mut State) {
+    // Held back by a session-bus inhibition (a video, a call), as on X11. The release re-arms the timer.
+    if flamewm_inhibit::is_inhibited() {
+        return;
+    }
     if state
         .idle_lock_retry_at
         .is_some_and(|at| Instant::now() < at)
@@ -207,6 +294,7 @@ pub(crate) fn arm(state: &mut State) {
 /// inhibitor release edge to re-arm it.
 pub fn fire_idle_timer(state: &mut State) -> TimeoutAction {
     lock_when_idle(state);
+    dim_when_idle(state);
     if let Some(after) = display_off_after(state) {
         // Liveness, not the cached level: a dead inhibitor leaves the level stale until the next publish,
         // and a stale `inhibited` would drop this timer with nothing left to re-arm it.
@@ -214,6 +302,7 @@ pub fn fire_idle_timer(state: &mut State) -> TimeoutAction {
         if let IdleStep::Off = idle_step(state.idle_last_input.elapsed(), after, inhibited) {
             let off = state.output_power.idle_timeout();
             if !off.is_empty() {
+                record_off_attempt(state.idle_last_input);
                 state.output_power.enqueue(off);
                 state.request_redraw();
             }
@@ -235,23 +324,69 @@ pub fn reschedule_idle_timer(state: &mut State) {
     arm(state);
 }
 
-/// Called after the inhibitor set is published. Both edges change which deadlines are pending.
+/// Called after the inhibitor set is published. Both edges change which deadlines are pending. An
+/// inhibitor that starts ends a dim already on: a video or call can begin with no input to restore it.
 pub fn on_inhibit_changed(state: &mut State, was: bool, now: bool) {
     if was != now {
+        if now {
+            state.set_idle_dim(false);
+        }
         reschedule_idle_timer(state);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use super::{IDLE_RETRY_FLOOR, client_gone, retry_floor};
+    use super::{
+        IDLE_RETRY_CEILING, IDLE_RETRY_FLOOR, client_gone, off_attempts, off_retry_delay,
+        record_off_attempt, retry_backoff, retry_floor,
+    };
 
     #[test]
     fn client_gone_without_an_installed_wake_is_a_no_op() {
         // Clients can disconnect before `init` runs in a unit test thread; the wake must not panic.
         client_gone();
+    }
+
+    #[test]
+    fn a_failing_display_off_backs_off_to_the_ceiling() {
+        let steps: Vec<u64> = (0..=8).map(|n| retry_backoff(n).as_secs()).collect();
+        assert_eq!(steps, [1, 1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(retry_backoff(u32::MAX), IDLE_RETRY_CEILING);
+    }
+
+    #[test]
+    fn a_due_display_off_waits_for_its_deadline_then_backs_off_per_failure() {
+        let after = Duration::from_secs(600);
+        // Before the deadline: the time left, whatever the failures.
+        assert_eq!(
+            off_retry_delay(Duration::from_secs(500), after, 0),
+            Duration::from_secs(100)
+        );
+        // Due and never tried: one floor, as a release past the deadline always had.
+        assert_eq!(off_retry_delay(after, after, 0), IDLE_RETRY_FLOOR);
+        // Due after failures: the wait follows the failure count, not how long it is overdue.
+        assert_eq!(
+            off_retry_delay(after + Duration::from_secs(90), after, 3),
+            Duration::from_secs(4)
+        );
+    }
+
+    #[test]
+    fn off_attempts_count_within_one_idle_episode_only() {
+        let episode = Instant::now();
+        assert_eq!(off_attempts(episode), 0);
+        record_off_attempt(episode);
+        record_off_attempt(episode);
+        assert_eq!(off_attempts(episode), 2);
+        // Input starts a new episode: it counts from zero and the old count is gone.
+        let next = episode + Duration::from_millis(1);
+        assert_eq!(off_attempts(next), 0);
+        record_off_attempt(next);
+        assert_eq!(off_attempts(next), 1);
+        assert_eq!(off_attempts(episode), 0);
     }
 
     #[test]

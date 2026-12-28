@@ -76,6 +76,7 @@ impl SurfaceController {
             display,
             root,
             &mut self.press_selection,
+            &mut self.focus_handoffs,
             id,
             &mut instance.app,
         );
@@ -280,7 +281,7 @@ impl SurfaceController {
         unsafe { grab_popup_presses(display, root, &mut self.press_selection, id) };
         instance.app.pointer_grabbed = true;
         unsafe {
-            popup_take_focus(display, &mut instance.app);
+            self.focus_handoffs.take(display, id, instance.app.window);
             XFlush(display);
         }
         Ok(())
@@ -295,9 +296,11 @@ impl SurfaceController {
             .ok_or_else(|| format!("unknown surface {}", id.0))?;
         unsafe {
             release_popup_presses(display, root, &mut self.press_selection, id);
-            popup_restore_focus(display, &mut instance.app);
+            self.focus_handoffs.release(display, id);
         }
         instance.app.pointer_grabbed = false;
+        // The release above also gives focus back, so the press path must not take it again.
+        instance.app.keyboard_focus_held = false;
         unsafe { XFlush(display) };
         Ok(())
     }
@@ -305,6 +308,7 @@ impl SurfaceController {
     /// Gives an override-redirect popup X input focus without a pointer grab, for a prompt that
     /// takes typed input and must not grab the pointer. The WM never focuses override-redirect
     /// windows, so the grab path's focus handoff is the only one. Undone by `release_keyboard_focus`.
+    /// A primary press on the surface takes focus back (see `X11App::keyboard_focus_held`).
     pub fn take_keyboard_focus(&mut self, id: SurfaceId) -> Result<(), String> {
         let display = self.display;
         let instance = self
@@ -312,9 +316,10 @@ impl SurfaceController {
             .get_mut(&id)
             .ok_or_else(|| format!("unknown surface {}", id.0))?;
         unsafe {
-            popup_take_focus(display, &mut instance.app);
+            self.focus_handoffs.take(display, id, instance.app.window);
             XFlush(display);
         }
+        instance.app.keyboard_focus_held = true;
         Ok(())
     }
 
@@ -326,9 +331,10 @@ impl SurfaceController {
             .surfaces
             .get_mut(&id)
             .ok_or_else(|| format!("unknown surface {}", id.0))?;
+        instance.app.keyboard_focus_held = false;
         if !instance.app.pointer_grabbed {
             unsafe {
-                popup_restore_focus(display, &mut instance.app);
+                self.focus_handoffs.release(display, id);
                 XFlush(display);
             }
         }

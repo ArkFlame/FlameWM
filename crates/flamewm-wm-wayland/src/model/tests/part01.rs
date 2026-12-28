@@ -141,6 +141,48 @@ fn workspaces_hide_other_windows_and_respect_grid_bounds() {
     assert_eq!(model.workspace_step(D::Right, true), Some(0));
 }
 
+// OBSERVABLE: by default the switcher lists the current workspace only; the setting lists all.
+// MUTATION: a filter that ignores `all_workspaces`, or keeps the other workspace by default, fails.
+#[test]
+fn switcher_scope_lists_only_the_current_workspace_by_default() {
+    let mut model = model_with(&[1, 2]);
+    model.add(9, Rect::new(0, 0, 200, 200), 1);
+    assert_eq!(model.switcher_order_in_scope(false), vec![2, 1]);
+    assert_eq!(model.switcher_order_in_scope(true), vec![9, 2, 1]);
+}
+
+// OBSERVABLE: a minimised window on the current workspace stays in the default list.
+#[test]
+fn switcher_scope_keeps_minimised_windows_of_the_current_workspace() {
+    let mut model = model_with(&[1, 2]);
+    model.minimize(2);
+    assert_eq!(model.switcher_order_in_scope(false), vec![2, 1]);
+}
+
+// OBSERVABLE: an empty workspace gives an empty default list (no switcher opens), and the setting
+// still lists the windows that exist on other workspaces. Switching back restores the default.
+#[test]
+fn switcher_scope_is_empty_on_a_workspace_without_windows() {
+    let mut model = model_with(&[1]);
+    model.add(9, Rect::new(0, 0, 200, 200), 1);
+    assert!(model.switch_workspace(2));
+    assert!(model.switcher_order_in_scope(false).is_empty());
+    assert_eq!(model.switcher_order_in_scope(true), vec![9, 1]);
+    assert!(model.switch_workspace(1));
+    assert_eq!(model.switcher_order_in_scope(false), vec![9]);
+}
+
+// OBSERVABLE: the scoped list keeps recency (stacking, most recent first) across workspaces.
+#[test]
+fn switcher_scope_keeps_recency_order_across_workspaces() {
+    let mut model = model_with(&[1]);
+    model.add(9, Rect::new(0, 0, 200, 200), 1);
+    model.add(3, Rect::new(0, 0, 200, 200), 0);
+    model.raise(1);
+    assert_eq!(model.switcher_order_in_scope(true), vec![1, 3, 9]);
+    assert_eq!(model.switcher_order_in_scope(false), vec![1, 3]);
+}
+
 #[test]
 fn resize_edges_pick_sides_and_corners_in_the_grip_band() {
     let rect = Rect::new(100, 100, 300, 200);
