@@ -23,12 +23,15 @@ pub struct Stored {
     pub layout: Grid,
 }
 
-/// The state file for the given environment values, or `None` without a usable home directory.
+/// The state file for the given environment values, or `None` without a usable home directory. A
+/// relative or empty `HOME` is not a home directory: joining it would write the file under the
+/// working directory, where a later run from elsewhere never looks.
 #[must_use]
 pub fn path_from(state_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    let home = home.map(Path::new).filter(|path| path.is_absolute());
     let base = match state_home.map(Path::new).filter(|path| path.is_absolute()) {
         Some(base) => base.to_path_buf(),
-        None => Path::new(home?).join(".local/state"),
+        None => home?.join(".local/state"),
     };
     Some(base.join("flamewm").join(FILE_NAME))
 }
@@ -145,6 +148,11 @@ pub fn save(path: &Path, stored: Stored) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("{}: {error}", path.display()));
     }
+    // The rename lives in the directory: sync it too, or a crash can roll the directory back to the
+    // previous region. The new file is already in place, so a failed sync is not reported as a loss.
+    if let Ok(directory) = fs::File::open(dir) {
+        let _ = directory.sync_all();
+    }
     Ok(())
 }
 
@@ -236,6 +244,13 @@ mod tests {
             ))
         );
         assert_eq!(path_from(None, None), None);
+        assert_eq!(path_from(None, Some(OsStr::new(""))), None);
+        assert_eq!(path_from(None, Some(OsStr::new("home/u"))), None);
+        // A usable XDG_STATE_HOME does not need a home at all.
+        assert_eq!(
+            path_from(Some(OsStr::new("/state")), Some(OsStr::new(""))),
+            Some(PathBuf::from("/state/flamewm/screenshot-last-region"))
+        );
     }
 
     #[test]
@@ -249,6 +264,12 @@ mod tests {
         let region = stored(5, 6, 7, 8);
         save(&path, region).expect("save");
         assert_eq!(load(&path), Some(region));
+        // The temporary file is renamed away, so the directory holds only the region file.
+        let entries: Vec<std::ffi::OsString> = fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(FILE_NAME)]);
         let mode = fs::metadata(&path).expect("metadata").permissions();
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o077, 0);
         let _ = fs::remove_dir_all(&dir);

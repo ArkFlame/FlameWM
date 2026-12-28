@@ -491,13 +491,8 @@ impl Screencopy {
         let layout = self.layout();
         // A mode without a logical size (no xdg-output, fractional scale) cannot be placed on the
         // canvas, and an X11 root read would show hidden windows. Fail rather than guess its size.
-        if layout
-            .iter()
-            .any(|output| output.rect.w == 0 && output.px.0 > 0)
-        {
-            return Err(ScreencopyError::Failed(
-                "xdg-output required for fractional scale".into(),
-            ));
+        if lacks_logical_size(&layout) {
+            return Err(unplaced_output());
         }
         let Some(canvas) = outputs::canvas(&layout) else {
             return Ok(None);
@@ -959,6 +954,18 @@ fn no_output() -> ScreencopyError {
     ScreencopyError::Failed("no output holds the capture target".into())
 }
 
+/// True when an output has a mode but no logical size. Such an output has an empty rectangle in the
+/// layout, so the canvas and the hit tests skip it; a capture must refuse instead of dropping it.
+fn lacks_logical_size(layout: &[Output]) -> bool {
+    layout
+        .iter()
+        .any(|output| output.rect.w == 0 && output.px.0 > 0)
+}
+
+fn unplaced_output() -> ScreencopyError {
+    ScreencopyError::Failed("xdg-output required for fractional scale".into())
+}
+
 fn invalidated() -> ScreencopyError {
     ScreencopyError::Failed("screencopy session was invalidated by an earlier error".into())
 }
@@ -1046,6 +1053,11 @@ pub fn probe_region(region: Rect) -> Result<Option<Probe>, ScreencopyError> {
         return Ok(None);
     };
     let layout = session.layout();
+    // An output without a logical size would be left out of the recording with no error, and its
+    // part of the region would record as black. Refuse, as the desktop capture does.
+    if lacks_logical_size(&layout) {
+        return Err(unplaced_output());
+    }
     let indices: Vec<usize> = layout
         .iter()
         .enumerate()
@@ -1958,5 +1970,41 @@ mod tests {
         let refusal = ScreencopyError::Refused("compositor refused the capture".into());
         let text: String = refusal.into();
         assert_eq!(text, "compositor refused the capture");
+    }
+
+    #[test]
+    fn an_output_with_a_mode_but_no_logical_size_is_refused_not_skipped() {
+        let placed = Output {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            px: (1920, 1080),
+        };
+        // Fractional scale without xdg-output: the mode is known, the logical size is not.
+        let unplaced = Output {
+            rect: Rect {
+                x: 1920,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
+            px: (2560, 1440),
+        };
+        // Not advertised yet: no mode and no size, which the callers skip rather than refuse.
+        let pending = Output {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
+            px: (0, 0),
+        };
+        assert!(!lacks_logical_size(&[placed]));
+        assert!(!lacks_logical_size(&[placed, pending]));
+        assert!(lacks_logical_size(&[placed, unplaced]));
     }
 }
