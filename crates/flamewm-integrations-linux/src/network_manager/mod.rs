@@ -38,6 +38,9 @@ pub const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most unsaved access points one snapshot carries (saved and connected ones are always kept).
 const MAX_VISIBLE_ACCESS_POINTS: usize = 256;
+/// Longest Wi-Fi secret in bytes accepted for submission and typed in the prompt. A WPA-PSK
+/// passphrase is at most 63 octets, a 64-digit hex key 64, and an SAE password 255.
+pub const MAX_WIFI_SECRET_BYTES: usize = 256;
 const NAME_OWNER_CHANGED: &str = "NameOwnerChanged";
 const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";
@@ -58,7 +61,15 @@ const SECRET_AGENT_IDENTIFIER: &str = "com.arkflame.FlameWM";
 const REGISTER_WITH_CAPABILITIES: &str = "RegisterWithCapabilities";
 const GET_SECRETS: &str = "GetSecrets";
 const CANCEL_GET_SECRETS: &str = "CancelGetSecrets";
-const USER_CANCELED: &str = "org.freedesktop.NetworkManager.SecretAgent.Error.UserCanceled";
+// libnm names each NMSecretAgentError nick under the SecretAgent interface, with no "Error"
+// segment: "%s.%s" in src/libnm-core-impl/nm-errors.c, interface from nm-dbus-interface.h.
+const USER_CANCELED: &str = "org.freedesktop.NetworkManager.SecretAgent.UserCanceled";
+const NO_SECRETS: &str = "org.freedesktop.NetworkManager.SecretAgent.NoSecrets";
+// NMSecretAgentGetSecretsFlags bits (src/libnm-core-public/nm-dbus-interface.h). With none of
+// the interaction bits the request is a background one (no prompt): the agent answers NoSecrets.
+const GET_SECRETS_FLAG_ALLOW_INTERACTION: u32 = 0x1;
+const GET_SECRETS_FLAG_REQUEST_NEW: u32 = 0x2;
+const GET_SECRETS_FLAG_USER_REQUESTED: u32 = 0x4;
 const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 const UNKNOWN_INTERFACE: &str = "org.freedesktop.DBus.Error.UnknownInterface";
 const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";

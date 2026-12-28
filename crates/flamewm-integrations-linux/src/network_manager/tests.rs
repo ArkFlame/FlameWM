@@ -210,6 +210,68 @@ fn secret_agent_parser_marks_hintless_get_secrets_as_empty_key() {
     }
 }
 
+/// Parses a GetSecrets call carrying `flags` and returns `(may_interact, request_new)`.
+fn parsed_get_secrets_flags(flags: u32) -> (bool, bool) {
+    let mut items = valid_get_secrets_items();
+    items[4] = MessageItem::UInt32(flags);
+    let message = secret_agent_call_with(SECRET_AGENT_INTERFACE, GET_SECRETS, &items);
+    match parse_secret_agent_call(&message).expect("valid SecretAgent call") {
+        SecretAgentCall::GetSecrets {
+            may_interact,
+            request_new,
+            ..
+        } => (may_interact, request_new),
+        _ => panic!("GetSecrets must parse as GetSecrets"),
+    }
+}
+
+#[test]
+fn secret_agent_get_secrets_flags_gate_user_interaction() {
+    // Background requests carry no interaction bit: the agent must not prompt.
+    assert_eq!(parsed_get_secrets_flags(0), (false, false));
+    // REQUEST_NEW implies interaction (NMSecretAgentGetSecretsFlags docs).
+    assert_eq!(
+        parsed_get_secrets_flags(GET_SECRETS_FLAG_REQUEST_NEW),
+        (true, true)
+    );
+    assert_eq!(
+        parsed_get_secrets_flags(GET_SECRETS_FLAG_ALLOW_INTERACTION),
+        (true, false)
+    );
+    assert_eq!(
+        parsed_get_secrets_flags(GET_SECRETS_FLAG_USER_REQUESTED),
+        (true, false)
+    );
+    assert_eq!(
+        parsed_get_secrets_flags(
+            GET_SECRETS_FLAG_ALLOW_INTERACTION | GET_SECRETS_FLAG_REQUEST_NEW
+        ),
+        (true, true)
+    );
+}
+
+#[test]
+fn no_secrets_reply_names_the_no_secrets_error() {
+    // Pinned to the name libnm derives from NMSecretAgentError nick "NoSecrets".
+    assert_eq!(
+        NO_SECRETS,
+        "org.freedesktop.NetworkManager.SecretAgent.NoSecrets"
+    );
+    let mut call = Message::new_method_call(
+        NETWORK_MANAGER_SERVICE,
+        SECRET_AGENT_PATH,
+        SECRET_AGENT_INTERFACE,
+        GET_SECRETS,
+    )
+    .expect("valid SecretAgent call");
+    call.set_serial(1);
+    let mut reply = no_secrets_reply(call.method_return()).expect("NoSecrets reply");
+    match reply.as_result() {
+        Err(error) => assert_eq!(error.name(), Some(NO_SECRETS)),
+        Ok(_) => panic!("NoSecrets must be an error reply"),
+    }
+}
+
 #[test]
 fn device_signal_requests_ap_refresh_only_for_changed_ap_or_scan() {
     let cached = WifiDevice {

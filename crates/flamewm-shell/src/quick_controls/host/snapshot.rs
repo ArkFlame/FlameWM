@@ -1,4 +1,5 @@
 use super::*;
+use flamewm_integrations_linux::network_manager::MAX_WIFI_SECRET_BYTES;
 
 /// Ephemeral Wi-Fi password buffer. Debug prints only its length, and clearing or dropping it
 /// wipes the whole allocation like the polkit password field. The value never leaves the helper
@@ -32,6 +33,26 @@ impl NetworkSecret {
         kept.push_str(&self.0);
         self.clear();
         self.0 = kept;
+    }
+
+    /// Appends typed or pasted text while the total stays within `MAX_WIFI_SECRET_BYTES`. Only
+    /// whole characters are taken, so the buffer stays valid UTF-8. Returns whether anything was
+    /// appended.
+    pub fn push_within_limit(&mut self, text: &str) -> bool {
+        let room = MAX_WIFI_SECRET_BYTES.saturating_sub(self.0.len());
+        let mut end = 0;
+        for (index, ch) in text.char_indices() {
+            let next = index + ch.len_utf8();
+            if next > room {
+                break;
+            }
+            end = next;
+        }
+        if end == 0 {
+            return false;
+        }
+        self.push_str(&text[..end]);
+        true
     }
 
     pub fn clear(&mut self) {
@@ -332,5 +353,26 @@ mod tests {
         assert!(secret.is_empty());
         secret.pop();
         assert!(secret.is_empty());
+    }
+
+    #[test]
+    fn typed_secret_stops_at_the_byte_cap_on_whole_characters() {
+        let mut secret = NetworkSecret::default();
+        assert!(secret.push_within_limit(&"a".repeat(MAX_WIFI_SECRET_BYTES - 2)));
+        assert!(secret.push_within_limit("é"));
+        assert_eq!(secret.len(), MAX_WIFI_SECRET_BYTES);
+        assert!(!secret.push_within_limit("x"));
+        assert_eq!(secret.len(), MAX_WIFI_SECRET_BYTES);
+
+        let mut near_full = NetworkSecret::default();
+        assert!(near_full.push_within_limit(&"a".repeat(MAX_WIFI_SECRET_BYTES - 1)));
+        assert!(!near_full.push_within_limit("é"));
+        assert_eq!(near_full.len(), MAX_WIFI_SECRET_BYTES - 1);
+
+        let mut short = NetworkSecret::default();
+        assert!(short.push_within_limit("ab"));
+        assert!(short.push_within_limit("cdé"));
+        assert_eq!(short.as_str(), "abcdé");
+        assert!(!short.push_within_limit(""));
     }
 }

@@ -328,9 +328,10 @@ pub fn route_helper_event(
                     return submit_network_secret(snapshot, dispatcher);
                 }
             } else if snapshot.network_secret_focused {
-                snapshot.network_secret.push_str(text);
-                snapshot.network_secret_masked_len = snapshot.network_secret.chars().count();
-                snapshot.network_secret_error = false;
+                if snapshot.network_secret.push_within_limit(text) {
+                    snapshot.network_secret_masked_len = snapshot.network_secret.chars().count();
+                    snapshot.network_secret_error = false;
+                }
                 *reprojection = true;
             } else if snapshot.network_filter_focused {
                 snapshot.network_query.filter.push_str(text);
@@ -743,9 +744,11 @@ fn route_password_event(
                 " " if surfaces.password_focus == 1 => cancel = true,
                 " " if surfaces.password_focus == 2 => submit = true,
                 text if surfaces.password_focus == 0 && !text.chars().any(char::is_control) => {
-                    snapshot.network_secret.push_str(text);
-                    snapshot.network_secret_masked_len = snapshot.network_secret.chars().count();
-                    snapshot.network_secret_error = false;
+                    if snapshot.network_secret.push_within_limit(text) {
+                        snapshot.network_secret_masked_len =
+                            snapshot.network_secret.chars().count();
+                        snapshot.network_secret_error = false;
+                    }
                     *reprojection = true;
                 }
                 _ => {}

@@ -358,7 +358,9 @@ fn secret_agent_error(message: &Message, name: &str, text: &str) -> FlameResult<
     })
 }
 
-fn parse_get_secrets_args(items: &[MessageItem]) -> FlameResult<(String, String, Vec<String>)> {
+fn parse_get_secrets_args(
+    items: &[MessageItem],
+) -> FlameResult<(String, String, Vec<String>, u32)> {
     if items.len() != 5 || !matches!(items[0], MessageItem::Dict(_)) {
         return Err(FlameError::invalid(
             "NetworkManager SecretAgent GetSecrets arguments are invalid",
@@ -367,8 +369,8 @@ fn parse_get_secrets_args(items: &[MessageItem]) -> FlameResult<(String, String,
     let profile = item_object_path(&items[1], "NetworkManager SecretAgent connection path")?;
     let setting_name = item_string(&items[2], "NetworkManager SecretAgent setting name")?;
     let hints = item_strings(&items[3], "NetworkManager SecretAgent hints")?;
-    let _ = item_u32(&items[4], "NetworkManager SecretAgent flags")?;
-    Ok((profile, setting_name, hints))
+    let flags = item_u32(&items[4], "NetworkManager SecretAgent flags")?;
+    Ok((profile, setting_name, hints, flags))
 }
 
 fn parse_cancel_secrets_args(items: &[MessageItem]) -> FlameResult<(String, String)> {
@@ -416,7 +418,8 @@ pub(super) fn parse_secret_agent_call(message: &Message) -> FlameResult<SecretAg
     }
     match message.member().map(|value| value.to_string()).as_deref() {
         Some(GET_SECRETS) => {
-            let Ok((profile, setting_name, hints)) = parse_get_secrets_args(&message.get_items())
+            let Ok((profile, setting_name, hints, flags)) =
+                parse_get_secrets_args(&message.get_items())
             else {
                 return secret_agent_error(
                     message,
@@ -424,12 +427,19 @@ pub(super) fn parse_secret_agent_call(message: &Message) -> FlameResult<SecretAg
                     "NetworkManager SecretAgent GetSecrets arguments are invalid",
                 );
             };
+            // REQUEST_NEW implies interaction (NMSecretAgentGetSecretsFlags). USER_REQUESTED stays
+            // so a user-initiated request without ALLOW_INTERACTION still prompts.
+            let interactive = GET_SECRETS_FLAG_ALLOW_INTERACTION
+                | GET_SECRETS_FLAG_REQUEST_NEW
+                | GET_SECRETS_FLAG_USER_REQUESTED;
             // An empty key means NetworkManager sent no hints. The handler
             // resolves it only for a matching supported Wi-Fi profile.
             Ok(SecretAgentCall::GetSecrets {
                 profile,
                 setting_name,
                 secret_key: hints.into_iter().next().unwrap_or_default(),
+                may_interact: (flags & interactive) != 0,
+                request_new: (flags & GET_SECRETS_FLAG_REQUEST_NEW) != 0,
                 reply: (!message.get_no_reply()).then(|| message.method_return()),
             })
         }
@@ -1529,6 +1539,8 @@ impl NetworkManagerProvider {
                 profile,
                 setting_name,
                 secret_key,
+                may_interact,
+                request_new,
                 reply,
             } => {
                 // A secret is scoped to the exact saved profile and supported
@@ -1553,6 +1565,11 @@ impl NetworkManagerProvider {
                     &secret_key,
                 ) {
                     return self.send_user_canceled(reply);
+                }
+                // A background activation (autoconnect) must not open a prompt: NetworkManager
+                // forbids interaction, so answer NoSecrets and leave any open request alone.
+                if !may_interact {
+                    return self.send_no_secrets(reply);
                 }
                 // Preserve the retry reason when NetworkManager asks for the same
                 // credential again after a rejected attempt.
@@ -1579,7 +1596,7 @@ impl NetworkManagerProvider {
                         "NetworkManager secret request has no saved access point",
                     ));
                 };
-                let retry = previous_retry.as_ref() == Some(&access_point_path);
+                let retry = request_new || previous_retry.as_ref() == Some(&access_point_path);
                 let request = match self
                     .controller
                     .request_secret_from_agent_with_retry(access_point_path, retry)
@@ -1640,6 +1657,13 @@ impl NetworkManagerProvider {
     pub(super) fn send_user_canceled(&self, reply: Option<Message>) -> FlameResult<()> {
         if let Some(reply) = reply {
             self.pump.send(user_canceled_reply(reply)?)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn send_no_secrets(&self, reply: Option<Message>) -> FlameResult<()> {
+        if let Some(reply) = reply {
+            self.pump.send(no_secrets_reply(reply)?)?;
         }
         Ok(())
     }

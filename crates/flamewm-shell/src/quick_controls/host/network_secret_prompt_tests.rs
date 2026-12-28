@@ -73,13 +73,15 @@ fn password_dialog_edits_and_failed_submits_request_reprojection() {
         .split_once("fn route_password_event(")
         .expect("dialog input route")
         .1;
-    for edit in [
-        "snapshot.network_secret.pop();",
-        "snapshot.network_secret.push_str(text);",
+    // Each edit's arm must end by requesting a repaint: the backspace block closes at its `}`,
+    // the typed-text arm (which may append nothing once the cap is full) at its `_ =>` fallback.
+    for (edit, arm_end) in [
+        ("snapshot.network_secret.pop();", "}"),
+        ("snapshot.network_secret.push_within_limit(text)", "_ =>"),
     ] {
         let after = route.split_once(edit).expect("edit exists").1;
         assert!(after
-            .split_once('}')
+            .split_once(arm_end)
             .expect("edit block")
             .0
             .contains("*reprojection = true;"));
@@ -153,6 +155,46 @@ fn non_empty_password_builds_submit_for_its_identity() {
         }
         other => panic!("unexpected request: {other:?}"),
     }
+}
+
+/// Cancel (button, Escape, or a dialog that cannot open) wipes the typed text and forgets the
+/// request identity, so a later request starts empty. The dispatcher is absent here, so the
+/// backend action is dropped; only the local state is observable.
+#[test]
+fn cancel_clears_the_typed_secret_and_its_request_identity() {
+    let mut snapshot = QuickControlSnapshot::new(Default::default());
+    snapshot.network_secret.push_str("hunter2");
+    snapshot.network_secret_masked_len = 7;
+    snapshot.network_secret_request = Some((4, 9));
+    snapshot.network_secret_error = true;
+    snapshot.network_secret_focused = true;
+    helper_events::cancel_network_secret(&mut snapshot, None);
+    assert!(snapshot.network_secret.is_empty());
+    assert_eq!(snapshot.network_secret_masked_len, 0);
+    assert_eq!(snapshot.network_secret_request, None);
+    assert_eq!(snapshot.network_secret_submit_id, None);
+    assert!(!snapshot.network_secret_error);
+    assert!(!snapshot.network_secret_focused);
+
+    // With no request open, cancel has nothing to enqueue and leaves the identity empty.
+    helper_events::cancel_network_secret(&mut snapshot, None);
+    assert_eq!(snapshot.network_secret_request, None);
+}
+
+/// A request whose dialog cannot open is dismissed and cancelled through the same path as the
+/// Cancel button, once: NetworkManager must be answered, and the dismissal stops a retry per tick.
+#[test]
+fn dialog_that_cannot_open_dismisses_and_cancels_the_request() {
+    let source = include_str!("wifi_password.rs");
+    let branch = source
+        .split_once("if !show_password_dialog(runtime, surfaces, snapshot, id) {")
+        .expect("show failure branch")
+        .1
+        .split_once("} else if let Some(popup)")
+        .expect("branch end")
+        .0;
+    assert!(branch.contains("surfaces.password_dismissed = Some(id);"));
+    assert!(branch.contains("helper_events::cancel_network_secret(snapshot, dispatcher);"));
 }
 
 fn css_rule<'a>(html: &'a str, selector: &str) -> &'a str {

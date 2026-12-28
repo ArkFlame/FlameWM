@@ -6,6 +6,10 @@ pub(super) enum SecretAgentCall {
         profile: String,
         setting_name: String,
         secret_key: String,
+        /// NetworkManager allows asking the user (ALLOW_INTERACTION, REQUEST_NEW or USER_REQUESTED).
+        may_interact: bool,
+        /// NetworkManager rejected the secret it held and asks again (REQUEST_NEW).
+        request_new: bool,
         reply: Option<Message>,
     },
     CancelGetSecrets {
@@ -709,6 +713,10 @@ impl NetworkManagerProvider {
         secret: String,
     ) -> FlameResult<()> {
         let mut secret = SecretGuard::new(secret);
+        // Checked before anything is consumed: the guard wipes the rejected text on return.
+        if secret.0.len() > MAX_WIFI_SECRET_BYTES {
+            return Err(FlameError::invalid("Wi-Fi secret is longer than allowed"));
+        }
         if self
             .secret_context
             .as_ref()
@@ -1193,12 +1201,25 @@ pub(super) fn secret_reply(
 }
 
 pub(super) fn user_canceled_reply(reply: Message) -> FlameResult<Message> {
-    let name = ErrorName::new(USER_CANCELED)
-        .map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?;
-    let message = CString::new("NetworkManager secret request canceled").map_err(|_| {
+    secret_error_reply(reply, USER_CANCELED, "NetworkManager secret request canceled")
+}
+
+/// Answers a background request that NetworkManager may not prompt for.
+pub(super) fn no_secrets_reply(reply: Message) -> FlameResult<Message> {
+    secret_error_reply(
+        reply,
+        NO_SECRETS,
+        "NetworkManager secret request needs user interaction",
+    )
+}
+
+fn secret_error_reply(reply: Message, name: &str, text: &str) -> FlameResult<Message> {
+    let name =
+        ErrorName::new(name).map_err(|error| FlameError::new(ErrorCode::InvalidArgument, error))?;
+    let message = CString::new(text).map_err(|_| {
         FlameError::new(
             ErrorCode::InternalFailure,
-            "SecretAgent cancellation message is invalid",
+            "SecretAgent error message is invalid",
         )
     })?;
     Ok(reply.error(&name, &message))
