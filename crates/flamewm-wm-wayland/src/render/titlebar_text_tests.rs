@@ -86,9 +86,7 @@ fn zoomed_crop(
 }
 
 fn shot_dir() -> PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("titlebar-shots")
+    std::env::temp_dir().join("titlebar-shots")
 }
 
 fn encode_png(path: &Path, rgb: &[u8], w: usize, h: usize) {
