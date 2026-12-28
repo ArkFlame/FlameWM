@@ -308,9 +308,12 @@ pub fn open_popup(
     runtime
         .show(popup)
         .map_err(|error| PopupError::Surface(format!("{error:?}")))?;
-    runtime
-        .grab_pointer(popup)
-        .map_err(|_| PopupError::GrabRefused)?;
+    if runtime.grab_pointer(popup).is_err() {
+        // Callers record the popup as open only on success, so a mapped popup with a refused
+        // grab would be orphaned: unmap it at once and report the refusal.
+        let _ = runtime.hide_now(popup);
+        return Err(PopupError::GrabRefused);
+    }
     Ok(rect)
 }
 
