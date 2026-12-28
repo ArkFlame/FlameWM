@@ -313,14 +313,31 @@ fn package_count() -> String {
     let Ok(file) = File::open("/var/lib/dpkg/status") else {
         return "N/A".into();
     };
-    let reader = BufReader::new(file);
+    format!("{} (dpkg)", count_installed(BufReader::new(file)))
+}
+/// Counts `Status: install ok installed` lines, reading at most 750 000 lines. One line buffer is reused for the whole
+/// file, so a large status database costs no allocation per package record.
+fn count_installed(mut reader: impl BufRead) -> u32 {
+    const MARKER: &[u8] = b"Status: install ok installed";
+    let mut line = Vec::with_capacity(128);
     let mut count = 0_u32;
-    for line in reader.lines().take(750_000).flatten() {
-        if line == "Status: install ok installed" {
+    for _ in 0..750_000 {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        if line == MARKER {
             count += 1;
         }
     }
-    format!("{count} (dpkg)")
+    count
 }
 fn disk() -> String {
     // statvfs is already provided by rustix in the FlameWM terminal's dependency set.
@@ -607,6 +624,12 @@ mod tests {
         render(&mut output, &c, false, false).unwrap();
         let out = String::from_utf8(output).unwrap();
         assert!(out.contains("OS:") && !out.contains("\x1b["));
+    }
+    #[test]
+    fn counts_installed_records_with_lf_crlf_and_no_final_newline() {
+        let status = b"Package: a\nStatus: install ok installed\n\nPackage: b\nStatus: deinstall ok config-files\n\nPackage: c\r\nStatus: install ok installed\r\n\nPackage: d\nStatus: install ok installed";
+        assert_eq!(count_installed(&status[..]), 3);
+        assert_eq!(count_installed(&b""[..]), 0);
     }
     #[test]
     fn base64_matches_rfc4648_padding() {

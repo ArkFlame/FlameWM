@@ -177,7 +177,6 @@ fn run() -> Result<(), String> {
         let _span = flamewm_profiler::start("terminal.startup.backdrop");
         let root = flamewm_api::paths::workspace_packaged_root();
         let backdrop = backdrop_for(snapshot.as_ref(), &root, config.background_opacity);
-        flamewm_terminal::settings::prewarm_mono_fonts();
         (root, backdrop)
     };
     let mut app = {

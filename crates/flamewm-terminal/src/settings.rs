@@ -84,12 +84,6 @@ pub fn mono_fonts() -> Vec<String> {
     vec![DEFAULT_FONT_FAMILY.to_owned()]
 }
 
-/// Starts the fontconfig scan without waiting for it. Called at app start so the picker usually opens with the
-/// full list already published.
-pub fn prewarm_mono_fonts() {
-    start_font_scan();
-}
-
 /// True once the background scan has published the full list. One atomic load; safe to poll every frame.
 #[must_use]
 pub fn mono_fonts_ready() -> bool {
