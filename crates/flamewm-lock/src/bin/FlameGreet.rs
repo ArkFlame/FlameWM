@@ -149,7 +149,8 @@ impl Painter {
     }
 }
 
-/// Maps a window key to a greeter key. Function keys have no greeter meaning.
+/// Maps a window key to a greeter key. Function and navigation keys beyond the arrows have no
+/// greeter meaning.
 fn greeter_key(key: Key) -> Option<GreeterKey> {
     Some(match key {
         Key::Char(c) => GreeterKey::Char(c),
@@ -160,7 +161,13 @@ fn greeter_key(key: Key) -> Option<GreeterKey> {
         Key::Right => GreeterKey::Right,
         Key::Up => GreeterKey::Up,
         Key::Down => GreeterKey::Down,
-        Key::Function(_) => return None,
+        Key::Function(_)
+        | Key::Tab
+        | Key::Delete
+        | Key::Home
+        | Key::End
+        | Key::PageUp
+        | Key::PageDown => return None,
     })
 }
 

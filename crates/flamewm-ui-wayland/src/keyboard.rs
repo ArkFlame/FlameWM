@@ -38,11 +38,25 @@ pub enum Key {
     Function(u8),
 }
 
-/// Whether a held press of `key` repeats. Editing and movement keys do; Enter and Escape act once, so
-/// a held Enter cannot submit twice.
+/// Whether a held press of `key` repeats. Character, editing and movement keys do. Enter, Escape and
+/// the function keys act once, so a held Enter cannot submit twice and a held power key cannot fire
+/// again.
 #[must_use]
 pub fn repeats(key: Key) -> bool {
-    !matches!(key, Key::Enter | Key::Escape)
+    matches!(
+        key,
+        Key::Char(_)
+            | Key::Backspace
+            | Key::Delete
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown
+            | Key::Left
+            | Key::Right
+            | Key::Up
+            | Key::Down
+    )
 }
 
 /// Keeps the compiled keymap and the modifier state the compositor last reported.
@@ -608,6 +622,7 @@ mod tests {
         assert!(repeats(Key::Delete));
         assert!(!repeats(Key::Enter));
         assert!(!repeats(Key::Escape));
+        assert!(!repeats(Key::Function(1)), "a held power key fires once");
     }
 
     #[test]
