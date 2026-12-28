@@ -458,20 +458,18 @@ impl State {
     /// cursor element. The caller guarantees nothing else it draws changed (hover included).
     pub fn request_cursor_paint(&self) {
         // Pointer resize motion arrives at input rate and every paint is a full scene rebuild with
-        // backdrop capture and blur. Gate those requests to 60/s with a trailing edge (port of
+        // backdrop capture and blur. Gate those requests to the output refresh with a trailing edge (port of
         // `flamewm-wm-x11/src/wm/resize_raster.rs`): the newest geometry still lands after motion
         // stops, so visuals and final geometry are unchanged.
-        // The same gate is the hard ceiling for every scene rebuild (hover, popups, animations): a
-        // pending scene repaint is never issued more than 60 times a second, and the newest state
-        // still lands on the trailing edge. A visible ring (move, resize or marquee preview) is paced
-        // too: each ring motion is a cursor-slice repaint, one per frame. Cursor-only motion with a
-        // clean scene and no ring stays unpaced.
+        // A visible ring (move, resize or marquee preview) is paced too: each ring motion is a
+        // cursor-slice repaint, one per frame. Everything else repaints at once and is paced by the
+        // output's page flip.
         // A pending launch badge is paced like a ring: it bounces once per frame until it retires.
         let ring_visible = self.snap_preview.is_visible()
             || self.desktop_marquee.is_visible()
             || self.launch_badge.borrow().is_visible();
         let resizing = matches!(self.grab, Some(Grab::Resize { .. }));
-        if cursor_paint_paced(resizing, self.scene_dirty.get(), ring_visible) {
+        if cursor_paint_paced(resizing, ring_visible) {
             let now = std::time::Instant::now();
             let output = self.paced_output();
             let mut gate = self.resize_pacing.get();
@@ -479,7 +477,7 @@ impl State {
             let decision = gate.note(now, ());
             if let super::resize_pacing::PaintDecision::Wait(due) = decision {
                 // A resize scene rebuild lands on the vblank grid of the output it paints. Every other
-                // deadline (pixel commits, hover, popups, ring and cursor) stays exact: see `wait_target`.
+                // deadline (ring and cursor) stays exact: see `wait_target`.
                 let snap = resizing && self.scene_dirty.get();
                 let flip = self.output_grids.borrow().anchor(output);
                 let target = gate.wait_target(due, snap, flip);
@@ -843,15 +841,12 @@ pub(crate) const fn pointer_motion_needs_frame(host_draws: bool, resizing: bool)
     resizing || !host_draws
 }
 
-/// Whether a cursor-only repaint is paced to the frame interval. Resize motion, a pending scene
-/// rebuild and any visible ring (move, resize or marquee preview, all cursor-slice overlays) are
-/// paced, so each costs at most one paint per frame and the trailing edge carries the newest state.
-pub(crate) const fn cursor_paint_paced(
-    resizing: bool,
-    scene_dirty: bool,
-    ring_visible: bool,
-) -> bool {
-    resizing || scene_dirty || ring_visible
+/// Whether a repaint is held to the frame interval. Only an interactive resize and a visible ring
+/// (move, resize or marquee preview) are: their input rate is far above the refresh. App commits and
+/// other scene changes are never held back; each output's page flip already paces them at its own
+/// refresh, so a fast monitor is not tied to the primary's.
+pub(crate) const fn cursor_paint_paced(resizing: bool, ring_visible: bool) -> bool {
+    resizing || ring_visible
 }
 
 /// Pure rule for the `dispatch_scene` probe. Returns `(sample_start, remaining_boundary)`:
@@ -1972,10 +1967,12 @@ mod game_fast_path_tests {
     /// scene with no ring keeps the unpaced cursor path.
     #[test]
     fn ring_cursor_paints_are_paced_clean_scene_is_not() {
-        assert!(cursor_paint_paced(false, false, true), "ring moved");
-        assert!(cursor_paint_paced(true, false, false), "resize");
-        assert!(cursor_paint_paced(false, true, false), "scene rebuild");
-        assert!(!cursor_paint_paced(false, false, false), "clean pointer");
+        assert!(cursor_paint_paced(false, true), "ring moved");
+        assert!(cursor_paint_paced(true, false), "resize");
+        assert!(
+            !cursor_paint_paced(false, false),
+            "clean pointer or app commit"
+        );
     }
 }
 
