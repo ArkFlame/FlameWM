@@ -469,7 +469,10 @@ pub(super) fn inactive_session_is_activated_without_a_validation_poll() {
         .iter()
         .filter(|call| **call == Call::Active)
         .count();
-    assert!(reads_before <= 2, "expected at most two reads before Activate: {calls:?}");
+    assert!(
+        reads_before <= 2,
+        "expected at most two reads before Activate: {calls:?}"
+    );
 }
 
 /// Fail closed: a session logind will not activate must not be taken over, and control goes back.
@@ -491,8 +494,18 @@ pub(super) fn still_inactive_after_activation_fails_closed() {
     .expect("refused to continue inactive");
     assert_eq!(error.reason(), Some("inactive_after_activate"));
     // One request per activation round, each followed by `Seat.SwitchTo` on the session VT.
-    assert_eq!(fake.count(&Call::Activate), ACTIVATE_ROUNDS, "{:?}", fake.calls());
-    assert_eq!(fake.count(&Call::SwitchTo(3)), ACTIVATE_ROUNDS, "{:?}", fake.calls());
+    assert_eq!(
+        fake.count(&Call::Activate),
+        ACTIVATE_ROUNDS,
+        "{:?}",
+        fake.calls()
+    );
+    assert_eq!(
+        fake.count(&Call::SwitchTo(3)),
+        ACTIVATE_ROUNDS,
+        "{:?}",
+        fake.calls()
+    );
     assert_eq!(fake.count(&Call::TakeControl), 1);
     // The guard released control instead of leaving logind holding a session nobody uses.
     assert_eq!(fake.count(&Call::ReleaseControl), 1, "{:?}", fake.calls());
