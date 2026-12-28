@@ -118,6 +118,8 @@ enum Loaded {
     Session(bool),
     /// The launch-frequency table that ranks applications.
     Frecency(quick::Frecency),
+    /// The recently used documents, when their read missed the startup deadline.
+    Docs(Vec<String>),
     /// The shared index holds the cached listing; the fresh walk still runs.
     Cached,
     /// The shared index holds the fresh walk.
@@ -332,6 +334,48 @@ fn drain(reader: &mut UnixStream) -> UiWakeDrain {
     }
 }
 
+/// Waits for a background load until `deadline`. A load still running then is finished by its own
+/// thread and delivered later as `wrap(value)`, waking the window, so a slow read neither holds up
+/// the index nor loses its value.
+fn wait_or_deliver_late<T: Send + 'static>(
+    rx: Receiver<T>,
+    deadline: Instant,
+    sender: &mpsc::SyncSender<Loaded>,
+    wake: &UnixStream,
+    wrap: fn(T) -> Loaded,
+) -> Option<T> {
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(value) => Some(value),
+        Err(RecvTimeoutError::Timeout) => {
+            // Without a cloned wake pipe the value is still delivered; the window picks it up at its
+            // next wake.
+            let mut late_wake = wake.try_clone().ok();
+            let late_sender = sender.clone();
+            std::thread::spawn(move || {
+                let Ok(value) = rx.recv() else {
+                    return;
+                };
+                if late_sender.send(wrap(value)).is_err() {
+                    return;
+                }
+                if let Some(wake) = late_wake.as_mut() {
+                    let _ = wake.write(&[1]);
+                }
+            });
+            None
+        }
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
+}
+
+/// Installs `next` as the shared index. Recent documents come from `docs` once they loaded; while
+/// they are still loading, the list a late delivery already applied to the shared index is kept.
+fn install_index(shared: &Shared, mut next: Index, docs: Option<Vec<String>>) {
+    let mut slot = shared.write();
+    next.set_docs(docs.unwrap_or_else(|| slot.doc_paths.clone()));
+    *slot = next;
+}
+
 fn nonblocking_pair() -> Result<(UnixStream, UnixStream), String> {
     let (reader, writer) = UnixStream::pair().map_err(|error| error.to_string())?;
     reader
@@ -499,40 +543,23 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         let deadline = Instant::now() + Duration::from_secs(5);
         let frecency = match frecency_rx {
             None => Some(quick::Frecency::default()),
-            Some(rx) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(table) => Some(table),
-                Err(RecvTimeoutError::Timeout) => {
-                    // Without a cloned wake pipe the table is still delivered; the window just
-                    // picks it up at its next wake.
-                    let mut late_wake = index_writer.try_clone().ok();
-                    let late_sender = sender.clone();
-                    std::thread::spawn(move || {
-                        if let Ok(table) = rx.recv()
-                            && late_sender.send(Loaded::Frecency(table)).is_ok()
-                            && let Some(wake) = late_wake.as_mut()
-                        {
-                            let _ = wake.write(&[1]);
-                        }
-                    });
-                    None
-                }
-                Err(RecvTimeoutError::Disconnected) => None,
-            },
+            Some(rx) => {
+                wait_or_deliver_late(rx, deadline, &sender, &index_writer, Loaded::Frecency)
+            }
         };
         if let Some(frecency) = frecency
             && sender.send(Loaded::Frecency(frecency)).is_ok()
         {
             let _ = index_writer.write(&[1]);
         }
-        let docs = docs_rx
-            .map(|rx| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())))
-            .and_then(Result::ok)
-            .unwrap_or_default();
+        // A slow recent-list read is delivered late too, so the list never stays empty all session.
+        let docs = docs_rx.and_then(|rx| {
+            wait_or_deliver_late(rx, deadline, &sender, &index_writer, Loaded::Docs)
+        });
         // The cached index answers queries while the fresh walk runs; reading it here keeps the
         // window's first paint off the disk.
-        if let Some(mut cached) = walk_cache.as_deref().and_then(index::load_cache) {
-            cached.set_docs(docs.clone());
-            *worker_index.write() = cached;
+        if let Some(cached) = walk_cache.as_deref().and_then(index::load_cache) {
+            install_index(&worker_index, cached, docs.clone());
             if sender.send(Loaded::Cached).is_ok() {
                 let _ = index_writer.write(&[1]);
             }
@@ -564,8 +591,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
         if let Some(path) = &walk_cache {
             let _ = index::save_cache(path, &fresh);
         }
-        fresh.set_docs(docs);
-        *worker_index.write() = fresh;
+        install_index(&worker_index, fresh, docs);
         if sender.send(Loaded::Files).is_ok() {
             let _ = index_writer.write(&[1]);
         }
@@ -726,6 +752,7 @@ fn show(home: &str, cache_file: Option<&Path>, pid_file: &Path) -> Result<(), St
                     Loaded::Apps(apps) => app.accept_apps(apps),
                     Loaded::Session(logout) => app.accept_session(logout),
                     Loaded::Frecency(frecency) => app.accept_frecency(frecency),
+                    Loaded::Docs(docs) => app.accept_docs(docs),
                     Loaded::Cached => app.accept_cached(),
                     Loaded::Files => app.accept_index(),
                     Loaded::Changed => {

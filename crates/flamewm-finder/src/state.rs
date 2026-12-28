@@ -338,6 +338,12 @@ impl Finder {
         self.rerank();
     }
 
+    /// Adopts the recently used documents that missed the startup deadline and reranks with them.
+    pub(super) fn accept_docs(&mut self, docs: Vec<String>) {
+        self.index.write().set_docs(docs);
+        self.rerank();
+    }
+
     pub(super) fn launch_app(&mut self, position: usize) {
         let Some(app) = self.apps.get(position) else {
             return;
@@ -656,12 +662,12 @@ impl Finder {
         let Some(entry) = self.selected_entry() else {
             return;
         };
+        let path = index::fs_path(&entry.path);
         let target = if reveal {
-            Path::new(&*entry.path)
-                .parent()
+            path.parent()
                 .map_or_else(|| PathBuf::from("/"), Path::to_path_buf)
         } else {
-            PathBuf::from(&*entry.path)
+            path
         };
         self.open_path(&target);
     }

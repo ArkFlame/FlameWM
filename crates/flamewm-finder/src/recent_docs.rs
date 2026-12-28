@@ -2,8 +2,9 @@
 //! read once per launch; a document only appears when it is also in the file index.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
@@ -105,7 +106,9 @@ fn file_path(uri: &str) -> Option<String> {
     if !rest.starts_with('/') {
         return None;
     }
-    String::from_utf8(flamewm_api::uri::percent_decode_bytes(rest.as_bytes())?).ok()
+    let bytes = flamewm_api::uri::percent_decode_bytes(rest.as_bytes())?;
+    // The index's stored form: a name that is not UTF-8 is still listed.
+    Some(crate::index::path_text(Path::new(OsStr::from_bytes(&bytes))).into_owned())
 }
 
 #[cfg(test)]

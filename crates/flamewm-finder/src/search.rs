@@ -883,6 +883,19 @@ mod tests {
     }
 
     #[test]
+    fn typed_backslash_matches_a_name_that_holds_one() {
+        // Stored text escapes a backslash as `\x5c`; matching runs on the readable name `a\b.txt`.
+        let idx = index(vec![
+            entry("/h/a\\x5cb.txt", false, 0),
+            entry("/h/plain.txt", false, 0),
+        ]);
+        let hits = rank(&idx, &Query::parse("a\\b", "/h"), NOW);
+        assert_eq!(hits.total, 1);
+        assert_eq!(idx.entries[hits.indices[0]].path.as_ref(), "/h/a\\x5cb.txt");
+        assert_eq!(rank(&idx, &Query::parse("\\b.txt", "/h"), NOW).total, 1);
+    }
+
+    #[test]
     fn scope_filter_keeps_only_paths_inside_the_folder() {
         let idx = index(vec![
             entry("/h/work/a.txt", false, 0),

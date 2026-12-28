@@ -2,12 +2,14 @@
 //! wall-clock budget; symlinks are never followed and hidden or dependency folders are skipped. The
 //! last walk is cached on disk so the next launch can search before the new walk finishes.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,12 +31,14 @@ pub const RECENT_LIMIT: usize = 50;
 /// entries, so the margin costs a few hundred bytes, not a second path copy.
 const RECENT_KEEP: usize = RECENT_LIMIT * 2;
 
-const CACHE_HEADER: &str = "flamewm-finder-index 1";
-/// Header written for a completed walk; same records as [`CACHE_HEADER`].
-const CACHE_HEADER_COMPLETE: &str = "flamewm-finder-index 2";
+// Version 3 stores a backslash, tab, newline or non-UTF-8 byte as `\xHH` (see [`path_text`]).
+// Versions 1 and 2 kept those bytes raw, so [`fs_path`] would read a raw backslash in an old cache
+// as an escape and point at the wrong file. They are refused, and the walk writes version 3.
+/// Header written for a completed walk.
+const CACHE_HEADER_COMPLETE: &str = "flamewm-finder-index 3";
 /// Header written when the walk stopped at an entry, depth or time limit, so a reloaded cache
 /// keeps reporting the index as truncated instead of claiming a complete listing.
-const CACHE_HEADER_TRUNCATED: &str = "flamewm-finder-index 2 t";
+const CACHE_HEADER_TRUNCATED: &str = "flamewm-finder-index 3 t";
 const MAX_CACHE_RECORD_BYTES: u64 = 8192;
 const SKIPPED_DIRS: [&str; 3] = ["node_modules", "target", "__pycache__"];
 
@@ -55,7 +59,8 @@ pub(super) struct FileVersion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub path: Arc<str>,
-    /// Lowercase copy of `path`, used for matching.
+    /// Lowercase readable form of `path` ([`display_text`]), used for matching, so a typed backslash
+    /// finds a name that holds one. Separators keep their offsets: display never creates a `/`.
     pub lower: String,
     /// Byte offset of the file name inside `lower`.
     pub name_at: usize,
@@ -72,7 +77,7 @@ pub struct Entry {
 impl Entry {
     #[must_use]
     pub fn new(path: String, is_dir: bool, size: u64, modified: i64) -> Self {
-        let lower = path.to_lowercase();
+        let lower = display_text(&path).to_lowercase();
         let name_at = lower.rfind('/').map_or(0, |slash| slash + 1);
         let extension_at = lower[name_at..]
             .rfind('.')
@@ -435,6 +440,108 @@ pub fn accept_name(name: &str) -> bool {
     !name.starts_with('.') && !SKIPPED_DIRS.contains(&name)
 }
 
+/// The text the index stores for `path`, and the form [`fs_path`] reverses. UTF-8 names are stored
+/// as they are. A byte that is not UTF-8, a backslash, a tab or a newline becomes `\xHH`: every file
+/// is listed, and the cache's tab and newline separators stay unambiguous.
+#[must_use]
+pub fn path_text(path: &Path) -> Cow<'_, str> {
+    let bytes = path.as_os_str().as_bytes();
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && !text.contains(['\\', '\t', '\n'])
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(bytes.len() + 8);
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            match ch {
+                '\\' | '\t' | '\n' => push_escape(&mut out, ch as u8),
+                _ => out.push(ch),
+            }
+        }
+        for &byte in chunk.invalid() {
+            push_escape(&mut out, byte);
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn push_escape(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("\\x");
+    out.push(char::from(HEX[usize::from(byte >> 4)]));
+    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+}
+
+/// The file system path that stored text names: the inverse of [`path_text`].
+#[must_use]
+pub fn fs_path(text: &str) -> PathBuf {
+    if !text.contains('\\') {
+        return PathBuf::from(text);
+    }
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut parts = text.split('\\');
+    // The text before the first backslash is copied as it is.
+    bytes.extend_from_slice(parts.next().unwrap_or_default().as_bytes());
+    for part in parts {
+        // A backslash starts `xHH`, one byte in hex. Any other backslash stays as it is.
+        match escaped_byte(part) {
+            Some(byte) => {
+                bytes.push(byte);
+                bytes.extend_from_slice(&part.as_bytes()[3..]);
+            }
+            None => {
+                bytes.push(b'\\');
+                bytes.extend_from_slice(part.as_bytes());
+            }
+        }
+    }
+    PathBuf::from(OsString::from_vec(bytes))
+}
+
+/// The byte an `xHH` escape holds, where `part` is the text after a backslash. Only two ASCII hex
+/// digits count: `from_str_radix` alone would also accept a leading `+`.
+fn escaped_byte(part: &str) -> Option<u8> {
+    let hex = part.strip_prefix('x')?.get(..2)?;
+    if !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
+}
+
+/// The readable form of stored `text`, for painting: the stored `\x5c` shows as one backslash, a
+/// stored tab or newline shows as `\t` or `\n`, and a non-UTF-8 byte keeps its visible `\xHH`.
+/// Names without a backslash are borrowed, so the common row costs no allocation. A real file name
+/// that spells `\xHH` is shown the same way as an escaped byte; the display cannot tell them apart.
+#[must_use]
+pub fn display_text(text: &str) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    push_display(text, &mut out);
+    Cow::Owned(out)
+}
+
+fn push_display(text: &str, out: &mut String) {
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        // Each arm consumes the four bytes of an escape, or only the lone backslash.
+        let (shown, width): (&str, usize) = match escaped_byte(&tail[1..]) {
+            Some(b'\\') => ("\\", 4),
+            Some(b'\t') => ("\\t", 4),
+            Some(b'\n') => ("\\n", 4),
+            Some(_) => (&tail[..4], 4),
+            None => ("\\", 1),
+        };
+        out.push_str(shown);
+        rest = &tail[width..];
+    }
+    out.push_str(rest);
+}
+
 fn entry_values(is_dir: bool, meta: &fs::Metadata) -> (u64, i64) {
     let size = if is_dir { 0 } else { meta.len() };
     let modified = meta
@@ -462,15 +569,12 @@ fn entry_owned(text: String, meta: &fs::Metadata) -> Entry {
 /// The entry for one path, with the same exclusions as [`walk`]. Symlinks are never indexed.
 #[must_use]
 pub fn stat(path: &Path) -> Option<Entry> {
-    if !accept_name(path.file_name()?.to_str()?) {
+    if !accept_name(&path_text(Path::new(path.file_name()?))) {
         return None;
     }
-    let text = path.to_str()?;
-    if text.contains(['\t', '\n']) {
-        return None;
-    }
+    let text = path_text(path).into_owned();
     let meta = fs::symlink_metadata(path).ok()?;
-    (!meta.is_symlink()).then(|| entry_owned(text.to_owned(), &meta))
+    (!meta.is_symlink()).then(|| entry_owned(text, &meta))
 }
 
 /// The index shared by the window and its watcher. The worker is the only writer; the window
@@ -536,9 +640,7 @@ pub(super) fn walk_entries(
             continue;
         };
         // One path prefix per directory instead of one `DirEntry::path()` `PathBuf` per file.
-        let Some(parent) = dir.to_str() else {
-            continue;
-        };
+        let parent = path_text(&dir);
         for item in read {
             let now = Instant::now();
             if now >= deadline || entries.len() >= max_entries {
@@ -558,11 +660,9 @@ pub(super) fn walk_entries(
                 truncated = true;
                 continue;
             };
-            let name = item.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if !accept_name(name) {
+            let file_name = item.file_name();
+            let name = path_text(Path::new(&file_name));
+            if !accept_name(&name) {
                 continue;
             }
             let Ok(meta) = item.metadata() else {
@@ -572,20 +672,16 @@ pub(super) fn walk_entries(
             if meta.is_symlink() {
                 continue;
             }
-            // Append the already-decoded name to the parent: `DirEntry::path()` would
+            // Append the already-encoded name to the parent: `DirEntry::path()` would
             // allocate a `PathBuf` per row only to turn it back into this same `String`.
             let mut text = String::with_capacity(parent.len() + 1 + name.len());
-            text.push_str(parent);
+            text.push_str(&parent);
             if !parent.ends_with('/') {
                 text.push('/');
             }
-            text.push_str(name);
-            // The cache is tab and newline separated, so such names cannot be stored.
-            if text.contains(['\t', '\n']) {
-                continue;
-            }
+            text.push_str(&name);
             if meta.is_dir() && depth + 1 < max_depth {
-                queue.push_back((PathBuf::from(text.as_str()), depth + 1));
+                queue.push_back((item.path(), depth + 1));
             }
             entries.push(entry_owned(text, &meta));
             if entries.len() >= max_entries {
@@ -676,9 +772,9 @@ pub fn load_cache(path: &Path) -> Option<Index> {
     {
         return None;
     }
-    // Version 2 carries the truncation state; version 1 predates it and was always complete.
+    // Only the current version is read. Older caches are foreign: the walk rebuilds them.
     let truncated = match line.trim_end_matches(['\n', '\r']) {
-        CACHE_HEADER | CACHE_HEADER_COMPLETE => false,
+        CACHE_HEADER_COMPLETE => false,
         CACHE_HEADER_TRUNCATED => true,
         _ => return None,
     };
@@ -1082,6 +1178,22 @@ mod tests {
     }
 
     #[test]
+    fn stored_text_round_trips_non_utf8_and_separator_bytes() {
+        let raw = Path::new(std::ffi::OsStr::from_bytes(b"/h/caf\xe9\tback\\slash.txt"));
+        let text = path_text(raw);
+        assert_eq!(text, "/h/caf\\xe9\\x09back\\x5cslash.txt");
+        assert_eq!(
+            fs_path(&text).as_os_str().as_bytes(),
+            raw.as_os_str().as_bytes()
+        );
+        assert_eq!(path_text(Path::new("/h/plain.txt")), "/h/plain.txt");
+        assert_eq!(display_text(&text), "/h/caf\\xe9\\tback\\slash.txt");
+        assert_eq!(display_text("/h/plain.txt"), "/h/plain.txt");
+        // A raw backslash that is not an escape stays as it is.
+        assert_eq!(fs_path("/h/a\\zz").as_os_str(), "/h/a\\zz");
+    }
+
+    #[test]
     fn docs_keep_order_and_skip_missing_paths() {
         let entries = vec![
             entry("/h/old.txt", false, 1),
@@ -1191,11 +1303,14 @@ mod tests {
         assert_eq!(loaded.entries, index.entries);
         fs::write(
             &path,
-            format!("{CACHE_HEADER}\nf\t0\t0\t/{}", "x".repeat(8192)),
+            format!("{CACHE_HEADER_COMPLETE}\nf\t0\t0\t/{}", "x".repeat(8192)),
         )
         .unwrap();
         assert!(load_cache(&path).is_none());
         fs::write(&path, "something else\n").unwrap();
+        assert!(load_cache(&path).is_none());
+        // Version 2 stored a raw backslash, which version 3 would decode as an escape: refuse it.
+        fs::write(&path, "flamewm-finder-index 2\nf\t0\t0\t/h/a\\x41.txt\n").unwrap();
         assert!(load_cache(&path).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1221,7 +1336,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("index.tsv");
         let mut file = io::BufWriter::new(fs::File::create(&path).unwrap());
-        writeln!(file, "{CACHE_HEADER}").unwrap();
+        writeln!(file, "{CACHE_HEADER_COMPLETE}").unwrap();
         for _ in 0..=MAX_ENTRIES {
             writeln!(file, "f\t0\t0\t/a").unwrap();
         }

@@ -1,5 +1,7 @@
 //! Painting of the finder document: rows, tiles, preview, details and sheets.
 
+use std::borrow::Cow;
+
 use super::*;
 
 // Node ids for the eight result rows are fixed, so they are compiled in instead of formatted for
@@ -446,7 +448,16 @@ impl Finder {
         };
         doc.visible(id, true)?;
         paint_row_fill(doc, slot, selected, false)?;
-        // Pieces borrow their text: from the index entry, from a static label, or from the folded
+        // The painted name: borrowed, or owned when a backslash must be shown. Declared before
+        // `pieces`, which borrows it, so the pieces never outlive their text.
+        let shown: Cow<'_, str> = match item {
+            Item::Entry(position) => match self.ranked_entry(view, *position) {
+                Some(entry) => index::display_text(entry.name()),
+                None => Cow::Borrowed(""),
+            },
+            _ => Cow::Borrowed(""),
+        };
+        // Pieces borrow their text: from the shown name, from a static label, or from the folded
         // tail buffer. No piece owns a String any more.
         let mut pieces = [search::Segment::EMPTY; SEGMENT_SLOTS];
         let (kind, count) = match item {
@@ -455,8 +466,9 @@ impl Finder {
                 let Some(entry) = self.ranked_entry(view, *position) else {
                     return doc.visible(id, false);
                 };
+                // Highlight on the text that is painted, so escaped bytes line up with the terms.
                 let count = search::segments_into(
-                    entry.name(),
+                    &shown,
                     &self.parsed.terms,
                     &mut pieces,
                     lower,
@@ -464,7 +476,11 @@ impl Finder {
                     tail,
                     SEGMENT_SLOTS,
                 );
-                format::parent_for_display_into(&entry.path, &self.home, parent);
+                format::parent_for_display_into(
+                    &index::display_text(&entry.path),
+                    &self.home,
+                    parent,
+                );
                 meta_line_into(entry, now, meta);
                 (Kind::of(entry), count)
             }
@@ -555,7 +571,7 @@ impl Finder {
         icon_id.clear();
         icon_id.push_str(TILE_ICON_PREFIXES[slot]);
         self.paint_icon(doc, icon_id, TILE_ICON_PREFIXES[slot], Kind::of(entry))?;
-        doc.text_ref(TILE_NAME_IDS[slot], entry.name())?;
+        doc.text_ref(TILE_NAME_IDS[slot], &index::display_text(entry.name()))?;
         meta_line_into(entry, now, meta);
         doc.text_ref(TILE_META_IDS[slot], meta)
     }
@@ -690,7 +706,7 @@ impl Finder {
         let Some(entry) = self.ranked_entry(&view, position) else {
             return Ok(());
         };
-        doc.text_ref("preview-name", entry.name())?;
+        doc.text_ref("preview-name", &index::display_text(entry.name()))?;
         doc.text("preview-meta", meta_line(entry, now_secs()))?;
         let lines = match &self.preview {
             Some((cached, Preview::Text(lines))) if cached == entry => lines.as_slice(),
@@ -723,8 +739,8 @@ impl Finder {
         let Some(entry) = self.ranked_entry(&view, position) else {
             return Ok(());
         };
-        doc.text_ref("details-name", entry.name())?;
-        doc.text_ref("details-path", &entry.path)?;
+        doc.text_ref("details-name", &index::display_text(entry.name()))?;
+        doc.text_ref("details-path", &index::display_text(&entry.path))?;
         doc.text(
             "details-type",
             if entry.is_dir {
@@ -752,7 +768,10 @@ impl Finder {
             (Overlay::Confirm, Some(action)) => format!("{}?", action.label),
             _ => self
                 .selected_entry()
-                .map_or_else(|| "Actions".to_owned(), |entry| entry.name().to_owned()),
+                .map_or_else(
+                    || "Actions".to_owned(),
+                    |entry| index::display_text(entry.name()).into_owned(),
+                ),
         };
         doc.text_ref("verbs-title", &title)?;
         // One reused buffer for the row and name ids of every slot.
@@ -807,7 +826,7 @@ impl Finder {
             };
             doc.visible(&id, true)?;
             id.push_str("-name");
-            doc.text_ref(&id, first.name())?;
+            doc.text_ref(&id, &index::display_text(first.name()))?;
             id.truncate(base);
             id.push_str("-meta");
             doc.text(
@@ -818,7 +837,9 @@ impl Finder {
                 .iter()
                 .take(3)
                 .filter_map(|position| view.entries.get(*position))
-                .map(|entry| format::parent_for_display(&entry.path, &self.home))
+                .map(|entry| {
+                    format::parent_for_display(&index::display_text(&entry.path), &self.home)
+                })
                 .collect();
             id.truncate(base);
             id.push_str("-path");

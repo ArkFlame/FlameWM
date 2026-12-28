@@ -4,7 +4,6 @@
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -48,7 +47,7 @@ pub fn load_with(entry: &Entry, cancelled: &dyn Fn() -> bool) -> (Preview, usize
     let Ok(file) = OpenOptions::new()
         .read(true)
         .custom_flags(O_NONBLOCK)
-        .open(Path::new(&*entry.path))
+        .open(crate::index::fs_path(&entry.path))
     else {
         return (Preview::Unavailable, 0);
     };

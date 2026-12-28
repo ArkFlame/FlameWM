@@ -5,9 +5,11 @@
 //! `on_change` runs once for the batch.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -58,7 +60,7 @@ fn watch_flags() -> WatchFlags {
 struct Event {
     wd: i32,
     flags: ReadFlags,
-    name: Option<String>,
+    name: Option<OsString>,
 }
 
 struct Change {
@@ -255,10 +257,10 @@ impl Watcher {
                         .iter()
                         .filter(|entry| entry.is_dir)
                         .filter_map(|entry| {
-                            let path = Path::new(&*entry.path);
-                            depth(path, roots)
+                            let path = index::fs_path(&entry.path);
+                            depth(&path, roots)
                                 .filter(|&depth| depth < index::MAX_DEPTH)
-                                .map(|_| path.to_path_buf())
+                                .map(|_| path)
                         }),
                 )
         {
@@ -418,11 +420,7 @@ impl Watcher {
                     match file_id(path) {
                         Some(current) if current == id => return,
                         None => {
-                            if let Some(text) = path.to_str() {
-                                batch.record(text.to_owned(), true, true);
-                            } else {
-                                batch.overflow = true;
-                            }
+                            batch.record(index::path_text(path).into_owned(), true, true);
                             return;
                         }
                         Some(_) => {}
@@ -443,22 +441,18 @@ impl Watcher {
             .flags
             .intersects(ReadFlags::DELETE_SELF | ReadFlags::MOVE_SELF)
         {
-            if let Some(text) = dir.to_str() {
-                // The old watch may have moved with its inode. Reconcile the pathname instead.
-                batch.record(text.to_owned(), true, true);
-            }
+            // The old watch may have moved with its inode. Reconcile the pathname instead.
+            batch.record(index::path_text(dir).into_owned(), true, true);
             return;
         }
         let Some(name) = event.name else {
             return;
         };
-        if !index::accept_name(&name) {
+        if !index::accept_name(&index::path_text(Path::new(&name))) {
             return;
         }
         let path = dir.join(&name);
-        let Some(text) = path.to_str().filter(|text| !text.contains(['\t', '\n'])) else {
-            return;
-        };
+        let text = index::path_text(&path);
         let removed = event
             .flags
             .intersects(ReadFlags::DELETE | ReadFlags::MOVED_FROM);
@@ -470,7 +464,7 @@ impl Watcher {
             .intersects(ReadFlags::CLOSE_WRITE | ReadFlags::ATTRIB);
         if removed || created || updated {
             batch.record(
-                text.to_owned(),
+                text.into_owned(),
                 !removed,
                 (removed || created) && event.flags.contains(ReadFlags::ISDIR),
             );
@@ -482,7 +476,7 @@ impl Watcher {
             .paths
             .iter()
             .filter(|(_, change)| change.tree)
-            .filter_map(|(path, _)| absolute(Path::new(path)))
+            .filter_map(|(path, _)| absolute(&index::fs_path(path)))
             .collect();
         if !trees.is_empty() {
             self.unwatch(fd, |path| beneath(path, &trees, true));
@@ -494,7 +488,7 @@ impl Watcher {
         for (text, change) in &batch.paths {
             // Unresolvable against a deleted cwd: do not drop the change.
             // A rebuild walks the roots directly and reconciles the index.
-            let Some(path) = absolute(Path::new(text)) else {
+            let Some(path) = absolute(&index::fs_path(text)) else {
                 self.schedule_rebuild();
                 continue;
             };
@@ -506,7 +500,7 @@ impl Watcher {
             };
             let entry = change.reload.then(|| index::stat(&path)).flatten();
             if change.tree || entry.is_none() {
-                removals.push((path.to_string_lossy().into_owned(), change.tree));
+                removals.push((index::path_text(&path).into_owned(), change.tree));
             }
             if change.tree
                 && depth < index::MAX_DEPTH
@@ -664,9 +658,10 @@ fn next_event<Fd: AsFd>(reader: &mut inotify::Reader<'_, Fd>) -> io::Result<Even
     Ok(Event {
         wd: event.wd(),
         flags: event.events(),
+        // The name is kept as bytes: a name that is not UTF-8 still changes the index.
         name: event
             .file_name()
-            .and_then(|name| name.to_str().ok().map(str::to_owned)),
+            .map(|name| OsStr::from_bytes(name.to_bytes()).to_os_string()),
     })
 }
 

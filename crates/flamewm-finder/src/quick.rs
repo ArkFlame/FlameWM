@@ -444,13 +444,25 @@ fn fuzzy(name: &str, query: &str) -> Option<i64> {
 fn fuzzy_with(scratch: &mut FuzzyScratch, name: &str, query: &str) -> Option<i64> {
     lowercase_into(&mut scratch.name, name);
     let name = scratch.name.as_str();
+    if let Some(score) = substring_score(name, query) {
+        return Some(score);
+    }
+    subsequence_score(&mut scratch.wanted, &mut scratch.latest, name, query)
+}
+
+/// Prefix and substring tiers of [`fuzzy_with`] over an already lowercase `name`.
+fn substring_score(name: &str, query: &str) -> Option<i64> {
     if name.starts_with(query) {
         return Some(10_000 - len_i64(name.len()));
     }
-    if let Some(position) = name.find(query) {
-        return Some(5_000 - len_i64(position));
-    }
-    subsequence_score(&mut scratch.wanted, &mut scratch.latest, name, query)
+    name.find(query).map(|position| 5_000 - len_i64(position))
+}
+
+/// Score of the lowercase `word` inside one app field. Fields match by substring only, as the
+/// start menu's search does, so scattered letters in a long comment do not match.
+fn field_score(scratch: &mut FuzzyScratch, field: &str, word: &str) -> Option<i64> {
+    lowercase_into(&mut scratch.name, field);
+    substring_score(&scratch.name, word)
 }
 
 /// Writes `name` lowercased into `buf`, the same text as `str::to_lowercase`. ASCII folds byte by
@@ -656,9 +668,8 @@ fn write_if_newer(
 const FIELD_PENALTY: i64 = 20_000;
 
 /// Score of one app for `needle` (lowercase, trimmed) split into `words`. The whole needle on the name
-/// keeps the name ranking. Otherwise every word must match the name or another field, and the weakest
-/// word sets the score. Generic name, comment, keywords and categories match the same way as the
-/// start menu's search.
+/// keeps the name ranking. Otherwise every word must match the name (fuzzy) or another field (substring,
+/// as the start menu's search matches fields), and the weakest word sets the score.
 fn app_score(
     scratch: &mut FuzzyScratch,
     app: &DesktopApplication,
@@ -670,13 +681,18 @@ fn app_score(
     }
     let mut weakest = i64::MAX;
     for &word in words {
-        let mut best = fuzzy_with(scratch, &app.name, word);
+        // A lone word is the whole needle, which already failed on the name, so skip the repeat.
+        let mut best = if words.len() > 1 {
+            fuzzy_with(scratch, &app.name, word)
+        } else {
+            None
+        };
         let fields = std::iter::once(&app.generic_name)
             .chain(std::iter::once(&app.comment))
             .chain(&app.keywords)
             .chain(&app.categories);
         for field in fields {
-            if let Some(score) = fuzzy_with(scratch, field, word) {
+            if let Some(score) = field_score(scratch, field, word) {
                 best = best.max(Some(score - FIELD_PENALTY));
             }
         }
@@ -944,6 +960,10 @@ mod tests {
         assert_eq!(rank_apps(&apps, "text editor", &frecency, 0), vec![0]);
         assert_eq!(rank_apps(&apps, "browser", &frecency, 0), vec![2, 1]);
         assert!(rank_apps(&apps, "editor browser", &frecency, 0).is_empty());
+        // Field matches are substrings only: "xq" is spread over the comment, not contiguous in it.
+        let mut noisy = app("noise.desktop", "Notes");
+        noisy.comment = "xylophone quartz".into();
+        assert!(rank_apps(&[noisy], "xq", &frecency, 0).is_empty());
     }
 
     #[test]
