@@ -109,7 +109,6 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .temp-sample { width:20px; height:20px; border:1px solid var(--control-edge); border-radius:6px; background:#ffdabf; }
 .step-button { width:30px; height:30px; display:flex; align-items:center; justify-content:center; border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); font-size:var(--font-xl); }
 .value-pill { min-width:58px; height:30px; padding:0 8px; display:flex; align-items:center; justify-content:center; border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); }
-.status-token { min-height:25px; padding:5px 8px; display:flex; align-items:center; justify-content:center; color:var(--muted); border:1px solid var(--line); border-radius:var(--radius-xl); background:var(--control); font-size:var(--font-xs); white-space:nowrap; }
 .display-output-selector { width:100%; display:flex; flex-direction:column; gap:7px; }
 .display-output { flex-grow:0; width:100%; height:40px; padding:4px 9px; display:flex; flex-direction:row; align-items:center; justify-content:flex-start; gap:var(--space-md); overflow:hidden; border:1px solid var(--control-edge); border-radius:var(--radius-xl); }
 .display-output:hover { border-color:var(--accent); }
@@ -142,7 +141,6 @@ button { padding:0; border-width:0; border-color:transparent; background:transpa
 .hotkey-key { min-width:168px; height:30px; display:flex; align-items:center; justify-content:center; white-space:nowrap; padding:0 8px; border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); }
 .hotkey-action { min-width:60px; height:30px; display:flex; align-items:center; justify-content:center; padding:0 8px; border:1px solid var(--control-edge); border-radius:var(--radius-xl); background:var(--control); }
 .hotkey-action:hover, .hotkey-action:focus-visible { border-color:var(--accent); }
-.hotkey-footer { min-height:40px; padding:7px 14px; display:flex; align-items:center; justify-content:space-between; gap:var(--space-md); border-width:0; }
 .settings-inline-error { position:absolute; left:0; bottom:0; width:100%; height:28px; padding:0 30px; display:flex; align-items:center; color:var(--accent); font-size:var(--font-base); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .about-page { display:flex; flex-direction:column; align-items:center; padding-top:72px; gap:14px; }
 .about-logo { width:280px; height:93px; }

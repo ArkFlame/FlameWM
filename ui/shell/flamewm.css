@@ -106,7 +106,6 @@ input { cursor:text; }
 .start-category .chevron { width:16px; display:flex; align-items:center; justify-content:flex-end; color:var(--muted); }
 .start-view-toggle { width:100%; height:32px; padding:0px 9px; display:flex; align-items:center; gap:var(--sp-2); background:transparent; color:var(--muted); border-radius:8px; font-weight:600; }
 .start-view-toggle-label { flex-grow:1; }
-.start-empty { box-sizing:border-box; width:100%; padding:var(--sp-3) 9px; color:var(--text); font-size:var(--fs-sm); white-space:normal; }
 /* Just the bar: no outer card behind or around the search field. */
 .start-search { height:45px; padding:0px 4px; display:flex; align-items:center; background:transparent; color:var(--text); border:0px solid transparent; cursor:default; }
 .start-search-field { flex-grow:1; height:32px; padding-left:var(--space-lg); display:flex; align-items:center; gap:var(--sp-3); color:var(--c-9ca3a9); background:transparent; border:1px solid var(--rim); border-radius:var(--r-lg); }
@@ -199,7 +198,6 @@ input { cursor:text; }
 .popup-header { position:relative; width:100%; height:32px; display:flex; align-items:center; justify-content:space-between; }
 .popup-header-title { flex-grow:1; min-width:0px; display:flex; align-items:center; justify-content:flex-start; font-size:17px; font-weight:700; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .network-toggle { height:30px; display:flex; flex-direction:row; align-items:center; gap:6px; padding:0px 6px; background:transparent; border:0px solid transparent; color:var(--text); }
-.network-group-title { width:100%; height:22px; color:var(--muted); font-size:var(--fs-md); font-weight:600; }
 .network-connected-row { width:100%; height:48px; box-sizing:border-box; display:flex; align-items:center; gap:10px; padding:0px var(--sp-3); background:var(--c-ffffff14); border-radius:16px; }
 .network-row { width:100%; height:48px; box-sizing:border-box; display:flex; align-items:center; gap:10px; padding:0px var(--sp-3); background:transparent; border:1px solid transparent; color:var(--text); border-radius:16px; cursor:default; }
 .network-row:hover { background:var(--c-ffffff14); }
@@ -217,7 +215,6 @@ input { cursor:text; }
 .start-list { width:100%; max-height:320px; display:flex; flex-direction:column; overflow-x:hidden; overflow-y:auto; scrollbar-width:none; }
 .audio-slot-label { flex-grow:1; }
 .network-secret { display:flex; align-items:center; gap:var(--space-sm); }
-.network-secret-value { flex-grow:1; min-height:20px; padding:0px var(--space-sm); background:transparent; border:1px solid var(--rim); border-radius:var(--radius-sm); }
 .calendar-head { display:flex; align-items:center; justify-content:space-between; }
 .calendar-year { color:var(--c-aeb4ba); }
 .calendar-week, .calendar-row { width:100%; height:29px; display:flex; align-items:center; }
