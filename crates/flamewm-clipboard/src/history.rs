@@ -202,6 +202,17 @@ mod tests {
     }
 
     #[test]
+    fn large_text_up_to_the_item_cap_is_kept_for_reserve() {
+        // A copy of several MiB must stay re-servable after its owner exits, so the keeper's text cap
+        // (`MAX_ITEM_BYTES`) must be admissible here.
+        let mut history = ClipHistory::new();
+        let large = Item::Text("y".repeat(4 << 20));
+        assert!(history.push(Item::Text("y".repeat(4 << 20))));
+        assert_eq!(history.newest(), Some(&large));
+        assert_eq!(history.bytes, 4 << 20);
+    }
+
+    #[test]
     fn file_lists_are_distinct_by_operation() {
         let paths = vec![PathBuf::from("/a")];
         let mut history = ClipHistory::new();

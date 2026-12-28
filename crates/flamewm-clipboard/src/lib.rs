@@ -64,10 +64,10 @@ const INCR_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// however steadily it progresses. Mirrors `owner.rs`'s
 /// `TRANSFER_MAX_LIFETIME`: a trickling owner cannot pin the reader forever.
 const INCR_MAX_LIFETIME: Duration = Duration::from_secs(30);
-/// Largest text value one read keeps, whole or summed across INCR chunks. A bigger value is refused.
+/// Largest text value the public `get_text`/`get_primary_text` read keeps, whole or summed across INCR
+/// chunks. A bigger value is refused. The keeper reads text up to `MAX_ITEM_BYTES` instead.
 const MAX_READ_BYTES: usize = 1 << 20;
-/// Largest file list or PNG image one read keeps, and the largest history item. Text keeps the
-/// smaller `MAX_READ_BYTES`.
+/// Largest text, file list or PNG image the keeper reads and keeps, and the largest history item.
 pub(crate) const MAX_ITEM_BYTES: usize = 16 << 20;
 /// Request length in 32-bit units for a `limit`-byte cap: enough to see one byte past the cap, so an
 /// oversize value is detected through `bytes_after` (or its length) instead of being pulled in full.
@@ -195,7 +195,11 @@ impl Clipboard {
         if paths.is_empty() {
             return Ok(None);
         }
-        let op = match requester.read_within(requester.kde_cut, deadline, limit)? {
+        // The cut marker is optional. It gets its own deadline: a file list that used up the shared
+        // one (a slow owner, or an INCR list that ran past it) must not leave the marker unread and
+        // turn a cut into a copy.
+        let cut_deadline = Instant::now() + GET_TIMEOUT;
+        let op = match requester.read_within(requester.kde_cut, cut_deadline, limit)? {
             Some(bytes) => codec::parse_kde_cut(&bytes),
             None => FileOp::Copy,
         };

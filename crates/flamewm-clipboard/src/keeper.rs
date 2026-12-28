@@ -25,7 +25,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::{CURRENT_TIME, NONE};
 
 use crate::history::{ClipHistory, Item, wipe};
-use crate::{Clipboard, MAX_ITEM_BYTES, MAX_READ_BYTES, codec, err, intern, owner};
+use crate::{Clipboard, MAX_ITEM_BYTES, codec, err, intern, owner};
 
 /// KDE/KeePassXC convention: owners advertising this target hold a password.
 const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
@@ -209,8 +209,10 @@ fn fetch(clipboard: &Clipboard, offered: &[Atom], offer: Offer) -> Option<Item> 
                 .map(|bytes| Item::Png(codec::shared(bytes)))
         })
         .or_else(|| {
+            // Kept text uses the same cap as every other history item: a copy the history can hold
+            // must survive its owner's exit, not be refused at the 1 MiB public read cap.
             clipboard
-                .get_text_within(MAX_READ_BYTES)
+                .get_text_within(MAX_ITEM_BYTES)
                 .ok()
                 .flatten()
                 .map(Item::Text)
