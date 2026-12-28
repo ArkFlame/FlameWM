@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// A typed snapshot that can be defaulted, copied for readers and shown in diagnostics.
 pub trait ConfigValue: Default + Clone + Debug {}
@@ -115,6 +115,13 @@ struct MemoryState<T> {
     changes: VecDeque<ConfigChange>,
 }
 
+/// Lock the double's state, ignoring poison. The state is plain data (an `Option`, a queue and the
+/// value), so it stays valid even when another thread panicked while holding the lock; one panic
+/// must not take down every later notice, save or watch call.
+fn lock_state<T>(state: &Mutex<MemoryState<T>>) -> MutexGuard<'_, MemoryState<T>> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Deterministic [`TypedConfigStore`] double for tests; it touches no filesystem.
 #[derive(Debug)]
 pub struct MemoryConfigStore<T> {
@@ -137,19 +144,17 @@ impl<T: ConfigValue> Default for MemoryConfigStore<T> {
 impl<T: ConfigValue> MemoryConfigStore<T> {
     /// Queue the single notice returned by the next `load`.
     pub fn set_load_notice(&self, notice: impl Into<String>) {
-        self.state.lock().expect("config store lock").load_notice = Some(notice.into());
+        lock_state(&self.state).load_notice = Some(notice.into());
     }
 
     /// Make the next `save` fail with `notice`, without changing the value or queuing a change.
     pub fn fail_next_save(&self, notice: impl Into<String>) {
-        self.state.lock().expect("config store lock").save_failure = Some(notice.into());
+        lock_state(&self.state).save_failure = Some(notice.into());
     }
 
     /// Push an external change, as a native notifier would.
     pub fn notify_external(&self) {
-        self.state
-            .lock()
-            .expect("config store lock")
+        lock_state(&self.state)
             .changes
             .push_back(ConfigChange::External);
     }
@@ -160,7 +165,7 @@ impl<T: ConfigValue> TypedConfigStore for MemoryConfigStore<T> {
     type Watch = MemoryWatch<T>;
 
     fn load(&self) -> Loaded<T> {
-        let mut state = self.state.lock().expect("config store lock");
+        let mut state = lock_state(&self.state);
         Loaded {
             value: state.value.clone(),
             notice: state.load_notice.take(),
@@ -168,7 +173,7 @@ impl<T: ConfigValue> TypedConfigStore for MemoryConfigStore<T> {
     }
 
     fn save(&self, value: &T) -> Result<(), String> {
-        let mut state = self.state.lock().expect("config store lock");
+        let mut state = lock_state(&self.state);
         if let Some(notice) = state.save_failure.take() {
             return Err(notice);
         }
@@ -192,11 +197,7 @@ pub struct MemoryWatch<T> {
 
 impl<T: ConfigValue> ConfigWatch for MemoryWatch<T> {
     fn next_change(&self) -> Option<ConfigChange> {
-        self.state
-            .lock()
-            .expect("config store lock")
-            .changes
-            .pop_front()
+        lock_state(&self.state).changes.pop_front()
     }
 }
 
@@ -218,6 +219,24 @@ mod tests {
                 value: Prefs::default(),
                 notice: None,
             }
+        );
+    }
+
+    #[test]
+    fn poisoned_lock_keeps_notices_and_saves_working() {
+        let store = MemoryConfigStore::<Prefs>::default();
+        let state = Arc::clone(&store.state);
+        let poisoner = std::thread::spawn(move || {
+            let _guard = state.lock().expect("lock before poison");
+            panic!("poison the config store lock");
+        });
+        assert!(poisoner.join().is_err());
+        store.set_load_notice("after poison");
+        store.fail_next_save("disk full");
+        assert_eq!(store.load().notice.as_deref(), Some("after poison"));
+        assert_eq!(
+            store.save(&Prefs { hidden: true }),
+            Err("disk full".to_string())
         );
     }
 

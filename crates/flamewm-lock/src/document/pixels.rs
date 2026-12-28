@@ -37,8 +37,18 @@ pub(super) fn avatar_runtime(settings: &LockSettings, size: u32) -> Result<Runti
     let Some(picture) = picture else {
         return Ok(ring);
     };
-    let Some(mut base) = RgbaImage::from_rgba8(ring.width, ring.height, ring.pixels.clone()) else {
-        return Ok(ring);
+    // `ring` came from `svg_image`, which already holds a validated straight-RGBA buffer of
+    // `width * height * 4` bytes, so the buffer moves into the base instead of being copied.
+    let RuntimeImage {
+        width,
+        height,
+        pixels,
+        ..
+    } = ring;
+    let mut base = RgbaImage {
+        width,
+        height,
+        pixels,
     };
     let offset = size.saturating_sub(inner) / 2;
     composite_over(&mut base, &picture, offset, offset);

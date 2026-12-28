@@ -18,6 +18,10 @@ pub const COMMANDCODE_BASE: &str = "https://api.commandcode.ai";
 /// Hard upper bound for one request, so a stalled provider never wedges its worker.
 pub const TIMEOUT_SECS: u32 = 10;
 
+/// Bound for the TCP/TLS connect phase alone, so an unreachable host fails fast inside the total
+/// bound above. Matches the weather provider's connect bound.
+const CONNECT_TIMEOUT_SECS: u32 = 4;
+
 /// Largest usage payload accepted (bytes).
 const MAX_BODY_BYTES: u32 = 1_048_576;
 
@@ -97,7 +101,7 @@ fn request(url: &str, headers: &[(&str, &str)]) -> Result<String, &'static str> 
         url,
         headers,
         max_time_secs: TIMEOUT_SECS,
-        connect_timeout_secs: None,
+        connect_timeout_secs: Some(CONNECT_TIMEOUT_SECS),
         max_bytes: u64::from(MAX_BODY_BYTES),
     })
     .map_err(curl_get::GetError::message)
