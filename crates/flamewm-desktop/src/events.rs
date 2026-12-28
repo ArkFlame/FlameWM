@@ -340,7 +340,7 @@ pub(crate) fn handle_surface(
             set_selection_overlay(document, state, None)?;
             let took = release_started.elapsed();
             if took >= std::time::Duration::from_millis(30) {
-                eprintln!("desktop: selection release took {took:?}");
+                flamewm_api::diag_eprintln!("desktop: selection release took {took:?}");
             }
         }
         UiActionPhase::Hover => {}
@@ -670,7 +670,7 @@ fn run_open_item(kind: DesktopItemKind, path: &Path) -> Result<(), String> {
             // same identity a WM or catalog launch uses instead of a bare file name.
             let id = flamewm_applications::desktop_id_for_path(path);
             let entry = DesktopEntry::from_placed_file_with_id(path, id.clone())
-                .map_err(|error| format!("{error:?}"))?
+                .map_err(|error| error.message)?
                 .ok_or_else(|| format!("desktop entry is not launchable: {}", path.display()))?;
             // Same process-wide in-flight owner as the other launch paths, keyed by the canonical
             // desktop id and this entry's path, so a duplicate activation of the same entry is
@@ -680,10 +680,10 @@ fn run_open_item(kind: DesktopItemKind, path: &Path) -> Result<(), String> {
                     entry.launch(&ApplicationLaunchOptions::default())
                 })
                 .unwrap_or(Ok(()))
-                .map_err(|error| format!("{error:?}"))
+                .map_err(|error| error.message)
         }
         LauncherOpen::RegularFile if kind == DesktopItemKind::Directory => {
-            flamewm_applications::open_directory(path).map_err(|error| format!("{error:?}"))
+            flamewm_applications::open_directory(path).map_err(|error| error.message)
         }
         LauncherOpen::RegularFile => {
             // The listing can predate a retarget: a link that now names a desktop entry must
@@ -694,8 +694,7 @@ fn run_open_item(kind: DesktopItemKind, path: &Path) -> Result<(), String> {
                     path.display()
                 ));
             }
-            flamewm_applications::open_target(path.as_os_str())
-                .map_err(|error| format!("{error:?}"))
+            flamewm_applications::open_target(path.as_os_str()).map_err(|error| error.message)
         }
     }
 }
@@ -755,7 +754,7 @@ pub(crate) fn report_open_failure(error: String) {
         .arg("Could not open item")
         .arg(body);
     if let Err(notify_error) = flamewm_applications::spawn_reaped(&mut command) {
-        eprintln!("desktop: notification unavailable: {notify_error}");
+        flamewm_api::diag_eprintln!("desktop: notification unavailable: {notify_error}");
     }
 }
 
