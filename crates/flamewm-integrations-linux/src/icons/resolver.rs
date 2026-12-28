@@ -153,7 +153,7 @@ impl IconResolver {
     /// Production callers pass the canonical [`IconLookupIndex::generation`].
     pub fn notify_theme_changed(&mut self, theme_generation: u64) {
         self.theme_generation = theme_generation;
-        self.theme_caches.note_generation_bump();
+        self.theme_caches.note_generation_bump(theme_generation);
         // Rasters are keyed by path, not by generation: an icon file replaced at the same path
         // must be decoded again under the new index.
         self.raster.clear();

@@ -112,16 +112,22 @@ impl IconThemeCaches {
             .sum()
     }
 
-    pub(super) fn clear_generation(&mut self) {
-        // Generations are key-scoped so no clear is required; this hook keeps
-        // the bound small if a host cycles generations rapidly.
-        while self.len() > EXISTS_CAP {
-            self.evict_one_exists();
-        }
+    /// Drops every generation except `current`. Their answers can no longer be reached, so keeping
+    /// them only inflates `len` and the memory estimate until the cap happens to evict them.
+    pub(super) fn retain_generation(&mut self, current: u64) {
+        let exists_len = &mut self.exists_len;
+        self.exists.retain(|generation, inner| {
+            if *generation == current {
+                return true;
+            }
+            *exists_len -= inner.len();
+            false
+        });
     }
 
-    pub(crate) fn note_generation_bump(&mut self) {
-        self.clear_generation();
+    /// Called when the owner adopts `generation` as current: frees the stale generations at once.
+    pub(crate) fn note_generation_bump(&mut self, generation: u64) {
+        self.retain_generation(generation);
     }
 }
 

@@ -54,8 +54,9 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct LaunchBadge {
     pending: Vec<Pending>,
-    /// Icon name and logical edge last requested. A launch with the same pair reuses the decoded icon.
-    icon_name: String,
+    /// Name, logical edge and device edge last requested. A launch with the same three reuses the
+    /// decoded icon. `None` until a request reached a worker, so a failed send is retried by the next launch.
+    requested: Option<(String, u32, u32)>,
     side: u32,
     /// Reduced motion: a static icon, sampled once per launch from the startup settings.
     still: bool,
@@ -88,15 +89,15 @@ impl LaunchBadge {
         });
         self.still = still;
         let side = motion::icon_side(cursor_size).round() as u32;
-        if icon != self.icon_name || side != self.side {
-            icon.clone_into(&mut self.icon_name);
-            self.side = side;
-            let physical = (f64::from(side) * scale).round().max(1.0) as u32;
-            self.request(Request {
+        self.side = side;
+        let physical = (f64::from(side) * scale).round().max(1.0) as u32;
+        if !same_request(self.requested.as_ref(), icon, side, physical) {
+            let sent = self.request(Request {
                 name: icon.to_owned(),
                 logical: side,
                 physical,
             });
+            self.requested = sent.then(|| (icon.to_owned(), side, physical));
         }
     }
 
@@ -162,28 +163,42 @@ impl LaunchBadge {
         .collect()
     }
 
-    fn request(&mut self, request: Request) {
+    /// Sends `request` to the icon worker, starting the worker on first use. Returns false when no
+    /// worker took it; the badge still bounces without an icon.
+    fn request(&mut self, request: Request) -> bool {
         if self.requests.is_none() {
-            let (tx, rx) = mpsc::channel();
-            let slot = Arc::new(Mutex::new(None));
-            let worker_slot = Arc::clone(&slot);
-            let root = flamewm_api::paths::workspace_packaged_root();
-            let spawned = std::thread::Builder::new()
-                .name("launch-badge-icon".to_owned())
-                .spawn(move || icon_worker(&root, &rx, &worker_slot));
-            if let Err(error) = spawned {
-                flamewm_api::diag_eprintln!(
-                    "flamewm-wayland: launch badge icon not loaded: {error}"
-                );
-                return;
-            }
-            self.requests = Some(tx);
-            self.slot = Some(slot);
+            self.spawn_worker();
         }
-        if let Some(tx) = &self.requests {
-            // A closed worker only loses the icon; the badge still shows its bounce.
-            let _ = tx.send(request);
+        let Some(tx) = &self.requests else {
+            return false;
+        };
+        let Err(mpsc::SendError(request)) = tx.send(request) else {
+            return true;
+        };
+        // The worker has exited (a decode panicked). Start a fresh one and send once more, so a single
+        // failure cannot silence every later launch icon for the rest of the session.
+        self.requests = None;
+        self.slot = None;
+        self.spawn_worker();
+        self.requests
+            .as_ref()
+            .is_some_and(|tx| tx.send(request).is_ok())
+    }
+
+    fn spawn_worker(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let slot = Arc::new(Mutex::new(None));
+        let worker_slot = Arc::clone(&slot);
+        let root = flamewm_api::paths::workspace_packaged_root();
+        let spawned = std::thread::Builder::new()
+            .name("launch-badge-icon".to_owned())
+            .spawn(move || icon_worker(&root, &rx, &worker_slot));
+        if let Err(error) = spawned {
+            flamewm_api::diag_eprintln!("flamewm-wayland: launch badge icon not loaded: {error}");
+            return;
         }
+        self.requests = Some(tx);
+        self.slot = Some(slot);
     }
 
     /// Moves a freshly decoded icon into a memory buffer. The lock is held only for the swap; the
@@ -223,6 +238,19 @@ fn bounce_rect(
     );
     let origin = motion::placement((pointer.x, pointer.y), cursor_size, side, output, bounce);
     motion::icon_rect(origin, side, bounce)
+}
+
+/// Whether the icon already requested is this name at this logical and device edge. The device edge
+/// counts: the same icon on an output with another scale needs a raster at that size.
+fn same_request(
+    requested: Option<&(String, u32, u32)>,
+    name: &str,
+    logical: u32,
+    physical: u32,
+) -> bool {
+    requested.is_some_and(|(held, side, device)| {
+        held.as_str() == name && *side == logical && *device == physical
+    })
 }
 
 /// Whether a launch stays pending: no window opened since spawn, and it has not timed out.
@@ -282,6 +310,18 @@ mod tests {
     fn launch_stays_pending_until_a_window_opens() {
         assert!(retained(4, at(0), 4, at(1_000)));
         assert!(!retained(4, at(0), 5, at(1_000)), "a new window ends it");
+    }
+
+    #[test]
+    fn a_new_output_scale_needs_its_own_raster() {
+        let held = ("firefox".to_owned(), 24, 24);
+        assert!(same_request(Some(&held), "firefox", 24, 24));
+        assert!(
+            !same_request(Some(&held), "firefox", 24, 48),
+            "the same icon at 2x needs a new raster"
+        );
+        assert!(!same_request(Some(&held), "gimp", 24, 24));
+        assert!(!same_request(None, "firefox", 24, 24), "nothing requested yet");
     }
 
     #[test]

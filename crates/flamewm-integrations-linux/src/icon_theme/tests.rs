@@ -167,6 +167,27 @@ fn exists_cache_is_generation_scoped_and_bounded() {
 }
 
 #[test]
+fn generation_bump_drops_stale_entries_at_once() {
+    let mut caches = IconThemeCaches::default();
+    for i in 0..10 {
+        let p = PathBuf::from(format!("/icons/old-{i}.png"));
+        caches.store_exists(&p, 1, true);
+    }
+    let live = Path::new("/icons/live.png");
+    caches.store_exists(live, 2, true);
+    assert_eq!(caches.len(), 11);
+    caches.note_generation_bump(2);
+    assert_eq!(caches.len(), 1, "generation 1 is unreachable and dropped now");
+    assert_eq!(caches.cached_exists(live, 2), Some(true));
+    assert_eq!(caches.cached_exists(Path::new("/icons/old-0.png"), 1), None);
+    assert_eq!(
+        caches.len(),
+        caches.exists.values().map(HashMap::len).sum(),
+        "exists_len tracks the live map"
+    );
+}
+
+#[test]
 fn exists_cache_frees_a_dead_generation_before_live_entries() {
     let mut caches = IconThemeCaches::default();
     let old = Path::new("/icons/dead-generation.png");
