@@ -113,6 +113,12 @@ impl FocusOrder {
         self.indices.len()
     }
 
+    /// Whether `index` is in this order, i.e. it was focusable and visible when the order was built.
+    #[must_use]
+    pub fn contains(&self, index: u32) -> bool {
+        self.rank.get(index as usize).is_some_and(|&rank| rank != 0)
+    }
+
     /// Next node after `current` in this order, wrapping (before it when `reverse`).
     /// Mirrors [`next_focusable_where`] for a `current` the order contains. A `current` that
     /// is focusable but filtered out (hidden) falls back to the document-order insertion
@@ -214,7 +220,8 @@ impl FocusOwner {
         self.handle_key_where(document, key, shift, |_| true)
     }
 
-    /// [`Self::handle_key`] with a visibility filter: Tab never lands on a node `visible` rejects.
+    /// [`Self::handle_key`] with a visibility filter: Tab never lands on a node `visible` rejects,
+    /// and Enter / Space never activate a focused node it rejects.
     pub fn handle_key_where(
         &mut self,
         document: &CompiledDocument,
@@ -224,9 +231,9 @@ impl FocusOwner {
     ) -> FocusKey {
         match key {
             "Tab" | "ISO_Left_Tab" => {
-                self.move_to(next_focusable_where(document, self.focus, shift, visible))
+                self.move_to(next_focusable_where(document, self.focus, shift, &visible))
             }
-            _ => self.handle_non_traversal(key),
+            _ => self.handle_non_traversal(key, visible),
         }
     }
 
@@ -236,7 +243,7 @@ impl FocusOwner {
     pub fn handle_key_in_order(&mut self, key: &str, shift: bool, order: &FocusOrder) -> FocusKey {
         match key {
             "Tab" | "ISO_Left_Tab" => self.move_to(order.next(self.focus, shift)),
-            _ => self.handle_non_traversal(key),
+            _ => self.handle_non_traversal(key, |index| order.contains(index)),
         }
     }
 
@@ -250,11 +257,13 @@ impl FocusOwner {
         }
     }
 
-    fn handle_non_traversal(&mut self, key: &str) -> FocusKey {
+    /// Enter and Space activate only a focus `live` accepts. A node focused and then hidden or
+    /// collapsed keeps the focus value but must not fire its action.
+    fn handle_non_traversal(&mut self, key: &str, live: impl Fn(u32) -> bool) -> FocusKey {
         match key {
             "Return" | "Enter" | "KP_Enter" | "space" | "Space" | " " => match self.focus {
-                Some(index) => FocusKey::Activate(index),
-                None => FocusKey::Ignored,
+                Some(index) if live(index) => FocusKey::Activate(index),
+                _ => FocusKey::Ignored,
             },
             _ => FocusKey::Ignored,
         }
@@ -278,7 +287,9 @@ mod tests {
 
     use crate::{CompiledDocument, CompiledNode, InteractionState, NodeKind, Style};
 
-    use super::{FocusKey, FocusOwner, action_for, next_focusable, next_focusable_where};
+    use super::{
+        FocusKey, FocusOrder, FocusOwner, action_for, next_focusable, next_focusable_where,
+    };
 
     fn node(kind: NodeKind, action: &'static str) -> CompiledNode {
         CompiledNode {
@@ -411,5 +422,36 @@ mod tests {
         assert!(owner.set(&doc, Some(3)));
         assert!(!owner.set(&doc, Some(3)));
         assert_eq!(owner.focus(), Some(3));
+    }
+
+    #[test]
+    fn enter_does_not_activate_a_focus_that_became_hidden() {
+        let doc = document();
+        let hidden_one = |index: u32| index != 1;
+        let mut owner = FocusOwner::default();
+        assert_eq!(owner.handle_key(&doc, "Tab", false), FocusKey::Moved);
+        assert_eq!(owner.focus(), Some(1));
+        assert_eq!(
+            owner.handle_key_where(&doc, "Return", false, hidden_one),
+            FocusKey::Ignored
+        );
+        assert_eq!(
+            owner.handle_key_where(&doc, "Return", false, |_| true),
+            FocusKey::Activate(1)
+        );
+
+        let order = FocusOrder::build(&doc, hidden_one);
+        assert!(!order.contains(1));
+        assert!(order.contains(4));
+        let mut owner = FocusOwner::default();
+        assert!(owner.set(&doc, Some(1)));
+        assert_eq!(
+            owner.handle_key_in_order("space", false, &order),
+            FocusKey::Ignored
+        );
+        assert_eq!(
+            owner.handle_key_in_order("space", false, &FocusOrder::build(&doc, |_| true)),
+            FocusKey::Activate(1)
+        );
     }
 }
