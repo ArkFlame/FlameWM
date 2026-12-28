@@ -45,6 +45,12 @@ enum ProcessRequest {
         start: u64,
         force: bool,
     },
+    /// SIGSTOP when `resume` is false, SIGCONT when true. Reversible, so the UI sends it unconfirmed.
+    Pause {
+        pid: u32,
+        start: u64,
+        resume: bool,
+    },
 }
 impl ProcessRequest {
     fn execute(self) -> String {
@@ -68,6 +74,22 @@ impl ProcessRequest {
             } => match model::kill(pid, start) {
                 Ok(()) => format!("SIGKILL sent to {pid}"),
                 Err(error) => format!("Cannot kill {pid}: {error}"),
+            },
+            Self::Pause {
+                pid,
+                start,
+                resume: false,
+            } => match model::pause(pid, start) {
+                Ok(()) => format!("SIGSTOP sent to {pid}"),
+                Err(error) => format!("Cannot pause {pid}: {error}"),
+            },
+            Self::Pause {
+                pid,
+                start,
+                resume: true,
+            } => match model::resume(pid, start) {
+                Ok(()) => format!("SIGCONT sent to {pid}"),
+                Err(error) => format!("Cannot resume {pid}: {error}"),
             },
         }
     }

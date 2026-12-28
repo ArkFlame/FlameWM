@@ -672,6 +672,22 @@ impl Application {
             }),
         }
     }
+    /// Pauses (SIGSTOP) or resumes (SIGCONT) the selected process. No confirmation: both are
+    /// reversible. The worker still re-checks PID/start identity before it sends anything.
+    fn pause_selected(&mut self, resume: bool) {
+        self.context = false;
+        self.confirm = None;
+        let Some((pid, start)) = self
+            .selected_process()
+            .map(|process| (process.pid, process.start))
+        else {
+            return;
+        };
+        match Self::protected(pid) {
+            Some(reason) => self.message = reason.into(),
+            None => self.enqueue(ProcessRequest::Pause { pid, start, resume }),
+        }
+    }
     pub(super) fn paint(&mut self, doc: &mut impl UiDocumentAccess) -> Result<(), String> {
         // Expire an unconsumed sub-row token: its paired forget belongs to the handler
         // that set it, before this paint. Clearing here bounds the token to that handler
@@ -1595,6 +1611,13 @@ impl Application {
                             nice: target,
                         });
                     }
+                }
+                "f4" => {
+                    let resume = key
+                        .modifiers
+                        .iter()
+                        .any(|modifier| modifier.eq_ignore_ascii_case("shift"));
+                    self.pause_selected(resume);
                 }
                 "f9" => self.ask(ConfirmAction::Terminate),
                 "delete"

@@ -1023,6 +1023,21 @@ pub fn kill(pid: u32, start: u64) -> Result<(), String> {
     })
 }
 
+/// Pauses a process with SIGSTOP. Reversible, so it needs no confirmation; the same identity checks
+/// as every other signal apply.
+pub fn pause(pid: u32, start: u64) -> Result<(), String> {
+    signal_with(pid, start, Signal::STOP, |pid| {
+        pidfd_open(pid, PidfdFlags::empty())
+    })
+}
+
+/// Resumes a paused process with SIGCONT.
+pub fn resume(pid: u32, start: u64) -> Result<(), String> {
+    signal_with(pid, start, Signal::CONT, |pid| {
+        pidfd_open(pid, PidfdFlags::empty())
+    })
+}
+
 fn terminate_with(
     pid: u32,
     start: u64,
