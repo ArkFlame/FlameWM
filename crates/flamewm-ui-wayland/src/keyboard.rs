@@ -6,6 +6,8 @@
 //! lock presenter share this state machine. They differ only in the keys they name, so decoding is
 //! generic over a [`KeyTranslate`].
 
+use std::cell::RefCell;
+use std::ffi::{OsStr, OsString};
 use std::marker::PhantomData;
 use std::os::fd::OwnedFd;
 
@@ -59,9 +61,14 @@ pub fn repeats(key: Key) -> bool {
     )
 }
 
-/// Keeps the compiled keymap and the modifier state the compositor last reported.
+/// Keeps the compiled keymap, the modifier state the compositor last reported, and the dead-key
+/// sequences the locale defines.
 pub struct KeyMapper {
     state: xkb::State,
+    /// Compose sequences such as `^` then `e` for `ê`. A press advances the sequence while decoding
+    /// only holds `&KeyMapper`, hence the `RefCell`. `None` when no table loads, and every press then
+    /// decodes as it did before compose existed.
+    compose: Option<RefCell<xkb::compose::State>>,
 }
 
 impl KeyMapper {
@@ -71,14 +78,25 @@ impl KeyMapper {
     #[must_use]
     pub fn new(keymap: &str) -> Option<Self> {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let compose = locale_compose_state(&context);
+        Self::compile(&context, keymap, compose)
+    }
+
+    /// [`KeyMapper::new`] with the compose sequences given instead of read from the locale.
+    fn compile(
+        context: &xkb::Context,
+        keymap: &str,
+        compose: Option<xkb::compose::State>,
+    ) -> Option<Self> {
         let map = xkb::Keymap::new_from_string(
-            &context,
+            context,
             keymap.to_owned(),
             xkb::KEYMAP_FORMAT_TEXT_V1,
             xkb::KEYMAP_COMPILE_NO_FLAGS,
         )?;
         Some(Self {
             state: xkb::State::new(&map),
+            compose: compose.map(RefCell::new),
         })
     }
 
@@ -100,14 +118,44 @@ impl KeyMapper {
     pub fn character(&self, keycode: u32) -> Option<char> {
         // Every press lands here, so the text is typed secret until it is wiped below.
         let mut text = self.state.key_get_utf8(keycode.into());
-        let mut characters = text.chars();
-        // Control characters (Escape, Backspace, Enter) are handled by keysym, not as text.
-        let character = match (characters.next(), characters.next()) {
-            (Some(first), None) if !first.is_control() => Some(first),
-            _ => None,
-        };
+        let character = single_char(&text);
         wipe_text(&mut text);
         character
+    }
+
+    /// Feeds a press's keysym to the compose sequence. `None` means no sequence is running and the
+    /// press decodes as it always did. `Some(None)` means the press started a sequence or cancelled
+    /// one, so it types nothing. `Some(Some(character))` means the sequence finished with `character`.
+    fn compose_press(&self, keysym: Keysym) -> Option<Option<char>> {
+        // NoSymbol is no key at all; it must not advance a sequence.
+        if keysym.raw() == 0 {
+            return None;
+        }
+        let mut state = self.compose.as_ref()?.borrow_mut();
+        state.feed(keysym);
+        match state.status() {
+            xkb::compose::Status::Nothing => None,
+            xkb::compose::Status::Composing => Some(None),
+            xkb::compose::Status::Cancelled => {
+                // The cancelling press is consumed, as KWin does; the next press starts afresh.
+                state.reset();
+                Some(None)
+            }
+            xkb::compose::Status::Composed => {
+                let mut text = state.utf8().unwrap_or_default();
+                state.reset();
+                let character = single_char(&text);
+                wipe_text(&mut text);
+                Some(character)
+            }
+        }
+    }
+
+    /// Abandons a sequence still waiting for its next key, such as when keyboard focus leaves.
+    pub fn reset_compose(&self) {
+        if let Some(compose) = self.compose.as_ref() {
+            compose.borrow_mut().reset();
+        }
     }
 
     /// Whether Caps Lock (the `Lock` modifier) is on for the state last applied.
@@ -134,39 +182,163 @@ fn wipe_text(text: &mut String) {
     std::hint::black_box(&bytes);
 }
 
+/// The one character `text` holds. Empty text, several characters, and control characters give
+/// `None`: Escape, Backspace and Enter are handled by keysym, not as text.
+fn single_char(text: &str) -> Option<char> {
+    let mut characters = text.chars();
+    match (characters.next(), characters.next()) {
+        (Some(first), None) if !first.is_control() => Some(first),
+        _ => None,
+    }
+}
+
+/// The compose state for the locale, as [`locale_compose_table`] finds its table.
+fn locale_compose_state(context: &xkb::Context) -> Option<xkb::compose::State> {
+    let table = locale_compose_table(context)?;
+    Some(xkb::compose::State::new(
+        &table,
+        xkb::compose::STATE_NO_FLAGS,
+    ))
+}
+
+/// The compose table both lock backends and the greeter use: the table for [`compose_locale`],
+/// else the built-in `C` table. `None` when neither loads, and keys then decode as before compose.
+#[must_use]
+pub fn locale_compose_table(context: &xkb::Context) -> Option<xkb::compose::Table> {
+    compose_locale()
+        .and_then(|locale| compose_table(context, &locale))
+        .or_else(|| compose_table(context, OsStr::new("C")))
+}
+
+/// The locale name a compose table is built for. The first set of `LC_ALL`, `LC_CTYPE` and `LANG`
+/// wins, as KWin reads it. A session without one, such as the greeter, which greetd starts with no
+/// user environment, uses the system locale a login session would inherit (see
+/// [`SYSTEM_LOCALE_FILES`]), so the greeter types the same accents as the user's lock.
+#[must_use]
+pub fn compose_locale() -> Option<OsString> {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
+        .or_else(system_locale)
+}
+
+/// Where distributions keep the system locale: Debian and Ubuntu, then systemd systems.
+const SYSTEM_LOCALE_FILES: [&str; 2] = ["/etc/default/locale", "/etc/locale.conf"];
+
+/// The system locale from [`SYSTEM_LOCALE_FILES`], the first file that names a valid one.
+fn system_locale() -> Option<OsString> {
+    SYSTEM_LOCALE_FILES.iter().find_map(|path| {
+        let text = read_system_file(path)?;
+        parse_locale_file(&text).map(OsString::from)
+    })
+}
+
+/// Reads a system locale file. Real ones are a few lines; the read is capped so an odd file cannot
+/// make the lock or the greeter allocate without bound.
+fn read_system_file(path: &str) -> Option<String> {
+    use std::io::Read;
+    /// Enough for any real locale file, far below what would matter to memory.
+    const MAX_LOCALE_FILE_BYTES: u64 = 64 << 10;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_LOCALE_FILE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// The locale a locale file names, with the same precedence as the environment. Quotes are removed
+/// and comment lines never match a name. Only letters, digits and `._-@` count, so a value can never
+/// name a path.
+#[must_use]
+fn parse_locale_file(text: &str) -> Option<String> {
+    let value_of = |key: &str| -> Option<String> {
+        text.lines().find_map(|line| {
+            let (name, value) = line.trim().split_once('=')?;
+            (name.trim() == key).then(|| value.trim().trim_matches(['"', '\'']).to_owned())
+        })
+    };
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|key| value_of(key).filter(|value| is_locale_name(value)))
+}
+
+fn is_locale_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'@'))
+}
+
+fn compose_table(context: &xkb::Context, locale: &OsStr) -> Option<xkb::compose::Table> {
+    xkb::compose::Table::new_from_locale(context, locale, xkb::compose::COMPILE_NO_FLAGS).ok()
+}
+
+/// Whether a keysym is a modifier: Shift, Control, Caps Lock, Alt, Super, Hyper, the ISO level and
+/// group locks (ISO Level 3 Shift is AltGr), Mode_switch and Num_Lock. These are the keysyms xkb's
+/// own `xkb_keysym_is_modifier` lists, so the X11 and Wayland paths agree. A modifier is not a
+/// character, and pressing one does not abandon an open dead-key sequence.
+#[must_use]
+pub fn is_modifier_keysym(raw: u32) -> bool {
+    matches!(raw, 0xffe1..=0xffee | 0xfe01..=0xfe13 | 0xff7e | 0xff7f)
+}
+
 /// Decodes one press (an xkb keycode) to the UI's key vocabulary, or `None` for a key the UI has no
-/// use for.
+/// use for. A press that is part of a dead-key sequence decodes to the sequence's character, or to
+/// nothing while the sequence is still open.
 #[must_use]
 pub fn decode(mapper: &KeyMapper, keycode: u32) -> Option<Key> {
-    match mapper.keysym(keycode) {
-        Keysym::BackSpace => Some(Key::Backspace),
-        Keysym::Escape => Some(Key::Escape),
-        Keysym::Return | Keysym::KP_Enter => Some(Key::Enter),
-        Keysym::Left => Some(Key::Left),
-        Keysym::Right => Some(Key::Right),
-        Keysym::Up => Some(Key::Up),
-        Keysym::Down => Some(Key::Down),
-        // Shift+Tab arrives as ISO_Left_Tab; the owner sees one Tab either way.
-        Keysym::Tab | Keysym::ISO_Left_Tab => Some(Key::Tab),
-        Keysym::Delete => Some(Key::Delete),
-        Keysym::Home => Some(Key::Home),
-        Keysym::End => Some(Key::End),
-        Keysym::Page_Up => Some(Key::PageUp),
-        Keysym::Page_Down => Some(Key::PageDown),
-        Keysym::F1 => Some(Key::Function(1)),
-        Keysym::F2 => Some(Key::Function(2)),
-        Keysym::F3 => Some(Key::Function(3)),
-        Keysym::F4 => Some(Key::Function(4)),
-        Keysym::F5 => Some(Key::Function(5)),
-        Keysym::F6 => Some(Key::Function(6)),
-        Keysym::F7 => Some(Key::Function(7)),
-        Keysym::F8 => Some(Key::Function(8)),
-        Keysym::F9 => Some(Key::Function(9)),
-        Keysym::F10 => Some(Key::Function(10)),
-        Keysym::F11 => Some(Key::Function(11)),
-        Keysym::F12 => Some(Key::Function(12)),
-        _ => mapper.character(keycode).map(Key::Char),
+    let keysym = mapper.keysym(keycode);
+    // A modifier is not a character and never touches a sequence. Shift, AltGr and Caps Lock can come
+    // between `^` and `e` without losing the `ê`, so this returns before any compose step runs.
+    if is_modifier_keysym(keysym.raw()) {
+        return None;
     }
+    if let Some(key) = named_key(keysym) {
+        // A named key is not a character, so it cannot continue a dead-key sequence. It abandons an
+        // open one and passes through, so a pending accent never swallows Enter or Backspace.
+        mapper.reset_compose();
+        return Some(key);
+    }
+    if let Some(composed) = mapper.compose_press(keysym) {
+        return composed.map(Key::Char);
+    }
+    mapper.character(keycode).map(Key::Char)
+}
+
+/// The keys that name an action rather than a character, or `None` for every other keysym.
+fn named_key(keysym: Keysym) -> Option<Key> {
+    Some(match keysym {
+        Keysym::BackSpace => Key::Backspace,
+        Keysym::Escape => Key::Escape,
+        Keysym::Return | Keysym::KP_Enter => Key::Enter,
+        Keysym::Left => Key::Left,
+        Keysym::Right => Key::Right,
+        Keysym::Up => Key::Up,
+        Keysym::Down => Key::Down,
+        // Shift+Tab arrives as ISO_Left_Tab; the owner sees one Tab either way.
+        Keysym::Tab | Keysym::ISO_Left_Tab => Key::Tab,
+        Keysym::Delete => Key::Delete,
+        Keysym::Home => Key::Home,
+        Keysym::End => Key::End,
+        Keysym::Page_Up => Key::PageUp,
+        Keysym::Page_Down => Key::PageDown,
+        Keysym::F1 => Key::Function(1),
+        Keysym::F2 => Key::Function(2),
+        Keysym::F3 => Key::Function(3),
+        Keysym::F4 => Key::Function(4),
+        Keysym::F5 => Key::Function(5),
+        Keysym::F6 => Key::Function(6),
+        Keysym::F7 => Key::Function(7),
+        Keysym::F8 => Key::Function(8),
+        Keysym::F9 => Key::Function(9),
+        Keysym::F10 => Key::Function(10),
+        Keysym::F11 => Key::Function(11),
+        Keysym::F12 => Key::Function(12),
+        _ => return None,
+    })
 }
 
 /// Names the keys an owner cares about. The keymap and the modifiers are shared; this says what a
@@ -271,6 +443,9 @@ impl<T: KeyTranslate> Keyboard<T> {
     /// the focused client, so they would stay held. Locked state (Caps Lock) belongs to the keyboard,
     /// not to focus, and is kept. The layout group is keyboard state too, so it is kept as well.
     pub fn release_transient_modifiers(&mut self) {
+        if let Some(mapper) = self.mapper.as_ref() {
+            mapper.reset_compose();
+        }
         let (_, _, locked, group) = self.mods;
         self.set_mods(0, 0, locked, group);
     }
@@ -352,6 +527,10 @@ fn read_keymap(fd: OwnedFd, size: u32) -> Option<String> {
     while bytes.last() == Some(&0) {
         bytes.pop();
     }
+    // xkbcommon 0.8 builds a C string from the keymap and unwraps it, so an interior NUL would panic.
+    if bytes.contains(&0) {
+        return None;
+    }
     String::from_utf8(bytes).ok()
 }
 
@@ -382,6 +561,8 @@ mod tests {
             <LEFT> = 113; <RGHT> = 114;
             <TAB> = 23; <DELE> = 119; <HOME> = 110; <END> = 115;
             <PGUP> = 112; <PGDN> = 117; <FK12> = 96;
+            <DCIR> = 20; <AD03> = 26; <AB02> = 53;
+            <LFSH> = 50; <RALT> = 108;
         };
         xkb_types "minimal" {
             type "ALPHABETIC" {
@@ -403,8 +584,13 @@ mod tests {
             key <RTRN> { [ Return ] };
             key <BKSP> { [ BackSpace ] };
             key <CAPS> { [ Caps_Lock ] };
+            key <LFSH> { [ Shift_L ] };
+            key <RALT> { [ ISO_Level3_Shift ] };
             key <LEFT> { [ Left ] };
             key <RGHT> { [ Right ] };
+            key <DCIR> { [ dead_circumflex ] };
+            key <AD03> { [ e, E ] };
+            key <AB02> { [ x, X ] };
             modifier_map Lock { <CAPS> };
         };
     };"#;
@@ -475,6 +661,142 @@ mod tests {
     fn a_key_with_no_keymap_yet_is_dropped_safely() {
         let mut input = Input::default();
         assert_eq!(input.key(38 - EVDEV_TO_XKB, KeyState::Pressed), None);
+    }
+
+    /// An input whose compose table has one sequence, `dead_circumflex` then `e`, and no locale.
+    fn input_with_circumflex() -> Input {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let table = xkb::compose::Table::new_from_buffer(
+            &context,
+            r#"<dead_circumflex> <e> : "ê""#,
+            "C",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("a compose table from a buffer");
+        let compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        let mut input = Input::default();
+        input.mapper = KeyMapper::compile(&context, KEYMAP, Some(compose));
+        input
+    }
+
+    #[test]
+    fn a_dead_key_then_a_letter_makes_the_accented_letter() {
+        let mut input = input_with_circumflex();
+        assert_eq!(
+            input.key(20 - EVDEV_TO_XKB, KeyState::Pressed),
+            None,
+            "the dead key types nothing by itself"
+        );
+        assert_eq!(
+            input.key(26 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Char('ê'))
+        );
+    }
+
+    #[test]
+    fn a_letter_that_cancels_a_dead_key_is_consumed_and_the_next_letter_is_plain() {
+        let mut input = input_with_circumflex();
+        assert_eq!(input.key(20 - EVDEV_TO_XKB, KeyState::Pressed), None);
+        assert_eq!(
+            input.key(53 - EVDEV_TO_XKB, KeyState::Pressed),
+            None,
+            "x does not complete the sequence, so it is consumed"
+        );
+        assert_eq!(
+            input.key(26 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Char('e'))
+        );
+    }
+
+    #[test]
+    fn leaving_focus_abandons_an_open_dead_key() {
+        let mut input = input_with_circumflex();
+        assert_eq!(input.key(20 - EVDEV_TO_XKB, KeyState::Pressed), None);
+        input.release_transient_modifiers();
+        assert_eq!(
+            input.key(26 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Char('e'))
+        );
+    }
+
+    #[test]
+    fn enter_passes_through_an_open_dead_key() {
+        let mut input = input_with_circumflex();
+        assert_eq!(input.key(20 - EVDEV_TO_XKB, KeyState::Pressed), None);
+        assert_eq!(
+            input.key(36 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Enter),
+            "Enter is a named key and is not swallowed by the open sequence"
+        );
+        assert_eq!(
+            input.key(26 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Char('e')),
+            "Enter abandoned the sequence, so e is plain"
+        );
+    }
+
+    #[test]
+    fn shift_altgr_and_caps_lock_leave_an_open_dead_key_alone() {
+        let mut input = input_with_circumflex();
+        assert_eq!(input.key(20 - EVDEV_TO_XKB, KeyState::Pressed), None);
+        for modifier in [50, 108, 66] {
+            // Shift_L, ISO_Level3_Shift (AltGr) and Caps_Lock, as xkb codes.
+            assert_eq!(
+                input.key(modifier - EVDEV_TO_XKB, KeyState::Pressed),
+                None,
+                "a modifier types nothing"
+            );
+        }
+        assert_eq!(
+            input.key(26 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Char('ê')),
+            "no modifier abandoned the dead key, so the accent still lands"
+        );
+    }
+
+    #[test]
+    fn modifier_keysyms_are_the_ones_xkb_ignores() {
+        for raw in [
+            0xffe1, // Shift_L
+            0xffe5, // Caps_Lock
+            0xffeb, // Super_L
+            0xfe03, // ISO_Level3_Shift
+            0xff7e, // Mode_switch
+            0xff7f, // Num_Lock
+        ] {
+            assert!(is_modifier_keysym(raw), "{raw:#x} is a modifier");
+        }
+        for raw in [0x61, 0xff0d, 0xfe5e, 0xff08] {
+            assert!(!is_modifier_keysym(raw), "{raw:#x} is not a modifier");
+        }
+    }
+
+    #[test]
+    fn system_locale_file_names_the_compose_locale() {
+        assert_eq!(
+            parse_locale_file("# set by the installer\nLANG=\"de_DE.UTF-8\"\n").as_deref(),
+            Some("de_DE.UTF-8")
+        );
+        assert_eq!(
+            parse_locale_file("LANG=en_US.UTF-8\nLC_CTYPE='fr_FR.UTF-8'\n").as_deref(),
+            Some("fr_FR.UTF-8"),
+            "LC_CTYPE outranks LANG, as in the environment"
+        );
+        assert_eq!(
+            parse_locale_file("LANG=$(reboot)\n"),
+            None,
+            "a value that is not a locale name is refused"
+        );
+        assert_eq!(parse_locale_file("LANGUAGE=de\n"), None);
+    }
+
+    #[test]
+    fn the_c_locale_table_build_does_not_panic() {
+        // Only the build is checked: a machine without the X locale data has no table, and
+        // `locale_compose_state` then decodes as before.
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let _ = compose_table(&context, OsStr::new("C"));
     }
 
     #[test]

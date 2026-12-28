@@ -28,7 +28,7 @@ rustix = { workspace = true, features = ["event"] }
 default = ["x11", "wayland"]
 # X11 presentation (the `flamewm-lock` binary). A Wayland adapter enables the shared
 # core instead, which must build with this off.
-x11 = ["dep:flamewm-ui-x11"]
+x11 = ["dep:flamewm-ui-x11", "dep:xkbcommon"]
 wayland = ["dep:wayland-client", "dep:wayland-protocols", "dep:xkbcommon"]
 
 [dependencies.flamewm-ui-x11]
@@ -41,7 +41,8 @@ optional = true
 workspace = true
 optional = true
 
-# Key decoding for the Wayland presenter: a client compiles the keymap the seat sends.
+# Key decoding: the Wayland presenter compiles the keymap the seat sends, and the X11 lock runs
+# dead-key sequences through the locale's compose table (both enable it through their feature).
 [dependencies.xkbcommon]
 version = "0.8"
 optional = true

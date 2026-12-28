@@ -7,17 +7,18 @@
 
 use std::time::{Duration, Instant};
 
+use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
-use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::{self, Axis, ButtonState, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
-use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
@@ -143,6 +144,9 @@ pub(crate) struct Client {
     scroll: PointerScroll,
     /// The seat's touch device, acquired when advertised like the pointer.
     touch: Option<WlTouch>,
+    /// The touch point that acts as the left button: its id and the surface it went down on. It ends
+    /// with its Up or Cancel, with the device, or when its surface is gone (see `touch_is_live`).
+    touch_point: Option<(i32, ObjectId)>,
     /// When `on_timer` next needs a call, as its last [`Tick`] said.
     timer_next: Option<Instant>,
     on_key: Option<KeyFn>,
@@ -167,6 +171,11 @@ pub(crate) struct Window {
     width: u32,
     height: u32,
     scale_120: u32,
+    /// Integer buffer scale for a window without a viewport: the output's `wl_output.scale`, or the
+    /// surface's `preferred_buffer_scale` when the compositor sends one. Always at least 1.
+    integer_scale: i32,
+    /// `preferred_buffer_scale` has set `integer_scale`, so output scales no longer change it.
+    scale_from_surface: bool,
     /// The compositor has sent its first configure; a buffer may be attached only after it.
     configured: bool,
     /// The frame must be painted again. Stays set while every buffer is busy.
@@ -236,6 +245,7 @@ impl Client {
             pending_scrolls: Vec::new(),
             scroll: PointerScroll::default(),
             touch: None,
+            touch_point: None,
             timer_next: None,
             on_key,
             on_click,
@@ -282,7 +292,8 @@ impl Client {
             return;
         }
         // Version 4 adds names and descriptions the window does not use; the object is what it needs.
-        let output: WlOutput = registry.bind(name, version.clamp(1, 4), qh, ());
+        // The output carries its registry name, so its `scale` event finds the window on it.
+        let output: WlOutput = registry.bind(name, version.clamp(1, 4), qh, name);
         let window = Window::new(
             &self.globals,
             qh,
@@ -429,9 +440,27 @@ impl Client {
         Ok(())
     }
 
-    /// Releases the touch device the seat withdrew. A touch still down is ended by the compositor's
-    /// cancel, so no release is queued here.
+    /// Whether `id` is the touch point acting as the left button.
+    fn holds_touch(&self, id: i32) -> bool {
+        self.touch_point
+            .as_ref()
+            .is_some_and(|(held, _)| *held == id)
+    }
+
+    /// Whether the held touch point is still on a window this client owns. A point whose surface is
+    /// gone gets no Up, so it must not keep the next finger from pressing.
+    fn touch_is_live(&self) -> bool {
+        self.touch_point.as_ref().is_some_and(|(_, surface)| {
+            self.windows
+                .iter()
+                .any(|window| window.surface.id() == *surface)
+        })
+    }
+
+    /// Releases the touch device the seat withdrew. The compositor cancels points still down when the
+    /// device goes, so no release is queued; the held point is forgotten here.
     fn release_touch(&mut self) {
+        self.touch_point = None;
         if let Some(touch) = self.touch.take()
             && touch.version() >= 3
         {
@@ -532,7 +561,8 @@ impl Window {
         output: Option<&WlOutput>,
         fullscreen: bool,
     ) -> Self {
-        let surface = globals.compositor.create_surface(qh, ());
+        // The surface carries its key, so `preferred_buffer_scale` finds this window.
+        let surface = globals.compositor.create_surface(qh, key);
         let xdg = globals.wm_base.get_xdg_surface(&surface, qh, key);
         let toplevel = xdg.get_toplevel(qh, key);
         toplevel.set_title(spec.title.clone());
@@ -573,14 +603,17 @@ impl Window {
             width: spec.width,
             height: spec.height,
             scale_120: SCALE_ONE,
+            integer_scale: 1,
+            scale_from_surface: false,
             configured: false,
             dirty: true,
             buffers: BufferCache::default(),
         }
     }
 
-    /// The buffer size and the scale to paint at. Without a viewport the buffer is the logical size
-    /// and the scale is 1; with one, the buffer holds device pixels and the viewport maps it back.
+    /// The buffer size and the scale to paint at. With a viewport the buffer holds device pixels at
+    /// the fractional scale and the viewport maps it back. Without one, the buffer holds the logical
+    /// size times the integer buffer scale, and `set_buffer_scale` maps it back.
     fn physical(&self) -> (u32, u32, f32) {
         match self.viewport {
             Some(_) => (
@@ -588,8 +621,27 @@ impl Window {
                 scaled(self.height, self.scale_120),
                 self.scale_120 as f32 / SCALE_ONE as f32,
             ),
-            None => (self.width, self.height, 1.0),
+            None => {
+                let scale = self.integer_scale.max(1) as u32;
+                (
+                    self.width.saturating_mul(scale),
+                    self.height.saturating_mul(scale),
+                    scale as f32,
+                )
+            }
         }
+    }
+
+    /// Applies an integer buffer scale on the fallback path (no viewport). Takes effect with the next
+    /// commit, which the repaint this asks for makes. Ignored with a viewport, which maps device
+    /// pixels itself, and when the scale is unchanged or not positive.
+    fn set_integer_scale(&mut self, scale: i32) {
+        if self.viewport.is_some() || scale < 1 || scale == self.integer_scale {
+            return;
+        }
+        self.integer_scale = scale;
+        self.surface.set_buffer_scale(scale);
+        self.dirty = true;
     }
 
     /// A pointer position over this window in device pixels, on the grid the frame is painted on.
@@ -708,8 +760,6 @@ impl Dispatch<WlRegistry, GlobalListContents> for Client {
 delegate_noop!(Client: WlCompositor);
 delegate_noop!(Client: WlShmPool);
 delegate_noop!(Client: ignore WlShm);
-delegate_noop!(Client: ignore WlSurface);
-delegate_noop!(Client: ignore WlOutput);
 delegate_noop!(Client: ZxdgDecorationManagerV1);
 delegate_noop!(Client: ignore ZxdgToplevelDecorationV1);
 delegate_noop!(Client: WpFractionalScaleManagerV1);
@@ -795,6 +845,50 @@ impl Dispatch<XdgToplevel, OutputId> for Client {
             }
             xdg_toplevel::Event::Close => state.exit = true,
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlOutput, OutputId> for Client {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        output: &OutputId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let wl_output::Event::Scale { factor } = event else {
+            return;
+        };
+        // Only the window on this output follows its scale, and only when the surface has no
+        // preferred scale of its own.
+        if let Some(window) = state
+            .windows
+            .iter_mut()
+            .find(|window| window.key == *output && !window.scale_from_surface)
+        {
+            window.set_integer_scale(factor);
+        }
+    }
+}
+
+impl Dispatch<WlSurface, OutputId> for Client {
+    fn event(
+        state: &mut Self,
+        _: &WlSurface,
+        event: wl_surface::Event,
+        key: &OutputId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // `preferred_buffer_scale` (surface version 6) is the compositor's integer scale for this surface.
+        let wl_surface::Event::PreferredBufferScale { factor } = event else {
+            return;
+        };
+        if let Some(window) = state.windows.iter_mut().find(|window| window.key == *key) {
+            window.scale_from_surface = true;
+            window.set_integer_scale(factor);
         }
     }
 }
@@ -1029,9 +1123,18 @@ impl Dispatch<WlTouch, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         // The first touch point acts as the left button: a down is a press at its position, an up or
-        // a cancel is the release. Further points are not tracked.
+        // a cancel is the release. Other points are ignored, so a second finger neither clicks nor
+        // moves the hover.
         match event {
-            wl_touch::Event::Down { surface, x, y, .. } => {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } => {
+                // A second finger neither clicks nor moves the hover. A held point with this same id
+                // cannot be another finger, so its Up was lost and this down replaces it.
+                if !state.holds_touch(id) && state.touch_is_live() {
+                    return;
+                }
+                state.touch_point = Some((id, surface.id()));
                 state.hover = state
                     .windows
                     .iter()
@@ -1047,13 +1150,21 @@ impl Dispatch<WlTouch, ()> for Client {
                     state.pending_clicks.push(point);
                 }
             }
-            wl_touch::Event::Motion { x, y, .. } => {
+            wl_touch::Event::Motion { id, x, y, .. } if state.holds_touch(id) => {
                 if let Some(hover) = state.hover.as_mut() {
                     hover.x = x;
                     hover.y = y;
                 }
             }
-            wl_touch::Event::Up { .. } | wl_touch::Event::Cancel => state.pending_releases += 1,
+            wl_touch::Event::Up { id, .. } if state.holds_touch(id) => {
+                state.touch_point = None;
+                state.pending_releases += 1;
+            }
+            wl_touch::Event::Cancel => {
+                if state.touch_point.take().is_some() {
+                    state.pending_releases += 1;
+                }
+            }
             _ => {}
         }
     }

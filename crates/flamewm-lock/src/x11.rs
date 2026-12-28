@@ -9,6 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use flamewm_api::keysym::keysym_char;
+use flamewm_ui_wayland::keyboard::locale_compose_table;
+use xkbcommon::xkb;
 
 use crate::secret::push_key;
 use crate::state::Key;
@@ -69,6 +71,8 @@ const KEYSYM_KP_DIVIDE: c_ulong = 0xffaf;
 const KEYSYM_KP_0: c_ulong = 0xffb0;
 const KEYSYM_KP_9: c_ulong = 0xffb9;
 const KEYSYM_KP_EQUAL: c_ulong = 0xffbd;
+
+const KEYSYM_NO_SYMBOL: c_ulong = 0;
 
 /// Interval between grab attempts while waiting for another client to let go.
 const GRAB_RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -393,6 +397,8 @@ pub struct Session {
     xi_select: Option<XiSelectEventsFn>,
     /// When the last event-driven re-grab ran; see [`REGRAB_SPACING`].
     last_regrab: Option<Instant>,
+    /// Dead-key and Compose state for the locale, fed every key press; `None` when no table loads.
+    compose: Option<Compose>,
 }
 
 impl Session {
@@ -433,6 +439,7 @@ impl Session {
             dpms: Dpms::load(),
             xi_select,
             last_regrab: None,
+            compose: Compose::new(),
         };
         session.select_raw_input();
         Ok(session)
@@ -513,20 +520,26 @@ impl Session {
                         // ignore synthetic events.
                         batch.keys.presses += 1;
                         let press = &*(event.0.as_ptr().cast::<XKeyEvent>());
-                        if let Some(key) = decode_key(self.display, press) {
+                        if let Some(key) = decode_key(self.display, press, &mut self.compose) {
                             push_key(&mut batch.keys.keys, key);
                         }
                     }
                     MAPPING_NOTIFY => {
                         // Xlib requires the keyboard map refreshed before keycodes decode again.
                         XRefreshKeyboardMapping(&raw mut event);
+                        reset_compose(&mut self.compose);
                         reassert = true;
                     }
                     FOCUS_OUT => {
+                        // A sequence cannot survive the focus leaving: the next press starts afresh.
+                        reset_compose(&mut self.compose);
                         let focus = &*(event.0.as_ptr().cast::<XFocusEvent>());
                         reassert |= focus_out_reasserts(focus.mode);
                     }
-                    KEYMAP_NOTIFY => reassert = true,
+                    KEYMAP_NOTIFY => {
+                        reset_compose(&mut self.compose);
+                        reassert = true;
+                    }
                     BUTTON_PRESS | BUTTON_RELEASE | MOTION_NOTIFY => {
                         if !synthetic {
                             batch.pointer = true;
@@ -743,40 +756,166 @@ unsafe fn keysym_at(
 
 /// Maps a key press to a lock key. Only unmodified or Shift-modified printable
 /// keys produce characters, and ISO Level 3 (`AltGr`) selects the third level; Control, Alt and
-/// Super combinations are dropped.
+/// Super combinations are dropped. A dead key opens a Compose sequence in `compose`, and the press
+/// that completes it yields the composed character.
 ///
 /// # Safety
 /// `display` must be a live connection and `event` a `KeyPress` from it.
-unsafe fn decode_key(display: *mut Display, event: &XKeyEvent) -> Option<Key> {
-    if event.state & (CONTROL_MASK | MOD1_MASK | MOD4_MASK) != 0 {
-        return None;
-    }
-    let shift = event.state & SHIFT_MASK != 0;
+unsafe fn decode_key(
+    display: *mut Display,
+    event: &XKeyEvent,
+    compose: &mut Option<Compose>,
+) -> Option<Key> {
     // The layout group the server reports for this press (XkbGroupForCoreState).
     let group = (event.state >> 13) & 3;
     let keycode = event.keycode as c_uchar;
+    // SAFETY: the caller guarantees a live display; the keycode comes from the server.
+    let base = unsafe { keysym_at(display, keycode, group, 0) };
+    if is_modifier_keysym(base) {
+        // A modifier is not a character and never abandons a sequence, even with Control, Alt or
+        // Super already held. Shift, AltGr and Caps Lock can come between `^` and `e`.
+        return None;
+    }
+    if event.state & (CONTROL_MASK | MOD1_MASK | MOD4_MASK) != 0 {
+        // A shortcut-style press is not part of a dead-key sequence.
+        reset_compose(compose);
+        return None;
+    }
+    let shift = event.state & SHIFT_MASK != 0;
     if event.state & MOD2_MASK != 0 && !shift {
         // With NumLock on, a keypad key's level 1 is its digit or operator (xkb's keypad rule).
         // Other keys have no keypad keysym at level 1, so `keypad_char` returns None for them.
-        // SAFETY: the caller guarantees a live display; the keycode comes from the server.
+        // SAFETY: as above.
         let keypad = unsafe { keysym_at(display, keycode, group, 1) };
         if let Some(key) = keypad_char(keypad) {
+            reset_compose(compose);
             return Some(key);
         }
     }
-    // SAFETY: as above.
-    let base = unsafe { keysym_at(display, keycode, group, 0) };
     let caps = event.state & LOCK_MASK != 0;
     let level = c_uint::from(uses_upper_group(base, shift, caps))
         + 2 * c_uint::from(event.state & MOD5_MASK != 0);
     // SAFETY: as above.
     let keysym = unsafe { keysym_at(display, keycode, group, level) };
+    if let Some(key) = named_key(keysym) {
+        // A named key is not a character: it abandons an open sequence and passes through.
+        reset_compose(compose);
+        return Some(key);
+    }
+    match compose
+        .as_mut()
+        .map_or(ComposeStep::Pass, |state| state.feed(keysym))
+    {
+        ComposeStep::Pass => keysym_char(keysym).map(Key::Char),
+        ComposeStep::Consume => None,
+        ComposeStep::Char(character) => Some(Key::Char(character)),
+    }
+}
+
+/// The keys that name an action rather than a character, or `None` for every other keysym.
+#[must_use]
+fn named_key(keysym: c_ulong) -> Option<Key> {
     match keysym {
         KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_LINEFEED => Some(Key::Enter),
         KEYSYM_BACKSPACE => Some(Key::Backspace),
         KEYSYM_ESCAPE => Some(Key::Escape),
         KEYSYM_F1..=KEYSYM_F4 => Some(Key::Function((keysym - KEYSYM_F1) as u8 + 1)),
-        _ => keysym_char(keysym).map(Key::Char),
+        _ => None,
+    }
+}
+
+/// What the compose state made of one key press.
+#[derive(Debug, PartialEq, Eq)]
+enum ComposeStep {
+    /// No sequence is open, or the press cancelled one, and the keysym decodes as usual.
+    Pass,
+    /// The press opened or cancelled a sequence and types nothing.
+    Consume,
+    /// The press completed a sequence with this character.
+    Char(char),
+}
+
+/// Dead-key and Compose state for the X11 lock. The table is built from the locale once per
+/// session; the state is reset whenever a sequence ends.
+struct Compose {
+    state: xkb::compose::State,
+    // Kept alive for the life of `state`; declared after it so it drops after.
+    _table: xkb::compose::Table,
+    _context: xkb::Context,
+}
+
+impl Compose {
+    /// Builds the table for the session's locale, as the Wayland path does. `None` disables compose,
+    /// so keys decode as before.
+    #[must_use]
+    fn new() -> Option<Self> {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let table = locale_compose_table(&context)?;
+        Some(Self::from_table(context, table))
+    }
+
+    fn from_table(context: xkb::Context, table: xkb::compose::Table) -> Self {
+        let state = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        Self {
+            state,
+            _table: table,
+            _context: context,
+        }
+    }
+
+    /// Feeds the keysym of one press. Modifier keysyms and `NoSymbol` (a key with no symbol in the
+    /// layout) are skipped: they neither type nor cancel a sequence.
+    fn feed(&mut self, keysym: c_ulong) -> ComposeStep {
+        if keysym == KEYSYM_NO_SYMBOL || is_modifier_keysym(keysym) {
+            return ComposeStep::Pass;
+        }
+        let Ok(raw) = u32::try_from(keysym) else {
+            return ComposeStep::Pass;
+        };
+        self.state.feed(xkb::Keysym::new(raw));
+        match self.state.status() {
+            xkb::compose::Status::Nothing => ComposeStep::Pass,
+            xkb::compose::Status::Composing => ComposeStep::Consume,
+            // The cancelling press is not part of the sequence and types as it would without
+            // compose; the dead key or Compose key before it typed nothing either way.
+            xkb::compose::Status::Cancelled => {
+                self.state.reset();
+                ComposeStep::Pass
+            }
+            xkb::compose::Status::Composed => {
+                let text = self.state.utf8();
+                self.state.reset();
+                single_char(text.as_deref()).map_or(ComposeStep::Consume, ComposeStep::Char)
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.state.reset();
+    }
+}
+
+/// Abandons an open dead-key sequence, if the session has a compose state.
+fn reset_compose(compose: &mut Option<Compose>) {
+    if let Some(compose) = compose {
+        compose.reset();
+    }
+}
+
+/// Whether a keysym is a modifier (Shift, AltGr, Caps Lock and the rest). The list is shared with the
+/// Wayland path, so both backends keep a sequence open across the same keys.
+#[must_use]
+fn is_modifier_keysym(keysym: c_ulong) -> bool {
+    u32::try_from(keysym).is_ok_and(flamewm_ui_wayland::keyboard::is_modifier_keysym)
+}
+
+/// The one printable character in `text`, or `None` for an empty, multi-character or control string.
+#[must_use]
+fn single_char(text: Option<&str>) -> Option<char> {
+    let mut chars = text?.chars();
+    match (chars.next(), chars.next()) {
+        (Some(character), None) if !character.is_control() => Some(character),
+        _ => None,
     }
 }
 
@@ -951,5 +1090,73 @@ mod tests {
             assert_ne!(mask & BUTTON_RELEASE_MASK, 0);
             assert_ne!(mask & FOCUS_CHANGE_MASK, 0);
         }
+    }
+
+    const KEYSYM_DEAD_CIRCUMFLEX: c_ulong = 0xfe5e;
+    const KEYSYM_LOWER_E: c_ulong = 0x65;
+    const KEYSYM_LOWER_X: c_ulong = 0x78;
+
+    /// A compose state with one rule, built from a buffer so no locale or display is needed.
+    fn test_compose() -> Compose {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let table = xkb::compose::Table::new_from_buffer(
+            &context,
+            "<dead_circumflex> <e> : \"ê\"\n",
+            "C",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("the test rule parses");
+        Compose::from_table(context, table)
+    }
+
+    #[test]
+    fn dead_key_then_letter_composes_one_character() {
+        let mut compose = test_compose();
+        assert_eq!(compose.feed(KEYSYM_DEAD_CIRCUMFLEX), ComposeStep::Consume);
+        assert_eq!(compose.feed(KEYSYM_LOWER_E), ComposeStep::Char('ê'));
+        // The sequence ended, so the next letter is an ordinary press.
+        assert_eq!(compose.feed(KEYSYM_LOWER_E), ComposeStep::Pass);
+    }
+
+    #[test]
+    fn unmatched_key_cancels_the_sequence_and_still_types() {
+        let mut compose = test_compose();
+        assert_eq!(compose.feed(KEYSYM_DEAD_CIRCUMFLEX), ComposeStep::Consume);
+        assert_eq!(compose.feed(KEYSYM_LOWER_X), ComposeStep::Pass);
+        assert_eq!(compose.feed(KEYSYM_LOWER_E), ComposeStep::Pass);
+    }
+
+    #[test]
+    fn modifier_press_does_not_disturb_an_open_sequence() {
+        let mut compose = test_compose();
+        assert_eq!(compose.feed(KEYSYM_DEAD_CIRCUMFLEX), ComposeStep::Consume);
+        // Shift_L, ISO_Level3_Shift (AltGr) and Caps_Lock: none of them cancels the sequence.
+        for modifier in [0xffe1, 0xfe03, 0xffe5] {
+            assert_eq!(compose.feed(modifier), ComposeStep::Pass);
+        }
+        assert_eq!(compose.feed(KEYSYM_LOWER_E), ComposeStep::Char('ê'));
+    }
+
+    #[test]
+    fn reset_abandons_an_open_sequence() {
+        let mut compose = test_compose();
+        assert_eq!(compose.feed(KEYSYM_DEAD_CIRCUMFLEX), ComposeStep::Consume);
+        compose.reset();
+        assert_eq!(compose.feed(KEYSYM_LOWER_E), ComposeStep::Pass);
+    }
+
+    #[test]
+    fn named_keys_are_not_characters() {
+        assert_eq!(named_key(KEYSYM_RETURN), Some(Key::Enter));
+        assert_eq!(named_key(KEYSYM_BACKSPACE), Some(Key::Backspace));
+        assert_eq!(named_key(KEYSYM_LOWER_E), None);
+    }
+
+    #[test]
+    fn locale_compose_table_build_does_not_panic() {
+        // Only the build is checked: a machine without X locale data has no table, and `new` then
+        // returns `None`, which disables compose as the Wayland path does.
+        let _ = Compose::new();
     }
 }

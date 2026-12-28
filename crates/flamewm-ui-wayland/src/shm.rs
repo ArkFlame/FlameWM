@@ -134,9 +134,10 @@ struct BufferArena {
     slots: SlotRing<ObjectId>,
 }
 
-impl BufferArena {
-    /// Releases the protocol objects and the shm mapping. Called only when every slot is free.
-    fn destroy(&self) {
+impl Drop for BufferArena {
+    /// Destroys the buffers, then the pool. The compositor keeps the pool's mapping until the pool is
+    /// destroyed, so dropping an arena without this would leak its shared memory until the client exits.
+    fn drop(&mut self) {
         for buffer in &self.buffers {
             buffer.destroy();
         }
@@ -187,7 +188,7 @@ impl BufferCache {
                 // Build the replacement first: if it fails, the old arena stays intact and
                 // registered instead of a destroyed one that a later lookup could still match.
                 let fresh = Self::new_arena(shm, qh, width, height)?;
-                self.arenas[index].destroy();
+                // Assigning drops the old arena, which destroys its protocol objects.
                 self.arenas[index] = fresh;
                 arena = Some(index);
             }
