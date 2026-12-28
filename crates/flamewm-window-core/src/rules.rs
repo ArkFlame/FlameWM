@@ -127,35 +127,18 @@ pub struct WindowMatcher {
 impl WindowMatcher {
     #[must_use]
     pub fn matches(&self, facts: &WindowFacts<'_>) -> bool {
-        if let Some(app_id) = &self.app_id
-            && !app_id.matches(facts.app_id)
-        {
-            return false;
-        }
-        if let Some(class) = &self.class
-            && !class.matches(facts.class)
-        {
-            return false;
-        }
-        if let Some(title) = &self.title
-            && !title.matches(facts.title)
-        {
-            return false;
-        }
-        if let Some(role) = &self.role
-            && !role.matches(facts.role)
-        {
-            return false;
-        }
-        if !self.window_types.is_empty() && !self.window_types.contains(&facts.window_type) {
-            return false;
-        }
-        if let Some(transient) = self.transient
-            && transient != facts.transient
-        {
-            return false;
-        }
-        true
+        // An empty pattern is an unset field: it takes no part, even when set to `Some`.
+        let text_holds = |field: &Option<TextMatch>, text: &str| {
+            field
+                .as_ref()
+                .is_none_or(|text_match| text_match.pattern.is_empty() || text_match.matches(text))
+        };
+        text_holds(&self.app_id, facts.app_id)
+            && text_holds(&self.class, facts.class)
+            && text_holds(&self.title, facts.title)
+            && text_holds(&self.role, facts.role)
+            && (self.window_types.is_empty() || self.window_types.contains(&facts.window_type))
+            && self.transient.is_none_or(|transient| transient == facts.transient)
     }
 }
 
@@ -262,10 +245,12 @@ fn window_type(spec: config::WindowTypeSpec) -> WindowType {
 /// Fails instead of guessing when a value cannot be applied as written, so a broken entry is
 /// reported rather than silently matching more windows than intended.
 pub fn from_config(rule: &config::WindowRule) -> Result<WindowRule, RuleError> {
+    // `app_id = ""` is an empty field, so it becomes no matcher at all (see `WindowMatcher`).
     let text = |pattern: &Option<String>| {
         pattern
-            .as_ref()
-            .map(|pattern| TextMatch::new(rule.text_mode, pattern.clone()))
+            .as_deref()
+            .filter(|pattern| !pattern.is_empty())
+            .map(|pattern| TextMatch::new(rule.text_mode, pattern))
     };
     let size = match (rule.width, rule.height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => {
@@ -426,6 +411,41 @@ mod tests {
         assert!(matcher.matches(&facts("firefox", "Picture-in-Picture", "")));
         assert!(!matcher.matches(&facts("firefox", "Downloads", "")));
         assert!(!matcher.matches(&facts("chromium", "Picture-in-Picture", "")));
+    }
+
+    #[test]
+    fn empty_text_pattern_takes_no_part_in_matching() {
+        // A hand-built `Some("")` is an unset field in every mode, not an empty-string test.
+        for mode in [TextMode::Exact, TextMode::Substring, TextMode::Glob] {
+            let matcher = WindowMatcher {
+                app_id: Some(TextMatch::new(mode, "")),
+                ..WindowMatcher::default()
+            };
+            assert!(matcher.matches(&facts("firefox", "", "")));
+            assert!(matcher.matches(&facts("", "", "")));
+        }
+    }
+
+    #[test]
+    fn empty_config_text_field_is_no_matcher() {
+        let mapped = from_config(&config::WindowRule {
+            app_id: Some(String::new()),
+            title: Some("Mail".into()),
+            ..config::WindowRule::default()
+        })
+        .expect("an empty text field maps");
+        assert_eq!(mapped.matcher.app_id, None);
+        // `text_mode` defaults to Glob, as the settings type does.
+        assert_eq!(
+            mapped.matcher.title,
+            Some(TextMatch::new(TextMode::Glob, "Mail"))
+        );
+
+        // The rule ignores app_id entirely and still requires the title.
+        let rules = [mapped];
+        assert!(find_matching(&rules, facts("firefox", "Mail", "")).next().is_some());
+        assert!(find_matching(&rules, facts("", "Mail", "")).next().is_some());
+        assert!(find_matching(&rules, facts("firefox", "Inbox", "")).next().is_none());
     }
 
     #[test]
