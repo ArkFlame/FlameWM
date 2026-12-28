@@ -3,7 +3,7 @@
 
 use std::num::NonZeroU64;
 
-use crate::{check_size_limits, RgbaImage, MAX_DECODE_PIXELS};
+use crate::{MAX_DECODE_PIXELS, RgbaImage, check_size_limits};
 
 /// Logical-screen size from the GIF header alone; `None` when the bytes are not a GIF header.
 #[must_use]

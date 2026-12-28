@@ -117,9 +117,7 @@ pub(crate) fn handle_event(
         if state.widgets.is_editing() {
             return widgets::handle_text_input(action, document, state);
         }
-        if action.text.as_deref() == Some("\u{7f}")
-            && state.pending_delete.is_none()
-        {
+        if action.text.as_deref() == Some("\u{7f}") && state.pending_delete.is_none() {
             let paths = selected_deletable_paths(state);
             if !paths.is_empty() {
                 state.pending_open_batch = None;

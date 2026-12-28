@@ -7,15 +7,15 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    mpsc::{self, Receiver, RecvTimeoutError},
     Arc, Mutex, PoisonError,
+    mpsc::{self, Receiver, RecvTimeoutError},
 };
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{AssistantError, CancelToken};
 use flamewm_api::child_wait;
-use rustix::process::{kill_process_group, Pid, Signal};
+use rustix::process::{Pid, Signal, kill_process_group};
 
 /// Longest a pipe reader may keep draining after its child has exited or been killed. Output the
 /// child wrote before exiting is already in the kernel pipe buffer and drains in microseconds, so a

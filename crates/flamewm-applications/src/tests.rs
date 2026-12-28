@@ -45,10 +45,12 @@ fn refresh_is_gated_on_application_dir_mtime() {
     fs::write(dir.join("late.desktop"), desktop("Late")).unwrap();
     fs::File::open(&dir).unwrap().set_modified(t1).unwrap();
     assert!(shared.refresh_if_dirs_changed(dirs).unwrap().is_empty());
-    assert!(shared
-        .current()
-        .find(&DesktopAppId::new("late.desktop"))
-        .is_err());
+    assert!(
+        shared
+            .current()
+            .find(&DesktopAppId::new("late.desktop"))
+            .is_err()
+    );
 
     // A real mtime change triggers the rescan and reports the new entry.
     fs::File::open(&dir).unwrap().set_modified(t2).unwrap();
@@ -73,10 +75,12 @@ fn launcher_open_refresh_lists_new_entry_then_stays_gated() {
     fs::File::open(&dir).unwrap().set_modified(t2).unwrap();
     let delta = shared.refresh_if_dirs_changed(dirs).unwrap();
     assert_eq!(delta.added, vec![DesktopAppId::new("fresh.desktop")]);
-    assert!(shared
-        .current()
-        .find(&DesktopAppId::new("fresh.desktop"))
-        .is_ok());
+    assert!(
+        shared
+            .current()
+            .find(&DesktopAppId::new("fresh.desktop"))
+            .is_ok()
+    );
 
     assert!(shared.refresh_if_dirs_changed(dirs).unwrap().is_empty());
     let _ = fs::remove_dir_all(&dir);
@@ -219,15 +223,19 @@ fn mime_handler_catalog_includes_nodisplay_and_ignores_one_bad_launcher() {
     fs::write(dir.join("broken.desktop"), [0xff_u8, 0xfe, 0x00]).unwrap();
     let handlers =
         ApplicationCatalog::from_dirs_with_visibility(std::slice::from_ref(&dir), true).unwrap();
-    assert!(handlers
-        .entries()
-        .iter()
-        .any(|e| e.application.name == "Viewer"));
+    assert!(
+        handlers
+            .entries()
+            .iter()
+            .any(|e| e.application.name == "Viewer")
+    );
     let start_menu = ApplicationCatalog::from_dirs(std::slice::from_ref(&dir)).unwrap();
-    assert!(start_menu
-        .entries()
-        .iter()
-        .all(|e| e.application.name != "Viewer"));
+    assert!(
+        start_menu
+            .entries()
+            .iter()
+            .all(|e| e.application.name != "Viewer")
+    );
 }
 
 #[test]
@@ -658,8 +666,7 @@ fn from_file_hidden_is_none() {
 #[test]
 fn placed_entry_ignores_menu_only_visibility_keys() {
     let root = fixture();
-    let text =
-        "[Desktop Entry]\nType=Application\nName=Shortcut\nIcon=shortcut-icon\nExec=shortcut\n\
+    let text = "[Desktop Entry]\nType=Application\nName=Shortcut\nIcon=shortcut-icon\nExec=shortcut\n\
                 NoDisplay=true\nOnlyShowIn=NoSuchDesktop;\n";
     let path = write_entry(&root, "placed.desktop", text);
     assert!(DesktopEntry::from_file(&path).unwrap().is_none());
@@ -683,12 +690,16 @@ fn placed_entry_still_rejects_hidden_and_unavailable_try_exec() {
                    TryExec=/nonexistent/flamewm-placed-test\n";
     let hidden_path = write_entry(&root, "placed-hidden.desktop", hidden);
     let missing_path = write_entry(&root, "placed-missing.desktop", missing);
-    assert!(DesktopEntry::from_placed_text(&hidden_path, hidden)
-        .unwrap()
-        .is_none());
-    assert!(DesktopEntry::from_placed_text(&missing_path, missing)
-        .unwrap()
-        .is_none());
+    assert!(
+        DesktopEntry::from_placed_text(&hidden_path, hidden)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        DesktopEntry::from_placed_text(&missing_path, missing)
+            .unwrap()
+            .is_none()
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -905,12 +916,16 @@ fn identity_near_collision_names_stay_exact() {
     assert_eq!(plain.id.as_str(), "myeditor.desktop");
     assert_eq!(pro.id.as_str(), "myeditor-pro.desktop");
     // Substring must not match: "myedit" is not an exact stem/basename.
-    assert!(catalog
-        .find_by_window_identity(&WindowApplicationIdentity::new("", "", "myedit"))
-        .is_none());
-    assert!(catalog
-        .find_by_window_identity(&WindowApplicationIdentity::new("", "", ""))
-        .is_none());
+    assert!(
+        catalog
+            .find_by_window_identity(&WindowApplicationIdentity::new("", "", "myedit"))
+            .is_none()
+    );
+    assert!(
+        catalog
+            .find_by_window_identity(&WindowApplicationIdentity::new("", "", ""))
+            .is_none()
+    );
 }
 
 #[test]
@@ -940,9 +955,11 @@ fn identity_rejects_ambiguous_reverse_dns_last_segment() {
         });
     }
     catalog.rebuild_indexes();
-    assert!(catalog
-        .find_by_window_identity(&WindowApplicationIdentity::new("", "foo", ""))
-        .is_none());
+    assert!(
+        catalog
+            .find_by_window_identity(&WindowApplicationIdentity::new("", "foo", ""))
+            .is_none()
+    );
     assert_eq!(
         catalog
             .find_by_window_identity(&WindowApplicationIdentity::new("", "org.a.foo", ""))

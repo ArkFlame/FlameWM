@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use flamewm_reactor::pidfd;
-use rustix::process::{kill_process_group, Pid, Signal};
+use rustix::process::{Pid, Signal, kill_process_group};
 
 /// How long a child may linger after `SIGKILL` before it is abandoned (logged, never waited on).
 pub const KILL_REAP_LIMIT: Duration = Duration::from_secs(2);

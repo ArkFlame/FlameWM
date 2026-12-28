@@ -317,7 +317,8 @@ impl Client {
             self.hand_cursor = false;
         }
         self.pending_clicks.retain(|click| click.output != name);
-        self.pending_scrolls.retain(|(point, _)| point.output != name);
+        self.pending_scrolls
+            .retain(|(point, _)| point.output != name);
     }
 
     /// Hands the key presses and clicks queued since the last turn to the owner, in order, then marks

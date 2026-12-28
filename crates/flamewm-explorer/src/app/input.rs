@@ -732,10 +732,12 @@ impl ExplorerApp {
                                 self.apply_rubber_band(start, point);
                             } else {
                                 self.rubber_deferred = true;
-                                let delay = self.rubber_gate.next_due().map_or(
-                                    std::time::Duration::ZERO,
-                                    |due| due.saturating_duration_since(now),
-                                );
+                                let delay = self
+                                    .rubber_gate
+                                    .next_due()
+                                    .map_or(std::time::Duration::ZERO, |due| {
+                                        due.saturating_duration_since(now)
+                                    });
                                 if !self.schedule_rubber_flush(delay) {
                                     // No event loop to wake (headless use): apply now so the band cannot stall.
                                     self.rubber_gate.mark(now);
@@ -1101,7 +1103,8 @@ impl ExplorerApp {
     pub(crate) fn key(&mut self, key: &UiKeyEvent) {
         super::projection::note_state_change();
         // Shift is tracked whether or not a menu is open: a menu that opens later adopts the state it opens with.
-        self.menu_shift.key(&key.key, key.phase == UiKeyPhase::Press);
+        self.menu_shift
+            .key(&key.key, key.phase == UiKeyPhase::Press);
         self.key_inner(key);
         self.write_debug_field();
     }

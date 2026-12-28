@@ -1041,7 +1041,14 @@ impl X11App {
                         if let Some(layout) = self.layout.as_ref() {
                             let (sx, sy) =
                                 pointer_sample_point(button.x as f32, button.y as f32, scale);
-                            apply_wheel_scroll(layout, document, self.interaction, sx, sy, (dx, dy));
+                            apply_wheel_scroll(
+                                layout,
+                                document,
+                                self.interaction,
+                                sx,
+                                sy,
+                                (dx, dy),
+                            );
                         }
                         // The delta text reuses the payload buffer, so a wheel tick allocates nothing.
                         let mut text = std::mem::take(&mut buffers.payload);

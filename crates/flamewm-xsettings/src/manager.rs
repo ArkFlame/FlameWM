@@ -11,8 +11,8 @@ use std::os::fd::RawFd;
 
 use flamewm_api::{FlameError, FlameResult};
 
-use crate::blob::{encode_blob, next_publication, PublishedState};
-use crate::{published_settings, XSettingsInput, XSettingsValue, XSETTINGS_SELECTION};
+use crate::blob::{PublishedState, encode_blob, next_publication};
+use crate::{XSETTINGS_SELECTION, XSettingsInput, XSettingsValue, published_settings};
 
 pub const MANAGER_MESSAGE_ATOM: &str = "MANAGER";
 pub const SETTINGS_PROPERTY_ATOM: &str = "_XSETTINGS_SETTINGS";
@@ -73,7 +73,7 @@ pub trait ManagerPort {
     ) -> FlameResult<()>;
     /// Send the `XSettings` `MANAGER` client message to the root window.
     fn announce_manager(&mut self, timestamp: u32, selection: &str, window: u32)
-        -> FlameResult<()>;
+    -> FlameResult<()>;
     /// Replace the `_XSETTINGS_SETTINGS` property on the manager window.
     fn write_settings(&mut self, window: u32, blob: &[u8]) -> FlameResult<()>;
     /// Return the next pending `SelectionClear` on the manager connection, or
@@ -486,13 +486,17 @@ mod tests {
         assert_eq!(manager.port().calls.len(), calls);
 
         let changed = light_input();
-        assert!(manager
-            .republish(&changed)
-            .expect("changed input publishes"));
+        assert!(
+            manager
+                .republish(&changed)
+                .expect("changed input publishes")
+        );
         assert_eq!(manager.state().serial, serial + 1);
-        assert!(!manager
-            .republish(&changed)
-            .expect("changed input is now current"));
+        assert!(
+            !manager
+                .republish(&changed)
+                .expect("changed input is now current")
+        );
     }
 
     fn claimed() -> XSettingsManager<FakePort> {
@@ -564,9 +568,11 @@ mod tests {
     fn republish_identical_input_writes_nothing() {
         let mut manager = claimed();
         let calls_before = manager.port().calls.len();
-        assert!(!manager
-            .republish(&XSettingsInput::default())
-            .expect("republish"));
+        assert!(
+            !manager
+                .republish(&XSettingsInput::default())
+                .expect("republish")
+        );
         assert_eq!(manager.port().calls.len(), calls_before);
         assert_eq!(manager.state().serial, 1);
     }

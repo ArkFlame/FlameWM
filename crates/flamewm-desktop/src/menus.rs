@@ -1,4 +1,4 @@
-use super::menu_popup::{popup_backdrop, with_popup_document, MenuPopup};
+use super::menu_popup::{MenuPopup, popup_backdrop, with_popup_document};
 use super::*;
 
 pub(crate) fn hide_menus(

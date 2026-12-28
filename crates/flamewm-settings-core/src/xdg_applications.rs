@@ -133,8 +133,7 @@ impl ApplicationSettings {
     /// Only FlameWM's own show-in lists change. `Hidden` and `X-GNOME-Autostart-enabled` belong to
     /// the host desktop (KDE reads the same directory), so they are never written here.
     pub fn set_startup_enabled(&self, id: &str, enabled: bool) -> io::Result<()> {
-        let not_found =
-            || io::Error::new(io::ErrorKind::NotFound, "autostart entry not found");
+        let not_found = || io::Error::new(io::ErrorKind::NotFound, "autostart entry not found");
         // Checked before the lock so an unknown ID creates no lock file.
         if !self.startup_entries()?.iter().any(|entry| entry.id == id) {
             return Err(not_found());

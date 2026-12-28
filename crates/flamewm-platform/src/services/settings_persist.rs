@@ -773,9 +773,11 @@ mod tests {
     #[test]
     fn strict_file_load_still_rejects_out_of_range_values() {
         let text = "revision=2\ntaskbarHeight=200\n";
-        assert!(crate::settings::ConfigStore::default()
-            .parse_snapshot(text)
-            .is_err());
+        assert!(
+            crate::settings::ConfigStore::default()
+                .parse_snapshot(text)
+                .is_err()
+        );
         let (snapshot, clamped) = crate::settings::ConfigStore::default()
             .parse_snapshot_clamped(text)
             .expect("clamped reparse");

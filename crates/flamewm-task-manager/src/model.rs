@@ -534,7 +534,9 @@ fn memory(text: &str) -> (u64, u64, u64, u64) {
 /// loopback, bridges, veths and tunnels are left out because their bytes re-cross a physical NIC
 /// (or never leave the host). Virtual names outside these prefixes are excluded too.
 fn is_physical_interface(name: &str) -> bool {
-    ["eth", "en", "wl"].iter().any(|prefix| name.starts_with(prefix))
+    ["eth", "en", "wl"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 /// Received and transmitted byte totals of physical interfaces in `/proc/net/dev`.

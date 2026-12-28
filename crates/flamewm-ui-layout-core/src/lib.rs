@@ -666,18 +666,22 @@ mod tests {
             options,
         );
         assert_eq!(result.len(), 3);
-        assert!(result
-            .iter()
-            .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0));
+        assert!(
+            result
+                .iter()
+                .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0)
+        );
         let result = solve_grid(
             &grid,
             Rect::new(0, 0, i32::MAX, i32::MAX),
             i32::MAX,
             options,
         );
-        assert!(result
-            .iter()
-            .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0));
+        assert!(
+            result
+                .iter()
+                .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0)
+        );
     }
 
     #[test]
@@ -720,9 +724,11 @@ mod tests {
             options,
         );
         assert_eq!(result.len(), 4);
-        assert!(result
-            .iter()
-            .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0));
+        assert!(
+            result
+                .iter()
+                .all(|entry| entry.rect.width >= 0 && entry.rect.height >= 0)
+        );
     }
 
     /// A flex share is `extra * weight / total`; the product must be exact past i32. Basis is the

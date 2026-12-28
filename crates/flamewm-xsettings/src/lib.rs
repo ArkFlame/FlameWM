@@ -257,12 +257,12 @@ pub mod blob;
 pub mod manager;
 mod x11;
 
-pub use blob::{encode_blob, next_publication, PublishedSetting, PublishedState};
+pub use blob::{PublishedSetting, PublishedState, encode_blob, next_publication};
 pub use manager::{
-    acquire_manager, ownership_after_clear, ManagerOwnership, ManagerPort, SelectionClear,
-    XSettingsManager,
+    ManagerOwnership, ManagerPort, SelectionClear, XSettingsManager, acquire_manager,
+    ownership_after_clear,
 };
-pub use x11::{claim_x11_manager, X11ManagerPort, X11XSettingsManager};
+pub use x11::{X11ManagerPort, X11XSettingsManager, claim_x11_manager};
 
 #[cfg(test)]
 mod tests {

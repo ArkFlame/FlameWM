@@ -615,12 +615,33 @@ mod tests {
         let mut input = Input::default();
         input.set_keymap(KEYMAP);
         // Keycodes below are xkb codes; the tests pass evdev codes, which are xkb minus 8.
-        assert_eq!(input.key(23 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::Tab));
-        assert_eq!(input.key(119 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::Delete));
-        assert_eq!(input.key(110 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::Home));
-        assert_eq!(input.key(115 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::End));
-        assert_eq!(input.key(112 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::PageUp));
-        assert_eq!(input.key(117 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::PageDown));
-        assert_eq!(input.key(96 - EVDEV_TO_XKB, KeyState::Pressed), Some(Key::Function(12)));
+        assert_eq!(
+            input.key(23 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Tab)
+        );
+        assert_eq!(
+            input.key(119 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Delete)
+        );
+        assert_eq!(
+            input.key(110 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Home)
+        );
+        assert_eq!(
+            input.key(115 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::End)
+        );
+        assert_eq!(
+            input.key(112 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::PageUp)
+        );
+        assert_eq!(
+            input.key(117 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::PageDown)
+        );
+        assert_eq!(
+            input.key(96 - EVDEV_TO_XKB, KeyState::Pressed),
+            Some(Key::Function(12))
+        );
     }
 }

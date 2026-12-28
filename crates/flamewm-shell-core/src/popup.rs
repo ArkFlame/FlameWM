@@ -5,7 +5,7 @@ use flamewm_api::panels::PanelSnapshot;
 use flamewm_api::{OutputId, PanelEdge, Point, Rect, Size};
 use flamewm_ui_core::popover::{PopoverEdge, PopoverGeometry};
 use flamewm_ui_core::style::ShellMetrics;
-use flamewm_ui_core::{anchor_popover, PopoverDirection};
+use flamewm_ui_core::{PopoverDirection, anchor_popover};
 
 #[must_use]
 pub fn anchor_popover_rect(anchor: Rect, size: Size) -> Rect {
@@ -593,30 +593,36 @@ mod fitted_start_tests {
     #[test]
     fn zero_extent_refusal() {
         let area = Rect::new(0, 0, 1920, 1080);
-        assert!(fitted_start_placement(
-            Rect::new(10, 8, 43, 44),
-            Size::new(292, 380),
-            PanelEdge::Bottom,
-            area,
-            8
-        )
-        .is_err());
-        assert!(fitted_start_placement(
-            Rect::new(10, 1036, 43, 44),
-            Size::new(0, 380),
-            PanelEdge::Bottom,
-            area,
-            8
-        )
-        .is_err());
-        assert!(fitted_start_placement(
-            Rect::new(10, 1036, 43, 44),
-            Size::new(292, 0),
-            PanelEdge::Bottom,
-            area,
-            8
-        )
-        .is_err());
+        assert!(
+            fitted_start_placement(
+                Rect::new(10, 8, 43, 44),
+                Size::new(292, 380),
+                PanelEdge::Bottom,
+                area,
+                8
+            )
+            .is_err()
+        );
+        assert!(
+            fitted_start_placement(
+                Rect::new(10, 1036, 43, 44),
+                Size::new(0, 380),
+                PanelEdge::Bottom,
+                area,
+                8
+            )
+            .is_err()
+        );
+        assert!(
+            fitted_start_placement(
+                Rect::new(10, 1036, 43, 44),
+                Size::new(292, 0),
+                PanelEdge::Bottom,
+                area,
+                8
+            )
+            .is_err()
+        );
     }
 
     #[test]

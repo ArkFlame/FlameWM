@@ -32,8 +32,26 @@ impl Rng {
 /// Characters chosen to stress layout: separators, line breaks (including a lone CR), combining
 /// marks, right-to-left letters, a zero-width no-break space, an emoji and wide CJK glyphs.
 const ALPHABET: &[char] = &[
-    'a', 'e', 'W', 'i', 'm', '0', ' ', ' ', ' ', '\t', '\n', '\r', '\u{0301}', '\u{05D0}',
-    '\u{0628}', '\u{FEFF}', '\u{1F600}', '\u{4E2D}', '-', '\u{00A0}',
+    'a',
+    'e',
+    'W',
+    'i',
+    'm',
+    '0',
+    ' ',
+    ' ',
+    ' ',
+    '\t',
+    '\n',
+    '\r',
+    '\u{0301}',
+    '\u{05D0}',
+    '\u{0628}',
+    '\u{FEFF}',
+    '\u{1F600}',
+    '\u{4E2D}',
+    '-',
+    '\u{00A0}',
 ];
 
 const WIDTHS: &[f32] = &[
@@ -59,10 +77,22 @@ fn random_text(rng: &mut Rng, max_chars: usize) -> String {
 }
 
 fn assert_finite(layout: &flamewm_render_core::TextLayout, case: usize) {
-    assert!(layout.width.is_finite(), "case {case}: width {}", layout.width);
-    assert!(layout.height.is_finite(), "case {case}: height {}", layout.height);
+    assert!(
+        layout.width.is_finite(),
+        "case {case}: width {}",
+        layout.width
+    );
+    assert!(
+        layout.height.is_finite(),
+        "case {case}: height {}",
+        layout.height
+    );
     for line in &layout.lines {
-        assert!(line.width.is_finite(), "case {case}: line width {}", line.width);
+        assert!(
+            line.width.is_finite(),
+            "case {case}: line width {}",
+            line.width
+        );
     }
 }
 

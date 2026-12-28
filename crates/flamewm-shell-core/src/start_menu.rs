@@ -962,6 +962,27 @@ impl StartModel {
         self.ranked_indices(category, &needle)
     }
 
+    /// Like [`Self::filter_indices`], but each index is paired with its search rank (lower is
+    /// better), so a caller can break rank ties with its own signal without rescoring.
+    #[must_use]
+    pub fn filter_indices_ranked(
+        &self,
+        category: StartCategory,
+        query: &str,
+    ) -> Vec<(usize, (u8, usize))> {
+        let mut needle = String::new();
+        normalize_into(&mut needle, query);
+        self.ranked_indices(category, &needle)
+            .into_iter()
+            .map(|index| {
+                let rank = self.entries[index]
+                    .score(&needle)
+                    .unwrap_or((u8::MAX, usize::MAX));
+                (index, rank)
+            })
+            .collect()
+    }
+
     /// Slice path used by the free-function shims. Normalizes each entry once
     /// and sorts indices instead of cloning or sorting the applications.
     fn filter_slice<'a>(

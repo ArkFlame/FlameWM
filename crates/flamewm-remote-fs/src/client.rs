@@ -2,23 +2,23 @@
 //! returns immediately with a receiver. Listings stream in chunks so the first page can render
 //! before the directory is complete.
 
+use crate::Error;
 use crate::cache::ListCache;
 use crate::cancel::Cancel;
-use crate::entry::{parse_ls_numeric, parse_ls_stat, Entry, Kind};
+use crate::entry::{Entry, Kind, parse_ls_numeric, parse_ls_stat};
 use crate::pool::Pool;
 use crate::shell;
 use crate::transport::{
-    classify, collect, ensure_private_dir, handshake_bound, ConnKey, Proc, ReadEvent, SshConnector,
-    Transport, WriteFail, MAX_COLLECTED,
+    ConnKey, MAX_COLLECTED, Proc, ReadEvent, SshConnector, Transport, WriteFail, classify, collect,
+    ensure_private_dir, handshake_bound,
 };
 use crate::url::Url;
-use crate::Error;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

@@ -1,6 +1,6 @@
 //! PAM authentication loaded with `dlopen`, so no build-time libpam dependency
 //! exists. Every failure path resolves to a non-unlocked outcome.
-use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -111,7 +111,7 @@ pub fn pam_failure_blast_radius() -> flamewm_session_core::diagnostics::BlastRad
 /// Appends one typed failure record for a PAM or session-lock backend failure. This is pure
 /// diagnostics: it never changes the lock decision and never writes the typed password.
 pub fn record_failure(stage: &str, cause: impl std::fmt::Display) {
-    use flamewm_session_core::diagnostics::{append_record, FailureCode, FailureRecord};
+    use flamewm_session_core::diagnostics::{FailureCode, FailureRecord, append_record};
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let log = failure_log_path(
         std::env::var_os("XDG_STATE_HOME").as_deref(),
@@ -409,11 +409,7 @@ impl PamSession for LibPamSession<'_> {
                 &raw mut self.handle,
             )
         };
-        if rc == PAM_SUCCESS {
-            Ok(())
-        } else {
-            Err(rc)
-        }
+        if rc == PAM_SUCCESS { Ok(()) } else { Err(rc) }
     }
 
     fn authenticate(&mut self) -> c_int {

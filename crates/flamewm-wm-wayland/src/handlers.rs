@@ -399,7 +399,11 @@ impl CompositorHandler for State {
                 .unwrap_or(false);
         // A drag icon moves by the buffer offset of each of its commits. Read it before
         // `on_commit_buffer_handler` runs; the offset is cleared by the next commit's state merge.
-        if self.dnd_icon.as_ref().is_some_and(|icon| icon.surface == *surface) {
+        if self
+            .dnd_icon
+            .as_ref()
+            .is_some_and(|icon| icon.surface == *surface)
+        {
             let delta = with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 attrs.current().buffer_delta

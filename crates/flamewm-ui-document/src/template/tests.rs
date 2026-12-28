@@ -162,11 +162,13 @@ fn magenta_pixel_is_opaque_content_not_transparency() {
     doc.image_rgba8("icon", px("m", [255, 0, 255, 255]))
         .expect("magenta replace");
     let (_, _, _, _, pixels) = doc.document.image_for_node(0).expect("override present");
-    assert!(pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .all(|pixel| pixel[3] == 255));
+    assert!(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 255)
+    );
     assert!(doc.document.document.assets[0].is_fully_opaque());
 }
 
@@ -179,14 +181,18 @@ fn window_backdrop_is_kept_only_for_translucent_specs() {
         blur_percent: 40,
     };
     assert!(shared_placeholder_doc().window_backdrop.is_none());
-    assert!(shared_placeholder_doc()
-        .with_window_backdrop(spec(100))
-        .window_backdrop
-        .is_none());
-    assert!(shared_placeholder_doc()
-        .with_window_backdrop(spec(50))
-        .window_backdrop
-        .is_some());
+    assert!(
+        shared_placeholder_doc()
+            .with_window_backdrop(spec(100))
+            .window_backdrop
+            .is_none()
+    );
+    assert!(
+        shared_placeholder_doc()
+            .with_window_backdrop(spec(50))
+            .window_backdrop
+            .is_some()
+    );
 }
 
 fn shared_placeholder_doc() -> UiDocument {
@@ -550,17 +556,19 @@ fn color_variable_projection_reaches_runtime_document() {
             a: 77
         }
     );
-    assert!(UiDocumentAccess::color_variable(
-        &mut doc,
-        "--missing",
-        UiColor {
-            r: 0,
-            g: 0,
-            b: 0,
-            a: 0
-        }
-    )
-    .is_err());
+    assert!(
+        UiDocumentAccess::color_variable(
+            &mut doc,
+            "--missing",
+            UiColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0
+            }
+        )
+        .is_err()
+    );
 }
 
 #[test]

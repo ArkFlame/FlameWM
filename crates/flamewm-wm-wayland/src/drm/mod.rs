@@ -6610,8 +6610,7 @@ mod escalation_tests {
     #[test]
     fn escalated_output_is_rewoken_on_the_paced_retry_and_spends_budget() {
         let now = Instant::now();
-        let (at, crtc, generation, spends_budget) =
-            escalated_retry_wake(now, 35, 7, FRAME_RETRY);
+        let (at, crtc, generation, spends_budget) = escalated_retry_wake(now, 35, 7, FRAME_RETRY);
         assert_eq!(at, now + FRAME_RETRY);
         assert_eq!((crtc, generation), (35, 7));
         assert!(

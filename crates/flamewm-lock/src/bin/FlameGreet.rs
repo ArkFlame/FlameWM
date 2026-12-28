@@ -23,8 +23,8 @@ use flamewm_lock::greeter_login::{self, GreeterKey, KeyOutcome};
 use flamewm_lock::layout::{self, LockLayout, RefRect};
 use flamewm_lock::native_time::local_now;
 use flamewm_lock::osk::{Action, Effect, Osk, Repeat};
-use flamewm_lock::power::{PowerUi, POWER_ORDER};
-use flamewm_lock::present::{paint_document, Frame};
+use flamewm_lock::power::{POWER_ORDER, PowerUi};
+use flamewm_lock::present::{Frame, paint_document};
 use flamewm_lock::secret::PasswordBuffer;
 use flamewm_lock::settings::LockSettings;
 use flamewm_lock::state::Status;
@@ -32,7 +32,7 @@ use flamewm_lock::view::LockView;
 use flamewm_render_core::RuntimeDocument;
 use flamewm_ui_document::{UiDocumentAccess, UiDocumentView};
 use flamewm_ui_wayland::{
-    run_per_output, Key, KeyFlow, OutputId, OutputWindowOptions, PointerPoint, Tick, WindowSpec,
+    Key, KeyFlow, OutputId, OutputWindowOptions, PointerPoint, Tick, WindowSpec, run_per_output,
 };
 
 /// Size requested before the compositor makes each window fullscreen on its output.

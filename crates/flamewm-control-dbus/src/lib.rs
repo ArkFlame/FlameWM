@@ -612,7 +612,10 @@ fn name_owner_lost(message: &Message) -> Option<String> {
 
 /// `NameOwnerChanged` for `BUS_NAME` only; the daemon filters on the name argument.
 fn bus_name_owner_rule() -> String {
-    format!("{OWNER_CHANGED_RULE},arg0='{}'", flamewm_control_core::BUS_NAME)
+    format!(
+        "{OWNER_CHANGED_RULE},arg0='{}'",
+        flamewm_control_core::BUS_NAME
+    )
 }
 
 /// Asks the bus daemon which connection owns `BUS_NAME` now. `None` when nobody owns it.
@@ -646,11 +649,11 @@ fn bus_name_owner_change(message: &Message) -> Option<String> {
         return None;
     }
     match message.get_items().as_slice() {
-        [
-            MessageItem::Str(name),
-            _,
-            MessageItem::Str(new_owner),
-        ] if name.as_str() == flamewm_control_core::BUS_NAME => Some(new_owner.clone()),
+        [MessageItem::Str(name), _, MessageItem::Str(new_owner)]
+            if name.as_str() == flamewm_control_core::BUS_NAME =>
+        {
+            Some(new_owner.clone())
+        }
         _ => None,
     }
 }
@@ -1044,10 +1047,8 @@ impl ControlSignalClient {
                 *self.owner.borrow_mut() = (!new_owner.is_empty()).then_some(new_owner);
                 return MessageDisposition::Handled;
             }
-            let trusted = sent_by_bus_name_owner(
-                message.sender().as_deref(),
-                self.owner.borrow().as_deref(),
-            );
+            let trusted =
+                sent_by_bus_name_owner(message.sender().as_deref(), self.owner.borrow().as_deref());
             if !trusted {
                 return MessageDisposition::Unhandled;
             }
@@ -1862,7 +1863,10 @@ mod tests {
     fn flame_signals_are_trusted_only_from_the_bus_name_owner() {
         assert!(sent_by_bus_name_owner(Some(":1.7"), Some(":1.7")));
         assert!(!sent_by_bus_name_owner(Some(":1.99"), Some(":1.7")));
-        assert!(!sent_by_bus_name_owner(Some("org.freedesktop.DBus"), Some(":1.7")));
+        assert!(!sent_by_bus_name_owner(
+            Some("org.freedesktop.DBus"),
+            Some(":1.7")
+        ));
         assert!(!sent_by_bus_name_owner(None, Some(":1.7")));
         // Before the owner is known nothing is trusted, even from a real unique name.
         assert!(!sent_by_bus_name_owner(Some(":1.7"), None));
@@ -1900,7 +1904,10 @@ mod tests {
         );
         // A peer's forged body, or a change for some other name, leaves the owner alone.
         assert_eq!(change(Some(":1.99"), ours, ":1.99"), None);
-        assert_eq!(change(Some("org.freedesktop.DBus"), "org.example.Other", ":1.9"), None);
+        assert_eq!(
+            change(Some("org.freedesktop.DBus"), "org.example.Other", ":1.9"),
+            None
+        );
         assert_eq!(change(None, ours, ":1.9"), None);
     }
 

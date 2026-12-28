@@ -1,6 +1,6 @@
 //! PNG decode via the `png` crate. Alpha is preserved as straight (non-premultiplied) RGBA.
 
-use crate::{check_size_limits_within, RgbaImage, MAX_DECODE_PIXELS};
+use crate::{MAX_DECODE_PIXELS, RgbaImage, check_size_limits_within};
 
 /// Canvas size from the IHDR chunk alone; `None` when the bytes do not start with a PNG header.
 #[must_use]
@@ -91,12 +91,14 @@ mod tests {
             image.pixels.len(),
             image.width as usize * image.height as usize * 4
         );
-        assert!(image
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|pixel| pixel[3] > 0 && pixel[..3] != [0, 0, 0]));
+        assert!(
+            image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] > 0 && pixel[..3] != [0, 0, 0])
+        );
     }
 
     #[test]

@@ -6,13 +6,13 @@
 //! full-surface damage in the render core.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use flamewm_api::settings::SettingsSnapshot;
 use flamewm_render_core::{InteractionState, LayoutEngine, LayoutResult, RuntimeDocument};
 use flamewm_render_core::{Rect as PaintRect, SurfaceDamage};
-use flamewm_ui_document::{decode_document, UiDocumentView};
+use flamewm_ui_document::{UiDocumentView, decode_document};
 
 use super::*;
 use crate::entry::state::DesktopState;

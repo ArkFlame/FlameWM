@@ -14,18 +14,18 @@
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
+use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{
     ConnectionExt as _, SelectionEvent, SelectionEventMask, SelectionNotifyEvent,
 };
 use x11rb::protocol::xproto::{
     Atom, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, Window,
 };
-use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::{CURRENT_TIME, NONE};
 
-use crate::history::{wipe, ClipHistory, Item};
-use crate::{codec, err, intern, owner, Clipboard, MAX_ITEM_BYTES, MAX_READ_BYTES};
+use crate::history::{ClipHistory, Item, wipe};
+use crate::{Clipboard, MAX_ITEM_BYTES, MAX_READ_BYTES, codec, err, intern, owner};
 
 /// KDE/KeePassXC convention: owners advertising this target hold a password.
 const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";

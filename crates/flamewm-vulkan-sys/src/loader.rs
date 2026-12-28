@@ -3,7 +3,7 @@
 //! Only `vkGetInstanceProcAddr` is looked up by name in the shared object; every other entry point
 //! is resolved through it, as the Vulkan loader specifies.
 
-use std::ffi::{c_void, CStr};
+use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
@@ -11,19 +11,18 @@ use std::ptr::{null, null_mut};
 use libloading::Library;
 
 use crate::ffi::{
-    PfnCreateInstance, PfnDestroyInstance, PfnEnumerateDeviceExtensionProperties,
-    PfnEnumeratePhysicalDevices, PfnGetInstanceProcAddr, PfnGetPhysicalDeviceProperties2,
-    PfnGetPhysicalDeviceQueueFamilyProperties, PfnVoidFunction, VkApplicationInfo,
+    EXT_PHYSICAL_DEVICE_DRM, KHR_DRIVER_PROPERTIES, PfnCreateInstance, PfnDestroyInstance,
+    PfnEnumerateDeviceExtensionProperties, PfnEnumeratePhysicalDevices, PfnGetInstanceProcAddr,
+    PfnGetPhysicalDeviceProperties2, PfnGetPhysicalDeviceQueueFamilyProperties, PfnVoidFunction,
+    VK_API_VERSION_1_1, VK_INCOMPLETE, VK_QUEUE_GRAPHICS_BIT, VK_STRUCTURE_TYPE_APPLICATION_INFO,
+    VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, VK_SUCCESS, VkApplicationInfo,
     VkExtensionProperties, VkInstance, VkInstanceCreateInfo, VkPhysicalDevice,
     VkPhysicalDeviceDriverProperties, VkPhysicalDeviceDrmPropertiesEXT,
-    VkPhysicalDeviceProperties2, VkQueueFamilyProperties, VkResult, EXT_PHYSICAL_DEVICE_DRM,
-    KHR_DRIVER_PROPERTIES, VK_API_VERSION_1_1, VK_INCOMPLETE, VK_QUEUE_GRAPHICS_BIT,
-    VK_STRUCTURE_TYPE_APPLICATION_INFO, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, VK_SUCCESS,
+    VkPhysicalDeviceProperties2, VkQueueFamilyProperties, VkResult,
 };
-use crate::{c_array_to_string, check, DeviceType, DrmIds, PhysicalDeviceInfo, VkError};
+use crate::{DeviceType, DrmIds, PhysicalDeviceInfo, VkError, c_array_to_string, check};
 
 const LIBRARY_CANDIDATES: [&str; 2] = ["libvulkan.so.1", "libvulkan.so"];
 /// Bounded retries for `VK_INCOMPLETE`. A device list that keeps changing is an error, not a spin.

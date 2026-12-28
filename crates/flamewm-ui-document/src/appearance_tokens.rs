@@ -5,7 +5,7 @@
 //! white overlay never ends up invisible there.
 
 use flamewm_api::settings::SettingsSnapshot;
-use flamewm_skin::palette::{on_accent, AlphaColor, Overlays, Palette, Rgb};
+use flamewm_skin::palette::{AlphaColor, Overlays, Palette, Rgb, on_accent};
 use flamewm_ui_core::glass;
 
 use crate::template::{UiColor, UiDocumentAccess};
@@ -120,7 +120,7 @@ pub fn project_appearance_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flamewm_skin::palette::{check_overlay_contrast, Appearance};
+    use flamewm_skin::palette::{Appearance, check_overlay_contrast};
 
     #[test]
     fn nav_row_fills_keep_the_dark_alphas_and_go_black_on_light() {

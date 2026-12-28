@@ -235,29 +235,49 @@ impl EqualizerUi {
         self.names().map(str::to_owned).collect()
     }
 
+    /// Drag writes: atomic but not fsynced, at most once per `SAVE_INTERVAL`.
     fn save_throttled(&mut self) {
         self.dirty = true;
-        if self
-            .last_save
-            .is_none_or(|at| at.elapsed() >= SAVE_INTERVAL)
-        {
-            self.save_now();
+        if self.is_save_due() {
+            self.write_now(false);
         }
     }
 
+    /// Trailing edge for drag writes whose release never arrived. Call from the host tick.
+    pub(crate) fn flush_pending(&mut self) {
+        if self.dirty && self.is_save_due() {
+            self.write_now(false);
+        }
+    }
+
+    /// The final write of a drag (release): durable before it returns.
     fn flush(&mut self) {
         if self.dirty {
             self.save_now();
         }
     }
 
+    fn is_save_due(&self) -> bool {
+        self.last_save
+            .is_none_or(|at| at.elapsed() >= SAVE_INTERVAL)
+    }
+
     fn save_now(&mut self) {
+        self.write_now(true);
+    }
+
+    fn write_now(&mut self, sync: bool) {
         self.dirty = false;
         self.last_save = Some(Instant::now());
         let Some(path) = &self.path else {
             return;
         };
-        if let Err(error) = self.settings.save(path) {
+        let result = if sync {
+            self.settings.save(path)
+        } else {
+            self.settings.save_unsynced(path)
+        };
+        if let Err(error) = result {
             flamewm_api::diag_eprintln!("could not save the equalizer settings: {error}");
         }
     }

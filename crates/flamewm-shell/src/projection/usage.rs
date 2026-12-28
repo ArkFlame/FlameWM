@@ -2,7 +2,7 @@
 
 use chrono::{Local, TimeZone};
 use flamewm_ui_x11::UiDocumentAccess;
-use flamewm_usage::{reset_countdown, ProviderSnapshot, ProviderState, UsageProvider};
+use flamewm_usage::{ProviderSnapshot, ProviderState, UsageProvider, reset_countdown};
 
 /// Usable track width in px: `.usage-popup` (ui/shell/flamewm.css) is
 /// `width:300px; box-sizing:border-box; padding:17px`, and the shared

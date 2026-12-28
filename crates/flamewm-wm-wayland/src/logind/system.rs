@@ -2,8 +2,8 @@ use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::time::Duration;
 
 use dbus::arg::OwnedFd as DbusFd;
-use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use dbus::blocking::Connection;
+use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use dbus::channel::{BusType, Channel};
 use dbus::message::MatchRule;
 

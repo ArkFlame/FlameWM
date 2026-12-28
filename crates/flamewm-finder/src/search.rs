@@ -187,7 +187,11 @@ fn passes_filters(entry: &Entry, query: &Query) -> bool {
             return false;
         }
         let name = &entry.lower[entry.name_at..];
-        if !query.types.iter().any(|wanted| name_has_extension(name, wanted)) {
+        if !query
+            .types
+            .iter()
+            .any(|wanted| name_has_extension(name, wanted))
+        {
             return false;
         }
     }

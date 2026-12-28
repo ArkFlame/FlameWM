@@ -5,7 +5,7 @@
 use flamewm_api::{OutputId, Rect};
 use flamewm_ui_x11::SurfaceRuntime;
 
-use super::{ui_error, ShellSurfaces};
+use super::{ShellSurfaces, ui_error};
 use crate::popup_role::PopupRole;
 
 impl ShellSurfaces {

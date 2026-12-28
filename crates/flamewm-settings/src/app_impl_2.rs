@@ -706,8 +706,7 @@ impl<T: ControlTransport> SettingsApplication<T> {
             .find(|(owner, value)| {
                 owner.as_str() != action
                     && value.0.as_deref().is_some_and(|assigned| {
-                        flamewm_api::chord::canonical_chord(assigned)
-                            .eq_ignore_ascii_case(&wanted)
+                        flamewm_api::chord::canonical_chord(assigned).eq_ignore_ascii_case(&wanted)
                     })
             })
             .map(|(owner, _)| owner.clone())

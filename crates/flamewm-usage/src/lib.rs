@@ -9,7 +9,7 @@ use std::path::Path;
 use serde_json::Value;
 
 mod fetch;
-pub use fetch::{fetch_snapshot, CLAUDE_BASE, CODEX_BASE, COMMANDCODE_BASE, TIMEOUT_SECS};
+pub use fetch::{CLAUDE_BASE, CODEX_BASE, COMMANDCODE_BASE, TIMEOUT_SECS, fetch_snapshot};
 
 /// What the card shows for one provider. `Failed` carries a fixed, secret-free reason.
 #[derive(Clone, Debug, PartialEq)]

@@ -72,15 +72,16 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
 
     while ti < text.len() {
         if let Some(&token) = pattern.get(pi) {
-            if token == '?' || token == text[ti] {
-                pi += 1;
-                ti += 1;
-                continue;
-            }
+            // The wildcard is tested first so a literal `*` in the text cannot consume it.
             if token == '*' {
                 star = Some(pi);
                 retry = ti;
                 pi += 1;
+                continue;
+            }
+            if token == '?' || token == text[ti] {
+                pi += 1;
+                ti += 1;
                 continue;
             }
         }
@@ -192,8 +193,8 @@ pub struct WindowRule {
     pub height: Option<i32>,
     /// Workspace number to open the window on, as written in settings.
     pub workspace: Option<String>,
-    /// Open the window maximized (the fix for blurry fractional-scaled Chromium apps). Parsed
-    /// here; not applied until `flamewm_window_core::rules` gains a maximize action.
+    /// Open the window maximized (the fix for blurry fractional-scaled Chromium apps). The
+    /// `flamewm_window_core::rules` resolver applies it as the maximize action.
     pub open_maximized: Option<bool>,
 }
 
@@ -330,6 +331,57 @@ mod tests {
         assert!(!glob_matches("main.rs", "mainXrs"));
         // `?` consumes one Unicode scalar value, not one byte.
         assert!(glob_matches("caf?", "café"));
+    }
+
+    #[test]
+    fn glob_wildcard_is_not_consumed_by_a_literal_star_in_text() {
+        assert!(glob_matches("*x", "*yx"));
+        assert!(glob_matches("*Editor", "*Untitled - Editor"));
+        assert!(glob_matches("a*", "a*"));
+        assert!(glob_matches("*", "*"));
+        assert!(glob_matches("?", "*"));
+        assert!(!glob_matches("*b", "*"));
+    }
+
+    /// Plain recursive matcher used as the oracle for the iterative `glob_matches`.
+    fn reference_glob(pattern: &[char], text: &[char]) -> bool {
+        match pattern.split_first() {
+            None => text.is_empty(),
+            Some((&'*', rest)) => (0..=text.len()).any(|skip| reference_glob(rest, &text[skip..])),
+            Some((&token, rest)) => text.split_first().is_some_and(|(&ch, tail)| {
+                (token == '?' || token == ch) && reference_glob(rest, tail)
+            }),
+        }
+    }
+
+    fn strings_up_to(alphabet: &[char], max_len: usize) -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..max_len {
+            frontier = frontier
+                .iter()
+                .flat_map(|prefix| alphabet.iter().map(move |ch| format!("{prefix}{ch}")))
+                .collect();
+            all.extend(frontier.iter().cloned());
+        }
+        all
+    }
+
+    #[test]
+    fn glob_agrees_with_reference_matcher_on_short_strings() {
+        let patterns = strings_up_to(&['a', '*', '?'], 4);
+        let texts = strings_up_to(&['a', 'b', '*'], 5);
+        for pattern in &patterns {
+            let pattern_chars: Vec<char> = pattern.chars().collect();
+            for text in &texts {
+                let text_chars: Vec<char> = text.chars().collect();
+                assert_eq!(
+                    glob_matches(pattern, text),
+                    reference_glob(&pattern_chars, &text_chars),
+                    "pattern {pattern:?} text {text:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -514,14 +566,12 @@ mod tests {
         let config: RulesConfig = toml::from_str("").expect("empty document is valid");
         assert_eq!(config.window_rules, []);
         assert_eq!(config.monitor_rules, []);
-        assert!(
-            config
-                .resolve_monitor(&MonitorCandidate {
-                    name: "x",
-                    make: "x",
-                    model: "x",
-                })
-                .is_none()
-        );
+        assert!(config
+            .resolve_monitor(&MonitorCandidate {
+                name: "x",
+                make: "x",
+                model: "x",
+            })
+            .is_none());
     }
 }

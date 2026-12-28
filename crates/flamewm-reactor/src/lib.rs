@@ -14,11 +14,11 @@ use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Mode, PostAction, Readiness, RegistrationToken};
 
-/// Thread-safe wake for the reactor. Re-exported so callers need no direct `calloop` dependency.
-pub use calloop::ping::Ping;
 /// FD interest flag accepted by the registration methods. Re-exported through this facade so
 /// callers need no direct `calloop` dependency (`.vendor/smithay-master/src/reexports.rs:5`).
 pub use calloop::Interest;
+/// Thread-safe wake for the reactor. Re-exported so callers need no direct `calloop` dependency.
+pub use calloop::ping::Ping;
 
 pub mod pidfd;
 
@@ -1043,8 +1043,8 @@ mod wake_tests {
 mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
@@ -1207,7 +1207,7 @@ mod timer_trace_tests {
 
 #[cfg(test)]
 mod bus_fd_tests {
-    use super::{bus_interest, BusFdState};
+    use super::{BusFdState, bus_interest};
 
     #[test]
     fn bus_interest_writes_only_with_queued_output() {

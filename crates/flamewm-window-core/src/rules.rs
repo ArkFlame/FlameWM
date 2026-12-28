@@ -301,7 +301,9 @@ pub fn from_config(rule: &config::WindowRule) -> Result<WindowRule, RuleError> {
             floating: rule.is_floating.map(|floating| set(rule.policy, floating)),
             workspace,
             size,
-            maximize: rule.open_maximized.map(|maximized| set(rule.policy, maximized)),
+            maximize: rule
+                .open_maximized
+                .map(|maximized| set(rule.policy, maximized)),
         },
     })
 }
@@ -450,7 +452,10 @@ mod tests {
         let window = facts("chromium", "", "");
         assert_eq!(resolve(rules, &window, true).maximize, Some(true));
         assert_eq!(resolve(rules, &window, false).maximize, None);
-        assert_eq!(resolve(rules, &facts("firefox", "", ""), true).maximize, None);
+        assert_eq!(
+            resolve(rules, &facts("firefox", "", ""), true).maximize,
+            None
+        );
     }
 
     #[test]

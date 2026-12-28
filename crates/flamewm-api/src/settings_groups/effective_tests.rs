@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use super::{
-    SWITCH_GROUPS, dock_effective_snapshot, dock_effective_snapshot_cow, effective_value,
-    is_group_custom, member_default,
+    dock_effective_snapshot, dock_effective_snapshot_cow, effective_value, is_group_custom,
+    member_default, SWITCH_GROUPS,
 };
 use crate::settings::{SettingValue, SettingsSnapshot};
 
@@ -118,4 +118,29 @@ fn effective_value_is_idempotent_on_an_effective_snapshot() {
         .values
         .insert("fontBold".into(), once.clone().expect("resolved"));
     assert_eq!(effective_value(&resolved, "fontBold"), once);
+}
+
+#[test]
+fn dock_effective_snapshot_borrows_while_stored_overrides_equal_the_globals() {
+    let mut snapshot = SettingsSnapshot::new(1);
+    snapshot
+        .values
+        .insert("surfaceOpacity".into(), SettingValue::Percent(40));
+    snapshot
+        .values
+        .insert("dock.surfaceOpacity".into(), SettingValue::Percent(40));
+    snapshot
+        .values
+        .insert("dock.surfaceCustom".into(), SettingValue::Boolean(true));
+    assert!(matches!(
+        dock_effective_snapshot_cow(&snapshot),
+        Cow::Borrowed(_)
+    ));
+    snapshot
+        .values
+        .insert("dock.surfaceOpacity".into(), SettingValue::Percent(90));
+    assert!(matches!(
+        dock_effective_snapshot_cow(&snapshot),
+        Cow::Owned(_)
+    ));
 }

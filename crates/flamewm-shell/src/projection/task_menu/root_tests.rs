@@ -151,9 +151,11 @@ fn task_menu_opens_with_no_row_painted_active() {
         assert!(!recorder.writes.contains(&("background", row.to_owned())));
     }
     // The first row is no longer the default highlight: Pin is not painted.
-    assert!(!recorder
-        .writes
-        .contains(&("background", "context-task-pin".to_owned())));
+    assert!(
+        !recorder
+            .writes
+            .contains(&("background", "context-task-pin".to_owned()))
+    );
 }
 
 #[test]
@@ -169,12 +171,16 @@ fn task_menu_paints_only_the_keyboard_row_once_one_is_selected() {
         Some(1),
     )
     .expect("projection");
-    assert!(recorder
-        .writes
-        .contains(&("background", "context-task-close".to_owned())));
-    assert!(recorder
-        .writes
-        .contains(&("background_clear", "context-task-pin".to_owned())));
+    assert!(
+        recorder
+            .writes
+            .contains(&("background", "context-task-close".to_owned()))
+    );
+    assert!(
+        recorder
+            .writes
+            .contains(&("background_clear", "context-task-pin".to_owned()))
+    );
 }
 
 #[test]
@@ -242,12 +248,16 @@ fn start_app_menu_shows_the_row_matching_the_favorite_state() {
     )
     .expect("projection");
     // Favorited app: the remove row is projected, the add row is hidden.
-    assert!(recorder
-        .writes
-        .contains(&("visible", "context-start-remove".to_owned())));
-    assert!(recorder
-        .writes
-        .contains(&("visible", "context-start-add".to_owned())));
+    assert!(
+        recorder
+            .writes
+            .contains(&("visible", "context-start-remove".to_owned()))
+    );
+    assert!(
+        recorder
+            .writes
+            .contains(&("visible", "context-start-add".to_owned()))
+    );
     assert!(TASK_MENU_HTML.contains("id=\"context-start-add\""));
     assert!(TASK_MENU_HTML.contains("id=\"context-start-remove\""));
 }
@@ -272,12 +282,16 @@ fn start_app_menu_projects_properties_row_and_markup() {
     )
     .expect("projection");
     // Properties is a second row beside the favorite toggle, and it is projected for the highlight.
-    assert!(recorder
-        .writes
-        .contains(&("visible", "context-start-properties".to_owned())));
-    assert!(recorder
-        .writes
-        .contains(&("attribute", "context-start-properties".to_owned())));
+    assert!(
+        recorder
+            .writes
+            .contains(&("visible", "context-start-properties".to_owned()))
+    );
+    assert!(
+        recorder
+            .writes
+            .contains(&("attribute", "context-start-properties".to_owned()))
+    );
     assert!(TASK_MENU_HTML.contains("id=\"context-start-properties\""));
     assert!(TASK_MENU_HTML.contains("data-action=\"start.menu.properties\""));
 }

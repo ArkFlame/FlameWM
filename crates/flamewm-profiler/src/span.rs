@@ -3,10 +3,10 @@
 //! Fixed-size static registry keyed by `&'static str` labels. Steady-state
 //! `start`/`stop` performs no allocation and spawns no thread.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::slots::{cached_slot, claim, LabelCache, EMPTY_LABEL_CACHE, OVERFLOW_LABEL};
+use crate::slots::{EMPTY_LABEL_CACHE, LabelCache, OVERFLOW_LABEL, cached_slot, claim};
 
 pub(crate) const MAX_SPANS: usize = 128;
 /// Reserved bucket for labels that arrive after the registry is full. Never claimed by a real label.

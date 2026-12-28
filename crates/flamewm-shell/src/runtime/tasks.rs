@@ -283,8 +283,9 @@ mod hover_activation_tests {
         ];
         let kept = without_launches(requests);
         assert_eq!(kept.len(), 2);
-        assert!(kept
-            .iter()
-            .all(|request| !matches!(request, ControlRequest::LaunchApplication { .. })));
+        assert!(
+            kept.iter()
+                .all(|request| !matches!(request, ControlRequest::LaunchApplication { .. }))
+        );
     }
 }

@@ -8,15 +8,15 @@ use flamewm_api::settings::SettingsSnapshot;
 use flamewm_integrations_linux::icons::{IconResolver, IconSize};
 use flamewm_ui_x11::{RuntimeImage, UiColor, UiDocumentAccess};
 
-use crate::start::{StartCategory, PRESENTATION_CATEGORIES};
+use crate::ShellSnapshot;
+use crate::start::{PRESENTATION_CATEGORIES, StartCategory};
 use crate::taskbar::workspaces::{
-    cell_left, pager_cell, pager_columns, pager_width, PAGER_CELLS, PAGER_CELL_GAP,
-    PAGER_CELL_HEIGHT, PAGER_CELL_WIDTH, PAGER_COLUMNS,
+    PAGER_CELL_GAP, PAGER_CELL_HEIGHT, PAGER_CELL_WIDTH, PAGER_CELLS, PAGER_COLUMNS, cell_left,
+    pager_cell, pager_columns, pager_width,
 };
 use crate::taskbar_scale::{self, scaled};
-use crate::ShellSnapshot;
-use flamewm_shell_core::start_menu::{bucket_for_application, StartBucket};
-use flamewm_shell_core::{task_visual_states_on_output_and_workspace, StartModel};
+use flamewm_shell_core::start_menu::{StartBucket, bucket_for_application};
+use flamewm_shell_core::{StartModel, task_visual_states_on_output_and_workspace};
 
 /// Opaque neutral fill of the active popup tab: one owner for the audio, calendar and
 /// polkit tab strips (previously defined in `calendar` and reached across modules).
@@ -74,57 +74,56 @@ mod usage;
 mod weather;
 
 pub use audio::{
-    project_audio_focus, project_audio_full, project_audio_icons, project_equalizer,
-    reset_audio_projection_cache, AudioIcons, EqualizerView, EQ_LANE_HEIGHT, EQ_LANE_TOP,
-    EQ_PICKER_ROWS,
+    AudioIcons, EQ_LANE_HEIGHT, EQ_LANE_TOP, EQ_PICKER_ROWS, EqualizerView, project_audio_focus,
+    project_audio_full, project_audio_icons, project_equalizer, reset_audio_projection_cache,
 };
 pub use bluetooth::project_bluetooth;
 pub use calendar::project_calendar;
 use clock::month_name;
 pub use clock::{
-    clock_time_text, local_date, project_clock, project_clock_at, project_clock_time_at,
-    ClockDisplay,
+    ClockDisplay, clock_time_text, local_date, project_clock, project_clock_at,
+    project_clock_time_at,
 };
 pub use context_menu::project_context_menu;
-pub use media::{project_media, project_media_focus, MEDIA_STOP_IDS};
+pub use media::{MEDIA_STOP_IDS, project_media, project_media_focus};
 pub(crate) use network::bluetooth_link_action;
 pub use network::{
-    airplane_active, bluetooth_row_status, bluetooth_trust_action, project_bluetooth_devices,
-    project_bluetooth_popup, project_bluetooth_power, project_bluetooth_row, project_network,
-    project_network_details, project_network_focus, project_network_full, project_network_status,
-    project_vpn_rows, vpn_toggle_action, BluetoothPage,
+    BluetoothPage, airplane_active, bluetooth_row_status, bluetooth_trust_action,
+    project_bluetooth_devices, project_bluetooth_popup, project_bluetooth_power,
+    project_bluetooth_row, project_network, project_network_details, project_network_focus,
+    project_network_full, project_network_status, project_vpn_rows, vpn_toggle_action,
 };
 pub(crate) use panel::pager_active_fill;
-pub(crate) use panel::{app_name_index, task_label_from_index};
-pub(crate) use panel::{apply_tray_state, tray_state, TrayState};
 pub use panel::{
-    brightness_step_action, for_each_panel_record, power_profile_cycle_action, project,
-    project_battery_menu, project_battery_tray, project_brightness_row, project_power_profile_row,
+    BATTERY_PROGRESS_HEIGHT, PanelView, TaskbarItems, brightness_step_action,
+    for_each_panel_record, power_profile_cycle_action, project, project_battery_menu,
+    project_battery_tray, project_brightness_row, project_power_profile_row,
     reapply_element_backgrounds, set_task_accent, set_taskbar_surface, task_icon_device_px,
-    task_icon_px, taskbar_css_height, taskbar_css_width, PanelView, TaskbarItems,
-    BATTERY_PROGRESS_HEIGHT,
+    task_icon_px, taskbar_css_height, taskbar_css_width,
 };
-pub use panel::{dock_status_width, project_dock_status, DockStatusCache};
+pub use panel::{DockStatusCache, dock_status_width, project_dock_status};
 pub(crate) use panel::{
-    last_tray_button_budget, panel_usage_fits, project_element_backgrounds, project_pager,
-    project_pager_visibility, project_task_line, project_task_overflow, project_task_progress,
-    project_task_slots_extent, project_taskbar_height, project_tray_button,
-    record_tray_button_budget, set_taskbar_border, task_accent, task_label,
-    task_slot_capacity_for_panel, task_slot_capacity_for_view, task_slot_split,
-    taskbar_is_vertical, tray_any_visible, tray_button_budget, workspace_pager_visible,
-    TASK_ATTENTION, TASK_NOT_RESPONDING,
+    TASK_ATTENTION, TASK_NOT_RESPONDING, last_tray_button_budget, panel_usage_fits,
+    project_element_backgrounds, project_pager, project_pager_visibility, project_task_line,
+    project_task_overflow, project_task_progress, project_task_slots_extent,
+    project_taskbar_height, project_tray_button, record_tray_button_budget, set_taskbar_border,
+    task_accent, task_label, task_slot_capacity_for_panel, task_slot_capacity_for_view,
+    task_slot_split, taskbar_is_vertical, tray_any_visible, tray_button_budget,
+    workspace_pager_visible,
 };
+pub(crate) use panel::{TrayState, apply_tray_state, tray_state};
+pub(crate) use panel::{app_name_index, task_label_from_index};
 #[cfg(test)]
 pub(crate) use panel::{panel_globals_test_lock, project_panel};
 pub(crate) use panel::{record_element_inputs, taskbar_border, taskbar_surface};
 pub use polkit::project_polkit;
 pub use start::{
+    ProgramRow, START_SEARCH_RESULTS_NODE, START_STATUS_NODE, START_WHEEL_ROWS,
     next_selectable_slot, project_start, project_start_error, selected_row_edge, selected_row_wash,
     start_application_for_slot, start_application_name_for_slot, start_category_visible,
     start_program_row_at, start_program_row_count, start_program_rows, start_row_fill,
     start_row_ring, start_scroll_max, start_scroll_step, start_selectable_window,
-    start_visible_categories, start_visible_results, view_after_back, ProgramRow,
-    START_SEARCH_RESULTS_NODE, START_STATUS_NODE, START_WHEEL_ROWS,
+    start_visible_categories, start_visible_results, view_after_back,
 };
 pub use usage::{project_usage, row_values};
 pub use weather::{project_weather_popup, project_weather_tray};

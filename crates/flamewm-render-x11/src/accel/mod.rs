@@ -12,7 +12,7 @@ pub use device::release_if_stale;
 pub use fallback::{blur_rgba, fill_rounded_rect, paint_batch, stroke_rounded_rect};
 pub use helper::serve_gpu_helper;
 pub use status::{
-    probe_gpu_renderer, render_acceleration_status, render_backend_status, AccelerationStatus,
+    AccelerationStatus, probe_gpu_renderer, render_acceleration_status, render_backend_status,
 };
 
 pub(crate) use classifier::*;
@@ -23,8 +23,8 @@ pub(crate) use status::*;
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use crate::native::rounded::row_inset;
 use flamewm_api::render_backend::{FallbackReason, RenderBackend, RenderBackendStatus};
@@ -404,9 +404,11 @@ mod tests {
         let source = frame(width, height, 13);
         let mut pixels = source.clone();
         // `try_gpu` falls back to the CPU on this Err, so the frame must still be the source.
-        assert!(FailingGpu
-            .blur_rgba(&mut pixels, width, height, 9.0)
-            .is_err());
+        assert!(
+            FailingGpu
+                .blur_rgba(&mut pixels, width, height, 9.0)
+                .is_err()
+        );
         assert_eq!(pixels, source, "a failed GPU blur must not touch the frame");
         let rect = RoundedRect {
             x: 4,
@@ -415,9 +417,11 @@ mod tests {
             height: 30,
             radius: 8,
         };
-        assert!(FailingGpu
-            .fill_rounded_rect(&mut pixels, width, height, rect, None, [9, 9, 9, 255])
-            .is_err());
+        assert!(
+            FailingGpu
+                .fill_rounded_rect(&mut pixels, width, height, rect, None, [9, 9, 9, 255])
+                .is_err()
+        );
         assert_eq!(pixels, source, "a failed GPU fill must not touch the frame");
         CpuPixels::default()
             .blur_rgba(&mut pixels, width, height, 9.0)
@@ -533,9 +537,11 @@ mod tests {
         let (width, height) = (160_u32, 120_u32);
         let source = frame(width, height, 13);
         let mut pixels = source.clone();
-        assert!(FailsOnBlur
-            .paint_batch(&mut pixels, width, height, &batch_ops(true))
-            .is_err());
+        assert!(
+            FailsOnBlur
+                .paint_batch(&mut pixels, width, height, &batch_ops(true))
+                .is_err()
+        );
         assert_eq!(
             pixels, source,
             "a failed batch must not keep its earlier ops"
@@ -957,16 +963,18 @@ mod tests {
             height: 1,
             radius: 0,
         };
-        assert!(PixelBackend::fill_rounded_rect(
-            &mut context,
-            &mut fill,
-            width,
-            1,
-            rect,
-            None,
-            [1, 2, 3, 255],
-        )
-        .is_err());
+        assert!(
+            PixelBackend::fill_rounded_rect(
+                &mut context,
+                &mut fill,
+                width,
+                1,
+                rect,
+                None,
+                [1, 2, 3, 255],
+            )
+            .is_err()
+        );
         assert_eq!(fill, source);
     }
 

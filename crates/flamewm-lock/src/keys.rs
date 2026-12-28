@@ -4,7 +4,7 @@
 //! shared with the UI window. This module maps the decoded key onto the lock's vocabulary, one
 //! [`Key`] the lock state machine understands. Arrow keys have no lock meaning and are dropped here.
 
-use flamewm_ui_wayland::keyboard::{decode, Key as UiKey};
+use flamewm_ui_wayland::keyboard::{Key as UiKey, decode};
 
 use crate::state::Key;
 

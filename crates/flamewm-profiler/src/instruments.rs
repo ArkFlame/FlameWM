@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 
-use crate::slots::{cached_slot, claim, LabelCache, EMPTY_LABEL_CACHE, OVERFLOW_LABEL};
+use crate::slots::{EMPTY_LABEL_CACHE, LabelCache, OVERFLOW_LABEL, cached_slot, claim};
 use crate::span as registry;
 use crate::{enabled, nearest_rank, now_cpu_ns, now_mono_ns};
 
@@ -402,9 +402,11 @@ mod tests {
         let c = CounterPoint::new("t_ctr_inert");
         assert!(c.slot.is_none());
         c.increment_by(5);
-        assert!(!counter_snapshot_and_reset()
-            .iter()
-            .any(|(l, _)| *l == "t_ctr_inert"));
+        assert!(
+            !counter_snapshot_and_reset()
+                .iter()
+                .any(|(l, _)| *l == "t_ctr_inert")
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Shared renderer-facing mapping for surface materials. Geometry, theme fill and
 //! cached projection state stay with their existing owners.
 use flamewm_api::settings::SettingsSnapshot;
-use flamewm_ui_core::surface::{surface_fill, surface_stroke, SurfaceFill};
+use flamewm_ui_core::surface::{SurfaceFill, surface_fill, surface_stroke};
 
 use crate::template::{UiColor, UiDocumentAccess};
 

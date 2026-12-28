@@ -608,10 +608,30 @@ impl LauncherState {
 }
 
 /// Result indices (into `model.applications()`) for a query. An empty query lists recent
-/// launches first, then every app in alpha order.
+/// launches first, then every app in alpha order. A non-empty query keeps search rank as the
+/// primary key; within an equal rank, recently launched apps come first (most recent first),
+/// and the rest keep the search's name/id order.
 fn ordered_indices(model: &StartModel, query: &str, recent: &[DesktopAppId]) -> Vec<usize> {
     if !query.trim().is_empty() {
-        return model.filter_indices(flamewm_shell_core::start_menu::StartCategory::All, query);
+        let ranked =
+            model.filter_indices_ranked(flamewm_shell_core::start_menu::StartCategory::All, query);
+        if recent.is_empty() {
+            return ranked.into_iter().map(|(index, _)| index).collect();
+        }
+        let applications = model.applications();
+        let mut keyed: Vec<((u8, usize), usize, usize)> = ranked
+            .into_iter()
+            .map(|(index, rank)| {
+                let recent_position = recent
+                    .iter()
+                    .position(|id| &applications[index].id == id)
+                    .unwrap_or(usize::MAX);
+                (rank, recent_position, index)
+            })
+            .collect();
+        // Stable sort: equal (rank, recency) keeps the search's name/id order.
+        keyed.sort_by_key(|&(rank, recent_position, _)| (rank, recent_position));
+        return keyed.into_iter().map(|(_, _, index)| index).collect();
     }
     let applications = model.applications();
     let all = model.sorted_order();
@@ -951,6 +971,43 @@ mod tests {
             "cache equals an uncached filter"
         );
         assert!(state.app_at(&model, 1).is_none());
+    }
+
+    #[test]
+    fn recent_launch_breaks_equal_rank_ties_in_a_query() {
+        let model = StartModel::new(vec![
+            app("editor-a.desktop", "Editor A"),
+            app("editor-b.desktop", "Editor B"),
+        ]);
+        let name_at = |indices: &[usize], position: usize| {
+            model.applications()[indices[position]].name.clone()
+        };
+        assert_eq!(
+            name_at(ordered_indices(&model, "editor", &[]).as_slice(), 0),
+            "Editor A",
+            "without recents the name order holds"
+        );
+        let recent = [DesktopAppId::new("editor-b.desktop")];
+        assert_eq!(
+            name_at(ordered_indices(&model, "editor", &recent).as_slice(), 0),
+            "Editor B",
+            "the recent launch wins an equal-rank tie"
+        );
+    }
+
+    #[test]
+    fn better_rank_beats_a_recent_launch_in_a_query() {
+        let model = StartModel::new(vec![
+            app("editor-a.desktop", "Editor A"),
+            app("credit.desktop", "Credit Tool"),
+        ]);
+        let recent = [DesktopAppId::new("credit.desktop")];
+        let indices = ordered_indices(&model, "edit", &recent);
+        assert_eq!(
+            model.applications()[indices[0]].name,
+            "Editor A",
+            "a prefix match outranks a substring match even when the substring app is recent"
+        );
     }
 
     #[test]

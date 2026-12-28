@@ -4,8 +4,8 @@
 //! client cursor surface is drawn (see `cursor.rs`). It is dropped when the drag ends, and pruned
 //! once its surface dies. Nothing is drawn while the session is locked.
 
-use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
 use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
 use smithay::backend::renderer::glow::GlowRenderer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point};

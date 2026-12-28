@@ -36,11 +36,7 @@ pub(crate) fn wheel_scroll_delta(button: PointerButton) -> Option<(f32, f32)> {
 /// Node that also receives a wheel tick: only for opted-in surfaces, and only when a node with
 /// an action sits under the pointer.
 pub(crate) fn wheel_node_target(enabled: bool, hit: Option<u32>) -> Option<u32> {
-    if enabled {
-        hit
-    } else {
-        None
-    }
+    if enabled { hit } else { None }
 }
 
 /// Whether one wheel step changes the clamped offset of `index` on an axis the

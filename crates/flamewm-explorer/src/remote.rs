@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use std::fs;
 use std::io;
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TrySendError, sync_channel};
 
 use flamewm_api::paths::XdgDirs;
 use flamewm_remote_fs::{
@@ -18,7 +18,7 @@ use flamewm_remote_fs::{
 };
 
 use crate::jobs::CancellationToken;
-use crate::{destination_for, BatchReport, Entry};
+use crate::{BatchReport, Entry, destination_for};
 
 /// Names tried before a copy or new folder gives up on finding a free name.
 const MAX_NAMES: usize = 100;
@@ -40,7 +40,7 @@ pub trait RemoteOps {
     fn upload(&self, local: &Path, url: &Url, cancel: &RemoteCancel) -> Receiver<TransferEvent>;
     /// Like [`RemoteOps::upload`], but never replaces an entry that appears after the caller's probe.
     fn upload_new(&self, local: &Path, url: &Url, cancel: &RemoteCancel)
-        -> Receiver<TransferEvent>;
+    -> Receiver<TransferEvent>;
     /// Cancels the blocking calls in flight through this ops value. The default is a no-op for
     /// ops values that hold no token (fakes, and the legacy `RemoteFs` impl below).
     ///
@@ -775,11 +775,13 @@ mod tests {
             port: 22,
         });
         assert!(unknown.contains("Not trusted automatically"));
-        assert!(describe(&Error::HostKeyChanged {
-            host: "play".into(),
-            port: 22
-        })
-        .contains("refused"));
+        assert!(
+            describe(&Error::HostKeyChanged {
+                host: "play".into(),
+                port: 22
+            })
+            .contains("refused")
+        );
         let auth = describe(&Error::AuthFailed {
             host: "play".into(),
             password_possible: true,
@@ -958,10 +960,11 @@ mod ops_tests {
         let parent = url("sftp://u@h/srv");
         let fake = FakeRemote::with(&[parent.join("New Folder")]);
         assert_eq!(new_folder(&fake, &parent).unwrap(), "New Folder 2");
-        assert!(fake
-            .dirs
-            .borrow()
-            .contains(&parent.join("New Folder 2").to_string()));
+        assert!(
+            fake.dirs
+                .borrow()
+                .contains(&parent.join("New Folder 2").to_string())
+        );
     }
 
     #[test]
@@ -1019,10 +1022,12 @@ mod ops_tests {
             fake.uploads.borrow().get(&renamed).map(Vec::as_slice),
             Some(&b"hello"[..])
         );
-        assert!(report
-            .first_error
-            .unwrap()
-            .contains("folders cannot be copied"));
+        assert!(
+            report
+                .first_error
+                .unwrap()
+                .contains("folders cannot be copied")
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1058,9 +1063,11 @@ mod ops_tests {
             &mut |_| {},
         );
         assert_eq!(report.failed, 1);
-        assert!(report
-            .first_error
-            .unwrap()
-            .contains("between two remote folders"));
+        assert!(
+            report
+                .first_error
+                .unwrap()
+                .contains("between two remote folders")
+        );
     }
 }

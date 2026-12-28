@@ -7,7 +7,7 @@ use flamewm_api::OutputId;
 use flamewm_ui_x11::{SurfaceHandle, SurfaceRuntime};
 
 use super::launcher_surface::launcher_rect;
-use super::{panel_ui_scale, ui_error, ShellSurfaces};
+use super::{ShellSurfaces, panel_ui_scale, ui_error};
 use crate::popup_controller;
 
 /// Logical width of a card, the fixed width of a prompt dialog (KDE polkit-kde-agent precedent).

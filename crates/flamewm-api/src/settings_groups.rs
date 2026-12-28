@@ -236,21 +236,21 @@ pub fn dock_effective_snapshot(snapshot: &SettingsSnapshot) -> SettingsSnapshot 
     dock_effective_snapshot_cow(snapshot).into_owned()
 }
 
-/// [`dock_effective_snapshot`] without the copy in the common case: borrowed when no `dock.*`
-/// override is stored or `dock.surfaceCustom` is off, owned (one clone) only when an override
-/// actually changes a value. Readers that run per paint use this; the owned form stays for callers
-/// that need to mutate the result.
+/// [`dock_effective_snapshot`] without the copy in the common case: borrowed when
+/// `dock.surfaceCustom` is off or no override changes a value (none stored, or each stored one equals
+/// its global value), owned (one clone) only when an override actually changes a value. Readers that
+/// run per paint use this; the owned form stays for callers that need to mutate the result.
 #[must_use]
 pub fn dock_effective_snapshot_cow(snapshot: &SettingsSnapshot) -> Cow<'_, SettingsSnapshot> {
     if !dock_surface_custom(snapshot) {
         return Cow::Borrowed(snapshot);
     }
-    // A stored override is the only thing that can change a value; without one the global values
-    // already are the effective values.
-    let any_override_stored = DOCK_SURFACE_OVERRIDES
-        .iter()
-        .any(|(_, dock_key)| snapshot.values.contains_key(*dock_key));
-    if !any_override_stored {
+    // Compare without allocating: an absent override resolves to the global value, so only a
+    // differing resolved value needs the owned copy.
+    let changes_a_value = DOCK_SURFACE_OVERRIDES.iter().any(|(global, _)| {
+        dock_surface_value(snapshot, global).as_ref() != snapshot.values.get(*global)
+    });
+    if !changes_a_value {
         return Cow::Borrowed(snapshot);
     }
     let mut effective = snapshot.clone();

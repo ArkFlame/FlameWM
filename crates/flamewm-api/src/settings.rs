@@ -233,7 +233,7 @@ impl FullscreenScaling {
 #[must_use]
 pub fn fullscreen_scaling(snapshot: &SettingsSnapshot) -> FullscreenScaling {
     text_value(snapshot, "fullscreenScaling")
-        .and_then(FullscreenScaling::parse)
+        .and_then(|value| FullscreenScaling::parse(value.trim()))
         .unwrap_or_default()
 }
 
@@ -277,7 +277,7 @@ pub fn screensaver_display_off_minutes(snapshot: &SettingsSnapshot) -> u16 {
     }
     let ribbons = matches!(
         snapshot.values.get("screensaverMode"),
-        Some(SettingValue::Text(mode)) if mode == "ribbons"
+        Some(SettingValue::Text(mode)) if mode.trim() == "ribbons"
     );
     if !ribbons {
         return after;
@@ -422,7 +422,7 @@ mod typed_reader_tests {
 
 #[cfg(test)]
 mod fullscreen_scaling_tests {
-    use super::{FullscreenScaling, SettingValue, SettingsSnapshot, fullscreen_scaling};
+    use super::{fullscreen_scaling, FullscreenScaling, SettingValue, SettingsSnapshot};
 
     #[test]
     fn default_is_stretch_and_wire_values_round_trip() {
@@ -461,7 +461,7 @@ mod fullscreen_scaling_tests {
 
 #[cfg(test)]
 mod accent_tests {
-    use super::{DEFAULT_ACCENT_RGB, SettingValue, SettingsSnapshot, accent_rgb};
+    use super::{accent_rgb, SettingValue, SettingsSnapshot, DEFAULT_ACCENT_RGB};
 
     fn snapshot(value: &str) -> SettingsSnapshot {
         let mut snapshot = SettingsSnapshot::new(1);
@@ -555,8 +555,8 @@ pub fn widget_opacity_percent(snapshot: &SettingsSnapshot) -> u8 {
 #[cfg(test)]
 mod surface_option_tests {
     use super::{
-        SURFACE_PADDING_MAX_PX, SettingValue, SettingsSnapshot, surface_padding_override,
-        surface_padding_px, widget_opacity_percent,
+        surface_padding_override, surface_padding_px, widget_opacity_percent, SettingValue,
+        SettingsSnapshot, SURFACE_PADDING_MAX_PX,
     };
 
     fn with(key: &str, value: SettingValue) -> SettingsSnapshot {
@@ -691,7 +691,7 @@ pub fn assistant_api_key_error(value: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod assistant_api_key_tests {
-    use super::{ASSISTANT_API_KEY_MAX_CHARS, assistant_api_key_error};
+    use super::{assistant_api_key_error, ASSISTANT_API_KEY_MAX_CHARS};
 
     #[test]
     fn empty_and_ark_keys_are_valid() {
@@ -710,5 +710,51 @@ mod assistant_api_key_tests {
         assert!(assistant_api_key_error("ark_23bR\u{7}").is_some());
         let long = format!("ark_{}", "a".repeat(ASSISTANT_API_KEY_MAX_CHARS - 3));
         assert!(assistant_api_key_error(&long).is_some());
+    }
+}
+
+#[cfg(test)]
+mod text_reader_whitespace_tests {
+    use super::{
+        fullscreen_scaling, screensaver_display_off_minutes, FullscreenScaling, SettingValue,
+        SettingsSnapshot,
+    };
+
+    fn with_text(key: &str, value: &str) -> SettingsSnapshot {
+        let mut snapshot = SettingsSnapshot::new(1);
+        snapshot
+            .values
+            .insert(key.into(), SettingValue::Text(value.into()));
+        snapshot
+    }
+
+    #[test]
+    fn fullscreen_scaling_ignores_surrounding_whitespace() {
+        assert_eq!(
+            fullscreen_scaling(&with_text("fullscreenScaling", " integer ")),
+            FullscreenScaling::Integer
+        );
+        assert_eq!(
+            fullscreen_scaling(&with_text("fullscreenScaling", "fit\n")),
+            FullscreenScaling::Fit
+        );
+        assert_eq!(
+            fullscreen_scaling(&with_text("fullscreenScaling", "bogus")),
+            FullscreenScaling::Stretch
+        );
+    }
+
+    #[test]
+    fn screensaver_ribbons_mode_ignores_surrounding_whitespace() {
+        let mut snapshot = with_text("screensaverMode", " ribbons ");
+        snapshot.values.insert(
+            "screensaverAfterLockMinutes".into(),
+            SettingValue::Integer(2),
+        );
+        snapshot.values.insert(
+            "screensaverDisplayOffMinutes".into(),
+            SettingValue::Integer(10),
+        );
+        assert_eq!(screensaver_display_off_minutes(&snapshot), 12);
     }
 }

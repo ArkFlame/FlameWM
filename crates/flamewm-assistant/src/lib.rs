@@ -542,12 +542,8 @@ impl Assistant {
         self.set_osd(OsdState::Working);
         let bus = self.bus.clone();
         thread::spawn(move || {
-            let mut stt = CommandTranscriber::new(
-                Box::new(SystemRunner),
-                &template,
-                model,
-                token.clone(),
-            );
+            let mut stt =
+                CommandTranscriber::new(Box::new(SystemRunner), &template, model, token.clone());
             let result = stt.transcribe(&samples);
             // A transcript that lands after the user stopped this job is not delivered.
             if !token.is_cancelled() {

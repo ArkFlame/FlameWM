@@ -342,10 +342,10 @@ fn host_scheme(inherited: &BTreeMap<String, String>) -> HostScheme {
     let Some(config) = xdg.config_dir() else {
         return HostScheme::Unknown;
     };
-    flamewm_api::safe_config::read_text(&config.join("kdeglobals")).map_or(
-        HostScheme::Unknown,
-        |text| host_scheme_from_kdeglobals(&text),
-    )
+    flamewm_api::safe_config::read_text(&config.join("kdeglobals"))
+        .map_or(HostScheme::Unknown, |text| {
+            host_scheme_from_kdeglobals(&text)
+        })
 }
 
 /// Pure core of [`xsettings_input_from_snapshot`]: the published cursor theme is

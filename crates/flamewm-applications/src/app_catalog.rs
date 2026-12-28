@@ -1823,21 +1823,27 @@ mod discovery_cache_tests {
         expire_file_windows();
         let with_new_dir = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 2, "new nested dir changes its parent stamp");
-        assert!(with_new_dir
-            .find(&DesktopAppId::new("later-new.desktop"))
-            .is_ok());
+        assert!(
+            with_new_dir
+                .find(&DesktopAppId::new("later-new.desktop"))
+                .is_ok()
+        );
 
         std::fs::rename(nested.join("one.desktop"), nested.join("renamed.desktop"))
             .expect("temp rename");
         expire_file_windows();
         let renamed = ApplicationCatalog::from_cached_dirs(&dirs, false).expect("discover");
         assert_eq!(reads(), 3, "rename changes the recorded directory stamp");
-        assert!(renamed
-            .find(&DesktopAppId::new("nested-renamed.desktop"))
-            .is_ok());
-        assert!(renamed
-            .find(&DesktopAppId::new("nested-one.desktop"))
-            .is_err());
+        assert!(
+            renamed
+                .find(&DesktopAppId::new("nested-renamed.desktop"))
+                .is_ok()
+        );
+        assert!(
+            renamed
+                .find(&DesktopAppId::new("nested-one.desktop"))
+                .is_err()
+        );
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -1928,13 +1934,15 @@ mod discovery_cache_tests {
         })
         .expect("built-in Settings remains launchable");
         assert_eq!(argv, vec!["flamewm-settings".to_owned()]);
-        assert!(with_application_entry_in(
-            &shared,
-            &dirs,
-            &DesktopAppId::new("missing.desktop"),
-            |_| Ok(())
-        )
-        .is_err());
+        assert!(
+            with_application_entry_in(
+                &shared,
+                &dirs,
+                &DesktopAppId::new("missing.desktop"),
+                |_| Ok(())
+            )
+            .is_err()
+        );
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -1954,10 +1962,12 @@ mod discovery_cache_tests {
         let dirs = vec![root.clone()];
         let shared = SharedApplicationCatalog::new(ApplicationCatalog::from_dirs(&dirs).unwrap());
         shared.rescan_from_dirs(&dirs).expect("initial rescan");
-        assert!(shared
-            .current()
-            .find(&DesktopAppId::new("nested-fresh.desktop"))
-            .is_err());
+        assert!(
+            shared
+                .current()
+                .find(&DesktopAppId::new("nested-fresh.desktop"))
+                .is_err()
+        );
 
         std::fs::write(nested.join("fresh.desktop"), desktop_entry_bytes("Fresh"))
             .expect("install nested entry");
@@ -1965,10 +1975,12 @@ mod discovery_cache_tests {
             .refresh_if_dirs_changed(&dirs)
             .expect("nested stamp refresh");
         assert_eq!(delta.added, vec![DesktopAppId::new("nested-fresh.desktop")]);
-        assert!(shared
-            .refresh_if_dirs_changed(&dirs)
-            .expect("second check")
-            .is_empty());
+        assert!(
+            shared
+                .refresh_if_dirs_changed(&dirs)
+                .expect("second check")
+                .is_empty()
+        );
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 

@@ -5,7 +5,7 @@ use flamewm_api::ports::ShortcutPort;
 use flamewm_api::shortcuts::{KeyBinding, ShortcutSnapshot};
 use flamewm_api::{ErrorCode, FlameError, FlameResult};
 
-use crate::shortcuts::{ShortcutRegistry, ASSISTANT_CHORDS};
+use crate::shortcuts::{ASSISTANT_CHORDS, ShortcutRegistry};
 
 /// Builds the shortcut set the WM must grab at startup: the default registry with every persisted
 /// hotkey (`ProductSettings.hotkeys`, action id -> raw binding text) overlaid. Empty or `Escape`

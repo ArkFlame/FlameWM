@@ -1585,7 +1585,10 @@ mod tests {
 
     #[test]
     fn connect_and_disconnect_are_device_method_calls_without_arguments() {
-        let cases = [(DeviceOp::Connect, "Connect"), (DeviceOp::Disconnect, "Disconnect")];
+        let cases = [
+            (DeviceOp::Connect, "Connect"),
+            (DeviceOp::Disconnect, "Disconnect"),
+        ];
         for (op, member) in cases {
             let message = device_op_message(op, DEFAULT_ADAPTER, MAC).expect("connect op");
             assert_eq!(

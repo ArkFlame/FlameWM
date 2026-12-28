@@ -1397,7 +1397,8 @@ mod bom_tests {
 
     #[test]
     fn catalog_name_falls_back_to_the_unqualified_key_without_a_translation() {
-        let values = group_values("[Desktop Entry]\nType=Application\nName=Text Editor\nExec=edit\n");
+        let values =
+            group_values("[Desktop Entry]\nType=Application\nName=Text Editor\nExec=edit\n");
         let locales = vec!["de_DE.UTF-8".to_owned()];
         let entry = build_desktop_entry(
             Path::new("/x.desktop"),

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flamewm_api::safe_config::O_NOFOLLOW;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::AssistantError;
 

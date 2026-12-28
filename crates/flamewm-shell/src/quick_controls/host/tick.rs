@@ -46,6 +46,8 @@ pub(crate) fn tick_host(
     runtime: &mut SurfaceRuntime,
     state: &std::rc::Rc<std::cell::RefCell<HostState>>,
 ) -> Result<(), flamewm_ui_x11::UiBackendError> {
+    // A throttled equalizer drag value whose release never came is written here.
+    state.borrow_mut().snapshot.equalizer.flush_pending();
     // OPEN coalesces to the newest before the drain.
     {
         let mut guard = state.borrow_mut();

@@ -1,10 +1,10 @@
 //! Memory gauges and `/proc/self/smaps` parser.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::enabled;
-use crate::slots::{cached_slot, claim, LabelCache, EMPTY_LABEL_CACHE, OVERFLOW_LABEL};
+use crate::slots::{EMPTY_LABEL_CACHE, LabelCache, OVERFLOW_LABEL, cached_slot, claim};
 
 const MAX_GAUGES: usize = 32;
 

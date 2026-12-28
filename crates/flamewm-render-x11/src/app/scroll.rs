@@ -6,8 +6,8 @@
 
 use super::*;
 use flamewm_render_core::{
-    glyphs::FamilyId, ChangeMark, Color, InteractionState as Interaction, LayoutChange, NodeKind,
-    Overflow, ProgressFill, ScrollState, Style,
+    ChangeMark, Color, InteractionState as Interaction, LayoutChange, NodeKind, Overflow,
+    ProgressFill, ScrollState, Style, glyphs::FamilyId,
 };
 
 pub(crate) fn is_scroll_container(

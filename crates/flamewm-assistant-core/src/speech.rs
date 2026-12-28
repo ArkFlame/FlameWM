@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::process::{expand, ProcessRunner};
+use crate::process::{ProcessRunner, expand};
 use crate::{AssistantError, CancelToken};
 
 /// Manifest placeholder for values not verified offline. Never downloaded.
