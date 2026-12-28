@@ -323,7 +323,6 @@ struct Overlay<'a, C: Connection> {
     gc: u32,
     width: u16,
     height: u16,
-    screen: usize,
     /// Events drained while waiting for the keyboard grab, replayed before the modal loop.
     pending: VecDeque<Event>,
 }
@@ -420,7 +419,6 @@ impl<'a, C: Connection + EventFd> Overlay<'a, C> {
             gc,
             width,
             height,
-            screen,
             pending: VecDeque::new(),
         };
         // Pointer first, then keyboard: each wait replays what it drained, in arrival order.
@@ -525,37 +523,13 @@ impl<C: Connection> Overlay<'_, C> {
             .map_err(err)?;
         Ok(())
     }
-    /// Releases the pointer and keyboard grabs and unmaps the editor window. The backing pixmaps
-    /// stay valid, so `rgba` can still read the frame after this.
+    /// Releases the pointer and keyboard grabs and unmaps the overlay window. The backing pixmaps
+    /// stay valid until the overlay is dropped.
     fn release(&self) {
         let _ = self.conn.ungrab_pointer(CURRENT_TIME);
         let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
         let _ = self.conn.unmap_window(self.win);
         let _ = self.conn.flush();
-    }
-    fn rgba(&self) -> Result<Image> {
-        let result = self
-            .conn
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                self.work,
-                0,
-                0,
-                self.width,
-                self.height,
-                u32::MAX,
-            )
-            .map_err(err)?
-            .reply()
-            .map_err(err)?;
-        decode_ximage_owned(
-            self.conn,
-            self.screen,
-            result.depth,
-            u32::from(self.width),
-            u32::from(self.height),
-            result.data,
-        )
     }
 }
 
@@ -1301,31 +1275,135 @@ fn add_damage(damage: &mut Option<Rect>, r: Option<Rect>) {
     }
 }
 
-/// Edit directly on the server pixmap; the final PNG reads that same pixmap.
+/// Largest size with the frame's aspect ratio that fits `root_w` x `root_h`. A frame that already
+/// fits, or has no pixels, keeps its size.
+#[must_use]
+fn view_size(width: u32, height: u32, root_w: u32, root_h: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || (width <= root_w && height <= root_h) {
+        return (width, height);
+    }
+    let (w, h) = (u64::from(width), u64::from(height));
+    let (rw, rh) = (u64::from(root_w), u64::from(root_h));
+    if w * rh > h * rw {
+        // The width is the tighter bound: the scale is root_w / width.
+        let view_h = (h * rw / w).clamp(1, rh.max(1));
+        (root_w, u32::try_from(view_h).unwrap_or(root_h))
+    } else {
+        let view_w = (w * rh / h).clamp(1, rw.max(1));
+        (u32::try_from(view_w).unwrap_or(root_w), root_h)
+    }
+}
+
+/// One coordinate moved from a frame `from` pixels long to one `to` pixels long, rounded to the
+/// nearest pixel. Values outside the source frame are clamped into it.
+#[must_use]
+fn scale_coord(value: i16, from: u32, to: u32) -> i16 {
+    let from = i64::from(from.max(1));
+    let to = i64::from(to.max(1));
+    let v = i64::from(value).clamp(0, from - 1);
+    let scaled = ((v * to * 2 + from) / (2 * from)).clamp(0, to - 1);
+    i16::try_from(scaled).unwrap_or(i16::MAX)
+}
+
+/// `s` with every point moved from the `view` frame into the `source` frame.
+#[must_use]
+fn scale_stroke(s: &Stroke, view: (u32, u32), source: (u32, u32)) -> Stroke {
+    Stroke {
+        tool: s.tool,
+        color: s.color,
+        points: s
+            .points
+            .iter()
+            .map(|p| Point {
+                x: scale_coord(p.x, view.0, source.0),
+                y: scale_coord(p.y, view.1, source.1),
+            })
+            .collect(),
+    }
+}
+
+/// The annotated capture at its own size. The editor works in the window that shows the capture
+/// scaled down, so each stroke is replayed here over the full frame with its points scaled from
+/// the `view` size to the source size. Line widths are not scaled: a stroke is thinner in the saved
+/// file than in the window when the capture is larger than the view.
+fn export_annotated<'a, C: Connection>(
+    conn: &C,
+    screen: usize,
+    source: &Image,
+    view: (u32, u32),
+    history: impl IntoIterator<Item = &'a Stroke>,
+) -> Result<Image> {
+    let root = &conn.setup().roots[screen];
+    let width = u16::try_from(source.width).map_err(|_| "image too wide")?;
+    let height = u16::try_from(source.height).map_err(|_| "image too tall")?;
+    let pixmap = conn.generate_id().map_err(err)?;
+    let gc = conn.generate_id().map_err(err)?;
+    conn.create_pixmap(root.root_depth, pixmap, root.root, width, height)
+        .map_err(err)?;
+    let result = (|| -> Result<Image> {
+        conn.create_gc(
+            gc,
+            pixmap,
+            &CreateGCAux::new()
+                .foreground(root.white_pixel)
+                .graphics_exposures(0),
+        )
+        .map_err(err)?;
+        put_image(conn, screen, pixmap, gc, source, false, (0, 0))?;
+        let source_px = (source.width, source.height);
+        for stroke in history {
+            draw(conn, screen, pixmap, gc, &scale_stroke(stroke, view, source_px))?;
+        }
+        let pixels = conn
+            .get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, width, height, u32::MAX)
+            .map_err(err)?
+            .reply()
+            .map_err(err)?;
+        decode_ximage_owned(
+            conn,
+            screen,
+            pixels.depth,
+            u32::from(width),
+            u32::from(height),
+            pixels.data,
+        )
+    })();
+    let _ = conn.free_gc(gc);
+    let _ = conn.free_pixmap(pixmap);
+    result
+}
+
+/// Edit on a window that shows the capture scaled to fit the root, keeping its aspect ratio. Strokes
+/// are kept in window pixels; the saved PNG replays them over the full capture, so it keeps the
+/// capture's resolution (see [`export_annotated`]).
 /// Arrow/rectangle/ellipse/pen/redaction all use one retained stroke history, bounded by
-/// [`MAX_UNDO_STROKES`]: older strokes are flattened into the base image rather than dropped.
+/// [`MAX_UNDO_STROKES`]: older strokes are flattened into the base image rather than dropped, and
+/// kept in `flattened` so the export still contains them.
 /// Pointer motion repaints only the damaged stroke area; undo and expose repaint the whole frame.
 pub fn annotate<C: Connection + EventFd>(
     conn: &C,
     screen: usize,
     image: Image,
 ) -> Result<Option<Image>> {
-    // The editor shows the image at native size, so the window must fit the root. A larger image
-    // would put its right and bottom edges off screen, where they could be neither seen nor drawn on.
     let root = &conn.setup().roots[screen];
-    let (root_w, root_h) = (
+    let (view_w, view_h) = view_size(
+        image.width,
+        image.height,
         u32::from(root.width_in_pixels),
         u32::from(root.height_in_pixels),
     );
-    if image.width > root_w || image.height > root_h {
-        return Err(format!(
-            "annotation needs the {}x{} capture to fit the {root_w}x{root_h} X11 root; capture a smaller area with --region",
-            image.width, image.height
-        ));
-    }
-    let mut o = Overlay::new(conn, screen, &image, true, false)?;
-    drop(image);
+    let view = if (view_w, view_h) == (image.width, image.height) {
+        None
+    } else {
+        let scaled = fit(&image, view_w, view_h)
+            .ok_or("annotation could not scale the capture to the screen")?;
+        Some(scaled)
+    };
+    let mut o = Overlay::new(conn, screen, view.as_ref().unwrap_or(&image), true, false)?;
+    drop(view);
+    // Kept until the export: the saved frame is the full capture with the strokes replayed on it.
     let mut strokes: Vec<Stroke> = Vec::new();
+    let mut flattened: Vec<Stroke> = Vec::new();
     let mut current: Option<Stroke> = None;
     let mut tool = Tool::Pen;
     let colors = [
@@ -1363,7 +1441,9 @@ pub fn annotate<C: Connection + EventFd>(
                     0xff0d | 0xff8d => {
                         // Take the editor off screen before the frame is read and encoded.
                         o.release();
-                        return o.rgba().map(Some);
+                        let view_px = (u32::from(o.width), u32::from(o.height));
+                        let history = flattened.iter().chain(&strokes);
+                        return export_annotated(conn, screen, &image, view_px, history).map(Some);
                     }
                     0x70 => tool = Tool::Pen,
                     0x6c => tool = Tool::Line,
@@ -1444,6 +1524,7 @@ pub fn annotate<C: Connection + EventFd>(
                     while strokes.len() > MAX_UNDO_STROKES {
                         let oldest = strokes.remove(0);
                         draw(conn, screen, o.original, o.gc, &oldest)?;
+                        flattened.push(oldest);
                     }
                     dirty = true;
                 }
@@ -1473,324 +1554,7 @@ pub fn annotate<C: Connection + EventFd>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use x11rb::protocol::xproto::{KeyPressEvent, KeyReleaseEvent};
-
-    #[test]
-    fn grab_wait_is_bounded_by_the_deadline_and_the_retry_tick() {
-        let now = Instant::now();
-        let deadline = now + Duration::from_millis(100);
-        let tick = now + Duration::from_millis(10);
-        assert_eq!(
-            grab_wait_budget(deadline, tick, now),
-            Some(Duration::from_millis(10))
-        );
-        assert_eq!(grab_wait_budget(deadline, tick, deadline), None);
-        // The deadline wins when it arrives before the next retry tick.
-        assert_eq!(
-            grab_wait_budget(tick, deadline, now),
-            Some(Duration::from_millis(10))
-        );
-    }
-
-    #[test]
-    fn only_a_key_release_wakes_the_grab_retry() {
-        let release = Event::KeyRelease(KeyReleaseEvent {
-            detail: 44,
-            ..Default::default()
-        });
-        let press = Event::KeyPress(KeyPressEvent {
-            detail: 44,
-            ..Default::default()
-        });
-        assert!(key_release(&release));
-        assert!(!key_release(&press));
-    }
-
-    #[test]
-    fn a_drained_key_press_is_replayed_instead_of_being_dropped() {
-        let mut pending = VecDeque::new();
-        pending.push_back(Event::KeyRelease(KeyReleaseEvent {
-            detail: 44,
-            ..Default::default()
-        }));
-        pending.push_back(Event::KeyPress(KeyPressEvent {
-            detail: 9,
-            ..Default::default()
-        }));
-        assert!(key_release(&pending.pop_front().expect("release first")));
-        // The later key press (Escape in the modal loop) is still queued for replay.
-        assert!(!key_release(pending.front().expect("press retained")));
-        assert_eq!(pending.len(), 1);
-    }
-
-    #[test]
-    fn every_buffered_event_is_consumed_before_the_fallback_poll() {
-        let mut pending = VecDeque::new();
-        for sequence in [11u16, 22, 33] {
-            pending.push_back(Event::KeyPress(KeyPressEvent {
-                detail: 9,
-                sequence,
-                ..Default::default()
-            }));
-        }
-        let mut polled = 0usize;
-        let mut seen = Vec::new();
-        let mut next = pending.pop_front();
-        while let Some(event) = next.take() {
-            if let Event::KeyPress(e) = event {
-                seen.push(e.sequence);
-            }
-            // Same refill as both modal loops: queued events first, socket only when empty.
-            next = if let Some(event) = pending.pop_front() {
-                Some(event)
-            } else {
-                polled += 1;
-                None
-            };
-        }
-        assert_eq!(seen, [11, 22, 33]);
-        assert_eq!(polled, 1);
-    }
-
-    #[test]
-    fn a_batch_of_motion_repaints_once_at_the_boundary() {
-        assert!(!paint_due(true, true));
-        assert!(paint_due(true, false));
-        assert!(!paint_due(false, false));
-    }
-
-    #[test]
-    fn freehand_points_are_decimated_without_losing_the_stroke_ends() {
-        assert!(!freehand_step(
-            Point { x: 10, y: 10 },
-            Point { x: 11, y: 11 }
-        ));
-        assert!(freehand_step(
-            Point { x: 10, y: 10 },
-            Point { x: 13, y: 10 }
-        ));
-        let mut points: Vec<Point> = (0..MAX_FREEHAND_POINTS + 1)
-            .map(|x| Point { x: x as i16, y: 7 })
-            .collect();
-        let first = points[0];
-        let last = *points.last().expect("nonempty stroke");
-        bound_freehand(&mut points);
-        assert!(points.len() <= MAX_FREEHAND_POINTS);
-        // `Point` has no PartialEq without x11rb's extra-traits, so compare its fields.
-        let kept_first = points.first().expect("first point retained");
-        let kept_last = points.last().expect("last point retained");
-        assert_eq!((kept_first.x, kept_first.y), (first.x, first.y));
-        assert_eq!((kept_last.x, kept_last.y), (last.x, last.y));
-    }
-
-    #[test]
-    fn dimmed_rows_halve_colour_without_changing_source() {
-        let image = Image {
-            width: 1,
-            height: 1,
-            rgba: vec![200, 100, 51, 255],
-            captured_at: Instant::now(),
-        };
-        let mut packed = [0; 4];
-        pack_rows(
-            &image,
-            &mut packed,
-            0,
-            1,
-            4,
-            32,
-            [0x00ff_0000, 0x0000_ff00, 0x0000_00ff],
-            false,
-            true,
-        )
-        .unwrap();
-        assert_eq!(packed, [0, 100, 50, 25]);
-        assert_eq!(image.rgba, [200, 100, 51, 255]);
-    }
-
-    #[test]
-    fn fit_resamples_only_when_the_size_differs() {
-        let image = Image {
-            width: 2,
-            height: 1,
-            rgba: vec![1, 1, 1, 255, 9, 9, 9, 255],
-            captured_at: Instant::now(),
-        };
-        assert!(fit(&image, 2, 1).is_none());
-        let up = fit(&image, 4, 1).expect("resampled");
-        assert_eq!(up.rgba.len(), 4 * 4);
-        assert_eq!(&up.rgba[..4], &[1, 1, 1, 255]);
-        assert_eq!(&up.rgba[12..], &[9, 9, 9, 255]);
-    }
-
-    #[test]
-    fn selection_label_reports_live_size_and_fits_the_output() {
-        let r = Rect {
-            x: 80,
-            y: 10,
-            w: 9,
-            h: 1200,
-        };
-        let text = label_text(r);
-        assert_eq!(text, "9 x 1200");
-        assert_eq!(label_width(&text), text.len() as u32 * GLYPH_W + 10);
-        // Near the top edge the label moves inside; a right-edge selection is clamped horizontally.
-        assert_eq!(label_origin(r, 40, 100), (60, 14));
-        let below = Rect {
-            x: 5,
-            y: 40,
-            w: 9,
-            h: 10,
-        };
-        assert_eq!(label_origin(below, 40, 100), (5, 18));
-    }
-
-    #[test]
-    fn selection_border_stays_inside_the_highlighted_pixels() {
-        let r = Rect {
-            x: 10,
-            y: 20,
-            w: 30,
-            h: 40,
-        };
-        let border = border_rect(r);
-        assert_eq!(
-            (border.x, border.y, border.width, border.height),
-            (10, 20, 29, 39)
-        );
-        let tiny = border_rect(Rect {
-            x: 0,
-            y: 0,
-            w: 1,
-            h: 1,
-        });
-        assert_eq!((tiny.width, tiny.height), (0, 0));
-    }
-
-    #[test]
-    fn a_live_selection_restores_undimmed_pixels() {
-        let full = Image {
-            width: 4,
-            height: 4,
-            rgba: [200u8, 100, 50, 255].repeat(16),
-            captured_at: Instant::now(),
-        };
-        let layout = [0x0000_00ff, 0x0000_ff00, 0x00ff_0000];
-        let mut shown = vec![0; 64];
-        let mut bright = vec![0; 64];
-        pack_rows(&full, &mut shown, 0, 4, 16, 32, layout, true, true).unwrap();
-        pack_rows(&full, &mut bright, 0, 4, 16, 32, layout, true, false).unwrap();
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            w: 4,
-            h: 4,
-        };
-        let selection = region::confirm((1, 1), (3, 3), bounds).expect("usable drag");
-        // Mirrors `Overlay::paint_selection`: restore the bright frame inside the selection.
-        for y in selection.y..selection.y + selection.h as i32 {
-            for x in selection.x..selection.x + selection.w as i32 {
-                let at = (y as usize * 4 + x as usize) * 4;
-                shown[at..at + 4].copy_from_slice(&bright[at..at + 4]);
-            }
-        }
-        let inside = (4 + 1) * 4;
-        let outside = 0;
-        assert_eq!(&shown[inside..inside + 4], &bright[inside..inside + 4]);
-        assert_ne!(shown[outside], bright[outside]);
-    }
-
-    #[test]
-    fn tools_are_stable_for_undo() {
-        assert_eq!(super::Tool::Pen, super::Tool::Pen);
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod memory_tests {
-    use super::*;
-
-    #[test]
-    fn bounded_row_packing_preserves_pixels_endianness_and_padding() {
-        let image = Image {
-            width: 2,
-            height: 3,
-            rgba: vec![
-                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255, 18, 52, 86,
-                255, 171, 205, 239, 255,
-            ],
-            captured_at: Instant::now(),
-        };
-        for little in [true, false] {
-            let mut all = vec![0xaa; 12 * 3];
-            pack_rows(
-                &image,
-                &mut all,
-                0,
-                3,
-                12,
-                32,
-                [0x00ff_0000, 0x0000_ff00, 0x0000_00ff],
-                little,
-                false,
-            )
-            .unwrap();
-            let mut batched = Vec::new();
-            for row in 0..3 {
-                let mut buffer = vec![0xff; 12];
-                pack_rows(
-                    &image,
-                    &mut buffer,
-                    row,
-                    1,
-                    12,
-                    32,
-                    [0x00ff_0000, 0x0000_ff00, 0x0000_00ff],
-                    little,
-                    false,
-                )
-                .unwrap();
-                batched.extend(buffer);
-            }
-            assert_eq!(all, batched);
-            assert!(
-                all.as_chunks::<12>()
-                    .0
-                    .iter()
-                    .all(|row| row[8..] == [0, 0, 0, 0])
-            );
-            let red = if little {
-                [0, 0, 255, 0]
-            } else {
-                [0, 255, 0, 0]
-            };
-            assert_eq!(&all[..4], &red);
-        }
-    }
-
-    #[test]
-    fn small_rgb565_batches_round_trip_in_pixel_order() {
-        let image = Image {
-            width: 2,
-            height: 1,
-            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
-            captured_at: Instant::now(),
-        };
-        let mut output = vec![0; 4];
-        pack_rows(
-            &image,
-            &mut output,
-            0,
-            1,
-            4,
-            16,
-            [0xf800, 0x07e0, 0x001f],
-            true,
-            false,
-        )
-        .unwrap();
-        assert_eq!(output, [0x00, 0xf8, 0x1f, 0x00]);
-    }
-}
+mod memory_tests;

@@ -12,12 +12,13 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wayland_client::backend::{ObjectId, WaylandError};
-use wayland_client::globals::{BindError, GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_shm::{self, Format, WlShm};
@@ -36,6 +37,10 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::{
 
 use crate::capture::{Image, Rect};
 use crate::outputs::{self, Grid, Output};
+
+/// Longest wait for one setup or refresh roundtrip. A compositor that stops answering fails the
+/// capture after this long instead of hanging it.
+const ROUNDTRIP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// A screencopy attempt that reached the compositor and did not produce pixels. `Ok(None)` from
 /// the capture functions is the separate "protocol not available" case and is never an error.
@@ -184,6 +189,8 @@ fn release_buffer(busy: &mut Vec<ObjectId>, buffer: Option<ObjectId>) {
 /// so events queued for a finished capture cannot leak into a later one.
 #[derive(Default)]
 struct Client {
+    /// Advertised globals as `(name, interface, version)`, filled by the registry's `global` events.
+    globals: Vec<(u32, String, u32)>,
     /// In-flight copies, keyed by the id of the frame object whose events they receive.
     frames: Vec<(ObjectId, Frame)>,
     available: bool,
@@ -283,7 +290,8 @@ pub struct Screencopy {
     /// Ask the compositor to draw the pointer into frames. Recording keeps it; stills follow `--cursor`.
     draw_cursor: bool,
     _conn: Connection,
-    _globals: GlobalList,
+    /// The registry the globals were bound from, kept for the life of the session.
+    _registry: WlRegistry,
     queue: EventQueue<Client>,
     qh: QueueHandle<Client>,
     client: Client,
@@ -403,7 +411,8 @@ impl Screencopy {
     /// Connects once, binds the screencopy manager and every output once, and learns their layout.
     ///
     /// `Ok(None)` means no configured Wayland connection, shm, screencopy or output global.
-    /// Connection, registry and bind errors do not permit reading the X11 root.
+    /// Connection, registry and bind errors do not permit reading the X11 root. Each setup roundtrip
+    /// is bounded by [`ROUNDTRIP_DEADLINE`]; a compositor that stops answering is an error.
     pub fn connect() -> Result<Option<Self>, String> {
         if !configured() {
             return Ok(None);
@@ -411,24 +420,32 @@ impl Screencopy {
         let Some(conn) = connect_display()? else {
             return Ok(None);
         };
-        let (globals, mut queue) =
-            registry_queue_init::<Client>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
+        let mut queue: EventQueue<Client> = conn.new_event_queue();
         let qh = queue.handle();
-        let Some(manager) = bind_optional::<ZwlrScreencopyManagerV1>(&globals, &qh, 1..=3)? else {
+        let mut client = Client::connected();
+        // The globals arrive as `global` events after the request; the roundtrip delivers them.
+        let registry = conn.display().get_registry(&qh, ());
+        roundtrip_until(&mut queue, &mut client, &conn)
+            .map_err(|e| format!("wayland registry: {e}"))?;
+        let Some(manager) =
+            bind_optional::<ZwlrScreencopyManagerV1>(&registry, &client, &qh, 1..=3)?
+        else {
             return Ok(None);
         };
-        let mut client = Client::connected();
-        let xdg = bind_optional::<ZxdgOutputManagerV1>(&globals, &qh, 1..=3)?;
-        let outputs = bind_outputs(&globals, &qh, &mut client, xdg.as_ref());
+        let xdg = bind_optional::<ZxdgOutputManagerV1>(&registry, &client, &qh, 1..=3)?;
+        let outputs = bind_outputs(&registry, &qh, &mut client, xdg.as_ref());
         if outputs.is_empty() {
             return Ok(None);
         }
         // One roundtrip delivers the geometry, mode and scale events sent after each bind.
-        queue
-            .roundtrip(&mut client)
+        roundtrip_until(&mut queue, &mut client, &conn)
             .map_err(|e| format!("wayland outputs: {e}"))?;
-        let shm: WlShm = match globals.bind(&qh, 1..=1, ()) {
-            Ok(shm) => shm,
+        let shm: WlShm = match bind_optional(&registry, &client, &qh, 1..=1) {
+            Ok(Some(shm)) => shm,
+            Ok(None) => {
+                eprintln!("flamewm-screenshot: wl_shm unavailable; falling back");
+                return Ok(None);
+            }
             Err(error) => {
                 eprintln!("flamewm-screenshot: wl_shm unavailable ({error}); falling back");
                 return Ok(None);
@@ -438,7 +455,7 @@ impl Screencopy {
         Ok(Some(Self {
             draw_cursor: true,
             _conn: conn,
-            _globals: globals,
+            _registry: registry,
             queue,
             qh,
             client,
@@ -478,7 +495,7 @@ impl Screencopy {
     /// Refresh of the captured output in millihertz. One roundtrip delivers the `wl_output.mode`
     /// events queued after the bind. `None` when the compositor sent no current mode.
     fn refresh_millihz(&mut self) -> Option<i32> {
-        self.queue.roundtrip(&mut self.client).ok()?;
+        roundtrip_until(&mut self.queue, &mut self.client, &self._conn).ok()?;
         self.client
             .output_refresh_millihz
             .filter(|millihz| *millihz > 0)
@@ -864,28 +881,82 @@ impl Screencopy {
     /// Captures the part of `canvas.rect` that each of `touched` shows, and joins the parts into
     /// one frame of `canvas.px`. Pixels no output covers stay black. `Ok(None)` when `stop` ends
     /// the capture.
+    ///
+    /// Every touched output is requested before any is awaited, so the compositor fills them in
+    /// parallel, as the desktop capture does. Each output must appear at most once in `touched`.
     pub fn capture_joined_until(
         &mut self,
         stop: &AtomicBool,
         canvas: Grid,
         touched: &[(usize, Grid)],
     ) -> Result<Option<Image>, ScreencopyError> {
-        let mut parts = Vec::with_capacity(touched.len());
+        // Per output that the canvas shows: the part of the canvas it covers, the rect to read in
+        // its frame, and the frame size its layout reports. Order matches the copies below.
+        let mut indices = Vec::with_capacity(touched.len());
+        let mut wanted = Vec::with_capacity(touched.len());
         for &(index, output) in touched {
             let Some((share, px)) = outputs::part_of(output, canvas.rect) else {
                 continue;
             };
-            let Some(image) = self.capture_region_until(stop, index, px, output.px)? else {
-                return Ok(None);
+            indices.push(index);
+            wanted.push((share, px, output.px));
+        }
+        let Some(copied) = self.copy_outputs(&indices, stop)? else {
+            return Ok(None);
+        };
+        // Checked before any buffer is taken, so an early return leaves the cached buffers untouched.
+        for (part, &(_, px, expected)) in copied.iter().zip(&wanted) {
+            if part.size.0 != expected.0 || part.size.1 != expected.1 {
+                return Err(ScreencopyError::Failed(
+                    "screencopy output geometry changed during recording".into(),
+                ));
+            }
+            if !region_within(expected, px) {
+                return Err(ScreencopyError::Failed(
+                    "recording region is outside the screencopy output".into(),
+                ));
+            }
+        }
+        let mut spare = std::mem::take(&mut self.spare);
+        let mut band = std::mem::take(&mut self.band);
+        let mut parts = Vec::with_capacity(copied.len());
+        let mut read_error = None;
+        for (part, &(share, px, _)) in copied.iter().zip(&wanted) {
+            let Some(slot) = self.slots[part.index].as_ref() else {
+                read_error = Some(ScreencopyError::Failed("shm slot missing".into()));
+                break;
             };
-            let image = image.map_err(ScreencopyError::Failed)?;
-            parts.push((
-                Grid {
-                    rect: share,
-                    px: (image.width, image.height),
+            let (width, height, _) = part.size;
+            let read = read_region_with(
+                |dst, offset| {
+                    slot.file
+                        .read_exact_at(dst, offset)
+                        .map_err(|e| ScreencopyError::Failed(format!("read capture: {e}")))
                 },
-                image,
-            ));
+                (width, height),
+                px,
+                std::mem::take(&mut spare),
+                part.y_invert,
+                &mut band,
+            );
+            match read {
+                Ok(image) => parts.push((
+                    Grid {
+                        rect: share,
+                        px: (image.width, image.height),
+                    },
+                    image,
+                )),
+                Err(error) => {
+                    read_error = Some(error);
+                    break;
+                }
+            }
+        }
+        keep_larger(&mut self.spare, spare);
+        self.band = band;
+        if let Some(error) = read_error {
+            return Err(self.invalidate_with(error));
         }
         let joined = outputs::compose(canvas, &parts);
         for (_, image) in parts {
@@ -1101,26 +1172,26 @@ pub fn probe_region(region: Rect) -> Result<Option<Probe>, ScreencopyError> {
     }))
 }
 
-/// Binds every advertised `wl_output`, in registry order. `GlobalList::bind` takes only the first
-/// one, which left every other monitor out of the capture. With an xdg-output manager, each output
+/// Binds every advertised `wl_output`, in registry order. A single bind takes only the first one,
+/// which left every other monitor out of the capture. With an xdg-output manager, each output
 /// also asks for its logical geometry, tagged with its index in `client.outputs`.
 fn bind_outputs(
-    globals: &GlobalList,
+    registry: &WlRegistry,
     qh: &QueueHandle<Client>,
     client: &mut Client,
     xdg: Option<&ZxdgOutputManagerV1>,
 ) -> Vec<WlOutput> {
-    let advertised: Vec<(u32, u32)> = globals.contents().with_list(|list| {
-        list.iter()
-            .filter(|global| global.interface == "wl_output")
-            .map(|global| (global.name, global.version))
-            .collect()
-    });
+    let advertised: Vec<(u32, u32)> = client
+        .globals
+        .iter()
+        .filter(|(_, interface, _)| interface.as_str() == "wl_output")
+        .map(|(name, _, version)| (*name, *version))
+        .collect();
     advertised
         .into_iter()
         .map(|(name, version)| {
             // Version 4 is the newest `wl_output` this crate generates bindings for.
-            let output: WlOutput = globals.registry().bind(name, version.min(4), qh, ());
+            let output: WlOutput = registry.bind(name, version.min(4), qh, ());
             if let Some(xdg) = xdg {
                 // The proxy is not kept: its events still reach `Client` through the index.
                 let _ = xdg.get_xdg_output(&output, qh, client.outputs.len());
@@ -1131,21 +1202,38 @@ fn bind_outputs(
         .collect()
 }
 
-/// Binds `I` if the compositor advertises it, `None` otherwise.
+/// Binds `I` to the first advertised global of its interface, at the newest version in `versions`
+/// that the compositor offers. `Ok(None)` when no such global is advertised.
 fn bind_optional<I>(
-    globals: &GlobalList,
+    registry: &WlRegistry,
+    client: &Client,
     qh: &QueueHandle<Client>,
     versions: std::ops::RangeInclusive<u32>,
 ) -> Result<Option<I>, String>
 where
-    I: wayland_client::Proxy + 'static,
+    I: Proxy + 'static,
     Client: Dispatch<I, ()>,
 {
-    match globals.bind::<I, _, _>(qh, versions, ()) {
-        Ok(proxy) => Ok(Some(proxy)),
-        Err(BindError::NotPresent) => Ok(None),
-        Err(error) => Err(format!("wayland bind: {error}")),
+    let interface = I::interface().name;
+    let Some(&(name, _, advertised)) = client
+        .globals
+        .iter()
+        .find(|(_, known, _)| known.as_str() == interface)
+    else {
+        return Ok(None);
+    };
+    if advertised < *versions.start() {
+        return Err(format!(
+            "{interface} v{advertised} is older than the v{} this capture needs",
+            versions.start()
+        ));
     }
+    Ok(Some(registry.bind(
+        name,
+        advertised.min(*versions.end()),
+        qh,
+        (),
+    )))
 }
 
 fn frame_len(width: u32, height: u32, stride: u32) -> Result<usize, ScreencopyError> {
@@ -1289,6 +1377,26 @@ fn keep_larger(spare: &mut Vec<u8>, candidate: Vec<u8>) {
     }
 }
 
+/// Waits until the compositor has handled every request sent before this call, or `ROUNDTRIP_DEADLINE`
+/// passes. A `wl_display.sync` callback marks that point; its `done` event is what ends the wait.
+fn roundtrip_until(
+    queue: &mut EventQueue<Client>,
+    client: &mut Client,
+    conn: &Connection,
+) -> Result<(), ScreencopyError> {
+    let done = Arc::new(AtomicBool::new(false));
+    let qh = queue.handle();
+    let _callback = conn.display().sync(&qh, Arc::clone(&done));
+    let stop = AtomicBool::new(false);
+    let deadline = Instant::now() + ROUNDTRIP_DEADLINE;
+    while !done.load(Ordering::Relaxed) {
+        if !dispatch_until(queue, client, &stop, deadline)? {
+            return Err(ScreencopyError::Failed("wayland roundtrip stopped".into()));
+        }
+    }
+    Ok(())
+}
+
 /// Wait for a batch of events without getting stuck behind a silent compositor.
 fn dispatch_until(
     queue: &mut EventQueue<Client>,
@@ -1372,15 +1480,40 @@ pub(crate) fn temp_file(size: u64) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-impl Dispatch<WlRegistry, GlobalListContents> for Client {
+impl Dispatch<WlRegistry, ()> for Client {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
+        event: wl_registry::Event,
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => state.globals.push((name, interface, version)),
+            wl_registry::Event::GlobalRemove { name } => {
+                state.globals.retain(|(known, _, _)| *known != name);
+            }
+        }
+    }
+}
+
+impl Dispatch<WlCallback, Arc<AtomicBool>> for Client {
+    fn event(
+        _: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        done: &Arc<AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_callback::Event::Done { .. } => done.store(true, Ordering::Relaxed),
+        }
     }
 }
 
