@@ -594,6 +594,32 @@ pub fn run() -> Result<(), String> {
     writer
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
+    // Subscribe before the initial fetch, as the task manager and finder do, so a change made during
+    // startup is delivered as a live signal instead of being lost between the read and the subscription.
+    let incoming = Rc::new(RefCell::new(None::<SettingsSnapshot>));
+    let settings_incoming = Rc::clone(&incoming);
+    let settings = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
+        .ok()
+        .map(|signals| {
+            let fd = signals.watch().fd;
+            (
+                fd,
+                Box::new(move || {
+                    if signals
+                        .on_ready(|signal| {
+                            if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
+                                *settings_incoming.borrow_mut() = Some(snapshot);
+                            }
+                        })
+                        .is_ok()
+                    {
+                        UiWakeDrain::Keep
+                    } else {
+                        UiWakeDrain::Retire
+                    }
+                }) as Box<dyn FnMut() -> UiWakeDrain>,
+            )
+        });
     // The control-bus settings round trip (up to its timeout) runs on a worker, never on the UI thread.
     let (settings_tx, settings_rx) = mpsc::sync_channel::<SettingsSnapshot>(1);
     let mut settings_wake = writer.try_clone().map_err(|error| error.to_string())?;
@@ -627,30 +653,6 @@ pub fn run() -> Result<(), String> {
     let wake_window = Rc::clone(&window);
     let replies = Rc::new(RefCell::new(reply_rx));
     let wake_replies = Rc::clone(&replies);
-    let incoming = Rc::new(RefCell::new(None::<SettingsSnapshot>));
-    let settings_incoming = Rc::clone(&incoming);
-    let settings = ControlSignalClient::connect_session_scoped(Some(IFACE_SETTINGS))
-        .ok()
-        .map(|signals| {
-            let fd = signals.watch().fd;
-            (
-                fd,
-                Box::new(move || {
-                    if signals
-                        .on_ready(|signal| {
-                            if let ControlSignal::SettingsSnapshotChanged { snapshot } = signal {
-                                *settings_incoming.borrow_mut() = Some(snapshot);
-                            }
-                        })
-                        .is_ok()
-                    {
-                        UiWakeDrain::Keep
-                    } else {
-                        UiWakeDrain::Retire
-                    }
-                }) as Box<dyn FnMut() -> UiWakeDrain>,
-            )
-        });
     let fd = reader.as_raw_fd();
     run_with_controller_events_role_and_two_readable_fds(
         document,
@@ -703,6 +705,9 @@ pub fn run() -> Result<(), String> {
             }
             if let Some(theme) = incoming.borrow_mut().take() {
                 app.live_settings_seen = true;
+                // A live change to glass opacity or the wallpaper must reach the window backdrop too,
+                // as the startup branch above does; otherwise the backdrop stays stale until restart.
+                doc.request_window_backdrop(Some(window_backdrop(&theme)));
                 app.set_theme(theme, doc)?;
             }
             loop {
