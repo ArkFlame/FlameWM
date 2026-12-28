@@ -477,7 +477,7 @@ fn main() -> ExitCode {
     // Retried, not fatal: a helper started before PipeWire/Pulse is up (boot race) must recover on
     // its own, because the WM only respawns a helper on demand, so an exit here leaves audio
     // Unavailable until the next request.
-    let adapter = connect_pulse_with_retry(
+    let Some(adapter) = connect_pulse_with_retry(
         || {
             let wake = Arc::clone(&callback_wake);
             let publisher = Arc::clone(&publisher);
