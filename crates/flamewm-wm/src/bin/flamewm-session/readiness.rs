@@ -99,7 +99,9 @@ impl ReadinessWatch {
         ewmh_ready_on(&self.connection, self.screen_num)
     }
 
-    /// Drops queued property events: the loop re-reads the property itself after every wakeup.
+    /// Drops queued property events. Must run before the EWMH read of a pass: an event that arrives
+    /// after the read is then still on the socket and wakes the wait; draining after the read would
+    /// discard that wakeup and leave the pass sleeping until the safety timeout.
     fn drain_events(&self) {
         while matches!(self.connection.poll_for_event(), Ok(Some(_))) {}
     }
@@ -120,9 +122,6 @@ pub(super) fn wait_for_ready_event(
     let reader = WAKEUP
         .get()
         .ok_or_else(|| "supervisor wakeup pipe is not registered".to_owned())?;
-    if let Some(watch) = watch {
-        watch.drain_events();
-    }
     let mut fds = Vec::with_capacity(2);
     if let Some(watch) = watch {
         fds.push(PollFd::new(watch.connection().stream(), PollFlags::IN));
@@ -250,6 +249,9 @@ pub(super) fn wait_ready(
         }
         if watch.is_none() {
             watch = ReadinessWatch::open();
+        }
+        if let Some(watch) = watch.as_ref() {
+            watch.drain_events();
         }
         let ewmh = match watch.as_ref() {
             Some(watch) => watch.ewmh_ready(),
