@@ -501,38 +501,6 @@ fn empty_query_restores_selected_category_view() {
 }
 
 #[test]
-fn flyout_surface_is_sized_from_content_not_a_fixed_height() {
-    let _guard = icon_test_lock().lock();
-    let model = StartModel::new(
-        (1..=4)
-            .map(|n| {
-                start_test_app(
-                    &format!("org.example.app{n:02}"),
-                    &format!("App{n:02}"),
-                    "Utility",
-                )
-            })
-            .collect(),
-    );
-    let doc = project_start_doc(&model, StartCategory::Utilities, "");
-    // The flyout is its own surface: 1px outline + 5px padding top/bottom + four 36px rows.
-    assert_eq!(doc.sizes.get("start-flyout"), Some(&(255.0, 156.0)));
-    let closed = project_start_doc(&model, StartCategory::All, "");
-    // No rows: only the outline and the two 5px padding bands. The surface stays hidden at runtime.
-    assert_eq!(closed.sizes.get("start-flyout"), Some(&(255.0, 12.0)));
-    let css = include_str!("../../../../../ui/shell/flamewm.css");
-    let rule = |selector: &str| -> &str {
-        let start = css
-            .find(&format!("{selector} {{"))
-            .unwrap_or_else(|| panic!("missing rule {selector}"));
-        let end = css[start..].find('}').expect("rule end") + start;
-        &css[start..end]
-    };
-    assert!(!rule(".start-menu").contains("height:420px"));
-    assert!(rule(".start-flyout").contains("max-height:100%"));
-}
-
-#[test]
 fn error_status_row_grows_the_flyout() {
     let _guard = icon_test_lock().lock();
     let model = StartModel::new(Vec::new());

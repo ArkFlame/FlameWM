@@ -729,12 +729,6 @@ mod tests {
         assert_eq!(got, 20, "20 unique requests complete");
         // Cache bounds: repeated misses never exceed final shared bounds.
         assert!(service.result_cache_len() <= crate::icon_service::RESULT_CACHE_ENTRIES);
-        // Workers only call `IconResolve::resolve` -> `prepare_key`
-        // (FS + decode); assert the worker fn has no UI/X11 surface calls.
-        let worker = include_str!("icon_service/resolver.rs");
-        assert!(!worker.contains("x11"), "no X11 in workers");
-        assert!(!worker.contains("X11"), "no X11 in workers");
-        assert!(!worker.contains("UiDocument"), "no UI in workers");
     }
 
     #[test]

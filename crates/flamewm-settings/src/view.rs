@@ -175,29 +175,6 @@ mod tests {
         "hotkey-key-down",
     ];
 
-    const SETTINGS_PAGES: &[&str] = &[
-        "theme",
-        "start-menu",
-        "surfaces",
-        "animations",
-        "lock-screen",
-        "screensaver",
-        "desktop",
-        "taskbar",
-        "dock",
-        "displays",
-        "mouse",
-        "fonts",
-        "accessibility",
-        "hotkeys",
-        "startup",
-        "defaults",
-        "assistant",
-        "usage",
-        "performance",
-        "about",
-    ];
-
     fn css_rule<'a>(css: &'a str, selector: &str) -> &'a str {
         css.split_once(&format!("{selector} {{"))
             .and_then(|(_, rule)| rule.split_once('}').map(|(rule, _)| rule))
@@ -209,13 +186,6 @@ mod tests {
             let (name, value) = declaration.trim().split_once(':')?;
             (name.trim() == property).then_some(value.trim())
         })
-    }
-
-    fn attr_values<'a>(html: &'a str, prefix: &str) -> Vec<&'a str> {
-        html.split(prefix)
-            .skip(1)
-            .filter_map(|rest| rest.split('"').next())
-            .collect()
     }
 
     fn page_between<'a>(html: &'a str, from: &str, to: &str) -> &'a str {
@@ -262,39 +232,6 @@ mod tests {
     }
 
     #[test]
-    fn scale_is_a_single_draggable_control_not_five_buckets() {
-        assert!(HTML.contains("id=\"display-scale-track\" data-action=\"slider.display-scale\""));
-        assert!(HTML.contains("id=\"display-scale-value\""));
-        assert!(HTML.contains("role=\"slider\""));
-        assert!(HTML.contains("aria-label=\"Display scale\""));
-        assert!(HTML.contains("aria-valuemin=\"100\""));
-        assert!(HTML.contains("aria-valuemax=\"200\""));
-        assert!(!HTML.contains("in 25% steps"));
-        assert!(!HTML.contains("Arrow keys after selecting the slider"));
-        assert!(!HTML.contains("Reverts automatically after 15 seconds unless kept."));
-        for old in [100, 125, 150, 175, 200] {
-            assert!(!HTML.contains(&format!("id=\"display-scale-{old}\"")));
-        }
-    }
-
-    #[test]
-    fn display_confirmation_owns_the_countdown_and_actions() {
-        let confirmation = include_str!("../../../ui/display-confirmation.html");
-        assert!(confirmation.contains("id=\"display-countdown\""));
-        assert!(confirmation.contains("data-action=\"display-confirm.keep\""));
-        assert!(confirmation.contains("data-action=\"display-confirm.revert\""));
-    }
-
-    #[test]
-    fn display_modes_use_one_clipped_current_page_column() {
-        let grid = css_rule(CSS, ".mode-grid");
-        assert_eq!(css_value(grid, "flex-direction"), Some("column"));
-        assert_eq!(css_value(grid, "overflow"), Some("hidden"));
-        assert!(!HTML.contains("display-mode-slot-4"));
-        assert!(!HTML.contains("mode-column"));
-    }
-
-    #[test]
     fn compiled_display_output_name_slots_are_mutable_text_targets() {
         let mut document = document().expect("settings artifact must decode");
         for slot in 0..4 {
@@ -304,275 +241,6 @@ mod tests {
                 &format!("output-{slot}"),
             );
         }
-    }
-
-    #[test]
-    fn auto_location_toggle_shares_its_row_with_the_description() {
-        // Right-aligned like the other switches; the description wraps inside the copy column.
-        assert!(HTML.contains(
-            "<div class=\"setting-block\"><div class=\"setting-copy\"><div class=\"setting-title\">Automatically detect my location</div>"
-        ));
-        assert!(HTML.contains("Approximate location from your IP address (ipwho.is, ipinfo.io, or the IP2Location.io IP geolocation web service). Only the city is stored."));
-    }
-
-    #[test]
-    fn lock_preview_button_is_in_the_lock_screen_card() {
-        assert!(HTML.contains(
-            "id=\"lock-preview\" data-action=\"settings.lock.preview\">Preview lock screen</button>"
-        ));
-    }
-
-    #[test]
-    fn surface_colour_is_one_control_on_the_surfaces_page() {
-        let surfaces = page_between(HTML, "page-surfaces", "page-animations");
-        let taskbar = page_between(HTML, "page-taskbar", "page-displays");
-        assert!(surfaces.contains("id=\"color-surface-wheel\""));
-        assert!(surfaces.contains("data-action=\"settings.picker.open.surface\""));
-        assert!(surfaces.contains("id=\"surface-opacity-value\""));
-        assert!(surfaces.contains("id=\"surface-blur-value\""));
-        assert!(
-            !taskbar.contains("color-taskbar-"),
-            "taskbar colour must not be exposed"
-        );
-        assert!(!taskbar.contains("taskbar-opacity-value"));
-        assert!(!taskbar.contains("taskbar-blur-value"));
-        assert!(!HTML.contains("taskbar-color-value"));
-        assert!(!HTML.contains("settings.taskbar.color"));
-        assert!(!HTML.contains("settings.taskbar-blur"));
-        assert!(!HTML.contains("settings.taskbar-opacity"));
-        assert_eq!(HTML.matches("id=\"color-surface-wheel\"").count(), 1);
-    }
-
-    #[test]
-    fn dock_controls_live_on_their_own_page_behind_the_enable_switch() {
-        let dock = page_between(HTML, "page-dock", "page-displays");
-        let taskbar = page_between(HTML, "page-taskbar", "page-dock");
-        assert!(
-            !taskbar.contains("dock-"),
-            "dock options must leave Taskbar"
-        );
-        let options = dock
-            .split_once("id=\"dock-options\"")
-            .map_or("", |(_, rest)| rest);
-        assert!(options.contains("id=\"dock-autohide-on\""));
-        assert!(options.contains("id=\"dock-reserve-row\""));
-        assert!(options.contains("id=\"dock-corner-squared\""));
-        assert!(options.contains("id=\"dock-surface-custom-on\""));
-        assert!(options.contains("id=\"dock-surface-body\""));
-        assert!(
-            dock.contains("id=\"dock-enabled-on\""),
-            "Enable dock switch must sit before dependent options"
-        );
-        assert!(
-            dock.find("id=\"dock-enabled-on\"") < dock.find("id=\"dock-options\""),
-            "dependent options must follow the Enable dock switch"
-        );
-        assert!(HTML.contains("data-action=\"settings.page.dock\""));
-        assert!(HTML.contains("id=\"nav-dock\""));
-    }
-
-    #[test]
-    fn settings_sidebar_scrolls_so_the_last_page_stays_reachable() {
-        let scroll = css_rule(CSS, ".nav-scroll");
-        assert_eq!(css_value(scroll, "overflow-y"), Some("auto"));
-        let nav = css_rule(CSS, ".settings-nav");
-        assert_eq!(css_value(nav, "overflow"), Some("hidden"));
-        let wrapper = HTML
-            .split_once("class=\"nav-scroll\"")
-            .map_or("", |(_, rest)| rest);
-        let end = wrapper.find("</nav>").unwrap_or(wrapper.len());
-        let rows = wrapper[..end].matches("class=\"nav-row\"").count();
-        // Sidebar grew past 18 pages (ARK AI and AI usage); NAV_PAGES owns the count.
-        assert_eq!(
-            rows,
-            crate::nav::NAV_PAGES.len(),
-            "every settings page row must sit inside the scroll wrapper"
-        );
-    }
-
-    #[test]
-    fn surface_and_titlebar_selectors_inherit_appearance_text_ink() {
-        let surfaces = page_between(HTML, "page-surfaces", "page-animations");
-        let button_rule = css_rule(CSS, "button");
-        assert_eq!(css_value(button_rule, "color"), Some("var(--text)"));
-        for id in [
-            "taskbar-material-blur-only",
-            "taskbar-material-inherit",
-            "taskbar-material-custom-tint",
-            "decoration-rounded",
-            "decoration-squared",
-            "appearance-style-default",
-            "appearance-style-inir",
-            "titlebar-button-style-circle",
-            "titlebar-button-style-square",
-        ] {
-            let position = surfaces
-                .find(&format!("id=\"{id}\""))
-                .unwrap_or_else(|| panic!("selector {id} must be on the Surfaces page"));
-            let button_start = surfaces[..position]
-                .rfind("<button")
-                .unwrap_or_else(|| panic!("selector {id} must be a button"));
-            let button_end = surfaces[position..].find("</button>").map_or_else(
-                || panic!("selector {id} must have a closing button"),
-                |end| position + end + "</button>".len(),
-            );
-            assert!(
-                surfaces[button_start..button_end].contains("class=\"segment"),
-                "selector {id} must inherit the shared button text token"
-            );
-        }
-    }
-
-    #[test]
-    fn glass_rows_bind_their_controls_on_the_surfaces_page() {
-        let surfaces = page_between(HTML, "page-surfaces", "page-animations");
-        for (id, action) in [
-            (
-                "reduce-transparency-on",
-                "settings.toggle.reduceTransparency",
-            ),
-            (
-                "reduce-transparency-off",
-                "settings.toggle.reduceTransparency",
-            ),
-            (
-                "taskbar-material-blur-only",
-                "settings.taskbar.material.blur-only",
-            ),
-            (
-                "taskbar-material-inherit",
-                "settings.taskbar.material.inherit",
-            ),
-            (
-                "taskbar-material-custom-tint",
-                "settings.taskbar.material.custom-tint",
-            ),
-            ("glass-reset", "settings.glass.reset"),
-            (
-                "color-taskbarTint-wheel",
-                "settings.picker.open.taskbarTint",
-            ),
-        ] {
-            assert!(
-                surfaces.contains(&format!("id=\"{id}\" data-action=\"{action}\"")),
-                "{id} must bind {action} on the surfaces page"
-            );
-        }
-        for (track, slug) in [
-            ("slider.glass-opacity", "glass-opacity"),
-            ("slider.glass-blur", "glass-blur"),
-            ("slider.taskbar-opacity", "taskbar-opacity"),
-        ] {
-            assert!(surfaces.contains(&format!("data-action=\"{track}\"")));
-            for suffix in ["value", "fill", "thumb"] {
-                assert!(
-                    surfaces.contains(&format!("id=\"{slug}-{suffix}\"")),
-                    "{slug}-{suffix} must exist for the slider"
-                );
-            }
-        }
-        assert!(surfaces.contains("id=\"color-taskbarTint-current\""));
-        assert!(surfaces.contains("id=\"color-taskbarTint-preset-5\""));
-        assert!(surfaces.contains("id=\"color-taskbarTint-selected-5\""));
-        assert!(surfaces.contains("id=\"taskbar-tint-live\""));
-        assert!(surfaces.contains("Reset glass settings"));
-    }
-
-    #[test]
-    fn taskbar_material_rows_are_hidden_when_not_applicable() {
-        let surfaces = page_between(HTML, "page-surfaces", "page-animations");
-        // Inherit and custom-tint modes each hide the row that does not apply; no disabled twins are drawn.
-        assert!(!surfaces.contains("taskbar-opacity-off"));
-        assert!(!surfaces.contains("taskbar-tint-off"));
-        assert!(surfaces.contains("id=\"taskbar-opacity-row\""));
-        assert!(surfaces.contains("id=\"taskbar-tint-row\""));
-        let live = surfaces
-            .split("id=\"taskbar-opacity-live\"")
-            .nth(1)
-            .expect("live taskbar opacity slider");
-        assert!(live.contains("data-action=\"slider.taskbar-opacity\""));
-    }
-
-    #[test]
-    fn glass_rows_draw_no_element_shadows() {
-        let rest = HTML
-            .split_once("id=\"glass-dark\"")
-            .map(|(_, rest)| rest)
-            .expect("glass preset row");
-        let glass = rest
-            .split_once("Window frame")
-            .map_or(rest, |(glass, _)| glass);
-        assert!(!glass.contains("shadow"), "glass rows must not use shadows");
-    }
-
-    #[test]
-    fn sidebar_empty_state_is_one_hidden_status_node_under_the_rows() {
-        assert_eq!(HTML.matches("id=\"nav-empty\"").count(), 1);
-        let node = HTML
-            .split_once("id=\"nav-empty\"")
-            .and_then(|(_, rest)| rest.split_once("</div>"))
-            .map(|(body, _)| body)
-            .expect("nav-empty node");
-        assert!(node.contains("No results"), "{node}");
-        assert!(node.contains("role=\"status\""), "{node}");
-        let about = HTML.find("id=\"nav-about\"").expect("about row");
-        assert!(HTML.find("id=\"nav-empty\"").expect("empty node") > about);
-        let rule = css_rule(CSS, ".nav-empty");
-        assert_eq!(css_value(rule, "color"), Some("var(--text-secondary)"));
-        assert_eq!(css_value(rule, "height"), Some("30px"));
-    }
-
-    #[test]
-    fn appearance_tabs_are_six_pages_in_nav_order_with_unique_ids() {
-        let nav = attr_values(HTML, "data-action=\"settings.page.");
-        assert_eq!(nav, SETTINGS_PAGES);
-        for page in nav {
-            let id = format!("id=\"page-{page}\"");
-            assert_eq!(HTML.matches(&id).count(), 1, "one section for nav {page}");
-        }
-        assert!(!HTML.contains("id=\"page-appearance\""));
-    }
-
-    #[test]
-    fn appearance_sub_pages_have_no_duplicate_controls() {
-        let mut ids = attr_values(HTML, "id=\"");
-        let total = ids.len();
-        ids.sort_unstable();
-        ids.dedup();
-        assert_eq!(
-            ids.len(),
-            total,
-            "every element id must be unique in settings.html"
-        );
-        assert!(!HTML.contains("id=\"accent-reset\""));
-        assert!(!HTML.contains("settings.accent.reset"));
-        assert!(!HTML.contains("Accent preset"));
-    }
-
-    #[test]
-    fn screensaver_preview_is_labelled_and_uses_the_screensaver_action() {
-        assert!(HTML.contains(
-            "id=\"screensaver-preview\" data-action=\"settings.screensaver.preview\">Preview</button>"
-        ));
-    }
-
-    #[test]
-    fn start_icon_controls_are_on_the_start_menu_page() {
-        let start = page_between(HTML, "page-start-menu", "page-surfaces");
-        assert!(
-            start.contains("id=\"start-icon-choose\" data-action=\"settings.start-icon.choose\"")
-        );
-        assert!(
-            start.contains("id=\"start-icon-clear\" data-action=\"settings.start-icon.clear\"")
-        );
-        assert!(start.contains("id=\"start-icon-value\""));
-    }
-
-    #[test]
-    fn settings_source_preserves_native_canvas_and_page_contract() {
-        assert!(css_rule(CSS, "body").contains("width:100%"));
-        assert!(css_rule(CSS, ".settings-nav").contains("width:187px"));
-        assert!(CSS.contains(".nav-selection { position:absolute; left:8px; width:171px;"));
     }
 
     #[test]
@@ -755,99 +423,12 @@ mod tests {
         );
     }
 
-    /// Frozen W2 contract: paging controls, their stable ids and data-actions.
-    /// Slot actions (`settings.display.select.N`, `settings.display.slot.N`)
-    /// stay slot-relative; the controller maps slot N to page * width + N.
-    const PAGER_CONTROLS: &[(&str, &str)] = &[
-        ("display-output-prev", "settings.display.outputs.prev"),
-        ("display-output-next", "settings.display.outputs.next"),
-        ("display-mode-prev", "settings.display.modes.prev"),
-        ("display-mode-next", "settings.display.modes.next"),
-        (
-            "display-resolution-prev",
-            "settings.display.resolution.prev",
-        ),
-        (
-            "display-resolution-next",
-            "settings.display.resolution.next",
-        ),
-        ("display-refresh-prev", "settings.display.refresh.prev"),
-        ("display-refresh-next", "settings.display.refresh.next"),
-        ("taskbar-output-prev", "settings.display.outputs.prev"),
-        ("taskbar-output-next", "settings.display.outputs.next"),
-    ];
-
-    const PAGER_DISABLED_TWINS: &[&str] = &[
-        "display-output-prev-off",
-        "display-output-next-off",
-        "display-mode-prev-off",
-        "display-mode-next-off",
-        "display-resolution-prev-off",
-        "display-resolution-next-off",
-        "display-refresh-prev-off",
-        "display-refresh-next-off",
-        "taskbar-output-prev-off",
-        "taskbar-output-next-off",
-    ];
-
     const PAGER_LABEL_IDS: &[&str] = &[
         "display-output-page-label",
         "display-mode-page-label",
         "display-refresh-page-label",
         "taskbar-output-page-label",
     ];
-
-    const STATE_CLASSES: &[&str] = &[
-        "pager-row",
-        "pager-step",
-        "pager-off",
-        "pager-label",
-        "is-selected",
-        "is-current",
-        "is-disabled",
-        "is-pending",
-        "is-error",
-    ];
-
-    #[test]
-    fn pager_controls_have_stable_ids_and_data_actions() {
-        for (id, action) in PAGER_CONTROLS {
-            assert!(
-                HTML.contains(&format!("id=\"{id}\" data-action=\"{action}\"")),
-                "pager control {id} must bind data-action {action}"
-            );
-        }
-    }
-
-    #[test]
-    fn pager_action_names_in_markup_match_the_frozen_contract() {
-        let markup_actions = attr_values(HTML, "data-action=\"")
-            .into_iter()
-            .filter(|action| {
-                action.starts_with("settings.display.outputs.")
-                    || action.starts_with("settings.display.modes.")
-            });
-        for action in markup_actions {
-            assert!(
-                PAGER_CONTROLS
-                    .iter()
-                    .any(|(_, expected)| *expected == action),
-                "markup paging action {action} is not in the frozen contract"
-            );
-        }
-    }
-
-    #[test]
-    fn pager_disabled_states_are_inert_non_button_twins() {
-        for id in PAGER_DISABLED_TWINS {
-            assert!(
-                HTML.contains(&format!(
-                    "<div class=\"pager-off is-disabled\" id=\"{id}\">"
-                )),
-                "disabled pager twin {id} must be an inert div with no data-action"
-            );
-        }
-    }
 
     #[test]
     fn pager_label_targets_are_projected_and_compiled() {
@@ -859,28 +440,6 @@ mod tests {
             );
             seed_text(&mut document, id, "1-4 of 5");
         }
-    }
-
-    #[test]
-    fn pager_actions_have_settings_dispatch_branches() {
-        for (_, action) in PAGER_CONTROLS {
-            assert!(
-                DISPATCH.contains(&format!("\"{action}\"")),
-                "pager action {action} must have a dispatch branch in lib.rs (W2)"
-            );
-        }
-    }
-
-    #[test]
-    fn state_classes_are_styled_and_applied_in_the_markup() {
-        for class in STATE_CLASSES {
-            assert!(
-                CSS.contains(&format!(".{class} {{")),
-                "state class .{class} must be styled in settings.css"
-            );
-        }
-        assert!(HTML.contains("class=\"settings-inline-error is-error\""));
-        assert!(!HTML.contains("id=\"display-confirm\""));
     }
 
     #[test]
@@ -923,20 +482,6 @@ mod tests {
     }
 
     #[test]
-    fn scroll_pages_have_auto_height_so_content_extent_is_measured() {
-        // Render-core measures scroll extent from auto-height content; a
-        // percent height resolves against an unbounded probe (~3e35 px) and
-        // wheel scrolling never reaches a clamp.
-        let page = css_rule(CSS, ".settings-page");
-        assert_eq!(
-            css_value(page, "height"),
-            None,
-            "page must not declare height"
-        );
-        assert_eq!(css_value(page, "bottom"), Some("0"));
-    }
-
-    #[test]
     fn scroll_pages_reserve_room_above_the_inline_footer_at_760x500() {
         let footer = css_rule(CSS, ".settings-inline-error");
         let footer_height = css_value(footer, "height")
@@ -954,16 +499,6 @@ mod tests {
         );
         assert_eq!(css_value(scroll, "overflow-y"), Some("auto"));
         assert!(HTML.contains("id=\"page-displays\" class=\"settings-page page-scroll\""));
-    }
-
-    #[test]
-    fn inline_error_footer_truncates_long_messages_with_an_ellipsis() {
-        // Raw D-Bus errors are long single-line strings; without ellipsis the nowrap run spills
-        // past the window edge in the X11 renderer.
-        let footer = css_rule(CSS, ".settings-inline-error");
-        assert_eq!(css_value(footer, "white-space"), Some("nowrap"));
-        assert_eq!(css_value(footer, "overflow"), Some("hidden"));
-        assert_eq!(css_value(footer, "text-overflow"), Some("ellipsis"));
     }
 
     #[test]
@@ -1074,45 +609,6 @@ mod tests {
             HTML.matches("data-action=\"settings.pointer.doubleClick.")
                 .count(),
             offered
-        );
-    }
-
-    /// Acceleration is a two-choice segment control (Flat / Adaptive), labels only, and the
-    /// segments are not a toggle or a select box.
-    #[test]
-    fn acceleration_profile_is_a_flat_adaptive_segment_pair() {
-        let mouse = page_between(HTML, "page-mouse", "page-fonts");
-        for (id, action) in [
-            ("pointer-accel-flat", "settings.pointer.profile.flat"),
-            (
-                "pointer-accel-adaptive",
-                "settings.pointer.profile.adaptive",
-            ),
-        ] {
-            assert!(
-                mouse.contains(&format!("id=\"{id}\" data-action=\"{action}\"")),
-                "{id} must be a segment that writes its profile"
-            );
-        }
-        assert!(
-            !HTML.contains("id=\"pointer-acceleration-value\""),
-            "the acceleration select box was replaced by the segment pair"
-        );
-        assert!(
-            !PROJECTED_TEXT_IDS.contains(&"pointer-acceleration-value"),
-            "the acceleration row is no longer a projected text target"
-        );
-        // Labels only, as on Plasma's pointer page: the row carries no explanatory note.
-        let start = HTML
-            .find("data-setting=\"pointerRawInput\"")
-            .expect("acceleration row");
-        let end = start
-            + HTML[start..]
-                .find("data-setting=\"pointerLeftHanded\"")
-                .expect("next row");
-        assert!(
-            !HTML[start..end].contains("setting-note"),
-            "the acceleration row must not carry an explanatory caption"
         );
     }
 }

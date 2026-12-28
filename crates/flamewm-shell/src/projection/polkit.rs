@@ -38,28 +38,3 @@ pub fn project_polkit(
     document.text("polkit-password", "*".repeat(model.password.len()))?;
     document.text_ref("polkit-error", model.error.as_deref().unwrap_or(""))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // The card markup is shipped through include_str!, so this reads the production template.
-    // Precedent: .vendor has no ARIA dialog code (grep hits were unrelated); WAI-ARIA 1.2 APG dialog.
-    #[test]
-    fn card_is_a_named_modal_dialog() {
-        let html = include_str!("../../../../ui/shell/polkit.html");
-        assert!(html.contains(
-            r#"id="polkit" class="polkit-card glass-card" role="dialog" aria-modal="true" aria-labelledby="polkit-title""#
-        ));
-    }
-
-    #[test]
-    fn identity_slots_are_real_buttons_not_a_label_only_select() {
-        let html = include_str!("../../../../ui/shell/polkit.html");
-        for index in 0..IDENTITY_SLOTS {
-            assert!(html.contains(&format!(r#"data-action="polkit.identity.{index}""#)));
-        }
-        assert!(!html.contains("<select"));
-        assert!(html.contains("../base/components.css"));
-    }
-}

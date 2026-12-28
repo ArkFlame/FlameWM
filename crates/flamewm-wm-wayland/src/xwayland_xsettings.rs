@@ -14,8 +14,8 @@ use flamewm_api::settings::{AppearanceMode, SettingsSnapshot, text_value};
 use flamewm_integrations_linux::icons::resolve_icon_theme;
 use flamewm_session_core::gtk3_theme_name;
 use flamewm_xsettings::{
-    XSettingsInput, XSettingsValue, dpi_x1024_for_scale, host_scheme, published_settings,
-    resolve_system,
+    XSettingsInput, XSettingsValue, cursor_size_for_scale, dpi_x1024_for_scale, host_scheme,
+    published_settings, resolve_system, window_scale_for_scale,
 };
 use smithay::xwayland::X11Wm;
 use smithay::xwayland::xwm::settings::Value;
@@ -92,14 +92,35 @@ pub fn xft_lines(input: &XSettingsInput) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// The input for the device `scale`, as Plasma publishes it for an `XWayland` session: the text DPI
+/// (`96 x scale`), the integer window scale, and the cursor size `nominal x scale`.
+#[must_use]
+pub fn scaled_input(input: &XSettingsInput, scale: f64) -> XSettingsInput {
+    XSettingsInput {
+        dpi_x1024: dpi_x1024_for_scale(scale),
+        window_scale: window_scale_for_scale(scale),
+        cursor_size: cursor_size_for_scale(input.cursor_size, scale),
+        ..input.clone()
+    }
+}
+
+/// The `RESOURCE_MANAGER` lines for the device `scale`: the `Xft.*` keys plus `Xcursor.size`, which
+/// Plasma writes as `cursorSize x Xwayland/Scale` (`configurator.cpp:76-80`).
+#[must_use]
+pub fn resource_lines(input: &XSettingsInput, scale: f64) -> Vec<(&'static str, String)> {
+    let mut lines = xft_lines(input);
+    lines.push((
+        "Xcursor.size",
+        scaled_input(input, scale).cursor_size.to_string(),
+    ));
+    lines
+}
+
 /// Publishes the table for the device `scale`, when the window manager runs and the table differs
-/// from the last one written. `Xft/DPI` is `96 x scale` in 1/1024 dpi: the same dpi `Xft.dpi` gets in
-/// `RESOURCE_MANAGER`, so GTK and Xlib clients agree.
+/// from the last one written. The DPI, window scale and cursor size come from [`scaled_input`].
 pub fn publish(xwm: Option<&mut X11Wm>, live: &mut Live, scale: f64) {
     let Some(xwm) = xwm else { return };
-    let mut input = live.input.clone();
-    input.dpi_x1024 = dpi_x1024_for_scale(scale);
-    let table = published_settings(&input);
+    let table = published_settings(&scaled_input(&live.input, scale));
     if live.sent.as_ref() == Some(&table) {
         return;
     }
@@ -146,5 +167,41 @@ mod tests {
                 ("Xft.rgba", "rgb".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn x_cursor_size_follows_the_device_scale_for_x_clients() {
+        let input = XSettingsInput::default();
+        // A 125% session: Xcursor.size 30 (24 x 1.25) for Xlib clients, not the nominal 24.
+        assert!(resource_lines(&input, 1.25).contains(&("Xcursor.size", "30".to_owned())));
+        assert!(resource_lines(&input, 1.0).contains(&("Xcursor.size", "24".to_owned())));
+        assert!(resource_lines(&input, 2.0).contains(&("Xcursor.size", "48".to_owned())));
+        // The compositor's own input is left nominal: only the published copy is scaled.
+        assert_eq!(input.cursor_size, 24);
+    }
+
+    #[test]
+    fn gtk_table_at_125_percent_has_scaled_cursor_and_one_text_scale() {
+        let table = published_settings(&scaled_input(&XSettingsInput::default(), 1.25));
+        assert_eq!(
+            table["Gtk/CursorThemeSize"],
+            XSettingsValue::Integer(30),
+            "GTK cursor follows the device scale like Plasma"
+        );
+        assert_eq!(table["Gdk/WindowScalingFactor"], XSettingsValue::Integer(1));
+        assert_eq!(
+            table["Gdk/UnscaledDPI"],
+            XSettingsValue::Integer(120 * 1024),
+            "fraction goes to the text DPI only"
+        );
+        assert!(!table.contains_key("Xft/DPI"));
+    }
+
+    #[test]
+    fn gtk_table_at_200_percent_scales_windows_by_two_and_text_once() {
+        let table = published_settings(&scaled_input(&XSettingsInput::default(), 2.0));
+        assert_eq!(table["Gdk/WindowScalingFactor"], XSettingsValue::Integer(2));
+        assert_eq!(table["Gdk/UnscaledDPI"], XSettingsValue::Integer(96 * 1024));
+        assert_eq!(table["Gtk/CursorThemeSize"], XSettingsValue::Integer(48));
     }
 }

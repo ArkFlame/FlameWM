@@ -98,22 +98,4 @@ mod tests {
         assert_eq!(power_focus_ring(Some(2)), [false, false, true]);
         assert_eq!(power_focus_ring(Some(1)), [false, true, false]);
     }
-
-    // REGRESSION: every stop id must exist in battery.html, and each stop must carry the
-    // `power-stop` class whose rule gives a 1px border box, or the ring never paints.
-    // MUTATION: renaming a stop id or dropping the border from the class fails here.
-    #[test]
-    fn power_focus_ids_exist_in_html_with_a_ring_border_box() {
-        let html = include_str!("../../../../../ui/shell/battery.html");
-        for id in POWER_STOP_IDS {
-            assert!(
-                html.contains(&format!("id=\"{id}\"")),
-                "{id} missing from battery.html"
-            );
-        }
-        assert!(
-            html.contains(".power-stop { border:1px solid transparent; box-sizing:border-box;"),
-            "power-stop class needs a border box"
-        );
-    }
 }

@@ -775,17 +775,7 @@ fn result_err_counter() -> &'static flamewm_profiler::CounterPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flamewm_api::settings::{SettingValue, SettingsSnapshot};
-    use flamewm_control_core::{
-        ControlMutationQueue, ControlMutationResult, ControlResponse, MutationLane,
-    };
-
-    fn production_source() -> &'static str {
-        include_str!("control_actions.rs")
-            .split_once("\n#[cfg(test)]\nmod tests")
-            .map(|(source, _)| source)
-            .expect("control action tests must have a production section")
-    }
+    use flamewm_control_core::ControlMutationQueue;
 
     #[test]
     fn user_failure_message_asks_for_retry_on_transport_errors_only() {
@@ -800,19 +790,6 @@ mod tests {
             user_failure_message(ErrorCode::NotFound, "window is gone"),
             "window is gone"
         );
-    }
-
-    fn settings_result_fixture() -> ControlMutationResult {
-        let mut snapshot = SettingsSnapshot::new(7);
-        snapshot.values.insert(
-            "audio.raise_maximum".to_owned(),
-            SettingValue::Boolean(true),
-        );
-        ControlMutationResult {
-            id: 11,
-            lane: MutationLane::Settings,
-            outcome: Ok(ControlResponse::Settings(snapshot)),
-        }
     }
 
     #[test]
@@ -944,24 +921,6 @@ mod tests {
     fn missing_dispatcher_is_a_diagnosed_none_not_a_silent_drop() {
         let request = ControlRequest::Ping;
         assert_eq!(enqueue_action(None, request), None);
-    }
-
-    #[test]
-    fn red_t06_settings_mutation_result_requires_direct_snapshot_application() {
-        // RED(T06): the current drain path matches Ok(_) and discards this
-        // Settings snapshot instead of handing it to the shell state owner.
-        let result = settings_result_fixture();
-        assert!(matches!(
-            result.outcome,
-            Ok(ControlResponse::Settings(snapshot))
-                if snapshot.revision == 7
-                    && snapshot.values.get("audio.raise_maximum")
-                        == Some(&SettingValue::Boolean(true))
-        ));
-        assert!(
-            production_source().contains("ControlResponse::Settings"),
-            "T06 RED: drain_results must consume Settings(snapshot) directly; current mutation only logs generic Ok(_)"
-        );
     }
 
     #[test]

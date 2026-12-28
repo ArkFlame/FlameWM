@@ -3,7 +3,9 @@
 use flamewm_api::{PanelEdge, Rect};
 use flamewm_shell_core::popup::work_area_for_panel;
 
-use flamewm_shell::runtime::panel_ui_scale;
+use flamewm_shell::runtime::{
+    native_device_scale_thousandths, panel_logical_rect_at, panel_ui_scale,
+};
 
 use super::{
     ShellSnapshot, NOTIFICATION_CENTER_HEIGHT, NOTIFICATION_CENTER_WIDTH, NOTIFICATION_HEIGHT,
@@ -84,6 +86,18 @@ pub(super) fn for_output(
     requested: Option<&flamewm_api::OutputId>,
     icon: Option<Rect>,
 ) -> Option<NotificationPlacement> {
+    for_output_at_scale(snapshot, requested, icon, native_device_scale_thousandths())
+}
+
+/// [`for_output`] with the device scale given explicitly. Output and panel snapshot rects are
+/// both X device px (sharp XWayland reports device px), so both convert to logical px before the
+/// work area is derived. The icon rect is already logical.
+fn for_output_at_scale(
+    snapshot: &ShellSnapshot,
+    requested: Option<&flamewm_api::OutputId>,
+    icon: Option<Rect>,
+    device_scale_thousandths: u32,
+) -> Option<NotificationPlacement> {
     let requested = requested.and_then(|id| {
         snapshot
             .displays
@@ -132,10 +146,10 @@ pub(super) fn for_output(
             })?,
     };
     place_with_visibility(
-        output.geometry,
+        panel_logical_rect_at(output.geometry, device_scale_thousandths),
         panel.map(|panel| {
             (
-                flamewm_shell::runtime::panel_native_logical_rect(panel.geometry),
+                panel_logical_rect_at(panel.geometry, device_scale_thousandths),
                 panel.edge,
                 panel.visible,
             )
@@ -418,5 +432,83 @@ mod tests {
             assert!(i64::from(rect.x) + i64::from(rect.width) <= i64::from(i32::MAX));
             assert!(i64::from(rect.y) + i64::from(rect.height) <= i64::from(i32::MAX));
         }
+    }
+
+    /// Two outputs side by side in device px: the primary at the origin and an offset second
+    /// output whose device origin is `x = 1920 * scale`. The bottom panel sits on the second one.
+    fn offset_second_output(scale_percent: u16, device_scale_thousandths: u32) -> ShellSnapshot {
+        let factor = f64::from(device_scale_thousandths) / 1000.0;
+        let device = |logical: Rect| {
+            let scale = |value: i32| (f64::from(value) * factor).round() as i32;
+            Rect::new(
+                scale(logical.x),
+                scale(logical.y),
+                scale(logical.width),
+                scale(logical.height),
+            )
+        };
+        let output = |id: &str, logical: Rect| flamewm_api::display::OutputSnapshot {
+            id: flamewm_api::OutputId::new(id),
+            connector: id.to_owned(),
+            edid_identity: String::new(),
+            connected: true,
+            primary: id == "primary",
+            geometry: device(logical),
+            current_mode: flamewm_api::ModeId(1),
+            modes: Vec::new(),
+            shell_scale_percent: scale_percent,
+            rotation: flamewm_api::display::Rotation::Normal,
+        };
+        let second_logical = Rect::new(1920, 0, 1920, 1080);
+        let panel_logical = Rect::new(1920, 1024, 1920, 56);
+        ShellSnapshot {
+            displays: flamewm_api::display::DisplaySnapshot {
+                generation: 1,
+                outputs: vec![
+                    output("primary", Rect::new(0, 0, 1920, 1080)),
+                    output("second", second_logical),
+                ],
+                pending: None,
+            },
+            panels: flamewm_api::panels::PanelsSnapshot {
+                revision: 1,
+                panels: vec![flamewm_api::panels::PanelSnapshot {
+                    output: flamewm_api::OutputId::new("second"),
+                    edge: PanelEdge::Bottom,
+                    logical_size: 56,
+                    visible: true,
+                    geometry: device(panel_logical),
+                    window: device(panel_logical),
+                }],
+                tasks: Vec::new(),
+                pinned_apps: Vec::new(),
+            },
+            ..ShellSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn offset_output_placement_is_in_logical_px_at_125_percent() {
+        let snapshot = offset_second_output(125, 1250);
+        let second = flamewm_api::OutputId::new("second");
+        let placement = for_output_at_scale(&snapshot, Some(&second), None, 1250).unwrap();
+        // The second output is 1920x1080 logical at x = 1920; the 56 px bar leaves 1024 px above.
+        assert_eq!(placement.area, Rect::new(1920, 0, 1920, 1024));
+        // 360x148 at 125% is 450x185, the edge gap 16 becomes 20.
+        assert_eq!(placement.toast, Rect::new(3370, 819, 450, 185));
+        // 380x520 at 125% is 475x650.
+        assert_eq!(placement.center, Rect::new(3345, 354, 475, 650));
+        assert!(placement.toast.x >= 1920 && placement.toast.right() <= 3840);
+    }
+
+    #[test]
+    fn offset_output_placement_is_in_logical_px_at_200_percent() {
+        let snapshot = offset_second_output(200, 2000);
+        let placement = for_output_at_scale(&snapshot, None, None, 2000).unwrap();
+        // The panel is on the second output, so that output's work area is used, not the primary's.
+        assert_eq!(placement.area, Rect::new(1920, 0, 1920, 1024));
+        // 360x148 at 200% is 720x296, the edge gap 16 becomes 32.
+        assert_eq!(placement.toast, Rect::new(3088, 696, 720, 296));
+        assert_eq!(placement.scale_percent, 200);
     }
 }

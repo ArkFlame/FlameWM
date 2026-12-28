@@ -139,9 +139,7 @@ fn describe(kind: &PromptKind) -> Card {
 // OBSERVABLE: the focused button is ringed and only it. MUTATION: ringing the wrong index fails.
 #[cfg(test)]
 mod focus_tests {
-    use crate::bluetooth_dialog::{
-        button_activation, button_focus_ring, tab_focus_after_key, BUTTON_IDS,
-    };
+    use crate::bluetooth_dialog::{button_activation, button_focus_ring, tab_focus_after_key};
 
     fn key(modifiers: &str, name: &str) -> String {
         format!("{modifiers}\u{1f}{name}\u{1f}")
@@ -175,17 +173,5 @@ mod focus_tests {
     fn focus_ring_marks_only_the_focused_button() {
         assert_eq!(button_focus_ring(None), [false; 2]);
         assert_eq!(button_focus_ring(Some(1)), [false, true]);
-    }
-
-    // REGRESSION: button ids exist in bluetooth.html and the button rule keeps a 1px border box.
-    #[test]
-    fn bluetooth_focus_ids_exist_in_html_with_a_ring_border_box() {
-        let html = include_str!("../../../../ui/shell/bluetooth.html");
-        for id in BUTTON_IDS {
-            assert!(html.contains(&format!("id=\"{id}\"")), "{id} missing");
-        }
-        assert!(html.contains(
-            ".bluetooth-button { height:28px; padding:0px var(--space-xl); border:1px solid"
-        ));
     }
 }

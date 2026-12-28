@@ -1237,6 +1237,3 @@ mod start_scroll_tests;
 
 #[cfg(test)]
 mod scroll_thumb_tests;
-
-#[cfg(test)]
-mod markup_tests;

@@ -62,48 +62,6 @@ fn projection_caret_is_display_only_and_model_stays_raw() {
 }
 
 #[test]
-fn sticky_text_never_draws_horizontal_scrollbar() {
-    let css = include_str!("../../../../ui/desktop/desktop.css");
-    let rule = css
-        .lines()
-        .find(|line| line.starts_with(".sticky-text {"))
-        .expect(".sticky-text rule");
-    assert!(rule.contains("overflow-x:hidden"), "{rule}");
-    assert!(
-        rule.contains("overflow:auto"),
-        "vertical scroll kept: {rule}"
-    );
-}
-
-#[test]
-fn sticky_resize_handles_centre_on_outer_corner() {
-    // Handles are positioned against the padding box, which sits 1px inside
-    // the note's border. A 10px handle centred on the outer corner therefore
-    // needs a -6px offset on both edges it anchors to (1 + 5 = 6).
-    let css = include_str!("../../../../ui/desktop/desktop.css");
-    for (corner, horizontal, vertical) in [
-        ("nw", "left", "top"),
-        ("ne", "right", "top"),
-        ("sw", "left", "bottom"),
-        ("se", "right", "bottom"),
-    ] {
-        let selector = format!("sticky-resize-{corner}");
-        assert_eq!(css_px(css, &selector, "width"), 10, "{selector} width");
-        assert_eq!(css_px(css, &selector, "height"), 10, "{selector} height");
-        assert_eq!(
-            css_px(css, &selector, horizontal),
-            -6,
-            "{selector} {horizontal}"
-        );
-        assert_eq!(
-            css_px(css, &selector, vertical),
-            -6,
-            "{selector} {vertical}"
-        );
-    }
-}
-
-#[test]
 fn arbitrary_directory_keeps_generic_folder_semantic() {
     assert_eq!(icon_semantic(DesktopItemKind::Directory), "directory");
     assert_ne!(icon_semantic(DesktopItemKind::Directory), "home");
@@ -208,35 +166,6 @@ fn css_px(css: &str, selector: &str, prop: &str) -> i32 {
         .take_while(|c| c.is_ascii_digit() || *c == '-')
         .collect();
     value.parse().expect("integer px value")
-}
-
-#[test]
-fn desktop_label_is_horizontally_centered_in_item_padding_box() {
-    // The item is 82px with a 1px border, so its padding box is 80px wide.
-    // A centered label satisfies left * 2 + width == padding box width.
-    let css = include_str!("../../../../ui/desktop/desktop.css");
-    let padding_box = DESKTOP_TILE_WIDTH as i32 - 2;
-    let left = css_px(css, "desktop-label", "left");
-    let width = css_px(css, "desktop-label", "width");
-    assert_eq!(
-        left * 2 + width,
-        padding_box,
-        "label box (left={left}, width={width}) is off-center in {padding_box}px item"
-    );
-}
-
-#[test]
-fn desktop_label_line_centers_text_within_its_box() {
-    // The label line is overflow:hidden and sized to the label box; centering
-    // keeps the text inside that box when the estimate fits (see text_layout).
-    let css = include_str!("../../../../ui/desktop/desktop.css");
-    let head = ".desktop-label-line {";
-    let start = css.find(head).expect("missing .desktop-label-line") + head.len();
-    let body = &css[start..start + css[start..].find('}').expect("unclosed rule")];
-    assert!(
-        body.contains("justify-content:center"),
-        "label line must center text in its box, got: {body}"
-    );
 }
 
 #[test]

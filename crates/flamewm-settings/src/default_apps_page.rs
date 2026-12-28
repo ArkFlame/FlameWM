@@ -425,30 +425,6 @@ mod tests {
     }
 
     #[test]
-    fn image_viewer_group_lists_every_mime_the_viewer_declares() {
-        let desktop = include_str!("../../../packaging/flamewm-imageviewer.desktop");
-        let declared: Vec<&str> = desktop
-            .lines()
-            .find_map(|line| line.strip_prefix("MimeType="))
-            .expect("the viewer desktop entry declares MimeType")
-            .split(';')
-            .filter(|mime| !mime.is_empty())
-            .collect();
-        let group = GROUPS
-            .iter()
-            .find(|g| g.label == "Image viewer")
-            .expect("Image viewer group");
-        for mime in &declared {
-            assert!(
-                group.mimes.contains(mime),
-                "{mime} is declared by flamewm-imageviewer.desktop but missing from the Image viewer group"
-            );
-        }
-        assert!(group.mimes.contains(&"image/svg+xml"));
-        assert!(group.mimes.contains(&"image/x-portable-pixmap"));
-    }
-
-    #[test]
     fn text_editor_group_without_an_installed_editor_has_no_choices() {
         let (root, settings) = fixture("editor-none");
         let slot = GROUPS

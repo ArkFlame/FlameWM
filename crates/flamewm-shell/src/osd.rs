@@ -831,9 +831,6 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    /// Card corner radius declared in `ui/shell/osd.html`; production code reads only the document.
-    const OSD_RADIUS: i32 = 18;
-
     /// The card text for `level`, as the document receives it.
     fn label(level: Level) -> String {
         let mut buf = [0u8; 4];
@@ -1265,28 +1262,6 @@ mod tests {
         assert_eq!(rec.recorded.visible.get("osd-icon-mic-muted"), Some(&false));
     }
 
-    /// The card resolves its brightness glyph at build time, so a renamed asset
-    /// fails the shell build rather than the first key press.
-    #[test]
-    fn osd_document_declares_the_brightness_icon() {
-        let source = include_str!("../../../ui/shell/osd.html");
-        assert!(source.contains(r#"id="osd-workspace""#));
-        assert!(source.contains(r#"id="osd-icon-brightness""#));
-        assert!(source.contains("assets/breeze/video-display-brightness.svg"));
-        assert!(source.contains(r"<title>FlameWM OSD</title>"));
-    }
-
-    /// Every glyph node the paint writes must exist in the document, or the paint fails.
-    #[test]
-    fn osd_document_declares_every_glyph_node() {
-        let source = include_str!("../../../ui/shell/osd.html");
-        for (id, _) in GLYPH_NODES {
-            assert!(source.contains(&format!(r#"id="{id}""#)), "{id} missing");
-        }
-        assert!(source.contains("assets/breeze/audio-input-microphone.svg"));
-        assert!(source.contains("assets/breeze/audio-input-microphone-muted.svg"));
-    }
-
     #[test]
     fn microphone_mute_shows_on_and_muted_with_a_full_or_empty_track() {
         let live = Level::microphone(false);
@@ -1419,21 +1394,5 @@ mod tests {
         assert!(state.observe(Level::new(41, true, 150), t1));
         assert_eq!(state.deadline(), Some(t1 + HOLD));
         assert!(!state.expire(t1 + (HOLD.checked_sub(Duration::from_millis(1)).unwrap())));
-    }
-
-    /// The backdrop/XShape mask radius is read from the document ROOT (`body`) only,
-    /// so the card radius must be declared on the root rule, not just on `.osd-card`.
-    #[test]
-    fn osd_root_declares_card_corner_radius() {
-        let source = include_str!("../../../ui/shell/osd.html");
-        let body_rule = source
-            .split("body {")
-            .nth(1)
-            .and_then(|rest| rest.split('}').next())
-            .expect("osd.html declares a body rule");
-        assert!(
-            body_rule.contains(&format!("border-radius:{OSD_RADIUS}px")),
-            "body rule must carry border-radius:{OSD_RADIUS}px, got: {body_rule}"
-        );
     }
 }

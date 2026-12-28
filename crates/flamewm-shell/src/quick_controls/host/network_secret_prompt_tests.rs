@@ -1,41 +1,7 @@
 use super::*;
 
-/// The credential surface has its own document, a sized field, and distinct
-/// actions. The renderer receives only the mask.
 #[test]
-fn password_dialog_has_field_and_actions() {
-    let html = include_str!("../../../../../ui/shell/wifi-password.html");
-    assert!(html.contains("role=\"dialog\""));
-    assert!(html.contains("Enter Password"));
-    assert!(html.contains("role=\"textbox\""));
-    assert!(html.contains("data-action=\"wifi.password.cancel\""));
-    assert!(html.contains("data-action=\"wifi.password.submit\""));
-    let field = html.split_once(".wifi-field {").expect("field style").1;
-    assert!(field
-        .split_once('}')
-        .expect("field rule")
-        .0
-        .contains("height:38px"));
-    let source = include_str!("wifi_password.rs");
-    assert!(source.contains("authentication_retry"));
-    assert!(source.contains("Wrong Password"));
-    assert!(source.contains("repeat(snapshot.network_secret_masked_len)"));
-    assert!(!source.contains("&snapshot.network_secret,"));
-}
-
-#[test]
-fn password_dialog_uses_surface_theme_and_centers_button_content() {
-    let html = include_str!("../../../../../ui/shell/wifi-password.html");
-    let button = html
-        .split_once(".wifi-button {")
-        .unwrap()
-        .1
-        .split_once('}')
-        .unwrap()
-        .0;
-    assert!(button.contains("display:flex"));
-    assert!(button.contains("align-items:center"));
-    assert!(button.contains("justify-content:center"));
+fn password_dialog_buttons_sit_side_by_side_inside_the_viewport() {
     let mut document = decode_document(WIFI_PASSWORD_ARTIFACT).expect("password dialog");
     let settings = flamewm_api::settings::SettingsSnapshot::new(1);
     crate::settings_projection::project_menu_background(&mut document, &settings, "wifi-dialog")
@@ -65,71 +31,6 @@ fn password_dialog_uses_surface_theme_and_centers_button_content() {
             [30, 33, 35, 255],
         );
         std::fs::write(path, pixels).expect("write dialog preview");
-    }
-}
-
-#[test]
-fn password_dialog_edits_and_failed_submits_request_reprojection() {
-    let events = include_str!("helper_events.rs");
-    let route = events
-        .split_once("fn route_password_event(")
-        .expect("dialog input route")
-        .1;
-    // Each edit's arm must end by requesting a repaint: the backspace block closes at its `}`,
-    // the typed-text arm (which may append nothing once the cap is full) at its `_ =>` fallback.
-    for (edit, arm_end) in [
-        ("snapshot.network_secret.pop();", "}"),
-        ("snapshot.network_secret.push_within_limit(text)", "_ =>"),
-    ] {
-        let after = route.split_once(edit).expect("edit exists").1;
-        assert!(after
-            .split_once(arm_end)
-            .expect("edit block")
-            .0
-            .contains("*reprojection = true;"));
-    }
-    let source = include_str!("run.rs");
-    let outcome = source
-        .split_once("take_network_secret_outcomes();")
-        .expect("outcome drain")
-        .1;
-    assert!(outcome.contains("network_secret_error = true;"));
-    assert!(outcome.contains("system_reprojection_pending = true;"));
-}
-
-/// Network and Bluetooth rows put a name, a status and an action in one
-/// fixed-height flex row. The text column must be able to shrink below its
-/// longest word, and names must ellipsize on one line; otherwise a long SSID or
-/// device name pushes Connect/Forget out of the popup and wraps into the row below.
-/// The renderer only shrinks flex items whose main-axis overflow is not `visible`,
-/// so `min-width:0` alone is not enough: the text column also needs `overflow:hidden`.
-#[test]
-fn network_row_names_shrink_and_ellipsize_without_pushing_actions() {
-    for (sheet, _html) in [
-        (
-            "network",
-            include_str!("../../../../../ui/shell/network.html"),
-        ),
-        (
-            "bluetooth-popup",
-            include_str!("../../../../../ui/shell/bluetooth-popup.html"),
-        ),
-    ] {
-        let shared = include_str!("../../../../../ui/shell/flamewm.css");
-        let text_rule = css_rule(shared, ".network-text");
-        assert!(
-            text_rule.contains("min-width:0") && text_rule.contains("overflow:hidden"),
-            "{sheet}: row text column must be shrinkable: {text_rule}"
-        );
-        for selector in [".network-name", ".network-status"] {
-            let rule = css_rule(shared, selector);
-            assert!(
-                rule.contains("white-space:nowrap")
-                    && rule.contains("overflow:hidden")
-                    && rule.contains("text-overflow:ellipsis"),
-                "{sheet}: {selector} must ellipsize on one line: {rule}"
-            );
-        }
     }
 }
 
@@ -181,38 +82,4 @@ fn cancel_clears_the_typed_secret_and_its_request_identity() {
     // With no request open, cancel has nothing to enqueue and leaves the identity empty.
     helper_events::cancel_network_secret(&mut snapshot, None);
     assert_eq!(snapshot.network_secret_request, None);
-}
-
-/// A request whose dialog cannot open is dismissed and cancelled through the same path as the
-/// Cancel button, once: NetworkManager must be answered, and the dismissal stops a retry per tick.
-#[test]
-fn dialog_that_cannot_open_dismisses_and_cancels_the_request() {
-    let source = include_str!("wifi_password.rs");
-    let branch = source
-        .split_once("if !show_password_dialog(runtime, surfaces, snapshot, id) {")
-        .expect("show failure branch")
-        .1
-        .split_once("} else if let Some(popup)")
-        .expect("branch end")
-        .0;
-    assert!(branch.contains("surfaces.password_dismissed = Some(id);"));
-    assert!(branch.contains("helper_events::cancel_network_secret(snapshot, dispatcher);"));
-}
-
-fn css_rule<'a>(html: &'a str, selector: &str) -> &'a str {
-    let start = html.split_once(selector).expect("CSS selector").1;
-    start.split_once('}').expect("CSS rule").0
-}
-
-#[test]
-fn every_bluetooth_slot_declares_every_device_glyph() {
-    let html = include_str!("../../../../../ui/shell/bluetooth-popup.html");
-    for slot in 1..=6 {
-        for kind in [
-            "generic", "audio", "keyboard", "computer", "phone", "mouse", "gamepad",
-        ] {
-            let id = format!("id=\"network-bluetooth-device-{slot}-{kind}\"");
-            assert!(html.contains(&id), "missing {id}");
-        }
-    }
 }

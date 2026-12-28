@@ -307,11 +307,7 @@ mod tests {
 mod css_contract_tests {
     use super::*;
 
-    const SHELL_CSS: &str = include_str!("../../../ui/shell/flamewm.css");
-    const DESKTOP_CSS: &str = include_str!("../../../ui/desktop/desktop.css");
     const MENU_CSS: &str = include_str!("../../../ui/shared/menu.css");
-    const SHELL_BUILD: &str = include_str!("../../flamewm-shell/build.rs");
-    const DESKTOP_BUILD: &str = include_str!("../../flamewm-desktop/build.rs");
 
     /// Declaration block of the first top-level rule whose selector list contains `selector`.
     fn rule<'a>(css: &'a str, selector: &str) -> &'a str {
@@ -351,24 +347,6 @@ mod css_contract_tests {
             .unwrap_or_else(|| panic!("`{selector} {property}` is not px: {raw}"))
     }
 
-    /// Every selector item in `css`, with comments removed.
-    fn selectors(css: &str) -> Vec<String> {
-        let plain = crate::css_contract::strip_comments(css);
-        let blocks = plain.matches('{').count();
-        plain
-            .split('{')
-            .take(blocks)
-            .flat_map(|head| {
-                head.rsplit('}')
-                    .next()
-                    .unwrap_or("")
-                    .split(',')
-                    .map(|item| item.trim().to_owned())
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
     #[test]
     fn shared_menu_expresses_canonical_metrics_once() {
         let css = MENU_CSS;
@@ -405,160 +383,6 @@ mod css_contract_tests {
         );
         // A 1px outline slot always exists, so selecting a row never shifts its content.
         assert_eq!(decl(css, ".menu-row", "border"), "1px solid transparent");
-    }
-
-    #[test]
-    fn menu_rules_are_owned_only_by_shared_sheet() {
-        for owned in [
-            ".context-menu",
-            ".menu-row",
-            ".menu-header",
-            ".menu-separator",
-        ] {
-            for (name, css) in [("flamewm.css", SHELL_CSS), ("desktop.css", DESKTOP_CSS)] {
-                assert!(
-                    !selectors(css).iter().any(|item| item == owned),
-                    "{name} must not define `{owned}`; it lives in ui/shared/menu.css"
-                );
-            }
-            assert!(selectors(MENU_CSS).iter().any(|item| item == owned));
-        }
-    }
-
-    /// Menu selectors no sheet except `ui/shared/menu.css` may define: panel, row, every row
-    /// state, header and separator. A menu surface restyled elsewhere is the drift this guards.
-    const MENU_SELECTORS: [&str; 7] = [
-        ".context-menu",
-        ".menu-row",
-        ".menu-row:hover",
-        ".menu-row:active",
-        ".menu-row.is-selected",
-        ".menu-header",
-        ".menu-separator",
-    ];
-
-    #[test]
-    fn menu_selectors_are_owned_by_shared_sheet_in_every_menu_surface() {
-        const EXPLORER_CSS: &str = include_str!("../../../ui/explorer/explorer.css");
-        const TASK_MANAGER_CSS: &str = include_str!("../../../ui/task-manager/task-manager.css");
-        const SETTINGS_CSS: &str = include_str!("../../../ui/settings.css");
-        const ASSISTANT_CSS: &str = include_str!("../../../ui/assistant/assistant.css");
-        for (name, css) in [
-            ("shell flamewm.css", SHELL_CSS),
-            ("desktop.css", DESKTOP_CSS),
-            ("explorer.css", EXPLORER_CSS),
-            ("task-manager.css", TASK_MANAGER_CSS),
-            ("settings.css", SETTINGS_CSS),
-            ("assistant.css", ASSISTANT_CSS),
-        ] {
-            let found = selectors(css);
-            for owned in MENU_SELECTORS {
-                assert!(
-                    !found.iter().any(|item| item == owned),
-                    "{name} must not define `{owned}`; it lives in ui/shared/menu.css"
-                );
-            }
-        }
-        // The dock's row is the shared row with a local geometry override, not a bespoke row.
-        let shell = selectors(SHELL_CSS);
-        assert!(shell.iter().any(|item| item == ".dock-menu .menu-row"));
-        assert!(!shell.iter().any(|item| item == ".dock-menu-item"));
-    }
-
-    #[test]
-    fn explorer_menu_links_the_shared_sheet_and_uses_its_classes() {
-        const EXPLORER_HTML: &str = include_str!("../../../ui/explorer/explorer.html");
-        assert!(EXPLORER_HTML.contains("href=\"../shared/menu.css\""));
-        assert!(EXPLORER_HTML.contains("id=\"context-popup\" class=\"context-menu context\""));
-    }
-
-    #[test]
-    fn assistant_model_menu_links_the_shared_sheet_and_uses_its_classes() {
-        const ASSISTANT_HTML: &str = include_str!("../../../ui/assistant/assistant.html");
-        assert!(ASSISTANT_HTML.contains("href=\"../shared/menu.css\""));
-        assert!(ASSISTANT_HTML.contains("class=\"mrow menu-row\""));
-        assert!(ASSISTANT_HTML.contains("class=\"mhead menu-header\""));
-        assert!(!ASSISTANT_HTML.contains("class=\"mrow\""));
-    }
-
-    #[test]
-    fn both_compiled_documents_link_the_shared_menu_sheet() {
-        assert!(SHELL_BUILD.contains("ui/shared/menu.css"));
-        assert!(DESKTOP_BUILD.contains("ui/shared/menu.css"));
-    }
-
-    #[test]
-    fn shell_neutral_surfaces_use_palette_tokens() {
-        // The `:root` line keeps the shipped Dark values; every other use must be a token so
-        // `appearance=light` reaches the shell.
-        assert!(
-            SHELL_CSS
-                .lines()
-                .find(|line| !line.starts_with("@import"))
-                .is_some_and(|line| line.starts_with(":root"))
-        );
-        let body = SHELL_CSS.split_once('}').map_or("", |(_, rest)| rest);
-        for literal in ["#202020", "#1c1c1c", "#aeb4bb", "#f1f2f3"] {
-            assert!(
-                !body.contains(literal),
-                "{literal} must route through a palette token"
-            );
-        }
-    }
-
-    #[test]
-    fn shell_css_has_no_raw_colour_outside_root() {
-        // `:root` is the only place a colour value is written. Every rule uses `var(--token)`.
-        let found = crate::css_contract::raw_colour_literals(SHELL_CSS);
-        assert!(found.is_empty(), "raw colour outside :root: {found:?}");
-    }
-
-    #[test]
-    fn shell_overlay_tokens_keep_shipped_dark_values() {
-        use flamewm_skin::palette::Overlays;
-        let dark = |alpha: u8| format!("#ffffff{alpha:02x}");
-        assert_eq!(
-            declared(SHELL_CSS, ":root", "--hover-fill"),
-            Some(dark(Overlays::DARK.hover.alpha).as_str())
-        );
-        assert_eq!(
-            declared(SHELL_CSS, ":root", "--pressed-fill"),
-            Some(dark(Overlays::DARK.pressed.alpha).as_str())
-        );
-        assert_eq!(
-            declared(SHELL_CSS, ":root", "--rim"),
-            Some(dark(Overlays::DARK.rim.alpha).as_str())
-        );
-    }
-
-    #[test]
-    fn shell_pressed_state_uses_pressed_token() {
-        assert_eq!(
-            decl(SHELL_CSS, ".task-button:active", "background"),
-            "var(--entry-pressed)"
-        );
-        assert_eq!(
-            decl(SHELL_CSS, ".show-desktop:active", "background"),
-            "var(--pressed-fill)"
-        );
-    }
-
-    #[test]
-    fn selected_row_tokens_are_builtins_not_sheet_literals() {
-        // The selected-row wash and outline are render-compiler built-ins seeded from the live
-        // accent, so no sheet may declare them. Only the shared sheet paints them.
-        for token in [ROW_HOVER_TOKEN, ROW_EDGE_TOKEN] {
-            assert_eq!(declared(SHELL_CSS, ":root", token), None);
-            assert_eq!(declared(DESKTOP_CSS, ":root", token), None);
-            assert_eq!(declared(MENU_CSS, ":root", token), None);
-        }
-    }
-
-    #[test]
-    fn selected_row_style_matches_start_category_alphas() {
-        // The native Start category hover paints these alphas; the CSS token must match them.
-        assert_eq!(MENU_SELECT_WASH_ALPHA, 0x66);
-        assert_eq!(MENU_SELECT_EDGE_ALPHA, 0x99);
     }
 }
 

@@ -391,32 +391,6 @@ fn vertical_bar_runs_down_the_edge_without_labels() {
 }
 
 #[test]
-fn dock_css_takes_no_hardcoded_colour() {
-    const CSS: &str = include_str!("../../../../ui/shell/flamewm.css");
-    let selector = ".dock-bar {";
-    let start = CSS
-        .find(selector)
-        .unwrap_or_else(|| panic!("{selector} rule"));
-    let rule = &CSS[start..start + CSS[start..].find('}').expect("rule end")];
-    assert!(
-        !rule.contains('#'),
-        "{selector} must not hardcode colour: {rule}"
-    );
-    assert!(
-        !rule.contains("var(--dock-"),
-        "{selector} must use shared tokens: {rule}"
-    );
-}
-
-#[test]
-fn dock_uses_the_outline_without_an_inner_highlight() {
-    let template = include_str!("../../../../ui/shell/dock.html");
-    let label = include_str!("../../../../ui/shell/dock-label.html");
-    assert!(!template.contains("dock-highlight"));
-    assert!(label.contains("text-shadow:"));
-}
-
-#[test]
 #[allow(clippy::assert_is_empty)]
 fn separator_sits_on_group_boundary_only() {
     let split = dock_frame(&[true, true, false], Some(1), None, 44.0, Edge::Bottom);

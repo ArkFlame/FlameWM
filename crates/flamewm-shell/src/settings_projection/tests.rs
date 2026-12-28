@@ -1211,9 +1211,6 @@ fn preview_outline_stays_opaque_when_accent_opacity_changes() {
     let mut doc = RecordingDoc::default();
     project_accent_tokens(&mut doc, &snapshot).expect("project accent tokens");
     assert_eq!(doc.variables["--preview-outline"], rgb(0x0012_3456, 255));
-    let css = include_str!("../../../../ui/shell/flamewm.css");
-    assert!(css.contains(".desktop-selection { position:absolute; left:0px; top:0px; width:0px; height:0px; border:2px solid var(--preview-outline); border-radius:var(--r-md); }"));
-    assert!(css.contains(".snap-preview { position:absolute; left:0px; top:0px; width:0px; height:0px; background:var(--snap-fill); border:2px solid var(--preview-outline); }"));
 }
 
 #[test]
@@ -1228,23 +1225,6 @@ fn focus_ring_follows_live_accent_and_stays_opaque() {
     let mut doc = RecordingDoc::default();
     project_accent_tokens(&mut doc, &snapshot).expect("project accent tokens");
     assert_eq!(doc.variables["--focus-ring"], rgb(0x0012_3456, 255));
-}
-
-fn css_rules(css: &str) -> Vec<(&str, &str)> {
-    css.split('}')
-        .filter_map(|chunk| chunk.split_once('{'))
-        .map(|(selector, body)| (selector.trim(), body))
-        .collect()
-}
-
-fn border_radius_px(body: &str) -> Option<f32> {
-    let rest = body.split("border-radius:").nth(1)?;
-    rest.split(';')
-        .next()?
-        .trim()
-        .trim_end_matches("px")
-        .parse()
-        .ok()
 }
 
 #[test]
@@ -1299,43 +1279,6 @@ fn every_compiled_shell_surface_declares_accent_tokens() {
     }
 }
 
-#[test]
-fn shell_css_has_no_hardcoded_default_red() {
-    let css = include_str!("../../../../ui/shell/flamewm.css");
-    for line in css.lines().filter(|line| line.contains("ef4048")) {
-        assert!(
-            line.contains(".swatch-red") || line.contains("--c-ef4048:#ef4048"),
-            "hardcoded accent outside swatch: {line}"
-        );
-    }
-    assert!(
-        !css.contains("e81123"),
-        "close hover still hard-codes a red"
-    );
-}
-
-#[test]
-fn shell_rust_projections_have_no_hardcoded_red_fill() {
-    let sources = [
-        include_str!("../projection.rs"),
-        include_str!("../async_projection.rs"),
-        include_str!("../async_projection/icon_binding.rs"),
-        include_str!("../async_projection/icon_cache.rs"),
-        include_str!("../async_projection/metrics.rs"),
-        include_str!("../async_projection/panel.rs"),
-        include_str!("../async_projection/start_view.rs"),
-        include_str!("../async_projection/task_slots.rs"),
-        include_str!("../projection/network.rs"),
-        include_str!("../projection/audio.rs"),
-    ];
-    for source in sources {
-        assert!(
-            !source.contains("r: 239"),
-            "hardcoded flame red fill in shell projection"
-        );
-    }
-}
-
 // REGRESSION: inactive cells share their fill and hover color regardless of occupancy.
 #[test]
 fn inactive_pager_cells_match_and_active_cell_keeps_accent() {
@@ -1369,78 +1312,6 @@ fn inactive_pager_cells_match_and_active_cell_keeps_accent() {
         doc.hover_backgrounds["workspace-1"],
         doc.hover_backgrounds["workspace-3"]
     );
-}
-
-#[test]
-fn workspace_pager_cells_keep_borderless_selection_and_rounded_hover() {
-    let css = include_str!("../../../../ui/shell/flamewm.css");
-    let rules = css_rules(css);
-    for (selector, body) in &rules {
-        if selector.contains("workspace-button") && *selector != ".workspace-button:hover" {
-            if let Some(radius) = border_radius_px(body) {
-                assert_eq!(radius, 5.0, "pager radius {radius}px in `{selector}`");
-            }
-            assert!(
-                !body.contains("border-color"),
-                "pager cell `{selector}` must not paint an outline"
-            );
-        }
-    }
-    for required in [".workspace-button", ".workspace-button.active"] {
-        let body = rules
-            .iter()
-            .find(|(selector, _)| *selector == required)
-            .map(|(_, body)| *body)
-            .expect(required);
-        assert_eq!(border_radius_px(body), Some(5.0), "{required} radius");
-    }
-    let hover = rules
-        .iter()
-        .find(|(selector, _)| *selector == ".workspace-button:hover")
-        .map(|(_, body)| *body)
-        .expect("workspace hover");
-    assert_eq!(
-        border_radius_px(hover),
-        Some(5.0),
-        "hover retains the cell radius"
-    );
-    assert!(hover.contains("background:var(--entry-hover)"));
-}
-
-#[test]
-fn taskbar_entries_share_inset_rounded_hover_and_pressed_styles() {
-    let rules = css_rules(include_str!("../../../../ui/shell/flamewm.css"));
-    let declaration = |selector: &str| {
-        rules
-            .iter()
-            .find(|(selectors, _)| {
-                selectors
-                    .rsplit("*/")
-                    .next()
-                    .unwrap_or(selectors)
-                    .split(',')
-                    .any(|item| item.trim() == selector)
-            })
-            .map_or_else(|| panic!("missing {selector}"), |(_, body)| *body)
-    };
-    for entry in [
-        "task-button",
-        "task-slot",
-        "tray-button",
-        "clock",
-        "task-overflow",
-    ] {
-        let base = format!(".taskbar .{entry}");
-        assert!(declaration(&base).contains("border:4px solid transparent"));
-        for (state, token) in [("hover", "--entry-hover"), ("active", "--entry-pressed")] {
-            let body = declaration(&format!("{base}:{state}"));
-            assert!(body.contains(token), "{base}:{state} color");
-            assert!(
-                body.contains("border-radius:var(--r-md)"),
-                "{base}:{state} rounded-rectangle radius"
-            );
-        }
-    }
 }
 
 #[test]

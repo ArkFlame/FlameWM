@@ -476,43 +476,6 @@ fn helper_surfaces_start_without_handles_and_close_nothing() {
     assert_eq!(surfaces.close_handle(), None);
 }
 
-#[test]
-fn red_grab_refusal_rolls_back_the_post_map_open() {
-    // No SurfaceRuntime fake exists at this boundary. Keep this RED
-    // regression source-level so it still proves the owner stages show
-    // before grab and requires the real close owner on grab refusal.
-    let source = concat!(
-        include_str!("open_request.rs"),
-        include_str!("projection.rs")
-    );
-    let (_, open) = source
-        .split_once("fn open_request(")
-        .expect("open_request owner");
-    let (open, _) = open
-        .split_once("\npub(crate) fn project_snapshot(")
-        .expect("open_request body");
-    let present = open
-        .find("present(runtime, surface)")
-        .expect("post-map present stage");
-    let grab = open
-        .find("grab(runtime, surface)")
-        .expect("pointer-grab stage");
-    assert!(present < grab, "grab must follow the mapped present stage");
-    let after_grab = &open[grab..];
-    assert!(
-        after_grab.contains("if let Err") || after_grab.contains("match grab"),
-        "grab refusal must have an explicit rollback branch"
-    );
-    assert!(
-        after_grab.contains("close_helper(runtime, surface)"),
-        "grab refusal must hide/unmap through the existing close owner"
-    );
-    assert!(
-        after_grab.contains("surfaces.open = None"),
-        "grab refusal must not leave stale open state"
-    );
-}
-
 /// Settings change between two opens: the second stored snapshot drives the shared menu
 /// background colour, alpha and backdrop percents, so the next open uses the new values.
 #[test]

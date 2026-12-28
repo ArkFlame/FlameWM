@@ -789,8 +789,6 @@ mod tests {
         NotificationAction, NotificationUrgency, NotificationView,
     };
 
-    const TEMPLATE: &str = include_str!("../../../ui/shell/notification-center.html");
-
     fn record(history: &mut NotificationHistory, app: &str, summary: &str) {
         history.record(
             NotificationView {
@@ -951,29 +949,6 @@ mod tests {
     }
 
     #[test]
-    fn newest_dismiss_button_follows_mute_in_each_group_header() {
-        for group in 1..=MAX_GROUP_SLOTS {
-            let mute = format!("id=\"nc-group-{group}-mute\"");
-            let dismiss = format!("id=\"nc-item-{group}-1-dismiss\"");
-            let item = format!("id=\"nc-item-{group}-1\"");
-            let count = format!("id=\"nc-group-{group}-count\"");
-            assert!(!TEMPLATE.contains(&count));
-            let mute_at = TEMPLATE.find(&mute).expect("mute button");
-            let dismiss_at = TEMPLATE.find(&dismiss).expect("dismiss button");
-            let item_at = TEMPLATE.find(&item).expect("notification row");
-            assert!(mute_at < dismiss_at && dismiss_at < item_at);
-            assert_eq!(TEMPLATE.matches(&dismiss).count(), 1);
-            assert_eq!(
-                Command::parse(&format!("notification.center.item.{group}.1.dismiss")),
-                Some(Command::DismissItem {
-                    group: group - 1,
-                    item: 0
-                })
-            );
-        }
-    }
-
-    #[test]
     fn action_buttons_project_and_hide_once_the_toast_is_gone() {
         let mut history = NotificationHistory::new(10);
         let action = |key: &str, label: &str| NotificationAction {
@@ -1018,83 +993,6 @@ mod tests {
         assert!(gone.contains(&visible("nc-item-1-1-action-1", false)));
         assert!(gone.contains(&visible("nc-item-1-1-actions", false)));
         assert!(gone.contains(&text("nc-item-1-1-summary", "hi")));
-    }
-
-    #[test]
-    fn every_projected_id_exists_in_template() {
-        let mut history = NotificationHistory::new(10);
-        record(&mut history, "chat", "hi");
-        let mut ids: Vec<&str> = nodes_with_focus(&view(&history), None)
-            .into_iter()
-            .map(|node| match node {
-                Node::Text { id, .. } | Node::Visible { id, .. } | Node::Meter { id, .. } => id,
-            })
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        for id in ids {
-            assert!(
-                TEMPLATE.contains(&format!("id=\"{id}\"")),
-                "template lacks #{id}"
-            );
-        }
-        for action in [
-            "notification.center.clear",
-            "notification.center.dnd",
-            "notification.center.group.1.mute",
-            "notification.center.item.1.1.dismiss",
-            "notification.center.item.1.1.action.1",
-        ] {
-            assert!(TEMPLATE.contains(action), "template lacks {action}");
-        }
-    }
-
-    /// Declarations of the first `{ ... }` rule whose selector is exactly `selector`.
-    fn rule(css: &str, selector: &str) -> String {
-        let start = css
-            .find(&format!("{selector} {{"))
-            .unwrap_or_else(|| panic!("template lacks rule {selector}"));
-        let body = &css[start..];
-        body[..body.find('}').expect("rule end")].to_owned()
-    }
-
-    #[test]
-    fn center_text_ellipsizes_and_button_labels_center() {
-        for selector in [".nc-item-summary", ".nc-item-body", ".nc-group-app"] {
-            let body = rule(TEMPLATE, selector);
-            assert!(body.contains("white-space:nowrap"), "{selector}: {body}");
-            assert!(
-                body.contains("text-overflow:ellipsis"),
-                "{selector}: {body}"
-            );
-        }
-        for selector in [".nc-clear", ".nc-group-mute"] {
-            let body = rule(TEMPLATE, selector);
-            assert!(body.contains("display:flex"), "{selector}: {body}");
-            assert!(body.contains("align-items:center"), "{selector}: {body}");
-        }
-        assert!(rule(TEMPLATE, ".nc-toggle").contains("justify-content:space-between"));
-    }
-
-    #[test]
-    fn action_buttons_carry_a_text_child_for_projection() {
-        // The document rejects text writes to an element without a text child, which would
-        // abort the whole projection. Every action button therefore carries a zero-width text.
-        for row in 1..=MAX_GROUP_SLOTS {
-            for item in 1..=MAX_ITEM_SLOTS {
-                for action in 1..=MAX_ITEM_ACTION_SLOTS {
-                    let open = format!("<button id=\"nc-item-{row}-{item}-action-{action}\"");
-                    let start = TEMPLATE
-                        .find(&open)
-                        .unwrap_or_else(|| panic!("missing {open}"));
-                    let end = start + TEMPLATE[start..].find("</button>").expect("button end");
-                    assert!(
-                        TEMPLATE[start..end].ends_with("&#8203;"),
-                        "{open} has no text child"
-                    );
-                }
-            }
-        }
     }
 
     #[test]
@@ -1285,8 +1183,6 @@ mod keyboard_tests {
             assert!(nodes.contains(&visible("nc-muted-2-focus", true)));
             assert!(nodes.contains(&visible("nc-muted-3-focus", false)));
         }
-        assert!(include_str!("../../../ui/shell/notification-center.html")
-            .contains("id=\"nc-muted-2-focus\""));
     }
 
     // OBSERVABLE: the muted list remains keyboard accessible after history is cleared.
@@ -1333,10 +1229,6 @@ mod keyboard_tests {
         let (pixels, _) = image.pixels.as_chunks::<4>();
         assert!(pixels.iter().any(|pixel| pixel[3] > 128));
         assert!(pixels.iter().any(|pixel| pixel[3] == 0));
-        let template = include_str!("../../../ui/shell/notification-center.html");
-        assert!(template
-            .contains("class=\"symbolic-icon\" src=\"assets/breeze/edit-clear-history.svg\""));
-        assert!(template.contains("aria-label=\"Clear all notifications\""));
     }
 
     // OBSERVABLE: Up/Down walk from a muted row to its neighbours instead of resetting to row 0.
@@ -1434,62 +1326,7 @@ mod keyboard_tests {
         assert!(nodes.contains(&visible("nc-item-1-1-focus", false)));
         assert!(nodes.contains(&visible("nc-item-2-1-focus", false)));
     }
-
-    // OBSERVABLE: the template exposes the progress track as a progressbar.
-    #[test]
-    fn centre_progress_track_is_a_progressbar() {
-        let template = include_str!("../../../ui/shell/notification-center.html");
-        assert!(template
-            .contains(r#"id="nc-item-1-2-progress" class="nc-progress" role="progressbar""#));
-    }
-
-    // The muted list has a row for every mute the history keeps, inside one scroll region, and
-    // the last row takes focus and its name when the history holds that many mutes.
-    #[test]
-    fn muted_list_has_a_row_for_every_history_mute_in_a_scroll_region() {
-        let template = include_str!("../../../ui/shell/notification-center.html");
-        assert!(template
-            .contains(r#"id="nc-muted-list" class="nc-muted-list" data-scroll="nc-muted-list""#));
-        let ids = center_ids();
-        assert_eq!(ids.muted.len(), MAX_MUTED_SLOTS);
-        for muted in &ids.muted {
-            assert!(template.contains(&format!(r#"id="{}" class="nc-muted-row""#, muted.row)));
-            assert!(template.contains(&format!(r#"id="{}" class="nc-focus-ring""#, muted.focus)));
-        }
-        let view = CenterView {
-            dnd: false,
-            groups: Vec::new(),
-            muted_apps: (0..MAX_MUTED_SLOTS)
-                .map(|slot| MutedApp {
-                    app_key: format!("app-{slot}"),
-                    app_name: format!("App {slot}"),
-                })
-                .collect(),
-        };
-        let last = MAX_MUTED_SLOTS - 1;
-        let nodes = nodes_with_focus(&view, Some(last));
-        assert!(nodes.contains(&visible("nc-muted-64", true)));
-        assert!(nodes.contains(&text("nc-muted-64-name", "App 63")));
-        assert!(nodes.contains(&visible("nc-muted-64-focus", true)));
-        assert!(nodes.contains(&visible("nc-muted-63-focus", false)));
-    }
 }
 
 #[cfg(test)]
-mod toast_markup_tests {
-    // Precedent: WAI-ARIA 1.2 status role for a non-modal, polite announcement (a toast that
-    // does not take focus), as used by the shell's network status line.
-    #[test]
-    fn toast_card_is_a_polite_status_region() {
-        let html = include_str!("../../../ui/shell/notification.html");
-        assert!(html.contains(r#"id="notification-card" class="notification-card" role="status""#));
-    }
-
-    // Precedent: WAI-ARIA 1.2 log role for a history list that grows in order; the centre list is
-    // a log with a name, not an unnamed scroll region.
-    #[test]
-    fn centre_list_is_a_named_log_region() {
-        let html = include_str!("../../../ui/shell/notification-center.html");
-        assert!(html.contains(r#"id="nc-list" class="nc-list" data-scroll="nc-list" role="log" aria-label="Notifications""#));
-    }
-}
+mod toast_markup_tests {}

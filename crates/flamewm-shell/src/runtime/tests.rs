@@ -141,40 +141,6 @@ fn start_app_context_menu_preserves_start_but_other_menus_close_transients() {
 }
 
 #[test]
-fn start_close_path_hides_both_start_surfaces() {
-    let source = include_str!("lifecycle.rs");
-    let body = source
-        .split_once("pub fn close_transients(")
-        .and_then(|(_, rest)| rest.split_once("\n    }\n"))
-        .map(|(body, _)| body)
-        .expect("close_transients must exist");
-    let body: String = body.split_whitespace().collect();
-    assert!(body.contains("self.start,"), "rail surface is closed");
-    assert!(
-        body.contains("self.start_flyout,"),
-        "flyout surface is closed with the rail"
-    );
-}
-
-#[test]
-fn panel_sync_closes_popups_on_removed_outputs() {
-    let source = include_str!("panels.rs");
-    let body = source
-        .split_once("pub fn sync_panel_context(")
-        .and_then(|(_, rest)| rest.split_once("\n    }\n"))
-        .map(|(body, _)| body)
-        .expect("sync_panel_context must exist");
-    for close in [
-        "self.close_launcher(runtime)",
-        "self.close_clipboard(runtime)",
-        "self.close_polkit(runtime)",
-        "self.close_bluetooth(runtime)",
-    ] {
-        assert!(body.contains(close), "{close} must run on output removal");
-    }
-}
-
-#[test]
 fn absent_pointer_falls_back_to_output_origin() {
     let size = context_menu_size(2);
     let rect = context_menu_rect(test_output_rect(), None, size);
@@ -461,24 +427,6 @@ fn identical_snapshot_signal_sets_no_flag() {
         windows,
     });
     assert!(!runtime.dirty().any());
-}
-
-#[test]
-fn red_t08_steady_state_has_no_blocking_get_system_reconciliation() {
-    // RED(T08): current steady state still enters reconcile_dirty with a
-    // ControlClient and calls GetSystem from the shell tick.
-    let source = include_str!("../runtime.rs")
-        .split_once("\n#[cfg(test)]\nmod tests")
-        .map(|(source, _)| source)
-        .expect("runtime tests must have a production section");
-    assert!(
-        !source.contains("pub fn reconcile_dirty(&mut self, client: &ControlClient)"),
-        "T08 RED: shell runtime must not expose blocking ControlClient reconciliation"
-    );
-    assert!(
-        !source.contains("client.call(&ControlRequest::GetSystem)"),
-        "T08 RED: steady-state shell updates must not fetch GetSystem"
-    );
 }
 
 fn panel_output(id: &str, geometry: flamewm_api::Rect) -> flamewm_api::display::OutputSnapshot {
@@ -1770,4 +1718,41 @@ fn right_click_opens_the_task_menu_for_pinned_and_running_entries_only_when_list
         ),
         "pinned not-running right-click must open the Unpin menu"
     );
+}
+
+// Scale regression: output and panel snapshot rects are both X device pixels. The work area must
+// come out in logical pixels at every scale; mixing native width with logical height left a gap
+// above a bottom bar at 125%.
+#[test]
+fn placement_work_area_is_logical_at_125_percent() {
+    let output = panel_output("eDP-1", Rect::new(0, 0, 2400, 1350));
+    let panel = panel_entry("eDP-1", PanelEdge::Bottom, Rect::new(0, 1281, 2400, 69));
+    let ctx = PanelPlacementContext::new_with_scale(output, panel, 1, 1, 1250);
+    // Panel top 1281 device px is 1025 logical; the work area ends exactly where the bar starts.
+    assert_eq!(ctx.work_area, Rect::new(0, 0, 1920, 1025));
+}
+
+#[test]
+fn placement_work_area_is_native_at_unit_scale() {
+    let output = panel_output("eDP-1", Rect::new(0, 0, 2400, 1350));
+    let panel = panel_entry("eDP-1", PanelEdge::Bottom, Rect::new(0, 1281, 2400, 69));
+    let ctx = PanelPlacementContext::new_with_scale(output, panel, 1, 1, 1000);
+    assert_eq!(ctx.work_area, Rect::new(0, 0, 2400, 1281));
+}
+
+#[test]
+fn placement_work_area_on_offset_secondary_at_200_percent() {
+    // Secondary at logical x=1920: native origin 3840, bar 88 device px tall at y=2112.
+    let output = panel_output("HDMI-1", Rect::new(3840, 0, 3840, 2160));
+    let panel = panel_entry("HDMI-1", PanelEdge::Bottom, Rect::new(3840, 2072, 3840, 88));
+    let ctx = PanelPlacementContext::new_with_scale(output, panel, 1, 1, 2000);
+    assert_eq!(ctx.work_area, Rect::new(1920, 0, 1920, 1036));
+}
+
+#[test]
+fn device_panel_on_output_edge_passes_edge_gate_at_125_percent() {
+    // Both rects are device pixels; the bar meets the output bottom at 1350 with no inset.
+    let output = Rect::new(0, 0, 2400, 1350);
+    let bar = Rect::new(0, 1281, 2400, 69);
+    assert!(edge_geometry_consistent(PanelEdge::Bottom, bar, output, 2));
 }

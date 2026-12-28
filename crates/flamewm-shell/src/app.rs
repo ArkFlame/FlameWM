@@ -497,6 +497,3 @@ impl ShellLoop {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;

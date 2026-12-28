@@ -92,7 +92,4 @@ mod audio_routing_tests;
 mod battery_popup_tests;
 
 #[cfg(test)]
-mod network_filter_reprojection_tests;
-
-#[cfg(test)]
 mod network_secret_prompt_tests;

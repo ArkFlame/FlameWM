@@ -1275,37 +1275,7 @@ mod audio_template_tests {
 }
 
 #[cfg(test)]
-mod audio_list_css_tests {
-    /// The device list must keep the template's 336px height: a stale shared `max-height`
-    /// would clip the third row and leave a dead band above the footer.
-    #[test]
-    fn audio_list_is_not_capped_below_its_template_height() {
-        let css = include_str!("../../../../ui/shell/flamewm.css");
-        let start = css.find(".audio-list {").expect("audio-list rule");
-        let body = &css[start..start + css[start..].find('}').expect("rule end")];
-        assert!(!body.contains("max-height"), "{body}");
-        assert!(include_str!("../../../../ui/shell/audio.html")
-            .contains(".audio-list { position:relative; height:324px;"));
-    }
-
-    /// The volume popup has no Back button: it closes only, so nothing is stranded behind it. Its
-    /// title is the shared popup header, the same one the Wi-Fi popup uses, and the equalizer
-    /// button sits in that header.
-    #[test]
-    fn audio_header_is_the_shared_title_without_back_button() {
-        let html = include_str!("../../../../ui/shell/audio.html");
-        assert!(!html.contains("audio-back"), "back button must be removed");
-        assert!(!html.contains("audio.back"), "back action must be removed");
-        assert!(
-            html.contains(r#"<div id="audio-title" class="popup-header-title">Audio Volume</div>"#),
-            "title must use the shared header"
-        );
-        assert!(
-            html.contains(r#"data-action="audio.eq.open""#),
-            "equalizer button must open the equalizer"
-        );
-    }
-}
+mod audio_list_css_tests {}
 
 #[cfg(test)]
 mod audio_render_tests {

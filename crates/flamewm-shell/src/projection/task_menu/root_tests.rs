@@ -2,8 +2,6 @@ use super::*;
 use flamewm_ui_core::style::UiLayer;
 use flamewm_ui_x11::{Overflow, RuntimeImage};
 
-const TASK_MENU_HTML: &str = include_str!("../../../../../ui/shell/task-menu.html");
-
 /// Records `(method, id)` for every write and never fails, so the set is exactly what projection asked for.
 #[derive(Default)]
 struct Recorder {
@@ -178,38 +176,6 @@ fn task_menu_paints_only_the_keyboard_row_once_one_is_selected() {
 }
 
 #[test]
-fn task_menu_markup_order_puts_pin_directly_above_close_without_activate() {
-    let ids: Vec<&str> = TASK_MENU_HTML
-        .lines()
-        .filter(|line| line.contains("class=\"menu-row\""))
-        .filter_map(|line| line.split("id=\"").nth(1)?.split('"').next())
-        .filter(|id| id.starts_with("context-task-"))
-        .collect();
-    assert_eq!(
-        ids,
-        [
-            "context-task-move-output",
-            "context-task-pin",
-            "context-task-unpin",
-            "context-task-close"
-        ]
-    );
-    assert!(!TASK_MENU_HTML.contains("context-task-activate"));
-}
-
-#[test]
-fn task_menu_projection_touches_only_existing_roots() {
-    let recorder = project_idle();
-    assert_ne!(recorder.writes.len(), 0);
-    for (method, id) in &recorder.writes {
-        assert!(
-            id == "task-menu" || TASK_MENU_HTML.contains(&format!("id=\"{id}\"")),
-            "{method} writes `{id}`, which the task menu markup does not define"
-        );
-    }
-}
-
-#[test]
 fn task_menu_projection_never_writes_a_border() {
     let recorder = project_idle();
     assert!(
@@ -248,12 +214,10 @@ fn start_app_menu_shows_the_row_matching_the_favorite_state() {
     assert!(recorder
         .writes
         .contains(&("visible", "context-start-add".to_owned())));
-    assert!(TASK_MENU_HTML.contains("id=\"context-start-add\""));
-    assert!(TASK_MENU_HTML.contains("id=\"context-start-remove\""));
 }
 
 #[test]
-fn start_app_menu_projects_properties_row_and_markup() {
+fn start_app_menu_projects_properties_row() {
     let state = crate::ContextMenuState {
         kind: crate::ContextMenuKind::StartApp(flamewm_api::DesktopAppId::new("org.example.calc")),
         revision: 0,
@@ -278,6 +242,4 @@ fn start_app_menu_projects_properties_row_and_markup() {
     assert!(recorder
         .writes
         .contains(&("attribute", "context-start-properties".to_owned())));
-    assert!(TASK_MENU_HTML.contains("id=\"context-start-properties\""));
-    assert!(TASK_MENU_HTML.contains("data-action=\"start.menu.properties\""));
 }

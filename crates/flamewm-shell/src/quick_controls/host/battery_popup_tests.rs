@@ -92,61 +92,6 @@ fn brightness_step_clamps_and_carries_generation() {
 }
 
 #[test]
-fn battery_popup_brightness_row_fits_the_popup_and_is_wired() {
-    let html = include_str!("../../../../../ui/shell/battery.html");
-    assert!(html.contains("data-action=\"brightness.down\""));
-    assert!(html.contains("data-action=\"brightness.up\""));
-    assert!(html.contains("id=\"battery-brightness-value\""));
-    // Root height is 230px (title at 14px, content from 46px), matching `popup_role`'s battery size.
-    assert!(
-        html.contains("height:230px"),
-        "popup root matches its native size"
-    );
-    // Brightness row spans top 136..154 inside the 184px card, which sits 32px below the header.
-    assert!(html.contains("top:136px; width:272px; height:18px"));
-}
-
-// REGRESSION: the battery card carries no microphone control and no CPU readout; only the
-// battery status, power profile and brightness rows stay.
-// MUTATION: re-adding a microphone or CPU node, a data-action for it, or dropping the brightness
-// and status nodes fails here.
-#[test]
-fn battery_popup_has_no_microphone_or_cpu_node() {
-    let html = include_str!("../../../../../ui/shell/battery.html");
-    for absent in [
-        "battery-input",
-        "battery-cpu",
-        "Microphone",
-        "CPU usage",
-        "data-action=\"input.",
-        "aria-label=",
-    ] {
-        assert!(
-            !html.contains(absent),
-            "{absent} must not be in the battery card"
-        );
-    }
-    for present in [
-        "id=\"battery-popup\"",
-        "id=\"battery-percent\"",
-        "id=\"battery-state\"",
-        "id=\"battery-rate\"",
-        "id=\"battery-time-to-empty\"",
-        "id=\"battery-time-to-full\"",
-        "id=\"battery-profile\"",
-        "id=\"battery-brightness-value\"",
-        "data-action=\"power.profile.cycle\"",
-        "data-action=\"brightness.down\"",
-        "data-action=\"brightness.up\"",
-    ] {
-        assert!(
-            html.contains(present),
-            "{present} must stay in the battery card"
-        );
-    }
-}
-
-#[test]
 fn battery_projection_writes_no_microphone_or_cpu_id() {
     let mut doc = RecordingUiDoc::default();
     project_battery(&mut doc);

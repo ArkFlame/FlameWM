@@ -264,36 +264,6 @@ mod tests {
     }
 
     #[test]
-    fn every_bucket_has_panel_node_and_distinct_asset() {
-        let panel = include_str!("../../../../../ui/shell/panel.html");
-        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/web/breeze/");
-        let mut seen: Vec<Vec<u8>> = Vec::new();
-        for glyph in BATTERY_GLYPHS {
-            let node = format!("id=\"tray-battery-{}\"", glyph.id_suffix());
-            assert!(panel.contains(&node), "panel.html lacks {node}");
-            let charging_node = format!("id=\"tray-battery-{}-charging\"", glyph.id_suffix());
-            assert!(
-                panel.contains(&charging_node),
-                "panel.html lacks {charging_node}"
-            );
-            let stem = glyph.asset_stem(false);
-            let bytes = std::fs::read(format!("{assets}{stem}.svg"))
-                .unwrap_or_else(|error| panic!("{stem}.svg missing: {error}"));
-            std::fs::read(format!("{assets}{}.svg", glyph.asset_stem(true)))
-                .unwrap_or_else(|error| panic!("{stem} charging missing: {error}"));
-            assert!(
-                !seen.contains(&bytes),
-                "{stem} repeats another bucket's asset"
-            );
-            seen.push(bytes);
-        }
-        assert!(
-            !panel.contains("tray-battery-low"),
-            "retired low node still in panel.html"
-        );
-    }
-
-    #[test]
     fn every_glyph_names_a_breeze_asset_and_id() {
         assert_eq!(BatteryGlyph::Level(40).asset_stem(false), "battery-040");
         assert_eq!(

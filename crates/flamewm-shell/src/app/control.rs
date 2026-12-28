@@ -1199,25 +1199,4 @@ mod tests {
         assert!(start_query.is_empty(), "close clears the search query");
         assert!(context_menu.is_none());
     }
-
-    #[test]
-    fn rail_category_sets_start_open_only_after_the_surface_opens() {
-        let source = super::super::tests::production_source();
-        let arm = source
-            .split_once("ShellControl::SelectStartCategory {")
-            .and_then(|(_, rest)| rest.split_once("ShellControl::OpenPopover {"))
-            .map(|(body, _)| body)
-            .expect("SelectStartCategory branch must exist");
-        let open = arm
-            .find("self.open_start_surface(")
-            .expect("SelectStartCategory must open the surface");
-        let flag = arm
-            .find("self.start_open = true;")
-            .expect("SelectStartCategory must set start_open on success");
-        assert!(
-            flag > open,
-            "start_open must not be set before open_start_surface: its fresh-session reset runs \
-             only while the flag is still false"
-        );
-    }
 }

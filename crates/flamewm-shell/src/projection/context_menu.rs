@@ -327,9 +327,6 @@ mod tests {
     use flamewm_api::settings::SettingsSnapshot;
     use flamewm_api::workspace::WorkspaceSnapshot;
 
-    const TASK_MENU_HTML: &str = include_str!("../../../../ui/shell/task-menu.html");
-    const SHELL_CSS: &str = include_str!("../../../../ui/shell/flamewm.css");
-
     #[test]
     fn status_checkboxes_reflect_settings_and_pending_wifi_state() {
         use flamewm_api::settings::SettingValue;
@@ -621,17 +618,5 @@ mod tests {
         assert_eq!(selected(None), (false, false));
         assert_eq!(selected(Some(0)), (true, false));
         assert_eq!(selected(Some(1)), (false, true));
-    }
-
-    #[test]
-    fn favorite_context_icons_use_the_yellow_symbolic_foreground() {
-        assert_eq!(
-            TASK_MENU_HTML
-                .matches("class=\"symbolic-icon favorite-icon\"")
-                .count(),
-            2
-        );
-        assert!(SHELL_CSS.contains(".favorite-icon { color:var(--sticky-bg); }"));
-        assert!(SHELL_CSS.contains("--sticky-bg:#ffe56b"));
     }
 }

@@ -398,12 +398,33 @@ impl PanelPlacementContext {
         display_generation: u64,
         panels_revision: u64,
     ) -> Self {
-        let device_scale_thousandths = native_device_scale_thousandths();
+        Self::new_with_scale(
+            output,
+            panel,
+            display_generation,
+            panels_revision,
+            native_device_scale_thousandths(),
+        )
+    }
+
+    /// Same as [`Self::new`] with the native device scale given explicitly. Output and panel
+    /// snapshot rects are both X device pixels, so both are converted to logical before the work
+    /// area and Start layout are derived; mixing them gave a work area of native width and logical
+    /// height, leaving a gap above a bottom bar at scales above 1.
+    #[must_use]
+    pub fn new_with_scale(
+        output: flamewm_api::display::OutputSnapshot,
+        panel: flamewm_api::panels::PanelSnapshot,
+        display_generation: u64,
+        panels_revision: u64,
+        device_scale_thousandths: u32,
+    ) -> Self {
         let layout_panel = panel_logical_rect_at(panel.geometry, device_scale_thousandths);
-        let work_area = work_area_for_panel(output.geometry, layout_panel, panel.edge);
+        let layout_output = panel_logical_rect_at(output.geometry, device_scale_thousandths);
+        let work_area = work_area_for_panel(layout_output, layout_panel, panel.edge);
         let start_layout = start_surface_layout(
             panel.output.clone(),
-            output.geometry,
+            layout_output,
             layout_panel,
             panel.edge,
             ShellMetrics::default(),
@@ -842,7 +863,10 @@ pub fn native_device_scale_thousandths() -> u32 {
     (flamewm_ui_x11::device_scale() * 1000.0).round() as u32
 }
 
-fn panel_logical_rect_at(
+/// Logical rect of an X device-px rect at an explicit device scale in thousandths. Output and
+/// panel snapshot rects are both device px, so a placement that mixes them must convert both.
+#[must_use]
+pub fn panel_logical_rect_at(
     rect: flamewm_api::Rect,
     device_scale_thousandths: u32,
 ) -> flamewm_api::Rect {

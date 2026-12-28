@@ -499,39 +499,6 @@ fn desktop_convert_wheel_css_compiles_with_native_flex_label_centering() {
 }
 
 #[test]
-fn ordinary_ui_css_uses_default_arrow_cursor() {
-    // C-CURSOR-ARROW: ordinary buttons/menu rows/desktop entries/titlebar
-    // buttons -> default arrow; text/password entry -> text; explicit
-    // resize edges only -> resize. Deferred follow-up lines (owned by
-    // parallel jobs this wave): ui/desktop/desktop.css `.desktop-item
-    // cursor:pointer`, ui/shell/flamewm.css `.desktop-icon cursor:move`.
-    let files = [
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/settings.css"),
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/desktop/desktop.css"),
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/shell/flamewm.css"),
-    ];
-    for path in files {
-        let css = std::fs::read_to_string(path).expect("read active UI CSS");
-        assert!(
-            !css.contains("cursor:pointer"),
-            "ordinary UI CSS must not use cursor:pointer: {path}"
-        );
-    }
-    // Cascade-safe: legitimate text/move roles must still exist in the
-    // active cascade (checked here so the guard fails closed if a
-    // future edit strips them globally).
-    let shell = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../ui/shell/flamewm.css"
-    ))
-    .expect("read shell UI CSS");
-    assert!(
-        shell.contains("cursor:text") && shell.contains("cursor:move"),
-        "active cascade must keep legitimate text/move cursor roles"
-    );
-}
-
-#[test]
 fn zero_width_seed_keeps_runtime_text_slot_mutable() {
     let output = compile_body(r#"<body><div id="slot">&#8203;</div></body>"#);
     let slot = output

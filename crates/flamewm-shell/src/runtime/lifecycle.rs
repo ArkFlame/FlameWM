@@ -30,6 +30,15 @@ impl ShellSurfaces {
         let primary_panel = create_panel_surface(runtime, &primary_placement)?;
         let output = primary_placement.output.clone();
         let panel_snapshot = primary_placement.panel.clone();
+        // Popup anchors are placed in logical pixels (`SurfaceConfig` is logical), so the native
+        // panel and output rects are converted first.
+        let (logical_panel, logical_output) = {
+            let mut logical_panel = panel_snapshot.clone();
+            logical_panel.geometry = panel_native_logical_rect(panel_snapshot.geometry);
+            let mut logical_output = output.clone();
+            logical_output.geometry = panel_native_logical_rect(output.geometry);
+            (logical_panel, logical_output)
+        };
         let start = create_surface(
             runtime,
             START_ARTIFACT,
@@ -63,7 +72,7 @@ impl ShellSurfaces {
             status_popup_config(
                 crate::quick_controls::host::MEDIA_POPUP_TITLE,
                 flamewm_shell_core::MEDIA_POPOVER_SIZE,
-                panel_anchor(&panel_snapshot, &output, metrics, 1),
+                panel_anchor(&logical_panel, &logical_output, metrics, 1),
             ),
         )?;
         let usage = create_surface(
@@ -72,7 +81,7 @@ impl ShellSurfaces {
             status_popup_config(
                 USAGE_POPUP_TITLE,
                 flamewm_shell_core::USAGE_POPOVER_SIZE,
-                panel_anchor(&panel_snapshot, &output, metrics, 1),
+                panel_anchor(&logical_panel, &logical_output, metrics, 1),
             ),
         )?;
         let launcher = create_surface(

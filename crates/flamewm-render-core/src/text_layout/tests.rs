@@ -1083,6 +1083,13 @@ fn check_stream_splits() {
 
 #[test]
 fn wrap_stream_equals_the_whole_layout_for_every_split() {
+    for character in stream_texts()
+        .iter()
+        .flat_map(|text| text.chars())
+        .filter(|c| !c.is_ascii())
+    {
+        crate::glyphs::tests::await_fallback_answer(character);
+    }
     let fake =
         |text: &str, _: Option<&str>, size: f32, _: u16| text.chars().count() as f32 * size * 0.5;
     with_measure(&fake, check_stream_splits);

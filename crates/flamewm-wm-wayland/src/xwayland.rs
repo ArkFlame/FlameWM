@@ -717,8 +717,9 @@ impl Props {
             AtomEnum::CARDINAL,
             &[thousandths],
         )?;
-        // Xlib and Xft clients read `Xft.dpi` and the `Xft.*` hinting keys from RESOURCE_MANAGER when they
-        // connect, so third-party apps get 96 x scale and the same hinting GTK gets from XSETTINGS. FlameWM's
+        // Xlib and Xft clients read `Xft.dpi`, the `Xft.*` hinting keys and `Xcursor.size` (cursor x scale,
+        // as Plasma writes it) from RESOURCE_MANAGER when they connect. libXcursor prefers XCURSOR_SIZE
+        // over Xcursor.size, so a child whose environment carries the nominal XCURSOR_SIZE keeps it. FlameWM's
         // own text is opened by pixel size, so it does not apply the DPI a second time (issue #501). At 1.0
         // a DPI FlameWM wrote is cleared; a user's own `xrdb` lines are left alone.
         let dpi = ((factor - 1.0).abs() > f64::EPSILON).then(|| (96.0 * factor).round() as u32);
@@ -1339,6 +1340,59 @@ mod x11_scale_tests {
         let native = Rectangle::new((0, 1025).into(), (1920, 55).into());
         let logical = x11_to_logical(native, at(1.25));
         assert_eq!(logical, Rectangle::new((0, 820).into(), (1536, 44).into()));
+    }
+
+    #[test]
+    fn second_output_at_100_percent_maps_into_the_125_percent_x_root() {
+        // eDP 1536x864 logical at x 0; HDMI 1360x768 logical at x 1536, X root at 125%.
+        // HDMI's native origin is 1920 (no gap), and its taskbar row is 44 logical px at y 724.
+        let hdmi = Rectangle::new((1536, 0).into(), (1360, 768).into());
+        assert_eq!(
+            logical_to_x11(hdmi, at(1.25)),
+            Rectangle::new((1920, 0).into(), (1700, 960).into()),
+        );
+        let bar = Rectangle::new((1536, 724).into(), (1360, 44).into());
+        let native = logical_to_x11(bar, at(1.25));
+        assert_eq!(
+            native,
+            Rectangle::new((1920, 905).into(), (1700, 55).into())
+        );
+        assert_eq!(x11_to_logical(native, at(1.25)), bar);
+    }
+
+    #[test]
+    fn native_round_trips_at_150_and_200_percent() {
+        // 1920x1080 at 150%: a 75 px native taskbar at y 1005 is 50 logical px at y 670.
+        let native = Rectangle::new((0, 1005).into(), (1920, 75).into());
+        assert_eq!(
+            x11_to_logical(native, at(1.5)),
+            Rectangle::new((0, 670).into(), (1280, 50).into()),
+        );
+        // 1920x1080 at 200%: the same bar is 110 native px at y 2010 and 55 logical at y 1005.
+        let bar = Rectangle::new((0, 1005).into(), (960, 55).into());
+        assert_eq!(
+            logical_to_x11(bar, at(2.0)),
+            Rectangle::new((0, 2010).into(), (1920, 110).into()),
+        );
+    }
+
+    #[test]
+    fn dock_band_is_drawn_at_the_output_to_client_scale_ratio() {
+        // Output and X root both at 125%: the band (X px) is already in device pixels.
+        assert_eq!(
+            crate::render::dock_band_physical([0, 1025, 1920, 55], 1.25 / 1.25),
+            [0, 1025, 1920, 55],
+        );
+        // The 100% HDMI under a 125% root draws each X px at 0.8 device px.
+        assert_eq!(
+            crate::render::dock_band_physical([0, 1025, 1920, 55], 1.0 / 1.25),
+            [0, 820, 1536, 44],
+        );
+        // A 100% output under a 200% root (the largest scale of a mixed set) halves the band.
+        assert_eq!(
+            crate::render::dock_band_physical([0, 2010, 3840, 110], 1.0 / 2.0),
+            [0, 1005, 1920, 55],
+        );
     }
 
     #[test]
@@ -2222,7 +2276,7 @@ impl State {
             }
         }
         // The XSETTINGS table and the matching `Xft.*` lines follow the settings and the device scale.
-        let xft = crate::xwayland_xsettings::xft_lines(self.xsettings.input());
+        let xft = crate::xwayland_xsettings::resource_lines(self.xsettings.input(), scale.get());
         if let Some(props) = self.props.as_ref()
             && let Err(error) = props.publish_device_scale(scale, &xft)
         {

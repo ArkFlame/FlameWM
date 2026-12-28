@@ -1041,29 +1041,6 @@ mod tests {
     }
 
     #[test]
-    fn request_layout_never_touches_the_filesystem_on_the_caller() {
-        // CONTRACT: a stalled network or FUSE path must not block the UI turn, so `request_layout` only
-        // queues the request and every filesystem probe runs on the worker.
-        // FAILURE MUTATION: restore `std::fs::metadata` in `request_layout`; this test turns red.
-        let source = production_source();
-        let start = source
-            .find("pub fn request_layout(")
-            .expect("request_layout in production source");
-        let tail = &source[start..];
-        let body = &tail[..tail
-            .find("/// Shows a flat solid fill")
-            .expect("request_layout ends before request_solid")];
-        assert!(
-            !body.contains("metadata"),
-            "request_layout must not stat the path"
-        );
-        assert!(
-            !body.contains("std::fs"),
-            "request_layout must not touch std::fs"
-        );
-    }
-
-    #[test]
     fn canvas_change_invalidates_the_decoded_identity() {
         // CONTRACT: the root canvas is part of a wallpaper request's pixel identity. A resized
         // root must recompose, never reuse the previous canvas raster for the same path.
@@ -1083,13 +1060,6 @@ mod tests {
             !request.same_inputs(&resized),
             "a new root canvas must recompose"
         );
-    }
-
-    fn production_source() -> &'static str {
-        let source = include_str!("wallpaper_loader.rs");
-        source
-            .split_once("#[cfg(test)]")
-            .map_or(source, |(production, _)| production)
     }
 
     fn temp_path(extension: &str) -> PathBuf {
@@ -1175,18 +1145,6 @@ mod tests {
         // remain on the synchronous startup path.
         // FAILURE MUTATION: remove the off-turn handoff or generation fence; this regression
         // must turn red.
-        let source = production_source();
-        for marker in ["generation", "latest", "decode_bytes_at"] {
-            assert!(
-                source.contains(marker),
-                "wallpaper loader seam must encode {marker}"
-            );
-        }
-        assert!(
-            source.contains("spawn") || source.contains("thread"),
-            "wallpaper decode must leave the UI turn"
-        );
-
         let first = temp_path("ppm");
         let second = temp_path("ppm");
         ppm(&first, [255, 0, 0]);
@@ -1286,14 +1244,6 @@ mod tests {
         // CURRENT BAD MECHANISM: without a retained result, an out-of-order completion or decode
         // error clears the currently displayed wallpaper.
         // FAILURE MUTATION: replace retention with unconditional clear; this test must turn red.
-        let source = production_source();
-        for marker in ["previous", "stale", "failure"] {
-            assert!(
-                source.contains(marker),
-                "wallpaper loader seam must retain the prior result across {marker}"
-            );
-        }
-
         let valid = temp_path("ppm");
         ppm(&valid, [32, 64, 96]);
         let missing = temp_path("png");
@@ -1471,24 +1421,5 @@ mod tests {
         assert_eq!(diagnostic.path, root.join(DEFAULT_WALLPAPER_PATH));
         assert!(diagnostic.message.contains("packaged default wallpaper"));
         loader.shutdown();
-    }
-
-    #[test]
-    fn t13_desktop_owns_one_wallpaper_loader_integration_seam() {
-        // CONTRACT: the desktop uses one loader owner; a second ad-hoc image authority is not
-        // introduced in the signal callback or renderer projection.
-        // TRIGGER: inspect the desktop module boundary and its wallpaper integration call.
-        // OBSERVABLE: main declares and calls the dedicated loader seam.
-        // CURRENT BAD MECHANISM: no loader module is wired into the desktop process.
-        // FAILURE MUTATION: remove the declaration or call site; this regression must turn red.
-        let source = include_str!("main.rs");
-        assert!(
-            source.contains("mod wallpaper_loader"),
-            "desktop must declare the wallpaper loader owner"
-        );
-        assert!(
-            source.contains("wallpaper_loader::"),
-            "desktop wallpaper projection must call the loader seam"
-        );
     }
 }

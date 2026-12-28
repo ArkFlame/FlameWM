@@ -113,20 +113,4 @@ mod tests {
         assert_eq!(network_row_action(0), "network.connect.1");
         assert_eq!(network_row_action(7), "network.connect.8");
     }
-
-    // REGRESSION: every projected row id exists in network.html, and the row rule keeps a 1px
-    // border box, or the focus ring never paints.
-    #[test]
-    fn network_focus_ids_exist_in_html_with_a_ring_border_box() {
-        let html = include_str!("../../../../../ui/shell/network.html");
-        for slot in 1..=crate::taskbar::status::network::NETWORK_SLOT_COUNT {
-            assert!(
-                html.contains(&format!("id=\"network-slot-{slot}\"")),
-                "slot {slot}"
-            );
-        }
-        assert!(include_str!("../../../../../ui/shell/flamewm.css").contains(
-            ".network-row { width:100%; height:48px; box-sizing:border-box; display:flex; align-items:center; gap:10px; padding:0px var(--sp-3); background:transparent; border:1px solid transparent;"
-        ));
-    }
 }

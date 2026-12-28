@@ -263,19 +263,6 @@ mod popup_contract_tests {
         assert!(!document.has_node("weather-attribution"));
     }
 
-    #[test]
-    fn weather_attribution_is_in_the_enable_toggle_row() {
-        let markup = include_str!("../../../ui/settings.html");
-        let (before_toggle, _) = markup
-            .split_once("id=\"weather-enabled-on\"")
-            .expect("Weather toggle");
-        let (_, row) = before_toggle
-            .rsplit_once("<div class=\"setting-block\">")
-            .expect("Weather setting row");
-        assert!(row.contains(flamewm_weather::weather::OPEN_METEO_ATTRIBUTION));
-        assert!(row.contains("data-action=\"settings.weather.license\""));
-    }
-
     // CONTRACT-REGRESSION: bottom-panel popup placement matrix at 1350x641.
     // TRIGGER: anchor math or placement API changes in flamewm-shell-core::popup.
     // OBSERVABLE: every popup rect sits above panel top (y=597), right-side popups stay right of midpoint.

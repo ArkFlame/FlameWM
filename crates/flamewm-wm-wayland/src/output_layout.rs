@@ -477,6 +477,64 @@ pub(crate) fn strut_to_output_edges(strut: [i32; 4], layout: Rect, output: Rect)
 }
 
 #[cfg(test)]
+mod mixed_scale_pointer_tests {
+    use super::*;
+
+    /// eDP-1 1920x1080 at 125% (logical 1536x864) beside HDMI-1 1360x768 at 100%, its top at `hdmi_y`.
+    fn row(hdmi_y: i32) -> [Rect; 2] {
+        [
+            Rect::new(0, 0, 1536, 864),
+            Rect::new(1536, hdmi_y, 1360, 768),
+        ]
+    }
+
+    #[test]
+    fn seam_belongs_to_the_second_output_and_the_last_column_to_the_first() {
+        let outputs = row(0);
+        assert_eq!(output_at(&outputs, 1535.99, 500.0), Some(0));
+        assert_eq!(output_at(&outputs, 1536.0, 500.0), Some(1));
+        assert_eq!(relative_to_output(&outputs, 1536.0, 500.0), (0.0, 500.0));
+        // Far corner of HDMI is its last pixel; one step past either edge is on no output.
+        assert_eq!(output_at(&outputs, 2895.0, 767.0), Some(1));
+        assert_eq!(output_at(&outputs, 2896.0, 767.0), None);
+        assert_eq!(output_at(&outputs, 2895.0, 768.0), None);
+    }
+
+    #[test]
+    fn a_pointer_in_the_gap_below_the_shorter_panel_snaps_to_the_nearest_pixel() {
+        // HDMI starts at y 96, so (1600, 50) is on no output: the nearest pixel is HDMI's top edge.
+        let outputs = row(96);
+        assert_eq!(output_at(&outputs, 1600.0, 50.0), None);
+        assert_eq!(
+            clamp_point_to_layout(1600.0, 50.0, &outputs),
+            (1600.0, 96.0)
+        );
+        // Below eDP (bottom 864, HDMI still spans to 864): the clamp lands on the last visible row.
+        assert_eq!(
+            clamp_point_to_layout(100.0, 900.0, &outputs),
+            (100.0, 863.0)
+        );
+        assert_eq!(
+            clamp_point_to_layout(2000.0, 900.0, &outputs),
+            (2000.0, 863.0)
+        );
+        // Straight below the seam: HDMI's bottom row (distance 37) beats eDP's corner (distance sqrt(1370)).
+        assert_eq!(
+            clamp_point_to_layout(1536.0, 900.0, &outputs),
+            (1536.0, 863.0)
+        );
+    }
+
+    #[test]
+    fn a_point_inside_the_layout_is_never_moved() {
+        let outputs = row(96);
+        for (x, y) in [(0.0, 0.0), (1535.5, 863.9), (1536.0, 96.0), (2895.9, 863.9)] {
+            assert_eq!(clamp_point_to_layout(x, y, &outputs), (x, y));
+        }
+    }
+}
+
+#[cfg(test)]
 mod strut_owner_tests {
     use super::*;
     use crate::state::reserve_struts;

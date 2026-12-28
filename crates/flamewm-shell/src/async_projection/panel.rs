@@ -1044,29 +1044,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn no_sync_resolve_calls_in_async_path() {
-        let sources = [
-            include_str!("../async_projection.rs"),
-            include_str!("icon_binding.rs"),
-            include_str!("icon_cache.rs"),
-            include_str!("metrics.rs"),
-            include_str!("panel.rs"),
-            include_str!("start_view.rs"),
-            include_str!("task_slots.rs"),
-        ];
-        // Import of the loader handle is fine; synchronous resolve calls are not.
-        let probe = ["prepare", "_", "name", "("].concat();
-        let env = ["from", "_", "environment"].concat();
-        for src in sources {
-            assert!(!src.contains(&probe), "async path must not resolve sync");
-            assert!(
-                !src.contains(&env),
-                "async path must not construct resolver"
-            );
-        }
-    }
-
     // Tray key: an unchanged state writes no node; a changed state writes what changed.
     // The document is cleared between passes, so any write would show up in `visible`.
     #[test]

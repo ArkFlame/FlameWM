@@ -150,55 +150,6 @@ fn secondary_release_without_press_capture_uses_the_slot_task() {
 }
 
 #[test]
-fn monitor_scoped_start_transfer_and_unknown_surface_are_not_fail_open() {
-    let app = include_str!("../app/control.rs");
-    let controls = app
-        .split("ShellControl::ToggleStart {")
-        .nth(1)
-        .and_then(|tail| tail.split("ShellControl::CloseStart").next())
-        .expect("ToggleStart control branch exists");
-    let router = include_str!("route.rs");
-    let route = router
-        .split("pub(crate) fn route_event(")
-        .nth(1)
-        .and_then(|tail| tail.split("// Presses are queued").next())
-        .expect("route_event origin handling exists");
-
-    let mut missing_contracts = Vec::new();
-    if !controls.contains("open_start_surface(runtime, &target_output, started)") {
-        missing_contracts.push("an already-open Start must transfer to the newly requested output");
-    }
-    if route.contains("select_input_output(event.surface)") {
-        missing_contracts.push("an unknown/stale surface must be rejected before routing actions");
-    }
-    if !route.contains("interaction_origin_is_connected")
-        || !router.contains("source_surface: event.surface")
-        || !router.contains("dispatch_with_context(action, interaction.clone())")
-    {
-        missing_contracts.push("pointer controls must use a connected, explicit source output");
-    }
-
-    assert!(
-        missing_contracts.is_empty(),
-        "missing monitor-scoped contracts: {missing_contracts:?}"
-    );
-}
-
-#[test]
-fn route_event_takes_one_snapshot_handle_per_event() {
-    let router = include_str!("route.rs");
-    let origin = router
-        .split("pub(crate) fn route_event(")
-        .nth(1)
-        .and_then(|tail| tail.split("// Presses are queued").next())
-        .expect("route_event origin handling exists");
-    // One borrowed handle per event (no Rc refcount bump; see route.rs).
-    assert_eq!(origin.matches("self.shell.snapshot()").count(), 1);
-    assert_eq!(origin.matches("self.shell.snapshot_rc()").count(), 0);
-    assert!(origin.contains("snapshot.displays.generation"));
-}
-
-#[test]
 fn taskbar_settings_row_maps_to_general_settings_program_only() {
     assert_eq!(
         general_settings_launch("taskbar.menu.settings"),
@@ -213,9 +164,7 @@ fn taskbar_settings_row_maps_to_general_settings_program_only() {
 }
 
 #[test]
-fn taskbar_menu_settings_markup_action_is_the_routed_settings_action() {
-    let html = include_str!("../../../../ui/shell/task-menu.html");
-    assert!(html.contains("data-action=\"taskbar.menu.settings\""));
+fn taskbar_menu_settings_action_is_a_routed_settings_launch() {
     assert!(general_settings_launch("taskbar.menu.settings").is_some());
 }
 

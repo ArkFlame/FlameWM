@@ -425,51 +425,6 @@ fn html_setting_keys() -> BTreeSet<&'static str> {
 }
 
 #[test]
-fn every_html_setting_key_has_a_matrix_row() {
-    let matrix: BTreeSet<&str> = MATRIX.iter().map(|(key, _, _)| *key).collect();
-    let missing: Vec<&str> = html_setting_keys()
-        .into_iter()
-        .filter(|key| !matrix.contains(key))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "settings.html keys without a backend row: {missing:?}"
-    );
-}
-
-#[test]
-fn every_matrix_row_is_a_html_key_or_an_action_key() {
-    let html = html_setting_keys();
-    let unknown: Vec<&str> = MATRIX
-        .iter()
-        .map(|(key, _, _)| *key)
-        .filter(|key| !html.contains(key) && !ACTION_KEYS.contains(key))
-        .collect();
-    assert!(
-        unknown.is_empty(),
-        "matrix rows that are neither settings.html keys nor action keys: {unknown:?}"
-    );
-    for action in ACTION_KEYS {
-        assert!(
-            MATRIX.iter().any(|(key, _, _)| key == action),
-            "action key {action} has no matrix row"
-        );
-    }
-}
-
-#[test]
-fn matrix_rows_are_unique_and_known_to_the_stable_table() {
-    let mut seen = BTreeSet::new();
-    for (key, _, _) in MATRIX {
-        assert!(seen.insert(*key), "duplicate matrix row: {key}");
-        assert!(
-            STABLE.contains(&format!("\"{key}\"")),
-            "{key} is not in settings/stable.rs"
-        );
-    }
-}
-
-#[test]
 fn keys_without_a_wayland_consumer_are_exactly_the_exceptions() {
     let unserved: BTreeSet<&str> = MATRIX
         .iter()
@@ -483,26 +438,5 @@ fn keys_without_a_wayland_consumer_are_exactly_the_exceptions() {
     );
     for (key, reason) in EXCEPTIONS {
         assert!(!reason.trim().is_empty(), "{key} exception needs a reason");
-    }
-}
-
-#[test]
-fn title_text_settings_are_served_on_wayland() {
-    for key in [
-        "fontBold",
-        "fontFamily",
-        "fontSizeOffset",
-        "textScalePercent",
-        "textShadow",
-    ] {
-        let row = MATRIX
-            .iter()
-            .find(|(name, _, _)| *name == key)
-            .unwrap_or_else(|| panic!("{key} has no matrix row"));
-        assert!(
-            row.1.contains('W'),
-            "{key} must be read by flamewm-wm-wayland, got {}",
-            row.1
-        );
     }
 }

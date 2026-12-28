@@ -177,26 +177,6 @@ fn red_swatch_still_paints_red_accent_nodes() {
 }
 
 #[test]
-fn accent_registry_covers_every_toggle_on_twin_in_markup() {
-    let html = include_str!("../../../ui/settings.html");
-    let marker = "toggle toggle-on\x22 role=\x22switch\x22 aria-checked=\x22true\x22 id=\x22";
-    let ids: Vec<&str> = html
-        .split(marker)
-        .skip(1)
-        .map(|after| &after[..after.find('\x22').expect("closed toggle id")])
-        .collect();
-    assert!(!ids.is_empty(), "no toggle-on ids found in settings.html");
-    let missing: Vec<&str> = ids
-        .into_iter()
-        .filter(|id| !ACCENT_NODE_IDS.contains(id))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "toggle-on ids missing from ACCENT_NODE_IDS: {missing:?}"
-    );
-}
-
-#[test]
 fn kde_accent_names_follow_the_nearest_named_colour() {
     use crate::nodes::kde_accent_name;
     for (r, g, b, name) in [

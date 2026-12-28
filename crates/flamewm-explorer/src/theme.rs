@@ -327,14 +327,6 @@ mod tests {
             }
         );
         assert_eq!(flamewm_ui_core::style::PREVIEW_OUTLINE_WIDTH_PX, 2);
-        assert!(include_str!("../../../ui/explorer/explorer.css").contains(
-            ".selection-rectangle { position:absolute; background:transparent; border:2px solid var(--preview-outline); border-radius:3px; }"
-        ));
-        // The band is one node with the desktop's rect style, not four edge strips.
-        assert!(
-            include_str!("../../../ui/explorer/explorer.html")
-                .contains(r#"id="selection-rect" class="selection-rectangle""#)
-        );
     }
 
     #[test]

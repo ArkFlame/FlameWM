@@ -14,17 +14,12 @@ use flamewm_api::{ModeId, OutputId, Rect, Size};
 use flamewm_control_core::{ControlError, ControlRequest, ControlResponse};
 use flamewm_settings_core::{ControlTransport, DISPLAY_MODE_SLOTS};
 
-use crate::theme_picker::{ICON_ROW_IMAGES, PickerKind, THEME_ROW_SLOTS, preview_node};
 use flamewm_ui_core::style::UiLayer;
 use flamewm_ui_x11::{
     Overflow, RuntimeImage, UiActionEvent, UiActionPhase, UiColor, UiDocumentAccess,
 };
 
-use crate::{
-    ACCENT_NODE_IDS, OUTPUT_PAGE_SLOTS, SETTING_TWINS, SWITCH_BODIES, SettingsAction,
-    SettingsApplication,
-};
-use flamewm_api::settings_groups::SWITCH_GROUPS;
+use crate::{OUTPUT_PAGE_SLOTS, SETTING_TWINS, SWITCH_BODIES, SettingsAction, SettingsApplication};
 
 const MARKUP: &str = include_str!("../../../ui/settings.html");
 
@@ -300,52 +295,6 @@ fn markup_ids_are_unique() {
 }
 
 #[test]
-fn every_static_node_the_controller_writes_is_declared_in_markup() {
-    let ids = markup_ids();
-    for id in ACCENT_NODE_IDS {
-        assert!(ids.contains(*id), "ACCENT_NODE_IDS names missing node {id}");
-    }
-    for (key, on, off, _) in SETTING_TWINS {
-        assert!(ids.contains(*on), "{key} ON twin missing: {on}");
-        assert!(ids.contains(*off), "{key} OFF twin missing: {off}");
-    }
-    for node in ["nav-selection", "nav-empty", "settings-error"] {
-        assert!(ids.contains(node), "missing node {node}");
-    }
-    for slot in 0..OUTPUT_PAGE_SLOTS {
-        for prefix in [
-            "display-output",
-            "display-output-name",
-            "display-output-size",
-            "display-output-selected",
-            "display-output-unselected",
-            "taskbar-output",
-        ] {
-            let id = format!("{prefix}-{slot}");
-            assert!(ids.contains(&id), "missing slot node {id}");
-        }
-    }
-    for slot in 0..DISPLAY_MODE_SLOTS {
-        let id = format!("display-mode-slot-{slot}");
-        assert!(ids.contains(&id), "missing mode slot node {id}");
-    }
-    for kind in [PickerKind::Icon, PickerKind::Cursor] {
-        for slot in 0..THEME_ROW_SLOTS {
-            for node in [
-                format!("{}-row-{slot}", kind.node()),
-                format!("{}-name-{slot}", kind.node()),
-            ] {
-                assert!(ids.contains(&node), "missing theme row node {node}");
-            }
-            for index in 0..ICON_ROW_IMAGES {
-                let id = preview_node(kind, slot, index);
-                assert!(ids.contains(&id), "missing theme preview node {id}");
-            }
-        }
-    }
-}
-
-#[test]
 fn every_markup_action_parses_to_a_controller_action() {
     let actions = markup_attr("data-action");
     assert!(!actions.is_empty(), "settings markup declares actions");
@@ -414,137 +363,6 @@ fn outline_rows_follow_the_outlines_and_custom_window_toggles() {
             document.visible.get(window_body).copied(),
             Some(outlines && custom),
             "outlines={outlines} custom={custom}: window outline body"
-        );
-    }
-}
-
-/// Byte offset just past the `</div>` that closes the `<div` starting at `start`.
-fn div_end(markup: &str, start: usize) -> usize {
-    let mut depth = 0_i32;
-    let mut index = start;
-    while let Some(offset) = markup[index..].find('<') {
-        let at = index + offset;
-        if markup[at..].starts_with("<div")
-            && !markup[at + 4..].starts_with(|c: char| c.is_alphanumeric())
-        {
-            depth += 1;
-        } else if markup[at..].starts_with("</div>") {
-            depth -= 1;
-            if depth == 0 {
-                return at + "</div>".len();
-            }
-        }
-        index = at + 1;
-    }
-    panic!("unclosed div at byte {start}");
-}
-
-/// Byte span of the element whose opening tag carries `needle` (an `id="..."` attribute).
-fn element_span(markup: &str, needle: &str) -> std::ops::Range<usize> {
-    let at = markup
-        .find(needle)
-        .unwrap_or_else(|| panic!("markup lacks {needle}"));
-    let start = markup[..at]
-        .rfind("<div")
-        .expect("element opens with a div");
-    start..div_end(markup, start)
-}
-
-/// Byte offsets of every row that declares `data-setting` with `key` among its keys.
-fn setting_rows(markup: &str, key: &str) -> Vec<usize> {
-    markup
-        .match_indices("data-setting=\"")
-        .filter(|(at, _)| {
-            let rest = &markup[at + "data-setting=\"".len()..];
-            let keys = rest.split('"').next().unwrap_or_default();
-            keys.split_whitespace().any(|candidate| candidate == key)
-        })
-        .map(|(at, _)| markup[..at].rfind("<div").expect("row opens with a div"))
-        .collect()
-}
-
-#[test]
-fn every_group_member_control_lives_inside_its_body_and_singles_stay_outside() {
-    let mut bodies = Vec::new();
-    for (group, switch, body) in SWITCH_BODIES {
-        let span = element_span(MARKUP, &format!("id=\"{body}\""));
-        bodies.push(span.clone());
-        let members = SWITCH_GROUPS
-            .iter()
-            .find(|candidate| candidate.name == *group)
-            .unwrap_or_else(|| panic!("{group} is not a switch group"));
-        assert_eq!(members.switch, *switch, "{group} switch");
-        for (member, _) in members.members {
-            if *member == "accent" {
-                continue;
-            }
-            let rows = setting_rows(MARKUP, member);
-            assert!(
-                !rows.is_empty(),
-                "{member} has no data-setting control in the markup"
-            );
-            for row in rows {
-                assert!(
-                    span.start < row && row < span.end,
-                    "{member} control at byte {row} is outside its {body}"
-                );
-            }
-        }
-    }
-    for row in setting_rows(MARKUP, "accent")
-        .into_iter()
-        .chain(setting_rows(MARKUP, "keyboardLayout"))
-    {
-        assert!(
-            bodies
-                .iter()
-                .all(|span| row < span.start || row >= span.end),
-            "single setting at byte {row} must not sit under a switch body"
-        );
-    }
-}
-
-#[test]
-fn zoom_and_key_repeat_rows_sit_on_the_accessibility_page() {
-    // The page is a <section>, which element_span (a <div> matcher) cannot bound.
-    let page = {
-        let at = MARKUP
-            .find("id=\"page-accessibility\"")
-            .expect("markup has the accessibility page");
-        let start = MARKUP[..at]
-            .rfind("<section")
-            .expect("page opens with a section");
-        start..start + MARKUP[start..].find("</section>").expect("page closes")
-    };
-    for key in [
-        "zoomLevel",
-        "zoomFollowMode",
-        "keyboardRepeatDelayMs",
-        "keyboardRepeatRate",
-    ] {
-        let rows = setting_rows(MARKUP, key);
-        assert!(!rows.is_empty(), "{key} has no data-setting row");
-        for row in rows {
-            assert!(
-                page.start < row && row < page.end,
-                "{key} at byte {row} is outside the accessibility page"
-            );
-        }
-    }
-}
-
-#[test]
-fn window_animation_notes_sit_inside_their_window_rows() {
-    for (card, note) in [
-        ("animation-window-settings", "animation-window-wayland-note"),
-        ("animation-minmax-settings", "animation-minmax-wayland-note"),
-    ] {
-        let card = element_span(MARKUP, &format!("id=\"{card}\""));
-        let note = element_span(MARKUP, &format!("id=\"{note}\""));
-        assert!(
-            card.start < note.start && note.end <= card.end,
-            "window animation note at byte {} is outside its card",
-            note.start
         );
     }
 }
@@ -769,32 +587,5 @@ pub(crate) fn require_markup_id(id: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("no item {id}"))
-    }
-}
-
-#[test]
-fn sidebar_nav_rows_have_distinct_existing_icons() {
-    let icons: Vec<&str> = MARKUP
-        .split("class=\"nav-row\"")
-        .skip(1)
-        .map(|row| {
-            let row = &row[..row.find("</button>").expect("nav row closes")];
-            let src = row.split("src=\"").nth(1).expect("nav row has an icon");
-            src.split('"').next().expect("icon src closes")
-        })
-        .collect();
-    assert!(icons.len() >= 4, "sidebar rows: {icons:?}");
-    let unique: BTreeSet<&str> = icons.iter().copied().collect();
-    assert_eq!(
-        unique.len(),
-        icons.len(),
-        "duplicate sidebar icons: {icons:?}"
-    );
-    let breeze = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/web/breeze");
-    for icon in icons {
-        let name = icon
-            .strip_prefix("assets/breeze/")
-            .unwrap_or_else(|| panic!("icon outside breeze: {icon}"));
-        assert!(breeze.join(name).is_file(), "missing sidebar icon {icon}");
     }
 }

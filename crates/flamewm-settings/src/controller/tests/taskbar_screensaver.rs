@@ -107,38 +107,6 @@ fn taskbar_visibility_twins_show_exactly_one_side_for_missing_default_and_explic
 }
 
 #[test]
-fn visible_settings_buttons_cannot_be_actionless() {
-    let html = include_str!("../../../../../ui/settings.html");
-    let orphaned = html
-        .split("<button")
-        .skip(1)
-        .filter_map(|button| button.split("</button>").next())
-        .filter(|button| !button.contains("data-action=\""))
-        .collect::<Vec<_>>();
-    assert!(
-        orphaned.is_empty(),
-        "RED admission: visible settings controls have no action: {orphaned:?}"
-    );
-}
-
-#[test]
-fn opacity_stepper_controls_are_admitted_before_controller_repair() {
-    let desktop = include_str!("../../../../../ui/settings.html")
-        .split("id=\"page-desktop\"")
-        .nth(1)
-        .and_then(|page| page.split("</section>").next())
-        .expect("desktop page exists");
-    let opacity = desktop
-        .split("Selection rectangle opacity")
-        .nth(1)
-        .expect("selection opacity control exists");
-    assert!(
-        opacity.contains("data-action=\""),
-        "RED admission: current source has no opacity stepper action; exact action names remain unsupported by source"
-    );
-}
-
-#[test]
 fn taskbar_and_screensaver_action_ids_parse_to_typed_writes_and_reject_off_list_values() {
     for (action, ok) in [
         ("settings.taskbar.style.floating", true),

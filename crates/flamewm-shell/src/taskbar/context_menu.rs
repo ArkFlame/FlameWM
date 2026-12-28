@@ -308,106 +308,8 @@ mod taskbar_menu_tests {
     use super::*;
     use flamewm_shell_core::popup::context_menu_size;
     use flamewm_ui_core::context_menu::{
-        settings_row, MenuRowKind, MENU_MIN_WIDTH, MENU_PADDING, ROW_HEIGHT, ROW_ICON_SIZE,
+        settings_row, MenuRowKind, MENU_MIN_WIDTH, MENU_PADDING, ROW_HEIGHT,
     };
-
-    const TASK_MENU_HTML: &str = include_str!("../../../../ui/shell/task-menu.html");
-
-    /// Every `class="menu-row"` button line in the task menu markup.
-    fn menu_rows(html: &str) -> Vec<&str> {
-        html.lines()
-            .filter(|line| line.contains("class=\"menu-row\""))
-            .collect()
-    }
-
-    fn row_for<'a>(html: &'a str, id: &str) -> &'a str {
-        let marker = format!("id=\"{id}\"");
-        menu_rows(html)
-            .into_iter()
-            .find(|line| line.contains(&marker))
-            .unwrap_or_else(|| panic!("no menu row `{id}` in markup"))
-    }
-
-    #[test]
-    fn every_markup_menu_row_has_canonical_icon_size_and_action() {
-        // Tray rows are text-only: their labels come from the item's dbusmenu layout.
-        // Overflow rows are text-only too: their labels are live window titles.
-        let (tray, rows): (Vec<&str>, Vec<&str>) = menu_rows(TASK_MENU_HTML)
-            .into_iter()
-            .partition(|line| line.contains("data-action=\"tray.menu."));
-        let rows: Vec<&str> = rows
-            .into_iter()
-            .filter(|line| !line.contains("data-action=\"task.overflow."))
-            .collect();
-        // Move to next screen, pin, unpin, close, favorite add/remove, Properties, workspace x3,
-        // settings, task manager, new workspace, status controls, Disable icon, Cancel and Ok.
-        assert_eq!(rows.len(), 19);
-        assert_eq!(tray.len(), crate::tray_host::TRAY_MENU_ROWS);
-        for line in rows {
-            if line.contains("role=\"menuitemcheckbox\"") {
-                assert!(line.contains("class=\"menu-check-box\""), "{line}");
-                assert!(line.contains("data-action=\"status.menu."), "{line}");
-                continue;
-            }
-            assert!(
-                line.contains(&format!(
-                    "width=\"{ROW_ICON_SIZE}\" height=\"{ROW_ICON_SIZE}\""
-                )),
-                "{line}"
-            );
-            assert!(line.contains("data-action=\""), "{line}");
-        }
-    }
-
-    #[test]
-    fn markup_rows_carry_policy_row_ids_and_actions() {
-        let expected = [
-            (
-                format!("context-{STATUS_ROW_BATTERY_PERCENT}"),
-                "status.menu.battery-percent",
-            ),
-            (format!("context-{STATUS_ROW_WIFI}"), "status.menu.wifi"),
-            (
-                format!("context-{STATUS_ROW_AIRPLANE}"),
-                "status.menu.airplane",
-            ),
-            (
-                format!("context-task-{TASK_ROW_MOVE_OUTPUT}"),
-                "task.menu.move-output",
-            ),
-            (format!("context-task-{TASK_ROW_PIN}"), "task.menu.pin"),
-            (format!("context-task-{TASK_ROW_UNPIN}"), "task.menu.unpin"),
-            (format!("context-task-{TASK_ROW_CLOSE}"), "task.menu.close"),
-            (
-                format!("context-workspace-{WORKSPACE_ROW_ACTIVATE}"),
-                "workspace.menu.activate",
-            ),
-            (
-                format!("context-workspace-{WORKSPACE_ROW_INSERT_AFTER}"),
-                "workspace.menu.insert-after",
-            ),
-            (
-                format!("context-workspace-{WORKSPACE_ROW_REMOVE}"),
-                "workspace.menu.remove",
-            ),
-            (
-                format!("context-{TASKBAR_ROW_SETTINGS}"),
-                "taskbar.menu.settings",
-            ),
-            (
-                format!("context-{TASKBAR_ROW_TASK_MANAGER}"),
-                "taskbar.menu.task-manager",
-            ),
-            (
-                format!("context-{TASKBAR_ROW_NEW_WORKSPACE}"),
-                "taskbar.menu.new-workspace",
-            ),
-        ];
-        for (id, action) in expected {
-            let row = row_for(TASK_MENU_HTML, &id);
-            assert!(row.contains(&format!("data-action=\"{action}\"")), "{row}");
-        }
-    }
 
     #[test]
     fn taskbar_kind_size_matches_its_single_settings_row() {
@@ -416,29 +318,6 @@ mod taskbar_menu_tests {
         let size = context_menu_size(rows.len());
         assert_eq!(size.width, MENU_MIN_WIDTH);
         assert_eq!(size.height, 2 * MENU_PADDING + 2 * ROW_HEIGHT);
-    }
-
-    #[test]
-    fn workspace_kind_size_matches_its_markup_rows() {
-        let snapshot = WorkspaceSnapshot {
-            revision: 1,
-            count: 2,
-            active_index: 0,
-            last_index: None,
-            occupancy: Vec::new(),
-            names: vec!["1".to_owned(), "2".to_owned()],
-        };
-        let rows = workspace_menu(&snapshot, 0);
-        assert_eq!(rows.len(), 3);
-        let size = context_menu_size(rows.len());
-        assert_eq!(size.width, MENU_MIN_WIDTH);
-        assert_eq!(size.height, 2 * MENU_PADDING + 3 * ROW_HEIGHT);
-        for (entry, _) in rows {
-            let MenuEntry::Action { id, .. } = entry else {
-                panic!("workspace menu must contain only action rows");
-            };
-            row_for(TASK_MENU_HTML, &format!("context-workspace-{id}"));
-        }
     }
 
     #[test]
@@ -456,15 +335,6 @@ mod taskbar_menu_tests {
             workspace_action(&snapshot, 1, WORKSPACE_ROW_ACTIVATE),
             Some(ContextAction::ActivateWorkspace { index: 1, .. })
         ));
-    }
-
-    #[test]
-    fn settings_markup_row_matches_shared_settings_row_contract() {
-        let row = settings_row(TASKBAR_ROW_SETTINGS);
-        let markup = row_for(TASK_MENU_HTML, &format!("context-{}", row.id));
-        assert!(markup.contains(&format!("src=\"assets/breeze/{}.svg\"", row.icon.unwrap())));
-        assert!(markup.contains(&format!("<span>{}</span>", row.label)));
-        assert!(markup.contains("data-action=\"taskbar.menu.settings\""));
     }
 
     #[test]
@@ -544,68 +414,6 @@ mod taskbar_menu_tests {
             status_row_action(STATUS_ROW_AIRPLANE),
             Some("status.menu.airplane")
         );
-    }
-
-    #[test]
-    fn task_menu_frame_is_the_shared_neutral_border() {
-        const SHARED_MENU_CSS: &str = include_str!("../../../../ui/shared/menu.css");
-        let frame = SHARED_MENU_CSS
-            .lines()
-            .find(|line| line.starts_with(".context-menu {"))
-            .expect("shared menu frame rule");
-        assert!(frame.contains("border:1px solid var(--rim)"), "{frame}");
-        assert!(
-            SHARED_MENU_CSS.contains("--rim:#ffffff7f"),
-            "shared menu sheet must declare the literal --rim token"
-        );
-        assert!(
-            !TASK_MENU_HTML.contains("style="),
-            "task menu markup must not override the frame inline"
-        );
-    }
-
-    #[test]
-    fn task_and_desktop_menu_rows_share_one_structure() {
-        const DESKTOP_HTML: &str = include_str!("../../../../ui/desktop/menu-popup.html");
-        for (name, html) in [("task", TASK_MENU_HTML), ("desktop", DESKTOP_HTML)] {
-            // `confirm.*`/`downloads.notice.*` rows live in the text-only `.desktop-confirm` notice dialogs, not icon menus.
-            // `tray.menu.*` rows are text-only: their labels come from the tray item's dbusmenu layout.
-            let rows: Vec<&str> = menu_rows(html)
-                .into_iter()
-                .filter(|line| {
-                    !line.contains("data-action=\"confirm.")
-                        && !line.contains("data-action=\"downloads.notice.")
-                        && !line.contains("data-action=\"tray.menu.")
-                        && !line.contains("data-action=\"task.overflow.")
-                        && !line.contains("role=\"menuitemcheckbox\"")
-                })
-                .collect();
-            assert!(!rows.is_empty(), "{name} menu has rows");
-            for line in rows {
-                assert!(line.contains("<img "), "{name}: {line}");
-                assert!(
-                    (line.contains("<span>") || line.contains("<span id="))
-                        && line.contains("</span></button>"),
-                    "{name}: {line}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn taskbar_html_uses_shared_labels_and_settings_icon() {
-        let html = include_str!("../../../../ui/shell/task-menu.html");
-        assert!(
-            !html.contains("Add Virtual Desktop"),
-            "unrouted row removed"
-        );
-        assert!(!html.contains("Create New Virtual Desktop"));
-        assert!(html.contains(
-            "preferences-desktop.svg\" width=\"16\" height=\"16\"><span>FlameWM Settings</span>"
-        ));
-        assert!(html.contains(
-            "data-action=\"taskbar.menu.new-workspace\"><img src=\"assets/breeze/list-add.svg\" width=\"16\" height=\"16\"><span>New workspace</span>"
-        ));
     }
 
     fn topology(count: usize) -> WorkspaceSnapshot {

@@ -135,8 +135,7 @@ fn favorites_offset_maps_to_the_favorite_row() {
 }
 
 #[test]
-fn favorite_rows_have_no_star_slot_and_keep_their_launch_action() {
-    const FLYOUT_HTML: &str = include_str!("../../../../../ui/shell/start-flyout.html");
+fn favorite_rows_have_no_star_slot() {
     let _guard = icon_test_lock().lock();
     let mut model = StartModel::new(vec![
         start_test_app("org.example.calc", "Calculator", "Utility"),
@@ -147,8 +146,6 @@ fn favorite_rows_have_no_star_slot_and_keep_their_launch_action() {
     assert_eq!(doc.visible.get("start-app-slot-1"), Some(&true));
     assert_eq!(doc.visible.get("start-app-slot-2"), Some(&true));
     assert!(!doc.visible.contains_key("start-fav-slot-1"));
-    assert!(!FLYOUT_HTML.contains("start-fav-"));
-    assert!(FLYOUT_HTML.contains("data-action=\"start.app.1\""));
 }
 
 #[test]

@@ -16,9 +16,12 @@ pub const XSETTINGS_SELECTION: &str = "_XSETTINGS_S0";
 /// `Xft/DPI` unit: dots per inch scaled by 1024, so 96 DPI is `BASE_DPI_X1024`.
 pub const BASE_DPI_X1024: u32 = 96 * 1024;
 
-/// Lowest `Xft/DPI` published, in 1/1024 dpi. Zero or tiny values make GTK and Xft
+/// Lowest text DPI published, in 1/1024 dpi. Zero or tiny values make GTK and Xft
 /// text unusable; 72 dpi is the floor for a scale-derived value.
-const MIN_XFT_DPI_X1024: u32 = 72 * 1024;
+const MIN_TEXT_DPI_X1024: u32 = 72 * 1024;
+
+/// Largest integer window scale GTK accepts; Plasma clamps to the same 5 (`MAX_GDK_SCALE`).
+const MAX_WINDOW_SCALE: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XSettingsValue {
@@ -49,7 +52,10 @@ pub struct XSettingsInput {
     /// Whether GTK's configured font should use the standard bold face.
     pub font_bold: bool,
     pub font_size_points: u32,
+    /// Device text DPI (`96 x scale`) in 1/1024 dpi, from [`dpi_x1024_for_scale`].
     pub dpi_x1024: u32,
+    /// Integer window scale for `Gdk/WindowScalingFactor`, from [`window_scale_for_scale`].
+    pub window_scale: u32,
     pub antialias: bool,
     pub hinting: bool,
     pub hint_style: String,
@@ -70,6 +76,7 @@ impl Default for XSettingsInput {
             font_bold: false,
             font_size_points: 10,
             dpi_x1024: BASE_DPI_X1024,
+            window_scale: 1,
             antialias: true,
             hinting: true,
             hint_style: "hintslight".to_owned(),
@@ -184,6 +191,29 @@ pub fn dpi_x1024_for_scale(scale: f64) -> u32 {
     (f64::from(BASE_DPI_X1024) * scale).round() as u32
 }
 
+/// `Gdk/WindowScalingFactor` for a device scale: the integer part, clamped to `1..=5`. This is
+/// Plasma's rule (`ConfigValueProvider::x11GlobalScaleFactor` truncated to `unsigned`), so GTK
+/// windows take the integer part and the fraction lands only in the text DPI.
+#[must_use]
+pub fn window_scale_for_scale(scale: f64) -> u32 {
+    if !scale.is_finite() || scale < 1.0 {
+        return 1;
+    }
+    (scale.floor() as u32).clamp(1, MAX_WINDOW_SCALE)
+}
+
+/// Xcursor size for a device scale: `nominal x scale`, truncated as Plasma's `int(cursorSize *
+/// scale)` does. The scale is clamped to `1..=5` the way Plasma clamps it. A non-finite scale
+/// keeps the nominal size.
+#[must_use]
+pub fn cursor_size_for_scale(nominal: u32, scale: f64) -> u32 {
+    if !scale.is_finite() {
+        return nominal;
+    }
+    let scale = scale.clamp(1.0, f64::from(MAX_WINDOW_SCALE));
+    (f64::from(nominal) * scale) as u32
+}
+
 /// `Gtk/FontName` value: `family`, then ` Bold` when requested, then the point size.
 fn gtk_font_name(input: &XSettingsInput) -> String {
     format!(
@@ -222,12 +252,20 @@ pub fn build_settings(input: &XSettingsInput) -> XSettingsSnapshot {
         "Xft/RGBA".to_owned(),
         XSettingsValue::Text(input.rgba_order.clone()),
     );
+    // Plasma's kde-gtk-config (kded-xsettingsd/gtkconfig-xsettings.cpp, setGlobalScale and
+    // setTextScale) publishes the integer scale as Gdk/WindowScalingFactor, the text DPI divided by
+    // that integer as Gdk/UnscaledDPI, and no Xft/DPI. GTK then scales fonts once by the fraction
+    // and windows by the integer, so nothing is scaled twice. The wire type is signed, so values
+    // above `i32::MAX` saturate.
+    let window_scale = input.window_scale.clamp(1, MAX_WINDOW_SCALE);
     settings.insert(
-        "Xft/DPI".to_owned(),
-        // Floored first; the wire type is signed, so values above `i32::MAX` saturate.
-        XSettingsValue::Integer(
-            i32::try_from(input.dpi_x1024.max(MIN_XFT_DPI_X1024)).unwrap_or(i32::MAX),
-        ),
+        "Gdk/WindowScalingFactor".to_owned(),
+        XSettingsValue::Integer(i32::try_from(window_scale).unwrap_or(1)),
+    );
+    let unscaled_dpi = input.dpi_x1024.max(MIN_TEXT_DPI_X1024) / window_scale;
+    settings.insert(
+        "Gdk/UnscaledDPI".to_owned(),
+        XSettingsValue::Integer(i32::try_from(unscaled_dpi).unwrap_or(i32::MAX)),
     );
     settings.insert(
         "Gtk/PreferDarkTheme".to_owned(),
@@ -352,7 +390,7 @@ mod tests {
         );
         assert!(snapshot.settings.contains_key("Net/ThemeName"));
         assert!(snapshot.settings.contains_key("Net/IconThemeName"));
-        assert!(snapshot.settings.contains_key("Xft/DPI"));
+        assert!(snapshot.settings.contains_key("Gdk/UnscaledDPI"));
         assert!(snapshot.settings.contains_key("Xft/Antialias"));
         assert!(snapshot.settings.contains_key("Xft/Hinting"));
         let strings = string_table(&XSettingsInput::default());
@@ -382,9 +420,14 @@ mod tests {
             Some(&XSettingsValue::Integer(24))
         );
         assert_eq!(
-            settings.get("Xft/DPI"),
+            settings.get("Gdk/UnscaledDPI"),
             Some(&XSettingsValue::Integer(96 * 1024))
         );
+        assert_eq!(
+            settings.get("Gdk/WindowScalingFactor"),
+            Some(&XSettingsValue::Integer(1))
+        );
+        assert!(!settings.contains_key("Xft/DPI"));
         assert!(!settings.contains_key("Xft/CursorTheme"));
     }
 
@@ -488,24 +531,69 @@ mod tests {
         assert_eq!(dpi_x1024_for_scale(-2.0), 96 * 1024);
         assert_eq!(dpi_x1024_for_scale(f64::NAN), 96 * 1024);
         assert_eq!(dpi_x1024_for_scale(f64::INFINITY), 96 * 1024);
-        let input = XSettingsInput {
-            dpi_x1024: dpi_x1024_for_scale(2.0),
-            ..XSettingsInput::default()
+    }
+
+    /// The text size GTK3 ends up with: its window scale times the unscaled DPI, in 1/1024 dpi.
+    fn gtk_effective_dpi(settings: &BTreeMap<String, XSettingsValue>) -> i64 {
+        let int = |name: &str| match settings.get(name) {
+            Some(XSettingsValue::Integer(value)) => i64::from(*value),
+            other => panic!("{name} missing or not an integer: {other:?}"),
         };
-        assert_eq!(
-            published_settings(&input).get("Xft/DPI"),
-            Some(&XSettingsValue::Integer(192 * 1024))
-        );
+        int("Gdk/WindowScalingFactor") * int("Gdk/UnscaledDPI")
     }
 
     #[test]
-    fn xft_dpi_is_floored_and_saturates_at_the_signed_wire_maximum() {
+    fn gtk_text_scales_once_for_every_device_scale() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 2.5, 3.0] {
+            let input = XSettingsInput {
+                dpi_x1024: dpi_x1024_for_scale(scale),
+                window_scale: window_scale_for_scale(scale),
+                ..XSettingsInput::default()
+            };
+            let snapshot = published_settings(&input);
+            let want = i64::from(dpi_x1024_for_scale(scale));
+            let got = gtk_effective_dpi(&snapshot);
+            // Integer division of the unscaled DPI may drop less than one window-scale unit.
+            let window = i64::from(window_scale_for_scale(scale));
+            assert!(
+                (got - want).abs() < window,
+                "scale {scale}: effective {got} vs {want}"
+            );
+            assert!(!snapshot.contains_key("Xft/DPI"), "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn window_scale_is_the_integer_part_of_the_device_scale() {
+        assert_eq!(window_scale_for_scale(1.0), 1);
+        assert_eq!(window_scale_for_scale(1.25), 1);
+        assert_eq!(window_scale_for_scale(1.99), 1);
+        assert_eq!(window_scale_for_scale(2.0), 2);
+        assert_eq!(window_scale_for_scale(2.5), 2);
+        assert_eq!(window_scale_for_scale(9.0), 5);
+        assert_eq!(window_scale_for_scale(0.5), 1);
+        assert_eq!(window_scale_for_scale(f64::NAN), 1);
+    }
+
+    #[test]
+    fn cursor_size_scales_like_plasma_and_truncates() {
+        assert_eq!(cursor_size_for_scale(24, 1.0), 24);
+        assert_eq!(cursor_size_for_scale(24, 1.25), 30);
+        assert_eq!(cursor_size_for_scale(24, 1.99), 47);
+        assert_eq!(cursor_size_for_scale(24, 2.0), 48);
+        assert_eq!(cursor_size_for_scale(24, 9.0), 120);
+        assert_eq!(cursor_size_for_scale(24, 0.5), 24);
+        assert_eq!(cursor_size_for_scale(24, f64::NAN), 24);
+    }
+
+    #[test]
+    fn unscaled_dpi_is_floored_and_saturates_at_the_signed_wire_maximum() {
         let dpi = |dpi_x1024| {
             let input = XSettingsInput {
                 dpi_x1024,
                 ..XSettingsInput::default()
             };
-            published_settings(&input).get("Xft/DPI").cloned()
+            published_settings(&input).get("Gdk/UnscaledDPI").cloned()
         };
         assert_eq!(dpi(0), Some(XSettingsValue::Integer(72 * 1024)));
         assert_eq!(dpi(24 * 1024), Some(XSettingsValue::Integer(72 * 1024)));

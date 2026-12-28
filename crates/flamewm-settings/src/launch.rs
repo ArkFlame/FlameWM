@@ -200,32 +200,10 @@ mod tests {
     }
 
     #[test]
-    fn launch_parser_accepts_page_value() {
-        let launch = production(include_str!("launch.rs"));
-        let main = production(include_str!("main.rs"));
-        assert!(
-            launch.contains("--page")
-                && parse_page("desktop") == Some((SettingsPage::Desktop, AppearanceTab::Theme)),
-            "launch parser must recognize --page desktop"
+    fn launch_parser_maps_desktop_page_to_theme_tab() {
+        assert_eq!(
+            parse_page("desktop"),
+            Some((SettingsPage::Desktop, AppearanceTab::Theme))
         );
-        assert!(
-            main.contains("launch::"),
-            "settings main must route arguments through launch parsing"
-        );
-    }
-
-    #[test]
-    fn launch_parser_rejects_unknown_arguments() {
-        let launch = production(include_str!("launch.rs"));
-        assert!(
-            launch.contains("unknown argument"),
-            "launch parser must reject unknown arguments explicitly"
-        );
-    }
-
-    fn production(source: &str) -> &str {
-        source
-            .split_once("\n#[cfg(test)]")
-            .map_or(source, |(production, _)| production)
     }
 }

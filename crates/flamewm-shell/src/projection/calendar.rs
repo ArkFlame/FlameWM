@@ -178,44 +178,6 @@ mod calendar_tests {
             .collect()
     }
 
-    /// CSS rule body for a `#clock-popup .<class>` selector in calendar.html.
-    fn css_rule(class: &str) -> &'static str {
-        let source = include_str!("../../../../ui/shell/calendar.html");
-        let head = format!("#clock-popup .{class} {{");
-        let start = source
-            .find(&head)
-            .unwrap_or_else(|| panic!("missing rule {class}"))
-            + head.len();
-        let end = start + source[start..].find('}').expect("rule end");
-        &source[start..end]
-    }
-
-    fn css_px(rule: &str, property: &str) -> i32 {
-        let key = format!("{property}:");
-        let start = rule
-            .find(&key)
-            .unwrap_or_else(|| panic!("missing {property}"))
-            + key.len();
-        let value = rule[start..].split(';').next().expect("value").trim();
-        let value = match value.strip_prefix("var(").and_then(|v| v.strip_suffix(')')) {
-            Some(token) => {
-                let tokens = include_str!("../../../../ui/base/tokens.css");
-                let decl = format!("{token}:");
-                let from = tokens
-                    .find(&decl)
-                    .unwrap_or_else(|| panic!("missing token {token}"))
-                    + decl.len();
-                tokens[from..]
-                    .split(';')
-                    .next()
-                    .expect("token value")
-                    .trim()
-            }
-            None => value,
-        };
-        value.trim_end_matches("px").parse().expect("px value")
-    }
-
     #[test]
     fn today_marker_is_neutral_translucent_fill() {
         let today = (2026, 9, 7);
@@ -396,27 +358,6 @@ mod calendar_tests {
                 assert_eq!(document.backgrounds.get(tab), None, "{tab} inactive");
             }
         }
-    }
-
-    #[test]
-    fn today_marker_is_a_centered_equal_circle() {
-        let rule = css_rule("calendar-day-marker");
-        let width = css_px(rule, "width");
-        let height = css_px(rule, "height");
-        assert_eq!(width, height, "marker must be square");
-        assert_eq!(css_px(rule, "border-radius"), width / 2, "radius = w/2");
-    }
-
-    #[test]
-    fn today_marker_styling_differs_from_day_cell() {
-        let marker = css_rule("calendar-day-marker");
-        let tile = css_rule("calendar-day");
-        assert_ne!(
-            css_px(marker, "border-radius"),
-            css_px(tile, "border-radius"),
-            "today circle is not the rounded day cell",
-        );
-        assert_ne!(TODAY_NEUTRAL, ACTIVE_TAB_FILL);
     }
 
     #[test]

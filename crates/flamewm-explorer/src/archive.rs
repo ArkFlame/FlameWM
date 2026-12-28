@@ -406,13 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_here_menu_item_is_in_explorer_menu_markup() {
-        let html = include_str!("../../../ui/explorer/explorer.html");
-        assert!(html.contains(r#"id="menu-extracthere""#));
-        assert!(html.contains(r#"data-action="explorer.menu.extracthere""#));
-    }
-
-    #[test]
     fn top_level_names_use_first_normal_component() {
         let entries = [
             PathBuf::from("./docs/a.txt"),

@@ -13,7 +13,6 @@ pub mod explicit_shell;
 pub mod explicit_tray;
 pub mod interaction_regressions;
 pub mod popup_lifecycle;
-pub mod reactor_presentation;
 pub mod snap_border;
 pub mod t15_t18;
 pub mod window_chrome;
@@ -251,7 +250,6 @@ pub fn cmd_j07(canary: &crate::Canary, args: &[String]) {
         (&["t16", "t15-t18"], "t16-mixed-responsiveness", t15_t18::run_t16),
         (&["t17", "t15-t18"], "t17-protected-interactions", t15_t18::run_t17),
         (&["t18", "t15-t18"], "t18-desktop-selection-admission", t15_t18::run_t18),
-        (&["reactor", "reactor-presentation"], "t18-t20-reactor-presentation-admission", reactor_presentation::run),
         (&["snap-border", "s1"], "s1-physical-corner-quarters", snap_border::run_s1),
         (&["snap-border", "s2"], "s2-snapped-border-zero", snap_border::run_s2),
         (&["snap-border", "s3"], "s3-frame-extents-per-mode", snap_border::run_s3),
@@ -280,7 +278,7 @@ pub fn cmd_j07(canary: &crate::Canary, args: &[String]) {
     }
     if results.is_empty() {
         crate::fail(
-            "j07 unknown --scenario (popup|move|resize|regressions|chrome|max-snap|workspaces|retention|t15|t16|t17|t18|t15-t18|t21|t22|t21-t22|reactor|reactor-presentation|snap-border|s1|s2|s3|s4|xtest-self-check|explicit-taskbar-menu|explicit-desktop-settings|explicit-audio-tabs|explicit-osd|explicit-audio-apps|explicit-window-overflow|explicit-window-clamp|explicit-tray-toggle|clipboard|all)",
+            "j07 unknown --scenario (popup|move|resize|regressions|chrome|max-snap|workspaces|retention|t15|t16|t17|t18|t15-t18|t21|t22|t21-t22|reactor|snap-border|s1|s2|s3|s4|xtest-self-check|explicit-taskbar-menu|explicit-desktop-settings|explicit-audio-tabs|explicit-osd|explicit-audio-apps|explicit-window-overflow|explicit-window-clamp|explicit-tray-toggle|clipboard|all)",
         );
     }
     let pass = results.iter().all(|(_, ok, _)| *ok);

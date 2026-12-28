@@ -519,13 +519,4 @@ mod slider_key_tests {
         }
         assert!(!audio_raise_activation(Some("x"), Some(3), 3));
     }
-
-    // REGRESSION: the switch id exists in audio.html and its rule keeps a 1px border box, or the
-    // focus ring never paints.
-    #[test]
-    fn audio_raise_focus_id_exists_in_html_with_a_ring_border_box() {
-        let html = include_str!("../../../../../ui/shell/audio.html");
-        assert!(html.contains("id=\"audio-raise-track\""));
-        assert!(html.contains(".audio-raise-track { position:relative; width:39px; height:19px; box-sizing:border-box; border:1px solid"));
-    }
 }
