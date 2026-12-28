@@ -5,9 +5,14 @@
 //! addressed by id, never by name, and only a deliberate logout calls [`stop_launched_apps`]; a
 //! compositor crash or restart leaves the apps running.
 //!
-//! Shape follows Plasma's `ksmserver` (`logout.cpp`): ask clients to quit, wait for them, then kill
-//! what is left. Plasma waits `clientShutdownTimeoutSecs` (default 15 s); the grace here is longer so
-//! a browser can flush its profile before anything is killed.
+//! Shape follows Plasma's `ksmserver` (`logout.cpp`): wait for clients to quit, then kill what is
+//! left. Plasma waits `clientShutdownTimeoutSecs` (default 15 s); the grace here is longer so a
+//! browser or editor can flush its state before anything is killed.
+//!
+//! This module only sends `SIGTERM` to the groups. It does not ask windows to close
+//! (`xdg_toplevel.close` or `WM_DELETE_WINDOW`), so an app with no `SIGTERM` handler gets no chance
+//! to prompt to save. The compositor must send those close requests before it calls
+//! [`stop_launched_apps`].
 //!
 //! Known gap: a process that calls `setsid()` leaves its group and is not reached here.
 use std::os::unix::process::CommandExt;
@@ -18,7 +23,10 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 
 /// Time launched applications get to exit after `SIGTERM` before their groups are `SIGKILL`ed.
-pub const LOGOUT_GRACE: Duration = Duration::from_secs(5);
+/// Must outlast Plasma's 15 s client timeout, as the module doc promises; a shorter grace kills apps
+/// mid-save.
+pub const LOGOUT_GRACE: Duration = Duration::from_secs(20);
+const _: () = assert!(LOGOUT_GRACE.as_secs() > 15);
 /// How often the stop checks whether the groups have emptied. Bounded by [`LOGOUT_GRACE`].
 const POLL: Duration = Duration::from_millis(50);
 
