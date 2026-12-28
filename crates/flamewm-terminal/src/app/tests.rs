@@ -1067,7 +1067,11 @@ fn pool_tier_grows_at_once_and_shrinks_only_with_a_quarter_spare() {
     // 80x22 needs 23 of 24 rows: no spare, stay in tier 1.
     assert_eq!(pool_tier_for(80, 22, 1), 1);
     // Beyond the largest tier the largest is used, merging extra runs as before.
-    assert_eq!(pool_tier_for(400, 200, 0), 2);
+    assert_eq!(pool_tier_for(400, 200, 0), TIERS.len() - 1);
+    // A 400-column grid of 144 rows (a 4K window at a small font) fits the widest tier with no merged runs.
+    assert_eq!(pool_tier_for(400, 143, 0), TIERS.len() - 1);
+    // A 120-row tall window takes the first tier with 144 rows, not the largest.
+    assert_eq!(pool_tier_for(100, 119, 0), 3);
 }
 
 /// Ctrl+Shift+F opens the find bar, typing edits the query, Enter and Shift+Enter step, and the bar

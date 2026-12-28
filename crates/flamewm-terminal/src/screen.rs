@@ -38,6 +38,10 @@ const REP_BATCH_BUDGET: usize = 65536;
 /// reset cannot freeze the pane past this; the held frame is then shown as it stands.
 pub const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// Newest scrollback lines a width change rewraps. A drag resizes many times a second, so the cost of one change is
+/// capped here; older lines keep their width until they return to the grid.
+const REFLOW_HISTORY_LINES: usize = 1000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Saved {
     row: usize,
@@ -99,8 +103,11 @@ pub struct Screen {
     g1_graphics: bool,
     use_g1: bool,
     pub title: Option<String>,
-    /// Directory the shell reported with OSC 7 (`file://host/path`). The window title prefers it over a `/proc` probe.
+    /// Directory the shell reported with OSC 7 (`file://host/path`). The window title uses it over a `/proc` probe only
+    /// when `cwd_remote` is set; a local report can be stale once a program in the shell changes directory silently.
     pub cwd: Option<std::path::PathBuf>,
+    /// Whether the last OSC 7 named another host (an ssh session), where the report is the only view of the directory.
+    pub cwd_remote: bool,
     replies: Vec<u8>,
     /// Live-grid rows written since the last `take_dirty`; `dirty_all` covers wholesale changes.
     dirty_rows: Vec<bool>,
@@ -198,6 +205,7 @@ impl Screen {
             use_g1: false,
             title: None,
             cwd: None,
+            cwd_remote: false,
             replies: Vec::new(),
             dirty_rows: vec![false; rows],
             dirty_all: true,
@@ -526,7 +534,8 @@ impl Screen {
         self.replies.extend_from_slice(text.as_bytes());
     }
 
-    /// Reflow-free resize: rows that fall off the top of a shrinking primary grid move into scrollback so the
+    /// Resize. A width change on the primary screen rewraps the text (see `reflow_primary`). A height-only change, or
+    /// any change on the alternate screen: rows that fall off the top of a shrinking grid move into scrollback so the
     /// cursor stays on screen; growing pulls history back. Columns truncate or pad.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let cols = cols.max(1);
@@ -536,6 +545,15 @@ impl Screen {
             return;
         }
         let cols_changed = cols != self.cols;
+        // A width change on the primary screen rewraps its text: soft-wrapped rows join into logical lines and are
+        // split again at the new width. The alternate screen is a full-screen program's canvas and is never rewrapped.
+        if cols_changed && !self.alt_active && cols >= 2 {
+            let wrap_next = self.reflow_primary(cols, rows);
+            self.alt
+                .resize_with(rows, || blank_line(cols, Color::Default));
+            self.settle_resize(cols, rows, true, wrap_next);
+            return;
+        }
         // Width padding and truncation only when the column count moves. The alternate grid is blanked and sized on
         // activation (`switch_alt`), so an inactive one keeps its old width instead of paying the same per-line pass
         // on every ConfigureNotify; a height-only resize touches no line buffer at all.
@@ -631,6 +649,12 @@ impl Screen {
             }
             Ordering::Equal => {}
         }
+        self.settle_resize(cols, rows, cols_changed, false);
+    }
+
+    /// The last step of a resize, once the grids hold `rows` rows of `cols` columns: keeps the damage bitmap, the tab
+    /// stops and the margins in step, and clamps the cursor. `wrap_next` is the cursor's pending-wrap state.
+    fn settle_resize(&mut self, cols: usize, rows: usize, cols_changed: bool, wrap_next: bool) {
         self.primary.truncate(rows);
         self.alt.truncate(rows);
         self.cols = cols;
@@ -650,7 +674,147 @@ impl Screen {
         self.scroll_bottom = rows - 1;
         self.row = self.row.min(rows - 1);
         self.col = self.col.min(cols - 1);
-        self.wrap_next = false;
+        self.wrap_next = wrap_next;
+    }
+
+    /// Rewraps the primary grid and its newest scrollback lines to `cols` columns and fits `rows` rows around the
+    /// cursor, which keeps its place in the text. Only the primary screen gets here (`alt_active` is false) and the
+    /// old width is still `self.cols`/`self.rows`; `settle_resize` installs the new size afterwards. Returns whether
+    /// the cursor waits at the right margin.
+    ///
+    /// The scrollback lines rewrapped are the newest `REFLOW_HISTORY_LINES` (plus any rows a taller window pulls
+    /// back); older lines keep their width and are fitted when they return to the grid, as before. The region starts
+    /// at a logical-line boundary, so no line is split across the edge of the region.
+    fn reflow_primary(&mut self, cols: usize, rows: usize) -> bool {
+        let old_rows = self.rows;
+        let grow = rows.saturating_sub(old_rows);
+        let mut start = self
+            .scrollback
+            .len()
+            .saturating_sub(REFLOW_HISTORY_LINES.max(grow));
+        while start > 0 && self.scrollback[start - 1].is_wrapped() {
+            start -= 1;
+        }
+        // Source rows in order: the rewrapped scrollback, then the grid rows that hold text, the cursor, or a
+        // continuation. Rows below that are blank and become blank rows again.
+        let mut sources: Vec<Line> = Vec::with_capacity(self.scrollback.len() - start + old_rows);
+        for history in self.scrollback.drain(start..) {
+            self.scrollback_bytes = self
+                .scrollback_bytes
+                .saturating_sub(history.charged_bytes());
+            let mut line = Line::new();
+            history.cells_into(&mut line);
+            self.history_free.reclaim(history);
+            sources.push(line);
+        }
+        let region = sources.len();
+        let cursor_row = self.row.min(old_rows - 1);
+        let saved = self.saved;
+        let saved_row = saved.map(|saved| saved.row.min(old_rows - 1));
+        let last_content = (0..old_rows)
+            .rev()
+            .find(|&row| content_len(&self.primary[row]) > 0)
+            .unwrap_or(0);
+        let mut keep = cursor_row.max(last_content).max(saved_row.unwrap_or(0));
+        while keep + 1 < old_rows && is_wrapped_row(&self.primary[keep]) {
+            keep += 1;
+        }
+        sources.extend(self.primary.drain(..=keep));
+        let trail = old_rows - 1 - keep;
+
+        // Where the cursor and the saved cursor sit among the sources, with the cell offset each has in its row.
+        let cursor_src = region + cursor_row;
+        let cursor_end = self.col + usize::from(self.wrap_next);
+        let saved_src = saved_row.map(|row| region + row);
+        let saved_col = saved.map_or(0, |saved| saved.col);
+
+        let mut rewrapped: Vec<Line> = Vec::with_capacity(sources.len());
+        let mut cursor_spot = None;
+        let mut saved_spot = None;
+        let mut first = 0;
+        while first < sources.len() {
+            // One logical line: the run of rows joined by the wrap mark, ending at the first row without it.
+            let mut last = first;
+            while last + 1 < sources.len() && is_wrapped_row(&sources[last]) {
+                last += 1;
+            }
+            let mut cells: Line = Vec::new();
+            let mut targets = [usize::MAX; 2];
+            for row_index in first..=last {
+                let row = &sources[row_index];
+                let mut take = row.len();
+                if row_index == last {
+                    // The last row of a line keeps its text and whatever a cursor stands on, not its trailing blanks.
+                    let mut need = 0;
+                    if row_index == cursor_src {
+                        need = cursor_end;
+                    }
+                    if saved_src == Some(row_index) {
+                        need = need.max(saved_col);
+                    }
+                    take = content_len(row).max(need).min(row.len());
+                }
+                if row_index == cursor_src {
+                    targets[0] = cells.len() + cursor_end;
+                }
+                if saved_src == Some(row_index) {
+                    targets[1] = cells.len() + saved_col;
+                }
+                cells.extend_from_slice(&row[..take]);
+            }
+            let mut spots: [Option<Spot>; 2] = [None; 2];
+            wrap_line(&cells, cols, &mut rewrapped, &targets, &mut spots);
+            if targets[0] != usize::MAX {
+                cursor_spot = spots[0];
+            }
+            if targets[1] != usize::MAX {
+                saved_spot = spots[1];
+            }
+            first = last + 1;
+        }
+        let cursor = cursor_spot.unwrap_or(Spot {
+            row: 0,
+            col: 0,
+            margin: false,
+        });
+
+        // The window keeps its bottom aligned to the text, as a plain height change does, but never pushes the
+        // cursor off the top. Trailing blank rows count as rows of the window.
+        let total = rewrapped.len() + trail;
+        let top = total.saturating_sub(rows).min(cursor.row);
+        let end = total.min(top + rows);
+        let content = rewrapped.len();
+        let mut window: Vec<Line> = Vec::with_capacity(rows);
+        for (index, line) in rewrapped.into_iter().enumerate() {
+            if index < top {
+                let packed = History::pack_in(&line[..history_len(&line)], &mut self.history_free);
+                Self::push_history_into(
+                    &mut self.scrollback,
+                    self.scrollback_limit,
+                    self.share.screen_cap(),
+                    &mut self.scrollback_bytes,
+                    &mut self.scrollback_drops,
+                    &mut self.history_free,
+                    packed,
+                );
+            } else if index < end {
+                window.push(line);
+            }
+        }
+        window.extend((content..end).map(|_| blank_line(cols, Color::Default)));
+        window.resize_with(rows, || blank_line(cols, Color::Default));
+        if region > 0 {
+            // The rewrapped lines replaced the old ones, so absolute scrollback indices may have moved.
+            self.scrollback_rewinds = self.scrollback_rewinds.saturating_add(1);
+        }
+        self.primary = window;
+        self.row = cursor.row - top;
+        self.col = cursor.col.min(cols - 1);
+        if let (Some(saved), Some(spot)) = (self.saved.as_mut(), saved_spot) {
+            saved.row = spot.row.saturating_sub(top).min(rows - 1);
+            saved.col = spot.col.min(cols - 1);
+        }
+        cursor.margin
     }
 
     fn blank(&self) -> Cell {
@@ -1147,6 +1311,101 @@ impl Screen {
     }
 }
 
+/// Where a cursor lands after a rewrap: the row of the rewrapped rows, its column, and whether it waits at the right
+/// margin for the next print (the pending-wrap state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Spot {
+    row: usize,
+    col: usize,
+    margin: bool,
+}
+
+/// Cells of `line` up to the last one that is not a default blank; 0 for a blank line.
+fn content_len(line: &[Cell]) -> usize {
+    let blank = Cell::blank(Color::Default);
+    line.iter()
+        .rposition(|cell| *cell != blank)
+        .map_or(0, |last| last + 1)
+}
+
+/// Whether a row's text continues on the next row: the soft-wrap mark sits on its last cell.
+fn is_wrapped_row(line: &[Cell]) -> bool {
+    line.last()
+        .is_some_and(|cell| cell.attrs & attr::WRAPPED != 0)
+}
+
+/// Sets every unresolved spot whose offset is at most `upto` to `spot`. Offsets are visited in order, so a spot takes
+/// the first position whose cell index reaches it.
+fn note_spots(targets: &[usize], spots: &mut [Option<Spot>], upto: usize, spot: Spot) {
+    for (target, slot) in targets.iter().zip(spots.iter_mut()) {
+        if slot.is_none() && *target <= upto {
+            *slot = Some(spot);
+        }
+    }
+}
+
+/// Closes a full row: pads it to `width` and sets the wrap mark on its last cell, since the text goes on below.
+fn close_row(row: &mut Line, width: usize) {
+    row.resize(width, Cell::blank(Color::Default));
+    if let Some(last) = row.last_mut() {
+        last.attrs |= attr::WRAPPED;
+    }
+}
+
+/// Lays one logical line out at `width` columns, appending its rows to `out`. A double-width character never
+/// straddles the margin: it moves whole to the next row and the margin cell stays blank, as the write path does.
+/// `targets` are cell offsets into `cells` (`usize::MAX` for none); each one's position is written to the matching
+/// entry of `spots`. A position at the end of a full row is the right margin, where the cursor waits to wrap.
+fn wrap_line(
+    cells: &[Cell],
+    width: usize,
+    out: &mut Vec<Line>,
+    targets: &[usize],
+    spots: &mut [Option<Spot>],
+) {
+    let mut row: Line = Vec::with_capacity(width);
+    let mut index = 0;
+    while index < cells.len() {
+        let wide = width >= 2
+            && cells[index].attrs & attr::WIDE != 0
+            && cells
+                .get(index + 1)
+                .is_some_and(|next| next.attrs & attr::SPACER != 0);
+        let unit = if wide { 2 } else { 1 };
+        if row.len() + unit > width {
+            close_row(&mut row, width);
+            out.push(std::mem::replace(&mut row, Vec::with_capacity(width)));
+        }
+        note_spots(
+            targets,
+            spots,
+            index,
+            Spot {
+                row: out.len(),
+                col: row.len(),
+                margin: false,
+            },
+        );
+        for cell in &cells[index..index + unit] {
+            // The wrap mark belongs to a row's last cell only; a moved cell must not carry it into the middle.
+            row.push(Cell {
+                attrs: cell.attrs & !attr::WRAPPED,
+                ..*cell
+            });
+        }
+        index += unit;
+    }
+    let margin = row.len() == width;
+    let end = Spot {
+        row: out.len(),
+        col: if margin { width - 1 } else { row.len() },
+        margin,
+    };
+    note_spots(targets, spots, cells.len(), end);
+    row.resize(width, Cell::blank(Color::Default));
+    out.push(row);
+}
+
 /// Pads or cuts `line` to `cols` cells and keeps its soft-wrap mark on the new last cell. The mark only means
 /// something on the last cell, so a mark a shift left mid-line is cleared first and cannot become one later.
 fn resize_line(line: &mut Line, cols: usize, blank: Cell) {
@@ -1503,6 +1762,7 @@ impl Perform for Screen {
                 let (cols, rows, limit) = (self.cols, self.rows, self.scrollback_limit);
                 let title = self.title.take();
                 let cwd = self.cwd.take();
+                let cwd_remote = self.cwd_remote;
                 let replies = std::mem::take(&mut self.replies);
                 let rep_budget = self.rep_budget;
                 let generation = self.generation;
@@ -1516,6 +1776,7 @@ impl Perform for Screen {
                 self.rep_budget = rep_budget;
                 self.title = title;
                 self.cwd = cwd;
+                self.cwd_remote = cwd_remote;
                 // The fresh screen starts at zero; keep the counters running so no earlier key can match again.
                 self.generation = generation.wrapping_add(1);
                 // Clearing scrollback renumbers every absolute line, exactly like a capped drop (ED 3 counts
@@ -1551,9 +1812,33 @@ impl Perform for Screen {
             let uri = String::from_utf8_lossy(&segments[1..].join(&b';')).into_owned();
             if let Some(path) = osc7_path(&uri) {
                 self.cwd = Some(path);
+                self.cwd_remote = !osc7_host_is_local(&uri, local_hostname());
             }
         }
     }
+}
+
+/// Whether an OSC 7 URI names this machine: an empty host, `localhost`, or `local` (this machine's host name).
+#[must_use]
+pub(crate) fn osc7_host_is_local(uri: &str, local: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("file://") else {
+        return true;
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || (!local.is_empty() && host.eq_ignore_ascii_case(local))
+}
+
+/// This machine's host name, read once. Empty when `/proc` has none, so every named host then counts as remote,
+/// which keeps the reported directory in use.
+fn local_hostname() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|name| name.trim().to_owned())
+            .unwrap_or_default()
+    })
 }
 
 /// The directory an OSC 7 `file://host/path` URI names, percent-decoded. `None` for another scheme,
@@ -1597,6 +1882,17 @@ fn percent_decode(text: &str) -> Vec<u8> {
 mod osc7_tests {
     use super::osc7_path;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_a_named_other_host_counts_as_remote() {
+        use super::osc7_host_is_local;
+        let local = "workstation";
+        assert!(osc7_host_is_local("file:///data/person", local));
+        assert!(osc7_host_is_local("file://localhost/data/person", local));
+        assert!(osc7_host_is_local("file://Workstation/data/person", local));
+        assert!(!osc7_host_is_local("file://server/data/person", local));
+        assert!(!osc7_host_is_local("file://server/data/person", ""));
+    }
 
     #[test]
     fn file_uri_with_empty_host_is_the_directory() {

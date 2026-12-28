@@ -914,12 +914,69 @@ fn the_mark_moves_with_its_row_into_scrollback() {
 }
 
 #[test]
-fn a_resize_keeps_the_mark_on_the_new_last_cell() {
+fn a_widen_joins_soft_wrapped_rows_and_the_cursor_waits_at_the_margin() {
     let mut screen = Screen::new(4, 2, 10);
     feed(&mut screen, b"abcdef");
+    // "abcd" and "ef" were one line split by autowrap, so a screen wide enough for both holds them on one row.
     screen.resize(6, 2);
-    assert!(wrapped(&screen.line(0)[5]));
-    assert!(!wrapped(&screen.line(0)[3]));
+    assert_eq!(text(&screen, 0), "abcdef");
+    assert!(!wrapped(&screen.line(0)[5]), "the joined line ends here");
+    assert_eq!(screen.cursor(), (0, 5));
+    // Narrowing again splits the line at the new margin; the cut row keeps its wrap mark.
     screen.resize(3, 2);
-    assert!(wrapped(&screen.line(0)[2]));
+    assert!(wrapped(&screen.line_abs(0).expect("scrollback row")[2]));
+    assert_eq!(text(&screen, 0), "def");
+    assert_eq!(screen.cursor(), (0, 2));
+}
+
+#[test]
+fn a_narrow_rewrap_keeps_the_cursor_on_its_text_and_the_text_order() {
+    let mut screen = Screen::new(10, 3, 100);
+    feed(&mut screen, b"0123456789abc");
+    assert_eq!(screen.cursor(), (1, 3));
+    screen.resize(4, 3);
+    // 13 cells at 4 columns make four rows with the cursor on the fourth. Only the two rows above the window's top go
+    // to scrollback; the blank row below the text stays on screen, as a plain height shrink would keep it.
+    assert_eq!(screen.scrollback_len(), 2);
+    assert_eq!(text(&screen, 0), "89ab");
+    assert_eq!(text(&screen, 1), "c");
+    assert_eq!(screen.cursor(), (1, 1));
+    assert_eq!(text(&screen, 2), "");
+    assert!(wrapped(&screen.line_abs(0).expect("first row")[3]));
+    assert!(wrapped(&screen.line_abs(1).expect("second row")[3]));
+}
+
+#[test]
+fn a_height_only_resize_does_not_rewrap() {
+    let mut screen = Screen::new(4, 2, 10);
+    feed(&mut screen, b"abcdef");
+    screen.resize(4, 3);
+    assert_eq!(text(&screen, 0), "abcd");
+    assert!(
+        wrapped(&screen.line(0)[3]),
+        "the wrap mark is kept as it was"
+    );
+    assert_eq!(text(&screen, 1), "ef");
+}
+
+#[test]
+fn a_narrow_rewrap_moves_a_wide_pair_whole_to_the_next_row() {
+    // "ab" and the wide glyph fill the first row; the "c" autowraps to the second.
+    let mut screen = Screen::new(4, 2, 10);
+    feed(&mut screen, "ab世c".as_bytes());
+    assert_eq!(screen.cursor(), (1, 1));
+    screen.resize(3, 2);
+    // Three columns cannot hold "ab" beside a two-cell glyph, so the glyph starts the next row and the cell it leaves
+    // behind on the first row is blank, with the wrap mark on it.
+    assert_eq!(text(&screen, 0), "ab");
+    assert!(wrapped(&screen.line(0)[2]), "the first row continues below");
+    assert_eq!(text(&screen, 1), "世c");
+    assert_eq!(screen.line(1)[0].ch, '世');
+    assert!(screen.line(1)[0].attrs & attr::WIDE != 0);
+    assert!(screen.line(1)[1].attrs & attr::SPACER != 0);
+    assert_eq!(
+        screen.cursor(),
+        (1, 2),
+        "the cursor waits at the right margin"
+    );
 }

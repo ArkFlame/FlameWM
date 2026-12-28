@@ -300,6 +300,16 @@ pub fn theme_from_toml(text: &str) -> Result<Theme, String> {
     })
 }
 
+/// The theme a user theme file holds, or `None` when the file is unreadable, over the size cap or not a theme.
+fn read_theme_file(path: &Path) -> Option<Theme> {
+    use flamewm_api::safe_config::{decode_read, read_bounded};
+    // Bounded, non-blocking and regular files only: a symlink to /dev/zero or a FIFO must not exhaust memory or
+    // block the UI thread that loads themes.
+    decode_read(read_bounded(path))
+        .ok()
+        .and_then(|text| theme_from_toml(&text).ok())
+}
+
 /// Read/write access to user themes in `dir`. Built-in themes are never written.
 #[derive(Clone, Debug)]
 pub struct ThemeStore {
@@ -322,7 +332,6 @@ impl ThemeStore {
 
     /// User themes sorted by name. Unreadable files are skipped rather than hiding every other theme.
     pub fn user_themes(&self) -> Vec<Theme> {
-        use flamewm_api::safe_config::{decode_read, read_bounded};
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -332,13 +341,7 @@ impl ThemeStore {
             .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
             // A themes folder is a few files; the cap keeps a planted directory bounded.
             .take(MAX_USER_THEMES)
-            .filter_map(|path| {
-                // Bounded, non-blocking and regular files only: a symlink to /dev/zero or a FIFO
-                // must not exhaust memory or block the UI thread that loads themes.
-                decode_read(read_bounded(&path))
-                    .ok()
-                    .and_then(|text| theme_from_toml(&text).ok())
-            })
+            .filter_map(|path| read_theme_file(&path))
             .collect();
         // The folded key is built once per theme: `sort_by_key` would rebuild it on every comparison.
         themes.sort_by_cached_key(|a| a.name.to_lowercase());
@@ -366,17 +369,18 @@ impl ThemeStore {
                 "theme name is too long",
             ));
         }
-        // Two names can share a file stem (`Dark+` and `dark`); a different theme already stored
-        // under this stem would be overwritten and lost, so refuse instead.
-        let stored = flamewm_api::safe_config::decode_read(flamewm_api::safe_config::read_bounded(
-            &self.path_for(&theme.name),
-        ))
-        .ok()
-        .and_then(|text| theme_from_toml(&text).ok());
-        if stored.is_some_and(|existing| existing.name != theme.name) {
+        // Two names can share a file stem (`Dark+` and `dark`), and a file that cannot be read or parsed still owns
+        // its stem: a different theme, or a file the user may be repairing by hand, would be overwritten and lost.
+        // Refuse in both cases, as `rename` does.
+        let path = self.path_for(&theme.name);
+        let taken = match read_theme_file(&path) {
+            Some(existing) => existing.name != theme.name,
+            None => path.exists(),
+        };
+        if taken {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "another theme already uses this file name",
+                "a different theme or an unreadable file already uses this name",
             ));
         }
         self.write_theme(theme)
@@ -418,8 +422,30 @@ impl ThemeStore {
         Ok(theme)
     }
 
+    /// The file that holds the theme `name`: its stem's file when that file parses to `name`, else the first user file
+    /// that does. `None` when no file holds it, so a file named by another theme is never touched.
+    fn file_holding(&self, name: &str) -> Option<PathBuf> {
+        let direct = self.path_for(name);
+        if read_theme_file(&direct).is_some_and(|theme| theme.name == name) {
+            return Some(direct);
+        }
+        fs::read_dir(&self.dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+            .take(MAX_USER_THEMES)
+            .find(|path| read_theme_file(path).is_some_and(|theme| theme.name == name))
+    }
+
     pub fn delete(&self, name: &str) -> io::Result<()> {
-        fs::remove_file(self.path_for(name))
+        let Some(path) = self.file_holding(name) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no such user theme",
+            ));
+        };
+        fs::remove_file(path)
     }
 
     /// Renames a user theme: writes the new file and removes the old one. Fails if the new name is taken.
@@ -461,10 +487,15 @@ impl ThemeStore {
                 "a theme file already uses this name",
             ));
         }
+        // The file that holds `old` is found before the new one is written. It is removed by path, so a file the
+        // user named differently is the one that goes, and a different theme's stem-named file is left alone.
+        let old_file = self.file_holding(old);
         new.clone_into(&mut theme.name);
         self.write_theme(&theme)?;
-        if slug(old) != slug(new) {
-            self.delete(old)?;
+        if slug(old) != slug(new)
+            && let Some(old_file) = old_file
+        {
+            fs::remove_file(old_file)?;
         }
         Ok(())
     }
@@ -624,6 +655,52 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.join("dark-copy.toml")).unwrap(),
             "not = [valid"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_a_stem_owned_by_an_unreadable_file() {
+        let dir = scratch("save-corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ocean.toml"), "not = [valid").unwrap();
+        let store = ThemeStore::new(&dir);
+        let mut ocean = builtin_themes()[0].clone();
+        ocean.name = "Ocean".into();
+        ocean.builtin = false;
+        assert!(store.save(&ocean).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("ocean.toml")).unwrap(),
+            "not = [valid"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_and_delete_touch_only_the_file_that_holds_the_name() {
+        let dir = scratch("holder");
+        fs::create_dir_all(&dir).unwrap();
+        let store = ThemeStore::new(&dir);
+        let palette = builtin_themes()[0].palette.clone();
+        let named = |name: &str| Theme {
+            name: name.into(),
+            palette: palette.clone(),
+            builtin: false,
+        };
+        // `ocean.toml` holds "Sea" and `hand-made.toml` holds "Ocean": the stem of "Ocean" names the wrong file.
+        fs::write(dir.join("ocean.toml"), theme_to_toml(&named("Sea"))).unwrap();
+        fs::write(dir.join("hand-made.toml"), theme_to_toml(&named("Ocean"))).unwrap();
+        store.rename("Ocean", "Bay").unwrap();
+        assert!(!dir.join("hand-made.toml").exists());
+        assert!(dir.join("ocean.toml").exists(), "Sea's file must survive");
+        assert!(store.delete("Ocean").is_err());
+        assert_eq!(
+            store
+                .user_themes()
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Bay", "Sea"]
         );
         let _ = fs::remove_dir_all(&dir);
     }

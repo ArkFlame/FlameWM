@@ -122,9 +122,17 @@ impl App {
         let pane = tab.root.pane(tab.focused).or_else(|| tab.root.leaf());
         let program_title = pane.and_then(|pane| pane.session.screen.title.as_deref());
         let foreground = pane.and_then(|pane| pane.session.foreground_process());
-        // The shell's OSC 7 directory is what a `cd` reports; the foreground job's cwd is the fallback when it sent none.
+        // A directory reported from another host (ssh) is the only view of it, so it wins. A local OSC 7 report can be
+        // stale: a shell started inside the shell (`bash`) changes directory without reporting. The live `/proc` cwd of
+        // the foreground job is therefore read first, and the local report is the fallback when `/proc` gives none.
         let reported = pane.and_then(|pane| pane.session.screen.cwd.as_deref());
-        let dir = reported.or(foreground.as_ref().map(|(dir, _)| dir.as_path()));
+        let remote = pane.is_some_and(|pane| pane.session.screen.cwd_remote);
+        let live = foreground.as_ref().map(|(dir, _)| dir.as_path());
+        let dir = if remote {
+            reported.or(live)
+        } else {
+            live.or(reported)
+        };
         let home = std::env::var_os("HOME").map(PathBuf::from);
         window_title(
             tab.title.as_deref(),

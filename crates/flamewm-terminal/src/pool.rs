@@ -11,8 +11,9 @@ pub struct Pool {
     pub runs: usize,
 }
 
-/// Smallest tier first. A window uses the smallest tier that fits its grid (see `app::pool_tier_for`).
-pub const TIERS: [Pool; 4] = [
+/// Smallest tier first. A window uses the smallest tier that fits its grid (see `app::pool_tier_for`). Both dimensions
+/// never shrink down the list, so the first tier that fits is the smallest one.
+pub const TIERS: [Pool; 5] = [
     Pool { rows: 24, runs: 80 },
     Pool {
         rows: 48,
@@ -23,9 +24,15 @@ pub const TIERS: [Pool; 4] = [
         runs: 192,
     },
     // Wider than 192 columns with alternating colours needs one run per cell (a 240-column window at 240 cells).
+    // Tall windows (a 4K or 5K display) take 144 rows, which the 96-row tiers could not hold.
     Pool {
-        rows: 96,
+        rows: 144,
         runs: 256,
+    },
+    // The widest grid the window allows (`app::grid_for` clamps to 400 columns), one run per cell at 400 columns.
+    Pool {
+        rows: 144,
+        runs: 400,
     },
 ];
 

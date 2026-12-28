@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::mem::size_of;
 
-use super::cell::{Cell, Color, Line};
+use super::cell::{Cell, Color, Line, attr};
 
 /// `len` consecutive cells that share one style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +211,17 @@ impl History {
             Self::Plain(line) => Some(line.as_mut_slice()),
             _ => None,
         }
+    }
+
+    /// Whether the line's last cell carries the soft-wrap mark, so its text continues on the next line. Every form
+    /// answers without a decode: a uniform line has one style, so its attributes are the last cell's too.
+    pub(super) fn is_wrapped(&self) -> bool {
+        let last = match self {
+            Self::Plain(line) => line.last().map(|cell| cell.attrs),
+            Self::Uniform { attrs, .. } => Some(*attrs),
+            Self::Packed { runs, .. } => runs.last().map(|run| run.attrs),
+        };
+        last.is_some_and(|attrs| attrs & attr::WRAPPED != 0)
     }
 
     /// Bytes this retained line holds in scrollback RAM: the allocated capacity of each buffer, by stored form, plus
