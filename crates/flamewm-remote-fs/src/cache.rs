@@ -30,6 +30,24 @@ type ListingPages = Arc<Vec<Arc<[Entry]>>>;
 /// Cached value: `(stored-at, listing pages, listing string bytes)`.
 type CacheEntry = (Instant, ListingPages, usize);
 
+/// Canonical spelling of a listing key. Trailing slashes are dropped from the path, so
+/// `sftp://h/srv/` and `sftp://h/srv` share one entry and an invalidation of either spelling
+/// reaches both. The root `/` and the empty home path keep distinct keys: only a path longer
+/// than one slash is trimmed, and a trimmed `//` becomes `/`, never the home spelling.
+fn canonical_key(key: &str) -> &str {
+    let authority_start = key.find("://").map_or(0, |i| i + 3);
+    let Some(offset) = key[authority_start..].find('/') else {
+        return key;
+    };
+    let path_start = authority_start + offset;
+    let trimmed = key[path_start..].trim_end_matches('/');
+    if trimmed.is_empty() {
+        &key[..=path_start]
+    } else {
+        &key[..path_start + trimmed.len()]
+    }
+}
+
 pub struct ListCache {
     ttl: Duration,
     /// Pages are the exact `Arc<[Entry]>` chunks streamed to the UI, so replay clones only
@@ -66,6 +84,7 @@ impl ListCache {
     }
 
     pub fn get(&mut self, key: &str) -> Option<ListingPages> {
+        let key = canonical_key(key);
         let (at, v, _) = self.map.get(key)?;
         if at.elapsed() > self.ttl {
             self.remove(key);
@@ -100,6 +119,11 @@ impl ListCache {
     /// invalidation happened since. Takes ownership of the page `Arc`s already sent
     /// to the UI, so caching costs zero `Entry` clones.
     pub fn put_pages(&mut self, key: String, pages: Vec<Arc<[Entry]>>, generation: u64) {
+        let key = if canonical_key(&key).len() == key.len() {
+            key
+        } else {
+            canonical_key(&key).to_owned()
+        };
         let bytes = listing_bytes(&pages);
         let total: usize = pages.iter().map(|p| p.len()).sum();
         if generation != self.generation || total > MAX_CACHED_ENTRIES || bytes > MAX_CACHED_BYTES {
@@ -139,7 +163,7 @@ impl ListCache {
 
     pub fn invalidate(&mut self, key: &str) {
         self.generation = self.generation.wrapping_add(1);
-        self.remove(key);
+        self.remove(canonical_key(key));
     }
 }
 
@@ -204,5 +228,31 @@ mod tests {
             );
         }
         assert_eq!(c.map.len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn trailing_slash_spellings_share_one_entry() {
+        let mut c = ListCache::new(Duration::from_secs(60));
+        c.put("sftp://h:22/srv/dir/".into(), Vec::new(), c.generation());
+        assert!(c.get("sftp://h:22/srv/dir").is_some());
+        c.invalidate("sftp://h:22/srv/dir");
+        assert!(
+            c.get("sftp://h:22/srv/dir/").is_none(),
+            "invalidating the bare spelling must drop the slash spelling"
+        );
+        c.put("sftp://h:22/~/".into(), Vec::new(), c.generation());
+        assert!(c.get("sftp://h:22/~").is_some());
+    }
+
+    #[test]
+    fn root_and_home_keys_stay_distinct() {
+        let mut c = ListCache::new(Duration::from_secs(60));
+        c.put("sftp://h:22/".into(), Vec::new(), c.generation());
+        assert!(c.get("sftp://h:22/").is_some());
+        assert!(
+            c.get("sftp://h:22").is_none(),
+            "root and home are different listings"
+        );
+        assert!(c.get("sftp://h:22//").is_some());
     }
 }
