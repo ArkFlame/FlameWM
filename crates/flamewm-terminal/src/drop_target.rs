@@ -108,6 +108,7 @@ impl App {
                 match payload {
                     DropPayload::Uris => self.drop_paths(paths),
                     DropPayload::ArkExtract { service, path } => self.start_ark_drop(service, path),
+                    DropPayload::Text(text) => self.send_paste(text.clone()),
                 }
                 true
             }

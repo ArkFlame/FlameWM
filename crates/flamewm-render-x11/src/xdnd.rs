@@ -135,7 +135,9 @@ pub struct FormatAtoms {
 /// The format chosen for one drag, with the atom(s) to convert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Offer {
-    /// `text/uri-list` (or `text/plain` fallback) carrying local file paths.
+    /// `text/plain`: a URI list when it parses as one, otherwise literal text.
+    Text(u64),
+    /// `text/uri-list` carrying local file paths.
     Paths(u64),
     /// Ark drag-out: a DBus service name and object path, converted in two steps.
     Ark { service: u64, path: u64 },
@@ -164,7 +166,7 @@ pub fn choose_offer(offered: &[u64], atoms: &FormatAtoms) -> Option<Offer> {
             path: atoms.ark_path,
         })
     } else if plain {
-        Some(Offer::Paths(atoms.text_plain))
+        Some(Offer::Text(atoms.text_plain))
     } else {
         None
     }
@@ -298,6 +300,12 @@ pub enum XdndRequest {
 /// Drop-target events for the window owner. Coordinates are window-relative logical px.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropEvent {
+    /// A `text/plain` drop that carries no file paths.
+    Text {
+        x: i32,
+        y: i32,
+        text: String,
+    },
     Enter {
         x: i32,
         y: i32,
@@ -337,7 +345,7 @@ pub enum Reply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Stage {
     Hover,
-    Paths { time: u64 },
+    Paths { time: u64, plain: bool },
     ArkService { time: u64, path_atom: u64 },
     ArkPath { time: u64, service: String },
 }
@@ -586,8 +594,11 @@ impl DropTarget {
             return Vec::new();
         };
         match session.offer {
-            Some(Offer::Paths(format)) => {
-                session.stage = Stage::Paths { time };
+            Some(offer @ (Offer::Paths(format) | Offer::Text(format))) => {
+                session.stage = Stage::Paths {
+                    time,
+                    plain: matches!(offer, Offer::Text(_)),
+                };
                 session.waiting_since = Some(Instant::now());
                 vec![Reply::Convert { format, time }]
             }
@@ -634,8 +645,11 @@ impl DropTarget {
         let source = session.source;
         match session.stage.clone() {
             Stage::Hover => (Vec::new(), Vec::new()),
-            Stage::Paths { .. } => {
-                let paths = data.map(|bytes| parse_uri_list(&bytes));
+            Stage::Paths { plain, .. } => {
+                let paths = data.as_deref().map(parse_uri_list);
+                if paths.as_ref().is_some_and(Vec::is_empty) && plain {
+                    return self.complete_text(data.unwrap_or_default());
+                }
                 self.complete_paths(paths)
             }
             Stage::ArkService { time, path_atom } => {
@@ -695,6 +709,23 @@ impl DropTarget {
             vec![Reply::Finished {
                 source,
                 accepted: false,
+            }],
+        )
+    }
+
+    fn complete_text(&mut self, bytes: Vec<u8>) -> (Vec<DropEvent>, Vec<Reply>) {
+        let Some(session) = self.session.take() else {
+            return (Vec::new(), Vec::new());
+        };
+        let text = String::from_utf8_lossy(&bytes).replace('\0', "");
+        let accepted = !text.is_empty();
+        let (x, y) = session.position;
+        let events = accepted.then(|| DropEvent::Text { x, y, text });
+        (
+            events.into_iter().collect(),
+            vec![Reply::Finished {
+                source: session.source,
+                accepted,
             }],
         )
     }
@@ -959,6 +990,22 @@ mod tests {
 
 #[cfg(test)]
 mod ark_and_guard_tests {
+    #[test]
+    fn plain_text_drop_delivers_the_text() {
+        let mut target = DropTarget::default();
+        target.enter_offer(&enter(7, [4, 0, 0]), choose_offer(&[4], &ATOMS));
+        target.drop_requested(7, 1);
+        let (events, _) = target.selection_bytes(Some(b"echo hi".to_vec()));
+        assert_eq!(
+            events,
+            vec![DropEvent::Text {
+                x: 0,
+                y: 0,
+                text: "echo hi".to_owned()
+            }]
+        );
+    }
+
     use super::*;
 
     const ATOMS: FormatAtoms = FormatAtoms {
@@ -982,7 +1029,7 @@ mod ark_and_guard_tests {
                 path: 3
             })
         );
-        assert_eq!(choose_offer(&[2, 4], &ATOMS), Some(Offer::Paths(4)));
+        assert_eq!(choose_offer(&[2, 4], &ATOMS), Some(Offer::Text(4)));
         assert_eq!(
             choose_offer(&[3], &ATOMS),
             None,

@@ -18,7 +18,8 @@ use flamewm_render_core::{ActionEvent, ActionPhase, RuntimeDocument};
 use super::*;
 use crate::config::{
     FILE_DRAG_DROP_ACTION, FILE_DRAG_DROP_MOVE_ACTION, FILE_DRAG_ENTER_ACTION,
-    FILE_DRAG_EXTRACT_ACTION, FILE_DRAG_LEAVE_ACTION, FILE_DRAG_OVER_ACTION, FileDragSlot,
+    FILE_DRAG_EXTRACT_ACTION, FILE_DRAG_LEAVE_ACTION, FILE_DRAG_OVER_ACTION, FILE_DRAG_TEXT_ACTION,
+    FileDragSlot,
 };
 use crate::xdnd::{self as protocol, DropEvent, DropTarget, FormatAtoms, Reply, XdndRequest};
 use crate::xlib_ext::{
@@ -415,6 +416,7 @@ fn drag_action_event(event: DropEvent, hover: Option<&str>) -> ActionEvent {
             y,
             Some(format!("{service}\u{1f}{path}")),
         ),
+        DropEvent::Text { x, y, text } => (FILE_DRAG_TEXT_ACTION, x, y, Some(text)),
         DropEvent::Drop {
             x,
             y,

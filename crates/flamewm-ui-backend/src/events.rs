@@ -78,8 +78,13 @@ pub enum UiDragEvent {
 /// extract the source's selection into the window's current folder over `DBus`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropPayload {
+    /// Literal dragged text.
+    Text(String),
     Uris,
-    ArkExtract { service: String, path: String },
+    ArkExtract {
+        service: String,
+        path: String,
+    },
 }
 
 /// The action the drag source requested for a drop. A move is only a request: the owner decides

@@ -41,6 +41,7 @@ pub const FILE_DRAG_DROP_ACTION: &str = "__flamewm.window.drag.drop";
 pub const FILE_DRAG_DROP_MOVE_ACTION: &str = "__flamewm.window.drag.drop.move";
 /// Ark drag-out drop; `text` is `service` + U+001F + `object path`.
 pub const FILE_DRAG_EXTRACT_ACTION: &str = "__flamewm.window.drag.extract";
+pub const FILE_DRAG_TEXT_ACTION: &str = "__flamewm.window.drag.text";
 
 /// Outgoing file-drag request: written by the UI, taken by the X11 event loop after the event
 /// that requested it. `Some(paths)` starts a modal XDND drag with absolute `paths`.

@@ -113,6 +113,13 @@ fn drag_event(event: &flamewm_render_core::ActionEvent) -> Option<UiDragEvent> {
             action: UiDragAction::Move,
             payload: DropPayload::Uris,
         },
+        flamewm_render_x11::FILE_DRAG_TEXT_ACTION => UiDragEvent::Drop {
+            x,
+            y,
+            paths: Vec::new(),
+            action: UiDragAction::Copy,
+            payload: DropPayload::Text(event.text.as_deref().unwrap_or_default().to_owned()),
+        },
         flamewm_render_x11::FILE_DRAG_EXTRACT_ACTION => {
             let (service, path) = event
                 .text

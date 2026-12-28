@@ -53,6 +53,9 @@ impl App {
             return;
         }
         let mods = Mods::from_names(event.modifiers.iter());
+        if self.plain_ctrl_clipboard(&event.key, mods) {
+            return;
+        }
         let shortcut = keys::shortcut(&event.key, mods);
         if let Some(shortcut) = shortcut
             && !matches!(shortcut, Shortcut::SelectAll | Shortcut::ClearScrollback)
@@ -268,6 +271,29 @@ impl App {
     /// Whether the focused pane's shell is at its prompt. See [`pane_at_prompt`].
     pub(super) fn at_prompt(&self) -> bool {
         self.focused_pane().is_some_and(pane_at_prompt)
+    }
+
+    /// Plain Ctrl+C copies when the focused pane has a selection, then drops it so the next press interrupts.
+    /// Plain Ctrl+V pastes outside full-screen programs, which keep their own ^V. Returns whether the key was used.
+    fn plain_ctrl_clipboard(&mut self, key: &str, mods: Mods) -> bool {
+        if !mods.ctrl || mods.shift || mods.alt || !matches!(self.view, View::Terminal) {
+            return false;
+        }
+        let Some(pane) = self.focused_pane_mut() else {
+            return false;
+        };
+        if key.eq_ignore_ascii_case("c") && pane.selection.is_some() {
+            self.copy_to_clipboard();
+            if let Some(pane) = self.focused_pane_mut() {
+                pane.selection = None;
+            }
+            true
+        } else if key.eq_ignore_ascii_case("v") && !pane.session.screen.alt_active() {
+            self.paste();
+            true
+        } else {
+            false
+        }
     }
 
     fn shortcut(&mut self, shortcut: Shortcut) {
