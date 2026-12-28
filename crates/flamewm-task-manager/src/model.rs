@@ -1055,7 +1055,14 @@ fn signal_with(
     if !check_identity(pid, start) {
         return Err(changed());
     }
-    kill_process(target, signal).map_err(|error| error.to_string())
+    kill_process(target, signal).map_err(|error| error.to_string())?;
+    // The pidfd path above sends CONT after TERM so a stopped (Ctrl-Z) target actually dies. Without
+    // pidfds this path must do the same, and only while the identity still holds, so CONT never
+    // resumes a recycled PID's stopped process.
+    if signal == Signal::TERM && check_identity(pid, start) {
+        let _ = kill_process(target, Signal::CONT);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1137,6 +1144,24 @@ mod tests {
         assert_eq!(status.signal(), Some(Signal::TERM.as_raw()));
         assert!(terminate(1, 0).is_err());
         assert!(terminate(u32::MAX, 0).is_err());
+    }
+
+    #[test]
+    fn fallback_terminate_resumes_a_stopped_child() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = child_start(pid);
+        kill_process(Pid::from_raw(pid as i32).unwrap(), Signal::STOP).unwrap();
+        // No pidfd: the numeric-PID path must send SIGCONT after SIGTERM, or the stopped child
+        // would never see the queued TERM and `wait` would not return.
+        let result = terminate_with(pid, start, |_| Err(Errno::NOSYS));
+        let status = child.wait().unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(status.signal(), Some(Signal::TERM.as_raw()));
     }
 
     fn child_start(pid: u32) -> u64 {
