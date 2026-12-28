@@ -348,8 +348,12 @@ impl PortalFileChooser {
     }
 
     fn add_response_match(&self, request_path: &str) -> FlameResult<()> {
+        self.add_match(&response_match_rule(request_path))
+    }
+
+    fn add_match(&self, rule: &str) -> FlameResult<()> {
         let add_match = method_call(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, "AddMatch")?
-            .append1(response_match_rule(request_path));
+            .append1(rule.to_owned());
         self.pump.send_with_reply(add_match, self.timeout)?;
         Ok(())
     }
@@ -393,12 +397,34 @@ impl PortalFileChooser {
     where
         A: Fn(&str) -> FlameResult<PathBuf>,
     {
+        // A portal that exits mid-dialog never sends `Response`. Watching the answering peer's
+        // release fails the chooser at once instead of holding it for the whole response timeout.
+        let release_rule = owner_released_rule(portal_owner);
+        self.add_match(&release_rule)?;
+        let outcome = self.await_response(request_path, portal_owner, accept);
+        self.remove_match(&release_rule);
+        outcome
+    }
+
+    fn await_response<A>(
+        &self,
+        request_path: &str,
+        portal_owner: &str,
+        accept: &A,
+    ) -> FlameResult<Option<PathBuf>>
+    where
+        A: Fn(&str) -> FlameResult<PathBuf>,
+    {
         let deadline = Instant::now() + self.response_timeout;
         loop {
             let mut result = None;
+            let mut released = false;
             let visited = self.pump.on_ready(|message| {
                 if is_response_signal(message, request_path, portal_owner) {
                     result = Some(parse_response(message.get_items(), accept));
+                    MessageDisposition::Handled
+                } else if is_owner_released(message, portal_owner) {
+                    released = true;
                     MessageDisposition::Handled
                 } else {
                     MessageDisposition::Unhandled
@@ -406,6 +432,9 @@ impl PortalFileChooser {
             })?;
             if let Some(result) = result {
                 return result;
+            }
+            if released {
+                return Err(portal_stopped_error());
             }
             // A closed peer leaves the fd readable forever, so `wait_ready` would return at once on
             // every pass and spin until the deadline. Fail now instead.
@@ -432,7 +461,13 @@ impl PortalFileChooser {
 /// One portal filter: a display name and its glob patterns.
 type Filter = (&'static str, &'static [&'static str]);
 
+/// Every extension `file_uri_to_path` accepts. The portal opens with the first filter selected,
+/// so the all-images filter leads; a PNG-first list hid JPEG, WebP and SVG wallpapers by default.
+const WALLPAPER_IMAGE_PATTERNS: &[&str] = &[
+    "*.png", "*.webp", "*.jpg", "*.jpeg", "*.gif", "*.svg", "*.ppm",
+];
 const WALLPAPER_FILTERS: &[Filter] = &[
+    ("Images", WALLPAPER_IMAGE_PATTERNS),
     ("PNG", &["*.png"]),
     ("WebP", &["*.webp"]),
     ("JPEG", &["*.jpg", "*.jpeg"]),
@@ -576,6 +611,39 @@ fn random_handle_token(prefix: &str) -> FlameResult<String> {
         let _ = write!(token, "{byte:02x}");
     }
     Ok(token)
+}
+
+/// Match rule for the bus daemon's `NameOwnerChanged` that releases `owner`, the unique name that
+/// answers a request. Added and removed around each response wait.
+fn owner_released_rule(owner: &str) -> String {
+    format!(
+        "type='signal',sender='{DBUS_SERVICE}',path='{DBUS_PATH}',interface='{DBUS_INTERFACE}',member='{NAME_OWNER_CHANGED}',arg0='{owner}'"
+    )
+}
+
+/// True for the bus daemon's `NameOwnerChanged(owner, old, "")`: the peer answering the request
+/// has left the bus.
+fn is_owner_released(message: &Message, owner: &str) -> bool {
+    message.msg_type() == dbus::MessageType::Signal
+        && flamewm_dbus_reactor::sent_by_bus_daemon(message)
+        && message
+            .interface()
+            .is_some_and(|value| value == DBUS_INTERFACE)
+        && message
+            .member()
+            .is_some_and(|value| value == NAME_OWNER_CHANGED)
+        && owner_released(&message.get_items(), owner)
+}
+
+fn owner_released(items: &[MessageItem], owner: &str) -> bool {
+    let [MessageItem::Str(name), _, MessageItem::Str(new_owner)] = items else {
+        return false;
+    };
+    name.as_str() == owner && new_owner.is_empty()
+}
+
+fn portal_stopped_error() -> FlameError {
+    FlameError::unavailable("portal FileChooser stopped before it answered the request")
 }
 
 fn bus_closed_error() -> FlameError {
@@ -875,13 +943,65 @@ mod tests {
                 && matches!(value.peel(), MessageItem::Bool(false))
         }));
         let serialized = format!("{values:?}");
-        assert!(serialized.contains("*.png"));
-        assert!(serialized.contains("*.svg"));
-        assert!(serialized.contains("*.ppm"));
-        assert!(serialized.contains("*.jpg"));
-        assert!(serialized.contains("*.jpeg"));
-        assert!(serialized.contains("*.webp"));
-        assert!(!serialized.contains("*.bmp"));
+        assert!(serialized.contains("*.[pP][nN][gG]"));
+        assert!(serialized.contains("*.[sS][vV][gG]"));
+        assert!(serialized.contains("*.[pP][pP][mM]"));
+        assert!(serialized.contains("*.[jJ][pP][gG]"));
+        assert!(serialized.contains("*.[jJ][pP][eE][gG]"));
+        assert!(serialized.contains("*.[wW][eE][bB][pP]"));
+        assert!(!serialized.contains("*.bmp") && !serialized.contains("*.[bB][mM][pP]"));
+    }
+
+    #[test]
+    fn glob_filters_match_upper_and_mixed_case_names() {
+        assert_eq!(case_insensitive_glob("*.jpg"), "*.[jJ][pP][gG]");
+        assert_eq!(case_insensitive_glob("*.tar.gz"), "*.[tT][aA][rR].[gG][zZ]");
+        assert_eq!(case_insensitive_glob("*.txz"), "*.[tT][xX][zZ]");
+    }
+
+    #[test]
+    fn wallpaper_chooser_opens_on_an_all_images_filter() {
+        let MessageItem::Dict(options) = wallpaper_options("test_token").expect("portal options")
+        else {
+            panic!("portal options must be a dictionary");
+        };
+        let serialized = format!("{:?}", options.into_vec());
+        let images = serialized
+            .find("\"Images\"")
+            .expect("all-images filter is offered");
+        let png = serialized.find("\"PNG\"").expect("png filter is offered");
+        // The portal selects the first filter by default, so the all-images filter must lead.
+        assert!(images < png, "all-images filter must precede the PNG-only filter");
+        for pattern in WALLPAPER_IMAGE_PATTERNS {
+            assert!(
+                serialized.contains(&case_insensitive_glob(pattern)),
+                "{pattern} missing from the all-images filter"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_release_counts_only_the_answering_peer_leaving() {
+        let items = |name: &str, new_owner: &str| {
+            [
+                MessageItem::Str(name.to_owned()),
+                MessageItem::Str(":1.7".to_owned()),
+                MessageItem::Str(new_owner.to_owned()),
+            ]
+        };
+        assert!(owner_released(&items(":1.7", ""), ":1.7"));
+        // Another peer leaving, or the answering name gaining a new owner, is not a release.
+        assert!(!owner_released(&items(":1.8", ""), ":1.7"));
+        assert!(!owner_released(&items(":1.7", ":1.9"), ":1.7"));
+        assert!(!owner_released(&[MessageItem::UInt32(1)], ":1.7"));
+    }
+
+    #[test]
+    fn owner_release_rule_names_the_answering_peer() {
+        let rule = owner_released_rule(":1.7");
+        assert!(rule.contains("member='NameOwnerChanged'"));
+        assert!(rule.contains("arg0=':1.7'"));
+        assert!(rule.contains("sender='org.freedesktop.DBus'"));
     }
 
     #[test]
@@ -955,8 +1075,8 @@ mod tests {
             panic!("archive options must be a dictionary");
         };
         let archive = format!("{:?}", archive.into_vec());
-        assert!(archive.contains("*.tar.gz") && archive.contains("*.txz"));
-        assert!(!archive.contains("*.png"));
+        assert!(archive.contains("*.[tT][aA][rR].[gG][zZ]") && archive.contains("*.[tT][xX][zZ]"));
+        assert!(!archive.contains("[pP][nN][gG]"));
 
         let MessageItem::Dict(folder) = theme_source_options("tok", true).expect("folder options")
         else {
