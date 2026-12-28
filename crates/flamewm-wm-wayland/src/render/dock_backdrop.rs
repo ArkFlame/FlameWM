@@ -987,7 +987,7 @@ fn advance_dock_readback(renderer: &mut GlowRenderer, state: &State) -> Result<(
     drop(readback);
     let (dims, blur_percent) = (capture.dims, capture.key.material.blur);
     let scale = f64::from(capture.key.scale_milli) / 1000.0;
-    match start_blur(state, dims, scale, blur_percent, parts)? {
+    match start_blur(state, dims, scale, blur_percent, parts, None)? {
         BlurOutcome::Done(blurred) => install_dock(state, capture, blurred),
         BlurOutcome::Queued(result) => DOCK_PENDING.with_borrow_mut(|slot| {
             *slot = Some(DockPending {

@@ -466,6 +466,15 @@ impl Service {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
+    /// Makes the shell's pointer-output view current before a request that depends on it. The mirror
+    /// takes the pointer only in a sync, and plain pointer motion requests none, so this runs the sync
+    /// and publish that `turn` ends with, ahead of the request on the same bus connection.
+    pub(crate) fn publish_pointer_output(&self, state: &mut State) {
+        self.sync(state);
+        self.publish_changes();
+        self.publish_system();
+    }
+
     /// Dispatches pending bus traffic, applies the queued commands and keeps signals current.
     /// Runs one bus turn. Returns whether anything happened (a message was dispatched or a command
     /// applied), which drives the idle back-off in `install`.

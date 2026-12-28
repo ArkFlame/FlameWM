@@ -10,8 +10,12 @@
 :root { --rim:#ffffff7f; --text:#f1f2f3; --pressed-fill:#ffffff26; }
 .context-menu { position:absolute; left:0px; top:0px; min-width:205px; padding:5px; display:flex; flex-direction:column; color:var(--text); border:1px solid var(--rim); border-radius:12px; box-sizing:border-box; cursor:default; }
 .context-menu .menu-header, .context-menu button { border-width:0px; box-sizing:border-box; }
-.menu-row { min-width:195px; height:31px; display:flex; align-items:center; gap:9px; padding-left:8px; background:transparent; color:var(--text); border:1px solid transparent; border-radius:3px; box-sizing:border-box; cursor:default; }
-.menu-row:hover, .menu-row.is-selected { background:var(--accent-select); border-color:var(--accent-select-edge); }
+/* Rows keep their 1px outline slot: the button reset above would otherwise zero it. */
+.context-menu .menu-row { border-width:1px; }
+/* Labels start at the left edge (the UA and explorer `button` rules centre flex content). */
+.menu-row { min-width:195px; height:31px; display:flex; align-items:center; justify-content:flex-start; gap:9px; padding-left:8px; background:transparent; color:var(--text); border:1px solid transparent; border-radius:3px; box-sizing:border-box; cursor:default; }
+/* Keyboard focus paints exactly the hover/selected style; no separate focus ring on menu rows. */
+.menu-row:hover, .menu-row.is-selected, .menu-row:focus-visible { background:var(--accent-select); border-color:var(--accent-select-edge); }
 .menu-row:active { background:var(--pressed-fill); }
 .menu-row img { width:16px; height:16px; display:block; flex-grow:0; }
 .menu-header { min-width:195px; min-height:31px; display:flex; align-items:center; padding-left:8px; box-sizing:border-box; }

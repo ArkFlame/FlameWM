@@ -425,35 +425,6 @@ impl State {
             flamewm_api::diag_eprintln!("flamewm-wayland: launch window not watched: {error}");
         }
     }
-
-    /// Emits a `com.arkflame.FlameWM1` signal on the session bus, the same signal the X11 WM sends.
-    /// Queued to one reused worker: fork/exec and the child's `/proc` priority reset never delay
-    /// the keyboard shortcut that requested the signal.
-    pub fn emit_control_signal(&self, member: &str) {
-        let request = SignalRequest {
-            program: "dbus-send".to_owned(),
-            args: vec![
-                "--session".to_owned(),
-                "--type=signal".to_owned(),
-                "/com/arkflame/FlameWM1".to_owned(),
-                format!("com.arkflame.FlameWM1.{member}"),
-            ],
-            display: self.display_number,
-            socket: self.socket_name.clone(),
-        };
-        match signal_worker().try_send(request) {
-            Ok(()) => {}
-            Err(TrySendError::Full(dropped)) => {
-                flamewm_api::diag_eprintln!(
-                    "flamewm-wayland: signal queue full ({SIGNAL_QUEUE_CAP}); dropped {}",
-                    dropped.program
-                );
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                flamewm_api::diag_eprintln!("flamewm-wayland: signal queue unavailable");
-            }
-        }
-    }
 }
 
 #[cfg(test)]

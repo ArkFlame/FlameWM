@@ -33,8 +33,10 @@ the shell (`settings_projection/palette.rs`), the desktop (`settings_values.rs`)
 ```
 
 - `.context-menu`: the panel (position it with a local rule such as `left`/`top`, nothing else).
-- `.menu-row`: an action row. Hover (`:hover`) and `.is-selected` paint the shared selected style.
-  `:active` paints the pressed fill.
+- `.menu-row`: an action row. Hover (`:hover`), `.is-selected` and keyboard focus (`:focus-visible`)
+  paint the shared selected style. `:active` paints the pressed fill. Labels are left aligned.
+- Menu items that are not `.menu-row` (widget cards, steps, add buttons) reuse the same two tokens:
+  `background:var(--accent-select); border-color:var(--accent-select-edge)` and a 1px border slot.
 - `.menu-header`: a non-interactive heading row.
 - `.menu-separator`: a divider.
 

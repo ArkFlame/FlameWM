@@ -29,6 +29,35 @@ pub(super) fn resolve_control_output(
         .cloned()
 }
 
+/// Start's target for an unrequested (global) open. The Super tap is pressed where the pointer is,
+/// so a live pointer panel wins over the focused window's output. Everything else keeps the shared
+/// choice.
+pub(super) fn resolve_start_output(
+    requested: Option<&flamewm_api::OutputId>,
+    panel_outputs: &[flamewm_api::OutputId],
+    connected_outputs: &[flamewm_api::OutputId],
+    focused_output: Option<&flamewm_api::OutputId>,
+    pointer_output: Option<&flamewm_api::OutputId>,
+    primary_outputs: &[flamewm_api::OutputId],
+) -> Option<flamewm_api::OutputId> {
+    let pointer_panel = pointer_output.filter(|pointer| {
+        requested.is_none()
+            && panel_outputs.contains(pointer)
+            && connected_outputs.contains(pointer)
+    });
+    if let Some(pointer) = pointer_panel {
+        return Some(pointer.clone());
+    }
+    resolve_control_output(
+        requested,
+        panel_outputs,
+        connected_outputs,
+        focused_output,
+        pointer_output,
+        primary_outputs,
+    )
+}
+
 pub(super) fn interaction_target_is_current(
     requested: Option<&flamewm_api::OutputId>,
     origin: &flamewm_api::OutputId,

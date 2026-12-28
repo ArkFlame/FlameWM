@@ -670,6 +670,9 @@ impl State {
                         state.super_forwarded = false;
                         return FilterResult::Intercept(None);
                     }
+                    // Any other press makes Super a chord, not a tap. Cleared before the early returns
+                    // below (Escape, Alt+Return, grabs), which would otherwise leave the tap armed.
+                    state.super_tap = false;
                     // Escape closes an open Alt+Tab switcher without activating; the press and its
                     // release are consumed so the focused game never sees the key.
                     if (raw_code == Some(KEYSYM_ESCAPE) || modified_code == KEYSYM_ESCAPE)
@@ -711,7 +714,6 @@ impl State {
                             }
                         }
                     }
-                    state.super_tap = false;
                     // Unshifted symbol first: `Ctrl+Alt` is level 3 on several layouts, where
                     // `modified_sym` names a different keysym than the chord (or no single keysym).
                     // Lowercase in place: the lookup needs lowercase names only.
