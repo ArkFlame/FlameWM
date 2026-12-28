@@ -77,7 +77,7 @@ class Pass27Contracts(unittest.TestCase):
         self.assertIn('"$ROOT/packaging/xdg-desktop-portal/flamewm-portals.conf" \\', package)
     def test_display_cards_control_native_layout(self):
         ui = source('ui/settings.html')
-        settings = ''.join(source(p) for p in ('crates/flamewm-settings/src/lib.rs', 'crates/flamewm-settings/src/app_impl_1.rs', 'crates/flamewm-settings/src/app_impl_2.rs'))
+        settings = ''.join(source(p) for p in ('crates/flamewm-settings/src/lib.rs', 'crates/flamewm-settings/src/app_impl_1.rs', 'crates/flamewm-settings/src/app_impl_1/drag.rs', 'crates/flamewm-settings/src/app_impl_1/key.rs', 'crates/flamewm-settings/src/app_impl_1/canvas.rs', 'crates/flamewm-settings/src/app_impl_1/pages.rs', 'crates/flamewm-settings/src/app_impl_1/poll.rs', 'crates/flamewm-settings/src/app_impl_1/refresh.rs', 'crates/flamewm-settings/src/app_impl_1/execute.rs', 'crates/flamewm-settings/src/app_impl_1/defaults_text.rs', 'crates/flamewm-settings/src/app_impl_2.rs', 'crates/flamewm-settings/src/settings_jobs.rs'))
         self.assertIn('settings.display.arrange.left', ui)
         self.assertIn('settings.display.arrange.right', ui)
         self.assertIn('monitor_drag: Option<(usize, f32, u64, OutputId)>', settings)
@@ -86,8 +86,9 @@ class Pass27Contracts(unittest.TestCase):
         self.assertIn('display_layout::plan(snapshot, &output, side)', settings)
         # Apply/verify moved to the WM keep/revert transaction (commit 1ab970ec);
         # Settings persists the order only after a kept transaction.
-        self.assertIn('set_display_arrangement(display_layout::placements(&layout)', settings)
-        self.assertIn('display_layout::persist_kept(&layout)', settings)
+        self.assertIn('SettingsJob::SetDisplayArrangement {', settings)
+        self.assertIn('placements: display_layout::placements(&layout),', settings)
+        self.assertIn('display_layout::persist_kept(&plan, snapshot, rotation)', settings)
         self.assertIn('ordered_output_indices()', settings)
 
 if __name__ == '__main__': unittest.main()

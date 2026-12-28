@@ -50,7 +50,7 @@ button:active { background:var(--pressed-fill); }
 .columns { position:absolute; left:201px; top:81px; width:200px; height:29px; display:flex; flex-direction:row; align-items:center; background:var(--card); overflow:hidden; }
 .entry { justify-content:flex-start; position:absolute; height:35px; display:flex; flex-direction:row; align-items:center; overflow:hidden; border-radius:0px; }
 .entry:hover { background:var(--accent-soft); }
-.entry:focus-visible { outline:1px solid var(--focus-ring); outline-offset:-1px; }
+.entry:focus-visible { border:1px solid var(--focus-ring); }
 .head { color:var(--text); font-size:12px; }
 .cell-name { height:35px; flex-grow:1; min-width:0; padding-left:14px; display:flex; flex-direction:row; align-items:center; gap:12px; white-space:nowrap; overflow:hidden; }
 .row-ico { width:18px; height:18px; flex-grow:0; }
