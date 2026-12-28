@@ -175,6 +175,17 @@ static int run_one(Display *d, int argc, char **argv, int *i) {
         usleep(50000);
         XTestFakeButtonEvent(d, b, False, CurrentTime); XSync(d, False);
         *i += 2;
+    } else if (!strcmp(cmd, "down") || !strcmp(cmd, "up")) {
+        /* Button held across commands: "down 1 ... sleep MS ... up 1" in one process, since XTEST
+           state can reset when the injecting client exits. */
+        NEED(1);
+        XTestFakeButtonEvent(d, (unsigned int)atoi(argv[*i + 1]), !strcmp(cmd, "down"), CurrentTime);
+        XSync(d, False);
+        *i += 2;
+    } else if (!strcmp(cmd, "sleep")) {
+        NEED(1);
+        usleep((useconds_t)atol(argv[*i + 1]) * 1000);
+        *i += 2;
     } else if (!strcmp(cmd, "key")) {
         NEED(2);
         int down;

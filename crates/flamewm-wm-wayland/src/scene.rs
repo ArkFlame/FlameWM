@@ -466,14 +466,19 @@ pub(crate) fn dock_under_active_cover(state: &State, entry: &crate::xwayland::Un
     );
     // A Dock may span several outputs (one row-wide panel), so every output its rect touches is checked:
     // an active cover on any of them hides the part of the Dock it draws over.
-    state.output_handles.iter().any(|output| {
-        let out = state.output_rect_of_handle(output);
-        let touches = dock.x < out.x + out.w
-            && out.x < dock.x + dock.w
-            && dock.y < out.y + out.h
-            && out.y < dock.y + dock.h;
-        touches && walk_cover_on(state, output).is_some_and(|id| cover_active_on(state, output, id))
-    })
+    // The primary is `state.output` (no entry in `output_handles` on the nested backend, where the
+    // virtual outputs are the handles), so both lists are walked, as screencopy does.
+    std::iter::once(&state.output)
+        .chain(state.output_handles.iter())
+        .any(|output| {
+            let out = state.output_rect_of_handle(output);
+            let touches = dock.x < out.x + out.w
+                && out.x < dock.x + dock.w
+                && dock.y < out.y + out.h
+                && out.y < dock.y + dock.h;
+            touches
+                && walk_cover_on(state, output).is_some_and(|id| cover_active_on(state, output, id))
+        })
 }
 
 fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem) -> bool) {

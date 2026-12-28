@@ -16,8 +16,71 @@ fn reported_primary(state: &State) -> &str {
         .unwrap_or(&state.primary_name)
 }
 
+/// Nested backend with debug virtual outputs: the host window is row 0 (no handle), each extra
+/// output is a row with its own handle, as on DRM. Both stacks see the same output list.
+fn nested_multi(state: &State) -> bool {
+    !state.drm_layout_initialized && !state.output_handles.is_empty()
+}
+
+/// One output row built from its layout name and live handle. `None` when the handle has no mode.
+fn handle_snapshot(
+    state: &State,
+    name: &str,
+    output: &smithay::output::Output,
+    primary: bool,
+) -> Option<OutputSnapshot> {
+    let mode = output.current_mode()?;
+    Some(OutputSnapshot {
+        id: OutputId::new(crate::output_layout::connector_output_key(name)),
+        connector: name.to_owned(),
+        edid_identity: String::new(),
+        connected: true,
+        primary,
+        geometry: to_api_rect(state.output_rect_on(name)),
+        current_mode: ModeId(1),
+        modes: vec![DisplayMode {
+            id: ModeId(1),
+            resolution: Size::new(mode.size.w, mode.size.h),
+            refresh_millihz: mode.refresh,
+            preferred: true,
+        }],
+        shell_scale_percent: (output.current_scale().fractional_scale() * 100.0).round() as u16,
+        rotation: flamewm_api::display::Rotation::Normal,
+    })
+}
+
 /// Nested output keeps its historical ID. DRM outputs use connector names.
 pub(super) fn display_outputs(state: &State) -> Vec<OutputSnapshot> {
+    if nested_multi(state) {
+        let geometry = to_api_rect(state.output_rect());
+        let host = OutputSnapshot {
+            id: WaylandDesktop::output_id(),
+            connector: state.primary_name.clone(),
+            edid_identity: String::new(),
+            connected: true,
+            primary: true,
+            geometry,
+            current_mode: ModeId(1),
+            modes: vec![DisplayMode {
+                id: ModeId(1),
+                resolution: Size::new(geometry.width, geometry.height),
+                refresh_millihz: 60_000,
+                preferred: true,
+            }],
+            shell_scale_percent: (state.output_scale() * 100.0).round() as u16,
+            rotation: flamewm_api::display::Rotation::Normal,
+        };
+        return std::iter::once(host)
+            .chain(
+                state
+                    .layout_outputs
+                    .iter()
+                    .skip(1)
+                    .zip(&state.output_handles)
+                    .filter_map(|(name, output)| handle_snapshot(state, name, output, false)),
+            )
+            .collect();
+    }
     if !state.drm_layout_initialized {
         let geometry = to_api_rect(state.output_rect());
         return vec![OutputSnapshot {
@@ -46,35 +109,22 @@ pub(super) fn display_outputs(state: &State) -> Vec<OutputSnapshot> {
         .zip(&state.output_handles)
         .enumerate()
         .filter_map(|(index, (name, output))| {
-            let mode = output.current_mode()?;
-            Some(OutputSnapshot {
-                id: OutputId::new(crate::output_layout::connector_output_key(name)),
-                connector: name.clone(),
-                edid_identity: String::new(),
-                connected: true,
-                primary: if primary_present {
-                    name == primary
-                } else {
-                    index == 0
-                },
-                geometry: to_api_rect(state.output_rect_on(name)),
-                current_mode: ModeId(1),
-                modes: vec![DisplayMode {
-                    id: ModeId(1),
-                    resolution: Size::new(mode.size.w, mode.size.h),
-                    refresh_millihz: mode.refresh,
-                    preferred: true,
-                }],
-                shell_scale_percent: (output.current_scale().fractional_scale() * 100.0).round()
-                    as u16,
-                rotation: flamewm_api::display::Rotation::Normal,
-            })
+            let is_primary = if primary_present {
+                name == primary
+            } else {
+                index == 0
+            };
+            handle_snapshot(state, name, output, is_primary)
         })
         .collect()
 }
 
 /// Checks the live display state without allocating snapshots on every pointer event.
 pub(super) fn displays_match(outputs: &[OutputSnapshot], state: &State) -> bool {
+    if nested_multi(state) {
+        // Debug-only path (virtual outputs on the host window): rebuilding the list is cheap enough.
+        return outputs == display_outputs(state).as_slice();
+    }
     if !state.drm_layout_initialized {
         return outputs.len() == 1
             && outputs[0].id.as_str() == OUTPUT_NAME
@@ -113,7 +163,7 @@ pub(super) fn displays_match(outputs: &[OutputSnapshot], state: &State) -> bool 
 }
 
 fn work_area_for_output(state: &State, output: &OutputSnapshot) -> Rect {
-    if state.drm_layout_initialized {
+    if state.drm_layout_initialized || nested_multi(state) {
         to_api_rect(state.work_area_on(&output.connector))
     } else {
         to_api_rect(state.work_area())

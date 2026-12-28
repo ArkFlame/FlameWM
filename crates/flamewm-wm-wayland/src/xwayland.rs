@@ -215,6 +215,8 @@ pub struct Props {
     /// explorer and other X11 launchers broadcast on the root. They are reassembled into `startup_messages`.
     startup_begin: Atom,
     startup_cont: Atom,
+    /// `_NET_ACTIVE_WINDOW`: the WM writes it on every X focus assert, see `publish_active_window`.
+    net_active_window: Atom,
     startup_fragments: Fragments,
     /// Complete startup messages drained since the last [`Props::take_startup_messages`].
     startup_messages: Vec<StartupMessage>,
@@ -312,6 +314,7 @@ impl Props {
             notification,
             startup_begin,
             startup_cont,
+            net_active_window,
         ] = intern_atoms(
             &conn,
             [
@@ -339,6 +342,7 @@ impl Props {
                 "_NET_WM_WINDOW_TYPE_NOTIFICATION",
                 "_NET_STARTUP_INFO_BEGIN",
                 "_NET_STARTUP_INFO",
+                "_NET_ACTIVE_WINDOW",
             ],
         )?;
         // Startup messages arrive on the root as client messages, and only a client that selected
@@ -392,6 +396,7 @@ impl Props {
             last_dock_poll: std::cell::Cell::new(None),
             startup_begin,
             startup_cont,
+            net_active_window,
             startup_fragments: Fragments::default(),
             startup_messages: Vec::new(),
             conn,
@@ -415,9 +420,25 @@ impl Props {
             smithay::reexports::x11rb::CURRENT_TIME,
         );
         if focus.is_ok() {
+            self.publish_active_window(window);
             let _ = self.conn.flush();
             self.last_focus.set(Some(window));
         }
+    }
+
+    /// EWMH: the window manager owns `_NET_ACTIVE_WINDOW`. Smithay's X WM rewrites it from every
+    /// FocusIn/FocusOut it sees, so a game that holds X focus would read the root as active. Written
+    /// with each focus assert, so the property names the window that X input focus was given.
+    fn publish_active_window(&self, window: X11Window) {
+        let root = self.conn.setup().roots[0].root;
+        PROPERTY_WRITES.hit();
+        let _ = self.conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            self.net_active_window,
+            AtomEnum::WINDOW,
+            &[window],
+        );
     }
 
     /// Forgets an XID that left the X11 scene. A later remap of the same XID must send focus again.

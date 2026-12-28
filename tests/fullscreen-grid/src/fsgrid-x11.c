@@ -248,8 +248,14 @@ int main(int argc, char **argv) {
                          e.xbutton.button, e.xbutton.x, e.xbutton.y, e.xbutton.x_root, e.xbutton.y_root,
                          e.xbutton.state);
             break;
+        case FocusIn:
+            fsgrid_event("focus_in", ",\"detail\":%d,\"mode\":%d", e.xfocus.detail, e.xfocus.mode);
+            break;
+        case FocusOut:
+            fsgrid_event("focus_out", ",\"detail\":%d,\"mode\":%d", e.xfocus.detail, e.xfocus.mode);
+            break;
         case MotionNotify:
-            fsgrid_event("motion", ",\"x\":%d,\"y\":%d,\"root_x\":%d,\"root_y\":%d",
+            fsgrid_event("motion",",\"x\":%d,\"y\":%d,\"root_x\":%d,\"root_y\":%d",
                          e.xmotion.x, e.xmotion.y, e.xmotion.x_root, e.xmotion.y_root);
             break;
         case KeyPress: {

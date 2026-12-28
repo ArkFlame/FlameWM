@@ -150,6 +150,8 @@ if [[ "${1:-}" == --inside ]]; then
     settle 6 # desktop and shell map their windows after the WM is up
     inner_windows >"$OUT/windows-$SC-start.txt"
     DISPLAY="$INNER" xwininfo -root -tree >"$OUT/tree-$SC-start.txt"
+    DISPLAY="$INNER" xrandr --listmonitors >"$OUT/randr-$SC-monitors.txt" 2>&1 || true
+    DISPLAY="$INNER" xrandr -q >"$OUT/randr-$SC-query.txt" 2>&1 || true
 
     # ---- check 1: device scale ----------------------------------------------------------
     DS="$(device_scale)"
@@ -170,24 +172,32 @@ if [[ "${1:-}" == --inside ]]; then
     # ---- check 2: per-output panel and desktop geometry ---------------------------------
     # FlameWM windows on the primary (x < origin) must be as wide as its logical size; windows on
     # the virtual output (x >= origin) must be as wide as the virtual logical size.
-    geometry_ok=0; geometry_detail="no FlameWM windows"
-    primary_w=$LOGICAL_W_PRIMARY; virt_w=$VIRTUAL_LOGICAL_W
-    if [[ "$SC" == uniform ]]; then primary_w=$((PHYSICAL_W * 100 / 125)); fi
-    bad=0; seen_primary=0; seen_virtual=0; lines=""
+    # Logical sizes: physical mode divided by the output's scale. Exactly one panel per output, flush
+    # with that output's bottom edge. The desktop is one root-spanning surface (wallpaper under the
+    # panels, per-output grids inside it), so it must span both outputs, not one of them.
+    primary_w=$((PHYSICAL_W * 100 / PRIMARY)); primary_h=$((PHYSICAL_H * 100 / PRIMARY))
+    virt_w=$((VIRTUAL_LOGICAL_W * 100 / VIRT)); virt_h=$((800 * 100 / VIRT))
+    root_w=$((VIRTUAL_ORIGIN_X + virt_w))
+    bad=0; seen_primary=0; seen_virtual=0; desktop_ok=0; lines=""
     while IFS='|' read -r id name w h x y; do
-        [[ "$name" == FlameWM* ]] || continue
+        if [[ "$name" == "FlameWM Desktop" ]]; then
+            lines+="$name ${w}x${h}+${x}+${y}; "
+            (( w == root_w && x == 0 && y == 0 )) && desktop_ok=1
+            continue
+        fi
+        [[ "$name" == "FlameWM panel" ]] || continue
         lines+="$name ${w}x${h}+${x}+${y}; "
         if (( x >= VIRTUAL_ORIGIN_X )); then
-            seen_virtual=1
-            (( w == virt_w )) || bad=1
+            seen_virtual=$((seen_virtual + 1))
+            (( w == virt_w && y + h == virt_h )) || bad=1
         elif (( x >= 0 && y >= 0 )); then
-            seen_primary=1
-            (( w == primary_w )) || bad=1
+            seen_primary=$((seen_primary + 1))
+            (( w == primary_w && y + h == primary_h )) || bad=1
         fi
     done <"$OUT/windows-$SC-start.txt"
-    geometry_detail="$lines"
-    if (( bad == 0 && seen_primary == 1 )); then geometry_ok=0; else geometry_ok=1; fi
-    check output-geometry "$geometry_ok" "primary=${primary_w} virtual=${virt_w} widths; $geometry_detail"
+    geometry_detail="primary=${primary_w}x${primary_h} virtual=${virt_w}x${virt_h} root=${root_w}; panels seen p=$seen_primary v=$seen_virtual; $lines"
+    if (( bad == 0 && seen_primary == 1 && seen_virtual == 1 && desktop_ok == 1 )); then geometry_ok=0; else geometry_ok=1; fi
+    check output-geometry "$geometry_ok" "$geometry_detail"
 
     # ---- check 3: fullscreen window above the dock in the inner stacking ----------------
     if [[ -x "$FSGRID" ]]; then
@@ -207,22 +217,191 @@ if [[ "${1:-}" == --inside ]]; then
         DISPLAY="$INNER" xwininfo -root -tree >"$OUT/tree-$SC-fullscreen.txt"
         if grep -q 'FSGRID' "$OUT/tree-$SC-fullscreen.txt"; then
             inner_windows >"$OUT/windows-$SC-fullscreen.txt"
-            # xwininfo lists the top-most child first, so a smaller line number is higher in the stack.
-            fs_idx=$(awk -F'|' '/FSGRID/{print NR; exit}' "$OUT/windows-$SC-fullscreen.txt")
-            dock_idx=$(awk -F'|' '$2 == "FlameWM panel"{print NR; exit}' "$OUT/windows-$SC-fullscreen.txt")
-            if [[ -n "$fs_idx" && -n "$dock_idx" ]] && (( fs_idx < dock_idx )); then
-                check fullscreen-above-dock 0 "fullscreen tree line $fs_idx above dock line $dock_idx (top-first)"
+            fs_line=$(awk -F'|' '/FSGRID/{print; exit}' "$OUT/windows-$SC-fullscreen.txt")
+            IFS='|' read -r fs_id _ fs_w fs_h fs_x fs_y <<<"$fs_line"
+            # Keyboard focus: the game must be the X input focus that _NET_ACTIVE_WINDOW names.
+            if [[ "${active##* }" == "$fs_id" ]]; then
+                check game-focus 0 "_NET_ACTIVE_WINDOW=$fs_id is the fullscreen game (focus_in events: $(grep -c '"ev":"focus_in"' "$OUT/fsgrid-$SC.log"))"
             else
-                check fullscreen-above-dock 1 "fullscreen tree line ${fs_idx:-none}, dock line ${dock_idx:-none}: dock is above the fullscreen window (top-first)"
+                check game-focus 1 "_NET_ACTIVE_WINDOW=${active##* } but the game is $fs_id"
+            fi
+            # xwininfo lists the top-most child first, so a smaller line number is higher in the stack.
+            # Only docks that overlap the game can be hidden by it or hide it.
+            fs_idx=$(awk -F'|' '/FSGRID/{print NR; exit}' "$OUT/windows-$SC-fullscreen.txt")
+            above=$(awk -F'|' -v f="$fs_idx" -v fx="$fs_x" -v fy="$fs_y" -v fw="$fs_w" -v fh="$fs_h" \
+                '$2 == "FlameWM panel" && NR < f && $5 < fx + fw && $5 + $3 > fx && $6 < fy + fh && $6 + $4 > fy {n++} END {print n + 0}' \
+                "$OUT/windows-$SC-fullscreen.txt")
+            overlap=$(awk -F'|' -v fx="$fs_x" -v fy="$fs_y" -v fw="$fs_w" -v fh="$fs_h" \
+                '$2 == "FlameWM panel" && $5 < fx + fw && $5 + $3 > fx && $6 < fy + fh && $6 + $4 > fy {n++} END {print n + 0}' \
+                "$OUT/windows-$SC-fullscreen.txt")
+            if (( above == 0 && overlap >= 1 )); then
+                check fullscreen-above-dock 0 "game line $fs_idx at ${fs_w}x${fs_h}+${fs_x}+${fs_y}; $overlap overlapping dock(s), none above it (top-first)"
+            else
+                check fullscreen-above-dock 1 "game line $fs_idx; $above overlapping dock(s) above it, $overlap overlapping in total"
+            fi
+            # A press in the dock band over the game must reach the game: the game is above the dock.
+            dock_top=$(awk -F'|' -v fw="$fs_w" '$2 == "FlameWM panel" && $3 == fw {print $6; exit}' "$OUT/windows-$SC-fullscreen.txt")
+            [[ -n "$dock_top" ]] || dock_top=$(awk -F'|' '$2 == "FlameWM panel" && $5 == 0 {print $6; exit}' "$OUT/windows-$SC-start.txt")
+            if [[ -n "$fs_origin" && -n "$dock_top" ]]; then
+                cal() { # cal OUTER_X OUTER_Y -> the inner root pointer after moving the outer pointer
+                    "$XINJECT" --display "$D" move "$1" "$2" >/dev/null
+                    settle 0.3
+                    "$XINJECT" --display "$INNER" pointer | sed -n 's/.*root=//p' | tr ',' ' '
+                }
+                read -r ix1 iy1 <<<"$(cal $((fox + 400)) $((foy + 300)))"
+                read -r ix2 iy2 <<<"$(cal $((fox + 800)) $((foy + 600)))"
+                tx=$(( (fs_w / 2) )); ty=$(( dock_top + (fs_h - dock_top) / 2 ))
+                read -r ox oy <<<"$(awk -v bx=$((fox + 400)) -v by=$((foy + 300)) -v a=$ix1 -v b=$ix2 \
+                    -v c=$iy1 -v d=$iy2 -v tx=$tx -v ty=$ty 'BEGIN {
+                        sx = (b - a) / 400; sy = (d - c) / 300
+                        if (sx == 0 || sy == 0) { print bx, by; exit }
+                        printf "%d %d\n", bx + (tx - a) / sx, by + (ty - c) / sy }')"
+                "$XINJECT" --display "$D" move "$ox" "$oy" click 1 >/dev/null
+                settle 1
+                press=$(grep '"ev":"press"' "$OUT/fsgrid-$SC.log" | tail -1)
+                py=$(sed -n 's/.*"root_y":\([0-9-]*\).*/\1/p' <<<"$press")
+                if [[ -n "$py" ]] && (( py >= dock_top && py < fs_y + fs_h )); then
+                    check dock-press-to-game 0 "press in dock band root=($(sed -n 's/.*"root_x":\([0-9-]*\).*/\1/p' <<<"$press"),$py), dock band starts at $dock_top, game received it"
+                else
+                    check dock-press-to-game 1 "game did not receive a press in the dock band (last press: ${press:-none}, dock top $dock_top)"
+                fi
+            else
+                check dock-press-to-game 1 "no dock band or outer window to aim the dock press"
             fi
         else
             check fullscreen-above-dock 1 "fsgrid window never mapped"
+            check game-focus 1 "fsgrid window never mapped"
         fi
         kill "$FS_PID" 2>/dev/null || true; FS_PID=""
         settle 1
     else
         check fullscreen-above-dock 1 "fsgrid client not built: $FSGRID"
     fi
+
+    # Outer pointer for a nested-root point. Two readbacks give the affine map (the nested window scales
+    # the pointer); `aim X Y` then prints the outer coordinates for the inner point X,Y.
+    outer_now="$(DISPLAY="$D" xwininfo -root -tree | sed -n "s/.*${PHYSICAL_W}x${PHYSICAL_H}+\(-\?[0-9]*\)+\(-\?[0-9]*\).*/\1 \2/p" | head -1)"
+    read -r cfx cfy <<<"${outer_now:-0 0}"
+    readback() { "$XINJECT" --display "$D" move "$1" "$2" >/dev/null; settle 0.3; "$XINJECT" --display "$INNER" pointer | sed -n 's/.*root=//p' | tr ',' ' '; }
+    read -r C1X C1Y <<<"$(readback $((cfx + 400)) $((cfy + 300)))"
+    read -r C2X C2Y <<<"$(readback $((cfx + 800)) $((cfy + 600)))"
+    aim() {
+        awk -v bx=$((cfx + 400)) -v by=$((cfy + 300)) -v a="$C1X" -v b="$C2X" -v c="$C1Y" -v d="$C2Y" -v tx="$1" -v ty="$2" \
+            'BEGIN { sx = (b - a) / 400; sy = (d - c) / 300; if (sx == 0 || sy == 0) { print bx, by; exit }
+                     printf "%d %d\n", bx + (tx - a) / sx, by + (ty - c) / sy }'
+    }
+    # Output rects in nested logical pixels from the RandR monitor list would be exact; the layout is
+    # fixed by the seam: primary at 0,0 (PRIMARY_W x PRIMARY_H logical), virtual at VIRTUAL_ORIGIN_X.
+    primary_w=$((PHYSICAL_W * 100 / PRIMARY)); primary_h=$((PHYSICAL_H * 100 / PRIMARY))
+    virt_lw=$((VIRTUAL_LOGICAL_W * 100 / VIRT)); virt_lh=$((800 * 100 / VIRT))
+    virt_origin=$VIRTUAL_ORIGIN_X
+
+    # ---- check 5: rubber-band selection on each output, measured on the nested screen -----
+    # The drag holds the button in one xinject process; the nested root is captured while it is held,
+    # and the selection border is the pixel difference against a capture taken before the drag.
+    select_case() { # select_case NAME SX SY EX EY (inner root points)
+        local name=$1 sx=$2 sy=$3 ex=$4 ey=$5 base cap bbox ax ay bx by
+        base="$OUT/sel-$SC-$name-before.png"; cap="$OUT/sel-$SC-$name-held.png"
+        read -r ax ay <<<"$(aim "$sx" "$sy")"
+        read -r bx by <<<"$(aim "$ex" "$ey")"
+        xwd -root -display "$INNER" | convert xwd:- "$base"
+        # Steady motion like a real drag: the desktop only re-sends a band that failed to start on the
+        # next pointer move, so a few instant jumps can end before the control bus is up.
+        local -a seq=(move "$ax" "$ay" down 1) k
+        for ((k = 1; k <= 30; k++)); do
+            seq+=(move "$(( ax + (bx - ax) * k / 30 ))" "$(( ay + (by - ay) * k / 30 ))" sleep 60)
+        done
+        seq+=(sleep 1500 up 1)
+        "$XINJECT" --display "$D" "${seq[@]}" >/dev/null &
+        local drag=$!
+        settle 2.5
+        local pointer
+        pointer="$("$XINJECT" --display "$INNER" pointer | sed -n 's/.*root=//p')"
+        xwd -root -display "$INNER" | convert xwd:- "$cap"
+        wait "$drag" || true
+        bbox="$(convert "$base" "$cap" -alpha off -compose difference -composite -colorspace gray -threshold 0 -format '%@' info:)"
+        # bbox is WxH+X+Y of the changed pixels (the rubber band border); corners must match the pointer.
+        local w h x y
+        IFS='x+' read -r w h x y <<<"$bbox"
+        local left=$(( x )) top=$(( y )) right=$(( x + w - 1 )) bottom=$(( y + h - 1 ))
+        local wantl=$(( sx < ex ? sx : ex )) wantr=$(( sx > ex ? sx : ex ))
+        local wantt=$(( sy < ey ? sy : ey )) wantb=$(( sy > ey ? sy : ey ))
+        local tol=3 okc=1
+        if (( w > 0 && h > 0 && ${left#-} - ${wantl#-} <= tol && wantl - left <= tol && right - wantr <= tol && wantr - right <= tol \
+              && top - wantt <= tol && wantt - top <= tol && bottom - wantb <= tol && wantb - bottom <= tol )); then okc=0; fi
+        check "selection-rect-$name" "$okc" "pointer=$pointer (asked $sx,$sy -> $ex,$ey); band bbox left=$left top=$top right=$right bottom=$bottom vs expected $wantl,$wantt,$wantr,$wantb (tol $tol); image $cap"
+    }
+    if [[ -n "$outer_now" ]]; then
+        select_case primary 200 150 700 520
+        select_case virtual $((virt_origin + 150)) 150 $((virt_origin + 600)) 520
+    else
+        check selection-rect-primary 1 "outer window not found"
+        check selection-rect-virtual 1 "outer window not found"
+    fi
+
+    # ---- check 6: panel (taskbar) right-click menu per output: position and size ------------
+    # The taskbar of each output is the FlameWM panel window on that output's bottom edge.
+    taskbar_menu() { # taskbar_menu NAME PANEL_X PANEL_Y PANEL_W PANEL_H OUT_X OUT_W OUT_H
+        local name=$1 px=$2 py=$3 pw=$4 ph=$5 ox=$6 ow=$7 oh=$8 pt aim_x aim_y before menu="" mx my mw mh
+        aim_x=$((px + pw / 2 + 0)); aim_y=$((py + ph / 2))
+        pt=$(aim "$aim_x" "$aim_y")
+        before="$(inner_windows | sort)"
+        read -r aim_x aim_y <<<"$pt"
+        "$XINJECT" --display "$D" move "$aim_x" "$aim_y" click 3 >/dev/null
+        settle 1.5
+        local pointer
+        pointer="$("$XINJECT" --display "$INNER" pointer | sed -n 's/.*root=//p')"
+        while IFS='|' read -r id wname w h x y; do
+            [[ "$wname" == FlameWM* ]] || continue
+            (( w > 1 && h > 1 )) || continue
+            grep -qxF "$id|$wname|$w|$h|$x|$y" <<<"$before" && continue
+            menu="$id $wname"; mx=$x; my=$y; mw=$w; mh=$h
+        done < <(inner_windows)
+        local okm=1 why="no new menu window after right-click at panel point"
+        if [[ -n "$menu" ]]; then
+            local inside=0
+            (( mx >= ox && mx + mw <= ox + ow && my >= 0 && my + mh <= oh )) && inside=1
+            local above=0
+            (( my + mh <= py + 1 )) && above=1
+            if (( inside == 1 && above == 1 )); then okm=0; why="ok"; else why="menu outside its output or not above the taskbar"; fi
+        fi
+        xwd -root -display "$INNER" | convert xwd:- "$OUT/taskbar-menu-$SC-$name.png"
+        check "taskbar-menu-$name" "$okm" "$why; pointer=$pointer (asked $aim_x,$aim_y); menu=${menu:-none} ${mw:-0}x${mh:-0}+${mx:-0}+${my:-0} on output x=$ox..$((ox + ow)) y=0..$oh; panel top=$py bottom=$((py + ph)); image $OUT/taskbar-menu-$SC-$name.png"
+        # Dismiss with an outside press on the same output's desktop, away from the menu and the taskbar.
+        "$XINJECT" --display "$D" move "$(aim $((ox + 300)) 300 | cut -d' ' -f1)" "$(aim $((ox + 300)) 300 | cut -d' ' -f2)" click 1 >/dev/null
+        settle 1
+        # The menu window is reused by the compositor, so "open" means mapped (IsViewable), not listed.
+        if [[ -n "$menu" ]]; then
+            local mstate
+            mstate="$(DISPLAY="$INNER" xwininfo -id "${menu%% *}" 2>/dev/null | sed -n 's/.*Map State: *//p')"
+            if [[ "$mstate" == IsViewable ]]; then
+                check "taskbar-menu-dismissed-$name" 1 "menu ${menu%% *} still mapped (${mstate}) after outside press on the $name desktop"
+            else
+                check "taskbar-menu-dismissed-$name" 0 "menu ${menu%% *} unmapped (${mstate:-gone}) after outside press on the $name desktop"
+            fi
+        fi
+    }
+    # Panel rects from the start tree: the primary panel sits at x=0; the virtual one at its origin.
+    read -r pp_x pp_y pp_w pp_h <<<"$(awk -F'|' -v o="$virt_origin" '$2 == "FlameWM panel" && $5 < o {print $5, $6, $3, $4; exit}' "$OUT/windows-$SC-start.txt")"
+    read -r vp_x vp_y vp_w vp_h <<<"$(awk -F'|' -v o="$virt_origin" '$2 == "FlameWM panel" && $5 >= o {print $5, $6, $3, $4; exit}' "$OUT/windows-$SC-start.txt")"
+    if [[ -n "${pp_x:-}" ]]; then taskbar_menu primary "$pp_x" "$pp_y" "$pp_w" "$pp_h" 0 "$primary_w" "$primary_h"; else check taskbar-menu-primary 1 "no primary panel window"; fi
+    if [[ -n "${vp_x:-}" ]]; then taskbar_menu virtual "$vp_x" "$vp_y" "$vp_w" "$vp_h" "$virt_origin" "$virt_lw" "$virt_lh"; else check taskbar-menu-virtual 1 "no virtual panel window"; fi
+
+    # ---- check 7: volume tray icon in each panel ---------------------------------------------
+    # Crops of the root capture around the speaker glyph (between the network/help icons and the
+    # clock; primary speaker at local x~1401, virtual at local x~1171). The icon is a bright glyph on
+    # the dark panel, so a crop with bright pixels has an icon. The crops are also read by eye.
+    xwd -root -display "$INNER" | convert xwd:- "$OUT/panel-$SC.png"
+    convert "$OUT/panel-$SC.png" -crop 40x55+1385+809 +repage "$OUT/tray-$SC-primary.png"
+    convert "$OUT/panel-$SC.png" -crop 45x44+$((virt_origin + 1150))+756 +repage "$OUT/tray-$SC-virtual.png"
+    for name in primary virtual; do
+        frac="$(convert "$OUT/tray-$SC-$name.png" -colorspace gray -threshold 60% -format '%[fx:mean]' info:)"
+        if awk -v f="$frac" 'BEGIN { exit !(f > 0.02) }'; then
+            check "tray-volume-$name" 0 "bright glyph pixels fraction=$frac in $OUT/tray-$SC-$name.png"
+        else
+            check "tray-volume-$name" 1 "no bright glyph in the speaker slot (fraction=$frac) in $OUT/tray-$SC-$name.png"
+        fi
+    done
 
     # ---- check 4: right-click menu at the pointer ---------------------------------------
     # Locate the outer winit window (physical size) and right-click inside it on the outer display.
@@ -325,7 +504,7 @@ run_scenario() { # run_scenario NAME PRIMARY_PCT VIRTUAL_PCT
     bwrap --die-with-parent --new-session --unshare-net --unshare-pid \
         --ro-bind / / --dev /dev --dev-bind-try /dev/dri /dev/dri --proc /proc --tmpfs /tmp \
         --tmpfs /run/user --tmpfs /run/dbus \
-        --tmpfs /run/systemd --bind "$OUT" "$OUT" \
+        --tmpfs /run/systemd --tmpfs /sys/kernel/security --bind "$OUT" "$OUT" \
         --unsetenv DISPLAY --unsetenv WAYLAND_DISPLAY --unsetenv XAUTHORITY \
         --unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv FLAMEWM_XWAYLAND_SHARP \
         bash "$SELF" --inside "$1" "$OUT" "$BINDIR" "$XINJECT" "$FSGRID" "$2" "$3"
