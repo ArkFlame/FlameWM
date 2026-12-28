@@ -1716,24 +1716,30 @@ attempt_epoch="$(date +%s)"
 socket_detail="absent"
 # The cheap checks (existence, type, owner, mtime) stay at the 100 ms poll rate, so
 # a socket that appears is noticed at once. Only the connect probe -- a socat/nc
-# process with its own timeout -- is throttled: while the compositor is still
-# binding, probing 10x/s just burns CPU and can stretch the wait past its budget.
+# process with its own timeout -- is throttled, and only while the same socket instance
+# (inode:mtime) keeps refusing: a newly bound socket is probed at once, and a compositor
+# still binding is not probed 10x/s, which would burn CPU and stretch the wait.
 last_connect_probe_ms=-1000
+last_probe_sig=""
+socket_seen_ms=""
 socket_validate() { # path
-    local p="$1" mtime now
+    local p="$1" sig mtime now
     [[ -e "$p" ]] || { socket_detail="absent"; return 1; }
+    [[ -n "$socket_seen_ms" ]] || socket_seen_ms="$(now_ms)"
     [[ -S "$p" ]] || { socket_detail="not_a_socket"; return 1; }
     [[ -O "$p" ]] || { socket_detail="not_owned"; return 1; }
-    mtime="$(stat -c %Y "$p" 2>/dev/null || printf 0)"
+    sig="$(stat -c '%i:%Y' "$p" 2>/dev/null || printf '0:0')"
+    mtime="${sig#*:}"
     if [[ "$mtime" =~ ^[0-9]+$ ]] && (( mtime + 1 < attempt_epoch )); then
         socket_detail="stale_before_attempt"; return 1
     fi
     if command -v socat >/dev/null 2>&1 || command -v nc >/dev/null 2>&1; then
         now="$(now_ms)"
-        if (( now - last_connect_probe_ms < 500 )); then
+        if [[ "$sig" == "$last_probe_sig" ]] && (( now - last_connect_probe_ms < 500 )); then
             socket_detail="connect_pending"; return 1
         fi
         last_connect_probe_ms=$now
+        last_probe_sig=$sig
     fi
     if command -v socat >/dev/null 2>&1; then
         timeout --foreground 2 socat -u /dev/null "UNIX-CONNECT:$p" >/dev/null 2>&1 \
@@ -1750,19 +1756,20 @@ socket_validate() { # path
 }
 if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     socket_path="$XDG_RUNTIME_DIR/$SOCKET_NAME"
-    waited=0
+    # The budget is measured on the clock, not by counting 100 ms sleeps: a tick also runs a
+    # stat, a socat probe (up to 2 s) and a log scan, so counted ticks stretch and the slow line fires late.
+    socket_loop_start_ms="$(now_ms)"
     slow_logged=0
     while :; do
         if socket_validate "$socket_path"; then socket_ok=1; break; fi
         scan_compositor
         pid_alive "$session_pid" || break
-        if (( slow_logged == 0 && waited >= STARTUP_TIMEOUT_MS )); then
+        if (( slow_logged == 0 && $(now_ms) - socket_loop_start_ms >= STARTUP_TIMEOUT_MS )); then
             slow_logged=1
-            log "socket not validated after ${STARTUP_TIMEOUT_MS}ms; a slow start is not stopped"
+            log "socket not validated after ${STARTUP_TIMEOUT_MS}ms; a slow start is not stopped ms=$(now_ms)"
         fi
         hang_tick
         chain_pause 0.1
-        waited=$(( waited + 100 ))
     done
     # One last probe at the end of the budget: the throttle must not hide a socket
     # that appeared in its final interval.
@@ -1774,23 +1781,26 @@ fi
 scan_compositor force
 if (( socket_ok )); then
     export WAYLAND_DISPLAY="$SOCKET_NAME"
-    stage socket ok 0 "wayland_display=$SOCKET_NAME,validation=$socket_detail"
+    stage socket ok 0 "wayland_display=$SOCKET_NAME,validation=$socket_detail,seen_ms=${socket_seen_ms:-none}"
 elif [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
     stage socket skip 0 "no_runtime_dir,continuing"
 else
-    stage socket fail 0 "not_detected,continuing,reason=$socket_detail,path=$XDG_RUNTIME_DIR/$SOCKET_NAME"
+    stage socket fail 0 "not_detected,continuing,reason=$socket_detail,path=$XDG_RUNTIME_DIR/$SOCKET_NAME,seen_ms=${socket_seen_ms:-none}"
 fi
 
 # XWayland DISPLAY: the compositor announces it on stderr, which this wrapper's log receives. Only
 # worth waiting for once the Wayland socket exists; nothing here gates startup.
 xwayland_display=""
 if (( socket_ok )) && [[ -n "$LOG_FILE" ]]; then
-    waited=0
+    xwayland_loop_start_ms="$(now_ms)"
+    xwayland_grep_ms=-1000
     slow_logged=0
     while :; do
-        # Grep the log only every 300 ms: the announcement is a one-line event and a
+        # Grep the log only every 300 ms of elapsed time: the announcement is a one-line event and a
         # sub-second detection delay is irrelevant next to the socket/XWayland budget.
-        if (( waited % 300 == 0 )); then
+        xwayland_now_ms="$(now_ms)"
+        if (( xwayland_now_ms - xwayland_grep_ms >= 300 )); then
+            xwayland_grep_ms=$xwayland_now_ms
             xwayland_display="$(grep -oE 'XWayland ready on DISPLAY=:[0-9]+' "$LOG_FILE" 2>/dev/null | tail -n 1 | sed 's/.*DISPLAY=//')"
             [[ -n "$xwayland_display" ]] && break
             # The compositor says so the moment Xwayland cannot start: stop waiting out the budget.
@@ -1798,14 +1808,13 @@ if (( socket_ok )) && [[ -n "$LOG_FILE" ]]; then
         fi
         scan_compositor
         pid_alive "$session_pid" || break
-        if (( slow_logged == 0 && waited >= STARTUP_TIMEOUT_MS )); then
+        if (( slow_logged == 0 && $(now_ms) - xwayland_loop_start_ms >= STARTUP_TIMEOUT_MS )); then
             slow_logged=1
             log "XWayland has not announced its display after ${STARTUP_TIMEOUT_MS}ms; waiting on, a slow start is not stopped"
             stage xwayland fail 0 "slow_not_announced,timeout_ms=$STARTUP_TIMEOUT_MS,continuing"
         fi
         hang_tick
         chain_pause 0.1
-        waited=$(( waited + 100 ))
     done
     # Final look after the budget: the 300 ms cadence must not miss a line that
     # arrived in its last interval (the budget itself is env-tunable and may be short).
