@@ -863,14 +863,36 @@ fn rate_argument(millihz: u32) -> String {
     }
 }
 
-/// Replaces the saved layout for the same output set, keeping every other set.
+/// Replaces the saved layout for the same output set, keeping every other set. The load and the
+/// save run under one exclusive lock, so two writers cannot each save a store that lacks the
+/// other's layout.
 pub fn store_layout(layout: SavedLayout) -> Result<(), String> {
     if !layout.is_valid() {
         return Err("invalid display layout".to_owned());
     }
+    let _lock = lock_store()?;
     let mut store = load_store();
     store.remember(layout);
     save_store(&store)
+}
+
+/// Exclusive lock on the sibling `display-order.lock`; released when the returned file drops.
+/// Blocking is bounded by one load-modify-save, so waiting here is brief.
+fn lock_store() -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dest = preference_path().ok_or("XDG config directory unavailable")?;
+    let parent = dest.parent().ok_or("invalid config directory")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dest.with_extension("lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    Ok(lock)
 }
 
 /// Saved layouts, or an empty store when the file is absent or unreadable.
@@ -906,6 +928,13 @@ mod tests {
             position: Some(position),
             primary: connector == "eDP-1",
         }
+    }
+
+    #[test]
+    fn legacy_order_file_with_leading_blank_line_still_loads() {
+        let store = LayoutStore::parse("\norder=DP-1,HDMI-1\n");
+        assert_eq!(store.layouts.len(), 1);
+        assert_eq!(store.layouts[0].key(), names(&["DP-1", "HDMI-1"]));
     }
 
     const QUERY: &str = "Screen 0: minimum 8 x 8, current 3840 x 1080, maximum 32767 x 32767\n\

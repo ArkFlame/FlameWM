@@ -34,7 +34,8 @@ fn order_is_valid(names: &[String]) -> bool {
 }
 
 pub fn parse_order(text: &str) -> Option<Vec<String>> {
-    let mut lines = text.lines();
+    // Blank lines separate nothing here: a leading blank or CRLF line must not hide the record.
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let first = lines.next()?;
     let names: Vec<String> = if let Some(list) = first.strip_prefix("order=") {
         if lines.next().is_some() {
@@ -56,13 +57,24 @@ pub fn parse_order(text: &str) -> Option<Vec<String>> {
 /// Capped preference read: a corrupt or hostile file cannot make a restore allocate without
 /// bound. `limit` is the largest accepted file; the layout store passes its own bound.
 pub(crate) fn read_preference(limit: u64) -> Option<String> {
+    read_capped(&preference_path()?, limit)
+}
+
+/// `O_NONBLOCK` so a FIFO planted at the path cannot park `open(2)` until a writer appears; the
+/// type check runs on the opened handle, so only regular files are read.
+fn read_capped(path: &std::path::Path, limit: u64) -> Option<String> {
     use std::io::Read as _;
-    let mut text = String::new();
-    std::fs::File::open(preference_path()?)
-        .ok()?
-        .take(limit + 1)
-        .read_to_string(&mut text)
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)
         .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text).ok()?;
     (text.len() as u64 <= limit).then_some(text)
 }
 
@@ -182,5 +194,40 @@ mod tests {
         let many: Vec<String> = (0..=MAX_OUTPUTS).map(|i| format!("OUT-{i}")).collect();
         assert!(!order_is_valid(&many));
         assert!(order_is_valid(&many[..MAX_OUTPUTS]));
+    }
+
+    #[test]
+    fn legacy_order_with_leading_blank_or_crlf_still_reads() {
+        assert_eq!(
+            parse_order("\norder=DP-1,HDMI-1\n"),
+            Some(names(&["DP-1", "HDMI-1"]))
+        );
+        assert_eq!(
+            parse_order("\r\norder=DP-1,HDMI-1\r\n"),
+            Some(names(&["DP-1", "HDMI-1"]))
+        );
+    }
+
+    #[test]
+    fn fifo_preference_is_skipped_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("flamewm-fifo-pref-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("display-order");
+        let _ = std::fs::remove_file(&fifo);
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        // Run on a thread so a regression fails the test instead of hanging the run.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_capped(&probe, 4096));
+        });
+        let read = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read, Ok(None));
     }
 }
