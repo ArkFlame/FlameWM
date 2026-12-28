@@ -182,7 +182,8 @@ impl State {
             id,
             icon,
             self.cursors.size(),
-            self.output_scale(),
+            // The badge follows the pointer, so it takes the scale of the output the pointer is on.
+            self.output_scale_under_pointer().get(),
             still,
         );
         self.request_cursor_paint();

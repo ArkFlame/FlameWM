@@ -12,8 +12,11 @@ Scope:
 ## 1. Mechanism in one paragraph
 
 Sharp mode (default since 2026-12-24) runs XWayland at one client scale for the whole X screen,
-so an X pixel is a device pixel. The client scale is the largest output scale (KWin does the same,
-`.vendor/kwin-master/src/workspace.cpp:696-709`). X geometry is `logical * client_scale`. Fallback
+so an X pixel is a device pixel. The client scale is the shared output scale when every live output
+has the same one. When outputs differ (laptop 125% + HDMI 100%) it is 1.0, and the compositor scales
+each output's X clients itself, so each output keeps its own size and pointer mapping. The rule is
+`xwayland_client_scale_for` in `outputs.rs`. The old largest-scale rule (KWin's, `.vendor/kwin-master/src/workspace.cpp:696-709`)
+offset and shrank the other output. X geometry is `logical * client_scale`. Fallback
 (`FLAMEWM_XWAYLAND_SHARP=0`) keeps the client scale at 1.0, so X buffers are upscaled by the
 compositor at fractional scales (the blur). The switch is read once per process (`OnceLock`) and
 only the exact string `0` turns it off (`crates/flamewm-wm-wayland/src/state/outputs.rs:813-825`).
@@ -66,7 +69,7 @@ Columns: behaviour | KWin (file:line) | FlameWM (file:line) | verdict. "Same" is
 
 | # | Behaviour | KWin (`.vendor/`) | FlameWM (repo) | Verdict |
 |---|---|---|---|---|
-| 1 | XWayland scale choice | `kwin-master/src/workspace.cpp:696-709`: max output scale, or 1 if `KScreen/XwaylandClientsScale` is false | `crates/flamewm-wm-wayland/src/state/outputs.rs:766-786`: `Scale::largest` over outputs, `UNIT` when not sharp | Same rule (max scale) |
+| 1 | XWayland scale choice | `kwin-master/src/workspace.cpp:696-709`: max output scale, or 1 if `KScreen/XwaylandClientsScale` is false | `crates/flamewm-wm-wayland/src/state/outputs.rs`: `xwayland_client_scale_for` (shared scale, else `UNIT`), `UNIT` when not sharp | **Different**: KWin uses max scale; FlameWM uses 1.0 when outputs differ |
 | 2 | Opt-out and runtime changes | `workspace.cpp:367-368` (config watcher re-runs `updateXwaylandScale`); `kwin-master/src/main.cpp:319-340` (writes `Xwayland/Scale`, reads `XwaylandClientsScale`) | `outputs.rs:813-825`: env read once through `OnceLock`; only exact `0` disables; `=false` or empty keeps sharp | **Different**: KWin is a live config switch, FlameWM is env-only and needs a restart |
 | 3 | Scale pushed to the XWayland connection | `kwin-master/src/wayland_server.cpp:684-696` (`setScaleOverride`, re-applied on change) | `crates/flamewm-wm-wayland/src/xwayland.rs:2193-2212` (`client.set_client_scale`, re-sends outputs and managed windows) | Same mechanism; FlameWM also re-sends every output (`7414caf81`) |
 | 4 | Scale-factor rounding X↔logical | `kwin-full/src/utils/xcbutils.cpp:555-590`: `toXNative(v) = round(scale*v)`, `fromXNative = v/scale`. A `RectF` converts each of x, y, w, h separately, so corners can round independently | `crates/flamewm-wm-wayland/src/xwayland.rs:1265-1278` via `flamewm-space` `Scale::rect_from_x11`. Commit `982bafdfe`: round half away from zero, rects snapped corner by corner | **Different** for rects: FlameWM snaps corners, KWin rounds each edge value. Can shift an edge by 1 px at fractional scale |
