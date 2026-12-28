@@ -450,6 +450,29 @@ pub(crate) fn unmanaged_unfocused_fullscreen(
             .is_some_and(|surface| state.keyboard_on(&surface))
 }
 
+/// A Dock that `walk_scene_on` draws beneath the managed windows (step 3b): the output its rect sits on
+/// has an active fullscreen cover. XWayland routes pointer buttons by X stacking, so the X stack must put
+/// such a Dock beneath the game as well, or the hidden Dock takes the click where the game is drawn.
+pub(crate) fn dock_under_active_cover(state: &State, entry: &crate::xwayland::Unmanaged) -> bool {
+    if entry.kind != Kind::Dock || entry.below {
+        return false;
+    }
+    let geometry = entry.placed_geometry();
+    let dock = Rect::new(
+        geometry.loc.x,
+        geometry.loc.y,
+        geometry.size.w,
+        geometry.size.h,
+    );
+    let output_rect = state.output_rect_for_rect(dock);
+    state
+        .output_handles
+        .iter()
+        .find(|output| state.output_rect_of_handle(output) == output_rect)
+        .and_then(|output| walk_cover_on(state, output).map(|id| (output, id)))
+        .is_some_and(|(output, id)| cover_active_on(state, output, id))
+}
+
 fn walk_scene_on(state: &State, output: &Output, mut visit: impl FnMut(SceneItem) -> bool) {
     macro_rules! emit {
         ($item:expr) => {

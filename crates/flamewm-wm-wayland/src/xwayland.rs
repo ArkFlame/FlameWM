@@ -2965,8 +2965,11 @@ impl State {
     }
 
     /// The X11 bottom-to-top order the compositor scene implies, as a lazy iterator. Hidden managed
-    /// windows, then unmanaged below, then visible managed (bottom to top), then unmanaged above.
+    /// windows, then unmanaged below, then the Docks a fullscreen cover hides, then placed fullscreen
+    /// games that lost the keyboard (both drawn beneath managed windows by `walk_scene_on`), then
+    /// visible managed (bottom to top), then the remaining unmanaged above.
     fn stacking_order(&self) -> impl Iterator<Item = X11Window> + '_ {
+        let state = self;
         let model = &self.model;
         let x11 = &self.x11;
         let unmanaged = &self.unmanaged;
@@ -2979,6 +2982,14 @@ impl State {
             unmanaged
                 .iter()
                 .filter(|entry| entry.below)
+                .chain(
+                    unmanaged
+                        .iter()
+                        .filter(|entry| crate::scene::dock_under_active_cover(state, entry)),
+                )
+                .chain(unmanaged.iter().filter(|entry| {
+                    crate::scene::unmanaged_unfocused_fullscreen(state, entry)
+                }))
                 .map(|entry| entry.surface.window_id()),
             model.visible_top_first_iter().rev().filter_map(move |id| {
                 // `x11` is sorted by id, so the per-window lookup is a binary search.
@@ -2989,6 +3000,8 @@ impl State {
             unmanaged
                 .iter()
                 .filter(|entry| !entry.below)
+                .filter(|entry| !crate::scene::dock_under_active_cover(state, entry))
+                .filter(|entry| !crate::scene::unmanaged_unfocused_fullscreen(state, entry))
                 .map(|entry| entry.surface.window_id()),
         )
     }
@@ -4046,6 +4059,20 @@ mod stacking_tests {
         let after_unmap: Vec<u32> = x11_stacking_order([5], [10], [20], []).collect();
         assert_eq!(after_unmap, [5, 10, 20]);
         assert!(!after_unmap.contains(&30));
+    }
+
+    #[test]
+    fn a_dock_hidden_under_a_fullscreen_cover_stacks_beneath_the_game() {
+        // The Dock under an active fullscreen cover goes in the beneath group (ids 10 below, 11 hidden dock,
+        // 12 unfocused game), so the visible game 20 is above it. Only the unhidden Dock 30 stays above.
+        let order: Vec<u32> = x11_stacking_order([], [10, 11, 12], [20], [30]).collect();
+        assert_eq!(order, [10, 11, 12, 20, 30]);
+        let game_pos = order.iter().position(|&xid| xid == 20).unwrap();
+        let hidden_dock_pos = order.iter().position(|&xid| xid == 11).unwrap();
+        assert!(
+            hidden_dock_pos < game_pos,
+            "a Dock under the fullscreen game must not be the X11 pointer target over it"
+        );
     }
 }
 
