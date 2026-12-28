@@ -97,10 +97,16 @@ pub fn save(path: &Path, known: &[String]) -> io::Result<()> {
     // (the same scheme as `session_env`).
     let sequence = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_extension(format!("{}.{sequence}.tmp", std::process::id()));
-    let mut file = fs::File::create(&temp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&temp, path)
+    let written = fs::File::create(&temp).and_then(|mut file| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    });
+    let result = written.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        // A failed write or rename must not leave a stray temporary in the state directory.
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 impl Memory {
