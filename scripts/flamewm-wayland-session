@@ -702,6 +702,22 @@ chain_descendants() {
     fi
 }
 
+# Describe a surviving process for the log, from /proc with no external command: its command name, its scheduler
+# state, and whether it ignores SIGTERM (SigIgn bit 14 is signal 15). Tells a stuck child from a slow one.
+chain_survivor_info() { # pid
+    local pid="$1" comm="?" stat="" rest="" state="?" line ign="" term=0
+    read -r comm 2>/dev/null < "/proc/$pid/comm" || comm="?"
+    if read -r stat 2>/dev/null < "/proc/$pid/stat"; then
+        rest="${stat##*) }"; state="${rest%% *}"
+    fi
+    while IFS= read -r line; do
+        case "$line" in SigIgn:*) ign="${line#SigIgn:}"; break ;; esac
+    done 2>/dev/null < "/proc/$pid/status"
+    ign="${ign//[[:space:]]/}"
+    if [[ "$ign" =~ ^[0-9a-fA-F]+$ ]] && (( (16#$ign >> 14) & 1 )); then term=1; fi
+    printf 'comm=%s,state=%s,ignores_term=%s' "$comm" "$state" "$term"
+}
+
 # TERM every owned descendant, wait a bounded grace, KILL the survivors. Optional-service shutdown can
 # never block the logout: the whole function is bounded by grace + 1 s.
 chain_cleanup() { # grace-seconds
@@ -723,7 +739,11 @@ chain_cleanup() { # grace-seconds
         (( ${#alive[@]} == 0 || i >= grace * 10 )) && break
         chain_pause 0.1
     done
-    for pid in "${alive[@]}"; do kill -KILL "$pid" 2>/dev/null && killed=$(( killed + 1 )); done
+    # Name each survivor before its KILL, so the log says which child ignored the TERM and why.
+    for pid in "${alive[@]}"; do
+        chain_lifecycle cleanup_survivor "pid=$pid,$(chain_survivor_info "$pid")"
+        kill -KILL "$pid" 2>/dev/null && killed=$(( killed + 1 ))
+    done
     chain_lifecycle cleanup_end "termed=$n,killed=$killed,took_ms=$(( $(chain_now_ms) - t0 ))"
 }
 
@@ -1275,6 +1295,8 @@ if [[ "${XDG_CURRENT_DESKTOP:-}" != "FlameWM" ]]; then
     export XDG_CURRENT_DESKTOP=FlameWM
 fi
 export XDG_MENU_PREFIX=flamewm-
+# The X11 session sets the same desktop session name (flame_environment); a greeter's stale value is replaced.
+export XDG_SESSION_DESKTOP=flamewm
 BINDIR="$(flamewm_bindir)"
 SESSION="${FLAMEWM_WAYLAND_BINARY:-$BINDIR/flamewm-wayland}"
 # Shell and desktop are the same X11 clients the X11 session starts; flamewm-wayland runs them on
@@ -1690,12 +1712,14 @@ trap 'on_signal HUP' HUP
 
 start_ms="$(now_ms)"
 # Prepare the same FlameWM-owned overlays used by the X11 session.
+compat_exported=0
 SESSION_HELPER="${FLAMEWM_SESSION_BINARY:-$BINDIR/flamewm-session}"
 if [[ -x "$SESSION_HELPER" ]] \
     && compat_dirs="$(run_bounded 5 "$SESSION_HELPER" --prepare-wayland-compat)"; then
     mapfile -t compat_paths <<< "$compat_dirs"
     if (( ${#compat_paths[@]} == 2 )) && [[ ${compat_paths[0]} == /* && ${compat_paths[1]} == /* ]]; then
         export XDG_CONFIG_DIRS="${compat_paths[0]}" XDG_DATA_DIRS="${compat_paths[1]}"
+        compat_exported=1
         log "Wayland application compatibility prepared"
     else
         log "Wayland application compatibility returned invalid paths"
@@ -1898,12 +1922,32 @@ fi
 # kwalletd): pushing them as empty strings made them "present but empty", which breaks the presence
 # checks of Chromium, Electron, yt-dlp and the KWallet/Secret Service discovery, and a later restore
 # could not unset them. Leaving them untouched lets other sessions keep their own values.
-activation_vars=(XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_MENU_PREFIX)
-activation_keys=(XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_MENU_PREFIX)
+activation_vars=(XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_MENU_PREFIX XDG_SESSION_DESKTOP)
+activation_keys=(XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_MENU_PREFIX XDG_SESSION_DESKTOP)
 [[ -n "${WAYLAND_DISPLAY:-}" ]] && activation_vars+=(WAYLAND_DISPLAY)
 [[ -n "${DISPLAY:-}" ]] && activation_vars+=(DISPLAY)
+# The FlameWM application overlays (session-compat config and data dirs) reach D-Bus-activated services
+# (portals, Dolphin, Brave, KWallet) as they do on the X11 session. Published only when they were applied.
+if (( compat_exported )); then
+    activation_vars+=(XDG_CONFIG_DIRS XDG_DATA_DIRS)
+    activation_keys+=(XDG_CONFIG_DIRS XDG_DATA_DIRS)
+fi
 [[ -n "${WAYLAND_DISPLAY:-}" ]] && activation_keys+=(WAYLAND_DISPLAY)
 [[ -n "${DISPLAY:-}" ]] && activation_keys+=(DISPLAY)
+# The rest of the key set that the Rust publisher (session_env.rs KEYS) hands over, so a service
+# activated over D-Bus or systemd sees the same Qt theme, X authority and SSH/GPG agent sockets in
+# either session. A key is published only when it is set, non-empty and free of control characters.
+activation_add_inherited_keys() {
+    local key value
+    for key in XAUTHORITY QT_QPA_PLATFORMTHEME GNOME_KEYRING_CONTROL GPG_AGENT_INFO SSH_AUTH_SOCK SSH_AGENT_PID; do
+        value="${!key:-}"
+        if [[ -n "$value" && "$value" != *[[:cntrl:]]* ]]; then
+            activation_vars+=("$key")
+            activation_keys+=("$key")
+        fi
+    done
+}
+activation_add_inherited_keys
 
 ACTIVATION_SNAPSHOT_READY=0
 ACTIVATION_SNAPSHOT_KEYS=()

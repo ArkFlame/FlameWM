@@ -279,6 +279,22 @@ chain_descendants() {
     fi
 }
 
+# Describe a surviving process for the log, from /proc with no external command: its command name, its scheduler
+# state, and whether it ignores SIGTERM (SigIgn bit 14 is signal 15). Tells a stuck child from a slow one.
+chain_survivor_info() { # pid
+    local pid="$1" comm="?" stat="" rest="" state="?" line ign="" term=0
+    read -r comm 2>/dev/null < "/proc/$pid/comm" || comm="?"
+    if read -r stat 2>/dev/null < "/proc/$pid/stat"; then
+        rest="${stat##*) }"; state="${rest%% *}"
+    fi
+    while IFS= read -r line; do
+        case "$line" in SigIgn:*) ign="${line#SigIgn:}"; break ;; esac
+    done 2>/dev/null < "/proc/$pid/status"
+    ign="${ign//[[:space:]]/}"
+    if [[ "$ign" =~ ^[0-9a-fA-F]+$ ]] && (( (16#$ign >> 14) & 1 )); then term=1; fi
+    printf 'comm=%s,state=%s,ignores_term=%s' "$comm" "$state" "$term"
+}
+
 chain_cleanup() { # grace-seconds
     local grace="${1:-2}" pid t0 n=0 killed=0 i
     local -a pids=() alive=()
@@ -298,7 +314,11 @@ chain_cleanup() { # grace-seconds
         (( ${#alive[@]} == 0 || i >= grace * 10 )) && break
         chain_pause 0.1
     done
-    for pid in "${alive[@]}"; do kill -KILL "$pid" 2>/dev/null && killed=$(( killed + 1 )); done
+    # Name each survivor before its KILL, so the log says which child ignored the TERM and why.
+    for pid in "${alive[@]}"; do
+        chain_lifecycle cleanup_survivor "pid=$pid,$(chain_survivor_info "$pid")"
+        kill -KILL "$pid" 2>/dev/null && killed=$(( killed + 1 ))
+    done
     chain_lifecycle cleanup_end "termed=$n,killed=$killed,took_ms=$(( $(chain_now_ms) - t0 ))"
 }
 
