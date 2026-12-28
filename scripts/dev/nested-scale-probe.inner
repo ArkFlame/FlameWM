@@ -39,3 +39,11 @@ DISPLAY=:50 xdotool mousemove 500 200; read -rt 0.5 <> <(:)
 DISPLAY=:50 xdotool mousedown 1; read -rt 0.3 <> <(:)
 for p in "800 400" "1100 600" "1400 800"; do DISPLAY=:50 xdotool mousemove $p; read -rt 0.3 <> <(:); done
 shot band; DISPLAY=:50 xdotool mouseup 1
+# Two more bands to the far corner: later drags take the compositor-drawn path.
+read -rt 1 <> <(:)
+for n in 2 3; do
+    DISPLAY=:50 xdotool mousemove 1100 100; read -rt 0.5 <> <(:)
+    DISPLAY=:50 xdotool mousedown 1; read -rt 0.3 <> <(:)
+    for p in "1400 400" "1700 800" "1900 1000"; do DISPLAY=:50 xdotool mousemove $p; read -rt 0.3 <> <(:); done
+    read -rt 0.7 <> <(:); shot band$n; DISPLAY=:50 xdotool mouseup 1; read -rt 1 <> <(:)
+done

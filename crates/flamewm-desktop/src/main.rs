@@ -52,8 +52,8 @@ use flamewm_ui_x11::PointerButton;
 use flamewm_ui_x11::{
     RawPress, RawPressWatch, RuntimeImage, UiActionEvent, UiActionPhase, UiColor,
     UiControllerEvent, UiDocumentAccess, UiKeyEvent, UiKeyPhase, UiWindowConfig, UiWindowRole,
-    WindowGeometry, WindowGeometrySlot, decode_document, pointer_button_from_raw, root_geometry,
-    run_with_controller_events_role_with_presses_and_reactor_geometry,
+    WindowGeometry, WindowGeometrySlot, decode_document, from_x, from_x_u, pointer_button_from_raw,
+    root_geometry, run_with_controller_events_role_with_presses_and_reactor_geometry, to_x_u,
 };
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::low_level::pipe;
@@ -209,7 +209,7 @@ pub fn main() -> Result<(), String> {
     fs::create_dir_all(&directory)
         .map_err(|error| format!("create desktop directory {}: {error}", directory.display()))?;
 
-    let (root_width, root_height) = root_geometry()?;
+    let (root_width, root_height) = root_pixels()?;
     let surface = desktop_surface_rect(root_width, root_height);
     let startup_client = startup_control_client();
     let settings = query_settings_on(&startup_client);
@@ -527,10 +527,10 @@ pub fn main() -> Result<(), String> {
     let run_result = run_with_controller_events_role_with_presses_and_reactor_geometry(
         document,
         UiWindowConfig {
-            width: surface.width as u32,
-            height: surface.height as u32,
-            x: surface.x,
-            y: surface.y,
+            width: from_x_u(surface.width as u32),
+            height: from_x_u(surface.height as u32),
+            x: from_x(surface.x),
+            y: from_x(surface.y),
             title: "FlameWM Desktop".to_owned(),
             identity: None,
         },
@@ -654,7 +654,7 @@ pub fn main() -> Result<(), String> {
                     // A RandR change arrives as a coalesced display/panel signal on the reactor.
                     // Read the live root extent once per burst instead of polling: a stale root
                     // leaves the window, wallpaper canvas and grid at the old size.
-                    let (root_width, root_height) = root_geometry().unwrap_or_else(|error| {
+                    let (root_width, root_height) = root_pixels().unwrap_or_else(|error| {
                         flamewm_api::diag_eprintln!(
                             "desktop: root size read failed: {error}; keeping {}x{}",
                             state.surface.width,
@@ -667,10 +667,10 @@ pub fn main() -> Result<(), String> {
                     if let Some(next) = root_changed {
                         state.surface = next;
                         geometry_flush.set(Some(WindowGeometry {
-                            x: next.x,
-                            y: next.y,
-                            width: next.width as u32,
-                            height: next.height as u32,
+                            x: from_x(next.x),
+                            y: from_x(next.y),
+                            width: from_x_u(next.width as u32),
+                            height: from_x_u(next.height as u32),
                         }));
                         // The old canvas's composed raster is invalid now. Retarget the worker
                         // (dropping its memo) so the re-request below decodes once at the new
@@ -1887,4 +1887,10 @@ mod game_mode_gate_tests {
             "switch off gates the WM verdict"
         );
     }
+}
+
+/// Root size in device px, the unit the desktop document, pointer events and monitor bounds use.
+/// `root_geometry` reports logical px, which at 125% covers only the top-left 80% of the screen.
+fn root_pixels() -> Result<(u32, u32), String> {
+    root_geometry().map(|(width, height)| (to_x_u(width), to_x_u(height)))
 }
