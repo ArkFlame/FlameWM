@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::calloop::ping::Ping;
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::utils::{Logical, Size};
 use smithay::wayland::session_lock::{
@@ -52,6 +54,23 @@ fn set_session_lock_held(held: bool) {
     write_session_lock_marker(held);
 }
 
+thread_local! {
+    /// The `ext_session_lock_v1` that owns the confirmed lock. smithay hands every lock request to
+    /// the handler and does not refuse a second one: `SessionLocker::lock` overwrites the owner. So
+    /// the handler must refuse a request while this holder is alive, or any client that can bind the
+    /// global could take over a held session and unlock it. A dead holder (disconnected, so the
+    /// object is gone) is cleared by the next request, which is the crash-recovery takeover.
+    static LOCK_HOLDER: RefCell<Option<ExtSessionLockV1>> = const { RefCell::new(None) };
+}
+
+/// Confirms `locker` and records its client as the session's holder. Every confirmation goes
+/// through here so [`LOCK_HOLDER`] always names the owner that `unlock` will be checked against.
+fn grant_lock(locker: SessionLocker) {
+    let holder = locker.ext_session_lock().clone();
+    LOCK_HOLDER.with(|slot| *slot.borrow_mut() = Some(holder));
+    locker.lock();
+}
+
 /// Crash guard for the session supervisor (`scripts/flamewm-wayland-session`): the file named by
 /// `FLAMEWM_SESSION_LOCK_MARKER` exists exactly while the session is locked. The supervisor ends a locked
 /// session whose compositor crashed instead of restarting it unlocked. Without the variable (a compositor
@@ -82,9 +101,9 @@ fn install_lock_global(
 }
 
 impl State {
-    /// Creates the lock global. Every client outside a sandbox may lock. Smithay refuses a second
-    /// lock while a live holder owns the session, and only that holder can unlock; a dead holder
-    /// leaves the session locked and open to takeover.
+    /// Creates the lock global. Every client outside a sandbox may lock. Smithay hands every lock
+    /// request to `lock`, which refuses one while a live holder owns the session; only that holder
+    /// can unlock. A dead holder leaves the session locked and open to takeover.
     pub fn init_session_lock(&mut self) {
         self.session_lock = Some(install_lock_global(&self.display));
     }
@@ -266,6 +285,15 @@ impl SessionLockHandler for State {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
+        // A live holder keeps the session: dropping the locker answers `finished` to the newcomer and
+        // leaves the cover, the surfaces and the holder untouched.
+        if self.live_lock_holder_present() {
+            flamewm_api::diag_eprintln!(
+                "flamewm-wayland: session lock request refused detail=session_already_held"
+            );
+            drop(confirmation);
+            return;
+        }
         // `locked` is held until the cover frame is presented on every output (see `PendingLock`);
         // dropping the locker instead would refuse the request. Confirmation is requested at the end
         // of this handler, once the cover and lock state exist.
@@ -383,6 +411,7 @@ impl SessionLockHandler for State {
 
     fn unlock(&mut self) {
         self.session_locked = false;
+        LOCK_HOLDER.with(|slot| *slot.borrow_mut() = None);
         set_session_lock_held(false);
         // Wake the relaunch supervisor so it stops tracking the locker now, not at the locker's exit.
         ping_lock_supervisor();
@@ -493,6 +522,22 @@ impl LockPresentation {
 }
 
 impl State {
+    /// Whether a lock request must be refused: a live client owns the confirmed lock, or a live
+    /// request is still waiting for its cover frame. A dead client's object is gone, so its lock
+    /// no longer counts and the request takes over.
+    fn live_lock_holder_present(&self) -> bool {
+        let pending_live = self
+            .pending_lock
+            .as_ref()
+            .is_some_and(|pending| pending.locker.ext_session_lock().is_alive());
+        let holder_live = LOCK_HOLDER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(ExtSessionLockV1::is_alive)
+        });
+        pending_live || holder_live
+    }
+
     /// Holds `locker` until the cover is presented on every layout output (`flips` frames each: one
     /// on a swap-chain backend, two on DRM where the first completion may be a pre-lock flip), or
     /// until [`LOCK_CONFIRM_DEADLINE`]. An empty layout confirms at once.
@@ -500,7 +545,7 @@ impl State {
         let names = seed_outputs(&self.layout_outputs, &self.output.name());
         let awaiting = LockPresentation::new(&names, flips);
         if names.is_empty() {
-            locker.lock();
+            grant_lock(locker);
             return;
         }
         let inserted = self.loop_handle.insert_source(
@@ -509,7 +554,7 @@ impl State {
                 // This timer is the one firing, and `Drop` unregisters it: take the request
                 // without removing the source again.
                 if let Some(pending) = state.pending_lock.take() {
-                    pending.locker.lock();
+                    grant_lock(pending.locker);
                 }
                 smithay::reexports::calloop::timer::TimeoutAction::Drop
             },
@@ -559,7 +604,7 @@ impl State {
             if let Some(token) = pending.deadline {
                 self.loop_handle.remove(token);
             }
-            pending.locker.lock();
+            grant_lock(pending.locker);
         }
     }
 }

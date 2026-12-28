@@ -9,8 +9,9 @@ use smithay::wayland::session_lock::SessionLockManagerState;
 
 /// Creates the session-lock global on `display` for the clients `filter` admits.
 ///
-/// Smithay refuses a second lock while a live holder owns the session (answered with `finished`)
-/// and only the holder can unlock. A dead holder leaves the lock open to takeover by any client that
+/// Smithay does not refuse a second lock itself: every request reaches the handler's `lock`, which
+/// must drop the newcomer's `SessionLocker` (answered with `finished`) while a live holder owns the
+/// session. Only the holder can unlock. A dead holder leaves the lock open to takeover by any client that
 /// can bind this global, so the compositor's filter must keep sandboxed clients out.
 #[must_use]
 pub fn install<D, F>(display: &DisplayHandle, filter: F) -> SessionLockManagerState
