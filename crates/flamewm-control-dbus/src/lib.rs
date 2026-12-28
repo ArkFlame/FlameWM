@@ -170,6 +170,9 @@ impl ControlServer {
             {
                 return MessageDisposition::Unhandled;
             }
+            // Set once the method return is on the wire. A later failure (publishing a signal) must
+            // not send a second, error reply to the same call.
+            let mut replied = false;
             let result = handle_call(
                 dispatcher,
                 host,
@@ -185,6 +188,7 @@ impl ControlServer {
             .and_then(|(reply, signals)| {
                 if let Some(reply) = reply {
                     pump.send(reply)?;
+                    replied = true;
                 }
                 for signal in signals {
                     if is_snapshot_signal(&signal) {
@@ -206,6 +210,7 @@ impl ControlServer {
             })
             .and_then(|()| publish_resource_status(pump, published, resource_status));
             if let Err(error) = result
+                && !replied
                 && !message.get_no_reply()
                 && let Ok(name) = ErrorName::new(error_name(&error))
             {
