@@ -518,6 +518,7 @@ pub(crate) fn dismiss_workspace_menus(
     state: &mut DesktopState,
 ) -> Result<(), String> {
     clear_workspace_menu_state(&mut state.menu, &mut state.pending_delete);
+    state.pending_open_batch = None;
     hide_menus(document, state)?;
     hide_confirm(document, &mut state.menu_rects)
 }

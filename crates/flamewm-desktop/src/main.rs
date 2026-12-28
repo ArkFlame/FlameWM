@@ -530,14 +530,19 @@ pub fn main() -> Result<(), String> {
                 if let Err(error) = drop_dialog::on_outside_press(state, press.x, press.y) {
                     eprintln!("desktop: drop dialog dismiss failed (continuing): {error}");
                 }
-                close_menus_on_outside_press(
+                let closed = close_menus_on_outside_press(
                     press,
                     document,
                     &mut state.menu_rects,
                     &mut state.menu,
                     &mut state.pending_delete,
                     &mut state.menu_popup,
-                )
+                );
+                // An outside press that closed the confirm also dismisses a held multi-open batch.
+                if state.menu_rects.is_empty() {
+                    state.pending_open_batch = None;
+                }
+                closed
             }
         },
         {
