@@ -56,6 +56,8 @@ flamedm_ask() {
 # The switch refuses without this marker: written only when the greeter and its compositor exist and
 # every library they need resolves.
 flamedm_selftest() {
+    # Drop the marker from an earlier run first, so a failed check never leaves a stale "ok".
+    rm -f /var/lib/flamedm/selftest.ok
     for bin in /usr/bin/FlameGreet /usr/bin/flamewm-wayland; do
         [ -x "$bin" ] || return 1
         ! ldd "$bin" 2>/dev/null | grep -q 'not found' || return 1

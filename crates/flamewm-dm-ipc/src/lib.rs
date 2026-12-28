@@ -4,7 +4,6 @@
 //! length prefix + JSON body). It deliberately does NOT depend on the `greetd_ipc`
 //! crate, which is GPL-3.0-only; linking it would force GPL-3.0 on the greeter.
 //! Field and variant names were checked against greetd's `greetd_ipc/src/lib.rs`.
-//! NOT COMPILED YET (no cargo run in this task).
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -157,8 +156,9 @@ pub fn connect(path: &Path) -> io::Result<UnixStream> {
 
 /// Runs greetd's login flow: `create_session`, prompt replies, then `start_session`.
 ///
-/// `Ok(())` means greetd accepted `start_session`; the greeter should then exit 0. Every failure
-/// after `create_session` sends `cancel_session` first, so greetd is clean for a retry.
+/// `Ok(())` means greetd accepted `start_session`; the greeter should then exit 0. A refusal or a
+/// responder cancel sends `cancel_session` first, so greetd is clean for a retry. A socket failure
+/// sends nothing more: the connection closing is what ends a pending session.
 pub fn login<S: Read + Write, R: AuthResponder>(
     stream: &mut S,
     username: &str,
@@ -191,13 +191,10 @@ pub fn login<S: Read + Write, R: AuthResponder>(
                     AuthMessageType::Info | AuthMessageType::Error => None,
                 };
                 let request = Request::PostAuthMessageResponse { response: answer };
-                reply = match exchange(stream, &request) {
-                    Ok(next) => next,
-                    Err(error) => {
-                        cancel(stream);
-                        return Err(error);
-                    }
-                };
+                // A failed exchange returns at once, without `cancel_session`: the stream is broken,
+                // greetd drops a pending session when the connection closes, and a second exchange
+                // on the same stream would only wait out another timeout.
+                reply = exchange(stream, &request)?;
             }
         }
     }
@@ -306,6 +303,67 @@ mod tests {
         // Valid JSON but not a known response type: must be rejected, not guessed.
         let unknown = [7u8, 0, 0, 0, b'{', b'"', b'x', b'"', b':', b'1', b'}'];
         assert!(read_response(&mut &unknown[..]).is_err());
+    }
+
+    /// Serves prepared reply bytes, then fails every read like a stalled or closed socket. Records
+    /// every byte the client writes.
+    struct ScriptedStream {
+        replies: io::Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl Read for ScriptedStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.replies.position() as usize >= self.replies.get_ref().len() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no reply"));
+            }
+            self.replies.read(buf)
+        }
+    }
+
+    impl Write for ScriptedStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FixedAnswer;
+
+    impl AuthResponder for FixedAnswer {
+        fn answer(&mut self, _kind: AuthMessageType, _prompt: &str) -> Option<&str> {
+            Some("pw")
+        }
+    }
+
+    #[test]
+    fn a_socket_failure_after_a_prompt_returns_at_once_without_cancel_session() {
+        let body =
+            br#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#;
+        let mut replies = (body.len() as u32).to_ne_bytes().to_vec();
+        replies.extend_from_slice(body);
+        let mut stream = ScriptedStream {
+            replies: io::Cursor::new(replies),
+            written: Vec::new(),
+        };
+        let result = login(&mut stream, "alice", &[], &[], &mut FixedAnswer);
+        assert!(
+            matches!(result, Err(LoginError::Protocol(_))),
+            "a failed exchange must surface as a protocol error"
+        );
+        let written = String::from_utf8_lossy(&stream.written);
+        assert!(
+            written.contains("post_auth_message_response"),
+            "the prompt reply was sent"
+        );
+        assert!(
+            !written.contains("cancel_session"),
+            "a broken stream must not get a second exchange"
+        );
     }
 
     #[test]

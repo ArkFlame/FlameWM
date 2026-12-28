@@ -118,6 +118,7 @@ impl LockLoop {
         }
         wipe_keys(&mut batch.keys);
         while let Ok(outcome) = self.outcome_rx.try_recv() {
+            crate::pam::retire_probes_after_attempt(outcome);
             if self.state.finish(outcome, now) {
                 if self.pending_root_geometry.is_some() {
                     self.pending_auth_success = true;

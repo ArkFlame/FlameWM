@@ -22,7 +22,9 @@ pub const CONFIG_PATH: &str = "/etc/flamewm/greeter.toml";
 /// Root-written export of the user's allowlisted look settings and images (SETTINGS-EXPORT.md).
 pub const EXPORT_DIR: &str = "/var/lib/flamedm/export";
 /// Last user and session ids, written by the greeter itself (mode 0600).
-pub const LAST_PATH: &str = "/var/lib/flamedm/last.toml";
+/// The greeter's own state directory (`_greetd`-owned, see tmpfiles.d); the root-owned parent
+/// cannot be written by the greeter, so the file must live here.
+pub const LAST_PATH: &str = "/var/lib/flamedm/state/last.toml";
 pub const PASSWD_PATH: &str = "/etc/passwd";
 /// Upper bound for passwd and last.toml reads; both are small in practice.
 const MAX_FILE_BYTES: u64 = 1 << 20;
@@ -37,7 +39,7 @@ pub struct UserEntry {
     pub avatar: Option<PathBuf>,
 }
 
-/// Last choices, as ids only (`/var/lib/flamedm/last.toml`).
+/// Last choices, as ids only (`/var/lib/flamedm/state/last.toml`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LastChoice {
     pub user: Option<String>,
@@ -476,6 +478,16 @@ fn valid_session_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_choice_is_written_under_the_greeter_owned_state_directory() {
+        // tmpfiles.d creates `/var/lib/flamedm/state` as `_greetd`; the root-owned parent is not
+        // writable by the greeter, so the file must sit directly inside that directory.
+        assert_eq!(
+            Path::new(LAST_PATH).parent(),
+            Some(Path::new("/var/lib/flamedm/state"))
+        );
+    }
 
     fn session(id: &str) -> Session {
         Session {

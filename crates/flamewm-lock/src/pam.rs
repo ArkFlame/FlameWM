@@ -1,6 +1,6 @@
 //! PAM authentication loaded with `dlopen`, so no build-time libpam dependency
 //! exists. Every failure path resolves to a non-unlocked outcome.
-use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr, CString, OsStr};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -15,6 +15,8 @@ const PAM_SYSTEM_ERR: c_int = 4;
 const PAM_BUF_ERR: c_int = 5;
 const PAM_AUTH_ERR: c_int = 7;
 const PAM_USER_UNKNOWN: c_int = 10;
+/// Account-stage code: the password was right but must be changed before login.
+const PAM_NEW_AUTHTOK_REQD: c_int = 12;
 const PAM_CONV_ERR: c_int = 19;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 const PAM_PROMPT_ECHO_ON: c_int = 2;
@@ -56,6 +58,9 @@ pub enum Outcome {
     Unlocked,
     /// Wrong credentials or an account that may not log in: stay locked, say "failed".
     Denied,
+    /// The password was accepted but must be changed at a console: stay locked, say so, and do not
+    /// count it as a wrong guess.
+    PasswordExpired,
     /// Any other failure, including a missing libpam: stay locked, say "unavailable".
     Unavailable,
 }
@@ -106,7 +111,7 @@ pub fn pam_failure_blast_radius() -> flamewm_session_core::diagnostics::BlastRad
 /// Appends one typed failure record for a PAM or session-lock backend failure. This is pure
 /// diagnostics: it never changes the lock decision and never writes the typed password.
 pub fn record_failure(stage: &str, cause: impl std::fmt::Display) {
-    use flamewm_session_core::diagnostics::{FailureCode, FailureRecord, append_record};
+    use flamewm_session_core::diagnostics::{append_record, FailureCode, FailureRecord};
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let log = failure_log_path(
         std::env::var_os("XDG_STATE_HOME").as_deref(),
@@ -226,6 +231,16 @@ fn pam_conf_declares(text: &str, service: &str) -> bool {
     rule_lines(text).any(|line| line.split_whitespace().next() == Some(service))
 }
 
+/// Retires cached session probes after a rejected attempt, so the next attempt reprobes backend
+/// selection (kwallet, keyring, plugins) and a hardware key plugged in between retries is seen.
+/// Called by the event loops once per applied verdict; the reducer itself reads no global state.
+/// PAM has already rejected the attempt, so this cannot weaken the lock.
+pub fn retire_probes_after_attempt(outcome: Outcome) {
+    if matches!(outcome, Outcome::Denied | Outcome::Unavailable) {
+        flamewm_session_core::invalidate_session_probes();
+    }
+}
+
 /// Runs the transaction and maps every outcome to a lock decision.
 pub fn run_flow(session: &mut dyn PamSession) -> Outcome {
     if let Err(code) = session.start() {
@@ -236,6 +251,10 @@ pub fn run_flow(session: &mut dyn PamSession) -> Outcome {
     let outcome = if auth == PAM_SUCCESS {
         match session.acct_mgmt() {
             PAM_SUCCESS => Outcome::Unlocked,
+            PAM_NEW_AUTHTOK_REQD => {
+                record_failure("pam", "pam_acct_mgmt requires a new authentication token");
+                Outcome::PasswordExpired
+            }
             code => {
                 record_failure("pam", format!("pam_acct_mgmt failed with code {code}"));
                 Outcome::Denied
@@ -390,7 +409,11 @@ impl PamSession for LibPamSession<'_> {
                 &raw mut self.handle,
             )
         };
-        if rc == PAM_SUCCESS { Ok(()) } else { Err(rc) }
+        if rc == PAM_SUCCESS {
+            Ok(())
+        } else {
+            Err(rc)
+        }
     }
 
     fn authenticate(&mut self) -> c_int {
@@ -638,13 +661,17 @@ mod tests {
     }
 
     #[test]
-    fn expired_or_new_token_required_after_valid_password_stays_locked() {
-        const PAM_NEW_AUTHTOK_REQD: c_int = 12;
-        for acct in [13, PAM_NEW_AUTHTOK_REQD] {
-            let mut session = mock(Ok(()), PAM_SUCCESS, acct);
-            assert_eq!(run_flow(&mut session), Outcome::Denied);
-            assert_eq!(session.ended_with, Some(PAM_AUTH_ERR));
-        }
+    fn new_token_required_after_valid_password_stays_locked_as_expired() {
+        let mut session = mock(Ok(()), PAM_SUCCESS, PAM_NEW_AUTHTOK_REQD);
+        assert_eq!(run_flow(&mut session), Outcome::PasswordExpired);
+        assert_eq!(session.ended_with, Some(PAM_AUTH_ERR));
+    }
+
+    #[test]
+    fn expired_account_after_valid_password_stays_locked_as_denied() {
+        let mut session = mock(Ok(()), PAM_SUCCESS, 13);
+        assert_eq!(run_flow(&mut session), Outcome::Denied);
+        assert_eq!(session.ended_with, Some(PAM_AUTH_ERR));
     }
 
     #[test]
@@ -792,7 +819,7 @@ mod tests {
         let now = Instant::now();
         let mut state = LockState::default();
         state.key(Key::Char('x'), now);
-        state.begin_authentication();
+        state.begin_authentication(now);
         assert!(!state.finish(Outcome::Unavailable, now));
         assert_eq!(state.status(), Status::Unavailable);
         assert!(state.accepts_input(now));
@@ -812,7 +839,7 @@ mod tests {
             assert_eq!(outcome, Outcome::Unavailable);
             let now = Instant::now();
             let mut state = LockState::default();
-            state.begin_authentication();
+            state.begin_authentication(now);
             assert!(!state.finish(outcome, now));
             assert_eq!(state.status(), Status::Unavailable);
         }

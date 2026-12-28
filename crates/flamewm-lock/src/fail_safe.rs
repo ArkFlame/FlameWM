@@ -119,7 +119,7 @@ mod tests {
         let mut state = LockState::default();
         for outcome in [Outcome::Denied, Outcome::Unavailable] {
             state.key(Key::Char('x'), now);
-            state.begin_authentication();
+            state.begin_authentication(now);
             assert!(!state.finish(outcome, now), "{outcome:?} released the lock");
         }
         assert_eq!(state.status(), Status::Unavailable);

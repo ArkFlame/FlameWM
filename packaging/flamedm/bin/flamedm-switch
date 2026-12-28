@@ -45,6 +45,8 @@ current_dm() {
 set_dm_file() {
     mkdir -p "$(dirname "$DM_FILE")"
     printf '%s\n' "$1" > "$DM_FILE.tmp"
+    # Flush the new file before the rename: after a power cut the rename must not leave it empty.
+    sync "$DM_FILE.tmp" 2>/dev/null || sync
     mv -f "$DM_FILE.tmp" "$DM_FILE"
 }
 

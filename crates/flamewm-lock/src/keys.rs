@@ -4,7 +4,7 @@
 //! shared with the UI window. This module maps the decoded key onto the lock's vocabulary, one
 //! [`Key`] the lock state machine understands. Arrow keys have no lock meaning and are dropped here.
 
-use flamewm_ui_wayland::keyboard::{Key as UiKey, decode};
+use flamewm_ui_wayland::keyboard::{decode, Key as UiKey};
 
 use crate::state::Key;
 
@@ -22,7 +22,16 @@ pub fn to_key(mapper: &KeyMapper, keycode: u32) -> Option<Key> {
         UiKey::Escape => Key::Escape,
         UiKey::Enter => Key::Enter,
         UiKey::Function(n) => Key::Function(n),
-        UiKey::Left | UiKey::Right | UiKey::Up | UiKey::Down => return None,
+        UiKey::Left
+        | UiKey::Right
+        | UiKey::Up
+        | UiKey::Down
+        | UiKey::Tab
+        | UiKey::Delete
+        | UiKey::Home
+        | UiKey::End
+        | UiKey::PageUp
+        | UiKey::PageDown => return None,
     })
 }
 
@@ -79,7 +88,7 @@ mod tests {
     #[test]
     fn shift_changes_the_character() {
         let mut mapper = mapper();
-        mapper.update_mods(1, 0, 0);
+        mapper.update_mods(1, 0, 0, 0);
         assert_eq!(to_key(&mapper, 38), Some(Key::Char('A')));
     }
 
@@ -106,9 +115,9 @@ mod tests {
         let mut mapper = mapper();
         assert!(!mapper.caps_lock());
         // The Lock modifier is bit 1 in the standard xkb modifier order.
-        mapper.update_mods(0, 0, 2);
+        mapper.update_mods(0, 0, 2, 0);
         assert!(mapper.caps_lock());
-        mapper.update_mods(0, 0, 0);
+        mapper.update_mods(0, 0, 0, 0);
         assert!(!mapper.caps_lock());
     }
 

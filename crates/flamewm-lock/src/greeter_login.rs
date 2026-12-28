@@ -7,7 +7,7 @@ use std::path::Path;
 use flamewm_dm_ipc::{self as ipc, AuthMessageType, AuthResponder, LoginError};
 use flamewm_dm_sessions::SessionKind;
 
-use crate::greeter::{GreeterAction, GreeterModel, LAST_PATH, LastChoice, save_last};
+use crate::greeter::{save_last, GreeterAction, GreeterModel, LastChoice, LAST_PATH};
 use crate::secret::PasswordBuffer;
 
 /// Answers greetd's secret prompts with the typed password. It borrows the buffer, so the password
@@ -95,7 +95,9 @@ pub fn log_in(
         session: Some(session.id.clone()),
     };
     // The session has started; a failed save only means the next greeter opens unselected.
-    let _ = save_last(Path::new(LAST_PATH), &last);
+    if let Err(error) = save_last(Path::new(LAST_PATH), &last) {
+        eprintln!("flamegreet: could not remember the last choice: {error}");
+    }
     Ok(())
 }
 

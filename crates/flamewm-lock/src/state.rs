@@ -1,5 +1,6 @@
-//! Key-event reducer for the lock screen. Pure: no X, PAM, or clock access.
-use std::time::Instant;
+//! Key-event reducer for the lock screen. Pure: no X, PAM, or global state. Every clock value
+//! arrives as an argument, so the tests and the event loop drive it the same way.
+use std::time::{Duration, Instant};
 
 use crate::backoff::delay_after_failures;
 use crate::pam::Outcome;
@@ -16,13 +17,21 @@ pub enum Key {
     Function(u8),
 }
 
+/// How long an attempt may run before the status says it is still checking and Escape cancels it.
+pub const AUTH_STILL_CHECKING: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Status {
     #[default]
     Idle,
     Authenticating,
+    /// An attempt has run past [`AUTH_STILL_CHECKING`]. Escape cancels it; other input stays blocked.
+    StillChecking,
     Failed,
     Unavailable,
+    /// The password was right but the account needs a new one. Stays locked and is not counted
+    /// as a failed attempt.
+    Expired,
 }
 
 impl Status {
@@ -31,8 +40,10 @@ impl Status {
         match self {
             Self::Idle => "",
             Self::Authenticating => "Authenticating\u{2026}",
+            Self::StillChecking => "Still checking\u{2026} Esc to cancel",
             Self::Failed => "Authentication failed",
             Self::Unavailable => "Authentication unavailable",
+            Self::Expired => "Password expired: change it at a console",
         }
     }
 }
@@ -41,7 +52,7 @@ impl Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     None,
-    /// The password buffer text changed; repaint the masked field.
+    /// The typed text or the status changed; repaint the lock.
     Edited,
     /// Enter on a non-empty buffer: call [`LockState::begin_authentication`].
     Submit,
@@ -53,6 +64,10 @@ pub struct LockState {
     status: Status,
     failures: u32,
     locked_until: Option<Instant>,
+    /// Id of the latest attempt. A verdict tagged with any other id is stale.
+    attempt: u64,
+    /// When the latest attempt began. `None` once it has ended or been cancelled.
+    attempt_started: Option<Instant>,
 }
 
 impl LockState {
@@ -66,13 +81,52 @@ impl LockState {
         self.status
     }
 
-    /// Input is ignored while authenticating and during a backoff delay.
+    /// Id of the latest attempt, used to tag its worker's verdict.
+    #[must_use]
+    pub fn attempt(&self) -> u64 {
+        self.attempt
+    }
+
+    /// True while `attempt` is the running attempt. A cancelled or finished attempt is not current,
+    /// so its verdict must be dropped.
+    #[must_use]
+    pub fn attempt_is_current(&self, attempt: u64) -> bool {
+        attempt == self.attempt && self.attempt_started.is_some()
+    }
+
+    /// When the running attempt turns into [`Status::StillChecking`], if it has not yet.
+    #[must_use]
+    pub fn still_checking_deadline(&self) -> Option<Instant> {
+        match (self.status, self.attempt_started) {
+            (Status::Authenticating, Some(started)) => Some(started + AUTH_STILL_CHECKING),
+            _ => None,
+        }
+    }
+
+    /// Moves the clock-driven status forward: an attempt that has run past the threshold becomes
+    /// [`Status::StillChecking`]. Returns `true` when the status changed, so the caller repaints.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        match self.still_checking_deadline() {
+            Some(deadline) if now >= deadline => {
+                self.status = Status::StillChecking;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Input is ignored while an attempt runs and during a backoff delay.
     #[must_use]
     pub fn accepts_input(&self, now: Instant) -> bool {
-        self.status != Status::Authenticating && self.locked_until.is_none_or(|until| now >= until)
+        !matches!(self.status, Status::Authenticating | Status::StillChecking)
+            && self.locked_until.is_none_or(|until| now >= until)
     }
 
     pub fn key(&mut self, key: Key, now: Instant) -> Effect {
+        if self.status == Status::StillChecking && key == Key::Escape {
+            self.cancel_authentication();
+            return Effect::Edited;
+        }
         if !self.accepts_input(now) {
             return Effect::None;
         }
@@ -98,16 +152,28 @@ impl LockState {
         }
     }
 
-    /// Moves the typed secret out for the PAM worker and enters the
-    /// authenticating state. The buffer is empty afterwards.
-    pub fn begin_authentication(&mut self) -> PasswordBuffer {
+    /// Moves the typed secret out for the PAM worker and starts an attempt at `now`. The buffer is
+    /// empty afterwards.
+    pub fn begin_authentication(&mut self, now: Instant) -> PasswordBuffer {
         self.status = Status::Authenticating;
+        self.attempt = self.attempt.wrapping_add(1);
+        self.attempt_started = Some(now);
         std::mem::take(&mut self.password)
     }
 
-    /// Applies a PAM outcome. Returns `true` only for [`Outcome::Unlocked`],
-    /// the single path that may release the lock.
+    /// Abandons the running attempt without a verdict. Its late verdict, if any, is stale and is
+    /// dropped by the caller. No failure is counted and the lock stays on: the only unlock path is
+    /// [`Self::finish`] with [`Outcome::Unlocked`].
+    pub fn cancel_authentication(&mut self) {
+        self.attempt = self.attempt.wrapping_add(1);
+        self.attempt_started = None;
+        self.status = Status::Idle;
+    }
+
+    /// Applies a PAM outcome. Returns `true` only for [`Outcome::Unlocked`], the single path that
+    /// may release the lock. Callers drop a verdict first when [`Self::attempt_is_current`] is false.
     pub fn finish(&mut self, outcome: Outcome, now: Instant) -> bool {
+        self.attempt_started = None;
         match outcome {
             Outcome::Unlocked => true,
             Outcome::Denied => {
@@ -115,12 +181,11 @@ impl LockState {
                 let delay = delay_after_failures(self.failures);
                 self.locked_until = (!delay.is_zero()).then(|| now + delay);
                 self.status = Status::Failed;
-                // PAM has already rejected this attempt, so retiring cached probes here
-                // cannot weaken the lock: the next attempt reprobes backend selection
-                // (kwallet, keyring, plugins) instead of reusing a decision that may have
-                // gone stale mid-session, e.g. a hardware key plugged in between retries.
-                // This runs once per completed attempt, bounded by the backoff above.
-                flamewm_session_core::invalidate_session_probes();
+                false
+            }
+            Outcome::PasswordExpired => {
+                // The password was accepted, so this is not a wrong guess: no counter, no delay.
+                self.status = Status::Expired;
                 false
             }
             Outcome::Unavailable => {
@@ -131,9 +196,6 @@ impl LockState {
                 self.failures = self.failures.saturating_add(1);
                 let delay = delay_after_failures(self.failures);
                 self.locked_until = (!delay.is_zero()).then(|| now + delay);
-                // Same reprobe-on-next-attempt rule as `Denied`: an unavailable backend
-                // may become available (or the reverse) before the user retries.
-                flamewm_session_core::invalidate_session_probes();
                 false
             }
         }
@@ -150,8 +212,6 @@ fn edited_if(changed: bool) -> Effect {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn type_text(state: &mut LockState, text: &str, now: Instant) {
@@ -193,7 +253,7 @@ mod tests {
         let now = Instant::now();
         let mut state = LockState::default();
         type_text(&mut state, "pw", now);
-        let secret = state.begin_authentication();
+        let secret = state.begin_authentication(now);
         assert_eq!(secret.as_str(), "pw");
         assert_eq!(state.password().len(), 0);
         assert_eq!(state.status(), Status::Authenticating);
@@ -207,12 +267,12 @@ mod tests {
         let mut state = LockState::default();
         for _ in 0..2 {
             type_text(&mut state, "x", now);
-            state.begin_authentication();
+            state.begin_authentication(now);
             assert!(!state.finish(Outcome::Denied, now));
         }
         // Third failure: 1 s backoff, input dropped.
         type_text(&mut state, "x", now);
-        state.begin_authentication();
+        state.begin_authentication(now);
         assert!(!state.finish(Outcome::Denied, now));
         assert_eq!(state.status(), Status::Failed);
         assert_eq!(state.key(Key::Char('a'), now), Effect::None);
@@ -226,7 +286,7 @@ mod tests {
         let now = Instant::now();
         let mut state = LockState::default();
         type_text(&mut state, "x", now);
-        state.begin_authentication();
+        state.begin_authentication(now);
         assert!(!state.finish(Outcome::Unavailable, now));
         assert_eq!(state.status().text(), "Authentication unavailable");
         assert!(state.accepts_input(now));
@@ -238,7 +298,7 @@ mod tests {
         let mut state = LockState::default();
         for _ in 0..5 {
             type_text(&mut state, "x", now);
-            state.begin_authentication();
+            state.begin_authentication(now);
             assert!(!state.finish(Outcome::Unavailable, now));
         }
         assert!(
@@ -251,9 +311,81 @@ mod tests {
     fn only_an_unlocked_outcome_releases_the_lock() {
         let now = Instant::now();
         let mut state = LockState::default();
-        for outcome in [Outcome::Denied, Outcome::Unavailable] {
+        for outcome in [
+            Outcome::Denied,
+            Outcome::Unavailable,
+            Outcome::PasswordExpired,
+        ] {
             assert!(!state.finish(outcome, now));
         }
         assert!(state.finish(Outcome::Unlocked, now));
+    }
+
+    #[test]
+    fn expired_password_stays_locked_without_counting_a_failure() {
+        let now = Instant::now();
+        let mut state = LockState::default();
+        type_text(&mut state, "x", now);
+        state.begin_authentication(now);
+        assert!(!state.finish(Outcome::PasswordExpired, now));
+        assert_eq!(state.status(), Status::Expired);
+        assert_eq!(
+            state.status().text(),
+            "Password expired: change it at a console"
+        );
+        assert_eq!(state.failures, 0);
+        assert!(state.accepts_input(now));
+    }
+
+    #[test]
+    fn an_attempt_becomes_still_checking_at_the_threshold_and_escape_cancels_it() {
+        let now = Instant::now();
+        let mut state = LockState::default();
+        type_text(&mut state, "pw", now);
+        state.begin_authentication(now);
+        assert!(!state.tick(now + Duration::from_secs(1)));
+        assert_eq!(state.status(), Status::Authenticating);
+
+        let at_threshold = now + AUTH_STILL_CHECKING;
+        assert!(state.tick(at_threshold));
+        assert_eq!(state.status(), Status::StillChecking);
+        assert_eq!(
+            state.status().text(),
+            "Still checking\u{2026} Esc to cancel"
+        );
+        assert_eq!(state.key(Key::Char('z'), at_threshold), Effect::None);
+        assert_eq!(state.key(Key::Escape, at_threshold), Effect::Edited);
+        assert_eq!(state.status(), Status::Idle);
+        assert_eq!(state.failures, 0, "a cancelled attempt is not a failure");
+        assert!(state.accepts_input(at_threshold));
+    }
+
+    #[test]
+    fn escape_before_the_threshold_does_not_cancel_an_attempt() {
+        let now = Instant::now();
+        let mut state = LockState::default();
+        type_text(&mut state, "pw", now);
+        state.begin_authentication(now);
+        assert_eq!(state.key(Key::Escape, now), Effect::None);
+        assert_eq!(state.status(), Status::Authenticating);
+    }
+
+    #[test]
+    fn a_verdict_from_a_cancelled_attempt_is_not_current() {
+        let now = Instant::now();
+        let mut state = LockState::default();
+        type_text(&mut state, "pw", now);
+        state.begin_authentication(now);
+        let stale = state.attempt();
+        assert!(state.attempt_is_current(stale));
+        state.cancel_authentication();
+        assert!(!state.attempt_is_current(stale));
+
+        type_text(&mut state, "pw", now);
+        state.begin_authentication(now);
+        let fresh = state.attempt();
+        assert_ne!(stale, fresh);
+        assert!(!state.attempt_is_current(stale));
+        assert!(state.attempt_is_current(fresh));
     }
 }

@@ -125,7 +125,8 @@ pub struct LockClient {
     /// Password decoding for keys the seat sends.
     pub(crate) input: crate::seat::SeatInput,
     /// Where a PAM outcome arrives from the worker thread.
-    pub(crate) outcomes: Option<std::sync::mpsc::Receiver<crate::pam::Outcome>>,
+    /// Verdicts tagged with the attempt id they answer; see `LockState::attempt_is_current`.
+    pub(crate) outcomes: Option<std::sync::mpsc::Receiver<(u64, crate::pam::Outcome)>>,
     /// Read end of the completion wake: the PAM worker writes one byte after it sends its
     /// verdict (or drops its end if it dies), so the loop sleeps on the fd instead of polling.
     pub(crate) outcome_wake: Option<std::os::unix::net::UnixStream>,
@@ -752,6 +753,7 @@ where
         // A PAM outcome can land while no event is pending, so check before blocking.
         client.poll_outcome();
         client.tick_clock();
+        client.tick_authentication(Instant::now());
         client.advance_saver(Instant::now());
         client.tick_repeat(Instant::now());
         if client.dirty && !client.configured.is_empty() {
@@ -1044,6 +1046,9 @@ impl LockClient {
     fn wait_duration(&self, now: Instant) -> Option<Duration> {
         [
             wait_for(self.outcomes.is_some()),
+            self.state
+                .still_checking_deadline()
+                .map(|at| at.saturating_duration_since(now)),
             self.saver_wait(now),
             self.repeat
                 .next_at()
@@ -1161,7 +1166,8 @@ impl LockClient {
 
     /// Moves the typed secret to the PAM worker and enters the authenticating state.
     fn submit(&mut self) {
-        let secret = self.state.begin_authentication();
+        let secret = self.state.begin_authentication(std::time::Instant::now());
+        let attempt = self.state.attempt();
         let user = self.username.clone();
         let authenticate = std::sync::Arc::clone(&self.authenticate);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1176,7 +1182,7 @@ impl LockClient {
                     .spawn(move || {
                         let outcome = authenticate(&user, secret.as_str());
                         drop(secret);
-                        let _ = tx.send(outcome);
+                        let _ = tx.send((attempt, outcome));
                         // The byte follows the send, so a woken loop always finds the verdict.
                         // `write_all` retries an interrupted write, so the wake cannot be lost while
                         // the verdict waits with no timer. A dead worker drops `wake_tx` instead,
@@ -1191,8 +1197,17 @@ impl LockClient {
             crate::pam::record_failure("pam", "cannot spawn the PAM authentication worker");
             self.outcomes = None;
             self.outcome_wake = None;
+            crate::pam::retire_probes_after_attempt(crate::pam::Outcome::Unavailable);
             self.state
                 .finish(crate::pam::Outcome::Unavailable, std::time::Instant::now());
+            self.dirty = true;
+        }
+    }
+
+    /// Moves a running attempt to "Still checking" once it passes its threshold, so Escape can
+    /// cancel it. Called every loop turn; the wait deadline comes from the same state.
+    fn tick_authentication(&mut self, now: std::time::Instant) {
+        if self.state.tick(now) {
             self.dirty = true;
         }
     }
@@ -1202,8 +1217,8 @@ impl LockClient {
         let Some(rx) = self.outcomes.as_ref() else {
             return;
         };
-        let outcome = match rx.try_recv() {
-            Ok(outcome) => outcome,
+        let (attempt, outcome) = match rx.try_recv() {
+            Ok(verdict) => verdict,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 // The helper died without a verdict: do not stay in `Authenticating` forever.
@@ -1211,15 +1226,24 @@ impl LockClient {
                 eprintln!(
                     "flamewm-lock: PAM worker exited without an outcome; screen stays locked"
                 );
-                crate::pam::Outcome::Unavailable
+                (self.state.attempt(), crate::pam::Outcome::Unavailable)
             }
         };
         self.outcomes = None;
         // Dropping the reader leaves the poll with no auth fd, so an idle prompt has no fast wake.
         self.outcome_wake = None;
+        // A verdict for a cancelled or superseded attempt is dropped. It cannot unlock, and it
+        // must not change the status of the attempt now running.
+        if !self.state.attempt_is_current(attempt) {
+            eprintln!("flamewm-lock: dropped a verdict from a cancelled attempt");
+            return;
+        }
         match outcome {
             crate::pam::Outcome::Unlocked => eprintln!("flamewm-lock: unlocked"),
             crate::pam::Outcome::Denied => eprintln!("flamewm-lock: authentication denied"),
+            crate::pam::Outcome::PasswordExpired => {
+                eprintln!("flamewm-lock: password expired; change it at a console");
+            }
             crate::pam::Outcome::Unavailable => {
                 eprintln!("flamewm-lock: authentication unavailable");
             }
@@ -1227,6 +1251,7 @@ impl LockClient {
         // The status line is painted from the state; without this repaint the screen would keep
         // showing "Authenticating…" after a backend failure.
         self.dirty = true;
+        crate::pam::retire_probes_after_attempt(outcome);
         if self.state.finish(outcome, std::time::Instant::now()) {
             self.unlock = true;
         }
@@ -1522,6 +1547,12 @@ mod tests {
         }))
     }
 
+    /// Starts an attempt the way `submit` does and returns its id, for tests that inject verdicts.
+    fn running_attempt(client: &mut LockClient) -> u64 {
+        client.state.begin_authentication(Instant::now());
+        client.state.attempt()
+    }
+
     #[test]
     fn typing_reaches_the_password_buffer() {
         let mut client = client();
@@ -1573,9 +1604,11 @@ mod tests {
     #[test]
     fn a_successful_outcome_requests_an_unlock() {
         let mut client = client();
+        let attempt = running_attempt(&mut client);
         let (tx, rx) = std::sync::mpsc::channel();
         client.outcomes = Some(rx);
-        tx.send(crate::pam::Outcome::Unlocked).expect("send");
+        tx.send((attempt, crate::pam::Outcome::Unlocked))
+            .expect("send");
         client.poll_outcome();
         assert!(client.unlock, "an unlocked outcome must release the lock");
     }
@@ -1584,20 +1617,42 @@ mod tests {
     fn a_denied_outcome_keeps_the_session_locked() {
         // The single most important invariant: a wrong password never unlocks.
         let mut client = client();
+        let attempt = running_attempt(&mut client);
         let (tx, rx) = std::sync::mpsc::channel();
         client.outcomes = Some(rx);
-        tx.send(crate::pam::Outcome::Denied).expect("send");
+        tx.send((attempt, crate::pam::Outcome::Denied))
+            .expect("send");
         client.poll_outcome();
         assert!(!client.unlock, "a denial must leave the session locked");
         assert_eq!(client.state.status(), Status::Failed);
     }
 
     #[test]
-    fn an_unavailable_outcome_keeps_the_session_locked() {
+    fn a_late_unlock_from_a_cancelled_attempt_never_releases_the_lock() {
         let mut client = client();
+        let stale = running_attempt(&mut client);
+        client.state.cancel_authentication();
         let (tx, rx) = std::sync::mpsc::channel();
         client.outcomes = Some(rx);
-        tx.send(crate::pam::Outcome::Unavailable).expect("send");
+        tx.send((stale, crate::pam::Outcome::Unlocked))
+            .expect("send");
+        client.poll_outcome();
+        assert!(
+            !client.unlock,
+            "a late unlock from a cancelled attempt must not release the lock"
+        );
+        assert!(client.outcomes.is_none(), "the stale receiver is dropped");
+        assert_eq!(client.state.status(), Status::Idle);
+    }
+
+    #[test]
+    fn an_unavailable_outcome_keeps_the_session_locked() {
+        let mut client = client();
+        let attempt = running_attempt(&mut client);
+        let (tx, rx) = std::sync::mpsc::channel();
+        client.outcomes = Some(rx);
+        tx.send((attempt, crate::pam::Outcome::Unavailable))
+            .expect("send");
         client.poll_outcome();
         assert!(
             !client.unlock,
@@ -1612,6 +1667,7 @@ mod tests {
     #[test]
     fn a_pam_worker_that_exits_without_a_verdict_keeps_the_lock() {
         let mut client = client();
+        running_attempt(&mut client);
         let (tx, rx) = std::sync::mpsc::channel();
         client.outcomes = Some(rx);
         drop(tx);
