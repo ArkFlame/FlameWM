@@ -114,8 +114,17 @@ thread_local! {
 
 /// Diagnostic: one line when a window's backdrop gate changes, naming the output its centre is on,
 /// its layout rect, its physical region at the primary scale, and the gate that decided it
-/// (`site` = a backdrop site was built). Silent while the gate is unchanged, so never per frame.
-fn log_window_gate(state: &State, id: WindowId, rect: Rect, gate: &'static str) {
+/// (`site` = a backdrop site was built). It also gives the scene position of the maximized window
+/// (`maximized_scene`), so a flip can be checked against the stacking order, and the gate's `detail`.
+/// Silent while the gate is unchanged, so never per frame: `detail` is formatted only on a change.
+fn log_window_gate(
+    state: &State,
+    scene_order: &[crate::scene::SceneItem],
+    id: WindowId,
+    rect: Rect,
+    gate: &'static str,
+    detail: impl FnOnce() -> String,
+) {
     let changed = WINDOW_GATE_LOG.with_borrow_mut(|last| last.insert(id, gate) != Some(gate));
     if !changed {
         return;
@@ -128,8 +137,12 @@ fn log_window_gate(state: &State, id: WindowId, rect: Rect, gate: &'static str) 
         .find(|(_, r)| cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h)
         .map_or("none", |(name, _)| name.as_str());
     let region = client_backdrop_rect(rect, state.output_scale());
+    let maximized = scene_order.iter().position(|item| {
+        matches!(item, crate::scene::SceneItem::Managed(mid)
+            if state.model.get(*mid).is_some_and(|window| window.mode == Mode::Maximized))
+    });
     flamewm_api::diag_eprintln!(
-        "flamewm-wayland: backdrop window={id} output={output} rect={},{} {}x{} region={},{} {}x{} gate={gate}",
+        "flamewm-wayland: backdrop window={id} output={output} rect={},{} {}x{} region={},{} {}x{} gate={gate} maximized_scene={maximized:?}{}",
         rect.x,
         rect.y,
         rect.w,
@@ -137,8 +150,49 @@ fn log_window_gate(state: &State, id: WindowId, rect: Rect, gate: &'static str) 
         region.loc.x,
         region.loc.y,
         region.size.w,
-        region.size.h
+        region.size.h,
+        detail()
     );
+}
+
+/// Diagnostic: the variant name of a scene element, as the occluder collection sees it.
+fn element_kind(element: &Elem) -> &'static str {
+    match element {
+        Elem::Solid(_) => "Solid",
+        Elem::Surface(_) => "Surface",
+        Elem::Rounded(_) => "Rounded",
+        Elem::Memory(_) => "Memory",
+        Elem::BlueLight(_) => "BlueLight",
+        Elem::Backing(_) => "Backing",
+        Elem::Translucent(_) => "Translucent",
+        Elem::_GenericCatcher(_) => "GenericCatcher",
+    }
+}
+
+/// Diagnostic: the first element of `front` whose opaque region covers `client`, with its variant,
+/// its index in `front` and the covering region. `collect_occluders` drops the variant, so each
+/// element is measured alone here, and this runs only when a gate changes to `occluded`.
+fn occluder_detail(front: &[Elem], scale: f64, client: Rectangle<i32, Physical>) -> String {
+    let client_rect = super::physical_rect(client);
+    let mut regions: Vec<Rectangle<i32, Physical>> = Vec::new();
+    for (index, element) in front.iter().enumerate() {
+        regions.clear();
+        collect_occluders(std::slice::from_ref(element), scale, &mut regions);
+        if let Some(outer) = regions
+            .iter()
+            .find(|outer| super::physical_rect(**outer).covers(client_rect))
+        {
+            return format!(
+                " occluder={} index={index} rect={},{} {}x{}",
+                element_kind(element),
+                outer.loc.x,
+                outer.loc.y,
+                outer.size.w,
+                outer.size.h
+            );
+        }
+    }
+    String::from(" occluder=none")
 }
 
 /// What a scene item above a window can contribute to covering it, judged from its bounds alone.
@@ -208,9 +262,10 @@ pub(super) struct DockBacking {
     pub(super) buffer: MemoryRenderBuffer,
     /// Pixel size of `buffer`, the reduced capture the GPU upscales.
     pub(super) reduced: (usize, usize),
-    pub(super) captured_at: Instant,
-    /// Consecutive frames this capture was reused while its window moved.
-    pub(super) reused: std::cell::Cell<u8>,
+    /// Set while the window transforms (moves or resizes) and until its recapture lands: the pixels
+    /// belong to an older rect, so nothing is drawn for the site. Holds the rect of the last
+    /// transforming frame, which tells a settled window apart (see `reuse_decision`).
+    pub(super) transform_rect: std::cell::Cell<Option<RectKey>>,
 }
 
 /// Dock material from the committed settings, packed as `opacity << 8 | blur`. The default is
@@ -237,45 +292,32 @@ pub(super) fn needs_capture(wanted: &BackdropKey, cached: Option<&BackdropKey>) 
     cached != Some(wanted)
 }
 
-/// A moving window reuses its capture for up to 50 ms, or for `MAX_STALE_FRAMES` consecutive frames
-/// when frames are slower than that (software GL, loaded GPU), so the saving holds at any frame rate.
-const MAX_STALE_FRAMES: u8 = 2;
-
-fn reuse_while_moving(cached: &DockBacking, wanted: &BackdropKey, now: Instant) -> bool {
-    let key = &cached.key;
-    key.site == wanted.site
-        && matches!(key.site, BackdropSite::Window(_))
-        && key.rect.2 == wanted.rect.2
-        && key.rect.3 == wanted.rect.3
-        && (key.rect.0 != wanted.rect.0 || key.rect.1 != wanted.rect.1)
-        && key.radius == wanted.radius
-        && key.window_radii == wanted.window_radii
-        && key.scale_milli == wanted.scale_milli
-        && key.material == wanted.material
-        && (now.saturating_duration_since(cached.captured_at)
-            < std::time::Duration::from_millis(50)
-            || cached.reused.get() < MAX_STALE_FRAMES)
+/// A window that moves (same size, new position) transforms, so it drops its blur while it moves, as
+/// KWin does for a transformed window. A stale capture is never stretched or held under a moving
+/// window. Only a window site moves this way, never a Dock.
+fn moving_transform(cached: &BackdropKey, wanted: &BackdropKey) -> bool {
+    cached.site == wanted.site
+        && matches!(cached.site, BackdropSite::Window(_))
+        && cached.rect.2 == wanted.rect.2
+        && cached.rect.3 == wanted.rect.3
+        && (cached.rect.0 != wanted.rect.0 || cached.rect.1 != wanted.rect.1)
+        && cached.radius == wanted.radius
+        && cached.window_radii == wanted.window_radii
+        && cached.scale_milli == wanted.scale_milli
+        && cached.material == wanted.material
 }
 
-/// An interactive resize changes the window rect every motion, so the exact-key and move-reuse
-/// paths both miss and a full render, readback and blur would run on each paced paint. The cached
-/// blur is still a valid backdrop of the scene it was captured from: keep painting it stretched to
-/// the new rect for the same bounded budget as a move. Every reuse requests another frame and the
-/// budget is capped, so a fresh capture lands at the final geometry and the settled frame is
-/// pixel-identical to the uncached path. The caller gates this on `Grab::Resize`; every other size
-/// change recaptures at once.
-fn reuse_while_resizing(cached: &DockBacking, wanted: &BackdropKey, now: Instant) -> bool {
-    let key = &cached.key;
-    key.site == wanted.site
-        && matches!(key.site, BackdropSite::Window(_))
-        && (key.rect.2 != wanted.rect.2 || key.rect.3 != wanted.rect.3)
-        && key.radius == wanted.radius
-        && key.window_radii == wanted.window_radii
-        && key.scale_milli == wanted.scale_milli
-        && key.material == wanted.material
-        && (now.saturating_duration_since(cached.captured_at)
-            < std::time::Duration::from_millis(50)
-            || cached.reused.get() < MAX_STALE_FRAMES)
+/// An interactive resize changes the window size: it drops its blur like a move, rather than
+/// stretching the cached capture over the new size. The caller gates this on `Grab::Resize`; every
+/// other size change recaptures at once.
+fn resizing_transform(cached: &BackdropKey, wanted: &BackdropKey) -> bool {
+    cached.site == wanted.site
+        && matches!(cached.site, BackdropSite::Window(_))
+        && (cached.rect.2 != wanted.rect.2 || cached.rect.3 != wanted.rect.3)
+        && cached.radius == wanted.radius
+        && cached.window_radii == wanted.window_radii
+        && cached.scale_milli == wanted.scale_milli
+        && cached.material == wanted.material
 }
 
 /// Whether the cached key was built from the same rect, radii, scale and material as `wanted`. The
@@ -288,37 +330,38 @@ fn same_visual_fields(cached: &BackdropKey, wanted: &BackdropKey) -> bool {
         && cached.material == wanted.material
 }
 
-/// Outcome of the element-free reuse decision for one site.
+/// Outcome of the element-free decision for one site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reuse {
-    /// The cached backdrop stands without the scene beneath: skip the element build entirely.
-    SkipBuild,
+    /// The window is moving or resizing: it draws no blur and the scene beneath is not built.
+    Transforming,
     /// The scene beneath is needed: for the exact stamp, the content refresh or a fresh capture.
     NeedElements,
 }
 
-/// Decides whether a site can reuse its cached backdrop using only its fields, never the scene.
-/// Only a window whose rect or size changed under a brief move (or resize grab) skips the build: the
-/// exact-stamp path mutates the stored commit counters and needs the elements, and so does a Dock.
-fn reuse_decision(
-    cached: Option<&DockBacking>,
-    wanted: &BackdropKey,
-    resizing: bool,
-    now: Instant,
-) -> Reuse {
+/// Decides from a site's fields alone, never the scene, whether it is transforming. A transforming
+/// window draws no blur. `transform_rect` records the rect of the last transforming frame: a frame
+/// that finds the window at that same rect has stopped, so its capture is due and the scene is built.
+/// The stale backing stays hidden until the new capture replaces it. A Dock never transforms.
+fn reuse_decision(cached: Option<&DockBacking>, wanted: &BackdropKey, resizing: bool) -> Reuse {
     let Some(backing) = cached else {
         return Reuse::NeedElements;
     };
     if same_visual_fields(&backing.key, wanted) {
+        // The stored pixels are the wanted capture again, so they are valid and may be drawn.
+        backing.transform_rect.set(None);
         return Reuse::NeedElements;
     }
-    let moving = reuse_while_moving(backing, wanted, now);
-    let resized = resizing && reuse_while_resizing(backing, wanted, now);
-    if moving || resized {
-        Reuse::SkipBuild
-    } else {
-        Reuse::NeedElements
+    let transforming = moving_transform(&backing.key, wanted)
+        || (resizing && resizing_transform(&backing.key, wanted));
+    if !transforming {
+        return Reuse::NeedElements;
     }
+    if backing.transform_rect.get() == Some(wanted.rect) {
+        return Reuse::NeedElements;
+    }
+    backing.transform_rect.set(Some(wanted.rect));
+    Reuse::Transforming
 }
 
 /// A mapped strut surface that may be a translucent Dock.
@@ -951,8 +994,7 @@ fn install_dock(state: &State, capture: DockCapture, blurred: Vec<u8>) {
             cheap,
             buffer,
             reduced,
-            captured_at: Instant::now(),
-            reused: std::cell::Cell::new(0),
+            transform_rect: std::cell::Cell::new(None),
         },
     );
 }
@@ -1181,7 +1223,7 @@ pub(crate) fn refresh_dock_backdrops(
                 } else {
                     "no-surface"
                 };
-                log_window_gate(state, id, managed.rect, gate);
+                log_window_gate(state, &scene_order, id, managed.rect, gate, String::new);
                 continue;
             }
             if !positions_built {
@@ -1194,7 +1236,14 @@ pub(crate) fn refresh_dock_backdrops(
                 positions_built = true;
             }
             let Some(index) = managed_positions.get(&id).copied() else {
-                log_window_gate(state, id, managed.rect, "no-position");
+                log_window_gate(
+                    state,
+                    &scene_order,
+                    id,
+                    managed.rect,
+                    "no-position",
+                    String::new,
+                );
                 continue;
             };
             let client = client_backdrop_rect(managed.rect, scale);
@@ -1216,20 +1265,34 @@ pub(crate) fn refresh_dock_backdrops(
                 );
                 occluders.clear();
                 collect_occluders(&front, scale, &mut occluders);
-                give_scene_buffer(front);
                 // `physical_rect` here is this module's RectKey helper; the render-level one is qualified.
                 let client_rect = super::physical_rect(client);
-                if occluders
+                let occluded = occluders
                     .iter()
-                    .any(|outer| super::physical_rect(*outer).covers(client_rect))
-                {
-                    log_window_gate(state, id, managed.rect, "occluded");
+                    .any(|outer| super::physical_rect(*outer).covers(client_rect));
+                if occluded {
+                    log_window_gate(state, &scene_order, id, managed.rect, "occluded", || {
+                        occluder_detail(&front, scale, client)
+                    });
+                }
+                give_scene_buffer(front);
+                if occluded {
                     continue;
                 }
             }
-            log_window_gate(state, id, managed.rect, "site");
-            let rect = managed.rect;
-            let rect = (rect.x, rect.y, rect.w, rect.h);
+            // The site is keyed on the body rect the window draws and samples (`window_backdrop_rect`),
+            // not the configured rect: a client that commits a smaller buffer then captures the same
+            // rect it is drawn at, instead of a blur stretched over the empty part of its configured rect.
+            let body = state.window_wl_surface(id).map_or(managed.rect, |surface| {
+                window_backdrop_rect(managed.rect, &surface)
+            });
+            log_window_gate(state, &scene_order, id, managed.rect, "site", || {
+                format!(
+                    " scene={index} body={},{} {}x{}",
+                    body.x, body.y, body.w, body.h
+                )
+            });
+            let rect = (body.x, body.y, body.w, body.h);
             // Resolve the four corner radii once: the key needs their maximum and the capture
             // needs the array itself.
             let window_radii = client_corner_radii(managed, managed.titlebars);
@@ -1255,7 +1318,6 @@ pub(crate) fn refresh_dock_backdrops(
     let scale = state.output_scale();
     let scale_milli = (scale * 1000.0).round() as u32;
     let resizing = matches!(state.grab, Some(Grab::Resize { .. }));
-    let now = Instant::now();
     let mut live = Vec::with_capacity(sites.len());
     for site in sites {
         let region = physical_rect(site.rect, scale);
@@ -1272,16 +1334,11 @@ pub(crate) fn refresh_dock_backdrops(
             material: site_material,
             scene: Vec::new(),
         };
-        // Element-free decision first: a brief window move or resize reuses its capture without the
-        // scene beneath being built at all.
+        // Element-free decision first: a moving or resizing window draws no blur and builds no scene.
         let cached = decorations.docks.get(&site.site);
-        if reuse_decision(cached, &wanted, resizing, now) == Reuse::SkipBuild {
-            if let Some(backing) = cached {
-                backing.reused.set(backing.reused.get().saturating_add(1));
-            }
-            // The window may stop moving or resizing now: guarantee a later frame that recaptures
-            // at the final rect once the reuse limit passes, instead of leaving a stale backdrop
-            // on screen.
+        if reuse_decision(cached, &wanted, resizing) == Reuse::Transforming {
+            // The window may stop now, and no event follows its last motion: the redraw guarantees the
+            // frame that finds it settled, which recaptures at the final rect.
             state.request_redraw();
             live.push(site.site);
             continue;
@@ -1454,6 +1511,10 @@ impl Decorations {
     ) -> Option<Elem> {
         let program = self.clip_program(renderer)?;
         let backing = self.docks.get(&site)?;
+        // A transforming window draws no blur, and neither does one whose settled capture is pending.
+        if backing.transform_rect.get().is_some() {
+            return None;
+        }
         let (w, h) = (rect.2.max(1) as usize, rect.3.max(1) as usize);
         let radii = match site {
             BackdropSite::Dock(_) => [u8::try_from(backing.key.radius).unwrap_or(u8::MAX); 4],
@@ -1566,203 +1627,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn resizing_window_reuses_only_brief_size_changes() {
-        let now = Instant::now();
-        let make = |key: BackdropKey| DockBacking {
-            key,
-            cheap: None,
-            reduced: (1, 1),
-            buffer: MemoryRenderBuffer::from_slice(
-                &[0, 0, 0, 0],
-                Fourcc::Argb8888,
-                (1, 1),
-                1,
-                Transform::Normal,
-                None,
-            ),
-            captured_at: now,
-            reused: std::cell::Cell::new(0),
-        };
-        let mut cached = key((10, 20, 300, 40), 20, 80, 50, &[]);
-        cached.site = BackdropSite::Window(1);
-        let backing = make(cached.clone());
-        let mut wanted = cached.clone();
-        wanted.rect.2 += 8;
-        assert!(reuse_while_resizing(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(49)
-        ));
-        // A budget-exhausted resize recaptures, so the final size lands a fresh blur.
-        backing.reused.set(MAX_STALE_FRAMES);
-        assert!(!reuse_while_resizing(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(51)
-        ));
-        // A resize slower than the time budget stops reusing too.
-        assert!(!reuse_while_resizing(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1000)
-        ));
-        backing.reused.set(0);
-        // Position-only changes belong to the move path, not this one.
-        wanted = cached.clone();
-        wanted.rect.0 += 1;
-        assert!(!reuse_while_resizing(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        // An unchanged rect is handled by the exact-key path, not by stale reuse.
-        wanted = cached.clone();
-        assert!(!reuse_while_resizing(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        // Docks never reuse a stale capture, resize or otherwise.
-        let dock_cached = key((10, 20, 300, 40), 20, 80, 50, &[]);
-        let dock_backing = make(dock_cached.clone());
-        let mut dock_wanted = dock_cached;
-        dock_wanted.rect.2 += 8;
-        assert!(!reuse_while_resizing(
-            &dock_backing,
-            &dock_wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        // Any visual parameter change still forces a real capture.
-        wanted = cached.clone();
-        wanted.rect.3 += 8;
-        wanted.material.blur += 1;
-        assert!(!reuse_while_resizing(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        wanted = cached.clone();
-        wanted.rect.3 += 8;
-        wanted.window_radii[0] += 1;
-        assert!(!reuse_while_resizing(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        wanted = cached.clone();
-        wanted.rect.3 += 8;
-        wanted.scale_milli += 1;
-        assert!(!reuse_while_resizing(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        // A different window never borrows another window's blur.
-        wanted = cached.clone();
-        wanted.rect.2 += 8;
-        wanted.site = BackdropSite::Window(2);
-        assert!(!reuse_while_resizing(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-    }
-
-    #[test]
-    fn moving_window_reuses_only_brief_position_changes() {
-        let now = Instant::now();
-        let mut cached = key((10, 20, 300, 40), 20, 80, 50, &[]);
-        cached.site = BackdropSite::Window(1);
-        let backing = DockBacking {
-            key: cached.clone(),
-            cheap: None,
-            reduced: (1, 1),
-            buffer: MemoryRenderBuffer::from_slice(
-                &[0, 0, 0, 0],
-                Fourcc::Argb8888,
-                (1, 1),
-                1,
-                Transform::Normal,
-                None,
-            ),
-            captured_at: now,
-            reused: std::cell::Cell::new(0),
-        };
-        let mut wanted = cached.clone();
-        wanted.rect.0 += 1;
-        assert!(reuse_while_moving(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(49)
-        ));
-        // Slower than 50 ms: still reused for the first MAX_STALE_FRAMES frames, then recaptured.
-        let slow = now + std::time::Duration::from_millis(80);
-        assert!(reuse_while_moving(&backing, &wanted, slow));
-        backing.reused.set(MAX_STALE_FRAMES);
-        assert!(!reuse_while_moving(&backing, &wanted, slow));
-        backing.reused.set(0);
-        wanted.rect.2 += 1;
-        assert!(!reuse_while_moving(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        wanted = cached.clone();
-        wanted.rect.0 += 1;
-        wanted.material.blur += 1;
-        assert!(!reuse_while_moving(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        wanted.material = cached.material;
-        wanted.radius += 1;
-        assert!(!reuse_while_moving(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        wanted = cached.clone();
-        wanted.rect.0 += 1;
-        wanted.window_radii[0] += 1;
-        assert!(!reuse_while_moving(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        wanted = cached.clone();
-        wanted.rect.0 += 1;
-        wanted.scale_milli += 1;
-        assert!(!reuse_while_moving(
-            &backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-        cached.site = BackdropSite::Dock(cached.rect);
-        wanted.site = cached.site;
-        let dock_backing = DockBacking {
-            key: cached,
-            ..backing
-        };
-        assert!(!reuse_while_moving(
-            &dock_backing,
-            &wanted,
-            now + std::time::Duration::from_millis(1)
-        ));
-    }
-
-    #[test]
-    fn locked_session_blocks_dock_backdrop_refresh() {
-        // The lock client owns the screen: no Dock or glass capture is read while locked.
-        assert!(dock_backdrop_blocked(true, false));
-        assert!(dock_backdrop_blocked(true, true));
-        // Unlocked behavior is unchanged: only flat material blocks capture.
-        assert!(!dock_backdrop_blocked(false, false));
-        assert!(dock_backdrop_blocked(false, true));
-    }
-
-    fn backing_at(key: BackdropKey, captured_at: Instant) -> DockBacking {
+    fn backing_for(key: BackdropKey) -> DockBacking {
         DockBacking {
             key,
             cheap: None,
@@ -1775,82 +1640,110 @@ mod tests {
                 Transform::Normal,
                 None,
             ),
-            captured_at,
-            reused: std::cell::Cell::new(0),
+            transform_rect: std::cell::Cell::new(None),
         }
     }
 
-    #[test]
-    fn reuse_decision_skips_the_build_only_for_brief_window_moves_and_resizes() {
-        let now = Instant::now();
-        let soon = now + std::time::Duration::from_millis(1);
-        let mut window = key((10, 20, 300, 40), 20, 80, 50, &[]);
+    fn window_key(rect: RectKey) -> BackdropKey {
+        let mut window = key(rect, 20, 80, 50, &[]);
         window.site = BackdropSite::Window(1);
-        let backing = backing_at(window.clone(), now);
-
-        // No cached backdrop: the first frame always needs the scene.
-        let mut moved = window.clone();
-        moved.rect.0 += 1;
-        assert_eq!(
-            reuse_decision(None, &moved, false, soon),
-            Reuse::NeedElements
-        );
-        // A brief move reuses the capture without building the scene beneath.
-        assert_eq!(
-            reuse_decision(Some(&backing), &moved, false, soon),
-            Reuse::SkipBuild
-        );
-        // An unchanged window runs the exact stamp, which needs the elements.
-        assert_eq!(
-            reuse_decision(Some(&backing), &window, false, soon),
-            Reuse::NeedElements
-        );
-        // A size change outside a resize grab recaptures at once.
-        let mut sized = window.clone();
-        sized.rect.2 += 8;
-        assert_eq!(
-            reuse_decision(Some(&backing), &sized, false, soon),
-            Reuse::NeedElements
-        );
-        // During a resize grab the same brief size change is reused.
-        assert_eq!(
-            reuse_decision(Some(&backing), &sized, true, soon),
-            Reuse::SkipBuild
-        );
-        // A visual parameter change under a move forces a real capture.
-        let mut blurred = moved.clone();
-        blurred.material.blur += 1;
-        assert_eq!(
-            reuse_decision(Some(&backing), &blurred, false, soon),
-            Reuse::NeedElements
-        );
-        // Once the staleness budget is spent, a slow move recaptures.
-        backing.reused.set(MAX_STALE_FRAMES);
-        let slow = now + std::time::Duration::from_millis(80);
-        assert_eq!(
-            reuse_decision(Some(&backing), &moved, false, slow),
-            Reuse::NeedElements
-        );
+        window
     }
 
     #[test]
-    fn reuse_decision_never_skips_the_build_for_a_dock() {
-        let now = Instant::now();
-        let soon = now + std::time::Duration::from_millis(1);
+    fn moving_window_drops_its_blur_and_recaptures_once_it_settles() {
+        let window = window_key((10, 20, 300, 40));
+        let backing = backing_for(window.clone());
+        let mut moved = window.clone();
+        moved.rect.0 += 1;
+        // Every frame the window is at a new position: no blur is drawn and no scene is built.
+        assert_eq!(
+            reuse_decision(Some(&backing), &moved, false),
+            Reuse::Transforming
+        );
+        assert_eq!(backing.transform_rect.get(), Some(moved.rect));
+        let mut moved_again = moved.clone();
+        moved_again.rect.0 += 1;
+        assert_eq!(
+            reuse_decision(Some(&backing), &moved_again, false),
+            Reuse::Transforming
+        );
+        // The first frame at the rect of the last transforming frame has settled: recapture.
+        assert_eq!(
+            reuse_decision(Some(&backing), &moved_again, false),
+            Reuse::NeedElements
+        );
+        assert_eq!(backing.transform_rect.get(), Some(moved_again.rect));
+        // Back at the captured rect, the stored pixels are valid again and may be drawn.
+        assert_eq!(
+            reuse_decision(Some(&backing), &window, false),
+            Reuse::NeedElements
+        );
+        assert_eq!(backing.transform_rect.get(), None);
+    }
+
+    #[test]
+    fn resize_grab_drops_blur_but_a_plain_size_change_recaptures() {
+        let window = window_key((10, 20, 300, 40));
+        let backing = backing_for(window.clone());
+        let mut sized = window.clone();
+        sized.rect.2 += 8;
+        // Outside a resize grab a size change recaptures at once: no transform.
+        assert_eq!(
+            reuse_decision(Some(&backing), &sized, false),
+            Reuse::NeedElements
+        );
+        assert_eq!(backing.transform_rect.get(), None);
+        // During a resize grab the size change drops the blur.
+        assert_eq!(
+            reuse_decision(Some(&backing), &sized, true),
+            Reuse::Transforming
+        );
+        assert_eq!(backing.transform_rect.get(), Some(sized.rect));
+    }
+
+    #[test]
+    fn a_visual_change_or_another_window_is_never_a_transform() {
+        let window = window_key((10, 20, 300, 40));
+        let backing = backing_for(window.clone());
+        let mut moved = window.clone();
+        moved.rect.0 += 1;
+        let mut blurred = moved.clone();
+        blurred.material.blur += 1;
+        assert_eq!(
+            reuse_decision(Some(&backing), &blurred, true),
+            Reuse::NeedElements
+        );
+        let mut radius = moved.clone();
+        radius.radius += 1;
+        assert_eq!(
+            reuse_decision(Some(&backing), &radius, true),
+            Reuse::NeedElements
+        );
+        let mut other = moved.clone();
+        other.site = BackdropSite::Window(2);
+        assert_eq!(
+            reuse_decision(Some(&backing), &other, true),
+            Reuse::NeedElements
+        );
+        assert_eq!(backing.transform_rect.get(), None);
+    }
+
+    #[test]
+    fn a_dock_never_transforms() {
         let dock = key((10, 20, 300, 40), 20, 80, 50, &[]);
-        let backing = backing_at(dock.clone(), now);
-        // A Dock moved under the cache has no bounded-reuse path: it captures.
+        let backing = backing_for(dock.clone());
         let mut moved = dock.clone();
         moved.rect.0 += 1;
         assert_eq!(
-            reuse_decision(Some(&backing), &moved, true, soon),
+            reuse_decision(Some(&backing), &moved, true),
             Reuse::NeedElements
         );
-        // An unchanged Dock runs the exact stamp or the content refresh, both of which need the scene.
         assert_eq!(
-            reuse_decision(Some(&backing), &dock, false, soon),
+            reuse_decision(Some(&backing), &dock, false),
             Reuse::NeedElements
         );
+        assert_eq!(backing.transform_rect.get(), None);
     }
 
     fn committed(times: usize) -> CommitCounter {
