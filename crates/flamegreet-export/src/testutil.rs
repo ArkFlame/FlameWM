@@ -1,8 +1,8 @@
 //! Test-only helpers: scratch directories, file setup, and a stand-in re-encoder. The stand-in
 //! ignores its input and returns a clean 16x16 PNG; the real decoder is never run by unit tests.
 
-use std::fs::{self, Permissions};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,9 +22,20 @@ impl Scratch {
             "flamegreet-export-{name}-{}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(&path).unwrap();
+        mkdir_private(&path);
         Self(path)
     }
+}
+
+/// Creates `path` and missing parents as owner-only directories. The mode is set explicitly, so
+/// the process umask (often 002) cannot make a directory group-writable, which the export
+/// security check refuses on purpose.
+pub(crate) fn mkdir_private(path: &Path) {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
 }
 
 impl Drop for Scratch {

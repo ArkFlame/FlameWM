@@ -37,9 +37,9 @@ index.html 320x240 nodes=1051 fnv=e76055fec8c36282
 lock/lock.html 1280x800 nodes=140 fnv=ce7f23bea9454ce5
 lock/lock.html 701x438 nodes=140 fnv=029ddfa6081df3bd
 lock/lock.html 320x240 nodes=140 fnv=517039dac929fb3d
-settings.html 1280x800 nodes=3882 fnv=97017ce8c31a0570
-settings.html 701x438 nodes=3882 fnv=0f1d03f9ccaaced3
-settings.html 320x240 nodes=3882 fnv=228415bfa012e18b
+settings.html 1280x800 nodes=3882 fnv=facf8bb70566d7e8
+settings.html 701x438 nodes=3882 fnv=d231e9c671adbbcb
+settings.html 320x240 nodes=3882 fnv=e3259d3aa7817f93
 shell/audio.html 1280x800 nodes=227 fnv=c5ac18575b655cc3
 shell/audio.html 701x438 nodes=227 fnv=b079c0daa2cd6327
 shell/audio.html 320x240 nodes=227 fnv=434e2b3130bcc2d3

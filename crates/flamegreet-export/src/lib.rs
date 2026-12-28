@@ -298,9 +298,9 @@ mod tests {
         let home_root = root.0.join("homes");
         let home = home_root.join("alice");
         let export = root.0.join("export");
-        fs::create_dir_all(home.join(".local/state/flamewm/greeter-export")).unwrap();
-        fs::create_dir_all(home.join("Pictures")).unwrap();
-        fs::create_dir_all(&export).unwrap();
+        crate::testutil::mkdir_private(&home.join(".local/state/flamewm/greeter-export"));
+        crate::testutil::mkdir_private(&home.join("Pictures"));
+        crate::testutil::mkdir_private(&export);
         let owner = uid_of(&export);
         Fixture {
             _root: root,
@@ -538,7 +538,7 @@ mod tests {
     fn export_directory_must_be_a_real_directory() {
         let f = fixture("exportlink");
         let other = f.home_root.join("other");
-        fs::create_dir_all(&other).unwrap();
+        crate::testutil::mkdir_private(&other);
         let link = f.home_root.join("link");
         symlink(&other, &link).unwrap();
         let fake = FakeReencoder;
