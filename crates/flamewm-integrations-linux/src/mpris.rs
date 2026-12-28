@@ -30,10 +30,10 @@ const PROPERTIES_CHANGED: &str = "PropertiesChanged";
 const GET_ALL: &str = "GetAll";
 /// Most MPRIS players tracked at once; further bus names are ignored.
 const MAX_TRACKED_PLAYERS: usize = 32;
-/// A Properties request unanswered this long is abandoned and its player slot freed. A reply that
-/// arrives after the slot is freed is discarded (no slot to fill), so the bound must exceed a busy
-/// player's normal reply time: at 10 s, a valid GetAll answered after 10 s left the player hidden
-/// until its next PropertiesChanged. It still caps slots held by a player that never answers.
+/// A Properties request unanswered this long is abandoned: its slot is freed, its serials forgotten,
+/// and the player's properties re-requested if it is still owned. The bound must exceed a busy
+/// player's normal reply time, or valid replies are wasted on a re-request. It still caps slots held
+/// by a player that never answers.
 const PENDING_PLAYER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most MPRIS bus-name owners remembered at once, tracked or not. Set above the player cap so a
 /// burst of hostile names cannot starve a real player out of the owner map.
@@ -438,12 +438,7 @@ impl MprisProvider {
         // tears the connection down and arms the retry that `retry_if_due` below may run.
         self.poll_subscription();
         // Expire Properties slots whose replies never came, so they stop counting against the cap.
-        let now = Instant::now();
-        self.pending_players.retain(|_, pending| {
-            pending
-                .since
-                .is_none_or(|since| now.duration_since(since) < PENDING_PLAYER_TIMEOUT)
-        });
+        self.expire_pending_players(Instant::now());
         // `retry_if_due` has no WM caller: the runtime only arms the
         // `next_retry_in` wake and calls this every turn, so an armed offline
         // retry would otherwise never run (and the past-deadline wake would
@@ -452,6 +447,51 @@ impl MprisProvider {
         self.retry_if_due(Instant::now());
         let changed = self.reconcile_controller();
         changed | std::mem::take(&mut self.changed_pending)
+    }
+
+    /// Frees Properties slots whose replies never came. The slot's serials are forgotten too, so a
+    /// late reply cannot fill a newer slot with stale data. A player still owned is re-requested
+    /// at once: the expired slot used to be dropped, and a reply that arrived after expiry was then
+    /// ignored with nothing asking again, leaving the player hidden until its next PropertiesChanged.
+    fn expire_pending_players(&mut self, now: Instant) {
+        let expired: Vec<String> = self
+            .pending_players
+            .iter()
+            .filter(|(_, pending)| {
+                pending
+                    .since
+                    .is_some_and(|since| now.duration_since(since) >= PENDING_PLAYER_TIMEOUT)
+            })
+            .map(|(player, _)| player.clone())
+            .collect();
+        for player in expired {
+            self.pending_players.remove(&player);
+            self.pending.retain(|_, request| {
+                !matches!(
+                    request,
+                    PendingRequest::Properties { player: requested, .. } if *requested == player
+                )
+            });
+            if self.owners.contains_key(&player)
+                && let Err(error) = self.refresh_player(player)
+            {
+                eprintln!("flamewm: MPRIS re-request after timeout failed: {error}");
+            }
+        }
+    }
+
+    /// Records `owner` for a tracked name and requests its properties. A different owner replaces
+    /// the previous process, so the old metadata is dropped now. Otherwise it stays visible until the
+    /// new owner answers, and forever when that answer is an error.
+    fn track_owner(&mut self, name: String, owner: String) -> FlameResult<()> {
+        if !self.may_track_owner(&name) {
+            return Ok(());
+        }
+        if self.owners.get(&name) != Some(&owner) {
+            self.remove_player(&name);
+        }
+        self.owners.insert(name.clone(), owner);
+        self.refresh_player(name)
     }
 
     /// Queue a player command after validating its generation and advertised capability.
@@ -667,15 +707,12 @@ impl MprisProvider {
             PendingRequest::NameOwner { player } => {
                 let owner = one_string(&items, "MPRIS owner reply")?;
                 if owner.is_empty() {
+                    self.owners.remove(&player);
                     self.remove_player(&player);
+                    Ok(())
                 } else {
-                    if !self.may_track_owner(&player) {
-                        return Ok(());
-                    }
-                    self.owners.insert(player.clone(), owner);
-                    self.refresh_player(player)?;
+                    self.track_owner(player, owner)
                 }
-                Ok(())
             }
             PendingRequest::Properties {
                 player,
@@ -712,11 +749,7 @@ impl MprisProvider {
             self.pending_players.remove(&name);
             self.remove_player(&name);
         } else {
-            if !self.may_track_owner(&name) {
-                return Ok(());
-            }
-            self.owners.insert(name.clone(), new_owner);
-            self.refresh_player(name)?;
+            self.track_owner(name, new_owner)?;
         }
         Ok(())
     }
@@ -1341,5 +1374,115 @@ mod tests {
         let mut changes = PropertyChanges::default();
         parse_metadata(&metadata, &mut changes).expect("string artist parses");
         assert_eq!(changes.artist.as_deref(), Some("Solo artist"));
+    }
+
+    /// Opens a Properties slot for `bus`, owned by `owner`, whose two requests (serials `base` and
+    /// `base + 1`) are still in flight and that was opened `age` ago.
+    fn open_slot(provider: &mut MprisProvider, bus: &str, owner: &str, base: u32, age: Duration) {
+        provider.owners.insert(bus.to_owned(), owner.to_owned());
+        provider.pending_players.insert(
+            bus.to_owned(),
+            PendingPlayer {
+                since: Some(Instant::now() - age),
+                ..PendingPlayer::default()
+            },
+        );
+        for (serial, interface) in [
+            (base, MPRIS_ROOT_INTERFACE),
+            (base + 1, MPRIS_PLAYER_INTERFACE),
+        ] {
+            provider.pending.insert(
+                serial,
+                PendingRequest::Properties {
+                    player: bus.to_owned(),
+                    interface,
+                    owner: owner.to_owned(),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn expired_slot_forgets_its_requests_and_leaves_fresh_slots_alone() {
+        let mut provider = offline_provider_for_test();
+        let hung = "org.mpris.MediaPlayer2.hung";
+        let busy = "org.mpris.MediaPlayer2.busy";
+        open_slot(
+            &mut provider,
+            hung,
+            ":1.1",
+            11,
+            PENDING_PLAYER_TIMEOUT + Duration::from_secs(1),
+        );
+        open_slot(&mut provider, busy, ":1.2", 21, Duration::ZERO);
+
+        provider.expire_pending_players(Instant::now());
+
+        assert!(
+            !provider.pending_players.contains_key(hung),
+            "expired slot must free the player-cap entry"
+        );
+        assert!(
+            !provider.pending.contains_key(&11) && !provider.pending.contains_key(&12),
+            "serials of the expired slot must be forgotten so late replies cannot fill a newer slot"
+        );
+        assert!(
+            provider.pending_players.contains_key(busy),
+            "a slot inside the timeout must survive"
+        );
+        assert!(provider.pending.contains_key(&21) && provider.pending.contains_key(&22));
+    }
+
+    #[test]
+    fn player_re_requested_after_timeout_appears_and_late_reply_is_ignored() {
+        let mut provider = offline_provider_for_test();
+        let bus = "org.mpris.MediaPlayer2.slow";
+        open_slot(
+            &mut provider,
+            bus,
+            ":1.1",
+            11,
+            PENDING_PLAYER_TIMEOUT + Duration::from_secs(1),
+        );
+        provider.expire_pending_players(Instant::now());
+
+        // The first answer arrives after the slot expired. It must not reopen the player.
+        provider
+            .apply(Incoming::Reply {
+                serial: 11,
+                is_error: false,
+                items: Vec::new(),
+            })
+            .expect("late reply is ignored, not an error");
+        assert!(!provider.players.contains_key(bus));
+        assert!(!provider.pending_players.contains_key(bus));
+
+        // The re-request is answered with fresh serials and the player appears.
+        stage_player(&mut provider, 2, bus, "Playing");
+        assert!(provider.reconcile());
+        let snapshot = provider.snapshot();
+        assert_eq!(snapshot.active_bus_name, bus);
+        assert_eq!(snapshot.playback, PlaybackState::Playing);
+    }
+
+    #[test]
+    fn owner_replacement_drops_previous_owner_metadata_until_new_owner_answers() {
+        let mut provider = offline_provider_for_test();
+        let bus = "org.mpris.MediaPlayer2.restarted";
+        stage_player(&mut provider, 1, bus, "Playing");
+        assert!(provider.reconcile());
+        assert_eq!(provider.snapshot().active_bus_name, bus);
+
+        // The player restarted under a new unique name. Offline, the re-request cannot be sent and
+        // returns an error; the old metadata must be gone either way.
+        let _ = provider.apply_owner_changed(bus.to_owned(), ":1.1".to_owned(), ":1.9".to_owned());
+        assert!(!provider.players.contains_key(bus));
+        provider.reconcile();
+        let snapshot = provider.snapshot();
+        assert_eq!(
+            snapshot.availability,
+            flamewm_api::system::ServiceAvailability::Unavailable
+        );
+        assert!(snapshot.active_bus_name.is_empty());
     }
 }
