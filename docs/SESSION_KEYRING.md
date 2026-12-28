@@ -47,6 +47,42 @@ original backend before selecting one. Avoid resetting wallets or deleting
 profiles during diagnosis. A source change cannot restore already deleted
 cookies.
 
+## Auth agents, Secret Service and SSH askpass (audit, not yet implemented)
+
+Checked against source, not runtime. No build or session was run.
+
+- Polkit: the shell registers its own authentication agent
+  (`crates/flamewm-shell/src/startup.rs`, `POLKIT_AGENT_CAN_ANSWER = true`) in
+  both sessions. The Wayland autostart list includes `flamewm-shell`
+  (`scripts/flamewm-wayland-session`, `FLAMEWM_WAYLAND_AUTOSTART`). If the system
+  bus or logind is missing, the agent is disabled with a stderr line only.
+- Secret Service: the X11 path starts `gnome-keyring-daemon --start
+  --components=pkcs11,secrets,ssh` when no KWallet is selected
+  (`crates/flamewm-wm/src/bin/flamewm-session.rs`, `start_session_keyring`).
+  The Wayland script never starts it. It only runs the KWallet PAM handoff. So a
+  Wayland login without KWallet has no Secret Service and no `SSH_AUTH_SOCK`.
+- SSH askpass: no `SSH_ASKPASS` is set anywhere in the crates, scripts or
+  packaging, and no askpass package is listed. A passphrase prompt from a GUI
+  app or `ssh-add` has no tty and fails silently in both sessions.
+- pkexec: `distro/config/packages/desktop.list` lists `polkitd` only. Its
+  comment on the pkexec package is still unresolved. The Debian package that
+  ships pkexec is not verified here, so any dependency change waits for the
+  Debian dependency gate in `AGENTS.md`.
+
+Design for the missing pieces:
+
+1. Share one keyring-environment helper between both sessions. Move the
+   gnome-keyring start out of the X11-only path, and have the Wayland script
+   export its output before the compositor and autostart are spawned. The
+   Wayland script currently runs the KWallet handoff only after the socket
+   exists, which is too late for the compositor's children.
+2. Askpass: set `SSH_ASKPASS` only when the user has not set it and an
+   executable askpass exists at a path confirmed from the installed package's
+   file list. Candidate paths are not verified yet. Do not hard-code guessed
+   paths. Debian's `ssh-askpass` package is the candidate to check.
+3. pkexec: verify the binary package name for each supported release with
+   `apt-intel` and native APT resolution, then add it to the dependency matrix.
+
 ## References
 
 - [Chromium 157 browser provider registration and priorities](https://github.com/chromium/chromium/blob/157.0.8103.79/chrome/browser/browser_process_impl.cc#L1630-L1655)
