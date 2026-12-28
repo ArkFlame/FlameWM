@@ -635,3 +635,24 @@ capability = "renderer-symbol"
 reason = "The on-screen keyboard panel is painted with renderer-core primitives by flamewm-osk at the device scale it is given; it lives beside the lock renderer under the lock renderer-dependency exception. The lock screen draws its own keyboard through its document, not through this module."
 canonical_target = "crates/flamewm-render-core/src"
 remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-x11-desktop/src/lock.rs"
+capability = "x11rb-symbol"
+reason = "The lock channel talks to the X server directly, beside the shared EWMH helpers."
+canonical_target = "crates/flamewm-x11-desktop/src/shared.rs"
+remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-ui-wayland/src/conn.rs"
+capability = "renderer-symbol"
+reason = "The Wayland presenter registers the glyph-fallback wake so text repaints when a fallback face arrives."
+canonical_target = "crates/flamewm-render-core/src"
+remove_by = "0.3.0"
+
+[[exception]]
+path = "crates/flamewm-xembed-tray/src/run.rs"
+capability = "j11-g08-prefixed-env"
+reason = "The tray checks WAYLAND_DISPLAY and DISPLAY to wait for XWayland before claiming the tray."
+canonical_target = "crates/flamewm-xembed-tray/src/run.rs"
+remove_by = "0.3.0"
