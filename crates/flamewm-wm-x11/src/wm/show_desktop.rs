@@ -62,6 +62,15 @@ impl ShowDesktop {
     pub(crate) fn finish(&mut self) -> Option<(Vec<Window>, Option<Window>)> {
         self.saved.take().map(|saved| (saved.windows, saved.active))
     }
+
+    /// True when the saved set named windows and none is still iconic: each was restored or closed
+    /// by hand since the desktop was shown. Such a set no longer hides anything, so the next toggle
+    /// must hide the desktop again rather than run an empty restore.
+    pub(crate) fn is_stale(&self, still_iconic: impl Fn(Window) -> bool) -> bool {
+        self.saved.as_ref().is_some_and(|saved| {
+            !saved.windows.is_empty() && !saved.windows.iter().copied().any(&still_iconic)
+        })
+    }
 }
 
 impl<C: Connection> Wm<'_, C> {
@@ -74,7 +83,20 @@ impl<C: Connection> Wm<'_, C> {
             );
         }
         if self.show_desktop.is_shown() {
-            return self.restore_desktop();
+            // A minimize still in flight has not set `minimized` yet, but it is on its way there.
+            let stale = self.show_desktop.is_stale(|window| {
+                self.animator.running(window) == Some(Effect::Minimize)
+                    || self
+                        .clients
+                        .get(&window)
+                        .is_some_and(|state| state.minimized)
+            });
+            if !stale {
+                return self.restore_desktop();
+            }
+            // Every saved window was restored or closed by hand: the desktop is not shown any more,
+            // so this press hides the visible windows instead of doing an empty restore.
+            let _ = self.show_desktop.finish();
         }
         let stack = self.stack_entries()?;
         let hide = select_to_hide(&stack);
@@ -93,8 +115,10 @@ impl<C: Connection> Wm<'_, C> {
         };
         // A minimize still in flight has not set `minimized` yet; land it first so a quick
         // show-then-restore still restores every saved window instead of losing the set.
+        // The saved set is already taken: a window destroyed mid-landing must not abort the rest,
+        // or `_NET_SHOWING_DESKTOP` stays set and the other windows stay iconic.
         for &window in &saved {
-            self.land_restore_flight(window)?;
+            super::ignore_destroyed_window_race(self.land_restore_flight(window))?;
         }
         let targets = select_to_restore(&saved, |window| {
             self.clients
@@ -107,7 +131,7 @@ impl<C: Connection> Wm<'_, C> {
         }
         if let Some(window) = active.filter(|window| self.clients.contains_key(window)) {
             // Focus without restacking keeps the restored order intact.
-            self.focus_hover(window)?;
+            super::ignore_destroyed_window_race(self.focus_hover(window))?;
         }
         self.set_showing_desktop(false)
     }
@@ -198,5 +222,19 @@ mod tests {
         let mut desktop = ShowDesktop::default();
         desktop.begin(select_to_hide(&[]), None);
         assert_eq!(desktop.finish(), Some((Vec::new(), None)));
+    }
+
+    #[test]
+    fn stale_set_is_one_whose_windows_are_all_back_by_hand() {
+        let mut desktop = ShowDesktop::default();
+        assert!(!desktop.is_stale(|_| false), "nothing shown, nothing stale");
+        desktop.begin(vec![1, 5], Some(5));
+        assert!(!desktop.is_stale(|window| window == 5), "one saved window is still iconic");
+        assert!(desktop.is_stale(|_| false), "every saved window was restored by hand");
+        desktop.begin(Vec::new(), None);
+        assert!(
+            !desktop.is_stale(|_| false),
+            "an empty set is a shown desktop that restores, not a stale one"
+        );
     }
 }
