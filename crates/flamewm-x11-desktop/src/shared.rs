@@ -370,7 +370,12 @@ pub fn apply_mode(
             old_y: old.y,
             old_rotation: old.rotation,
         });
-        conn.flush().map_err(FlameError::io)?;
+        if let Err(error) = conn.flush() {
+            // This error returns no transaction id, so no caller can keep or revert the record.
+            // Leaving it would make every later apply fail as Busy.
+            *pending_mode = None;
+            return Err(FlameError::io(error));
+        }
         return Ok(transaction);
     }
     Err(FlameError::not_found("RandR output not found"))

@@ -307,6 +307,24 @@ fn end_supervision(lock_state: &dyn LockStateWriter, active: &AtomicBool) {
     release_lock_session(active);
 }
 
+/// [`end_supervision`] for callers that must not block, such as the WM thread. The clear and the
+/// slot release run on a detached thread: a broken X channel can take seconds to give up, and the
+/// slot stays held until the clear finishes, so a new lock still starts only after the flag is
+/// clean. If no thread can start, the work runs inline.
+fn end_supervision_detached(
+    lock_state: &std::sync::Arc<dyn LockStateWriter>,
+    active: &std::sync::Arc<AtomicBool>,
+) {
+    let worker_state = std::sync::Arc::clone(lock_state);
+    let worker_active = std::sync::Arc::clone(active);
+    let spawned = thread::Builder::new()
+        .name("flamewm-lock-clear".to_owned())
+        .spawn(move || end_supervision(&*worker_state, &worker_active));
+    if spawned.is_err() {
+        end_supervision(&**lock_state, active);
+    }
+}
+
 /// Delay before retry `attempt` (0-based) of a failed respawn. It starts at [`LOCK_RESPAWN_DELAY`],
 /// doubles, and stops at [`LOCK_CRASH_LOOP_DELAY`]: a transient spawn error is retried within about
 /// a second, and a persistent one settles at the cap.
@@ -560,7 +578,7 @@ fn start_lock_screen_with(
         Ok(child) => child,
         Err(error) => {
             // No lock client was started, so nothing holds the session: clear the flag.
-            end_supervision(&*lock_state, &active);
+            end_supervision_detached(&lock_state, &active);
             return Err(FlameError::io(error));
         }
     };
@@ -578,7 +596,7 @@ fn start_lock_screen_with(
             reap_detached(child);
         }
         // The child was killed above, so no lock client holds the session: clear the flag.
-        end_supervision(&*lock_state, &active);
+        end_supervision_detached(&lock_state, &active);
         return Err(FlameError::io(error));
     }
     Ok(())
@@ -1234,6 +1252,11 @@ mod lock_start_tests {
             std::sync::Arc::clone(&active),
         );
         assert!(result.is_err());
+        // The clear runs on a detached thread, so wait for it before checking the flag.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while active.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(
             *writes.lock().unwrap_or_else(PoisonError::into_inner),
             vec![true, false],
@@ -1253,6 +1276,34 @@ mod lock_start_tests {
         assert!(
             !pid_alive(pid),
             "lock child {pid} survived a failed supervisor spawn"
+        );
+    }
+
+    /// A clear that stalls (a slow or broken X channel) must not hold the caller, and the slot stays
+    /// held until the clear finishes.
+    #[test]
+    fn detached_clear_does_not_block_the_caller() {
+        /// Stalls its write, then succeeds. A failing write would reach `append_lock_failure` after
+        /// five attempts and write to the real session log from the test run.
+        struct StalledLockState;
+        impl LockStateWriter for StalledLockState {
+            fn write(&self, _locked: bool) -> FlameResult<()> {
+                thread::sleep(std::time::Duration::from_millis(800));
+                Ok(())
+            }
+        }
+        let lock_state: std::sync::Arc<dyn LockStateWriter> = std::sync::Arc::new(StalledLockState);
+        let active = isolated_flag();
+        active.store(true, Ordering::Release);
+        let started = std::time::Instant::now();
+        end_supervision_detached(&lock_state, &active);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "the caller waited for the stuck clear"
+        );
+        assert!(
+            active.load(Ordering::Acquire),
+            "the slot was released before the clear finished"
         );
     }
 
