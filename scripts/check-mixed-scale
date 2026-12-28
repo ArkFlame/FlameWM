@@ -157,18 +157,11 @@ if [[ "${1:-}" == --inside ]]; then
 
     # ---- check 1: device scale ----------------------------------------------------------
     DS="$(device_scale)"
-    if [[ "$SC" == mixed ]]; then
-        if [[ "$DS" == absent || "$DS" == 1000 ]]; then
-            check device-scale 0 "_FLAMEWM_DEVICE_SCALE=$DS (mixed scales: 1.0 or absent)"
-        else
-            check device-scale 1 "_FLAMEWM_DEVICE_SCALE=$DS, expected absent or 1000"
-        fi
+    # XWayland runs at the largest live output scale (AGENTS.md): 125% in both scenarios.
+    if [[ "$DS" == 1250 ]]; then
+        check device-scale 0 "_FLAMEWM_DEVICE_SCALE=1250 (largest output scale 125%)"
     else
-        if [[ "$DS" == 1250 ]]; then
-            check device-scale 0 "_FLAMEWM_DEVICE_SCALE=1250 (uniform 125%)"
-        else
-            check device-scale 1 "_FLAMEWM_DEVICE_SCALE=$DS, expected 1250"
-        fi
+        check device-scale 1 "_FLAMEWM_DEVICE_SCALE=$DS, expected 1250"
     fi
 
     # ---- check 2: per-output panel and desktop geometry ---------------------------------
@@ -177,16 +170,24 @@ if [[ "${1:-}" == --inside ]]; then
     # Logical sizes: physical mode divided by the output's scale. Exactly one panel per output, flush
     # with that output's bottom edge. The desktop is one root-spanning surface (wallpaper under the
     # panels, per-output grids inside it), so it must span both outputs, not one of them.
-    # X pixels: XWayland runs at the device scale only when every output shares one scale (uniform), so
-    # its pixels are physical there; mixed scales run X at 1.0 and each output is logical. The virtual
-    # origin is a logical coordinate of the debug seam, so it scales the same way.
-    XS=$(( VIRT == PRIMARY ? PRIMARY : 100 ))
+    # X pixels: XWayland runs at the largest output scale (XS). The 125% output is then 1:1 device pixels and
+    # a smaller-scale output is upscaled by XS/its scale in X pixels. The virtual origin is a logical
+    # coordinate of the debug seam, so it scales the same way.
+    XS=$(( PRIMARY > VIRT ? PRIMARY : VIRT ))
     XORIGIN=$(( VIRTUAL_ORIGIN_X * XS / 100 ))
     primary_w=$(( (PHYSICAL_W * 100 / PRIMARY) * XS / 100 )); primary_h=$(( (PHYSICAL_H * 100 / PRIMARY) * XS / 100 ))
     virt_w=$(( (VIRTUAL_LOGICAL_W * 100 / VIRT) * XS / 100 )); virt_h=$(( (800 * 100 / VIRT) * XS / 100 ))
     # The desktop spans the X root, which is the nested window size (Xvfb screen), not the sum of logical
     # output widths: measure it rather than compute it.
     root_w="$(DISPLAY="$INNER" xwininfo -root 2>/dev/null | sed -n "s/.*Width: *//p")"
+    # Sharpness: the 125% output is 1:1 device pixels, so the X root height is the physical height and the
+    # root width is the primary's physical width plus the virtual output's X pixels (both outputs side by side).
+    root_h="$(DISPLAY="$INNER" xwininfo -root 2>/dev/null | sed -n "s/.*Height: *//p")"
+    if [[ "$root_h" == "$PHYSICAL_H" && "$root_w" == $(( PHYSICAL_W + virt_w )) ]]; then
+        check xwayland-1to1 0 "X root ${root_w}x${root_h} = primary physical ${PHYSICAL_W} + virtual ${virt_w} x ${PHYSICAL_H} (125% output 1:1)"
+    else
+        check xwayland-1to1 1 "X root ${root_w}x${root_h}, expected $((PHYSICAL_W + virt_w))x${PHYSICAL_H}"
+    fi
     bad=0; seen_primary=0; seen_virtual=0; desktop_ok=0; lines=""
     while IFS='|' read -r id name w h x y; do
         if [[ "$name" == "FlameWM Desktop" ]]; then
@@ -358,13 +359,12 @@ if [[ "${1:-}" == --inside ]]; then
         # scale (mixed: 125% of the X pixels; uniform: X runs at device px, 1:1). The aim readback only places
         # the pointer. The pointer tip sits on the band's end corner and its sprite would widen the diff, so
         # the sprite's footprint is masked in both captures before the difference.
-        local kscale=100 lx rx ty by2 wantl wantr wantt wantb
-        if [[ "$SC" == mixed ]]; then kscale=$PRIMARY; fi
+        # The primary is the largest scale, so its X pixels are the nested screen's physical pixels (1:1).
+        local lx rx ty by2 wantl wantr wantt wantb
         lx=$(( sx < ex ? sx : ex )); rx=$(( sx > ex ? sx : ex ))
         ty=$(( sy < ey ? sy : ey )); by2=$(( sy > ey ? sy : ey ))
-        wantl=$(( lx * kscale / 100 )); wantr=$(( rx * kscale / 100 ))
-        wantt=$(( ty * kscale / 100 )); wantb=$(( by2 * kscale / 100 ))
-        local startx=$(( sx * kscale / 100 )) starty=$(( sy * kscale / 100 ))
+        wantl=$lx; wantr=$rx; wantt=$ty; wantb=$by2
+        local startx=$sx starty=$sy
         local mask=(-fill black -draw "rectangle $((wantr - 6)),$((wantb - 1)) $((wantr + 22)),$((wantb + 34))" \
             -draw "rectangle $((startx - 1)),$((starty - 1)) $((startx + 22)),$((starty + 34))")
         convert "$base" "${mask[@]}" "$base.m.png"; convert "$cap" "${mask[@]}" "$cap.m.png"
@@ -510,24 +510,32 @@ if [[ "${1:-}" == --inside ]]; then
     # ---- check 5: changing one output's scale leaves the other output's windows alone ----
     if [[ "$SC" == mixed ]]; then
         # Transient task menus are excluded: a dismissed menu is not an output window.
-        virt_before="$(awk -F'|' -v o="$VIRTUAL_ORIGIN_X" '$5 >= o && $2 != "FlameWM task menu"' "$OUT/windows-$SC-start.txt" | sort)"
+        # Logical units (X px * 100 / XWayland scale), so a live XWayland rescale does not count as a move.
+        # Name, size and position, not the X id, which may be recreated.
+        XS2=$(( 150 > VIRT ? 150 : VIRT ))
+        virt_before="$(awk -F'|' -v o="$VIRTUAL_ORIGIN_X" -v s="$XS" '
+            $5 * 100 / s >= o && $2 != "FlameWM task menu" {
+                printf "%s|%.2f|%.2f|%.2f|%.2f\n", $2, $3 * 100 / s, $4 * 100 / s, $5 * 100 / s, $6 * 100 / s }' \
+            "$OUT/windows-$SC-start.txt" | sort)"
         write_settings 150
         settle 5
         inner_windows >"$OUT/windows-$SC-after.txt"
-        virt_after="$(awk -F'|' -v o="$VIRTUAL_ORIGIN_X" '$5 >= o && $2 != "FlameWM task menu"' "$OUT/windows-$SC-after.txt" | sort)"
-        # Compare name, size and position, not the X id, which may be recreated.
-        cut -d'|' -f2-6 <<<"$virt_before" >"$OUT/virt-$SC-before.txt"
-        cut -d'|' -f2-6 <<<"$virt_after" >"$OUT/virt-$SC-after.txt"
+        virt_after="$(awk -F'|' -v o="$VIRTUAL_ORIGIN_X" -v s="$XS2" '
+            $5 * 100 / s >= o && $2 != "FlameWM task menu" {
+                printf "%s|%.2f|%.2f|%.2f|%.2f\n", $2, $3 * 100 / s, $4 * 100 / s, $5 * 100 / s, $6 * 100 / s }' \
+            "$OUT/windows-$SC-after.txt" | sort)"
+        printf '%s\n' "$virt_before" >"$OUT/virt-$SC-before.txt"
+        printf '%s\n' "$virt_after" >"$OUT/virt-$SC-after.txt"
         if [[ -n "$virt_before" ]] && cmp -s "$OUT/virt-$SC-before.txt" "$OUT/virt-$SC-after.txt"; then
-            check scale-change-isolated 0 "virtual output windows unchanged after primary 125->150"
+            check scale-change-isolated 0 "virtual output windows unchanged in logical px after primary 125->150 (XWayland $XS->$XS2)"
         else
             check scale-change-isolated 1 "virtual output windows changed or absent; see $OUT/virt-$SC-*.txt"
         fi
         DS2="$(device_scale)"
-        if [[ "$DS2" == absent || "$DS2" == 1000 ]]; then
-            check device-scale-after-change 0 "still mixed: _FLAMEWM_DEVICE_SCALE=$DS2"
+        if [[ "$DS2" == 1500 ]]; then
+            check device-scale-after-change 0 "XWayland followed the largest scale: _FLAMEWM_DEVICE_SCALE=1500"
         else
-            check device-scale-after-change 1 "_FLAMEWM_DEVICE_SCALE=$DS2 while scales differ"
+            check device-scale-after-change 1 "_FLAMEWM_DEVICE_SCALE=$DS2, expected 1500 after primary 150%"
         fi
     fi
 
