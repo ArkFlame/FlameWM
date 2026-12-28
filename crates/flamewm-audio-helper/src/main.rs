@@ -398,6 +398,46 @@ fn run_settings_watch(mut inotify: Inotify, dir: &Path, name: &OsStr, requests: 
     }
 }
 
+/// First pause after a failed PulseAudio connect; doubles per failure up to the cap.
+const PULSE_CONNECT_RETRY_FIRST: Duration = Duration::from_millis(250);
+const PULSE_CONNECT_RETRY_CAP: Duration = Duration::from_secs(5);
+
+fn next_connect_delay(delay: Duration) -> Duration {
+    (delay * 2).min(PULSE_CONNECT_RETRY_CAP)
+}
+
+/// Retries `attempt` forever with doubling pauses, reporting each failure through `on_failure`.
+/// Returns `None` when `pause` reports the owner is gone, so an orphaned helper stops retrying.
+fn connect_pulse_with_retry<T>(
+    mut attempt: impl FnMut() -> FlameResult<T>,
+    mut on_failure: impl FnMut(&flamewm_api::FlameError),
+    mut pause: impl FnMut(Duration) -> bool,
+) -> Option<T> {
+    let mut delay = PULSE_CONNECT_RETRY_FIRST;
+    loop {
+        match attempt() {
+            Ok(value) => return Some(value),
+            Err(error) => {
+                on_failure(&error);
+                if !pause(delay) {
+                    return None;
+                }
+                delay = next_connect_delay(delay);
+            }
+        }
+    }
+}
+
+/// Sleeps up to `pause` unless stdin closes first. Returns true while the owner is still there.
+fn owner_alive_for(stdin_closed: &(Mutex<bool>, Condvar), pause: Duration) -> bool {
+    let (closed, wake) = stdin_closed;
+    let guard = closed.lock().unwrap_or_else(PoisonError::into_inner);
+    let (guard, _) = wake
+        .wait_timeout_while(guard, pause, |closed| !*closed)
+        .unwrap_or_else(PoisonError::into_inner);
+    !*guard
+}
+
 fn main() -> ExitCode {
     let stdout: Stdout = Arc::new(Mutex::new(Emitter {
         out: io::stdout(),
@@ -416,21 +456,45 @@ fn main() -> ExitCode {
         Arc::new(move || waker_requests.wake()),
     );
     let callback_equalizer = Arc::clone(&equalizer);
-    let adapter = match PulseAdapter::connect(move |snapshot| {
-        {
-            let _guard = callback_wake
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            callback_wake.1.notify_all();
+    // Stdin is read before the connect so an EOF (the WM went away) also stops the connect retries.
+    let stdin_closed = Arc::new((Mutex::new(false), Condvar::new()));
+    let lines = Arc::clone(&requests);
+    let closed_signal = Arc::clone(&stdin_closed);
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if !lines.push(line) {
+                break;
+            }
         }
-        publish(&publisher, &callback_equalizer.view(snapshot));
-        // A sink or default change may be what the equalizer is waiting for: reconcile now.
-        callback_requests.wake();
-    }) {
-        Ok(adapter) => adapter,
-        Err(error) => {
-            eprintln!("flamewm-audio-helper: PulseAudio unavailable: {error}");
+        lines.close(false);
+        let (closed, wake) = &*closed_signal;
+        *closed.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wake.notify_all();
+    });
+    // Retried, not fatal: a helper started before PipeWire/Pulse is up (boot race) must recover on
+    // its own, because the WM only respawns a helper on demand, so an exit here leaves audio
+    // Unavailable until the next request.
+    let adapter = connect_pulse_with_retry(
+        || {
+            let wake = Arc::clone(&callback_wake);
+            let publisher = Arc::clone(&publisher);
+            let equalizer = Arc::clone(&callback_equalizer);
+            let requests = Arc::clone(&callback_requests);
+            PulseAdapter::connect(move |snapshot| {
+                {
+                    let _guard = wake.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    wake.1.notify_all();
+                }
+                publish(&publisher, &equalizer.view(snapshot));
+                // A sink or default change may be what the equalizer is waiting for: reconcile now.
+                requests.wake();
+            })
+        },
+        |error| {
+            eprintln!("flamewm-audio-helper: PulseAudio unavailable, retrying: {error}");
             publish(
                 &stdout,
                 &AudioSnapshot {
@@ -438,8 +502,10 @@ fn main() -> ExitCode {
                     ..AudioSnapshot::default()
                 },
             );
-            return ExitCode::FAILURE;
-        }
+        },
+        |delay| owner_alive_for(&stdin_closed, delay),
+    ) else {
+        return ExitCode::SUCCESS;
     };
 
     let adapter = AudioBackend {
@@ -452,19 +518,6 @@ fn main() -> ExitCode {
     {
         eprintln!("flamewm-audio-helper: equalizer settings are not watched: {error}");
     }
-    let lines = Arc::clone(&requests);
-    thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            if !lines.push(line) {
-                break;
-            }
-        }
-        lines.close(false);
-    });
-
     serve(
         &adapter,
         &*requests,
@@ -481,6 +534,56 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pulse_connect_stops_when_the_owner_is_gone() {
+        let mut attempts = 0;
+        let value: Option<u8> = connect_pulse_with_retry(
+            || {
+                attempts += 1;
+                Err(flamewm_api::FlameError::unavailable("no pulse"))
+            },
+            |_| {},
+            |_| false,
+        );
+        assert_eq!(value, None);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn pulse_connect_retries_with_doubling_backoff_until_ready() {
+        let mut attempts = 0;
+        let mut failures = 0;
+        let mut pauses = Vec::new();
+        let value = connect_pulse_with_retry(
+            || {
+                attempts += 1;
+                if attempts < 4 {
+                    Err(flamewm_api::FlameError::unavailable("no pulse"))
+                } else {
+                    Ok(7)
+                }
+            },
+            |_| failures += 1,
+            |delay| {
+                pauses.push(delay);
+                true
+            },
+        );
+        assert_eq!(value, Some(7));
+        assert_eq!(attempts, 4);
+        assert_eq!(failures, 3);
+        assert_eq!(
+            pauses,
+            [250, 500, 1000].map(Duration::from_millis).to_vec()
+        );
+    }
+
+    #[test]
+    fn pulse_connect_backoff_is_capped() {
+        assert_eq!(next_connect_delay(Duration::from_secs(4)), Duration::from_secs(5));
+        assert_eq!(next_connect_delay(Duration::from_secs(5)), Duration::from_secs(5));
+    }
 
     #[test]
     fn publication_order_fences_old_and_unresolved_snapshots() {

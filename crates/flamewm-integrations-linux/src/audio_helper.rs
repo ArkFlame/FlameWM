@@ -54,7 +54,7 @@ fn backoff_delay(failures: u8) -> std::time::Duration {
     capped_doubling(failures, RETRY_FLOOR, RETRY_CAP)
 }
 
-/// Arm the bounded retry window after a failed spawn or a crashed helper, so an absent backend
+/// Arm the bounded retry window after a failed spawn or any helper exit, so an absent backend
 /// is not respawned in a tight loop on every subsequent request.
 fn schedule_retry(process: &mut Process) {
     process.failures = process.failures.saturating_add(1);
@@ -598,6 +598,7 @@ impl Core {
         let callback = Arc::clone(&self.on_snapshot);
         let shared = Arc::clone(&self.process);
         let reaped = Arc::clone(&self.reaped);
+        let requests = Arc::clone(&self.requests);
         // Counted under the process lock; Drop sets `shutdown` under that lock, so it sees this thread.
         let live = self.live.enter();
         // The reader blocks on the process lock until the session below is installed, so it can
@@ -606,7 +607,7 @@ impl Core {
             .name("flamewm-audio-reader".to_owned())
             .spawn(move || {
                 let _live = live;
-                read_events(stdout, &callback, &shared, &reaped, id);
+                read_events(stdout, &callback, &shared, &reaped, &requests, id);
             })
         else {
             drop(process);
@@ -718,6 +719,7 @@ fn read_events(
     callback: &Mutex<SnapshotCallback>,
     process: &Mutex<Process>,
     reaped: &Condvar,
+    requests: &RequestQueue,
     id: u64,
 ) {
     let mut decoder = SnapshotDecoder::default();
@@ -798,22 +800,41 @@ fn read_events(
     let Some(Session { mut child, .. }) = taken else {
         return;
     };
-    kill_helper_tree(&mut child);
-    let crashed = child.wait().is_ok_and(|status| !status.success());
+    // A helper that already exited keeps its real status; only a live one is killed first.
+    let status = match child.try_wait() {
+        Ok(Some(status)) => Ok(status),
+        _ => {
+            kill_helper_tree(&mut child);
+            child.wait()
+        }
+    };
     // The verdict and the cleared flag share one critical section, so a waiting request wakes to
-    // either a backoff or a clean slate, never to the gap between them. A clean exit arms nothing.
-    {
+    // either a backoff or a clean slate, never to the gap between them. Any exit while the owner is
+    // alive (clean or not) arms a capped backoff, and the writer respawns after it without a request.
+    let respawn_in = {
         let mut process = lock(process);
         process.reaping = false;
-        if crashed {
-            // A backend that died mid-session must not be respawned at once on the next request.
+        if process.shutdown {
+            None
+        } else {
             schedule_retry(&mut process);
+            Some(backoff_delay(process.failures))
         }
-    }
+    };
     reaped.notify_all();
-    if crashed {
-        // Its controls must be hidden.
+    if let Some(delay) = respawn_in {
+        // Its controls must be hidden until the replacement reports.
         publish_unavailable(callback, process);
+        match status {
+            Ok(status) => eprintln!(
+                "flamewm-integrations-linux: audio helper exited ({status}); respawning in {delay:?}"
+            ),
+            Err(error) => eprintln!(
+                "flamewm-integrations-linux: audio helper exited (status unknown: {error}); respawning in {delay:?}"
+            ),
+        }
+        // Wakes the writer, which holds this request through the backoff and then spawns the helper.
+        let _ = requests.push(AudioRequest::Get);
     }
 }
 
@@ -1248,8 +1269,7 @@ mod tests {
         );
     }
 
-    // REGRESSION: after a clean exit the verdict arms nothing, so the same window spawns at once and
-    // the replacement is not held behind a backoff.
+    // REGRESSION: a request in the reap window spawns once the reap clears, when no backoff is armed.
     #[test]
     fn spawn_in_reap_window_proceeds_after_clean_exit() {
         let helper = AudioHelper::new(
@@ -1273,20 +1293,35 @@ mod tests {
         assert_eq!(process.failures, 0);
     }
 
-    // REGRESSION: a clean exit observed by the real reader thread leaves no reap in flight and no
-    // backoff behind it.
+    // REGRESSION: a clean exit with the owner alive is respawned by the writer after the backoff,
+    // with no further request, and the absence is published as Unavailable in between.
     #[test]
-    fn clean_exit_records_verdict_without_backoff() {
+    fn clean_exit_respawns_after_backoff_without_a_request() {
+        let (seen, helper) = recorder();
+        helper.request_snapshot().expect("queue first request");
+        let first = wait_for_spawn_and_exit(&helper);
+        wait_for(|| !lock(&helper.core.process).reaping);
+        wait_for(|| helper.child_pid().is_some_and(|pid| pid != first));
+        assert!(
+            seen.lock()
+                .expect("recorder lock")
+                .iter()
+                .any(|snapshot| snapshot.availability == ServiceAvailability::Unavailable),
+            "the exit must publish Unavailable"
+        );
+    }
+
+    // REGRESSION: a clean exit with the owner gone (Drop) must not respawn.
+    #[test]
+    fn clean_exit_during_shutdown_does_not_respawn() {
         let (_seen, helper) = recorder();
+        let core = Arc::clone(&helper.core);
         helper.request_snapshot().expect("queue first request");
         wait_for_spawn_and_exit(&helper);
-        wait_for(|| !lock(&helper.core.process).reaping);
-        let process = lock(&helper.core.process);
-        assert!(
-            process.retry_at.is_none(),
-            "a clean exit must not arm backoff"
-        );
-        assert!(process.session.is_none());
+        lock(&core.process).shutdown = true;
+        wait_for(|| !lock(&core.process).reaping);
+        assert!(lock(&core.process).session.is_none());
+        assert!(lock(&core.process).retry_at.is_none());
     }
 
     fn take(queue: &RequestQueue) -> Dequeued {
