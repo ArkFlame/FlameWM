@@ -159,7 +159,9 @@ pub fn task_visual_states_on_output_and_workspace(
                 focused: snapshot.is_some_and(|item| item.focused),
                 minimized: snapshot.is_some_and(|item| item.state == WindowState::Minimized),
                 unresponsive: snapshot.is_some_and(|item| item.unresponsive),
-                attention: snapshot.is_some_and(|item| item.attention),
+                // A focused window has answered its attention request; the field is documented as
+                // "asked and not focused", so the marker never outlives focus.
+                attention: snapshot.is_some_and(|item| item.attention && !item.focused),
             })
         })
         .collect()
@@ -339,6 +341,19 @@ mod tests {
             assert_eq!(states[1].window, None);
             assert!(!states[1].running);
             assert!(!states[1].attention);
+        }
+
+        // REGRESSION: a focused window never shows the attention marker, even if its flag is still set.
+        #[test]
+        fn focused_window_drops_attention_marker() {
+            let tasks = panels(vec![running(1)]);
+            let mut focused = window(1, "A", WindowState::Normal);
+            focused.attention = true;
+            focused.focused = true;
+            let states = task_visual_states_on_output(&tasks, &[focused], &[], None);
+            assert_eq!(states.len(), 1);
+            assert!(states[0].focused);
+            assert!(!states[0].attention);
         }
 
         #[test]
