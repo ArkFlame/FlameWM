@@ -438,20 +438,32 @@ pub fn materialize_owned_files(plan: &AppearancePlan) -> io::Result<()> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // A stale or planted temp (possibly a symlink) is removed first so the write cannot follow it.
+        // A stale or planted temp (possibly a symlink) is unlinked first; `remove_file` never touches
+        // a link's target. The exclusive create then refuses any link planted in the gap since.
         match std::fs::remove_file(&temp) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        std::fs::write(&temp, content)?;
-        if let Err(error) = std::fs::rename(&temp, &target) {
-            // Do not leave the temp file behind when the swap fails.
+        let result =
+            write_new(&temp, content.as_bytes()).and_then(|()| std::fs::rename(&temp, &target));
+        if let Err(error) = result {
+            // Do not leave the temp file behind when the write or the swap fails.
             let _ = std::fs::remove_file(&temp);
             return Err(error);
         }
     }
     Ok(())
+}
+
+/// Creates `path` exclusively (`O_EXCL` does not follow a symlink at that name) and writes `bytes`.
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(bytes)
 }
 
 #[cfg(test)]
