@@ -53,6 +53,15 @@ fn parse_state(line: &str) -> Option<OsdState> {
     }
 }
 
+/// Makes the child's stdin non-blocking. The window thread writes state words to it; a child that
+/// stopped reading would fill the pipe, and a blocking write would then hold the window. Non-blocking,
+/// a full pipe fails the write and `sync` retires the child.
+fn set_nonblocking(stdin: &ChildStdin) {
+    if let Ok(flags) = rustix::fs::fcntl_getfl(stdin) {
+        let _ = rustix::fs::fcntl_setfl(stdin, flags | rustix::fs::OFlags::NONBLOCK);
+    }
+}
+
 /// Parent side: keeps at most one OSD child and forwards state words to it.
 #[derive(Default)]
 pub struct OsdProcess {
@@ -116,6 +125,9 @@ impl OsdProcess {
                 });
             }
             self.stdin = child.stdin.take();
+            if let Some(stdin) = self.stdin.as_ref() {
+                set_nonblocking(stdin);
+            }
             self.child = Some(child);
         }
         let failed = match self.stdin.as_mut() {

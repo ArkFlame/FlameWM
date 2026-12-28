@@ -152,7 +152,11 @@ impl ChatStore {
         let entries = scan(&log_path)?;
         let valid_len = entries.last().map_or(0, |e| e.offset + u64::from(e.len));
         if fs::metadata(&log_path).map_or(0, |m| m.len()) != valid_len {
-            let file = OpenOptions::new().write(true).open(&log_path)?;
+            // Same O_NOFOLLOW rule as the append handle below: a symlink here must not be truncated.
+            let file = OpenOptions::new()
+                .write(true)
+                .custom_flags(O_NOFOLLOW)
+                .open(&log_path)?;
             file.set_len(valid_len)?;
             file.sync_all()?;
         }
@@ -573,6 +577,16 @@ mod tests {
         drop(store);
         let mut store = ChatStore::open(&dir).unwrap();
         assert_eq!(texts(&store.tail(10).unwrap()), vec!["kept", "next"]);
+    }
+
+    #[test]
+    fn torn_tail_never_truncates_through_a_symlink() {
+        let dir = test_dir("store-symlink-truncate");
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"not a history line").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(HISTORY_FILE)).unwrap();
+        assert!(ChatStore::open(&dir).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"not a history line");
     }
 
     #[test]

@@ -177,6 +177,9 @@ const CURL_MAX_TIME_SECS: &str = "21600";
 const CURL_SIZE_SLACK: u64 = 64 * 1024;
 /// Abort when throughput stays below 1 byte/s for this many seconds (stall guard).
 const CURL_STALL_SECS: &str = "120";
+/// Time allowed to connect. curl's own default is 300 s, which left a worker waiting on an
+/// unreachable mirror for five minutes before the retry or failure path ran.
+const CURL_CONNECT_TIMEOUT_SECS: &str = "30";
 
 /// Builds the curl argument vector. `--max-filesize` is set only when the pinned size is known (non-zero).
 fn curl_args(proto: &str, dest: &Path, url: &str, expected: u64) -> Vec<std::ffi::OsString> {
@@ -190,6 +193,8 @@ fn curl_args(proto: &str, dest: &Path, url: &str, expected: u64) -> Vec<std::ffi
         "--proto-redir",
         proto,
         "--tlsv1.2",
+        "--connect-timeout",
+        CURL_CONNECT_TIMEOUT_SECS,
         "--max-time",
         CURL_MAX_TIME_SECS,
         "--speed-limit",
@@ -777,6 +782,11 @@ mod tests {
             .position(|a| a == "--max-time")
             .expect("max-time set");
         assert_eq!(known[max_time + 1], CURL_MAX_TIME_SECS);
+        let connect = known
+            .iter()
+            .position(|a| a == "--connect-timeout")
+            .expect("connect timeout set");
+        assert_eq!(known[connect + 1], CURL_CONNECT_TIMEOUT_SECS);
         let speed = known
             .iter()
             .position(|a| a == "--speed-limit")

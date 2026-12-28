@@ -147,9 +147,19 @@ pub(crate) fn probe_proxy_in_background(bus: &Bus, inflight: &Arc<AtomicBool>) {
     }
     let (bus, inflight) = (bus.clone(), Arc::clone(inflight));
     thread::spawn(move || {
+        let _clear = ClearInflight(inflight);
         bus.send(Msg::Proxy(proxy_models(&CancelToken::new())));
-        inflight.store(false, Ordering::Release);
     });
+}
+
+/// Clears the probe's in-flight flag when the probe thread ends, including by panic. Without it a
+/// panicking probe would leave the flag set and stop every later probe.
+struct ClearInflight(Arc<AtomicBool>);
+
+impl Drop for ClearInflight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// One streamed reply. A selected Hermes proxy is probed first (300 ms limit, cancellable); when it
