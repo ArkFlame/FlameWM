@@ -3,6 +3,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -54,6 +55,8 @@ use flamewm_ui_x11::{
     WindowGeometry, WindowGeometrySlot, decode_document, pointer_button_from_raw, root_geometry,
     run_with_controller_events_role_with_presses_and_reactor_geometry,
 };
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::low_level::pipe;
 
 /// Per-turn bound on wake bytes drained when they outlive their results. The queue
 /// capacity is far smaller, so this only caps pathological leftovers; the next turn
@@ -508,6 +511,12 @@ pub fn main() -> Result<(), String> {
     let geometry_flush = std::rc::Rc::clone(&geometry_slot);
     // Armed while a menu or the delete confirm is open: root presses reach the close path.
     let press_watch = RawPressWatch::default();
+    // Logout and supervisor stops arrive as SIGTERM. The handler ends the loop through its close
+    // path, so the exit flush after it runs; the default disposition would end the process first.
+    let shutdown_requested = std::rc::Rc::new(std::cell::Cell::new(false));
+    if let Err(error) = register_shutdown_signals(&mut reactor, &shutdown_requested) {
+        eprintln!("desktop: shutdown signal handling unavailable: {error}");
+    }
     let run_result = run_with_controller_events_role_with_presses_and_reactor_geometry(
         document,
         UiWindowConfig {
@@ -614,8 +623,14 @@ pub fn main() -> Result<(), String> {
             let panels_flag = std::rc::Rc::clone(&panels_dirty);
             let reactor_watch = std::rc::Rc::clone(&press_watch);
             let popup_dispatcher = workspace_mutations.clone();
+            let shutdown_flag = std::rc::Rc::clone(&shutdown_requested);
             let mut readiness_reported = false;
             move |document| {
+                if shutdown_flag.get() {
+                    // Returns the window loop through its close path; the exit flush runs after it.
+                    document.request_close();
+                    return Ok(());
+                }
                 if !readiness_reported {
                     readiness_reported = true;
                     if let Err(error) = flamewm_session_core::component_reload::report_ready() {
@@ -1154,6 +1169,46 @@ fn apply_watch_batch(
 /// left in the kernel queue wake the next turn at once; the cap only stops a bulk copy into the
 /// desktop folder from holding the UI thread inside one drain.
 const MAX_READS_PER_WAKE: usize = 32;
+
+/// Routes SIGTERM, SIGINT and SIGHUP (logout, a supervisor stop) into the reactor. The signal
+/// handler only writes to a self-pipe. The reactor callback marks shutdown as requested, and the
+/// next reactor turn returns the window loop through its close path, so the exit flush in `run`
+/// runs. Nothing is saved from the signal context.
+fn register_shutdown_signals(
+    reactor: &mut Reactor,
+    requested: &std::rc::Rc<std::cell::Cell<bool>>,
+) -> std::io::Result<()> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    for signal in [SIGTERM, SIGINT, SIGHUP] {
+        pipe::register(signal, writer.try_clone()?)?;
+    }
+    let requested = std::rc::Rc::clone(requested);
+    let fd = reader.as_raw_fd();
+    let registration =
+        reactor.register_raw_fd_with_action(fd, calloop::Interest::READ, move |_, _| {
+            let mut buffer = [0_u8; 16];
+            let mut signalled = false;
+            loop {
+                match (&reader).read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(_) => signalled = true,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            if signalled && !requested.get() {
+                requested.set(true);
+                eprintln!("desktop: shutdown signal received; flushing layout and sticky notes");
+            }
+            FdAction::Continue
+        });
+    warn_degraded("shutdown signal", registration);
+    Ok(())
+}
 
 fn register_inotify(
     reactor: &mut Reactor,

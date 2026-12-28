@@ -870,6 +870,7 @@ dependencies = [
  "flamewm-weather",
  "flamewm-widgets-core",
  "inotify",
+ "signal-hook",
 ]
 
 [[package]]

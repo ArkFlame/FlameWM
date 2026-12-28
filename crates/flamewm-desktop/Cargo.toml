@@ -32,6 +32,7 @@ flamewm-session-core = { path = "../flamewm-session-core" }
 calloop.workspace = true
 chrono.workspace = true
 inotify.workspace = true
+signal-hook.workspace = true
 
 [build-dependencies]
 flamewm-render-compiler = { path = "../flamewm-render-compiler" }
