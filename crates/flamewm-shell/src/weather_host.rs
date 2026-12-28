@@ -148,6 +148,14 @@ pub fn spawn_worker<T: Send + 'static>(
 
 type WeatherResult = Result<flamewm_weather::weather::WeatherSnapshot, WeatherError>;
 
+/// A forecast fetch on its worker thread, with the location it was started for. Its result is
+/// judged against that location, not against the settings current when it is polled.
+#[derive(Debug, Clone)]
+struct InFlightFetch {
+    location: WeatherLocation,
+    rx: Arc<Mutex<mpsc::Receiver<WeatherResult>>>,
+}
+
 /// Weather refresh scheduler. It never fetches while disabled or without a location,
 /// fetches when visible data is stale, then at most every [`WEATHER_REFRESH_INTERVAL`]
 /// while enabled. Network work runs on a worker thread; the caller only polls the channel.
@@ -162,7 +170,7 @@ pub struct WeatherHost {
     /// One-shot retry deadline set only after a failure; no periodic wake is armed for it.
     retry_at: Option<Instant>,
     /// Shared so the scheduler stays `Clone`; only the owning thread polls it.
-    inflight: Option<Arc<Mutex<mpsc::Receiver<WeatherResult>>>>,
+    inflight: Option<InFlightFetch>,
     /// Periodic refresh spacing; set from the `weatherRefreshMinutes` setting.
     refresh_interval: Duration,
     /// Tray weather item currently shown. Periodic, retry and enable-time fetches run only
@@ -345,46 +353,42 @@ impl WeatherHost {
         fetch: impl FnOnce(WeatherLocation) -> mpsc::Receiver<WeatherResult>,
     ) -> bool {
         let mut changed = false;
-        let polled: Option<WeatherResult> = match self.inflight.as_ref() {
+        let polled: Option<(WeatherLocation, WeatherResult)> = match self.inflight.as_ref() {
             None => None,
-            Some(rx) => match rx.lock().map(|guard| guard.try_recv()) {
-                Ok(Ok(result)) => Some(result),
+            Some(inflight) => match inflight.rx.lock().map(|guard| guard.try_recv()) {
+                Ok(Ok(result)) => Some((inflight.location.clone(), result)),
                 Ok(Err(mpsc::TryRecvError::Empty)) => None,
                 Ok(Err(mpsc::TryRecvError::Disconnected)) | Err(_) => {
-                    Some(Err(WeatherError::Transport))
+                    Some((inflight.location.clone(), Err(WeatherError::Transport)))
                 }
             },
         };
-        if let Some(result) = polled {
+        if let Some((requested, result)) = polled {
             self.inflight = None;
-            // A worker result can outlive the location it was fetched for: the feed carries no
-            // settings generation, so a queued pre-pick snapshot must not overwrite the popup
-            // host's new location. Treat it as an inflight completion without applying it,
-            // clearing the same retry state as the location-change path in `apply_settings`.
-            let stale_location = matches!(
-                &result,
-                Ok(fresh) if self.settings.location.as_ref() != Some(&fresh.location)
-            );
-            if stale_location {
-                let next = self.state.clone().begin_refresh(&self.settings);
-                changed |= next != self.state;
-                self.state = next;
-                self.consecutive_failures = 0;
-                self.retry_at = None;
-            } else {
-                let failed = result.is_err();
-                let previous = std::mem::replace(&mut self.state, WeatherState::Disabled);
-                // Same forecast as the shown one: keep it, so no projection or feed publish follows.
-                let unchanged = match (&previous, &result) {
+            // A worker result can outlive the location it was fetched for (the feed carries no
+            // settings generation), and a failure can be a late error from the previous city. Such
+            // a result is dropped by `finish_refresh_for`, under `WeatherSettings::accepts`.
+            let accepted = self.settings.accepts(&requested, &result);
+            let failed = result.is_err();
+            let before = self.state.clone();
+            let previous = std::mem::replace(&mut self.state, WeatherState::Disabled);
+            // Same forecast as the shown one: keep it, so no projection or feed publish follows.
+            let unchanged = accepted
+                && match (&previous, &result) {
                     (WeatherState::Ready(old), Ok(fresh)) => same_forecast(old, fresh),
                     _ => false,
                 };
-                self.state = if unchanged {
-                    previous
-                } else {
-                    previous.finish_refresh(result)
-                };
-                changed |= !unchanged;
+            self.state = if unchanged {
+                previous
+            } else {
+                previous.finish_refresh_for(&self.settings, &requested, result)
+            };
+            // Only a real state change counts: a dropped result that leaves Loading as Loading,
+            // or a repeated identical failure, is not visible.
+            changed |= self.state != before;
+            // A dropped result says nothing about the current city, so the failure streak and the
+            // retry deadline are left as they are.
+            if accepted {
                 if failed {
                     self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                     self.retry_at = Some(
@@ -415,7 +419,8 @@ impl WeatherHost {
                 // A user-opened or due fetch supersedes the pending retry; the next failure
                 // moves the counter forward again.
                 self.retry_at = None;
-                self.inflight = Some(Arc::new(Mutex::new(fetch(location))));
+                let rx = Arc::new(Mutex::new(fetch(location.clone())));
+                self.inflight = Some(InFlightFetch { location, rx });
             }
         }
         changed
@@ -616,6 +621,32 @@ mod tests {
         .unwrap();
         assert!(host.tick(start, |_| unreachable!()));
         assert!(matches!(host.state, WeatherState::Ready(_)));
+    }
+
+    #[test]
+    fn a_result_for_another_city_is_dropped_without_arming_a_retry() {
+        let start = Instant::now();
+        let mut host = WeatherHost::new();
+        host.apply_settings(settings(true, true));
+        host.set_tray_visible(true, start);
+        // A failure streak for Berlin that a dropped Tokyo result must leave alone.
+        host.consecutive_failures = 2;
+        // The provider answers for Tokyo while Berlin was requested.
+        let tokyo = WeatherLocation::new("Tokyo", 35.68, 139.69, None).unwrap();
+        let tokyo_snapshot = WeatherSnapshot {
+            location: tokyo,
+            temperature_c: 20,
+            condition: WeatherCondition::Clear,
+            days: Vec::new(),
+            is_day: true,
+            fetched_at: 1,
+        };
+        host.tick(start, |_| answer(Ok(tokyo_snapshot)));
+        // Loading stays Loading, so dropping the result is not a visible change.
+        assert!(!host.tick(start, |_| unreachable!("no refetch while data is fresh")));
+        assert_eq!(host.state, WeatherState::Loading);
+        assert_eq!(host.consecutive_failures, 2);
+        assert!(host.retry_at.is_none());
     }
 
     /// Blocks until the wake pipe has a byte. Bounded, so a missing wake fails instead of hanging.

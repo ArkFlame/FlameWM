@@ -188,12 +188,17 @@ impl WeatherState {
         }
     }
 
-    /// Transition when a fetch completes. A failure keeps the last good
-    /// snapshot as `Offline`; with no snapshot it becomes `Error`.
+    /// Transition when the fetch for `requested` completes. A failure keeps the last good
+    /// snapshot of that same city as `Offline`; with none it becomes `Error`. A cached snapshot
+    /// of another city is never kept as the fallback.
     #[must_use]
-    pub fn finish_refresh(self, result: Result<WeatherSnapshot, WeatherError>) -> Self {
+    pub fn finish_refresh(
+        self,
+        requested: &WeatherLocation,
+        result: Result<WeatherSnapshot, WeatherError>,
+    ) -> Self {
         let last = match self {
-            Self::Ready(s) | Self::Offline(Some(s)) => Some(s),
+            Self::Ready(s) | Self::Offline(Some(s)) if s.location == *requested => Some(s),
             _ => None,
         };
         match (result, last) {
@@ -204,22 +209,21 @@ impl WeatherState {
     }
 
     /// [`Self::finish_refresh`] for a fetch that may have been in flight while the settings
-    /// changed. A result that lands after the widget was turned off, or after the location was
-    /// cleared, or after it changed to another city, must not resurrect a forecast: the state
-    /// follows the current settings instead.
+    /// changed. A result for `requested` that lands after the widget was turned off, after the
+    /// location was cleared, or after it changed to another city, must not resurrect a forecast
+    /// or show an error: the state follows the current settings instead. This covers failures
+    /// too, since a late error from the previous city is not the current city's error.
     #[must_use]
     pub fn finish_refresh_for(
         self,
         settings: &WeatherSettings,
+        requested: &WeatherLocation,
         result: Result<WeatherSnapshot, WeatherError>,
     ) -> Self {
-        if !settings.enabled || settings.location.is_none() {
+        if !settings.accepts(requested, &result) {
             return self.begin_refresh(settings);
         }
-        if matches!(&result, Ok(s) if settings.location.as_ref() != Some(&s.location)) {
-            return self.begin_refresh(settings);
-        }
-        self.finish_refresh(result)
+        self.finish_refresh(requested, result)
     }
 }
 
@@ -260,6 +264,20 @@ impl WeatherSettings {
     pub const SETTINGS_KEY: &str = "weatherEnabled";
     pub const LOCATION_KEY: &str = "weatherLocation";
     pub const UNITS_KEY: &str = "weatherUnits";
+
+    /// Whether a fetch for `requested` still belongs to these settings: the widget is on, the
+    /// location is still `requested`, and the provider answered for that same place. The one rule
+    /// behind [`WeatherState::finish_refresh_for`] and the scheduler, so both drop the same results.
+    #[must_use]
+    pub fn accepts(
+        &self,
+        requested: &WeatherLocation,
+        result: &Result<WeatherSnapshot, WeatherError>,
+    ) -> bool {
+        self.enabled
+            && self.location.as_ref() == Some(requested)
+            && !matches!(result, Ok(s) if s.location != *requested)
+    }
 
     #[must_use]
     pub fn from_snapshot(snapshot: &SettingsSnapshot) -> Self {
@@ -763,26 +781,28 @@ mod tests {
         assert_eq!(loading, WeatherState::Loading);
 
         let snapshot = snapshot();
-        let ready = loading.clone().finish_refresh(Ok(snapshot.clone()));
+        let ready = loading
+            .clone()
+            .finish_refresh(&berlin(), Ok(snapshot.clone()));
         assert_eq!(ready, WeatherState::Ready(snapshot.clone()));
         assert_eq!(
             ready.clone().begin_refresh(&configured),
             WeatherState::Ready(snapshot.clone())
         );
 
-        let offline = ready.finish_refresh(Err(WeatherError::Transport));
+        let offline = ready.finish_refresh(&berlin(), Err(WeatherError::Transport));
         assert_eq!(offline, WeatherState::Offline(Some(snapshot.clone())));
         assert_eq!(
             offline.clone().begin_refresh(&configured),
             WeatherState::Offline(Some(snapshot.clone()))
         );
         assert_eq!(
-            offline.finish_refresh(Ok(snapshot.clone())),
+            offline.finish_refresh(&berlin(), Ok(snapshot.clone())),
             WeatherState::Ready(snapshot)
         );
 
         assert_eq!(
-            WeatherState::Loading.finish_refresh(Err(WeatherError::TooLarge)),
+            WeatherState::Loading.finish_refresh(&berlin(), Err(WeatherError::TooLarge)),
             WeatherState::Error(WeatherError::TooLarge)
         );
         assert_eq!(
@@ -807,20 +827,25 @@ mod tests {
             ..configured.clone()
         };
         let fetched = Ok(snapshot());
+        let requested = berlin();
         assert_eq!(
-            WeatherState::Loading.finish_refresh_for(&turned_off, fetched.clone()),
+            WeatherState::Loading.finish_refresh_for(&turned_off, &requested, fetched.clone()),
             WeatherState::Disabled
         );
         assert_eq!(
-            WeatherState::Loading.finish_refresh_for(&cleared, fetched.clone()),
+            WeatherState::Loading.finish_refresh_for(&cleared, &requested, fetched.clone()),
             WeatherState::Unconfigured
         );
         assert_eq!(
-            WeatherState::Loading.finish_refresh_for(&configured, fetched.clone()),
+            WeatherState::Loading.finish_refresh_for(&configured, &requested, fetched.clone()),
             WeatherState::Ready(snapshot())
         );
         assert_eq!(
-            WeatherState::Loading.finish_refresh_for(&configured, Err(WeatherError::Transport)),
+            WeatherState::Loading.finish_refresh_for(
+                &configured,
+                &requested,
+                Err(WeatherError::Transport)
+            ),
             WeatherState::Error(WeatherError::Transport)
         );
     }
@@ -834,12 +859,31 @@ mod tests {
         };
         let tokyo = WeatherLocation::new("Tokyo", 35.68, 139.69, Some("Japan")).unwrap();
         let tokyo_snapshot = WeatherSnapshot {
-            location: tokyo,
+            location: tokyo.clone(),
             ..snapshot()
         };
         assert_eq!(
-            WeatherState::Loading.finish_refresh_for(&berlin_settings, Ok(tokyo_snapshot)),
+            WeatherState::Loading.finish_refresh_for(
+                &berlin_settings,
+                &tokyo,
+                Ok(tokyo_snapshot.clone())
+            ),
             WeatherState::Loading
+        );
+        // A late failure from Tokyo must not mark the Berlin refresh as failed.
+        assert_eq!(
+            WeatherState::Loading.finish_refresh_for(
+                &berlin_settings,
+                &tokyo,
+                Err(WeatherError::Transport)
+            ),
+            WeatherState::Loading
+        );
+        // Tokyo's cached forecast is not kept as Berlin's offline fallback.
+        assert_eq!(
+            WeatherState::Ready(tokyo_snapshot)
+                .finish_refresh(&berlin(), Err(WeatherError::Transport)),
+            WeatherState::Error(WeatherError::Transport)
         );
     }
 }
