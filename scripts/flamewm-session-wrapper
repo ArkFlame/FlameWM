@@ -78,6 +78,9 @@ CHAIN_GUARD_MAX="${FLAMEWM_CHAIN_GUARD_MAX:-3}"
 [[ "$CHAIN_GUARD_MAX" =~ ^[0-9]+$ ]] || CHAIN_GUARD_MAX=3
 CHAIN_ATTEMPTS=0
 CHAIN_CHILD=""
+# Processes the supervisor starts in safe or minimal mode, and the stop signal it has received (empty when none).
+CHAIN_GROUP=()
+CHAIN_STOP_SIG=""
 
 # Private per-run token in every descendant's environment: lets the logout finalizer find
 # reparented orphans without ever touching another session's processes. Only a chain child (a stage
@@ -123,6 +126,20 @@ chain_now_ms() {
 CHAIN_START_MS="$(chain_now_ms)"
 chain_ms() { printf '%s' "$(( $(chain_now_ms) - CHAIN_START_MS ))"; }
 
+# The chain log and session.log are appended by this long-running supervisor, so the size cap is enforced on
+# every write, not only at startup (where --log-prune runs). Past CHAIN_LOG_CAP_BYTES the file moves to FILE.1,
+# replacing the previous generation; the next write starts a new file. Records are rare (one per stage).
+CHAIN_LOG_CAP_BYTES=10485760
+log_append() { # file line
+    local size
+    printf '%s\n' "$2" 2>/dev/null >>"$1" || return 0
+    size="$(stat -c %s -- "$1" 2>/dev/null)" || return 0
+    if [[ "$size" =~ ^[0-9]+$ ]] && (( size > CHAIN_LOG_CAP_BYTES )); then
+        mv -f -- "$1" "$1.1" 2>/dev/null || :
+    fi
+    return 0
+}
+
 chain_record() { # stage status cause code works degraded [extra]
     local line prefix
     prefix="$(date '+%F %T' 2>/dev/null)"
@@ -131,7 +148,8 @@ chain_record() { # stage status cause code works degraded [extra]
     [[ -n "${CHAIN_STAGE_MS:-}" ]] && line+=" stage_ms=$CHAIN_STAGE_MS"
     [[ -n "${7:-}" ]] && line+=" detail=$7"
     printf '%s\n' "$line" >&2
-    [[ -n "$CHAIN_LOG" ]] && printf '%s\n' "$line" >>"$CHAIN_LOG" 2>/dev/null || :
+    [[ -n "$CHAIN_LOG" ]] && log_append "$CHAIN_LOG" "$line"
+    return 0
 }
 
 # The state file is shared with flamewm-wayland-session, so a display manager that bounces between
@@ -170,10 +188,22 @@ ran_then_exit_decision() {
 }
 # END ran-then-exit-decision
 
+# BEGIN chain-forward (pure signal routing; scripts/tests/session-stop-forward.sh extracts it, keep the markers)
+# A stop request (TERM, INT, HUP) is recorded in CHAIN_STOP_SIG and forwarded to the stage child and to every
+# safe or minimal mode process. A stop that arrives before such a process exists is delivered when it is added.
 chain_forward() {
-    local sig="$1"
+    local sig="$1" p
+    CHAIN_STOP_SIG="$sig"
     [[ -n "$CHAIN_CHILD" ]] && kill -s "$sig" "$CHAIN_CHILD" 2>/dev/null || :
+    for p in ${CHAIN_GROUP[@]+"${CHAIN_GROUP[@]}"}; do kill -s "$sig" "$p" 2>/dev/null || :; done
 }
+chain_group_add() { # pid
+    CHAIN_GROUP+=("$1")
+    [[ -n "$CHAIN_STOP_SIG" ]] && kill -s "$CHAIN_STOP_SIG" "$1" 2>/dev/null || :
+}
+# END chain-forward
+# A bash `wait` returns at once when a trapped signal arrives, so every wait on a stage or safe-mode process
+# loops until that process is really gone. Without the loop a stop reads as a crash and starts another WM.
 chain_wait() {
     local pid="$1" rc=0
     while :; do
@@ -379,14 +409,14 @@ run_minimal_mode() { # [existing-wm-pid]
         if [[ -n "${DISPLAY:-}" ]]; then
             for candidate in ${FLAMEWM_SAFE_WM:-} openbox fluxbox xfwm4 icewm matchbox-window-manager twm; do
                 [[ -n "$candidate" ]] && command -v "$candidate" >/dev/null 2>&1 \
-                    && { "$candidate" >/dev/null 2>&1 & pid=$!; children+=($pid); break; }
+                    && { "$candidate" >/dev/null 2>&1 & pid=$!; children+=($pid); chain_group_add "$pid"; break; }
             done
         fi
     fi
     if [[ -n "$pid" ]]; then
         chain_record minimal ok shell_desktop_failed 0 "$(chain_works minimal)" \
             "$(chain_degraded minimal)" "wm_pid=$pid"
-        wait "$pid"; rc=$?
+        chain_wait "$pid"; rc=$?
     else
         chain_record minimal fail no_wm 1 "$(chain_works minimal)" "$(chain_degraded minimal)" \
             "no_display_or_wm"
@@ -415,24 +445,25 @@ run_safe_mode() {
     if [[ -n "${DISPLAY:-}" ]]; then
         for candidate in ${FLAMEWM_SAFE_WM:-} openbox fluxbox xfwm4 icewm matchbox-window-manager twm; do
             [[ -n "$candidate" ]] && command -v "$candidate" >/dev/null 2>&1 \
-                && { "$candidate" >/dev/null 2>&1 & wm_pid=$!; children+=($wm_pid); break; }
+                && { "$candidate" >/dev/null 2>&1 & wm_pid=$!; children+=($wm_pid); chain_group_add "$wm_pid"; break; }
         done
         for candidate in ${FLAMEWM_SAFE_TERMINAL:-} xterm x-terminal-emulator alacritty xfce4-terminal konsole; do
             [[ -n "$candidate" ]] && command -v "$candidate" >/dev/null 2>&1 \
-                && { "$candidate" -e /bin/sh >/dev/null 2>&1 & child=$!; children+=($child); break; }
+                && { "$candidate" -e /bin/sh >/dev/null 2>&1 & child=$!; children+=($child); chain_group_add "$child"; break; }
         done
         if [[ -z "${child:-}" ]] && command -v xmessage >/dev/null 2>&1; then
             xmessage -center 'FlameWM safe mode: no terminal is installed. Check ~/.cache/flamewm/session-chain.log.' \
-                >/dev/null 2>&1 & child=$!; children+=($child)
+                >/dev/null 2>&1 & child=$!; children+=($child); chain_group_add "$child"
         fi
         [[ -n "${child:-}" ]] || rc=1
     else
         rc=1
     fi
     if (( rc == 0 )); then
-        wait "$child"; rc=$?
+        chain_wait "$child"; rc=$?
     fi
-    if (( rc != 0 )); then
+    # A requested stop ends safe mode with the child's status. It never starts a replacement window manager.
+    if (( rc != 0 )) && [[ -z "$CHAIN_STOP_SIG" ]]; then
         # Full session and safe-mode shell/desktop both failed: keep only the WM running.
         # Reuse the safe-mode WM when one was started so no second WM is spawned.
         run_minimal_mode "$wm_pid"; rc=$?
@@ -485,10 +516,15 @@ chain_supervisor() {
         run_safe_mode; rc=$?
         # Keep counting while safe mode fails too; only a stage that actually came up clears the loop.
         if (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )); then chain_clear_guard; fi
-        (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )) || chain_recover "$rc"
+        (( rc == 0 || rc == 129 || rc == 130 || rc == 143 )) || [[ -n "$CHAIN_STOP_SIG" ]] || chain_recover "$rc"
         return "$rc"
     fi
     for stage in x11 safe; do
+        if [[ -n "$CHAIN_STOP_SIG" ]]; then
+            chain_record "$stage" skip requested_stop 0 "none" "none" "signal=$CHAIN_STOP_SIG"
+            chain_clear_guard
+            return 0
+        fi
         CHAIN_STAGE_MS=""
         stage_t0_ms="$(chain_now_ms)"
         ready_mark=""
@@ -511,6 +547,13 @@ chain_supervisor() {
         # whatever teardown did to the exit code.
         if chain_logout_requested; then
             chain_record "$stage" ok intentional_logout 0 "$(chain_works "$stage")" "none" "chain_stopped"
+            chain_clear_guard
+            return 0
+        fi
+        # A stop signal (TERM, INT, HUP) from the display manager is a requested end, whatever rc the stage
+        # returned while it was shutting down. It must not fall through to the safe stage.
+        if [[ -n "$CHAIN_STOP_SIG" ]]; then
+            chain_record "$stage" ok requested_stop "$rc" "$(chain_works "$stage")" "none" "chain_stopped,signal=$CHAIN_STOP_SIG"
             chain_clear_guard
             return 0
         fi
@@ -828,10 +871,15 @@ if [[ -n "$ready_file" ]]; then
         fi
     ) & watchdog_pid=$!
 fi
+# BEGIN session-forward (scripts/tests/session-stop-forward.sh extracts it, keep the markers)
+# The trap stays armed for the whole run. Resetting it after the first signal let a second TERM from the
+# display manager end this wrapper by its default action while the session group was still exiting: the
+# group, the bridge and the session units were then left running with no cleanup. TERM is idempotent for
+# the session, so a repeated signal is forwarded again and the wrapper keeps waiting and cleaning up.
 forward() {
-    trap - INT TERM HUP
     signal_session TERM
 }
+# END session-forward
 trap forward INT TERM HUP
 # `wait` is re-entered: a forwarded signal interrupts it before the child is really gone.
 while :; do

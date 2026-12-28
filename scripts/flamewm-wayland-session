@@ -421,6 +421,16 @@ chain_restart_reap() {
     return 0
 }
 
+# BEGIN restart-socket-path (pure; scripts/tests/session-stop-forward.sh extracts it, keep the markers)
+# restart_socket_path RUNTIME_DIR SOCKET_NAME -> the path the dead compositor bound (rc 1 when either part is empty).
+# SOCKET_NAME is the name the compositor binds: the token name, or the inherited FLAMEWM_WAYLAND_SOCKET that only
+# this chain's own children honour (see the SOCKET_NAME selection above).
+restart_socket_path() {
+    [[ -n "${1:-}" && -n "${2:-}" ]] || return 1
+    printf '%s/%s' "$1" "$2"
+}
+# END restart-socket-path
+
 # Called after a DRM stage exits non-zero. Returns 0 when the stage should be relaunched, 1 otherwise.
 # Sets CHAIN_END_SESSION when the restart is refused for a reason that ends the session. Args: rc
 # stage_elapsed_s. The relaunch waits RESTART_RETRY_S only after a failure before presented, never after a
@@ -452,10 +462,12 @@ runtime_restart_try() {
     ( umask 077; printf '%s %s\n' "$new_start" "$new_count" > "$CHAIN_RESTART_STATE" ) 2>/dev/null \
         || { chain_restart_refused state_unwritable "$rc"; return 1; }
     chain_restart_reap || { chain_restart_refused reap_failed "$rc"; return 1; }
-    # The dead compositor's socket file is ours alone (the name carries this run's token) and no listener
-    # is left on it; removing it lets the new compositor bind the same name whatever the libwayland version.
-    sock="${XDG_RUNTIME_DIR:-}/wayland-flame-${FLAMEWM_SESSION_TOKEN:-}"
-    if [[ -n "${XDG_RUNTIME_DIR:-}" && -e "$sock" ]]; then rm -f "$sock" 2>/dev/null || :; fi
+    # The dead compositor's socket file is the one it bound (SOCKET_NAME, which may be an inherited override, not
+    # the token name) and no listener is left on it; removing it lets the new compositor bind the same name
+    # whatever the libwayland version.
+    if sock="$(restart_socket_path "${XDG_RUNTIME_DIR:-}" "${SOCKET_NAME:-}")" && [[ -e "$sock" ]]; then
+        rm -f "$sock" 2>/dev/null || :
+    fi
     if (( presented == 0 )); then chain_pause "$RESTART_RETRY_S"; fi
     chain_record drm restart runtime_crash "$rc" "$(chain_works drm)" "$(chain_degraded drm)" \
         "attempt=$new_count,of=$RESTART_MAX,window_s=$RESTART_WINDOW_S,presented=$presented"
