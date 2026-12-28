@@ -5,6 +5,7 @@
 
 pub mod ext_workspace;
 pub mod gamma;
+pub mod gamma_wire;
 pub mod output_management;
 pub mod security_context;
 pub mod tearing;

@@ -123,6 +123,35 @@ impl RampCache {
     }
 }
 
+/// Whether every table of `ramp` has exactly `size` entries.
+#[must_use]
+pub fn ramp_matches_size(ramp: &GammaRamp, size: usize) -> bool {
+    ramp.red.len() == size && ramp.green.len() == size && ramp.blue.len() == size
+}
+
+/// Parses a `wlr-gamma-control` payload: the red, green and blue tables back to back, each `size`
+/// native-endian `u16` entries. Any other length is refused (`None`); it is never truncated or padded.
+#[must_use]
+pub fn ramp_from_bytes(bytes: &[u8], size: usize) -> Option<GammaRamp> {
+    let table = size.checked_mul(2)?;
+    if table.checked_mul(3)? != bytes.len() {
+        return None;
+    }
+    let decode = |chunk: &[u8]| -> Vec<u16> {
+        chunk
+            .chunks_exact(2)
+            .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]))
+            .collect()
+    };
+    let (red, rest) = bytes.split_at(table);
+    let (green, blue) = rest.split_at(table);
+    Some(GammaRamp {
+        red: decode(red),
+        green: decode(green),
+        blue: decode(blue),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +180,30 @@ mod tests {
         for gain in channel_gains(4000.0) {
             assert!((0.0..=1.0).contains(&gain));
         }
+    }
+
+    #[test]
+    fn ramp_payload_round_trips_and_refuses_other_lengths() {
+        let size = 4;
+        let ramp = GammaRamp {
+            red: vec![0, 1, 2, 3],
+            green: vec![10, 20, 30, 40],
+            blue: vec![u16::MAX, 7, 8, 9],
+        };
+        let mut bytes = Vec::new();
+        for table in [&ramp.red, &ramp.green, &ramp.blue] {
+            for value in table {
+                bytes.extend_from_slice(&value.to_ne_bytes());
+            }
+        }
+        assert_eq!(bytes.len(), size * 6);
+        assert!(ramp_matches_size(&ramp, size));
+        assert!(!ramp_matches_size(&ramp, size + 1));
+        assert_eq!(ramp_from_bytes(&bytes, size), Some(ramp));
+        assert_eq!(ramp_from_bytes(&bytes[..bytes.len() - 1], size), None);
+        bytes.push(0);
+        assert_eq!(ramp_from_bytes(&bytes, size), None);
+        assert_eq!(ramp_from_bytes(&[], 0), Some(GammaRamp::default()));
     }
 
     #[test]
