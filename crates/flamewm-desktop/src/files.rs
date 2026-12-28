@@ -58,8 +58,15 @@ fn create_shortcut_entry(source: &Path, directory: &Path) -> Result<(), String> 
         copy_new(source, &destination)
             .map_err(|error| format!("copy {}: {error}", destination.display()))?;
         if flamewm_applications::desktop_file_is_trusted(source) {
-            flamewm_applications::mark_desktop_file_trusted(&destination)
-                .map_err(|error| format!("mark {} executable: {error}", destination.display()))?;
+            // An untrusted copy would be refused at launch, so a failed mark leaves no shortcut
+            // behind: this call created the file (`create_new`), so removing it is safe.
+            if let Err(error) = flamewm_applications::mark_desktop_file_trusted(&destination) {
+                let _ = fs::remove_file(&destination);
+                return Err(format!(
+                    "mark {} executable: {error}",
+                    destination.display()
+                ));
+            }
         }
         Ok(())
     } else {
