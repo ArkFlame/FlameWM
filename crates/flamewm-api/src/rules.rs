@@ -566,12 +566,14 @@ mod tests {
         let config: RulesConfig = toml::from_str("").expect("empty document is valid");
         assert_eq!(config.window_rules, []);
         assert_eq!(config.monitor_rules, []);
-        assert!(config
-            .resolve_monitor(&MonitorCandidate {
-                name: "x",
-                make: "x",
-                model: "x",
-            })
-            .is_none());
+        assert!(
+            config
+                .resolve_monitor(&MonitorCandidate {
+                    name: "x",
+                    make: "x",
+                    model: "x",
+                })
+                .is_none()
+        );
     }
 }

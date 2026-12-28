@@ -422,7 +422,7 @@ mod typed_reader_tests {
 
 #[cfg(test)]
 mod fullscreen_scaling_tests {
-    use super::{fullscreen_scaling, FullscreenScaling, SettingValue, SettingsSnapshot};
+    use super::{FullscreenScaling, SettingValue, SettingsSnapshot, fullscreen_scaling};
 
     #[test]
     fn default_is_stretch_and_wire_values_round_trip() {
@@ -461,7 +461,7 @@ mod fullscreen_scaling_tests {
 
 #[cfg(test)]
 mod accent_tests {
-    use super::{accent_rgb, SettingValue, SettingsSnapshot, DEFAULT_ACCENT_RGB};
+    use super::{DEFAULT_ACCENT_RGB, SettingValue, SettingsSnapshot, accent_rgb};
 
     fn snapshot(value: &str) -> SettingsSnapshot {
         let mut snapshot = SettingsSnapshot::new(1);
@@ -555,8 +555,8 @@ pub fn widget_opacity_percent(snapshot: &SettingsSnapshot) -> u8 {
 #[cfg(test)]
 mod surface_option_tests {
     use super::{
-        surface_padding_override, surface_padding_px, widget_opacity_percent, SettingValue,
-        SettingsSnapshot, SURFACE_PADDING_MAX_PX,
+        SURFACE_PADDING_MAX_PX, SettingValue, SettingsSnapshot, surface_padding_override,
+        surface_padding_px, widget_opacity_percent,
     };
 
     fn with(key: &str, value: SettingValue) -> SettingsSnapshot {
@@ -691,7 +691,7 @@ pub fn assistant_api_key_error(value: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod assistant_api_key_tests {
-    use super::{assistant_api_key_error, ASSISTANT_API_KEY_MAX_CHARS};
+    use super::{ASSISTANT_API_KEY_MAX_CHARS, assistant_api_key_error};
 
     #[test]
     fn empty_and_ark_keys_are_valid() {
@@ -716,8 +716,8 @@ mod assistant_api_key_tests {
 #[cfg(test)]
 mod text_reader_whitespace_tests {
     use super::{
-        fullscreen_scaling, screensaver_display_off_minutes, FullscreenScaling, SettingValue,
-        SettingsSnapshot,
+        FullscreenScaling, SettingValue, SettingsSnapshot, fullscreen_scaling,
+        screensaver_display_off_minutes,
     };
 
     fn with_text(key: &str, value: &str) -> SettingsSnapshot {

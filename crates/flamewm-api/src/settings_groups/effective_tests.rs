@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use super::{
-    dock_effective_snapshot, dock_effective_snapshot_cow, effective_value, is_group_custom,
-    member_default, SWITCH_GROUPS,
+    SWITCH_GROUPS, dock_effective_snapshot, dock_effective_snapshot_cow, effective_value,
+    is_group_custom, member_default,
 };
 use crate::settings::{SettingValue, SettingsSnapshot};
 
