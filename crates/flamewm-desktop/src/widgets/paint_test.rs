@@ -77,6 +77,7 @@ pub(super) fn desktop_state(cards: &[(Rect, &str)]) -> DesktopState {
         launcher_jobs: crate::entry::launcher_jobs::LauncherJobs::new().expect("launcher jobs"),
         launcher_pending: BTreeMap::new(),
         launcher_generation: 0,
+        launcher_link_recheck: None,
         deferred_opens: std::collections::VecDeque::new(),
         menu: None,
         menu_rects: Vec::new(),

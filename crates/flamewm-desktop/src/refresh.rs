@@ -602,7 +602,41 @@ pub(crate) fn refresh_launchers(state: &mut DesktopState) -> bool {
         .retain(|path, _| listed.contains(path));
     let left_cache = !previous.is_empty();
     state.launchers = next;
+    sync_link_recheck(state);
     left_cache
+}
+
+/// How often the targets of symlinked launchers are restatted.
+pub(crate) const LINKED_LAUNCHER_RECHECK: Duration = Duration::from_secs(2);
+
+/// Keeps the symlink recheck armed while a cached launcher is read through a link, and clears it
+/// otherwise. An armed deadline keeps its time, so frequent folder changes cannot postpone it.
+pub(crate) fn sync_link_recheck(state: &mut DesktopState) {
+    let linked = state.launchers.values().any(|meta| meta.stamp.linked);
+    state.launcher_link_recheck = match (linked, state.launcher_link_recheck) {
+        (false, _) => None,
+        (true, Some(due)) => Some(due),
+        (true, None) => Some(Instant::now() + LINKED_LAUNCHER_RECHECK),
+    };
+}
+
+/// Once the symlink recheck is due, names the linked launchers as changed and wakes the next refresh.
+/// The launcher worker then restats each target and keeps the cached entry unless its stamp moved.
+pub(crate) fn recheck_linked_launchers(state: &mut DesktopState, now: Instant) {
+    let Some(due) = state.launcher_link_recheck else {
+        return;
+    };
+    if now < due {
+        return;
+    }
+    let names = linked_launcher_names(&state.launchers, &state.launcher_pending);
+    if !names.is_empty() {
+        for name in &names {
+            state.changed.note(name);
+        }
+        state.dirty.store(true, Ordering::Release);
+    }
+    state.launcher_link_recheck = Some(now + LINKED_LAUNCHER_RECHECK);
 }
 
 /// Applies the reads the launcher worker finished, then runs a double-click that was waiting for
@@ -626,6 +660,7 @@ pub(crate) fn refresh_launcher_results(
             |path| listed.contains(path),
         );
         state.listing_projection_stale |= projected_changed;
+        sync_link_recheck(state);
     }
     run_deferred_opens(state);
     if state.listing_projection_stale {

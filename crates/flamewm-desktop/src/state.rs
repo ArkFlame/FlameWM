@@ -46,11 +46,13 @@ pub(crate) struct LauncherMeta {
     pub(crate) stamp: LauncherStamp,
 }
 
-/// Cheap file identity for launcher cache reuse (`len` plus last modification time).
+/// Cheap file identity for launcher cache reuse (`len` plus last modification time). `linked` says the
+/// desktop entry is a symlink, so its `len` and `modified` describe a target outside the desktop folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LauncherStamp {
     pub(crate) len: u64,
     pub(crate) modified: Option<SystemTime>,
+    pub(crate) linked: bool,
 }
 
 /// Desktop selection outline last written to the document: accent and the exact selected set.
@@ -177,6 +179,9 @@ pub(crate) struct DesktopState {
     pub(crate) launcher_pending: BTreeMap<PathBuf, u64>,
     /// Source of `launcher_pending` generations; each new read takes the next value.
     pub(crate) launcher_generation: u64,
+    /// When the symlinked launchers are next restatted. Their targets live outside the desktop folder,
+    /// so the folder watch never names them. `None` while no cached launcher is a symlink.
+    pub(crate) launcher_link_recheck: Option<Instant>,
     /// Double-clicks on launchers whose first read is still in flight, oldest first, each with the
     /// time it was made. Each runs when its read lands, unless its wait passes
     /// `DEFERRED_OPEN_MAX_WAIT`. Bounded by `DEFERRED_OPEN_CAP`; cleared on a workspace switch.

@@ -50,6 +50,12 @@ const IGNORED_PRUNE_INTERVAL: Duration = Duration::from_secs(10);
 const IGNORED_PRUNE_MAX_ENTRIES: usize = 256;
 /// Wall-clock budget for one prune turn on the reactor thread.
 const IGNORED_PRUNE_BUDGET: Duration = Duration::from_millis(4);
+/// Most notes held between settle ticks. A window move holds the tick back, so a busy directory
+/// could otherwise grow the queue without bound. Past this cap the queue collapses to the overflow
+/// sentinel, which rebuilds the baseline exactly as a kernel queue overflow already does. Sized
+/// above two notes per file for a 2000-file burst (create plus close-write), so ordinary bursts
+/// never collapse; at roughly 24 bytes plus the name per note the worst case stays near 100 KiB.
+const NOTE_QUEUE_CAP: usize = 4096;
 
 /// The enable-time set of names that are never moved. `incomplete` is the "baseline incomplete"
 /// flag: names past the cap or deadline are not in `names`, so they are organised like any other
@@ -752,9 +758,25 @@ impl Organizer {
     }
 }
 
+/// Appends one note, or collapses a full queue to the overflow sentinel. Once the sentinel leads the
+/// queue, later notes add nothing: the rebuild it forces reads the directory fresh anyway.
+fn push_note(queue: &Queue, note: (String, bool, bool)) {
+    let mut queue = queue.borrow_mut();
+    if queue.first().is_some_and(|(name, _, _)| name.is_empty()) {
+        return;
+    }
+    if queue.len() >= NOTE_QUEUE_CAP {
+        queue.clear();
+        queue.push((String::new(), false, false));
+        return;
+    }
+    queue.push(note);
+}
+
 /// Reactor read callback body: drains kernel notes into the shared queue. One turn handles at most
 /// `DRAIN_MAX_EVENTS` or `DRAIN_BUDGET`. Each read batch is processed whole, so no event read from
-/// the kernel is dropped; events still in the kernel keep the fd readable (level-triggered, see
+/// the kernel is dropped (past `NOTE_QUEUE_CAP` the queue holds the rebuild sentinel, which re-reads
+/// the directory instead); events still in the kernel keep the fd readable (level-triggered, see
 /// `flamewm-reactor`), and the next turn continues from there.
 pub fn read_events(source: &mut Inotify, queue: &Queue) {
     let started = Instant::now();
@@ -776,7 +798,7 @@ pub fn read_events(source: &mut Inotify, queue: &Queue) {
                 .mask
                 .intersects(EventMask::Q_OVERFLOW | EventMask::DELETE_SELF | EventMask::MOVE_SELF)
             {
-                queue.borrow_mut().push((String::new(), false, false));
+                push_note(queue, (String::new(), false, false));
                 continue;
             }
             // Non-UTF-8 names are never downloads we can classify; skipping them is safe.
@@ -795,7 +817,7 @@ pub fn read_events(source: &mut Inotify, queue: &Queue) {
             let gone = event
                 .mask
                 .intersects(EventMask::DELETE | EventMask::MOVED_FROM);
-            queue.borrow_mut().push((name.to_owned(), finished, gone));
+            push_note(queue, (name.to_owned(), finished, gone));
         }
         if !any || drain_should_yield(handled, started.elapsed()) {
             break;
@@ -1244,5 +1266,32 @@ mod tests {
             .map(|(name, _, _)| name.clone())
             .collect();
         assert_eq!(names.len(), 1000, "every created file must be queued");
+    }
+
+    #[test]
+    fn note_queue_collapses_to_overflow_sentinel_past_its_cap() {
+        let queue = Queue::default();
+        for i in 0..NOTE_QUEUE_CAP {
+            push_note(&queue, (format!("f{i}"), true, false));
+        }
+        assert_eq!(queue.borrow().len(), NOTE_QUEUE_CAP);
+        push_note(&queue, ("overflow".to_owned(), true, false));
+        {
+            let notes = queue.borrow();
+            assert_eq!(
+                notes.len(),
+                1,
+                "overflow must leave only the rebuild sentinel"
+            );
+            assert!(notes[0].0.is_empty());
+        }
+        for i in 0..10_000 {
+            push_note(&queue, (format!("late{i}"), false, true));
+        }
+        assert_eq!(
+            queue.borrow().len(),
+            1,
+            "a queued sentinel absorbs later notes"
+        );
     }
 }

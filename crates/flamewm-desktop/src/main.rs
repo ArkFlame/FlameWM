@@ -114,6 +114,7 @@ macro_rules! point_fn {
 
 mod convert_wheel;
 use convert_wheel::{WheelAction, WheelMode};
+mod desktop_watch;
 mod downloads;
 mod drag;
 mod drop_confirm;
@@ -277,18 +278,16 @@ pub fn main() -> Result<(), String> {
     .map_err(|error| format!("init downloads organizer: {error}"))?;
     downloads.set_enabled(setting_bool(&settings, "organizeDownloads", false));
     let inotify = inotify::Inotify::init().map_err(|error| format!("init inotify: {error}"))?;
-    inotify
+    let desktop_wd = inotify
         .watches()
-        .add(
-            &directory,
-            inotify::WatchMask::CREATE
-                | inotify::WatchMask::DELETE
-                | inotify::WatchMask::MOVED_FROM
-                | inotify::WatchMask::MOVED_TO
-                | inotify::WatchMask::CLOSE_WRITE
-                | inotify::WatchMask::ATTRIB,
-        )
+        .add(&directory, desktop_watch::watch_mask())
         .map_err(|error| format!("watch desktop directory: {error}"))?;
+    let desktop_watch_state: desktop_watch::SharedWatch =
+        std::rc::Rc::new(std::cell::RefCell::new(desktop_watch::DesktopWatch::new(
+            inotify.watches(),
+            directory.clone(),
+            desktop_wd,
+        )));
     let workspace = query_workspaces_on(&startup_client);
     let weather = query_weather_feed_on(&startup_client);
     let game_mode = query_game_mode_on(&startup_client, &settings);
@@ -334,6 +333,7 @@ pub fn main() -> Result<(), String> {
             launcher_jobs: LauncherJobs::new()?,
             launcher_pending: BTreeMap::new(),
             launcher_generation: 0,
+            launcher_link_recheck: None,
             deferred_opens: std::collections::VecDeque::new(),
             menu: None,
             menu_rects: Vec::new(),
@@ -498,7 +498,7 @@ pub fn main() -> Result<(), String> {
         );
         warn_degraded("workspace mutation", registration);
     }
-    register_inotify(&mut reactor, inotify, dirty, changed)?;
+    register_inotify(&mut reactor, inotify, desktop_watch_state, dirty, changed)?;
     let downloads_wake = register_downloads(&mut reactor, &state_cell)?;
     register_icon_and_wallpaper_wakes(&mut reactor, &state_cell, &icons_pending);
     register_menu_popup_wake(&mut reactor, &state_cell);
@@ -508,6 +508,9 @@ pub fn main() -> Result<(), String> {
     // Deferred rubber tile step: the flush turn arms this slot with `MarqueeLink::next_wake`, so the
     // loop wakes exactly when the deferred step is due.
     let marquee_wake = reactor.owned_wake_deadline();
+    // Symlinked launchers: the flush turn arms this slot with `LINKED_LAUNCHER_RECHECK`, so an idle
+    // desktop wakes for the recheck only while a linked launcher is cached.
+    let launcher_link_wake = reactor.owned_wake_deadline();
     let geometry_slot = WindowGeometrySlot::default();
     let geometry_flush = std::rc::Rc::clone(&geometry_slot);
     // Armed while a menu or the delete confirm is open: root presses reach the close path.
@@ -621,6 +624,7 @@ pub fn main() -> Result<(), String> {
             let downloads_wake = downloads_wake.clone();
             let background_pace = std::rc::Rc::new(std::cell::Cell::new(None::<Instant>));
             let marquee_wake = marquee_wake.clone();
+            let launcher_link_wake = launcher_link_wake.clone();
             let panels_flag = std::rc::Rc::clone(&panels_dirty);
             let reactor_watch = std::rc::Rc::clone(&press_watch);
             let popup_dispatcher = workspace_mutations.clone();
@@ -790,7 +794,11 @@ pub fn main() -> Result<(), String> {
                 {
                     eprintln!("desktop: downloads notice failed: {error}");
                 }
-                let _completed_workspace_present = state.workspace_present_span.take();
+                // A symlinked launcher's target lives outside the folder, so no watch event names it.
+                // Once the recheck is due, its name goes to this turn's refresh; the reactor wakes at
+                // the deadline even when nothing else is pending.
+                recheck_linked_launchers(&mut state, std::time::Instant::now());
+                launcher_link_wake.set(state.launcher_link_recheck);
                 if obscured {
                     // Fully covered: the compositor shows nothing, so defer every projection and
                     // keep the dirty flags armed for the uncover flush. Only completed icon
@@ -810,7 +818,10 @@ pub fn main() -> Result<(), String> {
                     Ok(()) => {
                         if state.workspace_present_pending {
                             state.workspace_present_pending = false;
-                            state.workspace_present_span = Some(workspace_present_point().start());
+                            // The projection applied this turn completes the present the workspace
+                            // signal started. Ending the span here times the turn itself; leaving it
+                            // for the next flush would add however long the desktop sat idle.
+                            state.workspace_present_span = None;
                         }
                     }
                     Err(error) => {
@@ -997,6 +1008,11 @@ fn register_workspace_signals(
                                 if active_changed {
                                     workspace_change_counter().increment();
                                     state.workspace_visual_dirty = true;
+                                    // Starts when the change arrives, so the present measures the whole wait.
+                                    if state.workspace_present_span.is_none() {
+                                        state.workspace_present_span =
+                                            Some(workspace_present_point().start());
+                                    }
                                 }
                             }
                             signal if workspace_sync::is_legacy_workspace_signal(&signal) => {
@@ -1204,9 +1220,20 @@ fn register_shutdown_signals(
 fn register_inotify(
     reactor: &mut Reactor,
     inotify: inotify::Inotify,
+    watch: desktop_watch::SharedWatch,
     dirty: Arc<AtomicBool>,
     changed_paths: Arc<ChangedPaths>,
 ) -> Result<(), String> {
+    let handle = reactor.handle();
+    // A re-armed watch missed the events of the gap, so the folder gets the same full pass as overflow.
+    let on_armed: std::rc::Rc<dyn Fn()> = {
+        let armed_paths = Arc::clone(&changed_paths);
+        let armed_dirty = Arc::clone(&dirty);
+        std::rc::Rc::new(move || {
+            armed_paths.note_overflow();
+            armed_dirty.store(true, Ordering::Release);
+        })
+    };
     reactor
         .register_fd_with_source_action(inotify, calloop::Interest::READ, move |_, source, _| {
             let mut buffer = [0u8; 4096];
@@ -1218,6 +1245,12 @@ fn register_inotify(
                         let mut read_any = false;
                         for event in batch {
                             read_any = true;
+                            // Events from a dropped or moved-away watch describe another inode. An
+                            // overflow carries no descriptor, and it must still force the rescan.
+                            let overflow = event.mask.intersects(inotify::EventMask::Q_OVERFLOW);
+                            if !overflow && !watch.borrow().is_live(&event.wd) {
+                                continue;
+                            }
                             if let Some(typed) = watch_event(&event) {
                                 events.push(typed);
                             }
@@ -1233,13 +1266,18 @@ fn register_inotify(
             if !events.is_empty() {
                 // One reduce per drained burst: a rename split across 4 KiB buffers still pairs by
                 // cookie, and the dirty flag keeps one model rescan per burst.
+                let batch = reduce(&events);
+                let invalidated = batch.watcher_invalidated;
                 let note_paths = Arc::clone(&changed_paths);
                 apply_watch_batch(
-                    reduce(&events),
+                    batch,
                     move |name| note_paths.note(name),
                     || changed_paths.note_overflow(),
                     &dirty,
                 );
+                if invalidated {
+                    desktop_watch::rearm(&watch, &handle, &on_armed, desktop_watch::REARM_RETRY);
+                }
             }
             // Rearm until fd close/IGNORE/Q_OVERFLOW self-delete; level trigger keeps one
             // authoritative rescan per burst.

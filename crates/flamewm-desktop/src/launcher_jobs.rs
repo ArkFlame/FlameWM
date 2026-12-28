@@ -171,23 +171,42 @@ fn unreadable_launcher() -> LauncherMeta {
         stamp: LauncherStamp {
             len: 0,
             modified: None,
+            linked: false,
         },
     }
 }
 
 /// File identity for launcher cache reuse. An unreadable file yields `modified: None`, which is
-/// never reused, so a transient stat failure is retried on the next refresh.
+/// never reused, so a transient stat failure is retried on the next refresh. The stamp follows a
+/// symlink to its target (`metadata`); `linked` is read from the link itself (`symlink_metadata`).
 fn launcher_stamp(path: &Path) -> LauncherStamp {
+    let linked = fs::symlink_metadata(path).is_ok_and(|link| link.file_type().is_symlink());
     match fs::metadata(path) {
         Ok(metadata) => LauncherStamp {
             len: metadata.len(),
             modified: metadata.modified().ok(),
+            linked,
         },
         Err(_) => LauncherStamp {
             len: 0,
             modified: None,
+            linked,
         },
     }
+}
+
+/// Names of the cached launchers read through a symlink, skipping any whose read is already in
+/// flight. Their targets live outside the desktop folder, so the folder watch never names them; the
+/// recheck hands these names to the next refresh, and the worker restats each one.
+pub(crate) fn linked_launcher_names(
+    launchers: &BTreeMap<PathBuf, LauncherMeta>,
+    pending: &BTreeMap<PathBuf, u64>,
+) -> Vec<std::ffi::OsString> {
+    launchers
+        .iter()
+        .filter(|(path, meta)| meta.stamp.linked && !pending.contains_key(*path))
+        .filter_map(|(path, _)| path.file_name().map(std::ffi::OsStr::to_os_string))
+        .collect()
 }
 
 /// Reads the launcher file once (bounded by `safe_config`'s 256 KiB cap) and parses that text for both
@@ -316,7 +335,31 @@ mod tests {
         LauncherStamp {
             len,
             modified: None,
+            linked: false,
         }
+    }
+
+    fn linked_meta(len: u64) -> LauncherMeta {
+        LauncherMeta {
+            stamp: LauncherStamp {
+                linked: true,
+                ..stamp(len)
+            },
+            ..meta("", "", true, len)
+        }
+    }
+
+    #[test]
+    fn linked_names_skip_plain_launchers_and_reads_in_flight() {
+        let mut launchers = BTreeMap::new();
+        launchers.insert(PathBuf::from("/d/plain.desktop"), meta("", "", true, 1));
+        launchers.insert(PathBuf::from("/d/linked.desktop"), linked_meta(2));
+        launchers.insert(PathBuf::from("/d/busy.desktop"), linked_meta(3));
+        let pending = BTreeMap::from([(PathBuf::from("/d/busy.desktop"), 7_u64)]);
+        assert_eq!(
+            linked_launcher_names(&launchers, &pending),
+            vec![std::ffi::OsString::from("linked.desktop")]
+        );
     }
 
     fn meta(icon: &str, name: &str, valid: bool, len: u64) -> LauncherMeta {
