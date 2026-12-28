@@ -404,6 +404,8 @@ impl PowerProvider {
         }
     }
 
+    /// Stops publication: the battery reading is withdrawn (the snapshot reads `Unavailable`) and
+    /// the lid state and CPU sample are dropped. The bus connection is kept for a later `start`.
     pub fn stop(&mut self) {
         self.started = false;
         self.request = RequestState::Idle;
@@ -412,6 +414,7 @@ impl PowerProvider {
         self.retry_at = None;
         self.failures = 0;
         self.clear_cpu();
+        self.mark_unavailable();
     }
 
     /// Drops a dead connection: the watch falls back to the silent dormant fd, the battery reading
@@ -1295,6 +1298,15 @@ mod tests {
 
         provider.apply_properties(Some(&props(vec![("State", MessageItem::UInt32(4))])));
         assert_eq!(provider.snapshot().power_rate_mw, None);
+    }
+
+    #[test]
+    fn stop_withdraws_the_battery_reading() {
+        let mut provider = test_provider();
+        provider.snapshot.available = ServiceAvailability::Available;
+        provider.stop();
+        assert!(provider.snapshot().available == ServiceAvailability::Unavailable);
+        assert!(!provider.snapshot().present);
     }
 
     #[test]

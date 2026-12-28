@@ -390,6 +390,8 @@ struct BluetoothState {
     devices: BTreeMap<String, DeviceEntry>,
     /// Serial and send time of the in-flight `GetManagedObjects`, if any.
     pending: Option<(u32, Instant)>,
+    /// Set when the in-flight object list was abandoned unanswered; cleared by the next request.
+    objects_stale: bool,
     /// Authoritative `Discovering` per adapter path, as last reported by `BlueZ`.
     discovering: BTreeMap<String, bool>,
     /// In-flight discovery calls: reply serial to (adapter path, wanted state, send time).
@@ -496,6 +498,7 @@ impl BluetoothState {
             powered: false,
             devices: BTreeMap::new(),
             pending: None,
+            objects_stale: false,
             discovering: BTreeMap::new(),
             discovery_pending: BTreeMap::new(),
             owned_discovery: BTreeSet::new(),
@@ -529,12 +532,26 @@ impl BluetoothState {
                 .any(|(path, wanted, _)| path == adapter && *wanted)
     }
 
+    /// The adapter lost power, which ends any discovery session it had: the reported flag, our
+    /// ownership of the session and any start/stop still in flight go with it. Every path that
+    /// observes power-off (a `Powered` change or an invalidated `Powered`) runs this.
+    fn power_lost(&mut self) {
+        let adapter = self.adapter_path.as_str();
+        self.discovering.remove(adapter);
+        self.owned_discovery.remove(adapter);
+        // A start/stop reply still in flight must not re-insert a stale flag.
+        self.discovery_pending
+            .retain(|_, (path, _, _)| path.as_str() != adapter);
+    }
+
     /// Drops in-flight expectations sent at or before `now - PENDING_TIMEOUT`. A late reply for
-    /// a dropped serial is then no longer matched and is ignored.
+    /// a dropped serial is then no longer matched and is ignored. An abandoned object list is
+    /// flagged so the next turn requests it again instead of leaving the mirror without a base.
     fn expire_pending(&mut self, now: Instant) {
         let expired = |since: Instant| now.duration_since(since) >= PENDING_TIMEOUT;
         if self.pending.is_some_and(|(_, since)| expired(since)) {
             self.pending = None;
+            self.objects_stale = true;
         }
         self.discovery_pending
             .retain(|_, (_, _, since)| !expired(*since));
@@ -609,12 +626,7 @@ impl BluetoothState {
                 if let ("Powered", MessageItem::Bool(on)) = (key, value) {
                     self.powered = *on;
                     if !*on {
-                        let adapter = self.adapter_path.clone();
-                        self.discovering.remove(&adapter);
-                        self.owned_discovery.remove(&adapter);
-                        // A start/stop reply still in flight must not re-insert a stale flag.
-                        self.discovery_pending
-                            .retain(|_, (path, _, _)| *path != adapter);
+                        self.power_lost();
                     }
                 } else if let ("Discovering", MessageItem::Bool(on)) = (key, value) {
                     self.discovering.insert(self.adapter_path.clone(), *on);
@@ -745,9 +757,13 @@ impl BluetoothState {
                             let mut changed = false;
                             for name in invalidated {
                                 match name {
-                                    "Powered" if self.powered => {
-                                        self.powered = false;
-                                        changed = true;
+                                    "Powered" => {
+                                        // Same power-off effects as a `Powered=false` change, so an
+                                        // invalidated value cannot leave a stale discovering flag.
+                                        let was_on = std::mem::replace(&mut self.powered, false);
+                                        let was_discovering = self.discovering.contains_key(path);
+                                        self.power_lost();
+                                        changed |= was_on || was_discovering;
                                     }
                                     "Discovering" => {
                                         self.owned_discovery.remove(path);
@@ -1130,7 +1146,9 @@ impl BluetoothDeviceControl {
             return Ok(());
         };
         let serial = pump.send(managed_objects_message()?)?;
-        self.state.borrow_mut().pending = Some((serial, Instant::now()));
+        let mut state = self.state.borrow_mut();
+        state.pending = Some((serial, Instant::now()));
+        state.objects_stale = false;
         Ok(())
     }
 
@@ -1230,12 +1248,13 @@ impl BluetoothDeviceControl {
             eprintln!("flamewm-integrations-linux: bluetooth bus closed, retrying later");
             return Ok(0);
         }
-        let resubscribe = {
+        let refresh_objects = {
             let mut state = self.state.borrow_mut();
-            std::mem::take(&mut state.owner_changed)
+            std::mem::take(&mut state.owner_changed) || state.objects_stale
         };
-        if resubscribe {
+        if refresh_objects {
             // The match rules survive a daemon restart on the bus; only the object list is stale.
+            // An abandoned list (no reply within `PENDING_TIMEOUT`) is asked for again here too.
             self.request_objects()?;
         }
         self.sync_rfkill_adapter();
@@ -1698,6 +1717,44 @@ mod tests {
         assert!(state.absorb(&reply).is_err());
         assert_eq!(state.pending, None);
         assert_eq!(state.devices.len(), 0);
+    }
+
+    #[test]
+    fn abandoned_object_list_is_flagged_only_at_its_deadline() {
+        let mut state = BluetoothState::new(ADAPTER.to_owned());
+        let sent = Instant::now();
+        state.pending = Some((9, sent));
+        state.expire_pending(sent + PENDING_TIMEOUT - Duration::from_millis(1));
+        assert_eq!(state.pending, Some((9, sent)));
+        assert!(!state.objects_stale);
+        state.expire_pending(sent + PENDING_TIMEOUT);
+        assert_eq!(state.pending, None);
+        assert!(state.objects_stale);
+    }
+
+    #[test]
+    fn invalidated_powered_ends_discovery_like_a_power_off_change() {
+        let mut state = fixture_state();
+        state.discovering.insert(ADAPTER.to_owned(), true);
+        state.owned_discovery.insert(ADAPTER.to_owned());
+        let mut signal = Message::new_signal(ADAPTER, PROPERTIES_INTERFACE, "PropertiesChanged")
+            .expect("signal");
+        let invalidated = MessageItem::Array(
+            MessageItemArray::new(vec![strs("Powered")], Signature::new("as").expect("as"))
+                .expect("array"),
+        );
+        signal.append_items(&[
+            strs(ADAPTER_INTERFACE),
+            props(vec![("Class", MessageItem::UInt32(0))]),
+            invalidated,
+        ]);
+        let revision = state.revision;
+        assert!(state.apply_signal(&signal));
+        assert!(!state.powered);
+        assert!(!state.discovering.contains_key(ADAPTER));
+        assert!(!state.owned_discovery.contains(ADAPTER));
+        assert!(!state.snapshot().discovering);
+        assert_ne!(state.revision, revision);
     }
 
     #[test]

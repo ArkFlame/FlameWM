@@ -339,12 +339,17 @@ impl PowerProfilesProvider {
         }
     }
 
+    /// Stops publication: the profile list is withdrawn so the tile hides and writes are refused,
+    /// and the generation moves on so no in-flight reply can repopulate it. The bus connection is
+    /// kept for a later `start`.
     pub fn stop(&mut self) {
         self.started = false;
         self.request = RequestState::Idle;
         self.write = WriteState::Idle;
         self.retry_at = None;
         self.failures = 0;
+        self.generation = self.generation.wrapping_add(1);
+        self.replace_snapshot(PowerProfilesSnapshot::default());
     }
 
     /// Adds the `PropertiesChanged` match for every service name. `false` when the bus refused it.
@@ -619,7 +624,7 @@ impl PowerProfilesProvider {
                     self.send_queued(queued);
                 }
                 Event::Reply { .. } => {}
-                Event::Changed { items } => {
+                Event::Changed { items } if self.started => {
                     if let Some(dict) = changed_properties(&items) {
                         let mut next = self.snapshot.clone();
                         if apply_property_dict(&mut next, dict) {
@@ -628,6 +633,7 @@ impl PowerProfilesProvider {
                         }
                     }
                 }
+                Event::Changed { .. } => {}
                 Event::OwnerChanged { name, new_owner } if self.started => {
                     let current = PROFILE_SERVICES
                         .get(self.service)
@@ -961,6 +967,25 @@ mod tests {
         let mut provider = absent_provider();
         provider.start();
         assert!(!provider.snapshot().tile_visible());
+        assert!(provider.set_active(PowerProfile::Balanced).is_err());
+    }
+
+    #[test]
+    fn stop_withdraws_the_published_profiles() {
+        let mut provider = absent_provider();
+        let MessageItem::Dict(payload) = get_all_dict("balanced", &["power-saver", "balanced"])
+        else {
+            panic!("dict");
+        };
+        let mut snapshot = PowerProfilesSnapshot::default();
+        assert!(apply_property_dict(&mut snapshot, &payload));
+        snapshot.available = true;
+        provider.replace_snapshot(snapshot);
+        assert!(provider.snapshot().tile_visible());
+        let revision = provider.revision();
+        provider.stop();
+        assert!(!provider.snapshot().tile_visible());
+        assert_ne!(provider.revision(), revision);
         assert!(provider.set_active(PowerProfile::Balanced).is_err());
     }
 
