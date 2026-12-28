@@ -91,11 +91,23 @@ pub fn workspace_snapshot(
     // The root atom is writable by any X client: cap it like the WM's own `set_workspace_count`, since
     // the occupancy vector downstream is sized by this count.
     let count = count.clamp(1, MAX_WORKSPACES);
-    let names = name_bytes
-        .split(|byte| *byte == 0)
-        .filter(|name| !name.is_empty())
-        .map(|name| String::from_utf8_lossy(name).into_owned())
-        .collect();
+    // EWMH NUL-terminates every name, so only the piece after the last terminator is not a name. An
+    // empty name in the middle is an unnamed desktop and keeps its slot; dropping it would shift every
+    // later name onto the wrong desktop.
+    let mut names: Vec<String> = if name_bytes.is_empty() {
+        Vec::new()
+    } else {
+        name_bytes
+            .strip_suffix(&[0u8])
+            .unwrap_or(name_bytes)
+            .split(|byte| *byte == 0)
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect()
+    };
+    // All or nothing: one name per desktop, or none, so the platform supplies its defaults.
+    if names.len() != count {
+        names.clear();
+    }
     WorkspaceSnapshot {
         revision,
         count,
@@ -449,10 +461,25 @@ mod tests {
         assert_eq!(snapshot.revision, 42);
         assert_eq!(snapshot.count, 1);
         assert_eq!(snapshot.active_index, 0);
-        assert_eq!(snapshot.names, vec!["one".to_owned(), "two�".to_owned()]);
+        // Two names for one desktop is a mismatch: the list is dropped rather than truncated.
+        assert!(snapshot.names.is_empty());
         let snapshot = workspace_snapshot(4, 8, b"", 9);
         assert_eq!(snapshot.active_index, 3);
-        assert_eq!(snapshot.names.len(), 0);
+        assert!(snapshot.names.is_empty());
+    }
+
+    #[test]
+    fn workspace_names_keep_the_slot_of_an_unnamed_desktop() {
+        let snapshot = workspace_snapshot(3, 0, b"one\0\0three\0", 1);
+        assert_eq!(
+            snapshot.names,
+            vec!["one".to_owned(), String::new(), "three".to_owned()]
+        );
+        assert!(snapshot.validate().is_ok());
+        let snapshot = workspace_snapshot(2, 0, b"one\0\0", 1);
+        assert_eq!(snapshot.names, vec!["one".to_owned(), String::new()]);
+        let snapshot = workspace_snapshot(1, 0, b"\0", 1);
+        assert_eq!(snapshot.names, vec![String::new()]);
     }
 
     #[test]
