@@ -144,6 +144,7 @@ fn drop_scenario(display: &str) {
     let sink = Arc::clone(&events);
     let target = std::thread::spawn(move || {
         let config = X11Config {
+            follow_device_scale: false,
             width: 200,
             height: 100,
             x: TARGET_X,
@@ -321,6 +322,7 @@ fn drag_scenario(display: &str) {
     let served_path = drop_path.clone();
     let source = std::thread::spawn(move || {
         let config = X11Config {
+            follow_device_scale: false,
             width: 200,
             height: 100,
             x: TARGET_X,

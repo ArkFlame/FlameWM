@@ -74,7 +74,6 @@ pub fn logical_point(px: Point, device: f64) -> Point {
 mod tests {
     use super::*;
 
-
     #[test]
     fn scale_one_is_identity() {
         let rect = Rect::new(-40, 12, 300, 200);
@@ -88,7 +87,10 @@ mod tests {
     fn scale_125_maps_logical_to_device_and_back() {
         assert_eq!(px_length(1536, 1.25), 1920);
         assert_eq!(logical_length(1920, 1.25), 1536);
-        assert_eq!(px_rect(Rect::new(0, 0, 1536, 864), 1.25), Rect::new(0, 0, 1920, 1080));
+        assert_eq!(
+            px_rect(Rect::new(0, 0, 1536, 864), 1.25),
+            Rect::new(0, 0, 1920, 1080)
+        );
         assert_eq!(
             logical_point(Point::new(1000, 500), 1.25),
             Point::new(800, 400)
@@ -128,7 +130,10 @@ mod tests {
         let second = Rect::new(1536, 0, 1920, 1080);
         assert_eq!(px_rect(second, 1.0), second);
         assert_eq!(px_rect(primary, 1.0).right(), second.x);
-        assert_eq!(logical_point(Point::new(1700, 900), 1.0), Point::new(1700, 900));
+        assert_eq!(
+            logical_point(Point::new(1700, 900), 1.0),
+            Point::new(1700, 900)
+        );
     }
 
     #[test]

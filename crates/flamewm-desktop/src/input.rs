@@ -227,7 +227,7 @@ pub(crate) fn wheel_bounds(state: &DesktopState) -> Option<Rect> {
     let size = scale_menu_px(convert_wheel::WHEEL_SIZE as i32, grid.entry_scale_percent);
     // The window is placed in logical px; pointer actions arrive in device px, so the hit bounds
     // are returned in device px.
-    let logical = crate::menus::menu_placement_logical(
+    let logical = crate::entry::menus::menu_placement_logical(
         device,
         grid.work_area,
         menu.anchor,

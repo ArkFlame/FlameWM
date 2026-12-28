@@ -76,11 +76,8 @@ impl X11App {
         if document.ui_scale() == before {
             return Ok(());
         }
-        let (width, height) = crate::device_scale::logical_viewport(
-            self.width,
-            self.height,
-            document.ui_scale(),
-        );
+        let (width, height) =
+            crate::device_scale::logical_viewport(self.width, self.height, document.ui_scale());
         document.set_live_viewport((width, height));
         self.mark_full();
         // SAFETY: window and display are live; the shape follows the logical layout.

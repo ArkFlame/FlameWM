@@ -113,6 +113,7 @@ fn xdnd_target_survives_source_destroyed_mid_drag() {
 
     let target = std::thread::spawn(|| {
         let config = X11Config {
+            follow_device_scale: false,
             width: 200,
             height: 100,
             x: TARGET_X,

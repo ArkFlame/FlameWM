@@ -283,7 +283,7 @@ fn entry_menu_at_125_places_logical_rect_under_device_anchor() {
     let device = 1.25;
     let area = Rect::new(0, 0, 1920, 1080);
     let anchor = Point::new(1500, 600);
-    let plan = crate::menus::plan_entry_menu_at(device, area, anchor, false, false, 100);
+    let plan = crate::entry::menus::plan_entry_menu_at(device, area, anchor, false, false, 100);
     assert_eq!(plan.rect.x, 1200);
     assert_eq!(plan.rect.y, 480);
     assert_eq!(plan.rect.width, plan.logical.width);
@@ -298,7 +298,8 @@ fn entry_menu_on_second_monitor_at_nonzero_origin_stays_on_that_monitor() {
     let device = 1.25;
     let second_px = Rect::new(1920, 0, 1920, 1080);
     let anchor = Point::new(2400, 540);
-    let plan = crate::menus::plan_entry_menu_at(device, second_px, anchor, false, false, 100);
+    let plan =
+        crate::entry::menus::plan_entry_menu_at(device, second_px, anchor, false, false, 100);
     let second_logical = Rect::new(1536, 0, 1536, 864);
     assert_eq!(plan.rect.x, 1920);
     assert_eq!(plan.rect.y, 432);
@@ -310,6 +311,7 @@ fn entry_menu_on_second_monitor_at_nonzero_origin_stays_on_that_monitor() {
 #[test]
 fn entry_menu_at_unit_scale_keeps_anchor() {
     let area = Rect::new(0, 0, 1920, 1080);
-    let plan = crate::menus::plan_entry_menu_at(1.0, area, Point::new(300, 200), false, false, 100);
+    let plan =
+        crate::entry::menus::plan_entry_menu_at(1.0, area, Point::new(300, 200), false, false, 100);
     assert_eq!((plan.rect.x, plan.rect.y), (300, 200));
 }

@@ -887,10 +887,7 @@ mod tests {
         );
         // Single output and no output.
         assert_eq!(xwayland_client_scale_for([scale(1.5)]), scale(1.5));
-        assert_eq!(
-            xwayland_client_scale_for(std::iter::empty()),
-            Scale::UNIT
-        );
+        assert_eq!(xwayland_client_scale_for(std::iter::empty()), Scale::UNIT);
         // Hotplug: 125% alone, then a 100% HDMI joins (mixed), then a 125% HDMI joins (uniform again).
         assert_eq!(xwayland_client_scale_for([scale(1.25)]), scale(1.25));
         assert_eq!(

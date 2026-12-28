@@ -1703,9 +1703,21 @@ pub fn dock_status_width(system: &flamewm_api::system::SystemSnapshot, items: Ta
 fn dock_status_extents(state: &TrayState) -> [f32; 5] {
     [
         if state.volume { TRAY_BUTTON_WIDTH } else { 0.0 },
-        if state.network { TRAY_BUTTON_WIDTH } else { 0.0 },
-        if state.bluetooth { TRAY_BUTTON_WIDTH } else { 0.0 },
-        if state.battery.tray { TRAY_BUTTON_WIDTH } else { 0.0 },
+        if state.network {
+            TRAY_BUTTON_WIDTH
+        } else {
+            0.0
+        },
+        if state.bluetooth {
+            TRAY_BUTTON_WIDTH
+        } else {
+            0.0
+        },
+        if state.battery.tray {
+            TRAY_BUTTON_WIDTH
+        } else {
+            0.0
+        },
         if state.clock { CLOCK_WIDTH } else { 0.0 },
     ]
 }

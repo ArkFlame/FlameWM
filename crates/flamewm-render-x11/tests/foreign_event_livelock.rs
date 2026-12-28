@@ -89,6 +89,7 @@ fn events_for_other_windows_never_stall_the_event_loop() {
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || {
         let config = X11Config {
+            follow_device_scale: false,
             width: 200,
             height: 100,
             x: 20,

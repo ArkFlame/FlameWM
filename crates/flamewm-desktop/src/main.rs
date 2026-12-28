@@ -22,12 +22,12 @@ use flamewm_conversion_core::conversion::{
     active_conversions, cancel_conversions, convert_file, offered_formats, offered_tools, run_tool,
 };
 use flamewm_dbus_reactor::BusKind;
+use flamewm_desktop_core::device_space::device_scale_changed;
 use flamewm_desktop_core::file_actions::{
     CommandIntent, EntryMenuAction, LauncherOpen, create_new_folder, entry_context_menu,
     launcher_open_kind, open_terminal, rename_entry_no_replace, shortcut_destination,
     terminal_program, validate_rename_name,
 };
-use flamewm_desktop_core::device_space::device_scale_changed;
 use flamewm_desktop_core::layout::{
     Cell, DragItem, GridConfig, drag_cell_delta, group_drag_transaction, threshold_passed,
 };
@@ -654,10 +654,8 @@ pub fn main() -> Result<(), String> {
                 // A scale-only change of _FLAMEWM_DEVICE_SCALE moves every output rect without a
                 // display signal, so compare the live scale with the one the layout used.
                 let device_now = flamewm_ui_x11::device_scale();
-                let scale_changed = device_scale_changed(
-                    flush_cell.borrow().layout_device_scale,
-                    device_now,
-                );
+                let scale_changed =
+                    device_scale_changed(flush_cell.borrow().layout_device_scale, device_now);
                 if !widgets::is_obscured(&flush_cell.borrow())
                     && (panels_flag.replace(false) || scale_changed)
                 {

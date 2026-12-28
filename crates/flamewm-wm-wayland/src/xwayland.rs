@@ -2987,9 +2987,11 @@ impl State {
                         .iter()
                         .filter(|entry| crate::scene::dock_under_active_cover(state, entry)),
                 )
-                .chain(unmanaged.iter().filter(|entry| {
-                    crate::scene::unmanaged_unfocused_fullscreen(state, entry)
-                }))
+                .chain(
+                    unmanaged
+                        .iter()
+                        .filter(|entry| crate::scene::unmanaged_unfocused_fullscreen(state, entry)),
+                )
                 .map(|entry| entry.surface.window_id()),
             model.visible_top_first_iter().rev().filter_map(move |id| {
                 // `x11` is sorted by id, so the per-window lookup is a binary search.
