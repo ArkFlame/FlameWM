@@ -87,7 +87,9 @@ if [[ "${1:-}" == --inside ]]; then
 
     settle() { read -rt "$1" <> <(:) || true; } # one bounded settle, not a poll loop
 
-    write_settings() { printf 'scale.wayland-0=%s\n' "$1" >"$HOME/.config/flamewm/settings.toml"; }
+    # Each output's saved scale, keyed like connector_output_key (wayland-NAME). Without the virtual's entry
+    # apply_secondary_scales resets it to the 100% default, so the debug output would not match VIRT.
+    write_settings() { printf 'scale.wayland-0=%s\nscale.wayland-virtual-1=%s\n' "$1" "$VIRT" >"$HOME/.config/flamewm/settings.toml"; }
 
     # Root property _FLAMEWM_DEVICE_SCALE on the inner display, or "absent".
     device_scale() {
@@ -175,9 +177,16 @@ if [[ "${1:-}" == --inside ]]; then
     # Logical sizes: physical mode divided by the output's scale. Exactly one panel per output, flush
     # with that output's bottom edge. The desktop is one root-spanning surface (wallpaper under the
     # panels, per-output grids inside it), so it must span both outputs, not one of them.
-    primary_w=$((PHYSICAL_W * 100 / PRIMARY)); primary_h=$((PHYSICAL_H * 100 / PRIMARY))
-    virt_w=$((VIRTUAL_LOGICAL_W * 100 / VIRT)); virt_h=$((800 * 100 / VIRT))
-    root_w=$((VIRTUAL_ORIGIN_X + virt_w))
+    # X pixels: XWayland runs at the device scale only when every output shares one scale (uniform), so
+    # its pixels are physical there; mixed scales run X at 1.0 and each output is logical. The virtual
+    # origin is a logical coordinate of the debug seam, so it scales the same way.
+    XS=$(( VIRT == PRIMARY ? PRIMARY : 100 ))
+    XORIGIN=$(( VIRTUAL_ORIGIN_X * XS / 100 ))
+    primary_w=$(( (PHYSICAL_W * 100 / PRIMARY) * XS / 100 )); primary_h=$(( (PHYSICAL_H * 100 / PRIMARY) * XS / 100 ))
+    virt_w=$(( (VIRTUAL_LOGICAL_W * 100 / VIRT) * XS / 100 )); virt_h=$(( (800 * 100 / VIRT) * XS / 100 ))
+    # The desktop spans the X root, which is the nested window size (Xvfb screen), not the sum of logical
+    # output widths: measure it rather than compute it.
+    root_w="$(DISPLAY="$INNER" xwininfo -root 2>/dev/null | sed -n "s/.*Width: *//p")"
     bad=0; seen_primary=0; seen_virtual=0; desktop_ok=0; lines=""
     while IFS='|' read -r id name w h x y; do
         if [[ "$name" == "FlameWM Desktop" ]]; then
@@ -187,7 +196,7 @@ if [[ "${1:-}" == --inside ]]; then
         fi
         [[ "$name" == "FlameWM panel" ]] || continue
         lines+="$name ${w}x${h}+${x}+${y}; "
-        if (( x >= VIRTUAL_ORIGIN_X )); then
+        if (( x >= XORIGIN )); then
             seen_virtual=$((seen_virtual + 1))
             (( w == virt_w && y + h == virt_h )) || bad=1
         elif (( x >= 0 && y >= 0 )); then
@@ -292,9 +301,8 @@ if [[ "${1:-}" == --inside ]]; then
     }
     # Output rects in nested logical pixels from the RandR monitor list would be exact; the layout is
     # fixed by the seam: primary at 0,0 (PRIMARY_W x PRIMARY_H logical), virtual at VIRTUAL_ORIGIN_X.
-    primary_w=$((PHYSICAL_W * 100 / PRIMARY)); primary_h=$((PHYSICAL_H * 100 / PRIMARY))
-    virt_lw=$((VIRTUAL_LOGICAL_W * 100 / VIRT)); virt_lh=$((800 * 100 / VIRT))
-    virt_origin=$VIRTUAL_ORIGIN_X
+    virt_lw=$virt_w; virt_lh=$virt_h
+    virt_origin=$XORIGIN
 
     # ---- check 5: rubber-band selection on each output, measured on the nested screen -----
     # The drag holds the button in one xinject process; the nested root is captured while it is held,
@@ -304,7 +312,7 @@ if [[ "${1:-}" == --inside ]]; then
         base="$OUT/sel-$SC-$name-before.png"; cap="$OUT/sel-$SC-$name-held.png"
         read -r ax ay <<<"$(aim "$sx" "$sy")"
         read -r bx by <<<"$(aim "$ex" "$ey")"
-        xwd -root -display "$INNER" | convert xwd:- "$base"
+        xwd -root -display "$D" | convert xwd:- -crop "${PHYSICAL_W}x${PHYSICAL_H}+${cfx}+${cfy}" +repage "$base"
         # Steady motion like a real drag: the desktop only re-sends a band that failed to start on the
         # next pointer move, so a few instant jumps can end before the control bus is up.
         local -a seq=(move "$ax" "$ay" down 1) k
@@ -317,15 +325,15 @@ if [[ "${1:-}" == --inside ]]; then
         settle 2.5
         local pointer
         pointer="$("$XINJECT" --display "$INNER" pointer | sed -n 's/.*root=//p')"
-        xwd -root -display "$INNER" | convert xwd:- "$cap"
+        xwd -root -display "$D" | convert xwd:- -crop "${PHYSICAL_W}x${PHYSICAL_H}+${cfx}+${cfy}" +repage "$cap"
         wait "$drag" || true
         bbox="$(convert "$base" "$cap" -alpha off -compose difference -composite -colorspace gray -threshold 0 -format '%@' info:)"
         # bbox is WxH+X+Y of the changed pixels (the rubber band border); corners must match the pointer.
         local w h x y
         IFS='x+' read -r w h x y <<<"$bbox"
         local left=$(( x )) top=$(( y )) right=$(( x + w - 1 )) bottom=$(( y + h - 1 ))
-        local wantl=$(( sx < ex ? sx : ex )) wantr=$(( sx > ex ? sx : ex ))
-        local wantt=$(( sy < ey ? sy : ey )) wantb=$(( sy > ey ? sy : ey ))
+        local wantl=$(( (ax < bx ? ax : bx) - cfx )) wantr=$(( (ax > bx ? ax : bx) - cfx ))
+        local wantt=$(( (ay < by ? ay : by) - cfy )) wantb=$(( (ay > by ? ay : by) - cfy ))
         local tol=3 okc=1
         if (( w > 0 && h > 0 && ${left#-} - ${wantl#-} <= tol && wantl - left <= tol && right - wantr <= tol && wantr - right <= tol \
               && top - wantt <= tol && wantt - top <= tol && bottom - wantb <= tol && wantb - bottom <= tol )); then okc=0; fi
@@ -392,8 +400,8 @@ if [[ "${1:-}" == --inside ]]; then
     # clock; primary speaker at local x~1401, virtual at local x~1171). The icon is a bright glyph on
     # the dark panel, so a crop with bright pixels has an icon. The crops are also read by eye.
     xwd -root -display "$INNER" | convert xwd:- "$OUT/panel-$SC.png"
-    convert "$OUT/panel-$SC.png" -crop 40x55+1385+809 +repage "$OUT/tray-$SC-primary.png"
-    convert "$OUT/panel-$SC.png" -crop 45x44+$((virt_origin + 1150))+756 +repage "$OUT/tray-$SC-virtual.png"
+    convert "$OUT/panel-$SC.png" -crop "$((pp_w * 5 / 100))x${pp_h}+$((pp_x + pp_w * 89 / 100))+${pp_y}" +repage "$OUT/tray-$SC-primary.png"
+    convert "$OUT/panel-$SC.png" -crop "$((vp_w * 5 / 100))x${vp_h}+$((vp_x + vp_w * 89 / 100))+${vp_y}" +repage "$OUT/tray-$SC-virtual.png"
     for name in primary virtual; do
         frac="$(convert "$OUT/tray-$SC-$name.png" -colorspace gray -threshold 60% -format '%[fx:mean]' info:)"
         if awk -v f="$frac" 'BEGIN { exit !(f > 0.02) }'; then
@@ -445,11 +453,12 @@ if [[ "${1:-}" == --inside ]]; then
 
     # ---- check 5: changing one output's scale leaves the other output's windows alone ----
     if [[ "$SC" == mixed ]]; then
-        virt_before="$(awk -F'|' -v o="$VIRTUAL_ORIGIN_X" '$5 >= o' "$OUT/windows-$SC-start.txt" | sort)"
+        # Transient task menus are excluded: a dismissed menu is not an output window.
+        virt_before="$(awk -F'|' -v o="$VIRTUAL_ORIGIN_X" '$5 >= o && $2 != "FlameWM task menu"' "$OUT/windows-$SC-start.txt" | sort)"
         write_settings 150
         settle 5
         inner_windows >"$OUT/windows-$SC-after.txt"
-        virt_after="$(awk -F'|' -v o="$VIRTUAL_ORIGIN_X" '$5 >= o' "$OUT/windows-$SC-after.txt" | sort)"
+        virt_after="$(awk -F'|' -v o="$VIRTUAL_ORIGIN_X" '$5 >= o && $2 != "FlameWM task menu"' "$OUT/windows-$SC-after.txt" | sort)"
         # Compare name, size and position, not the X id, which may be recreated.
         cut -d'|' -f2-6 <<<"$virt_before" >"$OUT/virt-$SC-before.txt"
         cut -d'|' -f2-6 <<<"$virt_after" >"$OUT/virt-$SC-after.txt"

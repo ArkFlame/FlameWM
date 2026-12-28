@@ -677,6 +677,11 @@ impl MarqueeLink {
         if let Some(capable) = answer {
             self.capable = Some(capable);
             self.capable_failures = 0;
+            // Open the bus now, not on the next tick: a press right after the probe would otherwise find
+            // it still connecting and lose its Begin (the trace showed outcome=Unavailable).
+            if capable {
+                self.ensure_bus();
+            }
             self.capable_retry_at = (!capable).then_some(now + CAPABILITY_RECHECK);
         } else {
             self.capable_retry_at = Some(now + capability_retry_delay(self.capable_failures));

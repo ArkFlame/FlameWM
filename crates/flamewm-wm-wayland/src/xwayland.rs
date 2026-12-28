@@ -2289,10 +2289,21 @@ impl State {
                 // reported. At a 1.25 scale on two outputs the device-pixel root is the sum of the physical
                 // widths; a root equal to the sum of logical widths means XWayland sizes from logical geometry.
                 let root = self.props.as_ref().map(Props::root_px);
+                let outputs: Vec<String> =
+                    std::iter::once(format!("{}={:.3}", self.output.name(), self.output_scale()))
+                        .chain(self.output_handles.iter().map(|handle| {
+                            format!(
+                                "{}={:.3}",
+                                handle.name(),
+                                handle.current_scale().fractional_scale()
+                            )
+                        }))
+                        .collect();
                 flamewm_api::diag_eprintln!(
-                    "flamewm-wayland: xwayland client scale={:.3} root_px={}",
+                    "flamewm-wayland: xwayland client scale={:.3} root_px={} output_scales=[{}]",
                     scale.get(),
-                    root.map_or_else(|| "unknown".to_owned(), |(w, h)| format!("{w}x{h}"))
+                    root.map_or_else(|| "unknown".to_owned(), |(w, h)| format!("{w}x{h}")),
+                    outputs.join(" ")
                 );
             }
         }
