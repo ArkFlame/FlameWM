@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod battery;
 pub mod bluetooth;
+pub mod keyboard;
 pub mod media;
 pub mod network;
 
