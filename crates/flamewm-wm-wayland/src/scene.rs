@@ -472,9 +472,7 @@ pub(crate) fn dock_under_active_cover(state: &State, entry: &crate::xwayland::Un
             && out.x < dock.x + dock.w
             && dock.y < out.y + out.h
             && out.y < dock.y + dock.h;
-        touches
-            && walk_cover_on(state, output)
-                .is_some_and(|id| cover_active_on(state, output, id))
+        touches && walk_cover_on(state, output).is_some_and(|id| cover_active_on(state, output, id))
     })
 }
 

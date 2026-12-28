@@ -573,16 +573,19 @@ mod tests {
         assert_eq!(value, Some(7));
         assert_eq!(attempts, 4);
         assert_eq!(failures, 3);
-        assert_eq!(
-            pauses,
-            [250, 500, 1000].map(Duration::from_millis).to_vec()
-        );
+        assert_eq!(pauses, [250, 500, 1000].map(Duration::from_millis).to_vec());
     }
 
     #[test]
     fn pulse_connect_backoff_is_capped() {
-        assert_eq!(next_connect_delay(Duration::from_secs(4)), Duration::from_secs(5));
-        assert_eq!(next_connect_delay(Duration::from_secs(5)), Duration::from_secs(5));
+        assert_eq!(
+            next_connect_delay(Duration::from_secs(4)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_connect_delay(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
     }
 
     #[test]
