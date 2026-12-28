@@ -155,7 +155,8 @@ pub struct AudioPopoverView {
 /// `Unknown` means pending (the provider has not reported yet): it stays
 /// visible and its actions are allowed, because the write is revision- and
 /// generation-fenced and a rejected write is reconciled by the provider.
-/// Only `Unavailable` disables the surface.
+/// Only `Unavailable` disables the popover and actions; the tray icon stays shown
+/// in its muted/unavailable state (see `apply`).
 #[must_use]
 pub fn audio_available(snapshot: &SystemSnapshot) -> bool {
     snapshot.audio.availability != ServiceAvailability::Unavailable
@@ -165,8 +166,10 @@ pub fn audio_available(snapshot: &SystemSnapshot) -> bool {
 /// same snapshot, so a caller that needs all three status views computes
 /// `StatusViews::from_snapshot` once instead of once per widget.
 #[must_use]
-pub fn apply(mut view: AudioView, snapshot: &SystemSnapshot) -> AudioView {
-    view.visible = audio_available(snapshot);
+pub fn apply(mut view: AudioView, _snapshot: &SystemSnapshot) -> AudioView {
+    // The tray slot never hides on a backend failure; the state is carried by
+    // `enabled`, the icon and the popover/action gates below.
+    view.visible = true;
     view
 }
 
@@ -1077,11 +1080,11 @@ mod tests {
         ] {
             let snapshot = sink_fixture(availability);
             let allowed = audio_available(&snapshot);
-            assert_eq!(
+            // Regression: the tray slot is visible for every availability state.
+            assert!(
                 flamewm_shell_core::StatusViews::from_snapshot_gated(&snapshot)
                     .audio
                     .visible,
-                allowed,
                 "{availability:?} visibility"
             );
             assert_eq!(
