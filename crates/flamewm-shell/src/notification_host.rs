@@ -87,6 +87,8 @@ pub(super) struct NotificationHost {
     /// True when the loader's wake fd is registered on the reactor, so icon arrival wakes the
     /// tick instead of a short poll. A loader spawned later has no registered source.
     icon_event_wake: bool,
+    /// Earliest instant a failed loader spawn may be retried; `None` when no backoff is armed.
+    icon_spawn_retry_at: Option<Instant>,
     /// Set by the shell's game mode. While true, `tick` does no projection, icon poll or deadline
     /// publish, so no periodic wake is armed; toasts queue in the provider until exit.
     game_active: bool,
@@ -124,6 +126,15 @@ const ICON_MID_POLL: Duration = Duration::from_millis(100);
 const ICON_MID_WINDOW: Duration = Duration::from_millis(500);
 /// Coarse check step once the middle window has passed; bounds the wakes of a stuck request.
 const ICON_SLOW_POLL: Duration = Duration::from_millis(250);
+
+/// Backoff between attempts to spawn the named-icon loader after a failed spawn. Same cadence as
+/// the control-bus retry, so a fd or thread shortage costs one attempt per window, not per toast.
+const ICON_SPAWN_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// True when a loader spawn may be attempted now: no backoff is armed, or it has expired.
+fn icon_spawn_due(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_none_or(|at| now >= at)
+}
 
 /// Retry floor for a toast deadline that is already due when the wake is published. Expiry runs
 /// before the publish, so a still-due instant means the provider could not make progress; retrying
@@ -307,6 +318,9 @@ impl NotificationHost {
         // Spawn the named-icon loader here so its wake fd can be registered with the reactor
         // alongside the other fd sources. It stays idle until a toast asks for an icon.
         let icons = IconLoader::spawn(icon_root.clone(), String::new());
+        let icon_spawn_retry_at = icons
+            .is_none()
+            .then(|| Instant::now() + ICON_SPAWN_RETRY_INTERVAL);
         let defaults = SettingsSnapshot::new(0);
         let backdrop = settings_projection::surface_backdrop_percents(&defaults);
         // The toast root is projected with the same defaults, so it is never an opaque CSS card
@@ -346,6 +360,7 @@ impl NotificationHost {
             active_dirty: true,
             closed_by_press: None,
             icon_event_wake: icons.is_some(),
+            icon_spawn_retry_at,
             icons,
             icon_root,
             icon_wait: None,
@@ -1321,11 +1336,17 @@ impl NotificationHost {
         let Some(name) = notification.icon_name.as_deref() else {
             return self.set_icon(runtime, None);
         };
-        if self.icons.is_none() {
-            // Startup spawn failed: a late loader has no registered fd, so keep the bounded
-            // poll for this instance instead of waiting on a wake that will never come.
+        let now = Instant::now();
+        if self.icons.is_none() && icon_spawn_due(self.icon_spawn_retry_at, now) {
+            // A late loader has no registered fd, so keep the bounded poll for this instance
+            // instead of waiting on a wake that will never come. A failed spawn is retried only
+            // once per backoff window, not once per notification.
             self.icons = IconLoader::spawn(self.icon_root.clone(), String::new());
             self.icon_event_wake = false;
+            self.icon_spawn_retry_at = self
+                .icons
+                .is_none()
+                .then(|| now + ICON_SPAWN_RETRY_INTERVAL);
         }
         let Some(loader) = self.icons.as_mut() else {
             return self.set_icon(runtime, None);
@@ -1659,6 +1680,29 @@ mod icon_wait_tests {
         // A coarse step that would overshoot the limit lands exactly on it, never past it.
         let near = start + Duration::from_millis(1990);
         assert_eq!(icon_poll_deadline(start, near), start + ICON_WAIT_LIMIT);
+    }
+
+    #[test]
+    fn failed_icon_spawn_is_retried_once_per_backoff_window() {
+        let start = Instant::now();
+        // No failure recorded yet: the first named icon may spawn the loader.
+        assert!(icon_spawn_due(None, start));
+        // A failure at `start` arms the window. 100 toasts inside it must not retry the spawn.
+        let retry_at = start + ICON_SPAWN_RETRY_INTERVAL;
+        let attempts = (0..100_u64)
+            .filter(|i| icon_spawn_due(Some(retry_at), start + Duration::from_millis(*i * 9)))
+            .count();
+        assert_eq!(attempts, 0);
+        // The window ends exactly at the interval, and a backwards clock never counts as due.
+        assert!(!icon_spawn_due(
+            Some(retry_at),
+            retry_at - Duration::from_millis(1)
+        ));
+        assert!(icon_spawn_due(Some(retry_at), retry_at));
+        assert!(!icon_spawn_due(
+            Some(retry_at),
+            start - Duration::from_secs(1)
+        ));
     }
 }
 
