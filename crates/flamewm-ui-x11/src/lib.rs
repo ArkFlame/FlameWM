@@ -38,7 +38,7 @@ pub use flamewm_ui_document::{
     decode_document,
 };
 pub use input::{SurfaceEvent, WHEEL_SCROLL_STEP, pointer_button_from_raw, wheel_scroll_delta};
-pub use popup::PopupState;
+pub use popup::{PopupHost, PopupState};
 pub use surface_runtime::{
     SlideConfig, SlideEdge, SurfaceConfig, SurfaceHandle, SurfaceInputMode, SurfaceRole,
     SurfaceRuntime, UiBackendError,
