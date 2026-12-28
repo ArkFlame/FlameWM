@@ -26,9 +26,9 @@ pub mod shm;
 mod conn;
 mod window;
 
-pub use flamewm_render_core::ScrollDelta;
 pub use keyboard::Key;
 pub use paint::Frame;
+pub use paint::ScrollDelta;
 pub use shm::ShmError;
 
 use std::time::Instant;

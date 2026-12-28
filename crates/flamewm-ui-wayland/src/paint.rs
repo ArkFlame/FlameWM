@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 
+pub use flamewm_render_core::ScrollDelta;
 use flamewm_render_core::glyphs;
 use flamewm_render_core::lower::{FrameSource, lower_commands, snap_commands_in_place};
 use flamewm_render_core::soft::SoftPixels;
