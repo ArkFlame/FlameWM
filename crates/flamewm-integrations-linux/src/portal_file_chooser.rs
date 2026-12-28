@@ -130,7 +130,10 @@ fn owner_from_reply(items: &[MessageItem]) -> FlameResult<bool> {
 /// Settings must invoke this provider from its worker boundary.
 pub struct PortalFileChooser {
     pump: BusPump,
+    /// Bound for each bus call (`OpenFile`, `AddMatch`, name probes).
     timeout: Duration,
+    /// How long the user may take to answer the dialog before the request is closed.
+    response_timeout: Duration,
 }
 
 impl PortalFileChooser {
@@ -139,11 +142,21 @@ impl PortalFileChooser {
         Self::connect_with_timeout(DEFAULT_TIMEOUT)
     }
 
-    /// Connects with a bounded response wait, primarily for worker policy and tests.
+    /// Connects with one bound for both bus calls and the user's response.
     pub fn connect_with_timeout(timeout: Duration) -> FlameResult<Self> {
+        Self::connect_with_timeouts(timeout, timeout)
+    }
+
+    /// Connects with separate bounds: `timeout` for each bus call, `response_timeout` for the
+    /// user's choice. Exceeding `response_timeout` closes the portal request.
+    pub fn connect_with_timeouts(
+        timeout: Duration,
+        response_timeout: Duration,
+    ) -> FlameResult<Self> {
         Ok(Self {
             pump: BusPump::connect(BusKind::Session)?,
             timeout,
+            response_timeout,
         })
     }
 
@@ -357,6 +370,20 @@ impl PortalFileChooser {
             .send_with_reply(remove_match.append1(rule.to_owned()), self.timeout);
     }
 
+    /// Closes a request whose caller has stopped waiting, so the portal does not keep a dialog open
+    /// that no reader will consume. Best effort: the caller returns its timeout error either way.
+    fn close_timed_out_request(&self, request_path: &str) {
+        let closed = request_close_message(request_path)
+            .and_then(|call| self.pump.send_with_reply(call, self.timeout));
+        let status = match closed {
+            Ok(_) => "sent".to_owned(),
+            Err(error) => format!("failed ({error})"),
+        };
+        crate::tracing::warn!(
+            "portal FileChooser request {request_path} timed out; Request.Close {status}"
+        );
+    }
+
     fn wait_for_response<A>(
         &self,
         request_path: &str,
@@ -366,7 +393,7 @@ impl PortalFileChooser {
     where
         A: Fn(&str) -> FlameResult<PathBuf>,
     {
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now() + self.response_timeout;
         loop {
             let mut result = None;
             let visited = self.pump.on_ready(|message| {
@@ -387,6 +414,7 @@ impl PortalFileChooser {
             }
             let now = Instant::now();
             if now >= deadline {
+                self.close_timed_out_request(request_path);
                 return Err(FlameError::new(
                     ErrorCode::Timeout,
                     "portal FileChooser response timed out",
@@ -443,7 +471,7 @@ fn file_chooser_options(
                 .map(|pattern| {
                     MessageItem::Struct(vec![
                         MessageItem::UInt32(0),
-                        MessageItem::Str((*pattern).to_owned()),
+                        MessageItem::Str(case_insensitive_glob(pattern)),
                     ])
                 })
                 .collect::<Vec<_>>();
@@ -469,6 +497,29 @@ fn file_chooser_options(
         .into_iter()
         .map(Ok::<_, FlameError>),
     )
+}
+
+/// `org.freedesktop.portal.Request.Close` on the request object the portal returned for OpenFile.
+fn request_close_message(request_path: &str) -> FlameResult<Message> {
+    method_call(PORTAL_SERVICE, request_path, REQUEST_INTERFACE, "Close")
+}
+
+/// Case-insensitive form of a glob such as `*.jpg`: every ASCII letter becomes a `[jJ]` class.
+/// The portal filter matches names case-sensitively on Linux, while `file_uri_to_path` accepts
+/// any extension case, so `PHOTO.JPG` would pass validation yet never appear in the chooser.
+fn case_insensitive_glob(pattern: &str) -> String {
+    let mut folded = String::with_capacity(pattern.len() * 4);
+    for ch in pattern.chars() {
+        if ch.is_ascii_alphabetic() {
+            folded.push('[');
+            folded.push(ch.to_ascii_lowercase());
+            folded.push(ch.to_ascii_uppercase());
+            folded.push(']');
+        } else {
+            folded.push(ch);
+        }
+    }
+    folded
 }
 
 fn method_call(service: &str, path: &str, interface: &str, member: &str) -> FlameResult<Message> {
@@ -948,5 +999,17 @@ mod tests {
         ));
         assert!(!is_response_signal(&signal, "/request/1", ":1.7"));
         assert!(is_response_signal(&signal, "/request/1", ":1.9"));
+    }
+
+    // REGRESSION: a timed-out chooser must close its portal request object, not only drop the
+    // response match; otherwise the dialog stays open with no reader for its later pick.
+    #[test]
+    fn timed_out_request_is_closed_on_the_request_object() {
+        let path = "/org/freedesktop/portal/desktop/request/1_7/flamewm_wallpaper_1";
+        let call = request_close_message(path).expect("valid Close call");
+        assert!(call.path().is_some_and(|value| value == path));
+        assert!(call.interface().is_some_and(|value| value == REQUEST_INTERFACE));
+        assert!(call.member().is_some_and(|value| value == "Close"));
+        assert_eq!(call.destination().as_deref(), Some(PORTAL_SERVICE));
     }
 }
