@@ -881,14 +881,7 @@ fn download_job(
         Err(Error::Cancelled) => return Err(Error::Cancelled),
         Err(_) => None,
     };
-    let part = part_name(local);
-    // The part name is predictable: drop any leftover (or planted symlink) first, then create
-    // exclusively so the write can never follow a link out of the destination directory.
-    let _ = std::fs::remove_file(&part);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part)?;
+    let (part, mut file) = create_part_file(local)?;
     let mut proc = match sh.transport.spawn(&key, &shell::cat(&path), false) {
         Ok(proc) => proc,
         Err(e) => {
@@ -1005,12 +998,38 @@ fn already_exists(target: &Path) -> std::io::Error {
     )
 }
 
-fn part_name(local: &Path) -> PathBuf {
-    let name = local
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    local.with_file_name(format!("{name}.flamewm-part"))
+/// Creates the exclusive part file beside `local`: `<name>.flamewm-part`, or the first free
+/// `<name>.flamewm-part-<n>` when that name is taken. `create_new` refuses any existing entry,
+/// symlinks included, so the write never follows a link out of the destination directory. Nothing
+/// that already exists is removed or opened: a file the user keeps under a part-like name survives.
+fn create_part_file(local: &Path) -> std::io::Result<(PathBuf, File)> {
+    const PART_NAME_ATTEMPTS: u32 = 100;
+    let Some(file_name) = local.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination has no file name",
+        ));
+    };
+    for attempt in 0..PART_NAME_ATTEMPTS {
+        let suffix = if attempt == 0 {
+            String::new()
+        } else {
+            format!("-{attempt}")
+        };
+        let mut name = file_name.to_os_string();
+        name.push(format!(".flamewm-part{suffix}"));
+        let part = local.with_file_name(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+        {
+            Ok(file) => return Ok((part, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(already_exists(local))
 }
 
 fn upload_job(
@@ -1459,5 +1478,39 @@ mod tests {
         assert_eq!(known_hosts_separator(""), "");
         assert_eq!(known_hosts_separator("a ssh-rsa K\n"), "");
         assert_eq!(known_hosts_separator("a ssh-rsa K"), "\n");
+    }
+
+    #[test]
+    fn part_file_takes_the_next_free_name_and_keeps_existing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-rfs-part-keeps-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.join("report.pdf");
+        let kept = dir.join("report.pdf.flamewm-part");
+        std::fs::write(&kept, b"the user's file").unwrap();
+
+        let (part, file) = create_part_file(&local).unwrap();
+        drop(file);
+        assert_eq!(part, dir.join("report.pdf.flamewm-part-1"));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"the user's file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_file_uses_the_plain_name_when_it_is_free() {
+        let dir = std::env::temp_dir().join(format!(
+            "flamewm-rfs-part-plain-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (part, file) = create_part_file(&dir.join("notes.txt")).unwrap();
+        drop(file);
+        assert_eq!(part, dir.join("notes.txt.flamewm-part"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

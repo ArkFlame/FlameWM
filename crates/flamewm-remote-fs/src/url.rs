@@ -149,7 +149,10 @@ impl Url {
     pub fn file_name(&self) -> &str {
         let trimmed = self.path.trim_end_matches('/');
         match trimmed {
-            "" | "/~" => "~",
+            "/~" => "~",
+            // An empty path is the home directory; `/` is the root and is named as such.
+            "" if self.path.is_empty() => "~",
+            "" => "/",
             _ => trimmed.rsplit('/').next().unwrap_or(trimmed),
         }
     }
@@ -232,6 +235,11 @@ fn parse_hostport(s: &str) -> Result<(String, Option<u16>), Error> {
         };
         (&inner[..end], port)
     } else {
+        // An unbracketed IPv6 literal such as `fe80::1` has several colons. Splitting on the last one
+        // would read it as host `fe80:` on port 1, a different machine, so the URL is refused.
+        if s.matches(':').count() > 1 {
+            return Err(invalid("IPv6 host must be in brackets"));
+        }
         match s.rsplit_once(':') {
             Some((h, p)) => (h, Some(p)),
             None => (s, None),
@@ -338,6 +346,27 @@ mod tests {
         assert_eq!(home.remote_path(), "~/a");
         assert_eq!(home.parent().unwrap().remote_path(), "~");
         assert_eq!(Url::parse("fish://h").unwrap().file_name(), "~");
+    }
+
+    #[test]
+    fn root_is_named_slash_and_home_tilde() {
+        assert_eq!(Url::parse("sftp://h/").unwrap().file_name(), "/");
+        assert_eq!(Url::parse("sftp://h//").unwrap().file_name(), "/");
+        assert_eq!(Url::parse("fish://h/~").unwrap().file_name(), "~");
+        assert_eq!(Url::parse("fish://h").unwrap().file_name(), "~");
+    }
+
+    #[test]
+    fn unbracketed_ipv6_host_is_refused_instead_of_split_into_a_port() {
+        assert!(Url::parse("ssh://fe80::1/x").is_err());
+        assert!(Url::parse("sftp://2001:db8::5/").is_err());
+        assert!(Url::parse("ssh://user@fe80::1/x").is_err());
+        let bracketed = Url::parse("ssh://[fe80::1]:2200/x").unwrap();
+        assert_eq!(bracketed.host, "fe80::1");
+        assert_eq!(bracketed.port, Some(2200));
+        let single_colon = Url::parse("sftp://host:2222/x").unwrap();
+        assert_eq!(single_colon.host, "host");
+        assert_eq!(single_colon.port, Some(2222));
     }
 
     #[test]
