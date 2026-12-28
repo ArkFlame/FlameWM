@@ -1371,6 +1371,10 @@ impl<C: Connection> Wm<'_, C> {
         self.pings.forget(window);
         self.stack_layers.remove(&window);
         self.outline_overlays.remove(&window);
+        // A deferred titlebar paint for a dead window has nothing left to paint.
+        if self.chrome_deferred == Some(window) {
+            self.chrome_deferred = None;
+        }
         self.release_damage_watch(window);
         self.switcher_thumbs.forget(window);
         self.release_switcher_damage_for(window);

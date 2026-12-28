@@ -85,7 +85,11 @@ impl<C: Connection> Wm<'_, C> {
             self.chrome_deferred = Some(client);
             return Ok(());
         }
-        self.chrome_deferred = None;
+        // Only this client's own pending paint is settled here; another client's deferred titlebar
+        // stays queued for `flush_deferred_chrome`.
+        if self.chrome_deferred == Some(client) {
+            self.chrome_deferred = None;
+        }
         self.paint_chrome(client)?;
         self.chrome_paint_at = Some(now);
         Ok(())

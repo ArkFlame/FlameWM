@@ -72,6 +72,22 @@ fn anchored_clients() -> usize {
     HOLD_ANCHORS.lock().map_or(0, |guard| guard.len())
 }
 
+/// Runs `step` on every item, even after one fails, then reports the first error. The animator
+/// drains its flights before any end state runs, so an early return would drop the end state of
+/// every flight after the failing one: its overlay would stay on screen with no tick left to end it.
+fn run_every_end<T, E>(
+    items: impl IntoIterator<Item = T>,
+    mut step: impl FnMut(T) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut first_error = None;
+    for item in items {
+        if let Err(error) = step(item) {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 impl<C: Connection> Wm<'_, C> {
     /// Starts `effect` with an overlay unless it is disabled or unavailable. Returns `true`
     /// when a flight owns the end state (the caller must not apply it now). A rapid repeat
@@ -146,30 +162,29 @@ impl<C: Connection> Wm<'_, C> {
         }) {
             self.release_linger(client, "moved");
         }
-        for tick in self.animator.tick(now) {
-            match tick {
-                Tick::Frame { client, progress } => {
-                    let failed = self.overlays.get_mut(&client).is_some_and(|flight| {
-                        flight
-                            .overlay
-                            .paint(animation::overlay_t(progress, flight.mirrored))
-                            .is_err()
-                    });
-                    if failed && let Some(effect) = self.animator.cancel(client) {
-                        self.finish_transition(client, effect)?;
-                    }
+        let ticks = self.animator.tick(now);
+        run_every_end(ticks, |tick| match tick {
+            Tick::Frame { client, progress } => {
+                let failed = self.overlays.get_mut(&client).is_some_and(|flight| {
+                    flight
+                        .overlay
+                        .paint(animation::overlay_t(progress, flight.mirrored))
+                        .is_err()
+                });
+                if failed && let Some(effect) = self.animator.cancel(client) {
+                    return self.finish_transition(client, effect);
                 }
-                Tick::Complete { client, effect } => {
-                    if effect == Effect::Restore {
-                        trace_restore("restore.trace.wm.pump_complete", || {
-                            format!("window={client} effect={effect:?}")
-                        });
-                    }
-                    self.finish_transition(client, effect)?;
-                }
+                Ok(())
             }
-        }
-        Ok(())
+            Tick::Complete { client, effect } => {
+                if effect == Effect::Restore {
+                    trace_restore("restore.trace.wm.pump_complete", || {
+                        format!("window={client} effect={effect:?}")
+                    });
+                }
+                self.finish_transition(client, effect)
+            }
+        })
     }
 
     /// Maps a frame that a flight unmapped for its backdrop snapshot, recording the new state.
@@ -329,10 +344,9 @@ impl<C: Connection> Wm<'_, C> {
 
     /// Ends every flight at its final state (output change).
     pub(super) fn finish_all_transitions(&mut self) -> Result<(), ReplyError> {
-        for (client, effect) in self.animator.cancel_all() {
-            self.finish_transition(client, effect)?;
-        }
-        Ok(())
+        run_every_end(self.animator.cancel_all(), |(client, effect)| {
+            self.finish_transition(client, effect)
+        })
     }
 
     /// Applies the settings sync point's animation values; disabling ends running flights.
@@ -343,10 +357,9 @@ impl<C: Connection> Wm<'_, C> {
         if let Some(line) = self.animator.take_capability_log() {
             eprintln!("flamewm: {line}");
         }
-        for (client, effect) in self.animator.apply_settings(settings) {
-            self.finish_transition(client, effect)?;
-        }
-        Ok(())
+        run_every_end(self.animator.apply_settings(settings), |(client, effect)| {
+            self.finish_transition(client, effect)
+        })
     }
 
     /// Caps the loop's wait at one frame while a flight runs, so frames are painted on time.
@@ -410,5 +423,33 @@ mod linger_anchor_tests {
         hold_anchor(9, (0, 0, 10, 10), now);
         assert_eq!(holds_off_anchor(now, |_| None), vec![9]);
         assert_eq!(anchored_clients(), 0);
+    }
+}
+
+#[cfg(test)]
+mod end_drain_tests {
+    use super::run_every_end;
+
+    #[test]
+    fn a_failed_end_does_not_skip_the_ends_after_it() {
+        let mut applied = Vec::new();
+        let result = run_every_end([1, 2, 3], |item| {
+            applied.push(item);
+            if item == 2 { Err("boom") } else { Ok(()) }
+        });
+        assert_eq!(applied, vec![1, 2, 3], "every end runs once");
+        assert_eq!(result, Err("boom"));
+    }
+
+    #[test]
+    fn the_first_error_is_the_one_reported() {
+        let result = run_every_end([1, 2, 3], |item| Err::<(), _>(item));
+        assert_eq!(result, Err(1));
+    }
+
+    #[test]
+    fn no_error_when_every_end_applies() {
+        let result = run_every_end(Vec::<u8>::new(), |_| Ok::<(), ()>(()));
+        assert_eq!(result, Ok(()));
     }
 }

@@ -76,8 +76,9 @@ impl<C: Connection> Wm<'_, C> {
                 self.conn
                     .send_event(false, client, EventMask::EXPOSURE, expose)?;
             }
-            // Server-side decorations belong to the WM and need their own repaint.
-            self.paint_chrome(client)?;
+            // Server-side decorations belong to the WM and need their own repaint. A destroyed-window
+            // race here must not end the loop: the clients after it would keep their exposed region.
+            super::ignore_destroyed_window_race(self.paint_chrome(client))?;
         }
         Ok(())
     }

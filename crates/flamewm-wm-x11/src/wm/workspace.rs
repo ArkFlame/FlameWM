@@ -336,7 +336,9 @@ impl<C: Connection> Wm<'_, C> {
     }
 
     /// A window that left the current workspace cannot stay the EWMH active window. Its
-    /// focus-restoration slot is cleared too. A still-visible client is left alone.
+    /// focus-restoration slot is cleared too, and focus passes to the most recently used window
+    /// still visible here, as `unmanage` and `commit_minimize` do, so input does not fall to the
+    /// root until the next click. A still-visible client is left alone.
     fn release_hidden_active(&mut self, client: Window, visible: bool) -> Result<(), ReplyError> {
         if visible || self.active != Some(client) {
             return Ok(());
@@ -347,7 +349,10 @@ impl<C: Connection> Wm<'_, C> {
         {
             *slot = None;
         }
-        self.publish_active()
+        match self.next_focus_candidate(client) {
+            Some(next) => self.focus(next),
+            None => self.publish_active(),
+        }
     }
 
     pub(super) fn move_to_workspace(
