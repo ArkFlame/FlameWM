@@ -275,6 +275,9 @@ fn x11_config(config: UiWindowConfig, role: UiWindowRole) -> flamewm_render_x11:
         backdrop: None,
         file_drag: None,
         file_drag_hover_only: false,
+        // Logical windows re-lay out when the compositor changes the device scale (see
+        // `run_on_display_with_presses_and_reactor_geometry`); the desktop stays in device px.
+        follow_device_scale: !matches!(role, UiWindowRole::Desktop),
         role: match role {
             UiWindowRole::Normal => flamewm_render_x11::X11WindowRole::Normal,
             UiWindowRole::Desktop => flamewm_render_x11::X11WindowRole::Desktop,

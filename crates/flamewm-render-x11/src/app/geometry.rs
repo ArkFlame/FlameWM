@@ -61,6 +61,33 @@ impl X11App {
         }
     }
 
+    /// Re-reads `_FLAMEWM_DEVICE_SCALE` after the compositor republished it (or removed it, which reads
+    /// as 1.0) and re-lays out at the new scale. The X window keeps its device-pixel size, so the
+    /// logical viewport and the document scale both change; pointer events convert with the new scale
+    /// from their next delivery on.
+    pub(crate) unsafe fn apply_device_scale_change(
+        &mut self,
+        document: &mut RuntimeDocument,
+    ) -> Result<(), String> {
+        // SAFETY: the display is live and owned by this app.
+        unsafe { crate::device_scale::refresh(self.display) };
+        let before = document.ui_scale();
+        document.set_ui_scale(crate::device_scale::device_scale() as f32)?;
+        if document.ui_scale() == before {
+            return Ok(());
+        }
+        let (width, height) = crate::device_scale::logical_viewport(
+            self.width,
+            self.height,
+            document.ui_scale(),
+        );
+        document.set_live_viewport((width, height));
+        self.mark_full();
+        // SAFETY: window and display are live; the shape follows the logical layout.
+        unsafe { self.refresh_shape_mask(document) };
+        Ok(())
+    }
+
     /// Record MapNotify arrival: Painted -> Mapped; error otherwise.
     pub(crate) fn note_mapped(&mut self) -> Result<(), String> {
         self.presentation = self.presentation.note_mapped()?;

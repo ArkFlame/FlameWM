@@ -235,6 +235,8 @@ pub(crate) struct X11App {
     pub(crate) window_title: String,
     /// Latest client size from ConfigureNotify, reported once the X queue drains.
     pub(crate) pending_window_resize: Option<(u32, u32)>,
+    /// Mirrors `X11Config::follow_device_scale`: a root device-scale change relayouts this window.
+    pub(crate) follow_device_scale: bool,
     /// Combined obscuration change, dispatched before returning from the event loop.
     pub(crate) pending_visibility: Option<bool>,
     /// Whether the initial visibility state was reported, so a window mapped visible still emits once.
@@ -791,6 +793,7 @@ impl X11App {
             published_window_material: None,
             window_title: config.title.clone(),
             pending_window_resize: None,
+            follow_device_scale: config.follow_device_scale,
             pending_visibility: None,
             visibility_announced: false,
             visibility_fully_obscured: false,
