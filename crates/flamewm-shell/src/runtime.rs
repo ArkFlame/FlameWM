@@ -114,16 +114,10 @@ impl Default for ShellSnapshot {
 }
 
 impl ShellSnapshot {
-    /// Single-roundtrip startup: exactly one `GetShellBootstrap` call. The
-    /// aggregate carries every domain the panel/start surfaces need;
-    /// steady-state updates arrive via `ControlSignal` delivery, never by
-    /// re-calling this loader.
-    pub fn load(client: &ControlClient) -> Result<Self, String> {
-        Self::load_within(client, std::time::Duration::from_secs(10))
-    }
-
-    /// As [`Self::load`], with the call bounded by `timeout`. Startup uses a shorter bound so a hung
-    /// control bus cannot hold the first frame for the full default call timeout.
+    /// Single-roundtrip startup: exactly one `GetShellBootstrap` call, bounded by `timeout`. The
+    /// aggregate carries every domain the panel/start surfaces need; steady-state updates arrive
+    /// via `ControlSignal` delivery, never by re-calling this loader. Startup uses a shorter bound
+    /// so a hung control bus cannot hold the first frame for the full default call timeout.
     pub fn load_within(
         client: &ControlClient,
         timeout: std::time::Duration,
