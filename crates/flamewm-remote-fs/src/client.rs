@@ -331,7 +331,7 @@ impl RemoteFs {
                 &from_path,
                 &cancel,
             )?;
-            invalidate_both(sh, &to);
+            invalidate_after_mutation(sh, &to);
             Ok(())
         })
     }
@@ -384,7 +384,7 @@ impl RemoteFs {
             // also discard unrelated in-flight listings).
             let event = match upload_job(sh, &local, &url, &cancel, &tx, replace) {
                 Ok(bytes) => {
-                    invalidate_both(sh, &url);
+                    invalidate_after_mutation(sh, &url);
                     TransferEvent::Done { bytes }
                 }
                 Err(e) => TransferEvent::Failed(e),
@@ -443,9 +443,14 @@ fn on_err<T>(sh: &Shared, key: &ConnKey, r: Result<T, Error>) -> Result<T, Error
     r
 }
 
-fn invalidate_both(sh: &Shared, url: &Url) {
+/// After a completed mutation: drops `url` with its whole subtree (a renamed or removed directory
+/// leaves no cached descendant listing behind) and its parent listing.
+fn invalidate_after_mutation(sh: &Shared, url: &Url) {
     if let Ok(mut c) = sh.cache.lock() {
-        invalidate_locked(&mut c, url);
+        c.invalidate_tree(&url.to_string());
+        if let Some(p) = url.parent() {
+            c.invalidate(&p.to_string());
+        }
     }
 }
 
@@ -478,7 +483,7 @@ fn mutate(sh: &Shared, url: &Url, cmd: &str, path: &str, cancel: &Cancel) -> Res
         .map(|_| ());
     let r = on_err(sh, &key, r);
     if r.is_ok() {
-        invalidate_both(sh, url);
+        invalidate_after_mutation(sh, url);
     }
     r
 }

@@ -165,6 +165,28 @@ impl ListCache {
         self.generation = self.generation.wrapping_add(1);
         self.remove(canonical_key(key));
     }
+
+    /// Drops the listing at `key` and every cached listing beneath it. Keys are canonical URL
+    /// strings, so a descendant of `…/dir` starts with `…/dir/`. Used after a rename or a recursive
+    /// remove, which change whole subtrees at once.
+    pub fn invalidate_tree(&mut self, key: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        let key = canonical_key(key);
+        let prefix = if key.ends_with('/') {
+            key.to_owned()
+        } else {
+            format!("{key}/")
+        };
+        let doomed: Vec<String> = self
+            .map
+            .keys()
+            .filter(|k| k.as_str() == key || k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for k in &doomed {
+            self.remove(k);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -254,5 +276,46 @@ mod tests {
             "root and home are different listings"
         );
         assert!(c.get("sftp://h:22//").is_some());
+    }
+
+    #[test]
+    fn tree_invalidation_drops_descendants_but_not_siblings() {
+        let mut c = ListCache::new(Duration::from_secs(60));
+        for k in [
+            "sftp://h:22/a",
+            "sftp://h:22/a/b",
+            "sftp://h:22/a/b/c/",
+            "sftp://h:22/ab",
+            "sftp://h:22/~/a",
+        ] {
+            c.put(k.into(), Vec::new(), c.generation());
+        }
+        let before = c.generation();
+        c.invalidate_tree("sftp://h:22/a/");
+        assert!(
+            c.generation() != before,
+            "tree invalidation must bump the generation"
+        );
+        for gone in ["sftp://h:22/a", "sftp://h:22/a/b", "sftp://h:22/a/b/c"] {
+            assert!(
+                c.get(gone).is_none(),
+                "{gone} is inside the invalidated tree"
+            );
+        }
+        for kept in ["sftp://h:22/ab", "sftp://h:22/~/a"] {
+            assert!(
+                c.get(kept).is_some(),
+                "{kept} is outside the invalidated tree"
+            );
+        }
+    }
+
+    #[test]
+    fn tree_invalidation_drops_listings_captured_before_it() {
+        let mut c = ListCache::new(Duration::from_secs(60));
+        let started = c.generation();
+        c.invalidate_tree("sftp://h:22/a");
+        c.put("sftp://h:22/a/b".into(), Vec::new(), started);
+        assert!(c.get("sftp://h:22/a/b").is_none());
     }
 }

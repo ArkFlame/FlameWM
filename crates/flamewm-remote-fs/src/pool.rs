@@ -5,6 +5,7 @@ use crate::Error;
 use crate::cancel::Cancel;
 use crate::transport::ConnKey;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,9 @@ struct Slot {
     used: Instant,
     /// Transfers streaming over this master. A busy slot is never evicted for idleness.
     busy: usize,
+    /// Identity of this master. A lease releases only the slot it counted against, so a stale lease
+    /// cannot release a newer master that was re-established under the same key.
+    id: u64,
 }
 
 /// Keeps a slot busy while a transfer streams over its master. Dropping it releases the slot and
@@ -40,13 +44,16 @@ struct Slot {
 pub struct Lease<'a, C: Connector> {
     pool: &'a Pool<C>,
     key: ConnKey,
-    /// False when no slot existed to count against; the drop then leaves the slots alone.
-    counted: bool,
+    /// Id of the slot this lease counted against; `None` when no slot existed, so the drop leaves
+    /// the slots alone.
+    counted: Option<u64>,
 }
 
 pub struct Pool<C: Connector> {
     conn: C,
     slots: Mutex<HashMap<ConnKey, Slot>>,
+    /// Source of [`Slot::id`] values; only read and advanced while `slots` is locked.
+    next_slot_id: AtomicU64,
     /// Re-check liveness only after this interval since the last successful check.
     verify_after: Duration,
     /// Close masters unused for this long.
@@ -58,6 +65,7 @@ impl<C: Connector> Pool<C> {
         Self {
             conn,
             slots: Mutex::new(HashMap::new()),
+            next_slot_id: AtomicU64::new(0),
             verify_after,
             idle,
         }
@@ -135,12 +143,14 @@ impl<C: Connector> Pool<C> {
             }
             return Ok(());
         }
+        let id = self.next_slot_id.fetch_add(1, Ordering::Relaxed);
         slots.insert(
             key.clone(),
             Slot {
                 verified: now,
                 used: now,
                 busy: 0,
+                id,
             },
         );
         Ok(())
@@ -151,13 +161,10 @@ impl<C: Connector> Pool<C> {
     pub fn hold(&self, key: &ConnKey) -> Lease<'_, C> {
         // A poisoned lock still gets its counter touched, so the slot is never left busy forever.
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        let counted = match slots.get_mut(key) {
-            Some(slot) => {
-                slot.busy += 1;
-                true
-            }
-            None => false,
-        };
+        let counted = slots.get_mut(key).map(|slot| {
+            slot.busy += 1;
+            slot.id
+        });
         drop(slots);
         Lease {
             pool: self,
@@ -206,15 +213,17 @@ impl<C: Connector> Pool<C> {
 
 impl<C: Connector> Drop for Lease<'_, C> {
     fn drop(&mut self) {
-        if !self.counted {
+        let Some(id) = self.counted else {
             return;
-        }
+        };
         let mut slots = self
             .pool
             .slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = slots.get_mut(&self.key) {
+        if let Some(slot) = slots.get_mut(&self.key)
+            && slot.id == id
+        {
             slot.busy = slot.busy.saturating_sub(1);
             slot.used = Instant::now();
         }
@@ -366,5 +375,32 @@ mod tests {
         .unwrap();
         assert_eq!(fake.closes.load(Ordering::SeqCst), 1, "'a' idle again");
         assert_eq!(pool.len(), 2, "'b' and 'c' remain");
+    }
+
+    #[test]
+    fn stale_lease_does_not_release_a_reestablished_master() {
+        let fake = std::sync::Arc::new(Fake::default());
+        let pool = Pool::new(
+            fake.clone(),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+        );
+        let t0 = Instant::now();
+        let cancel = Cancel::default();
+        pool.ensure_at_cancelled(&key("a"), &cancel, t0).unwrap();
+        let old = pool.hold(&key("a"));
+        // A transport failure drops 'a'; the next request re-establishes it and streams over it.
+        pool.drop_key(&key("a"));
+        pool.ensure_at_cancelled(&key("a"), &cancel, t0).unwrap();
+        let current = pool.hold(&key("a"));
+        drop(old);
+        pool.ensure_at_cancelled(&key("b"), &cancel, t0 + Duration::from_secs(400))
+            .unwrap();
+        assert_eq!(
+            fake.closes.load(Ordering::SeqCst),
+            1,
+            "only drop_key closed; the re-established 'a' is still busy"
+        );
+        drop(current);
     }
 }

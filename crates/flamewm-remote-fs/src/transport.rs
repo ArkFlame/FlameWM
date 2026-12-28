@@ -270,7 +270,10 @@ fn pump_stderr(mut r: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
         let mut total = 0usize;
         loop {
             match r.read(&mut scratch) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                // A signal interrupting the read says nothing about the stream; `pump` retries it too.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
                 Ok(n) => {
                     let take = n.min(STDERR_CAP.saturating_sub(total));
                     if take == 0 {
