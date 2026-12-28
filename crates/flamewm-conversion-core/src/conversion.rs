@@ -12,8 +12,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use flamewm_desktop_core::file_actions::rename_entry_no_replace;
 use flamewm_desktop_core::model::TEMP_CONVERT_PREFIX;
+use flamewm_desktop_core::paste::rename_no_replace;
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, kill_process_group as kill_group, waitid,
 };
@@ -410,10 +410,12 @@ fn publish_no_replace(
         if fs::symlink_metadata(&dest).is_ok() {
             continue;
         }
-        match rename_entry_no_replace(temp, &dest) {
+        // The primitive takes the paths as they are: a non-UTF-8 name publishes exactly, and no
+        // rename-entry name rules (trimming, length) rewrite the chosen destination.
+        match rename_no_replace(temp, &dest) {
             Ok(()) => return Ok(dest),
             Err(_) if fs::symlink_metadata(&dest).is_ok() => {}
-            Err(err) => return Err(format!("publish output: {err:?}")),
+            Err(err) => return Err(format!("publish output: {err}")),
         }
     }
     Err("too many files with this converted name".to_owned())
