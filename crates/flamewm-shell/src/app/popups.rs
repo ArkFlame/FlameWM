@@ -1,5 +1,7 @@
 //! Quick-control and popup lifecycle: open/close, popup generation and anchor fallback.
 
+use flamewm_shell::quick_controls::SupervisorError;
+
 use super::*;
 
 impl ShellLoop {
@@ -21,7 +23,7 @@ impl ShellLoop {
                 let helper_gone = result
                     .as_ref()
                     .err()
-                    .is_some_and(|error| error.to_string().contains("not running"));
+                    .is_some_and(|error| matches!(error, SupervisorError::NotRunning));
                 if result.is_ok() || helper_gone {
                     self.popup_session.commit(&transition);
                 }
@@ -37,19 +39,35 @@ impl ShellLoop {
                 self.quick_kind_open = None;
             }
             Err(error) => {
-                let message = error.to_string();
                 // NotRunning = no helper, nothing left to close: harmless, so the flags clear.
                 // Any other failure keeps them for a retry and is logged as a diagnostic.
-                if message.contains("not running") {
+                if matches!(error, SupervisorError::NotRunning) {
                     self.quick_audio_open = false;
                     self.quick_kind_open = None;
                 } else {
                     flamewm_api::diag_eprintln!(
-                        "flamewm-shell: quick-control close failed (nonfatal): {message}"
+                        "flamewm-shell: quick-control close failed (nonfatal): {error}"
                     );
                 }
             }
         }
+    }
+
+    /// The quick-control host exited, so every quick popup it presented is gone. Releases the
+    /// lease and the open flags that describe it. `open_quick_control` treats an active lease of
+    /// the same kind as already open (`Keep`), so a stale lease makes the tray icon do nothing.
+    pub(crate) fn release_quick_popup_after_host_exit(&mut self) {
+        let sequence = self
+            .popup_session
+            .active()
+            .filter(|lease| is_quick_popup_kind(&lease.kind))
+            .map(|lease| lease.sequence);
+        if let Some(sequence) = sequence {
+            let transition = self.popup_session.close(sequence);
+            self.popup_session.commit(&transition);
+        }
+        self.quick_audio_open = false;
+        self.quick_kind_open = None;
     }
 
     /// J07: retained anchor + work area + edge -> supervisor.open, then

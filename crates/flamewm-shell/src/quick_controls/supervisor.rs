@@ -74,10 +74,6 @@ fn close_result(result: Result<(), SupervisorError>) -> Result<(), SupervisorErr
     }
 }
 
-/// Pure seam: OPEN coalesces to newest — a stalled request is replaced.
-fn coalesce_pending_open(slot: &mut Option<OpenRequest>, req: OpenRequest) {
-    *slot = Some(req);
-}
 /// Sets `O_NONBLOCK` on one child pipe end; a missing end is `NotRunning`.
 fn set_pipe_nonblocking(pipe: Option<&impl AsFd>) -> Result<(), SupervisorError> {
     let fd = pipe.ok_or(SupervisorError::NotRunning)?.as_fd();
@@ -153,10 +149,11 @@ pub struct QuickControlSupervisor {
     /// names this location, so an OPEN/restart between a settings apply and the next tick
     /// cannot resurrect a pre-change feed; the next push delivers the new one.
     last_replayable_location: ReplayableLocation,
-    pending: Option<OpenRequest>,
     response_bytes: Vec<u8>,
     open_results: VecDeque<OpenResult>,
     awaiting: BTreeSet<u64>,
+    /// Set by [`Self::poll`] when it reaps an exited host; cleared by [`Self::take_host_exit`].
+    host_exited: bool,
 }
 
 impl QuickControlSupervisor {
@@ -176,10 +173,10 @@ impl QuickControlSupervisor {
             armed: false,
             weather: None,
             last_replayable_location: ReplayableLocation::Unset,
-            pending: None,
             response_bytes: Vec::new(),
             open_results: VecDeque::new(),
             awaiting: BTreeSet::new(),
+            host_exited: false,
         }
     }
 
@@ -262,24 +259,17 @@ impl QuickControlSupervisor {
         self.send(&Command::Weather(feed))
     }
 
-    /// OPEN coalesces to newest: the newest request replaces any stalled
-    /// one; no synchronous retry after `WouldBlock`, the next tick's newest
-    /// state wins (caller passes latest state).
+    /// Sends one OPEN. No request is retained after a failure: `WouldBlock` is
+    /// reported to the caller, which retries with the latest state on a later
+    /// turn. Only an accepted write marks its scoped sequence as awaiting a reply.
     pub fn open(&mut self, req: OpenRequest) -> Result<(), SupervisorError> {
         self.ensure_child()?;
-        coalesce_pending_open(&mut self.pending, req.clone());
-        let result = self.send(&Command::Open(req));
-        if result.is_ok() {
-            if let Some(scope) = self
-                .pending
-                .as_ref()
-                .and_then(|request| request.scope.as_ref())
-            {
-                self.awaiting.insert(scope.sequence);
-            }
-            self.pending = None;
+        let awaited = req.scope.as_ref().map(|scope| scope.sequence);
+        self.send(&Command::Open(req))?;
+        if let Some(sequence) = awaited {
+            self.awaiting.insert(sequence);
         }
-        result
+        Ok(())
     }
 
     pub fn open_scoped(
@@ -368,6 +358,7 @@ impl QuickControlSupervisor {
         };
         // Reaped via try_wait above; drop handle so no zombie lingers.
         self.child = None;
+        self.host_exited = true;
         self.response_bytes.clear();
         self.open_results.extend(
             std::mem::take(&mut self.awaiting)
@@ -383,6 +374,13 @@ impl QuickControlSupervisor {
         self.restarts += 1;
         self.spawn_child()?;
         Ok(Some(status))
+    }
+
+    /// True once for each host exit that [`Self::poll`] reaped. A presented popup dies with its
+    /// host, but `take_open_results` only reports OPENs still unacknowledged, so the caller needs
+    /// this signal to release a popup that was already on screen.
+    pub fn take_host_exit(&mut self) -> bool {
+        std::mem::take(&mut self.host_exited)
     }
 
     /// Idempotent shutdown: best-effort Shutdown line + kill, then reap on a
@@ -487,7 +485,30 @@ mod tests {
             sup.take_open_results().expect("drain helper outcomes"),
             vec![OpenResult::HostExited(sequence)]
         );
+        assert!(sup.take_host_exit(), "the exit is reported once");
+        assert!(!sup.take_host_exit(), "the exit signal clears after it is taken");
         sup.shutdown().expect("shutdown restarted child");
+    }
+
+    #[test]
+    fn host_exit_is_reported_even_without_an_unacknowledged_open() {
+        // No OPEN outstanding: a presented popup has no awaiting sequence, so only the exit flag
+        // tells the shell that its popup died with the host.
+        let mut sup = QuickControlSupervisor::with_max_restarts("false".to_owned(), 0);
+        sup.start_after_panel().expect("arm");
+        sup.ensure_child().expect("spawn false");
+        let mut exited = false;
+        for _ in 0..100 {
+            if sup.poll().is_err() || sup.restart_count() > 0 {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(exited, "fixture host should exit");
+        assert!(sup.take_host_exit());
+        assert!(sup.take_open_results().expect("drain").is_empty());
+        sup.shutdown().expect("shutdown");
     }
 
     #[test]
@@ -619,13 +640,5 @@ mod tests {
         // close_result: WouldBlock swallowed, real I/O still fatal.
         assert!(close_result(Err(SupervisorError::WouldBlock)).is_ok());
         assert!(close_result(Ok(())).is_ok());
-        // coalesce_pending_open: newest OPEN replaces the stalled one.
-        let mut slot: Option<OpenRequest> = None;
-        coalesce_pending_open(&mut slot, req());
-        assert!(slot.is_some());
-        let mut newer = req();
-        newer.anchor = Rect::new(5, 5, 10, 10);
-        coalesce_pending_open(&mut slot, newer);
-        assert_eq!(slot.unwrap().anchor.x, 5);
     }
 }

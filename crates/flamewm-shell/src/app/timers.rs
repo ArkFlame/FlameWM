@@ -289,6 +289,11 @@ impl ShellLoop {
                 format_args!("flamewm-shell: quick-control result poll failed: {error}"),
             ),
         }
+        // A host that exits takes its presented popup with it. OPEN results only cover requests
+        // still unacknowledged, so release the lease of an already-visible popup here.
+        if self.quick_control.take_host_exit() {
+            self.release_quick_popup_after_host_exit();
+        }
         // Game mode: one decision per tick, before the polling schedulers below so the entry
         // tick already pauses them. The WM's resource-status verdict wins when cached; the
         // focused-fullscreen window scan decides only while the status is unavailable. An edge
