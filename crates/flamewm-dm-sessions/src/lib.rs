@@ -67,9 +67,11 @@ pub fn discover(roots: &[(PathBuf, SessionKind)]) -> Vec<Session> {
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(&path) else {
+            // The spec requires UTF-8; a stray legacy byte must not hide the whole session.
+            let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
+            let text = String::from_utf8_lossy(&bytes);
             if let Some(session) = parse_desktop_entry(&text, &id, *kind) {
                 out.push(session);
             }
@@ -243,6 +245,22 @@ mod tests {
     fn missing_tryexec_hides_entry() {
         let text = "[Desktop Entry]\nName=D\nExec=d\nTryExec=/nonexistent/flamedm-test-bin\n";
         assert!(parse_desktop_entry(text, "d", SessionKind::Wayland).is_none());
+    }
+
+    #[test]
+    fn a_non_utf8_byte_keeps_the_session() {
+        let dir = std::env::temp_dir().join(format!("flamedm-sessions-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        fs::write(
+            dir.join("legacy.desktop"),
+            b"[Desktop Entry]\nName=Caf\xE9\nExec=legacy\n",
+        )
+        .expect("write desktop entry");
+        let found = discover(&[(dir.clone(), SessionKind::Wayland)]);
+        fs::remove_dir_all(&dir).ok();
+        assert_eq!(found.len(), 1, "the session is still offered");
+        assert_eq!(found[0].id, "legacy");
+        assert_eq!(found[0].name, "Caf\u{FFFD}");
     }
 
     #[test]

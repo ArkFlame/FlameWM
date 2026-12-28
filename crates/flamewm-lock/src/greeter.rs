@@ -4,7 +4,7 @@
 //! (from `flamewm-dm-sessions`), and the selection state. No PAM, no greetd I/O, no `$HOME`.
 
 use std::fs::{self, Metadata};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -217,12 +217,17 @@ pub fn load_last(path: &Path) -> LastChoice {
         .unwrap_or_default()
 }
 
+/// Reads at most [`MAX_FILE_BYTES`]. Bytes that are not UTF-8 are replaced rather than refused: one
+/// legacy Latin-1 GECOS field in passwd would otherwise empty the whole login screen's user list.
 fn read_capped(path: &Path) -> io::Result<String> {
-    let meta = fs::metadata(path)?;
-    if meta.len() > MAX_FILE_BYTES {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
     }
-    fs::read_to_string(path)
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Root-owned and not group- or world-writable: the only ownership the greeter reads config from.
@@ -521,6 +526,22 @@ mod tests {
         assert_eq!(names, ["ann", "bob"]);
         assert_eq!(users[0].display_name, "Ann Lee");
         assert_eq!(users[1].display_name, "bob");
+    }
+
+    #[test]
+    fn a_legacy_latin1_gecos_field_keeps_every_user() {
+        let dir = std::env::temp_dir().join(format!("flamegreet-passwd-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let passwd = dir.join("passwd");
+        let mut bytes = b"ann:x:1000:1000:Jos\xE9:/home/ann:/bin/bash\n".to_vec();
+        bytes.extend_from_slice(b"bob:x:1001:1001::/home/bob:/bin/bash\n");
+        fs::write(&passwd, &bytes).expect("write passwd");
+        let loaded = load_users(&passwd, &dir.join("state"), 1000, &[]);
+        fs::remove_dir_all(&dir).ok();
+        let users = loaded.expect("a non-UTF-8 passwd still loads");
+        let names: Vec<&str> = users.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, ["ann", "bob"]);
+        assert_eq!(users[0].display_name, "Jos\u{FFFD}");
     }
 
     #[test]

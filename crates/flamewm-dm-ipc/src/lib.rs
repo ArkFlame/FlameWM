@@ -200,7 +200,10 @@ fn run_login<S: Read + Write, R: AuthResponder>(
     responder: &mut R,
 ) -> Result<(), LoginError> {
     let mut reply = exchange(stream, &Request::CreateSession { username })?;
-    for _ in 0..MAX_AUTH_ROUNDS {
+    // Prompt replies sent so far. The reply to the last allowed one is still read, so a login that
+    // greetd finishes on that round starts; only a prompt past the limit is refused unanswered.
+    let mut rounds = 0;
+    loop {
         match reply {
             Response::Success => return start(stream, cmd, env),
             Response::Error {
@@ -211,6 +214,10 @@ fn run_login<S: Read + Write, R: AuthResponder>(
                 auth_message_type,
                 auth_message,
             } => {
+                if rounds == MAX_AUTH_ROUNDS {
+                    return Err(LoginError::TooManyPrompts);
+                }
+                rounds += 1;
                 let answer = match auth_message_type {
                     AuthMessageType::Visible | AuthMessageType::Secret => {
                         match responder.answer(auth_message_type, &auth_message) {
@@ -225,7 +232,6 @@ fn run_login<S: Read + Write, R: AuthResponder>(
             }
         }
     }
-    Err(LoginError::TooManyPrompts)
 }
 
 fn start<S: Read + Write>(
@@ -521,6 +527,63 @@ mod tests {
             1,
             "the refused login sent its cancel on the same stream"
         );
+    }
+
+    fn push_frame(replies: &mut Vec<u8>, body: &[u8]) {
+        replies.extend_from_slice(&(body.len() as u32).to_ne_bytes());
+        replies.extend_from_slice(body);
+    }
+
+    #[test]
+    fn a_login_finished_by_the_last_allowed_reply_starts() {
+        let prompt =
+            br#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#;
+        let success = br#"{"type":"success"}"#;
+        let mut replies = Vec::new();
+        for _ in 0..MAX_AUTH_ROUNDS {
+            push_frame(&mut replies, prompt);
+        }
+        // The reply to the last prompt reply is success, then the answer to start_session.
+        push_frame(&mut replies, success);
+        push_frame(&mut replies, success);
+        let mut stream = ScriptedStream {
+            replies: io::Cursor::new(replies),
+            written: Vec::new(),
+        };
+        assert_eq!(
+            login(&mut stream, "alice", &[], &[], &mut FixedAnswer),
+            Ok(())
+        );
+        let written = String::from_utf8_lossy(&stream.written);
+        assert_eq!(
+            written.matches("post_auth_message_response").count(),
+            MAX_AUTH_ROUNDS
+        );
+        assert!(!written.contains("cancel_session"));
+    }
+
+    #[test]
+    fn a_prompt_past_the_limit_is_refused_without_another_reply() {
+        let prompt =
+            br#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#;
+        let mut replies = Vec::new();
+        for _ in 0..=MAX_AUTH_ROUNDS {
+            push_frame(&mut replies, prompt);
+        }
+        let mut stream = ScriptedStream {
+            replies: io::Cursor::new(replies),
+            written: Vec::new(),
+        };
+        assert_eq!(
+            login(&mut stream, "alice", &[], &[], &mut FixedAnswer),
+            Err(LoginError::TooManyPrompts)
+        );
+        let written = String::from_utf8_lossy(&stream.written);
+        assert_eq!(
+            written.matches("post_auth_message_response").count(),
+            MAX_AUTH_ROUNDS
+        );
+        assert_eq!(written.matches("cancel_session").count(), 1);
     }
 
     #[test]
